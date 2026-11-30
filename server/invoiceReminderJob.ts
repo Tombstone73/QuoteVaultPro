@@ -16,7 +16,7 @@
  * approvals, and override permissions.
  */
 
-import { and, eq } from 'drizzle-orm';
+import { and, desc, eq, inArray, sql } from 'drizzle-orm';
 import { db } from './db';
 import { emailService } from './emailService';
 import { createInvoiceEmailLog } from './invoicesService';
@@ -42,7 +42,6 @@ import {
   payments,
   type InvoiceReminderSettings,
 } from '../shared/schema';
-import { desc } from 'drizzle-orm';
 import { getInvoiceOrderContext } from './services/invoiceOrderContext';
 import { hydrateInvoicePdfLineItemsWithArtwork } from './services/invoicePdfArtwork';
 import { getCanonicalInvoiceCustomerContext } from './services/invoiceCustomerProjection';
@@ -280,6 +279,17 @@ async function sendReminderForInvoice(opts: {
         const current = await getCanonicalInvoiceCustomerContext({ organizationId, invoiceId: inv.id });
         if (!current || current.invoice.invoiceVersion !== inv.invoiceVersion || current.resolvedCustomerId !== inv.customerId) {
           throw new Error('Invoice billing changed before dispatch. Review the current Invoice before sending a reminder.');
+        }
+        // Reminders attach the current PDF. A transfer requires an explicit send for the corrected owner first.
+        const sentVersion = Number(current.invoice.lastSentVersion || 0);
+        if (sentVersion < inv.invoiceVersion) {
+          const [unsentTransfer] = await db.select({ id: auditLogs.id }).from(auditLogs).where(and(
+            eq(auditLogs.organizationId, organizationId), eq(auditLogs.entityType, 'invoice'), eq(auditLogs.entityId, inv.id),
+            inArray(auditLogs.actionType, ['invoice_customer_transferred', 'invoice_billing_ownership_override']),
+            sql`${auditLogs.newValues}->>'requestId' IS NOT NULL`,
+            sql`${auditLogs.newValues}->'invoiceVersion' > to_jsonb(${sentVersion}::integer)`,
+          )).limit(1);
+          if (unsentTransfer) throw new Error('Send the corrected Invoice before sending a payment reminder.');
         }
         return send();
       })

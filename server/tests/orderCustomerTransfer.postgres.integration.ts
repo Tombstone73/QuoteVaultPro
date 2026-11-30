@@ -4,15 +4,15 @@ import { and, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import {
-  auditLogs, customerAccountCreditApplications, customerAccountCredits, customerContacts, customerPortalAccess, customers, customerStatementSnapshots, invoiceEmailCampaigns, invoiceEmailDeliveryJobs,
-  invoiceEmailLogs, invoiceGuestPaymentTokens, invoices, lineItemProofApprovals, lineItemProofVersions, orderAttachments,
-  orderLineItems, orders, organizations, payments, pickupTickets, products, productionJobs, proofAccessTokens, quotes,
+  auditLogs, customerAccountCreditApplications, customerAccountCredits, customerContactLinks, customerContacts, customerPortalAccess, customers, customerStatementSnapshots, invoiceEmailCampaigns, invoiceEmailDeliveryJobs,
+  invoiceEmailLogs, invoiceGuestPaymentTokens, invoiceLineItems, invoices, lineItemProofApprovals, lineItemProofVersions, orderAttachments,
+  orderLineItems, orders, organizations, payments, pickupTickets, portalFollowUpItems, products, productionJobs, proofAccessTokens, quotes,
   shipmentOrders, shipments, stripeRefundRequests, users,
 } from "@shared/schema";
 import { db, pool } from "../db";
 import { sha256Hex } from "../lib/tokenHash";
 import { sendManualInvoiceReminder } from "../invoiceReminderJob";
-import { voidManualPaymentCanonical } from "../invoicesService";
+import { markInvoiceSentCanonical, voidManualPaymentCanonical } from "../invoicesService";
 import { registerBillingOwnershipRoutes } from "../routes/billingOwnership.routes";
 import { getBillingOwnershipReview } from "../services/billingOwnershipReview.service";
 import { applyCustomerCredit, issueCustomerCredit, reverseCustomerCredit, reverseCustomerCreditApplication } from "../services/billing/customerAccountCreditOperations";
@@ -92,13 +92,84 @@ test("an Admin transfers a new Order, with a stable retry and no commercial chan
   const { confirmation } = await plan(order.id);
   const [first, replay] = await Promise.all([transferOrderCustomer(confirmation), transferOrderCustomer(confirmation)]);
   expect(first).toEqual(replay);
-  expect(await readOrder(order.id)).toMatchObject({
-    customerId: nextId, contactId: null, billToCompany: "Correct Customer", billToEmail: "correct@example.invalid",
-    shipToAddress1: "10 Correct Way", orderNumber: order.orderNumber, total: order.total, tax: order.tax, state: order.state,
-  });
+  expect(await readOrder(order.id)).toEqual({ ...order, customerId: nextId, contactId: null, updatedAt: expect.any(String) });
   expect(await db.select().from(auditLogs).where(and(eq(auditLogs.entityId, order.id),
     eq(auditLogs.actionType, "order_customer_transferred")))).toHaveLength(1);
   await expect(transferOrderCustomer({ ...confirmation, reason: "Different request." })).rejects.toThrow("different transfer");
+});
+
+test("the reviewed Contact-only correction preserves the entered Order, Invoice, and Contact data", async () => {
+  const [contact] = await db.insert(customerContacts).values({
+    organizationId, customerId: nextId, firstName: "Billing", lastName: "Contact",
+    email: "contact-only@example.invalid", street1: "1 Contact Street",
+  }).returning();
+  const [contactLink] = await db.insert(customerContactLinks).values({
+    organizationId, customerId: nextId, contactId: contact.id, isBilling: true,
+  }).returning();
+  const [exclusiveQuote] = await db.insert(quotes).values({
+    organizationId, contactId: contact.id, quoteNumber: ++sequence, userId: actorUserId,
+    customerName: "Billing Contact", billToAddress1: "46 Quote Way", shipToAddress1: "19 Quote Dock",
+    carrierAccountNumber: "original quote account", shippingInstructions: "Saved Quote instructions",
+  }).returning();
+  const order = await seedOrder({
+    customerId: null, contactId: contact.id, quoteId: exclusiveQuote.id, poNumber: "  ORIGINAL ORDER PO  ",
+    label: "Saved job label", billToName: " Custom billing name ", billToCompany: "Existing Company",
+    billToAddress1: "88 Entered Billing St", billToEmail: "custom-billing@example.invalid",
+    shippingMethod: "ship", shipToAddress1: "19 Entered Ship To", shipToEmail: "dock@example.invalid",
+    shippingAddress: { address1: "7 Legacy Address", city: "Plainfield", state: "IN", zip: "46168" },
+    blindShipping: true, blindShippingAddressSource: "custom", blindShippingAddress: { address1: "56 Blind Sender St", postalCode: "46201" },
+    carrierAccountNumber: "original order account", shippingInstructions: "  Side door only  ", packingSlipHtml: "<p>Entered slip</p>",
+  });
+  const now = new Date("2026-10-21T10:00:00.000Z");
+  const invoice = await seedInvoice(order.id, {
+    customerId: null, contactId: contact.id, status: "billed", displayNumber: `${order.orderNumber}-1`, invoiceVersion: 4,
+    accountingApprovedVersion: 4, accountingApprovedByUserId: actorUserId, accountingApprovedAt: now,
+    lastSentVersion: 4, lastSentAt: now, lastSentVia: "email", customerReleasedAt: now,
+    customerPoNumber: "  ORIGINAL INVOICE PO  ", terms: "custom", customTerms: "Entered terms", termsStartedAt: now,
+    dueDate: new Date("2026-12-21T10:00:00.000Z"), notesPublic: "  Saved public note  ", notesInternal: "Saved accounting details",
+  });
+  const [invoiceLine] = await db.insert(invoiceLineItems).values({
+    invoiceId: invoice.id, productId, quantity: 2, description: "Synthetic custom line", unitPrice: "30", totalPrice: "60",
+    unitPriceCents: 3000, lineTotalCents: 6000, specsJson: { savedOption: "unaltered" },
+  }).returning();
+  const [delivery] = await db.insert(invoiceEmailLogs).values({
+    organizationId, invoiceId: invoice.id, recipientEmail: contact.email!, type: "invoice_send", messageId: "contact-only-delivery", sentAt: now,
+  }).returning();
+  const sibling = await seedOrder({ customerId: null, contactId: contact.id, poNumber: "OTHER ORDER" });
+  const siblingInvoice = await seedInvoice(sibling.id, { customerId: null, contactId: contact.id, customerPoNumber: "OTHER INVOICE" });
+  const destinationBefore = (await db.select().from(customers).where(eq(customers.id, nextId)))[0];
+  const persistedOrderDetails = async () => (await db.select({
+    value: sql<string>`(to_jsonb(${orders}) - array['customer_id', 'contact_id', 'updated_at'])::text`,
+  }).from(orders).where(eq(orders.id, order.id)))[0].value;
+  const before = await persistedOrderDetails();
+  const path = `/api/orders/${order.id}/customer-transfer`;
+  const preview = await request(app).post(path + "/preview").send({ customerId: nextId }).expect(200);
+  expect(preview.body.data).toMatchObject({
+    currentCustomer: { id: null, name: "Billing Contact" }, blockers: [],
+    invoices: [expect.objectContaining({ id: invoice.id, number: invoice.displayNumber, reapprove: true, resend: true })],
+  });
+  await request(app).post(path).send({
+    confirmed: true, customerId: nextId, reason: "Correct the Contact-only billing owner.",
+    requestId: randomUUID(), review: preview.body.data.review,
+  }).expect(200);
+  expect(await readOrder(order.id)).toMatchObject({ customerId: nextId, contactId: null });
+  expect(await persistedOrderDetails()).toBe(before);
+  expect(await readInvoice(invoice.id)).toEqual({
+    ...invoice, customerId: nextId, contactId: null, invoiceVersion: 5, modifiedAfterBilling: true,
+    accountingApprovedAt: null, accountingApprovedByUserId: null, accountingApprovalRevokedAt: expect.any(Date),
+    updatedAt: expect.any(Date), accountingUpdatedAt: expect.any(Date),
+  });
+  expect((await db.select().from(invoiceLineItems).where(eq(invoiceLineItems.id, invoiceLine.id)))[0]).toEqual(invoiceLine);
+  expect((await db.select().from(invoiceEmailLogs).where(eq(invoiceEmailLogs.invoiceId, invoice.id)))).toEqual([delivery]);
+  expect((await db.select().from(customerContacts).where(eq(customerContacts.id, contact.id)))[0]).toEqual(contact);
+  expect((await db.select().from(customerContactLinks).where(eq(customerContactLinks.id, contactLink.id)))[0]).toEqual(contactLink);
+  expect((await db.select().from(customers).where(eq(customers.id, nextId)))[0]).toEqual(destinationBefore);
+  expect(await readOrder(sibling.id)).toEqual(sibling);
+  expect(await readInvoice(siblingInvoice.id)).toEqual(siblingInvoice);
+  expect((await db.select().from(quotes).where(eq(quotes.id, exclusiveQuote.id)))[0]).toEqual({
+    ...exclusiveQuote, customerId: nextId, contactId: null, customerName: destinationBefore.companyName,
+    revision: exclusiveQuote.revision + 1, updatedAt: expect.any(Date),
+  });
 });
 
 test("versions all current Invoices, preserves the sent document evidence, retires access and transfers portal visibility", async () => {
@@ -171,10 +242,8 @@ test("versions all current Invoices, preserves the sent document evidence, retir
   expect((await db.select().from(lineItemProofApprovals).where(eq(lineItemProofApprovals.id, approval.id)))[0]).toEqual(approval);
   expect((await db.select().from(proofAccessTokens).where(eq(proofAccessTokens.id, proofToken.id)))[0].revokedAt).not.toBeNull();
   expect((await db.select().from(shipments).where(eq(shipments.id, shipped.id)))[0]).toEqual(shipped);
-  expect((await db.select().from(shipments).where(eq(shipments.id, draft.id)))[0].shippingContext?.destination.address1).toBe("10 Correct Way");
-  expect((await db.select().from(pickupTickets).where(eq(pickupTickets.id, ticket.id)))[0]).toMatchObject({
-    contactName: "Correct Customer", contactEmail: "correct@example.invalid", status: ticket.status,
-  });
+  expect((await db.select().from(shipments).where(eq(shipments.id, draft.id)))[0]).toEqual(draft);
+  expect((await db.select().from(pickupTickets).where(eq(pickupTickets.id, ticket.id)))[0]).toEqual(ticket);
 });
 
 test("an exclusive converted Quote transfers while a shared Quote and its sibling Order keep their owner", async () => {
@@ -185,11 +254,23 @@ test("an exclusive converted Quote transfers while a shared Quote and its siblin
   const exclusive = await quote(), shared = await quote();
   const one = await seedOrder({ quoteId: exclusive.id }), two = await seedOrder({ quoteId: shared.id });
   const sibling = await seedOrder({ quoteId: shared.id });
+  const [sharedFollowUp, exclusiveFollowUp] = await db.insert(portalFollowUpItems).values([
+    {
+      organizationId, idempotencyKey: randomUUID(), eventType: "QUOTE_APPROVED", customerId: previousId,
+      entityType: "quote", entityId: shared.id, relatedOrderId: two.id, relatedQuoteId: shared.id, title: "Shared Quote approved",
+    },
+    {
+      organizationId, idempotencyKey: randomUUID(), eventType: "QUOTE_APPROVED", customerId: previousId,
+      entityType: "quote", entityId: exclusive.id, relatedOrderId: one.id, relatedQuoteId: exclusive.id, title: "Exclusive Quote approved",
+    },
+  ]).returning();
   await transferOrderCustomer((await plan(one.id)).confirmation);
+  expect((await db.select().from(portalFollowUpItems).where(eq(portalFollowUpItems.id, exclusiveFollowUp.id)))[0].customerId).toBe(nextId);
   await transferOrderCustomer((await plan(two.id)).confirmation);
   expect((await db.select().from(quotes).where(eq(quotes.id, exclusive.id)))[0].customerId).toBe(nextId);
   expect((await db.select().from(quotes).where(eq(quotes.id, shared.id)))[0]).toEqual(shared);
   expect(await readOrder(sibling.id)).toEqual(sibling);
+  expect((await db.select().from(portalFollowUpItems).where(eq(portalFollowUpItems.id, sharedFollowUp.id)))[0]).toEqual(sharedFollowUp);
 });
 
 test("QuickBooks-synced unpaid Invoice preserves the provider reference and records a durable review", async () => {
@@ -268,8 +349,8 @@ test("an employee or a foreign Customer cannot preview or apply a transfer", asy
 });
 
 test("a linked invoice edit invalidates the review and an error during audit rolls back every write", async () => {
-  const order = await seedOrder();
-  const invoice = await seedInvoice(order.id);
+  const order = await seedOrder({ customerId: null, poNumber: "ROLLBACK ORDER PO" });
+  const invoice = await seedInvoice(order.id, { customerId: null, contactId: formerContact, customerPoNumber: "ROLLBACK INVOICE PO" });
   const original = await plan(order.id);
   await db.update(invoices).set({ invoiceVersion: 2 }).where(eq(invoices.id, invoice.id));
   await expect(transferOrderCustomer(original.confirmation)).rejects.toThrow("associated record changed");
@@ -285,7 +366,7 @@ test("a linked invoice edit invalidates the review and an error during audit rol
   try {
     await expect(transferOrderCustomer(reviewed.confirmation)).rejects.toThrow();
     expect(await readOrder(order.id)).toEqual(order);
-    expect(await readInvoice(invoice.id)).toMatchObject({ customerId: previousId, invoiceVersion: 2 });
+    expect(await readInvoice(invoice.id)).toEqual({ ...invoice, invoiceVersion: 2 });
     expect(await db.select().from(auditLogs).where(eq(auditLogs.entityId, invoice.id))).toEqual([]);
   } finally {
     await db.execute(sql.raw("DROP TRIGGER reject_synthetic_transfer ON audit_logs; DROP FUNCTION reject_synthetic_transfer();"));
@@ -328,4 +409,30 @@ test("a reminder prepared for the former Customer cannot dispatch after the tran
   expect(result).toMatchObject({ success: false, message: expect.stringContaining("Invoice billing changed") });
   expect(recipients).toEqual([]);
   expect(await readInvoice(invoice.id)).toMatchObject({ customerId: nextId, invoiceVersion: 5 });
+});
+
+test("a corrected Invoice is excluded from reminder sends until its corrected version is marked sent", async () => {
+  const order = await seedOrder({ customerId: null });
+  const invoice = await seedInvoice(order.id, {
+    customerId: null, contactId: formerContact, status: "billed", invoiceVersion: 4, lastSentVersion: 4, lastSentAt: new Date(),
+  });
+  await transferOrderCustomer((await plan(order.id)).confirmation);
+  const recipients: unknown[] = [];
+  const sendReminder = () => sendManualInvoiceReminder({
+    invoiceId: invoice.id, organizationId, userId: actorUserId, userName: "Synthetic Admin",
+    deps: {
+      generatePdf: async () => new Uint8Array(),
+      sendEmail: async (_organizationId, options) => {
+        recipients.push(options.to);
+        return "synthetic-corrected-reminder";
+      },
+      getEmailConfig: async () => null,
+      writeEmailLog: async () => { throw new Error("Synthetic log transport deliberately disabled."); },
+    },
+  });
+  expect(await sendReminder()).toMatchObject({ success: false, message: "Send the corrected Invoice before sending a payment reminder." });
+  expect(recipients).toEqual([]);
+  await markInvoiceSentCanonical({ organizationId, invoiceId: invoice.id, userId: actorUserId });
+  expect(await sendReminder()).toMatchObject({ success: true });
+  expect(recipients).toEqual(["correct@example.invalid"]);
 });
