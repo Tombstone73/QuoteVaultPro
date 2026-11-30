@@ -26,7 +26,9 @@ function clampBounds(bounds: AssistantLayoutPreferences["floatingBounds"]) {
   return clampFloatingBounds(bounds, floatingViewport());
 }
 
-type ActiveAssistantTurn = { id: string; controller: AbortController; conversationId: string };
+type ActiveAssistantTurn = { id: string; controller: AbortController; conversationId: string; startedAt: number };
+type TurnTiming = { elapsedMs: number; status: "success" | "failed" | "canceled" };
+type TurnNotice = { conversationId: string | null; message: string; timing?: { elapsedMs: number; status: "failed" | "canceled" } };
 
 type WorkspaceContextValue = {
   capabilities?: AssistantCapabilities;
@@ -52,7 +54,8 @@ type WorkspaceContextValue = {
   activeTurn: ActiveAssistantTurn | null;
   optimisticUserMessage: AssistantMessage | null;
   optimisticConversationId: string | null;
-  turnNotice: { conversationId: string | null; message: string } | null;
+  turnNotice: TurnNotice | null;
+  turnTimings: Record<string, TurnTiming>;
   draftImages: AssistantDraftImage[];
   addDraftImages: (files: FileList | readonly File[]) => string | null;
   removeDraftImage: (key: string) => Promise<void>;
@@ -116,7 +119,8 @@ export function AssistantWorkspaceProvider({ children }: { children: React.React
   const startingTurnRef = React.useRef(false);
   const retryTurnRef = React.useRef<{ conversationId: string; message: string; imageIds: string; clientRequestId: string } | null>(null);
   const [activeTurn, setActiveTurn] = React.useState<ActiveAssistantTurn | null>(null);
-  const [turnNotice, setTurnNotice] = React.useState<{ conversationId: string | null; message: string } | null>(null);
+  const [turnNotice, setTurnNotice] = React.useState<TurnNotice | null>(null);
+  const [turnTimings, setTurnTimings] = React.useState<Record<string, TurnTiming>>({});
   React.useEffect(() => () => { activeTurnRef.current?.controller.abort(); }, []);
 
   const clearOptimisticMessage = React.useCallback(() => {
@@ -132,8 +136,9 @@ export function AssistantWorkspaceProvider({ children }: { children: React.React
       return;
     }
     startingTurnRef.current = true;
+    const startedAt = performance.now();
     let conversationId = activeConversationId;
-    let turnId: string | null = null;
+    let attempt: ActiveAssistantTurn | null = null;
     let completed = false;
     try {
       if (!conversationId) {
@@ -144,9 +149,9 @@ export function AssistantWorkspaceProvider({ children }: { children: React.React
       const id = prior?.conversationId === conversationId && prior.message === message && prior.imageIds === imageIds
         ? prior.clientRequestId : crypto.randomUUID();
       retryTurnRef.current = { conversationId, message, imageIds, clientRequestId: id };
-      turnId = id;
       const controller = new AbortController();
-      const turn = { id, controller, conversationId };
+      const turn = { id, controller, conversationId, startedAt };
+      attempt = turn;
       activeTurnRef.current = turn;
       setActiveTurn(turn);
       setTurnNotice(null);
@@ -157,6 +162,14 @@ export function AssistantWorkspaceProvider({ children }: { children: React.React
         ? queryClient.getQueryData<{ orderId: string; lineItems: Array<{ id: string }> }>(["fulfillment", "order", context.entityId]) : undefined;
       const turnContext = detail && detail.orderId === context.entityId ? { ...context, displayedFulfillmentLineIds: detail.lineItems.slice(0, 25).map(line => line.id) } : context.route === `/orders/${context.entityId}` ? { ...context, displayedOrderLineIds: Array.from(document.querySelectorAll<HTMLElement>("[data-order-line-id]")).filter(row => row.dataset.parentOrderId === context.entityId && row.getClientRects().length > 0).slice(0, 100).map(row => row.dataset.orderLineId!) } : context;
       const response = await sendTurn.mutateAsync({ conversationId, message, context: turnContext, signal: controller.signal, clientRequestId: id, attachmentIds });
+      if (activeTurnRef.current !== attempt || controller.signal.aborted) return;
+      const elapsedMs = performance.now() - startedAt;
+      const messageId = response.data.message?.id;
+      if (typeof messageId === "string" && ["responded", "failed", "cancelled"].includes(response.data.status)) {
+        const key = `${conversationId}:${messageId}`;
+        const timing: TurnTiming = { elapsedMs, status: response.data.status === "cancelled" ? "canceled" : response.data.status === "failed" ? "failed" : "success" };
+        setTurnTimings(previous => ({ ...Object.fromEntries(Object.entries(previous).slice(-199)), [key]: timing }));
+      }
       completed = true;
       retryTurnRef.current = null;
       if (response.data.status === "failed") {
@@ -164,7 +177,7 @@ export function AssistantWorkspaceProvider({ children }: { children: React.React
           setDraft("");
           if (attachmentIds.length) clearDraftImages();
         }
-        setTurnNotice({ conversationId, message: attachmentIds.length
+        setTurnNotice({ conversationId, timing: messageId ? undefined : { elapsedMs, status: "failed" }, message: attachmentIds.length
           ? "The message and files were saved, but the assistant could not answer. You can ask a follow-up about the saved files without uploading them again."
           : "The message was saved, but the assistant could not answer. You can ask a follow-up without resending it." });
         return;
@@ -176,18 +189,19 @@ export function AssistantWorkspaceProvider({ children }: { children: React.React
         setTurnNotice(null);
       }
     } catch (error) {
+      if (attempt && activeTurnRef.current !== attempt) return;
       setDraft(current => current || message);
       if (error instanceof ApiRequestError && error.code === "conversation_not_found") {
         setActiveConversationId(null);
         retryTurnRef.current = null;
       }
       if (error instanceof ApiRequestError && error.code === "request_id_conflict") retryTurnRef.current = null;
-      if (!turnId || (activeTurnRef.current?.id === turnId && !activeTurnRef.current.controller.signal.aborted)) {
-        setTurnNotice({ conversationId, message: assistantTurnFailureMessage(error) });
+      if (!attempt?.controller.signal.aborted) {
+        setTurnNotice({ conversationId, message: assistantTurnFailureMessage(error), timing: { elapsedMs: performance.now() - startedAt, status: "failed" } });
       }
     } finally {
-      startingTurnRef.current = false;
-      if (activeTurnRef.current?.id === turnId) {
+      if (!attempt || activeTurnRef.current === attempt) startingTurnRef.current = false;
+      if (attempt && activeTurnRef.current === attempt) {
         activeTurnRef.current = null;
         setActiveTurn(null);
         if (!completed) clearOptimisticMessage();
@@ -200,14 +214,14 @@ export function AssistantWorkspaceProvider({ children }: { children: React.React
     // if the mutable request ref has already been cleared while the UI still
     // shows it, so a visible Stop control can never become a no-op.
     const currentTurn = activeTurnRef.current;
-    if (visibleTurn && currentTurn && visibleTurn.id !== currentTurn.id) return;
+    if (visibleTurn && currentTurn && visibleTurn !== currentTurn) return;
     const turn = currentTurn ?? visibleTurn ?? activeTurn;
     if (!turn || turn.controller.signal.aborted) return;
     activeTurnRef.current = null;
     startingTurnRef.current = false;
     setActiveTurn(null);
     clearOptimisticMessage();
-    setTurnNotice({ conversationId: turn.conversationId, message: "Generation stopped. Check the conversation before retrying if the turn had nearly completed." });
+    setTurnNotice({ conversationId: turn.conversationId, message: "Generation stopped. Check the conversation before retrying if the turn had nearly completed.", timing: { elapsedMs: performance.now() - turn.startedAt, status: "canceled" } });
     turn.controller.abort();
   };
   // Plan state is intentionally owned above floating/docked/fullscreen
@@ -342,13 +356,14 @@ export function AssistantWorkspaceProvider({ children }: { children: React.React
     optimisticUserMessage,
     optimisticConversationId,
     turnNotice,
+    turnTimings,
     sendOrdinaryTurn,
     stopTurn,
     clearOptimisticMessage,
     executionPlans,
     saveExecutionPlan,
     updateExecutionPlan,
-  }), [activeConversationId, activeTurn, capabilityQuery.data, capabilityQuery.error, capabilityQuery.isLoading, clearOptimisticMessage, context, draft, draftImages, addDraftImages, removeDraftImage, retryDraftImage, clearDraftImages, executionPlans, isMobile, layout, minimize, optimisticConversationId, optimisticUserMessage, persistLayout, presentation, priorPresentation, saveExecutionPlan, sendOrdinaryTurn, setFloatingBounds, setInvoicePageContext, setPresentation, stopTurn, toggle, turnNotice, updateExecutionPlan, location.pathname]);
+  }), [activeConversationId, activeTurn, capabilityQuery.data, capabilityQuery.error, capabilityQuery.isLoading, clearOptimisticMessage, context, draft, draftImages, addDraftImages, removeDraftImage, retryDraftImage, clearDraftImages, executionPlans, isMobile, layout, minimize, optimisticConversationId, optimisticUserMessage, persistLayout, presentation, priorPresentation, saveExecutionPlan, sendOrdinaryTurn, setFloatingBounds, setInvoicePageContext, setPresentation, stopTurn, toggle, turnNotice, turnTimings, updateExecutionPlan, location.pathname]);
 
   return <AssistantWorkspaceContext.Provider value={value}>{children}</AssistantWorkspaceContext.Provider>;
 }
