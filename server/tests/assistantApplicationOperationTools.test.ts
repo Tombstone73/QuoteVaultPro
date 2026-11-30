@@ -1,4 +1,4 @@
-import { describe, expect, test } from "@jest/globals";
+import { describe, expect, jest, test } from "@jest/globals";
 import { createApplicationOperationTools } from "../services/assistant/applicationOperationTools";
 import type { AssistantOperatorSemanticTool } from "../services/assistant/operatorToolExecutor";
 import { AssistantOperatorRuntime } from "../services/assistant/operatorRuntime";
@@ -11,6 +11,21 @@ const context = { scope: { organizationId: "org", userId: "user" }, conversation
   actor: { userId: "user", email: null }, permissions: [], context: assistantContextEnvelopeSchema.parse({ contextVersion: "v1", route: "/orders", pageTitle: "Orders", capturedAt: new Date().toISOString(), unsavedChanges: false }), correlationId: "correlation", goal: "Update this Product" } as AssistantOperatorTrustedContext;
 
 describe("shared application change operations", () => {
+  test("inspection and preparation share the descriptor contract even if tool hints drift", async () => {
+    const adapter = createPhysicalReadinessTool();
+    const execute = jest.fn<typeof adapter.execute>();
+    const [inspect, prepare] = createApplicationOperationTools([{ ...adapter, inputSchema: {}, execute }]);
+    const ctx = { ...context, permissions: [...adapter.action!.requiredPermissions], context: { ...context.context, entityType: "order" as const, entityId: "one", route: "/orders/one" } };
+    const operation = adapter.action!.operation;
+    const inspected = await inspect.execute({ context: ctx, arguments: { operation } });
+    expect(inspected.result?.data).toMatchObject({ inputSchema: { required: expect.arrayContaining(["quantity", "mode"]), additionalProperties: false } });
+    const missing = await prepare.execute({ context: ctx, arguments: { operation, arguments: { lineNumber: 1 } } });
+    expect(missing).toMatchObject({ status: "rejected", failureCategory: "business_validation" });
+    expect(missing.warning).toContain("quantity"); expect(missing.warning).toContain("mode");
+    const extra = await prepare.execute({ context: ctx, arguments: { operation, arguments: { quantity: 1, mode: "target", lineNumber: 1, organizationId: "untrusted" } } });
+    expect(extra.status).toBe("rejected"); expect(extra.warning).not.toContain("untrusted");
+    expect(execute).not.toHaveBeenCalled();
+  });
   test("discovers and inspects two canonical contracts without invoking native operations", async () => {
     const ctx = { ...context, permissions: ["assistant.internal_staff", "assistant.production.update_job_status", "assistant.fulfillment.add_note"], context: { ...context.context, entityType: "order", entityId: "one", route: "/orders/one" } } as AssistantOperatorTrustedContext;
     const adapters = [createProductionCompletionTool(), createPhysicalReadinessTool()];

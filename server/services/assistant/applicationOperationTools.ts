@@ -27,7 +27,7 @@ export function createApplicationOperationTools(adapters: readonly AssistantOper
         const tool = operations.get(args.operation);
         if (!tool || !available(tool, context) || (args.entityType && args.entityType !== (tool.action?.entityType ?? tool.entityType))) return { status: "rejected", warning: "That operation is unavailable in the current context." };
         const a = tool.action;
-        return { status: "succeeded", result: { status: "succeeded", data: { name: a?.operation ?? tool.name, description: tool.description, inputSchema: tool.inputSchema, confirmation: "GO after review", ...(a && { classification: "protected_change", nativeService: a.nativeService, requiredPermissions: a.requiredPermissions, entityType: a.entityType, sideEffects: a.sideEffects, overrides: a.overrides, validation: a.validation, previewSchema: readInputJsonSchema(a.preview), resultSchema: readInputJsonSchema(a.result) }) } } };
+        return { status: "succeeded", result: { status: "succeeded", data: { name: a?.operation ?? tool.name, description: tool.description, inputSchema: a ? readInputJsonSchema(a.input) : tool.inputSchema, confirmation: "GO after review", ...(a && { classification: "protected_change", nativeService: a.nativeService, requiredPermissions: a.requiredPermissions, entityType: a.entityType, sideEffects: a.sideEffects, overrides: a.overrides, validation: a.validation, previewSchema: readInputJsonSchema(a.preview), resultSchema: readInputJsonSchema(a.result) }) } } };
       }
       const query = typeof args.query === "string" ? args.query.trim().toLowerCase() : "";
       const matches = adapters.filter(tool => available(tool, context) && (!args.entityType || args.entityType === (tool.action?.entityType ?? tool.entityType)) && query.split(/\s+/).every(term => `${tool.action?.operation ?? tool.name} ${tool.description}`.toLowerCase().includes(term)));
@@ -53,6 +53,13 @@ export function createApplicationOperationTools(adapters: readonly AssistantOper
         return { status: "rejected", warning: "Supply a discovered operation and its business arguments." };
       const adapter = operations.get(args.operation);
       if (!adapter || !available(adapter, context)) return { status: "rejected", warning: "That application change operation is unavailable for this signed-in user or session." };
+      if (adapter.action) {
+        const checked = adapter.action.input.safeParse(args.arguments);
+        if (!checked.success) {
+          const fields = checked.error.issues.flatMap(issue => issue.code === "invalid_type" && issue.received === "undefined" && typeof issue.path[0] === "string" ? [issue.path[0]] : []);
+          return { status: "rejected", failureCategory: "business_validation", warning: fields.length ? `Missing required inputs: ${Array.from(new Set(fields)).join(", ")}. Nothing was submitted.` : "The supplied inputs do not match the selected operation. Inspect its contract and clarify the intended target or change. Nothing was submitted." };
+        }
+      }
       return adapter.execute({ arguments: args.arguments as Record<string, unknown>, context });
     },
   };
