@@ -1,0 +1,331 @@
+import { afterAll, beforeAll, expect, test } from "@jest/globals";
+import { randomUUID } from "node:crypto";
+import { and, eq, sql } from "drizzle-orm";
+import express from "express";
+import request from "supertest";
+import {
+  auditLogs, customerAccountCreditApplications, customerAccountCredits, customerContacts, customerPortalAccess, customers, customerStatementSnapshots, invoiceEmailCampaigns, invoiceEmailDeliveryJobs,
+  invoiceEmailLogs, invoiceGuestPaymentTokens, invoices, lineItemProofApprovals, lineItemProofVersions, orderAttachments,
+  orderLineItems, orders, organizations, payments, pickupTickets, products, productionJobs, proofAccessTokens, quotes,
+  shipmentOrders, shipments, stripeRefundRequests, users,
+} from "@shared/schema";
+import { db, pool } from "../db";
+import { sha256Hex } from "../lib/tokenHash";
+import { sendManualInvoiceReminder } from "../invoiceReminderJob";
+import { voidManualPaymentCanonical } from "../invoicesService";
+import { registerBillingOwnershipRoutes } from "../routes/billingOwnership.routes";
+import { getBillingOwnershipReview } from "../services/billingOwnershipReview.service";
+import { applyCustomerCredit, issueCustomerCredit, reverseCustomerCredit, reverseCustomerCreditApplication } from "../services/billing/customerAccountCreditOperations";
+import { getGuestInvoice } from "../services/guestInvoicePayment.service";
+import { getPortalInvoice, getPortalOrder } from "../services/portal.service";
+import { previewOrderCustomerTransfer, transferOrderCustomer } from "../services/orders/orderCustomerTransfer";
+import { safeTestDatabaseUrl } from "./helpers/safeTestDatabase";
+
+const testUrl = safeTestDatabaseUrl({ TEST_DATABASE_URL: process.env.TEST_DATABASE_URL });
+if (!testUrl || new URL(testUrl).hostname !== "127.0.0.1" || process.env.DATABASE_URL !== testUrl) {
+  throw new Error("Order transfers require the disposable PostgreSQL runner.");
+}
+const organizationId = randomUUID(), otherOrgId = randomUUID(), actorUserId = randomUUID();
+const previousId = randomUUID(), nextId = randomUUID(), foreignId = randomUUID(), formerContact = randomUUID(), productId = randomUUID();
+const actor = { organizationId, actorUserId, actorOrgRole: "admin" };
+let sequence = 21000;
+const app = express();
+app.use(express.json());
+registerBillingOwnershipRoutes(app, {
+  isAuthenticated: (req: any, _res: any, next: any) => { req.user = { id: actorUserId }; next(); },
+  tenantContext: (req: any, _res: any, next: any) => {
+    req.organizationId = organizationId;
+    req.actorOrgRole = req.headers["x-test-role"] ?? "admin";
+    next();
+  },
+});
+
+beforeAll(async () => {
+  await db.insert(organizations).values([
+    { id: organizationId, name: "Transfer tests", slug: organizationId },
+    { id: otherOrgId, name: "Separate tenant", slug: otherOrgId },
+  ]);
+  await db.insert(users).values({ id: actorUserId, email: "transfer-admin@example.invalid" });
+  await db.insert(customers).values([
+    { id: previousId, organizationId, companyName: "Original Customer", email: "original@example.invalid" },
+    { id: nextId, organizationId, companyName: "Correct Customer", email: "correct@example.invalid",
+      shippingStreet1: "10 Correct Way", shippingCity: "Indianapolis", shippingState: "IN", shippingPostalCode: "46202", shippingCountry: "US" },
+    { id: foreignId, organizationId: otherOrgId, companyName: "Foreign Customer" },
+  ]);
+  await db.insert(customerContacts).values({ id: formerContact, organizationId, customerId: previousId, firstName: "Former", lastName: "Contact" });
+  await db.insert(products).values({ id: productId, organizationId, name: "Synthetic Order item", description: "Test fixture" });
+});
+afterAll(async () => { await pool.end(); });
+
+async function seedOrder(patch: Partial<typeof orders.$inferInsert> = {}) {
+  const [order] = await db.insert(orders).values({
+    organizationId, createdByUserId: actorUserId, orderNumber: String(++sequence), customerId: previousId, contactId: formerContact,
+    total: "64.00", subtotal: "60.00", tax: "4.00", billToCompany: "Original Customer", billToEmail: "original@example.invalid",
+    shipToAddress1: "15 Old Way", shipToEmail: "original@example.invalid", ...patch,
+  }).returning();
+  return order!;
+}
+async function seedInvoice(orderId: string, patch: Partial<typeof invoices.$inferInsert> = {}) {
+  const [invoice] = await db.insert(invoices).values({
+    organizationId, orderId, createdByUserId: actorUserId, invoiceNumber: ++sequence, customerId: previousId,
+    total: "64.00", subtotal: "60.00", tax: "4.00", balanceDue: "64.00", totalCents: 6400, subtotalCents: 6000, taxCents: 400, ...patch,
+  }).returning();
+  return invoice!;
+}
+async function plan(orderId: string) {
+  const target = { ...actor, orderId, customerId: nextId };
+  const preview = await previewOrderCustomerTransfer(target);
+  return { preview, confirmation: { ...target, reason: "Order was assigned to the wrong account.", review: preview.review,
+    confirmed: true as const, requestId: randomUUID() } };
+}
+async function readOrder(id: string) { return (await db.select().from(orders).where(eq(orders.id, id)))[0]; }
+async function readInvoice(id: string) { return (await db.select().from(invoices).where(eq(invoices.id, id)))[0]; }
+async function portalRequest(customerId: string) {
+  const [customer] = await db.select().from(customers).where(eq(customers.id, customerId));
+  const [access] = await db.insert(customerPortalAccess).values({ organizationId, customerId,
+    email: customer.email!, status: "ACTIVE", accessRole: "COMPANY_ADMIN" }).returning();
+  return { organizationId, portalCustomerId: customerId, portalCustomer: customer, portalAccess: access, user: { id: actorUserId }, body: {} } as unknown as express.Request;
+}
+
+test("an Admin transfers a new Order, with a stable retry and no commercial changes", async () => {
+  const order = await seedOrder();
+  const { confirmation } = await plan(order.id);
+  const [first, replay] = await Promise.all([transferOrderCustomer(confirmation), transferOrderCustomer(confirmation)]);
+  expect(first).toEqual(replay);
+  expect(await readOrder(order.id)).toMatchObject({
+    customerId: nextId, contactId: null, billToCompany: "Correct Customer", billToEmail: "correct@example.invalid",
+    shipToAddress1: "10 Correct Way", orderNumber: order.orderNumber, total: order.total, tax: order.tax, state: order.state,
+  });
+  expect(await db.select().from(auditLogs).where(and(eq(auditLogs.entityId, order.id),
+    eq(auditLogs.actionType, "order_customer_transferred")))).toHaveLength(1);
+  await expect(transferOrderCustomer({ ...confirmation, reason: "Different request." })).rejects.toThrow("different transfer");
+});
+
+test("versions all current Invoices, preserves the sent document evidence, retires access and transfers portal visibility", async () => {
+  const now = new Date();
+  const order = await seedOrder({ state: "production_complete", status: "production_complete" });
+  const draftInvoice = await seedInvoice(order.id);
+  const invoice = await seedInvoice(order.id, { status: "billed", invoiceVersion: 4, accountingApprovedAt: now,
+    accountingApprovedVersion: 4, lastSentVersion: 4, lastSentAt: now, termsStartedAt: now, customerReleasedAt: now });
+  const voidInvoice = await seedInvoice(order.id, { status: "void" });
+  const [receipt] = await db.insert(invoiceEmailLogs).values({ organizationId, invoiceId: invoice.id,
+    recipientEmail: "original@example.invalid", type: "invoice_send", messageId: "synthetic-message", sentAt: now }).returning();
+  const [campaign] = await db.insert(invoiceEmailCampaigns).values({ organizationId, idempotencyKey: randomUUID(),
+    requestedInvoiceIds: [invoice.id], selectedInvoiceCount: 1 }).returning();
+  const [queued] = await db.insert(invoiceEmailDeliveryJobs).values({ organizationId, campaignId: campaign.id,
+    invoiceId: invoice.id, invoiceVersion: 4, recipientEmail: "original@example.invalid", recipientKey: "original@example.invalid",
+    idempotencyKey: randomUUID() }).returning();
+  const statements = await db.insert(customerStatementSnapshots).values([
+    { organizationId, customerId: previousId, statementDate: "2026-10-21", idempotencyKey: randomUUID(), payload: { openItems: [{ invoiceId: invoice.id }] } },
+    { organizationId, customerId: previousId, statementDate: "2026-10-21", idempotencyKey: randomUUID(), payload: { openItems: [{ invoiceId: randomUUID() }] } },
+  ]).returning();
+  const statementJobs = await db.insert(invoiceEmailDeliveryJobs).values(statements.map(snapshot => ({
+    organizationId, campaignId: campaign.id, deliveryType: "customer_statement", customerStatementSnapshotId: snapshot.id,
+    invoiceVersion: 1, recipientEmail: "original@example.invalid", recipientKey: "original@example.invalid", idempotencyKey: randomUUID(),
+  }))).returning();
+  const token = randomUUID();
+  await db.insert(invoiceGuestPaymentTokens).values({ organizationId, invoiceId: invoice.id, tokenHash: sha256Hex(token),
+    expiresAt: new Date(now.getTime() + 3600000) });
+  const [line] = await db.insert(orderLineItems).values({ orderId: order.id, productId, quantity: 2,
+    description: "Synthetic item", unitPrice: "30", totalPrice: "60" }).returning();
+  const [job] = await db.insert(productionJobs).values({ organizationId, orderId: order.id, lineItemId: line.id,
+    stationKey: "roll", status: "done" }).returning();
+  const [attachment] = await db.insert(orderAttachments).values({ orderId: order.id, orderLineItemId: line.id,
+    fileName: "proof.pdf", fileUrl: "https://fixture.invalid/proof.pdf", originalFilename: "proof.pdf" }).returning();
+  const [proof] = await db.insert(lineItemProofVersions).values({ organizationId, orderId: order.id, lineItemId: line.id,
+    proofFileId: attachment.id, versionNumber: 1, createdByUserId: actorUserId, sentToEmail: "original@example.invalid" }).returning();
+  const [approval] = await db.insert(lineItemProofApprovals).values({ organizationId, orderId: order.id, lineItemId: line.id,
+    proofVersionId: proof.id, decision: "approved", responderEmail: "original@example.invalid" }).returning();
+  const [proofToken] = await db.insert(proofAccessTokens).values({ organizationId, lineItemId: line.id, proofVersionId: proof.id,
+    token: sha256Hex(randomUUID()), expiresAt: new Date(now.getTime() + 3600000), createdBy: actorUserId }).returning();
+  const [draft] = await db.insert(shipments).values({ organizationId, orderId: order.id, primaryOrderId: order.id }).returning();
+  const [shipped] = await db.insert(shipments).values({ organizationId, orderId: order.id, primaryOrderId: order.id,
+    status: "SHIPPED", trackingNumber: "SYNTHETIC-TRACKING" }).returning();
+  const [ticket] = await db.insert(pickupTickets).values({ organizationId, orderId: order.id,
+    contactName: "Original Customer", contactEmail: "original@example.invalid" }).returning();
+  const originalPortal = await portalRequest(previousId), correctedPortal = await portalRequest(nextId);
+  expect(await getPortalOrder(originalPortal, order.id)).toMatchObject({ id: order.id });
+  expect(await getPortalInvoice(originalPortal, invoice.id)).toMatchObject({ id: invoice.id });
+  expect(await getGuestInvoice(token)).toMatchObject({ invoiceId: invoice.id });
+  const { preview, confirmation } = await plan(order.id);
+  expect(preview.blockers).toEqual([]);
+  expect(preview.invoices).toEqual(expect.arrayContaining([expect.objectContaining({ id: invoice.id, reapprove: true, resend: true })]));
+  await transferOrderCustomer(confirmation);
+  expect(await readInvoice(draftInvoice.id)).toMatchObject({ invoiceVersion: 2, status: "draft", customerId: nextId });
+  expect(await readInvoice(invoice.id)).toMatchObject({
+    customerId: nextId, invoiceVersion: 5, totalCents: 6400, accountingApprovedAt: null, lastSentAt: invoice.lastSentAt, lastSentVersion: 4,
+  });
+  expect(await readInvoice(voidInvoice.id)).toEqual(voidInvoice);
+  expect((await db.select().from(invoiceEmailLogs).where(eq(invoiceEmailLogs.id, receipt.id)))[0]).toEqual(receipt);
+  expect((await db.select().from(invoiceEmailDeliveryJobs).where(eq(invoiceEmailDeliveryJobs.id, queued.id)))[0].status).toBe("canceled");
+  expect((await db.select().from(invoiceEmailDeliveryJobs).where(eq(invoiceEmailDeliveryJobs.id, statementJobs[0].id)))[0].status).toBe("canceled");
+  expect((await db.select().from(invoiceEmailDeliveryJobs).where(eq(invoiceEmailDeliveryJobs.id, statementJobs[1].id)))[0].status).toBe("queued");
+  const [frozen] = await db.select().from(customerStatementSnapshots).where(eq(customerStatementSnapshots.id, statements[0].id));
+  expect(frozen).toEqual(statements[0]);
+  expect(await getGuestInvoice(token)).toBeNull();
+  expect(await getPortalOrder(originalPortal, order.id)).toBeNull();
+  expect(await getPortalInvoice(originalPortal, invoice.id)).toBeNull();
+  expect(await getPortalOrder(correctedPortal, order.id)).toMatchObject({ id: order.id });
+  expect(await getPortalInvoice(correctedPortal, invoice.id)).toMatchObject({ id: invoice.id });
+  expect((await db.select().from(productionJobs).where(eq(productionJobs.id, job.id)))[0]).toEqual(job);
+  expect((await db.select().from(lineItemProofApprovals).where(eq(lineItemProofApprovals.id, approval.id)))[0]).toEqual(approval);
+  expect((await db.select().from(proofAccessTokens).where(eq(proofAccessTokens.id, proofToken.id)))[0].revokedAt).not.toBeNull();
+  expect((await db.select().from(shipments).where(eq(shipments.id, shipped.id)))[0]).toEqual(shipped);
+  expect((await db.select().from(shipments).where(eq(shipments.id, draft.id)))[0].shippingContext?.destination.address1).toBe("10 Correct Way");
+  expect((await db.select().from(pickupTickets).where(eq(pickupTickets.id, ticket.id)))[0]).toMatchObject({
+    contactName: "Correct Customer", contactEmail: "correct@example.invalid", status: ticket.status,
+  });
+});
+
+test("an exclusive converted Quote transfers while a shared Quote and its sibling Order keep their owner", async () => {
+  async function quote() {
+    const [record] = await db.insert(quotes).values({ organizationId, customerId: previousId, quoteNumber: ++sequence, userId: actorUserId }).returning();
+    return record;
+  }
+  const exclusive = await quote(), shared = await quote();
+  const one = await seedOrder({ quoteId: exclusive.id }), two = await seedOrder({ quoteId: shared.id });
+  const sibling = await seedOrder({ quoteId: shared.id });
+  await transferOrderCustomer((await plan(one.id)).confirmation);
+  await transferOrderCustomer((await plan(two.id)).confirmation);
+  expect((await db.select().from(quotes).where(eq(quotes.id, exclusive.id)))[0].customerId).toBe(nextId);
+  expect((await db.select().from(quotes).where(eq(quotes.id, shared.id)))[0]).toEqual(shared);
+  expect(await readOrder(sibling.id)).toEqual(sibling);
+});
+
+test("QuickBooks-synced unpaid Invoice preserves the provider reference and records a durable review", async () => {
+  const order = await seedOrder();
+  const invoice = await seedInvoice(order.id, { status: "billed", qbInvoiceId: "synthetic-qb-id", qbSyncStatus: "synced",
+    syncStatus: "synced", lastQbSyncedVersion: 1, lastSentVersion: 1 });
+  await transferOrderCustomer((await plan(order.id)).confirmation);
+  expect(await readInvoice(invoice.id)).toMatchObject({ qbInvoiceId: "synthetic-qb-id", lastQbSyncedVersion: 1,
+    invoiceVersion: 2, qbSyncStatus: "needs_resync", syncStatus: "skipped", customerId: nextId });
+  expect(await getBillingOwnershipReview(organizationId, invoice.id)).toMatchObject({ invoiceId: invoice.id });
+});
+
+test("partially paid Invoices require the native correction, and a verified manual void stays in history", async () => {
+  const order = await seedOrder();
+  const invoice = await seedInvoice(order.id, { status: "partially_paid", amountPaid: "4.00", balanceDue: "60.00" });
+  const [payment] = await db.insert(payments).values({ organizationId, invoiceId: invoice.id, amount: "4.00",
+    amountCents: 400, paidAt: new Date(), status: "succeeded" }).returning();
+  const { preview, confirmation } = await plan(order.id);
+  expect(preview.blockers).toEqual(expect.arrayContaining([expect.objectContaining({ message: expect.stringContaining("payment or settlement"), href: `/invoices/${invoice.id}` })]));
+  await expect(transferOrderCustomer(confirmation)).rejects.toThrow("payment or settlement");
+  expect(await readOrder(order.id)).toEqual(order);
+  await voidManualPaymentCanonical({ organizationId, invoiceId: invoice.id, paymentId: payment.id, userId: actorUserId });
+  const [voided] = await db.select().from(payments).where(eq(payments.id, payment.id));
+  const reviewed = await plan(order.id);
+  expect(reviewed.preview.blockers).toEqual([]);
+  await transferOrderCustomer(reviewed.confirmation);
+  expect((await db.select().from(payments).where(eq(payments.id, payment.id)))[0]).toEqual(voided);
+});
+
+test("credit allocations are reversed on their existing Customer ledger before transfer", async () => {
+  const order = await seedOrder();
+  const invoice = await seedInvoice(order.id, { status: "billed" });
+  const credit = await issueCustomerCredit({ organizationId, customerId: previousId, actorUserId, amountCents: 400,
+    idempotencyKey: randomUUID(), sourceInvoiceId: invoice.id, reason: "Synthetic account credit" });
+  await applyCustomerCredit({ organizationId, customerId: previousId, actorUserId, amountCents: 400,
+    invoiceIds: [invoice.id], idempotencyKey: randomUUID(), allocationMode: "oldest_first", appliedAt: new Date() });
+  const attempt = await plan(order.id);
+  expect(attempt.preview.blockers).toEqual(expect.arrayContaining([expect.objectContaining({ message: expect.stringContaining("account credit") })]));
+  await expect(transferOrderCustomer(attempt.confirmation)).rejects.toThrow("account credit");
+  const [application] = await db.select().from(customerAccountCreditApplications).where(eq(customerAccountCreditApplications.invoiceId, invoice.id));
+  await reverseCustomerCreditApplication({ organizationId, customerId: previousId, actorUserId, applicationId: application.id, reason: "Undo incorrect account application." });
+  await reverseCustomerCredit({ organizationId, customerId: previousId, actorUserId, creditId: credit.credit.id,
+    reason: "Retire incorrect source credit." });
+  await transferOrderCustomer((await plan(order.id)).confirmation);
+  expect((await db.select().from(customerAccountCredits).where(eq(customerAccountCredits.id, credit.credit.id)))[0])
+    .toMatchObject({ customerId: previousId, sourceInvoiceId: invoice.id, status: "reversed" });
+  expect((await db.select().from(customerAccountCreditApplications).where(eq(customerAccountCreditApplications.id, application.id)))[0])
+    .toMatchObject({ customerId: previousId, invoiceId: invoice.id, status: "reversed" });
+});
+
+test("a pending processor refund is held for accounting without modifying its evidence", async () => {
+  const order = await seedOrder();
+  const invoice = await seedInvoice(order.id, { status: "billed" });
+  const [payment] = await db.insert(payments).values({ organizationId, invoiceId: invoice.id, amount: "4.00",
+    amountCents: 400, provider: "stripe", status: "succeeded", stripePaymentIntentId: "pi_refund_fixture" }).returning();
+  const [refund] = await db.insert(stripeRefundRequests).values({ organizationId, invoiceId: invoice.id, paymentId: payment.id,
+    stripeAccountId: "acct_fixture", stripePaymentIntentId: "pi_refund_fixture", amountCents: 400, idempotencyKey: randomUUID(),
+    status: "submitted" }).returning();
+  const attempt = await plan(order.id);
+  expect(attempt.preview.blockers).toEqual(expect.arrayContaining([expect.objectContaining({ message: expect.stringContaining("refund") })]));
+  await expect(transferOrderCustomer(attempt.confirmation)).rejects.toThrow();
+  expect((await db.select().from(stripeRefundRequests).where(eq(stripeRefundRequests.id, refund.id)))[0]).toEqual(refund);
+  expect(await readInvoice(invoice.id)).toEqual(invoice);
+});
+
+test("an employee or a foreign Customer cannot preview or apply a transfer", async () => {
+  const order = await seedOrder();
+  const path = `/api/orders/${order.id}/customer-transfer`;
+  expect((await request(app).post(path + "/preview").set("x-test-role", "employee").send({ customerId: nextId })).status).toBe(403);
+  expect((await request(app).post(path + "/preview").send({ customerId: foreignId })).status).toBe(404);
+  const { confirmation } = await plan(order.id);
+  const body = { confirmed: true, customerId: nextId, reason: confirmation.reason, requestId: confirmation.requestId, review: confirmation.review };
+  expect((await request(app).post(path).set("x-test-role", "employee").send(body)).status).toBe(403);
+  expect((await request(app).post(path).send({ ...body, organizationId: otherOrgId })).status).toBe(400);
+  expect(await readOrder(order.id)).toEqual(order);
+});
+
+test("a linked invoice edit invalidates the review and an error during audit rolls back every write", async () => {
+  const order = await seedOrder();
+  const invoice = await seedInvoice(order.id);
+  const original = await plan(order.id);
+  await db.update(invoices).set({ invoiceVersion: 2 }).where(eq(invoices.id, invoice.id));
+  await expect(transferOrderCustomer(original.confirmation)).rejects.toThrow("associated record changed");
+  const reviewed = await plan(order.id);
+  await db.execute(sql.raw(`
+    CREATE FUNCTION reject_synthetic_transfer() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      IF NEW.action_type = 'order_customer_transferred' THEN RAISE EXCEPTION 'Synthetic audit write failure'; END IF;
+      RETURN NEW;
+    END $$;
+    CREATE TRIGGER reject_synthetic_transfer BEFORE INSERT ON audit_logs FOR EACH ROW EXECUTE FUNCTION reject_synthetic_transfer();
+  `));
+  try {
+    await expect(transferOrderCustomer(reviewed.confirmation)).rejects.toThrow();
+    expect(await readOrder(order.id)).toEqual(order);
+    expect(await readInvoice(invoice.id)).toMatchObject({ customerId: previousId, invoiceVersion: 2 });
+    expect(await db.select().from(auditLogs).where(eq(auditLogs.entityId, invoice.id))).toEqual([]);
+  } finally {
+    await db.execute(sql.raw("DROP TRIGGER reject_synthetic_transfer ON audit_logs; DROP FUNCTION reject_synthetic_transfer();"));
+  }
+  await transferOrderCustomer(reviewed.confirmation);
+});
+
+test("a combined draft shipment must be disassociated through Fulfillment before moving ownership", async () => {
+  const order = await seedOrder(), sibling = await seedOrder();
+  const [draft] = await db.insert(shipments).values({ organizationId, scope: "MULTI_ORDER", primaryOrderId: order.id }).returning();
+  await db.insert(shipmentOrders).values([{ organizationId, orderId: order.id, shipmentId: draft.id },
+    { organizationId, orderId: sibling.id, shipmentId: draft.id }]);
+  const reviewed = await plan(order.id);
+  expect(reviewed.preview.blockers).toEqual(expect.arrayContaining([expect.objectContaining({ message: expect.stringContaining("combined draft shipment") })]));
+  await expect(transferOrderCustomer(reviewed.confirmation)).rejects.toThrow("combined draft shipment");
+  expect(await readOrder(order.id)).toEqual(order);
+  expect(await readOrder(sibling.id)).toEqual(sibling);
+});
+
+test("a reminder prepared for the former Customer cannot dispatch after the transfer commits", async () => {
+  const order = await seedOrder({ contactId: null });
+  const invoice = await seedInvoice(order.id, { status: "billed", invoiceVersion: 4 });
+  const { confirmation } = await plan(order.id);
+  const recipients: unknown[] = [];
+  const result = await sendManualInvoiceReminder({
+    invoiceId: invoice.id, organizationId, userId: actorUserId, userName: "Synthetic Admin",
+    deps: {
+      generatePdf: async () => {
+        await transferOrderCustomer(confirmation);
+        return new Uint8Array();
+      },
+      sendEmail: async (_organizationId, options) => {
+        recipients.push(options.to);
+        return "synthetic-reminder";
+      },
+      getEmailConfig: async () => null,
+      writeEmailLog: async () => { throw new Error("Synthetic log transport deliberately disabled."); },
+    },
+  });
+  expect(result).toMatchObject({ success: false, message: expect.stringContaining("Invoice billing changed") });
+  expect(recipients).toEqual([]);
+  expect(await readInvoice(invoice.id)).toMatchObject({ customerId: nextId, invoiceVersion: 5 });
+});

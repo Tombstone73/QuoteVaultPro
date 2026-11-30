@@ -7,6 +7,7 @@ jest.unstable_mockModule('../services/orders/canonicalOrderOperations', () => ({
 jest.unstable_mockModule('../db', () => ({ db: {} }));
 jest.unstable_mockModule('../tenantContext', () => ({ getRequestOrganizationId: (req: any) => req.organizationId }));
 jest.unstable_mockModule('../services/billingOwnershipReview.service', () => ({
+  BillingOwnershipReviewError: Error,
   acknowledgeBillingOwnershipReview: acknowledge, getBillingOwnershipReview: jest.fn(),
   requireBillingOwnershipReviewer: (role: string) => { if (!['admin', 'owner'].includes(role)) throw Object.assign(new Error('Admin or Owner required.'), { statusCode: 403 }); },
 }));

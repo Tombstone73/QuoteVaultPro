@@ -5,6 +5,7 @@ import { allocateCustomerPayment, type CustomerPaymentAllocation, type CustomerP
 import { computeInvoicePaymentRollup, getInvoiceFinancialLifecycleStatus } from "../../../shared/rollups/invoicePaymentRollup";
 import { getInvoiceFinancialPaymentEligibility } from "../../../shared/paymentOrchestration";
 import { resolveHistoricalArState } from "../../../shared/historicalArAuthority";
+import { lockInvoicePaymentContext } from "../invoicePaymentSession.service";
 
 export class CustomerAccountCreditError extends Error { constructor(readonly code: string, message: string, readonly statusCode = 409) { super(message); } }
 const cents = (value: number) => (value / 100).toFixed(2);
@@ -43,6 +44,7 @@ async function createCredit(input: CreateInput) {
     if (existing) return { credit: existing, reused: true };
     await customer(tx, input.organizationId, input.customerId);
     if (input.sourceInvoiceId) {
+      await lockInvoicePaymentContext(tx, input.organizationId, [input.sourceInvoiceId]);
       const [invoice] = await tx.select({ id: invoices.id, customerId: invoices.customerId }).from(invoices).where(and(eq(invoices.organizationId, input.organizationId), eq(invoices.id, input.sourceInvoiceId))).limit(1);
       if (!invoice) throw new CustomerAccountCreditError("SOURCE_INVOICE_NOT_FOUND", "Source invoice not found.", 404);
       if (String(invoice.customerId) !== input.customerId) throw new CustomerAccountCreditError("SOURCE_INVOICE_CUSTOMER_MISMATCH", "Source invoice belongs to another customer.", 400);
@@ -58,6 +60,7 @@ export const issueCustomerCredit = (input: Omit<CreateInput, "sourceType">) => c
 type ApplyInput = { organizationId: string; customerId: string; actorUserId: string; invoiceIds: string[]; amountCents: number; allocationMode: CustomerPaymentAllocationMode; customAllocations?: CustomerPaymentAllocation[]; expectedRemainingCents?: Record<string, number>; expectedAvailableCents?: number; idempotencyKey: string; appliedAt: Date };
 async function loadInvoices(tx: BillingTransaction, input: ApplyInput) {
   if (!input.invoiceIds.length || input.invoiceIds.length > 100 || new Set(input.invoiceIds).size !== input.invoiceIds.length) throw new CustomerAccountCreditError("INVOICES_REQUIRED", "Select unique invoices to apply credit.", 400);
+  await lockInvoicePaymentContext(tx, input.organizationId, input.invoiceIds);
   const invoiceRows = await tx.select().from(invoices).where(and(eq(invoices.organizationId, input.organizationId), inArray(invoices.id, input.invoiceIds)));
   if (invoiceRows.length !== input.invoiceIds.length) throw new CustomerAccountCreditError("INVOICE_NOT_FOUND", "One or more invoices are unavailable.", 404);
   const paymentRows = await tx.select().from(payments).where(and(eq(payments.organizationId, input.organizationId), inArray(payments.invoiceId, input.invoiceIds)));

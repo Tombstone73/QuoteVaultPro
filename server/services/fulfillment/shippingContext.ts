@@ -101,7 +101,7 @@ export async function resolveOrderingCustomerSender(orgId: string, orderIds: str
   return orderingCustomerSender(rows);
 }
 
-export async function resolveShipmentShippingContext(orgId: string, orderIds: string[], executor: typeof db = db): Promise<ShipmentShippingContext> {
+export async function resolveShipmentShippingContext(orgId: string, orderIds: string[], executor: Pick<typeof db, "select"> = db): Promise<ShipmentShippingContext> {
   const ids = Array.from(new Set(orderIds));
   if (!ids.length) return commonShipmentShippingContext([]);
   const rows = await executor.select({

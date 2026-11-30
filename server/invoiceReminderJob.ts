@@ -47,6 +47,7 @@ import { getInvoiceOrderContext } from './services/invoiceOrderContext';
 import { hydrateInvoicePdfLineItemsWithArtwork } from './services/invoicePdfArtwork';
 import { getCanonicalInvoiceCustomerContext } from './services/invoiceCustomerProjection';
 import { toInvoicePdfBillingParty } from '../shared/invoiceBillingParty';
+import { withInvoicePaymentContext } from './services/invoicePaymentSession.service';
 
 // ---------------------------------------------------------------------------
 // In-process singleton guard — prevents overlapping job runs.
@@ -169,7 +170,7 @@ async function sendReminderForInvoice(opts: {
   }
 
   // Load full invoice row for PDF generation
-  const [fullInv] = await db.select().from(invoices).where(eq(invoices.id, inv.id));
+  const [fullInv] = await db.select().from(invoices).where(and(eq(invoices.id, inv.id), eq(invoices.organizationId, organizationId)));
   if (!fullInv) {
     return { sent: false, messageId: null, failureReason: 'Invoice not found' };
   }
@@ -260,7 +261,7 @@ async function sendReminderForInvoice(opts: {
   let messageId: string | null = null;
 
   try {
-    messageId = await deps.sendEmail(organizationId, {
+    const send = () => deps.sendEmail(organizationId, {
       to: inv.recipientEmail,
       subject,
       html: emailHtml,
@@ -271,8 +272,18 @@ async function sendReminderForInvoice(opts: {
           encoding: 'base64',
           contentType: 'application/pdf',
         },
-      ] as any,
+      ],
     });
+    // A transfer takes this same lock before advancing the Invoice version.
+    messageId = fullInv.orderId
+      ? await withInvoicePaymentContext(organizationId, [inv.id], async () => {
+        const current = await getCanonicalInvoiceCustomerContext({ organizationId, invoiceId: inv.id });
+        if (!current || current.invoice.invoiceVersion !== inv.invoiceVersion || current.resolvedCustomerId !== inv.customerId) {
+          throw new Error('Invoice billing changed before dispatch. Review the current Invoice before sending a reminder.');
+        }
+        return send();
+      })
+      : await send();
   } catch (sendErr: any) {
     try {
       await deps.writeEmailLog({
@@ -429,6 +440,7 @@ export async function sendManualInvoiceReminder(opts: {
   const candidate: CandidateInvoice = {
     id: fullInv.id,
     invoiceNumber: fullInv.invoiceNumber ?? 0,
+    invoiceVersion: fullInv.invoiceVersion,
     status: fullInv.status,
     dueDate: fullInv.dueDate ? new Date(fullInv.dueDate) : null,
     totalCents: Number(fullInv.totalCents ?? 0),
