@@ -40,9 +40,19 @@ export function productionIntakeBinding(prepare = productionOperationsService.pr
       const records = knownOrders(context);
       const onOrder = context.context.entityType === "order" && context.context.entityId === orderId && context.context.route === `/orders/${orderId}`;
       const reference = /(?:\border\s+#?|#|\b(?=ord-))([\w-]*\d[\w-]*)\b/ig;
-      const mentions = Array.from(context.goal.matchAll(reference), match => match[1].toLowerCase());
+      const ordinals: number[] = [];
+      const orderText = context.goal.replace(/\blines?\s+#?\d+(?:(?:\s*,\s*(?:and\s+)?|\s+and\s+)#?\d+)*\b/gi, selection => {
+        ordinals.push(...Array.from(selection.matchAll(/\d+/g), match => Number(match[0])));
+        return " ";
+      });
+      if (ordinals.length) {
+        const displayed = context.context.displayedOrderLineIds;
+        if (!onOrder || !displayed || ordinals.length !== parsed.data.lineItemIds.length ||
+          ordinals.some((ordinal, i) => displayed[ordinal - 1] !== parsed.data.lineItemIds[i])) return reject("Verify the selected line numbers against the open order before inspecting intake.");
+      }
+      const mentions = Array.from(orderText.matchAll(reference), match => match[1].toLowerCase());
       const matches = (display: string) => mentions.includes(display.toLowerCase()) || mentions.includes(display.replace(/^ord-/i, "").toLowerCase());
-      const currentOnly = onOrder && /\b(?:this|current|open) order\b/i.test(context.goal) && !/\b(?:other|first|second|third|last|previous|next|orders)\b|\d/i.test(context.goal);
+      const currentOnly = onOrder && /\b(?:this|current|open) order\b/i.test(orderText) && !/\b(?:other|first|second|third|last|previous|next|orders)\b|\d/i.test(orderText);
       if (mentions.length ? mentions.length !== 1 || new Set(records.filter(r => matches(r.orderNumber)).map(r => r.orderId)).size !== 1 || !records.some(r => r.orderId === orderId && matches(r.orderNumber)) : !currentOnly) return reject("Look up the requested order number and select one unambiguous order before inspecting intake.");
       try {
         const { input: _scope, fingerprint: _fingerprint, ...facts } = await prepare({ ...parsed.data, organizationId: context.scope.organizationId, userId: context.scope.userId, conversationId: context.conversationId });

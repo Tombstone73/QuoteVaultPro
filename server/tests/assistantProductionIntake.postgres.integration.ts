@@ -322,3 +322,48 @@ test("real concurrent inspections isolate an uncommitted revision and never trea
     if (!committed) await writer.query("ROLLBACK"); writer.release();
   }
 });
+
+test.each([
+  "Send both lines on this order to production.",
+  "Schedule lines 1 and 2 on this order for production.",
+])("natural same-Order multi-line inspection has no complete or partial GO: %s", async goal => {
+  const f = await fixture("roll", 2);
+  await db.update(schema.orderLineItems).set({ productId: productIds.flatbed }).where(eq(schema.orderLineItems.id, f.lineIds[1]));
+  const context = { ...await gatewayContext(f), goal }, before = await snapshot();
+  const discovery = await gateway().execute({ toolName: "application.operations", arguments: { entityType: "order" }, context });
+  expect(discovery.result?.data).toMatchObject({ operations: expect.arrayContaining([
+    expect.objectContaining({ name: "production.intake_line_items", confirmation: "unavailable" }),
+  ]) });
+  const metadata = await gateway().execute({ toolName: "application.operations", arguments: { operation: "production.intake_line_items" }, context });
+  expect(metadata.result?.data).toMatchObject({ classification: "inspection_only", confirmation: "unavailable" });
+  if (goal.includes("lines 1 and 2")) {
+    expect((await call(context, { orderId: f.orderId, lineItemIds: [...f.lineIds].reverse() })).status).toBe("rejected");
+    expect((await call(context, { orderId: f.orderId, lineItemIds: [f.lineIds[0]] })).status).toBe("rejected");
+  }
+  const completeSelection = await call(context, { orderId: f.orderId, lineItemIds: f.lineIds });
+  expect(completeSelection.status).toBe("succeeded");
+  expect(completeSelection.result?.data).toMatchObject({ executable: false, executionAvailable: false, lines: [
+    { lineItemId: f.lineIds[0], productionEligible: true, initialRoute: { stationKey: "roll" }, expectedEffects: null },
+    { lineItemId: f.lineIds[1], productionEligible: true, initialRoute: { stationKey: "flatbed" }, expectedEffects: null },
+  ] });
+  expect(completeSelection.presentation).toBeUndefined(); expect(await snapshot()).toEqual(before);
+
+  // A changed second line must not turn the first eligible line into a partial
+  // applied action. This is diagnostic evidence only, not a prepared batch GO.
+  await db.update(schema.orderLineItems).set({ productionBypassed: true }).where(eq(schema.orderLineItems.id, f.lineIds[1]));
+  const changed = await snapshot();
+  const partial = await call(context, { orderId: f.orderId, lineItemIds: f.lineIds });
+  expect(partial.result?.data).toMatchObject({ executable: false, executionAvailable: false, lines: [
+    { lineItemId: f.lineIds[0], productionEligible: true, expectedEffects: null },
+    { lineItemId: f.lineIds[1], productionEligible: false, initialRoute: null, expectedEffects: null,
+      blockers: ["LINE_ITEM_NON_PRODUCTION_OR_BYPASSED", "NATIVE_WORKFLOW_EFFECTS_NOT_VERIFIED"] },
+  ] });
+  expect(partial.presentation).toBeUndefined();
+  for (const key of ["plan", "confirmationToken", "productionIntakeSessionId", "proposalFingerprint"]) expect(partial.result?.data).not.toHaveProperty(key);
+  expect((await call(context, { orderId: f.orderId, lineItemIds: f.lineIds })).result).toEqual(partial.result);
+  expect(await snapshot()).toEqual(changed);
+  const state = await saved(f);
+  expect(state.jobs).toEqual([]); expect(state.events).toEqual([]);
+  expect(state.lines.every(line => line.workflowState === "new" && line.status === "new")).toBe(true);
+  expect(state.order).toMatchObject({ state: "open", status: "new", productionCompletedAt: null });
+});
