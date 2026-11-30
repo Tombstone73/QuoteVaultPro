@@ -1,15 +1,17 @@
 import type { Express } from "express";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "../db";
 import { getRequestOrganizationId } from "../tenantContext";
 import { customerStatementPdfFilename, generateCustomerStatementPdfBytes } from "../lib/customerStatementPdf";
 import { createInvoicePdfEmailAttachment } from "../services/invoiceEmailAttachment";
 import { emailService } from "../emailService";
-import { customerStatementEmailLogs, customerStatementSnapshots } from "../../shared/schema";
+import { customerStatementEmailLogs, customerStatementSnapshots, invoices, orders } from "../../shared/schema";
 import { enqueueCustomerStatementEmailDelivery, markInvoiceEmailDeliveryProviderSubmissionStarted, registerCanonicalCustomerStatementEmailSender } from "../services/invoiceBulkEmailQueue.service";
 import { getCustomerStatement, getCustomerStatementRecipients, type CustomerStatement } from "../services/customerStatement.service";
 import { normalizeExplicitInvoiceRecipientEmails } from "../../shared/invoiceEmailRecipients";
+import { canonicalInvoiceCustomerId } from "../services/invoiceCustomerProjection";
+import { withInvoicePaymentContext } from "../services/invoicePaymentSession.service";
 
 const statementEmailRequestSchema = z.object({
   recipientEmails: z.array(z.string()).min(1).max(20),
@@ -35,15 +37,29 @@ async function sendFrozenCustomerStatement(input: { organizationId: string; stat
   // projection fallback. New jobs always attach the exact stored PDF bytes.
   const pdfBytes = snapshot.pdfBytes ? new Uint8Array(snapshot.pdfBytes) : await generateCustomerStatementPdfBytes(statement);
   const attachment = await createInvoicePdfEmailAttachment({ filename: customerStatementPdfFilename(statement), pdfBytes });
-  await markInvoiceEmailDeliveryProviderSubmissionStarted({ organizationId: input.organizationId, deliveryJobId: input.deliveryJobId });
-  const messageId = await emailService.sendEmail(input.organizationId, {
-    to: input.toEmail,
-    subject: input.subject || `${statement.organization.companyName} customer statement`,
-    text: input.message || `Hello,\n\nAttached is your customer statement dated ${statement.statementDate}. Current balance due: $${(statement.summary.amountDueCents / 100).toFixed(2)}.\n\nThank you,\n${statement.organization.companyName}`,
-    html: `<p>${escapeHtml(input.message || `Hello,\n\nAttached is your customer statement dated ${statement.statementDate}. Current balance due: $${(statement.summary.amountDueCents / 100).toFixed(2)}.\n\nThank you,\n${statement.organization.companyName}`).replace(/\n/g, "<br>")}</p>`,
-    attachments: [attachment] as any,
-    deliveryJobId: input.deliveryJobId,
-  });
+  const send = async () => {
+    await markInvoiceEmailDeliveryProviderSubmissionStarted({ organizationId: input.organizationId, deliveryJobId: input.deliveryJobId });
+    return emailService.sendEmail(input.organizationId, {
+      to: input.toEmail,
+      subject: input.subject || `${statement.organization.companyName} customer statement`,
+      text: input.message || `Hello,\n\nAttached is your customer statement dated ${statement.statementDate}. Current balance due: $${(statement.summary.amountDueCents / 100).toFixed(2)}.\n\nThank you,\n${statement.organization.companyName}`,
+      html: `<p>${escapeHtml(input.message || `Hello,\n\nAttached is your customer statement dated ${statement.statementDate}. Current balance due: $${(statement.summary.amountDueCents / 100).toFixed(2)}.\n\nThank you,\n${statement.organization.companyName}`).replace(/\n/g, "<br>")}</p>`,
+      attachments: [attachment],
+      deliveryJobId: input.deliveryJobId,
+    });
+  };
+  const invoiceIds = Array.from(new Set([...(statement.openItems ?? []), ...(statement.recentPayments ?? [])].map(item => item.invoiceId)));
+  const messageId = invoiceIds.length
+    ? await withInvoicePaymentContext(input.organizationId, invoiceIds, async () => {
+      const owners = await db.select({ customerId: canonicalInvoiceCustomerId }).from(invoices)
+        .leftJoin(orders, and(eq(orders.organizationId, input.organizationId), eq(orders.id, invoices.orderId)))
+        .where(and(eq(invoices.organizationId, input.organizationId), inArray(invoices.id, invoiceIds)));
+      if (owners.length !== invoiceIds.length || owners.some(owner => owner.customerId !== snapshot.customerId)) {
+        throw Object.assign(new Error("Invoice billing ownership changed. Generate a new customer statement before sending."), { statusCode: 409 });
+      }
+      return send();
+    })
+    : await send();
   await db.insert(customerStatementEmailLogs).values({
     organizationId: input.organizationId,
     statementSnapshotId: snapshot.id,

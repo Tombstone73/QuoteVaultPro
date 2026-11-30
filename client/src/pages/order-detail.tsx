@@ -9,6 +9,7 @@ import { dateOnlyDeadline, formatOrderDeadline, type OrderDeadline } from "@shar
 import { OrderDueDateField } from "@/features/quotes/editor/components/OrderDetailsFields";
 import { OrderCreditHoldBanner } from "@/components/orders/OrderCreditHoldBanner";
 import { BillingOwnershipReviewPanel, useBillingOwnershipReview } from '@/components/invoices/BillingOwnershipReviewPanel';
+import { OrderCustomerTransferDialog } from "@/components/orders/OrderCustomerTransferDialog";
 import type { BillingOwnershipOverrideContext } from '@shared/billingOwnershipReview';
 import { type ReactNode, useState, useEffect, useMemo, useRef, useCallback } from "react";
 import { OrderPaymentBadge } from '@/components/orders/OrderPaymentBadge';
@@ -315,6 +316,8 @@ export default function OrderDetail() {
   const [isCustomerPickerOpen, setIsCustomerPickerOpen] = useState(false);
   const billingOwnershipReview = useBillingOwnershipReview('orders', orderId);
   const [ownershipOverrideContext, setOwnershipOverrideContext] = useState<BillingOwnershipOverrideContext | null>(null);
+  const [transferOpen, setTransferOpen] = useState(false);
+  const [transferSuggested, setTransferSuggested] = useState(false);
   const [ownershipOverrideOpen, setOwnershipOverrideOpen] = useState(false);
   const [ownershipOverrideReason, setOwnershipOverrideReason] = useState('');
   const [ownershipOverridePending, setOwnershipOverridePending] = useState(false);
@@ -1688,6 +1691,7 @@ export default function OrderDetail() {
             return { ok: true };
           } catch (error: any) {
             setOwnershipOverrideContext(error?.details?.billingOwnershipOverride ?? null);
+            if (error?.code === "ORDER_INVOICE_CUSTOMER_REVIEW_REQUIRED") setTransferSuggested(true);
             return { ok: false, error: error?.message || "Failed to save order" };
           }
         },
@@ -2455,6 +2459,22 @@ export default function OrderDetail() {
 
         <OrderCreditHoldBanner orderId={order.id} hold={order.creditHold} canOverride={isAdminOrOwner} />
         <BillingOwnershipReviewPanel hold={billingOwnershipReview.data?.hold} canResolve={isAdminOrOwner} />
+        {isAdminOrOwner && <div className="mb-3 flex flex-wrap items-center gap-2">
+          <Button type="button" variant="outline" size="sm" onClick={() => setTransferOpen(true)}
+            disabled={isSavingOrder || updateOrder.isPending || hasDirtyLineItem ||
+              Object.keys(pendingOrderPatch).some(key => key !== "customerId" && key !== "contactId")}>
+            Transfer Order to Another Customer
+          </Button>
+          {transferSuggested && <p className="text-sm text-muted-foreground">Review the Customer change with its linked Invoices and records.</p>}
+        </div>}
+        {transferOpen && <OrderCustomerTransferDialog orderId={order.id} currentCustomer={orderRaw?.customer?.companyName || "Contact-only Order"}
+          initialCustomerId={pendingOrderPatch.customerId ?? null} onClose={() => setTransferOpen(false)}
+          onTransferred={() => {
+            setPendingOrderPatch({});
+            setOwnerDisplayDraft({});
+            setOwnershipOverrideContext(null);
+            setTransferSuggested(false);
+          }} />}
         {ownershipOverrideContext && isAdminOrOwner && !billingOwnershipReview.data?.hold && (
           <div className="my-3 rounded-md border p-3 space-y-2 text-sm">
             <p>Normal Save is blocked by prior QuickBooks synchronization. An authorized ownership override requires accounting to correct QuickBooks manually.</p>

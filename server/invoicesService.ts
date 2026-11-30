@@ -1014,6 +1014,7 @@ function calculateDueDate(issueDate: Date, terms: string, customProvided?: Date 
 }
 
 export async function lockInvoiceOrderCreation(tx: Parameters<Parameters<typeof db.transaction>[0]>[0], organizationId: string, orderId: string) {
+  await tx.select({ id: orders.id }).from(orders).where(and(eq(orders.organizationId, organizationId), eq(orders.id, orderId))).for("update");
   await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`invoice:${organizationId}:${orderId}`}))`);
 }
 
@@ -1817,6 +1818,9 @@ export async function recordManualPaymentCanonical(input: {
   }
 
   const result = await db.transaction(async (tx) => {
+    const [reviewedInvoice] = await tx.select({ invoiceVersion: invoices.invoiceVersion }).from(invoices)
+      .where(and(eq(invoices.organizationId, input.organizationId), eq(invoices.id, input.invoiceId))).limit(1);
+    await lockInvoicePaymentContext(tx, input.organizationId, [input.invoiceId]);
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`payment:${input.organizationId}:${input.invoiceId}`}))`);
     const [existing] = await tx.select().from(payments).where(and(
       eq(payments.organizationId, input.organizationId),
@@ -1836,6 +1840,11 @@ export async function recordManualPaymentCanonical(input: {
       eq(invoices.organizationId, input.organizationId),
     )).limit(1);
     if (!invoice) throw Object.assign(new Error("Invoice not found."), { code: "INVOICE_NOT_FOUND" });
+    if (invoice.invoiceVersion !== reviewedInvoice?.invoiceVersion) {
+      throw Object.assign(new Error("Invoice changed while recording payment. Review the current billing owner and try again."), {
+        code: "INVOICE_PAYMENT_CONTEXT_CHANGED", statusCode: 409,
+      });
+    }
     if (String((invoice as any).importSource || "").toLowerCase() === "quickbooks") {
       throw Object.assign(new Error("Imported QuickBooks invoices must be reconciled from QuickBooks."), { code: "IMPORTED_QB_PAYMENT_RECONCILIATION_REQUIRED" });
     }
@@ -1974,6 +1983,7 @@ export async function voidManualPaymentCanonical(input: {
   userId: string;
 }) {
   return db.transaction(async (tx) => {
+    await lockInvoicePaymentContext(tx, input.organizationId, [input.invoiceId]);
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`invoice-rollup:${input.invoiceId}`}))`);
     const [invoice] = await tx.select({ id: invoices.id, invoiceNumber: invoices.invoiceNumber }).from(invoices).where(and(
       eq(invoices.id, input.invoiceId), eq(invoices.organizationId, input.organizationId),

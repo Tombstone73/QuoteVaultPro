@@ -5,7 +5,8 @@ import { invoices } from '@shared/schema';
 import { db } from '../db';
 import { getRequestOrganizationId } from '../tenantContext';
 import { canonicalOrderOperations } from '../services/orders/canonicalOrderOperations';
-import { acknowledgeBillingOwnershipReview, getBillingOwnershipReview, requireBillingOwnershipReviewer } from '../services/billingOwnershipReview.service';
+import { acknowledgeBillingOwnershipReview, BillingOwnershipReviewError, getBillingOwnershipReview, requireBillingOwnershipReviewer } from '../services/billingOwnershipReview.service';
+import { orderCustomerTransferConfirmation, orderCustomerTransferTarget } from '@shared/orderCustomerTransfer';
 
 const confirmation = z.object({ confirmed: z.literal(true), reason: z.string().trim().min(1).max(2000) });
 const overrideSchema = confirmation.extend({ customerId: z.string().min(1).nullable(), contactId: z.string().min(1).nullable(),
@@ -20,6 +21,31 @@ export function registerBillingOwnershipRoutes(app: Express, middleware: { isAut
     return { organizationId, actorUserId, actorOrgRole: String(req.actorOrgRole ?? req.orgRole ?? '') };
   };
   const failure = (res: any, error: any) => res.status(error instanceof z.ZodError ? 400 : error.statusCode || 409).json({ message: error.message, code: error.code });
+
+  app.post('/api/orders/:id/customer-transfer/preview', ...auth, async (req: any, res) => {
+    try {
+      const actor = context(req);
+      const target = orderCustomerTransferTarget.parse(req.body);
+      const preview = await canonicalOrderOperations.previewCustomerTransfer({ ...actor, ...target, orderId: req.params.id });
+      return res.json({ success: true, data: preview });
+    } catch (error) {
+      if (error instanceof BillingOwnershipReviewError || error instanceof z.ZodError || (error as { statusCode?: number })?.statusCode === 401) return failure(res, error);
+      console.error('[Order customer transfer] Preview failed', (error as { code?: string })?.code);
+      return res.status(500).json({ message: 'Could not review the Order transfer. Try again.' });
+    }
+  });
+  app.post('/api/orders/:id/customer-transfer', ...auth, async (req: any, res) => {
+    try {
+      const actor = context(req);
+      const confirmation = orderCustomerTransferConfirmation.parse(req.body);
+      const result = await canonicalOrderOperations.transferCustomer({ ...actor, ...confirmation, orderId: req.params.id });
+      return res.json({ success: true, data: result });
+    } catch (error) {
+      if (error instanceof BillingOwnershipReviewError || error instanceof z.ZodError || (error as { statusCode?: number })?.statusCode === 401) return failure(res, error);
+      console.error('[Order customer transfer] Transfer transaction failed', (error as { code?: string })?.code);
+      return res.status(500).json({ message: 'Could not confirm the Order transfer. Retry the same request to verify the outcome.' });
+    }
+  });
 
   app.post('/api/orders/:id/billing-ownership-override', ...auth, async (req: any, res) => {
     try {
@@ -36,10 +62,11 @@ export function registerBillingOwnershipRoutes(app: Express, middleware: { isAut
     app.get(`/api/${resource}/:id/billing-ownership-review`, ...auth, async (req: any, res) => {
       try {
         const actor = context(req);
-        const [invoice] = await db.select({ id: invoices.id }).from(invoices).where(and(eq(invoices.organizationId, actor.organizationId),
-          resource === 'orders' ? and(eq(invoices.orderId, req.params.id), ne(invoices.status, 'void')) : eq(invoices.id, req.params.id))).limit(1);
-        if (!invoice && resource === 'invoices') return res.status(404).json({ message: 'Invoice not found.' });
-        const hold = invoice ? await getBillingOwnershipReview(actor.organizationId, invoice.id) : null;
+        const linked = await db.select({ id: invoices.id }).from(invoices).where(and(eq(invoices.organizationId, actor.organizationId),
+          resource === 'orders' ? and(eq(invoices.orderId, req.params.id), ne(invoices.status, 'void')) : eq(invoices.id, req.params.id)));
+        if (!linked.length && resource === 'invoices') return res.status(404).json({ message: 'Invoice not found.' });
+        const holds = await Promise.all(linked.map(invoice => getBillingOwnershipReview(actor.organizationId, invoice.id)));
+        const hold = holds.find(Boolean) ?? null;
         return res.json({ hold });
       } catch (error) { return failure(res, error); }
     });

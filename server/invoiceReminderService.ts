@@ -72,6 +72,7 @@ export interface ReminderPreviewResult {
 export interface CandidateInvoice {
   id: string;
   invoiceNumber: number;
+  invoiceVersion: number;
   status: string;
   dueDate: Date | null;
   totalCents: number;
@@ -235,6 +236,7 @@ export async function getCandidateInvoicesForReminderRun(
     .select({
       id: invoices.id,
       invoiceNumber: invoices.invoiceNumber,
+      invoiceVersion: invoices.invoiceVersion,
       status: invoices.status,
       dueDate: invoices.dueDate,
       totalCents: invoices.totalCents,

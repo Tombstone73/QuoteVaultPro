@@ -1448,6 +1448,7 @@ export class PickupRepo {
         .select()
         .from(pickupTickets)
         .where(and(eq(pickupTickets.id, ticketId), eq(pickupTickets.organizationId, orgId)))
+        .for('update')
         .limit(1);
 
       if (!ticket) return { ok: false as const, code: 'NOT_FOUND', message: 'Pickup ticket not found' };

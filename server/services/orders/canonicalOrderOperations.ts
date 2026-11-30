@@ -13,6 +13,7 @@ import { OrdersRepository } from "../../storage/orders.repo";
 import { resolveOrderCustomerContactIds } from "../orderCustomerResolutionService";
 import { orderChangesRequireOrderBackedInvoiceSynchronization } from "./orderHeaderUpdatePolicy";
 import { getInvoiceBillingOwnerTransitionBlocker } from "./invoiceBillingOwnerTransition";
+import { previewOrderCustomerTransfer, transferOrderCustomer } from "./orderCustomerTransfer";
 
 type CreateOrderPayload = Parameters<typeof storage.createOrder>[1];
 type UpdateOrderPayload = Parameters<typeof storage.updateOrder>[2];
@@ -26,6 +27,9 @@ export class CanonicalOrderOperationError extends Error {
 
 /** Shared boundary for Order header/create/conversion writes. */
 class CanonicalOrderOperations {
+  previewCustomerTransfer = previewOrderCustomerTransfer;
+  transferCustomer = transferOrderCustomer;
+
   async normalizeOwnerIdentity(input: { organizationId: string; customerId?: string | null; contactId?: string | null; preserveExplicitCustomerClear?: boolean }) { return resolveOrderCustomerContactIds(input); }
 
   /** Checkout composes canonical Order/Invoice creation with artwork and cart state in one transaction. */

@@ -1,7 +1,7 @@
 import { getInvoiceEmailDeliveryFailureKind } from "./invoiceEmailDeliveryFailure";
 import { randomUUID } from "node:crypto";
 import { and, desc, eq, sql } from "drizzle-orm";
-import { auditLogs } from "@shared/schema";
+import { auditLogs, lineItemProofVersions, orders } from "@shared/schema";
 import { db } from "../db";
 import { emailService } from "../emailService";
 
@@ -9,6 +9,11 @@ export type ProofDelivery = { status: "pending" | "accepted" | "failed" | "unkno
 
 /** Called inside the proof workflow transaction, before tokens or recipients change. */
 export async function claimProofEmailDelivery(tx: any, input: { organizationId: string; proofVersionId: string; actorUserId: string; requestId?: string }) {
+  // Serialize the durable provider claim with customer transfers and proof-link revocation.
+  await tx.execute(sql`select ${orders.id} from ${orders} join ${lineItemProofVersions}
+    on ${lineItemProofVersions.orderId} = ${orders.id} and ${lineItemProofVersions.organizationId} = ${orders.organizationId}
+    where ${orders.organizationId} = ${input.organizationId} and ${lineItemProofVersions.id} = ${input.proofVersionId}
+    for update of ${orders}`);
   await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${input.organizationId}), hashtext(${`proof-email:${input.proofVersionId}`}))`);
   const attempts = await tx.select().from(auditLogs).where(and(
     eq(auditLogs.organizationId, input.organizationId), eq(auditLogs.entityType, "proof_email_delivery"),
