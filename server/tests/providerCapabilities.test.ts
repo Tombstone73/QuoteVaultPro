@@ -2,6 +2,13 @@ import { describe, expect, test } from "@jest/globals";
 import { resolveAiProviderCapabilities } from "../services/ai/providers/providerCapabilities";
 const config = (model: string, endpoint = "https://api.deepseek.com/chat/completions") => ({ provider: "openai_compatible" as const, model, endpoint });
 describe("validated provider capability descriptors", () => {
+  test.each([
+    ["openai", "gpt-4o-audio-preview", "https://api.openai.com/v1"],
+    ["openai", "gpt-4o-mini", "https://unverified.example/v1"],
+    ["openai_compatible", "gpt-4o-mini", "https://api.openai.com/v1"],
+  ])("does not opt unverified Chat identities into native tools", (provider, model, endpoint) => {
+    expect(resolveAiProviderCapabilities({ provider, model, endpoint }).functionTools).toBe(false);
+  });
   test.each(["deepseek-flash", "deepseek-v4-flash-vision-exp"])("shares validated Flash vision mechanics for %s", model => {
     expect(resolveAiProviderCapabilities(config(model))).toMatchObject({ descriptor: "deepseek.flash.vision", vision: true, functionTools: true, responsesApi: true, nativeWebSearch: false, reasoning: "deepseek_toggle" });
   });

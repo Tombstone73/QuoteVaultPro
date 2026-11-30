@@ -16,7 +16,7 @@ import {
   type AnalyticsGrouping,
   type AnalyticsRankingMetric,
 } from "../../storage/assistantAnalyticsReporting.repo";
-import type { AssistantToolAdapters, AssistantTrustedToolContext } from "./toolRegistry";
+import type { AssistantToolAdapter, AssistantToolAdapters, AssistantTrustedToolContext } from "./toolRegistry";
 
 type ResolveInput = z.infer<typeof analyticsResolveCustomerInputSchema>;
 type CustomerProductSalesInput = z.infer<typeof analyticsCustomerProductSalesInputSchema>;
@@ -139,30 +139,6 @@ export function createAssistantAnalyticsReportingToolAdapters(
     ("getOrganizationTimezone" in repository ? await repository.getOrganizationTimezone(organizationId) : null) ?? deps.timezone,
   );
 
-  const resolve = async (rawInput: unknown, context: AssistantTrustedToolContext) => {
-    const input = analyticsResolveCustomerInputSchema.parse(rawInput) as ResolveInput;
-    const capturedAt = now().toISOString();
-    const resolution = await repository.resolveCustomer(context.scope.organizationId, input.query);
-    if (resolution.confidence === "none") return { status: "not_found" as const, data: null, warning: alternativesWarning(input.query, []) };
-    const data = analyticsResolveCustomerResultSchema.parse({
-      customer: resolution.customer ? {
-        ...resolvedCustomerData(resolution.customer),
-      } : null,
-      alternatives: resolution.alternatives.map(resolvedCustomerData),
-      confidence: resolution.confidence,
-    });
-    const sourceLinks = [
-      ...(resolution.customer ? [customerSource(resolution.customer, capturedAt)] : []),
-      ...resolution.alternatives.map((customer) => customerSource(customer, capturedAt)),
-    ].slice(0, 10);
-    return {
-      status: resolution.confidence === "exact" ? "succeeded" as const : "partial" as const,
-      data,
-      provenance: { sourceLinks, freshness: { capturedAt } },
-      ...(resolution.confidence === "ambiguous" ? { warning: alternativesWarning(input.query, resolution.alternatives) } : {}),
-    };
-  };
-
   const customerProductSales = async (rawInput: unknown, context: AssistantTrustedToolContext) => {
     const input = analyticsCustomerProductSalesInputSchema.parse(rawInput) as CustomerProductSalesInput;
     const customerQuery = input.customer.id ?? input.customer.name!;
@@ -284,12 +260,41 @@ export function createAssistantAnalyticsReportingToolAdapters(
         return { status: "succeeded", data, provenance: { sourceLinks: [customerSource(customer, capturedAt), { label: "Accounts Receivable", href: "/reports/accounts-receivable", capturedAt }], freshness: { capturedAt } } };
       },
     },
-    "analytics.resolve_customer": { execute: resolve },
+    "analytics.resolve_customer": createAssistantCustomerResolutionTool({ repository, now }),
     "analytics.customer_product_sales": { execute: customerProductSales },
     // The allowlist entry is owned by the central registry; this adapter cannot
     // become callable until it is registered with the same finance-read policy.
     "analytics.customer_uninvoiced_orders": { execute: customerUninvoicedOrders },
   } as AssistantToolAdapters;
+}
+
+export function createAssistantCustomerResolutionTool(deps: {
+  repository?: Pick<AssistantAnalyticsReportingRepository, "resolveCustomer">;
+  now?: () => Date;
+} = {}): AssistantToolAdapter<ResolveInput> {
+  const repository = deps.repository ?? new AssistantAnalyticsReportingRepository();
+  const now = deps.now ?? (() => new Date());
+  return { async execute(rawInput, context) {
+    const input = analyticsResolveCustomerInputSchema.parse(rawInput);
+    const capturedAt = now().toISOString();
+    const resolution = await repository.resolveCustomer(context.scope.organizationId, input.query);
+    if (resolution.confidence === "none") return { status: "not_found", data: null, warning: alternativesWarning(input.query, []) };
+    const data = analyticsResolveCustomerResultSchema.parse({
+      customer: resolution.customer ? resolvedCustomerData(resolution.customer) : null,
+      alternatives: resolution.alternatives.map(resolvedCustomerData),
+      confidence: resolution.confidence,
+    });
+    const sourceLinks = [
+      ...(resolution.customer ? [customerSource(resolution.customer, capturedAt)] : []),
+      ...resolution.alternatives.map((customer) => customerSource(customer, capturedAt)),
+    ].slice(0, 10);
+    return {
+      status: resolution.confidence === "exact" ? "succeeded" : "partial",
+      data,
+      provenance: { sourceLinks, freshness: { capturedAt } },
+      ...(resolution.confidence === "ambiguous" ? { warning: alternativesWarning(input.query, resolution.alternatives) } : {}),
+    };
+  } };
 }
 
 export { resolveExactCustomer };

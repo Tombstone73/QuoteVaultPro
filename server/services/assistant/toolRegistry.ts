@@ -1,4 +1,6 @@
 import { z, type ZodTypeAny } from "zod";
+import { customerResolutionReadDescriptor, investigationGetReadDescriptor, orderSearchReadDescriptor } from "./readToolDescriptors";
+import type { AssistantReadSemantics } from "./readToolDescriptor";
 import { currentReadinessInput, currentReadinessResult } from "./currentOrderReadinessTool";
 import {
   assistantCurrentOrderStatusInputSchema,
@@ -15,8 +17,6 @@ import {
   assistantGlobalSearchResultSchema,
   investigationSearchInputSchema,
   investigationSearchResultSchema,
-  investigationGetInputSchema,
-  investigationGetResultSchema,
   investigationRelatedInputSchema,
   investigationRelatedResultSchema,
   investigationHistoryInputSchema,
@@ -33,8 +33,6 @@ import {
   assistantOrderDueSummaryResultSchema,
   assistantCompletedJobReportInputSchema,
   assistantCompletedJobReportResultSchema,
-  analyticsResolveCustomerInputSchema,
-  analyticsResolveCustomerResultSchema,
   analyticsCustomerProductSalesInputSchema,
   analyticsCustomerProductSalesResultSchema,
   analyticsCustomerUninvoicedOrdersInputSchema,
@@ -45,8 +43,6 @@ import {
   assistantInvoiceFilterTotalResultSchema,
   assistantOrderSummaryInputSchema,
   assistantOrderSummaryResultSchema,
-  assistantOrderSearchInputSchema,
-  assistantOrderSearchResultSchema,
   assistantProductSummaryInputSchema,
   assistantProductSummaryResultSchema,
   assistantProductPricingInputSchema,
@@ -104,6 +100,7 @@ export interface AssistantToolDefinition<TInput = unknown> {
   sourceLinkBehavior: AssistantToolSourceLinkBehavior;
   auditCategory: string;
   modelSummarizationAllowed: boolean;
+  readSemantics?: AssistantReadSemantics;
   adapter?: AssistantToolAdapter<TInput>;
 }
 
@@ -131,12 +128,7 @@ const toolMetadata = {
     providerInputSchema: { type: "object", additionalProperties: false, required: ["query"], properties: { query: { type: "string", minLength: 1, maxLength: 160 }, resourceTypes: { type: "array", items: { enum: ["order", "customer", "contact", "quote", "order_line", "artwork", "production_job", "fulfillment", "pickup_activity", "shipment", "invoice"] }, minItems: 1, maxItems: 6 }, limit: { type: "integer", minimum: 1, maximum: 20 } } },
     resultSchema: investigationSearchResultSchema, maxResults: 20, timeoutMs: 5_000, dataClassification: "internal", sourceLinkBehavior: "optional", auditCategory: "assistant_investigation_search", modelSummarizationAllowed: true,
   },
-  "investigation.get": {
-    description: "Return one compact current snapshot for a resolved tenant-scoped investigation resource. For production jobs use resource {type:'production_job',id}; the snapshot includes the owning order, linked line, station, step and persisted status. An Order summary is not proof that related resources lack a fact; follow investigation.related for jobs, fulfillment quantities or pickup activity before drawing an absence conclusion.",
-    requiredPermission: "internal_staff", requiredContext: ["trusted_actor"] as const, inputSchema: investigationGetInputSchema,
-    providerInputSchema: { type: "object", additionalProperties: false, required: ["resource"], properties: { resource: { type: "object", additionalProperties: false, required: ["type", "id"], properties: { type: { enum: ["order", "customer", "contact", "quote", "order_line", "artwork", "production_job", "fulfillment", "pickup_activity", "shipment", "invoice"] }, id: { type: "string" } } } } },
-    resultSchema: investigationGetResultSchema, maxResults: 1, timeoutMs: 5_000, dataClassification: "internal", sourceLinkBehavior: "required", auditCategory: "assistant_investigation_get", modelSummarizationAllowed: true,
-  },
+  "investigation.get": investigationGetReadDescriptor,
   "investigation.related": {
     description: "Traverse tenant-scoped relationships from resource {type,id}. For orders to production jobs use type order and relationships ['has_production_job']; for jobs to orders use type production_job with that same relationship. Job state comes from investigation.get, not relationship membership. Also follows lines, customers, fulfillment workspaces and pickup activity. Depth <=2, limit <=20, cycles suppressed; bounded edges with no pagination are not an exhaustive or unfinished-job list, even when truncated is false.",
     requiredPermission: "internal_staff", requiredContext: ["trusted_actor"] as const, inputSchema: investigationRelatedInputSchema,
@@ -221,14 +213,7 @@ const toolMetadata = {
     resultSchema: currentReadinessResult, maxResults: 1, timeoutMs: 5_000,
     dataClassification: "internal", sourceLinkBehavior: "required", auditCategory: "assistant_order_readiness", modelSummarizationAllowed: true,
   },
-  "orders.search": {
-    description: "Search, filter, sort and page the current tenant's Orders using the native Orders UI query. Filters apply before ranking/paging; inspect totalMatchingOrders and pagination before claiming completeness. status and status sort use the legacy Order status, not the displayed pill; use resolved statusPillId/statusPillIds for pill filtering (empty IDs matches none). state uses native list buckets (open/production_complete/closed/canceled), not active production-job qualification. due uses the native active-Order dueDate calendar filter in the organization's timezone; due_date_asc ranks oldest Order dueDate first, not production-job deadlines. Do not interpret free-text query as workflow filtering. Use existing production reads for active jobs and orders.get_summary for one exact Order.",
-    requiredPermission: "internal_staff", requiredContext: ["trusted_actor"] as const,
-    inputSchema: assistantOrderSearchInputSchema,
-    providerInputSchema: { type: "object", additionalProperties: false, properties: { query: { type: "string", minLength: 1, maxLength: 160 }, status: { type: "string", minLength: 1, maxLength: 80 }, state: { enum: ["open", "production_complete", "closed", "canceled"] }, statusPillId: { type: "string" }, statusPillIds: { type: "array", items: { type: "string" } }, priority: { type: "string", minLength: 1, maxLength: 80 }, customerId: { type: "string" }, createdAtRange: { type: "object", additionalProperties: false, required: ["start", "end"], properties: { start: { type: "string", format: "date-time" }, end: { type: "string", format: "date-time" } } }, due: { enum: ["today", "tomorrow", "overdue"] }, sort: { enum: ["newest", "order_number_asc", "order_number_desc", "customer_asc", "customer_desc", "total_asc", "total_desc", "due_date_asc", "due_date_desc", "status_asc", "status_desc", "priority_asc", "priority_desc"] }, page: { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER }, limit: { type: "integer", minimum: 1, maximum: 20 } } },
-    resultSchema: assistantOrderSearchResultSchema, maxResults: 20, timeoutMs: 5_000,
-    dataClassification: "internal", sourceLinkBehavior: "optional", auditCategory: "assistant_order_search", modelSummarizationAllowed: true,
-  },
+  "orders.search": orderSearchReadDescriptor,
   "products.get_summary": {
     description: "Return a reduced catalog, pricing-engine sheet-layout configuration, and production-routing summary for one product. This is not a calculated customer price. Product-level Allow Rotation / Mixed Sheet Layout is distinct from customer-selectable PBV2 options.",
     requiredPermission: "catalog_read",
@@ -352,19 +337,7 @@ const toolMetadata = {
     auditCategory: "assistant_completed_job_report",
     modelSummarizationAllowed: true,
   },
-  "analytics.resolve_customer": {
-    description: "Resolve a bounded tenant-scoped customer reference for analytical reporting.",
-    requiredPermission: "finance_read",
-    requiredContext: ["trusted_actor"] as const,
-    inputSchema: analyticsResolveCustomerInputSchema,
-    resultSchema: analyticsResolveCustomerResultSchema,
-    maxResults: 10,
-    timeoutMs: 3_000,
-    dataClassification: "restricted_finance",
-    sourceLinkBehavior: "required",
-    auditCategory: "assistant_analytics_customer_resolution",
-    modelSummarizationAllowed: true,
-  },
+  "analytics.resolve_customer": customerResolutionReadDescriptor,
   "analytics.customer_product_sales": {
     description: "Aggregate bounded posted invoice-line sales for one resolved customer and date range.",
     requiredPermission: "finance_read",

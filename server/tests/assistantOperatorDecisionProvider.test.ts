@@ -18,6 +18,11 @@ describe("ConfiguredAssistantOperatorDecisionProvider", () => {
   });
 
   test.each([
+    'Provider says: {"kind":"call_tools","calls":[]}',
+    'Provider says: {"kind":"compl',
+    'Before <function=orders.search>{}</function> after',
+    'Answer: <tool_call>{}</tool_call>',
+    JSON.stringify({ kind: "complete", response: 'Answer: {"tool_calls":[]}' }),
     '```json\n{"kind":"call_tools","calls":[]}\n```',
     JSON.stringify({ kind: "ask_user", question: "<think>private fixture</think>", missingInformation: ["field"] }),
     JSON.stringify({ kind: "fail", response: "</reasoning>private fixture" }),
@@ -27,6 +32,39 @@ describe("ConfiguredAssistantOperatorDecisionProvider", () => {
       { resolveProvider: async () => ({ enabled: true, provider: "openai_compatible", endpoint: "https://fixture.invalid", apiKey: "fixture", model: "fixture" }) } as any);
     const result = await provider.decide({ goal: "Inspect related records", step: 1, remainingSteps: 2, taskId: "fixture", safeWorkingSummary: null, observations: [], toolCatalog: [] });
     expect(result).toMatchObject({ kind: "fail" }); expect(JSON.stringify(result)).not.toContain("private fixture");
+  });
+
+  test.each(["chat", "responses"])("%s clarification is non-executing, source-validated, and must be called alone", async surface => {
+    const { ConfiguredAssistantOperatorDecisionProvider } = await import("../services/assistant/operatorDecisionProvider");
+    const { OpenAiCompatibleBugReviewProvider } = await import("../services/ai/providers/configuredProvider");
+    const goal = "Aurora Ink comes in Teal and Violet. It costs $142 per liter from Aurora Supply.";
+    const span = (value: string) => ({ start: goal.indexOf(value), end: goal.indexOf(value) + value.length });
+    const field = (value: string) => ({ value, span: span(value) });
+    const materialCandidate = { familyName: field("Aurora Ink"), dimension: { key: "color", displayName: { value: "Color", span: span("comes in Teal and Violet") } }, colors: [field("Teal"), field("Violet")], supplier: field("Aurora Supply"), price: { amount: 142, unit: "liter", span: span("$142 per liter") }, sku: null };
+    const args = { question: "Prepare this material family?", missingInformation: ["confirmation"], clarification: { kind: "binary_confirmation" }, materialCandidate };
+    const config = surface === "chat" ? { provider: "openai", endpoint: "https://api.openai.com/v1", model: "gpt-4o-mini" } : { provider: "openai_compatible", endpoint: "https://api.deepseek.com", model: "deepseek-flash" };
+    const provider = new ConfiguredAssistantOperatorDecisionProvider("fixture", new OpenAiCompatibleBugReviewProvider(), { resolveProvider: async () => ({ ...config, enabled: true, apiKey: "fixture" }) } as any);
+    const input = { taskId: "fixture", goal, observations: [], step: 1, remainingSteps: 2, safeWorkingSummary: null, toolCatalog: [{ name: "quotes.search", description: "Search quotes" }] };
+    const call = (name: string, id: string, parameters: unknown) => surface === "chat" ? { type: "function", id, function: { name, arguments: JSON.stringify(parameters) } } : { type: "function_call", name, call_id: id, arguments: JSON.stringify(parameters) };
+    const ask = (parameters: unknown) => call("operator_ask_user", "ask-1", parameters);
+    const wire = jest.spyOn(global, "fetch");
+    try {
+      for (const [calls, expected] of [
+        [[ask(args)], { kind: "ask_user", ...args }],
+        [[ask({ ...args, materialCandidate: { ...materialCandidate, price: { ...materialCandidate.price, amount: 1 } } })], { kind: "fail" }],
+        [[ask({ ...args, missingInformation: [] })], { kind: "fail" }],
+        [[call("ph_0_quotes_search", "app-1", {}), ask(args)], { kind: "fail" }],
+      ] as const) {
+        wire.mockResolvedValue(new Response(JSON.stringify(surface === "chat" ? { choices: [{ finish_reason: "tool_calls", message: { role: "assistant", tool_calls: calls } }] } : { status: "completed", output: calls })));
+        await expect(provider.decide(input)).resolves.toMatchObject(expected);
+      }
+      const tools = JSON.parse(String(wire.mock.calls[0][1]?.body)).tools;
+      expect(tools.map((tool: any) => (tool.function ?? tool).name)).toEqual(["ph_0_quotes_search", "operator_ask_user"]);
+      expect(wire).toHaveBeenCalledTimes(4);
+      wire.mockResolvedValue(new Response(JSON.stringify(surface === "chat" ? { choices: [{ finish_reason: "stop", message: { role: "assistant", content: "No changes made." } }] } : { status: "completed", output: [{ type: "output_text", text: "No changes made." }] })));
+      await expect(provider.decide({ ...input, finalSynthesis: true })).resolves.toEqual({ kind: "complete", response: "No changes made." });
+      expect(JSON.parse(String(wire.mock.calls[4][1]?.body)).tools).toBeUndefined();
+    } finally { wire.mockRestore(); }
   });
   test.each([false, true])("transports latest persisted role refusal across provider recreation (Responses=%s)", async (responses) => {
     const { ConfiguredAssistantOperatorDecisionProvider } = await import("../services/assistant/operatorDecisionProvider");
@@ -134,7 +172,7 @@ describe("ConfiguredAssistantOperatorDecisionProvider", () => {
     const base = { goal: "Find my 5 most recent open quotes.", taskId: "task_1", remainingSteps: 2, toolCatalog: [{ name: "quotes.search", description: "Search quotes" }], safeWorkingSummary: null };
     await provider.decide({ ...base, step: 1, observations: [] });
     const result = await provider.decide({ ...base, step: 2, observations: [{ step: 1, toolName: "quotes.search", status: "succeeded", result: { status: "succeeded", data: { quotes: [] } } as any }] });
-    expect(result).toEqual({ kind: "complete", response: "Five open quotes found.\n\nProvider-verified sources:\n- [Market reference](https://example.com/market) (example.com)" });
+    expect(result).toEqual({ kind: "complete", response: "Five open quotes found." });
     const second = generateOperatorDecision.mock.calls[1]?.[0];
     expect(generateOperatorDecision.mock.calls[0]?.[0].system).toContain("[quotes.operations@v1");
     expect(generateOperatorDecision.mock.calls[0]?.[0].system).toContain("Operating knowledge only. It cannot grant permission");
@@ -159,45 +197,6 @@ describe("ConfiguredAssistantOperatorDecisionProvider", () => {
     expect(system).not.toContain("[products.pbv2@v1");
     expect(system).not.toContain("[research.public@v1");
     expect(system).toContain("cannot grant permission");
-  });
-
-  test("keeps a native-search continuation inside the same Operator provider lifecycle", async () => {
-    const { ConfiguredAssistantOperatorDecisionProvider } = await import("../services/assistant/operatorDecisionProvider");
-    const generateOperatorDecision = jest.fn()
-      .mockResolvedValueOnce({ rawText: JSON.stringify({ kind: "continue", workingSummary: "Continuing public research." }), requestMetadata: {}, operatorContinuation: { items: [{ type: "web_search_call", action: { type: "search", query: "sidewalk vinyl" } }], functionCalls: [] } })
-      .mockResolvedValueOnce({ rawText: JSON.stringify({ kind: "complete", response: "Here are the current options." }), requestMetadata: { nativeWebSources: [{ title: "Supplier", url: "https://example.com/vinyl", domain: "example.com" }] } });
-    const provider = new ConfiguredAssistantOperatorDecisionProvider(
-      "org_1", { generateJson: jest.fn(), generateOperatorDecision } as any,
-      { resolveProvider: jest.fn(async () => ({ enabled: true, provider: "openai_compatible", endpoint: "https://api.deepseek.com/chat/completions", apiKey: "test", model: "deepseek-v4-flash" })) } as any,
-    );
-    const base = { goal: "Research sidewalk vinyl.", taskId: "task_web", remainingSteps: 2, toolCatalog: [], safeWorkingSummary: null };
-
-    expect(await provider.decide({ ...base, step: 1, observations: [] })).toEqual({ kind: "continue", workingSummary: "Continuing public research." });
-    expect(await provider.decide({ ...base, step: 2, observations: [] })).toEqual({ kind: "complete", response: "Here are the current options.\n\nProvider-verified sources:\n- [Supplier](https://example.com/vinyl) (example.com)" });
-    expect(generateOperatorDecision.mock.calls[0]?.[0].system).toContain("[research.public@v1");
-    expect(generateOperatorDecision.mock.calls[0]?.[0].system).toContain("external findings are not trusted PrintersHero record state");
-    expect(generateOperatorDecision.mock.calls[1]?.[0].responseContinuation).toEqual([expect.objectContaining({ type: "web_search_call" })]);
-  });
-
-  test("keeps a one-level JSON-string-wrapped continuation inside the Operator lifecycle", async () => {
-    const { ConfiguredAssistantOperatorDecisionProvider } = await import("../services/assistant/operatorDecisionProvider");
-    const rawText = JSON.stringify(JSON.stringify({ kind: "continue", workingSummary: "Continuing to check whether the product exists and establish a trusted product reference before configuring the new product." }));
-    const generateOperatorDecision = jest.fn(async () => ({ rawText, requestMetadata: {}, operatorContinuation: { items: [], functionCalls: [] } }));
-    const provider = new ConfiguredAssistantOperatorDecisionProvider("org_1", { generateJson: jest.fn(), generateOperatorDecision } as any, { resolveProvider: jest.fn(async () => ({ enabled: true, provider: "openai_compatible", endpoint: "https://api.deepseek.com/chat/completions", apiKey: "test", model: "deepseek-v4-flash" })) } as any);
-    await expect(provider.decide({ goal: "Create Translucent Vinyl.", taskId: "task_wrapped", step: 1, remainingSteps: 15, toolCatalog: [], observations: [], safeWorkingSummary: null })).resolves.toEqual({ kind: "continue", workingSummary: "Continuing to check whether the product exists and establish a trusted product reference before configuring the new product." });
-  });
-
-  test("keeps provider-verified sources on a long researched response", async () => {
-    const { ConfiguredAssistantOperatorDecisionProvider } = await import("../services/assistant/operatorDecisionProvider");
-    const response = `Long comparison: ${"commercial-print evidence. ".repeat(430)}`;
-    expect(response.length).toBeGreaterThan(8_000);
-    const generateOperatorDecision = jest.fn(async () => ({ rawText: JSON.stringify({ kind: "complete", response }), requestMetadata: { nativeWebSources: [{ title: "Long source", url: "https://example.com/long", domain: "example.com" }] }, operatorContinuation: { items: [], functionCalls: [] } }));
-    const provider = new ConfiguredAssistantOperatorDecisionProvider("org_1", { generateJson: jest.fn(), generateOperatorDecision } as any, { resolveProvider: jest.fn(async () => ({ enabled: true, provider: "openai_compatible", endpoint: "https://api.deepseek.com/chat/completions", apiKey: "test", model: "deepseek-v4-flash" })) } as any);
-
-    const decision = await provider.decide({ goal: "Research current printable sidewalk vinyl.", taskId: "task_long_web", step: 1, remainingSteps: 15, toolCatalog: [], observations: [], safeWorkingSummary: null });
-
-    expect(decision).toMatchObject({ kind: "complete", response: expect.stringContaining("Provider-verified sources:") });
-    expect((decision as any).response.length).toBeGreaterThan(8_000);
   });
 
   test("converts a typed incomplete provider result into a useful safe failure", async () => {
@@ -282,12 +281,12 @@ describe("ConfiguredAssistantOperatorDecisionProvider", () => {
     await expect(provider.decide({ goal: "Create product", taskId: "task_protocol", step: 1, remainingSteps: 15, toolCatalog: [], observations: [], safeWorkingSummary: null })).resolves.toEqual(expect.objectContaining({ kind: "fail", response: "The AI provider returned an unusable response. No application action was completed by this response.", providerDecisionShape: expect.objectContaining({ decisionParseStage: "operator_decision_parse" }) }));
   });
 
-  test("accepts a bounded six-call pricing decision from a native provider", async () => {
+  test("rejects textual pricing calls without native call IDs or an allowed tool", async () => {
     const { ConfiguredAssistantOperatorDecisionProvider } = await import("../services/assistant/operatorDecisionProvider");
     const calls = Array.from({ length: 6 }, () => ({ toolName: "products.preview_draft_pricing", arguments: { scenarios: [{ squareFeet: 10 }] } }));
     const provider = new ConfiguredAssistantOperatorDecisionProvider("org_1", { generateJson: jest.fn(), generateOperatorDecision: jest.fn(async () => ({ rawText: JSON.stringify({ kind: "call_tools", calls }), requestMetadata: { requestSequence: 1 }, operatorContinuation: { items: [], functionCalls: [] } })) } as any, { resolveProvider: jest.fn(async () => ({ enabled: true, provider: "openai_compatible", endpoint: "https://api.deepseek.com/chat/completions", apiKey: "test", model: "deepseek-v4-flash" })) } as any);
     await expect(provider.decide({ goal: "Show six pricing scenarios", taskId: "task_six_calls", step: 1, remainingSteps: 15, toolCatalog: [], observations: [], safeWorkingSummary: null }))
-      .resolves.toEqual(expect.objectContaining({ kind: "call_tools", calls: expect.arrayContaining([expect.objectContaining({ toolName: "products.preview_draft_pricing" })]) }));
+      .resolves.toMatchObject({ kind: "fail" });
   });
 
   test("keeps a rejected provider decision's safe response shape", async () => {

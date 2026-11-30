@@ -52,6 +52,7 @@ import {
 import { quoteDraftIntakeService } from "./quoteDraftIntakeService";
 import { createQuoteApplicationTools, createQuoteEditorApplicationTools } from "./quoteApplicationTools";
 import { describeCurrentReadiness } from "./currentOrderReadinessTool";
+import { recordOperatorCompletion } from "./operatorTurnMetrics";
 import { createPhysicalReadinessTool } from "./physicalReadinessTool";
 import { createProductionCompletionTool } from "./productionCompletionTool";
 import { orderIntakeService } from "./orderIntakeService";
@@ -1350,6 +1351,7 @@ export class AssistantService {
         missingInformation: staffRoleDiscussion ? [] : task.missingInformation,
       } },
     });
+    recordOperatorCompletion(run.status === "completed");
     input.signal?.throwIfAborted();
     const productObservation = [...run.observations].reverse().find((item) => (item.toolName === "products.begin_draft" || item.toolName === "products.apply_operations" || item.toolName === "products.apply_existing_operations" || item.toolName === "application.prepare_change" && (item.result?.data as { taskDomain?: unknown } | undefined)?.taskDomain === "products") && item.result?.data && typeof item.result.data === "object") as AssistantOperatorObservation | undefined;
     const productData = productObservation?.result?.data as { response?: unknown; proposalId?: unknown; taskDomain?: unknown } | undefined;

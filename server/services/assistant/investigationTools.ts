@@ -12,7 +12,8 @@ import {
   type AssistantToolResultEnvelope,
 } from "@shared/assistantContracts";
 import { InvestigationAccessError, InvestigationService } from "../investigation/investigationService";
-import type { AssistantToolAdapters } from "./toolRegistry";
+import type { AssistantToolAdapter, AssistantToolAdapters } from "./toolRegistry";
+import type { z } from "zod";
 
 const entityTypes = new Set(["customer", "contact", "order", "order_line", "production_job", "fulfillment", "pickup_activity", "shipment", "quote", "product", "invoice"]);
 const source = (resource: InvestigationResourceReference, capturedAt: string): AssistantSourceLink => ({
@@ -42,12 +43,7 @@ export function createAssistantInvestigationToolAdapters(service = new Investiga
       return { ...envelope(data.matches.length >= input.limit ? "partial" : result.status, data, data.matches.map((match) => match.resource)),
         warning: "Bounded identity matches, not an exhaustive or status-qualified population. No pagination; one returned match does not establish global uniqueness." };
     } },
-    "investigation.get": { async execute(rawInput, context) {
-      const input = investigationGetInputSchema.parse(rawInput); const result = await service.get(scope(context), input.resource);
-      if (result.status === "not_found") return envelope(result.status, null, []);
-      const data = investigationGetResultSchema.parse(result.data);
-      return envelope(result.status, data, [data.snapshot.resource]);
-    } },
+    "investigation.get": createAssistantInvestigationGetTool(service),
     "investigation.related": { async execute(rawInput, context) {
       const input = investigationRelatedInputSchema.parse(rawInput); const result = await service.related(scope(context), input);
       if (result.status === "not_found") return envelope(result.status, null, []);
@@ -62,6 +58,25 @@ export function createAssistantInvestigationToolAdapters(service = new Investiga
       return envelope(result.status, data, [data.resource, ...data.events.map((event) => event.resource)]);
     } },
   };
+}
+
+export function createAssistantInvestigationGetTool(service: Pick<InvestigationService, "get"> = new InvestigationService()): AssistantToolAdapter<z.output<typeof investigationGetInputSchema>> {
+  return { async execute(rawInput, context) {
+    const input = investigationGetInputSchema.parse(rawInput);
+    const result = await service.get({ organizationId: context.scope.organizationId, permissions: context.permissions }, input.resource);
+    if (result.status === "not_found") return envelope(result.status, null, []);
+    const data = investigationGetResultSchema.parse(result.data);
+    if (data.snapshot.type === "fulfillment" && (data.snapshot.shipments.length >= 20 || data.snapshot.pickupActivities.length >= 20)) {
+      // The native snapshot slices both reference lists to 20 without exposing
+      // their full counts. Hitting the cap is potentially incomplete evidence,
+      // not proof of truncation or a basis for inventing matching totals.
+      return {
+        ...envelope("partial", data, [data.snapshot.resource]),
+        warning: "Fulfillment shipment or pickup activity references reached the native cap of 20. These lists may be incomplete; total matching record counts are not established and no pagination is available.",
+      };
+    }
+    return envelope(result.status, data, [data.snapshot.resource]);
+  } };
 }
 
 export { InvestigationAccessError };

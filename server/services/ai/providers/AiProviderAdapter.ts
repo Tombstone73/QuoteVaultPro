@@ -40,7 +40,9 @@ export interface AiProviderResponse {
   provider: string;
   model: string;
   requestMetadata: Record<string, unknown>;
-  /** Ephemeral Responses continuation for a single live Operator runtime.
+  /** Set only after decoding a native, non-executable clarification call. */
+  operatorClarification?: true;
+  /** Ephemeral protocol-native continuation for a single live Operator runtime.
    * Never persist, log, or return this field to a client. */
   operatorContinuation?: {
     items: unknown[];
@@ -49,10 +51,12 @@ export interface AiProviderResponse {
 }
 
 export interface AiProviderOperatorRequest extends AiProviderRequest {
+  /** Original goal for source-span validation. Omitted for final synthesis. */
+  clarificationSource?: string;
   toolCatalog: ReadonlyArray<{ name: string; description: string; inputSchema?: Record<string, unknown> }>;
   /** Safe, in-memory sequence number for one bounded Operator turn. */
   operatorRequestSequence?: number;
-  /** Responses output retained only for this live Operator turn. It is never
+  /** Call/output pairs retained only for this live Operator turn. History is never
    * persisted and may include provider reasoning needed for continuation. */
   responseContinuation?: readonly unknown[];
 }

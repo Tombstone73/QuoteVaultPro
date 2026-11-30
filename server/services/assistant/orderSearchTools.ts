@@ -1,6 +1,7 @@
 import { assistantOrderSearchInputSchema, assistantOrderSearchResultSchema, type AssistantToolResultEnvelope } from "@shared/assistantContracts";
 import type { OrdersRepository } from "../../storage/orders.repo";
-import type { AssistantToolAdapters } from "./toolRegistry";
+import type { AssistantToolAdapter, AssistantToolAdapters } from "./toolRegistry";
+import type { z } from "zod";
 import { businessDateForOrderDueFilter } from "../../lib/orderDueDate";
 type OrderSearchRepository = Pick<OrdersRepository, "getAllOrdersPaginated">;
 interface OrderSearchDependencies {
@@ -12,7 +13,10 @@ const sorts: Record<string, { sortBy?: string; sortDir?: "asc" | "desc" }> = {
 };
 const iso = (value: Date | string | null | undefined) => value ? (value instanceof Date ? value : new Date(value)).toISOString() : undefined;
 export function createAssistantOrderSearchToolAdapters(repository?: OrderSearchRepository, dependencies: OrderSearchDependencies = {}): AssistantToolAdapters {
-  return { "orders.search": { async execute(rawInput, context): Promise<AssistantToolResultEnvelope> {
+  return { "orders.search": createAssistantOrderSearchTool(repository, dependencies) };
+}
+export function createAssistantOrderSearchTool(repository?: OrderSearchRepository, dependencies: OrderSearchDependencies = {}): AssistantToolAdapter<z.output<typeof assistantOrderSearchInputSchema>> {
+  return { async execute(rawInput, context): Promise<AssistantToolResultEnvelope> {
     const input = assistantOrderSearchInputSchema.parse(rawInput);
     const activeRepository = repository ?? new (await import("../../storage/orders.repo")).OrdersRepository();
     const now = (dependencies.now ?? (() => new Date()))();
@@ -44,5 +48,5 @@ export function createAssistantOrderSearchToolAdapters(repository?: OrderSearchR
       ...(result.totalCount > rows.length ? { warning: `Showing page ${page} with ${rows.length} of ${result.totalCount} matching orders. Use page to read other results; this page is not the complete matching population.` } : {}),
       provenance: { sourceLinks: rows.slice(0, 10).map((row) => row.sourceLink), freshness: { capturedAt } },
     };
-  } } };
+  } };
 }

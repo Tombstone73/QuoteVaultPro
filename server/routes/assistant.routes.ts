@@ -25,6 +25,7 @@ import {
 } from "../services/assistant/assistantService";
 import { OrganizationAssistantCapabilityResolver } from "../services/assistant/assistantCapabilities";
 import { requireAssistantEnabled } from "./assistantEnablement";
+import { measureOperatorTurn } from "../services/assistant/operatorTurnMetrics";
 import { DrizzleAssistantRepository } from "../storage/assistant.repo";
 import { AnalyticalCustomerResolutionService } from "../services/assistant/analyticalCustomerResolution";
 import { AssistantAnalyticsReportingRepository } from "../storage/assistantAnalyticsReporting.repo";
@@ -426,13 +427,13 @@ export function registerAssistantRoutes(
     try {
       const data = assistantTurnRequestSchema.parse(withoutUntrustedIdentity(req.body ?? {}));
       const scope = resolveScope(req);
-      const result = await service.createTurn(
+      const result = await measureOperatorTurn(correlationId, () => service.createTurn(
         scope,
         req.params.conversationId,
         buildActor(req, scope.userId),
         data,
         { signal: controller.signal, correlationId },
-      );
+      ));
       return res.status(201).json({
         success: true,
         data: {

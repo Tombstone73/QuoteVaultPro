@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { measureOperatorTool, recordResponseParseFailure } from "./operatorTurnMetrics";
 import type { AiConversationMessage } from "../ai/providers/AiProviderAdapter";
 import { ASSISTANT_MESSAGE_MAX_CONTENT_CHARS, type AssistantContextEnvelope, type AssistantStructuredCard, type AssistantToolResultEnvelope } from "@shared/assistantContracts";
 import type { ActiveSemanticProductDraftContext } from "./productManagementSkill";
@@ -367,6 +368,7 @@ export class AssistantOperatorRuntime {
         const shape = decisionDiagnosticShape(received);
         console.info("[AI_OPERATOR_TRACE]", { stage: "runtime_schema_validation", taskId: input.taskId, step, succeeded: parsed.success, ...shape });
         if (!parsed.success) {
+          recordResponseParseFailure();
           console.warn("[AI_OPERATOR_TRACE]", { stage: "final_result_validation", taskId: input.taskId, step, succeeded: false, reason: "operator_decision_schema" });
           const candidate = received && typeof received === "object" && "calls" in received && Array.isArray(received.calls) ? received.calls[0] : null;
           const name = candidate && typeof candidate === "object" && "toolName" in candidate ? candidate.toolName : null;
@@ -493,7 +495,7 @@ export class AssistantOperatorRuntime {
         }
         try {
           console.info("[AI_OPERATOR_TRACE]", { stage: "handler_entered", taskId: input.taskId, step, toolName: call.toolName });
-          const execution = await this.tools.execute({ toolName: call.toolName, arguments: call.arguments, context: { ...input.trustedContext, analysisObservations: observations } });
+          const execution = await measureOperatorTool(() => this.tools.execute({ toolName: call.toolName, arguments: call.arguments, context: { ...input.trustedContext, analysisObservations: observations } }));
           input.signal?.throwIfAborted();
           observations.push({ step, ...execution });
           if (isProductResolutionObservation(execution as AssistantOperatorObservation) && execution.status === "succeeded") productResolutionEpoch += 1;

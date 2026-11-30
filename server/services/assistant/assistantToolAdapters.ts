@@ -21,7 +21,7 @@ import { createAssistantAnalyticsReportingToolAdapters } from "./analyticsReport
 import { createAssistantInvoiceActivityToolAdapters } from "./invoiceActivityTools";
 import { createAssistantInvoiceFilterTotalToolAdapters } from "./invoiceFilterTotalTools";
 import { createAssistantOrderDueSummaryToolAdapters } from "./orderDueSummaryTools";
-import { createAssistantOrderSearchToolAdapters } from "./orderSearchTools";
+import { customerResolutionReadDescriptor, investigationGetReadDescriptor, orderSearchReadDescriptor } from "./readToolDescriptors";
 import { createCurrentOrderStatusTool } from "./currentOrderStatusTool";
 import { createCurrentOrderReadinessTool } from "./currentOrderReadinessTool";
 import { createAssistantCompletedJobReportingToolAdapters } from "./completedJobReportingTools";
@@ -108,13 +108,17 @@ export function createStage2AssistantToolAdapters(): AssistantToolAdapters {
     ...createStage2OrderProductToolAdapters(),
     ...createAssistantProductionReportingToolAdapters(),
     ...createAssistantOrderDueSummaryToolAdapters(),
-    ...createAssistantOrderSearchToolAdapters(),
     "orders.current_status": createCurrentOrderStatusTool(),
     "orders.current_readiness": createCurrentOrderReadinessTool(),
     ...createAssistantCompletedJobReportingToolAdapters(),
     ...createAssistantAnalyticsReportingToolAdapters(),
     ...createAssistantInvoiceActivityToolAdapters(),
     ...createAssistantInvoiceFilterTotalToolAdapters(),
+    // The selected reads are bound to the same descriptor that publishes their
+    // schemas/policy, not a handler-name string interpreted by another router.
+    [orderSearchReadDescriptor.name]: orderSearchReadDescriptor.createAdapter(),
+    [investigationGetReadDescriptor.name]: investigationGetReadDescriptor.createAdapter(),
+    [customerResolutionReadDescriptor.name]: customerResolutionReadDescriptor.createAdapter(),
     "search.global": {
       async execute(rawInput, context): Promise<AssistantToolResultEnvelope> {
         const input = assistantGlobalSearchInputSchema.parse(rawInput);

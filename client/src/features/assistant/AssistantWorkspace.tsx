@@ -415,6 +415,19 @@ function ProductionReportingDetails({ details, sources }: { details: unknown; so
   </div>;
 }
 
+// Only known lookup results belong in the disclosure. New card kinds may require input.
+const lookupKinds = new Set(["search_results", "customer_summary", "order_summary", "product_summary", "operational_metrics", "current_context", "production_queue_summary", "station_comparison", "attention_summary", "urgent_job_list", "order_due_summary", "completed_job_summary", "customer_product_sales", "uninvoiced_order_summary", "revenue_gap_explanation"]);
+
+function isLookupCard(card: AssistantStructuredCard) {
+  if (card.kind === "source") return true;
+  if (card.kind === "tool_status") return card.status === "succeeded";
+  if (card.kind === "notice") return card.tone === "info";
+  if (card.plan || card.details?.configurableProduct) return false;
+  // The operator uses partial_result for successful reads without a dedicated renderer.
+  if (card.kind === "partial_result") return card.toolStatus === "succeeded";
+  return lookupKinds.has(card.kind) && (!card.toolStatus || card.toolStatus === "succeeded");
+}
+
 export function ResultCards({
   cards,
   context,
@@ -452,6 +465,7 @@ export function ResultCards({
   conversationId?: string | null;
 }) {
   const [diagnosticsOpen, setDiagnosticsOpen] = React.useState(false);
+  const [lookupsOpen, setLookupsOpen] = React.useState(false);
   const [technicalDiagnostics, setTechnicalDiagnostics] = React.useState<any[] | null>(null);
   const [technicalDiagnosticsError, setTechnicalDiagnosticsErrorState] = React.useState<string | null>(null);
   const [technicalDiagnosticsLoading, setTechnicalDiagnosticsLoading] = React.useState(false);
@@ -480,7 +494,15 @@ export function ResultCards({
     const current = latestCanonicalRevision.get(canonical.proposalId);
     if (!current || canonical.revision > current.revision) latestCanonicalRevision.set(canonical.proposalId, { revision: canonical.revision, fingerprint: canonical.fingerprint });
   }
-  if (!visibleCards.length) return null;
+  if (!visibleCards.length && !responseState?.retryable) return null;
+  const lookups = visibleCards.filter(isLookupCard);
+  // Later reads typically narrow an initial search to the record used in the answer.
+  const sources = uniqueLinks([...lookups].reverse().flatMap<AssistantSourceLink | null>(card => {
+    if (card.kind === "source") return card.sources;
+    if (!("sourceLinks" in card)) return [];
+    if (card.sourceLinks.length || card.kind !== "search_results" || !Array.isArray(card.details?.matches)) return card.sourceLinks;
+    return card.details.matches.map(match => isRecord(match) ? sourceLink(match.sourceLink) : null);
+  })).filter(link => /^\/(?![\\/])/.test(link.href)).slice(0, 3);
   const diagnosticCards = visibleCards.filter((card: any) => ["tool_warning", "provider_unavailable", "permission_denied", "not_found", "partial_result"].includes(card.kind)
     || (card.kind === "product_validation_errors" && Array.isArray(card.details?.errors) && card.details.errors.some((value: unknown) => typeof value === "string" && /\b(?:pic|pso)-[0-9a-f-]{36}\b/i.test(value))));
   const createGenericPlan = async (turnId: string) => {
@@ -521,7 +543,7 @@ export function ResultCards({
     genericConfirmationsInFlight.current.set(input.planId, confirmation);
     return confirmation;
   };
-  return <div className="mt-3 space-y-3">{visibleCards.map((card, index) => {
+  const renderCard = (card: AssistantStructuredCard, index: number) => {
     const configurableProposal = toConfigurableProductProposal(card);
     if (configurableProposal) {
       const created = executionPlans[configurableProposal.turnId];
@@ -602,7 +624,13 @@ export function ResultCards({
     }
     const plan = toAssistantPlanCardModel(card);
     if (plan) return <AssistantPlanCard key={`plan-${plan.id}-${index}`} card={card} context={context} onCancel={onCancelPlan} onConfirm={onConfirmPlan} cancelling={cancellingPlanId === plan.id} confirming={confirmingPlanId === plan.id} />;
-    if (card.kind === "notice" || card.kind === "tool_status" || card.kind === "source" || diagnosticCards.includes(card)) return null;
+    if (card.kind === "notice") return <p key={index} className="text-sm">{card.body}</p>;
+    if (card.kind === "tool_status") return <p key={index} className="text-sm">{card.detail || `Lookup: ${card.status.replace(/_/g, " ")}`}</p>;
+    if (card.kind === "source") return <SourceActions key={index} sources={card.sources} />;
+    if (diagnosticCards.includes(card) || (lookupKinds.has(card.kind) && card.toolStatus && card.toolStatus !== "succeeded")) {
+      if (card.kind === "tool_warning" && card.title === "Technical diagnostic available" && card.details?.diagnosticReference && !card.toolStatus) return null;
+      return <div key={index} className="text-sm"><p>{card.summary}</p><SourceActions sources={card.sourceLinks} /></div>;
+    }
     if (card.kind === "customer_resolution") return <CustomerResolutionSelectionCard key={`${card.kind}-${index}`} card={card} />;
     if (card.kind === "quote_intake_summary") {
       const preview = (card.details ?? {}) as Record<string, any>;
@@ -649,16 +677,27 @@ export function ResultCards({
     if (["production_queue_summary", "station_comparison", "attention_summary", "urgent_job_list"].includes(card.kind)) return <ProductionReportingDetails key={`${card.kind}-${index}`} details={card.details} sources={card.sourceLinks} />;
     if (card.kind === "customer_product_sales") return <CustomerProductSalesDetails key={`${card.kind}-${index}`} details={card.details} sources={card.sourceLinks} />;
     if (card.kind === "order_summary") return <OperationalOrderSummaryDetails key={`${card.kind}-${index}`} details={card.details} sources={card.sourceLinks} onSubmitSuggestion={onSubmitSuggestion} />;
-    if (presentation === "collection" && card.kind === "search_results") return <CollectionRows key={`${card.kind}-${index}`} details={card.details} sources={card.sourceLinks} />;
-    if (presentation === "analytical" && card.kind === "operational_metrics") return <AnalyticalDetails key={`${card.kind}-${index}`} details={card.details} />;
+    if (card.kind === "search_results") return <CollectionRows key={`${card.kind}-${index}`} details={card.details} sources={card.sourceLinks} />;
+    if (card.kind === "operational_metrics") return <AnalyticalDetails key={`${card.kind}-${index}`} details={card.details} />;
     if (["conversational", "record_summary"].includes(presentation) && ["current_context", "customer_summary", "order_summary", "product_summary"].includes(card.kind)) return <SourceActions key={`${card.kind}-${index}`} sources={card.sourceLinks} />;
     return <section key={`${card.kind}-${index}`} className="rounded-xl border border-border/70 bg-card/45 px-3 py-3 text-sm shadow-sm">
       <p className="font-medium text-foreground">{card.title}</p>
+      {!isLookupCard(card) && <p>{card.summary}</p>}
       <SourceActions sources={card.sourceLinks} />
       <SuggestedPromptChips details={card.details} onSubmit={onSubmitSuggestion} />
       {card.freshness ? <p className="mt-2 text-xs text-muted-foreground">Updated {new Date(card.freshness).toLocaleString()}</p> : null}
     </section>;
-  })}
+  };
+  return <div className="mt-3 space-y-3">
+  {visibleCards.map((card, index) => isLookupCard(card) ? null : renderCard(card, index))}
+  <SourceActions sources={sources} />
+  {lookups.length > 0 && <div>
+    <Button type="button" variant="ghost" size="sm" className="h-7 px-1 text-xs text-muted-foreground" aria-expanded={lookupsOpen} onClick={() => setLookupsOpen(!lookupsOpen)}>{lookupsOpen ? "Hide lookup details" : "Show lookup details"} ({lookups.length})</Button>
+    {lookupsOpen && <div className="mt-2 space-y-3 border-l pl-3 text-sm">{lookups.map((card, index) => <div key={index}>
+      {"summary" in card && card.kind !== "partial_result" && <p>{card.summary}</p>}
+      {renderCard(card, index)}
+    </div>)}</div>}
+  </div>}
   {responseState?.retryable && onRetry ? <Button type="button" variant="outline" size="sm" onClick={onRetry}>Try again</Button> : null}
   {diagnosticsEnabled && correlationId && diagnosticCards.length ? <div className="pt-1"><Button type="button" variant="ghost" size="sm" className="h-7 px-1 text-xs text-muted-foreground" onClick={() => { const open = !diagnosticsOpen; const reference = correlationId ?? publicDiagnosticReference; setDiagnosticsOpen(open); if (open && reference && !technicalDiagnostics && !technicalDiagnosticsLoading) { setTechnicalDiagnosticsLoading(true); setTechnicalDiagnosticsError(null); fetch(`/api/assistant/diagnostics/${encodeURIComponent(reference)}`, { credentials: "include" }).then(async (response) => { const body = await response.json(); if (!response.ok || !body.success) { const code = body?.error?.code; throw new Error(response.status === 403 ? "You do not have permission to view technical diagnostics." : code === "DIAGNOSTIC_NOT_FOUND" ? "No diagnostic record was persisted for this reference." : "Technical diagnostics could not be loaded."); } setTechnicalDiagnostics(Array.isArray(body.data) ? body.data : [body.data]); }).catch((error) => setTechnicalDiagnosticsError(error instanceof Error ? error.message : "Technical diagnostics could not be loaded.")).finally(() => setTechnicalDiagnosticsLoading(false)); } }} aria-expanded={diagnosticsOpen}>{diagnosticsOpen ? "Hide diagnostics" : "Technical diagnostics"}</Button>{diagnosticsOpen ? <div className="mt-1 rounded-md border border-border/60 bg-muted/20 p-2 text-xs text-muted-foreground"><p>Reference: {correlationId ?? publicDiagnosticReference ?? "Unavailable"}</p>{technicalDiagnosticsLoading ? <p>Loading technical diagnostics…</p> : null}{technicalDiagnosticsError ? <p>{technicalDiagnosticsError}</p> : null}{technicalDiagnostics?.map((item, index) => { const runtime = item.operatorRuntime; const shape = runtime?.providerDecisionShape; const deployment = item.deployment; const semanticBatch = item.semanticBatch; const semanticFailure = semanticBatch?.failingOperation; return <div key={`${item.referenceId}-${index}`} className="mt-2 border-t border-border/40 pt-2"><p className="font-medium text-foreground">{item.diagnosticType}: {item.stage}</p><p>Provider/model: {item.provider ?? "Unavailable"} / {item.model ?? "Unavailable"}</p>{deployment ? <p>Build: SHA {deployment.gitSha ?? "Unavailable"}; {deployment.buildId ?? "no build ID"}; {deployment.operatorArchitectureVersion ?? "operator version unavailable"}</p> : null}<p>Parse / repair: {item.parseMethod} / {item.repairResult}</p>{runtime ? <><p>Operator: step {runtime.step}; tool {runtime.toolName ?? "none"}; argument validation {argumentValidationLabel(runtime)}; handler {runtime.handlerEntered ? "entered" : "not entered"}; observation {runtime.observationReturned ? "returned" : "not returned"}; continuation {runtime.continuationStarted ? "started" : "not started"}; final result {runtime.finalResultAccepted ? "accepted" : "not accepted"}; failure {runtime.failureKind ?? "None"}</p><p>Tool observations: {(runtime.toolObservations ?? []).map((observation: any) => `${observation.toolName}:${observation.status}`).join(", ") || "none"}; first failed {runtime.firstFailedTool ? `${runtime.firstFailedTool.toolName}:${runtime.firstFailedTool.status}` : "none"}</p></> : null}{shape ? <><p>Response shape: items {shape.responseItemCount ?? "unknown"} [{(shape.responseItemTypes ?? []).join(", ") || "none"}]; function calls {shape.functionCallCount ?? "unknown"}/{shape.functionCallItemCount ?? "unknown"}; text fragments {shape.outputTextItemCount ?? "unknown"} [{(shape.outputTextLengths ?? []).join(", ") || "none"}]</p><p>Decision shape: {shape.decisionDiscriminator ?? "none"}; parsed {shape.structuredDecisionPresent ? "yes" : "no"}; terminal {shape.terminalClassification ?? "none"}; parser {shape.parseClassification ?? "none"}; markers {shape.textBeginsKnownTransportMarker ? "start" : ""}{shape.textEndsKnownTransportMarker ? " end" : ""}{shape.finalTextRemainingAfterTransportStripping ? " text-after-strip" : ""}</p></> : null}{semanticBatch ? <p>Semantic batch: {semanticBatch.operationCount} operations [{(semanticBatch.operationTypes ?? []).join(", ") || "none"}]; failed operation {semanticFailure?.index ?? "unknown"} ({semanticFailure?.type ?? "unknown"}) targeting {(semanticFailure?.targetLabels ?? []).join(" / ") || "none"}; rejection {semanticFailure?.failureCode ?? "None"}; prior revision unchanged {semanticBatch.originalRevisionUnchanged ? "yes" : "no"}</p> : null}<p>Validation schema: {item.validationSchema ?? "None"}</p><p>Validation paths: {(item.validationIssuePaths ?? []).join(", ") || "None"}</p><p>Validation codes: {(item.validationIssueCodes ?? []).join(", ") || "None"}</p><p>Capability: {item.selectedCapability ?? "None"}</p><p>Persistence: {item.persistenceResult}</p></div>; })}{technicalDiagnostics?.length ? <Button type="button" variant="outline" size="sm" className="mt-2" onClick={() => void navigator.clipboard?.writeText(technicalDiagnostics.map((item) => `Reference: ${item.referenceId}\nCorrelation: ${item.correlationId}\nType: ${item.diagnosticType}\nStage: ${item.stage}\nError: ${item.errorCode ?? "None"}\nProvider/model: ${item.provider ?? "Unavailable"} / ${item.model ?? "Unavailable"}\nBuild SHA: ${item.deployment?.gitSha ?? "Unavailable"}\nParse/repair: ${item.parseMethod} / ${item.repairResult}\nOperator failure: ${item.operatorRuntime?.failureKind ?? "None"}\nSelected tool: ${item.operatorRuntime?.toolName ?? "None"}\nArgument validation: ${argumentValidationLabel(item.operatorRuntime)}\nTool observations: ${(item.operatorRuntime?.toolObservations ?? []).map((observation: any) => `${observation.toolName}:${observation.status}`).join(", ") || "None"}\nFirst failed tool: ${item.operatorRuntime?.firstFailedTool ? `${item.operatorRuntime.firstFailedTool.toolName}:${item.operatorRuntime.firstFailedTool.status}` : "None"}\nResponse items: ${item.operatorRuntime?.providerDecisionShape?.responseItemCount ?? "None"}\nResponse types: ${(item.operatorRuntime?.providerDecisionShape?.responseItemTypes ?? []).join(", ") || "None"}\nFunction calls: ${item.operatorRuntime?.providerDecisionShape?.functionCallCount ?? "None"}\nText fragments: ${(item.operatorRuntime?.providerDecisionShape?.outputTextLengths ?? []).join(", ") || "None"}\nDecision discriminator: ${item.operatorRuntime?.providerDecisionShape?.decisionDiscriminator ?? "None"}\nSemantic operation count: ${item.semanticBatch?.operationCount ?? "None"}\nSemantic operation types: ${(item.semanticBatch?.operationTypes ?? []).join(", ") || "None"}\nSemantic failing operation: ${item.semanticBatch?.failingOperation ? `${item.semanticBatch.failingOperation.index}:${item.semanticBatch.failingOperation.type}` : "None"}\nSemantic target labels: ${(item.semanticBatch?.failingOperation?.targetLabels ?? []).join(" / ") || "None"}\nSemantic rejection: ${item.semanticBatch?.failingOperation?.failureCode ?? "None"}\nOriginal revision unchanged: ${item.semanticBatch?.originalRevisionUnchanged ? "yes" : "no"}\nValidation schema: ${item.validationSchema ?? "None"}\nValidation paths: ${(item.validationIssuePaths ?? []).join(", ") || "None"}\nValidation codes: ${(item.validationIssueCodes ?? []).join(", ") || "None"}\nCapability: ${item.selectedCapability ?? "None"}\nSpecialist: ${item.specialistName ?? "None"}\nPersistence: ${item.persistenceResult}\nCreated: ${item.createdAt}`).join("\n\n") )}>Copy diagnostics</Button> : null}</div> : null}</div> : null}
   </div>;
