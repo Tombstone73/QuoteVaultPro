@@ -14,6 +14,8 @@ import { sha256Hex } from "../lib/tokenHash";
 import { sendManualInvoiceReminder } from "../invoiceReminderJob";
 import { markInvoiceSentCanonical, voidManualPaymentCanonical } from "../invoicesService";
 import { registerBillingOwnershipRoutes } from "../routes/billingOwnership.routes";
+import { canonicalOrderOperations } from "../services/orders/canonicalOrderOperations";
+import { ORDER_CUSTOMER_TRANSFER_STALE } from "@shared/orderCustomerTransfer";
 import { getBillingOwnershipReview } from "../services/billingOwnershipReview.service";
 import { applyCustomerCredit, issueCustomerCredit, reverseCustomerCredit, reverseCustomerCreditApplication } from "../services/billing/customerAccountCreditOperations";
 import { getGuestInvoice } from "../services/guestInvoicePayment.service";
@@ -143,6 +145,10 @@ test("the reviewed Contact-only correction preserves the entered Order, Invoice,
   }).from(orders).where(eq(orders.id, order.id)))[0].value;
   const before = await persistedOrderDetails();
   const path = `/api/orders/${order.id}/customer-transfer`;
+  const requirement = await request(app).post(path + "/requirement").send({ customerId: nextId }).expect(200);
+  expect(requirement.body.data).toEqual({ reviewRequired: true, reason: expect.stringContaining("already been sent") });
+  expect(await readOrder(order.id)).toEqual(order);
+  expect(await readInvoice(invoice.id)).toEqual(invoice);
   const preview = await request(app).post(path + "/preview").send({ customerId: nextId }).expect(200);
   expect(preview.body.data).toMatchObject({
     currentCustomer: { id: null, name: "Billing Contact" }, blockers: [],
@@ -353,7 +359,7 @@ test("a linked invoice edit invalidates the review and an error during audit rol
   const invoice = await seedInvoice(order.id, { customerId: null, contactId: formerContact, customerPoNumber: "ROLLBACK INVOICE PO" });
   const original = await plan(order.id);
   await db.update(invoices).set({ invoiceVersion: 2 }).where(eq(invoices.id, invoice.id));
-  await expect(transferOrderCustomer(original.confirmation)).rejects.toThrow("associated record changed");
+  await expect(transferOrderCustomer(original.confirmation)).rejects.toMatchObject({ code: ORDER_CUSTOMER_TRANSFER_STALE });
   const reviewed = await plan(order.id);
   await db.execute(sql.raw(`
     CREATE FUNCTION reject_synthetic_transfer() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -435,4 +441,47 @@ test("a corrected Invoice is excluded from reminder sends until its corrected ve
   await markInvoiceSentCanonical({ organizationId, invoiceId: invoice.id, userId: actorUserId });
   expect(await sendReminder()).toMatchObject({ success: true });
   expect(recipients).toEqual(["correct@example.invalid"]);
+});
+
+test("Customer-to-Customer saves use the read-only requirement and keep the direct path for an untouched Invoice", async () => {
+  const order = await seedOrder({ contactId: null, poNumber: "KEEP PO" });
+  await db.insert(orderLineItems).values({
+    orderId: order.id, productId, description: "Synthetic billable line", quantity: 1, unitPrice: "60.00", totalPrice: "60.00",
+  });
+  const invoice = await seedInvoice(order.id, { status: "draft" });
+  const path = `/api/orders/${order.id}/customer-transfer/requirement`;
+  const direct = await request(app).post(path).send({ customerId: nextId }).expect(200);
+  expect(direct.body.data).toEqual({ reviewRequired: false });
+  expect(await readOrder(order.id)).toEqual(order);
+  expect(await readInvoice(invoice.id)).toEqual(invoice);
+
+  await canonicalOrderOperations.updateEditableHeader({
+    ...actor, orderId: order.id, allowNonNew: true, changes: { customerId: nextId, contactId: null, label: "Normal Save" },
+  });
+  expect(await readOrder(order.id)).toMatchObject({ customerId: nextId, poNumber: "KEEP PO", label: "Normal Save" });
+  expect(await readInvoice(invoice.id)).toMatchObject({ customerId: nextId });
+
+  await db.update(invoices).set({ accountingApprovedAt: new Date() }).where(eq(invoices.id, invoice.id));
+  const checked = await request(app).post(path).send({ customerId: previousId }).expect(200);
+  expect(checked.body.data).toEqual({ reviewRequired: true, reason: expect.stringContaining("approval checkpoint") });
+  await expect(canonicalOrderOperations.updateEditableHeader({
+    ...actor, orderId: order.id, allowNonNew: true, changes: { customerId: previousId, contactId: null, poNumber: "DO NOT SAVE" },
+  })).rejects.toMatchObject({ code: "ORDER_INVOICE_CUSTOMER_REVIEW_REQUIRED" });
+  expect(await readOrder(order.id)).toMatchObject({ customerId: nextId, poNumber: "KEEP PO" });
+  await request(app).post(path).send({ customerId: foreignId }).expect(400);
+});
+
+test("a regular Contact edit keeps the Customer on multiple correctly owned Invoices", async () => {
+  const order = await seedOrder({ contactId: null });
+  const first = await seedInvoice(order.id, { status: "billed", lastSentVersion: 1, lastSentAt: new Date() });
+  const second = await seedInvoice(order.id, { status: "draft" });
+  const same = await request(app).post(`/api/orders/${order.id}/customer-transfer/requirement`)
+    .send({ customerId: previousId }).expect(200);
+  expect(same.body.data).toEqual({ reviewRequired: false });
+  await canonicalOrderOperations.updateEditableHeader({
+    ...actor, orderId: order.id, allowNonNew: true, changes: { contactId: formerContact },
+  });
+  expect(await readOrder(order.id)).toMatchObject({ customerId: previousId, contactId: formerContact });
+  expect(await readInvoice(first.id)).toEqual(first);
+  expect(await readInvoice(second.id)).toEqual(second);
 });

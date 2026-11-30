@@ -11,6 +11,10 @@ export const orderCustomerTransferConfirmation = orderCustomerTransferTarget.ext
   review: z.string().regex(/^[0-9a-f]{64}$/),
 }).strict();
 
+export type OrderCustomerChangeRequirement = { reviewRequired: false } | { reviewRequired: true; reason: string };
+
+export const ORDER_CUSTOMER_TRANSFER_STALE = "ORDER_CUSTOMER_TRANSFER_STALE";
+
 export type OrderCustomerTransferPreview = {
   orderNumber: string;
   currentCustomer: { id: string | null; name: string };

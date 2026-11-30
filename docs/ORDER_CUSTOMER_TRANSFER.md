@@ -2,6 +2,8 @@
 
 The same operation corrects Contact-only and Customer-owned Orders. An organization Admin or Owner opens **Transfer Order to Another Customer** on the saved Order, selects the destination, reviews the affected Invoices and blockers, and enters a reason. The reviewed version and original request ID are checked inside the same transaction. A changed record requires a fresh review. A retry of a committed request returns the original receipt.
 
+**Save Order** checks Customer changes against the same Invoice rules as the normal header update. If a review is required, Save opens the transfer dialog with the selected Customer before saving the header or any open line-item draft. Other pending edits remain available for a separate save after the transfer.
+
 ## Ownership and history
 
 | Relationship | Transfer behavior |

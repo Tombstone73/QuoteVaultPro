@@ -3,7 +3,11 @@ import express from 'express';
 import request from 'supertest';
 const update = jest.fn<any>();
 const acknowledge = jest.fn<any>();
-jest.unstable_mockModule('../services/orders/canonicalOrderOperations', () => ({ canonicalOrderOperations: { updateEditableHeader: update } }));
+const checkCustomerChange = jest.fn<any>();
+jest.unstable_mockModule('../services/orders/canonicalOrderOperations', () => ({
+  CanonicalOrderOperationError: Error,
+  canonicalOrderOperations: { updateEditableHeader: update, checkCustomerChange },
+}));
 jest.unstable_mockModule('../db', () => ({ db: {} }));
 jest.unstable_mockModule('../tenantContext', () => ({ getRequestOrganizationId: (req: any) => req.organizationId }));
 jest.unstable_mockModule('../services/billingOwnershipReview.service', () => ({
@@ -43,4 +47,18 @@ describe('billing ownership override HTTP boundary', () => {
     expect((await request(app).post(path).set('x-test-role', 'admin').send({ overrideId: 'event', reason: 'Corrected in QB', confirmed: true })).status).toBe(200);
     expect(acknowledge).toHaveBeenCalledWith(expect.objectContaining({ organizationId: 'tenant-from-session', overrideId: 'event', actorUserId: 'staff' }));
   });
+});
+
+test("checks a Customer change through the canonical service with the session tenant and no header write", async () => {
+  const path = "/api/orders/order/customer-transfer/requirement";
+  checkCustomerChange.mockResolvedValueOnce({ reviewRequired: true, reason: "Invoice was sent." });
+  const response = await request(app).post(path).send({ customerId: "destination" }).expect(200);
+  expect(response.body.data).toEqual({ reviewRequired: true, reason: "Invoice was sent." });
+  expect(checkCustomerChange).toHaveBeenCalledWith({
+    organizationId: "tenant-from-session", actorUserId: "staff", actorOrgRole: "employee",
+    orderId: "order", customerId: "destination",
+  });
+  await request(app).post(path).send({ customerId: "destination", organizationId: "other-tenant" }).expect(400);
+  expect(checkCustomerChange).toHaveBeenCalledTimes(1);
+  expect(update).not.toHaveBeenCalled();
 });
