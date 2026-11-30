@@ -15,7 +15,12 @@ function dateLabel(value: string | null, dateOnly = false) {
   if (!Number.isFinite(date.getTime())) return null;
   return new Intl.DateTimeFormat('en-US', dateOnly ? { dateStyle: 'medium', timeZone: 'UTC' } : { dateStyle: 'medium', timeStyle: 'short' }).format(date);
 }
-export function ShipmentTracking({ summary, compact = false, showFulfillmentStatus = false, inline = false }: { summary: ShipmentTrackingSummaryInput; compact?: boolean; showFulfillmentStatus?: boolean; inline?: boolean | "tracking-label" }) {
+export function ShipmentTracking({ summary, compact = false, showFulfillmentStatus = false, inline = false }: {
+  summary: ShipmentTrackingSummaryInput;
+  compact?: boolean;
+  showFulfillmentStatus?: boolean;
+  inline?: boolean | "tracking-label" | "orders-list";
+}) {
   const [expanded, setExpanded] = useState(false);
   const packagesId = useId();
   const [feedback, setFeedback] = useState('');
@@ -29,22 +34,49 @@ export function ShipmentTracking({ summary, compact = false, showFulfillmentStat
   const trackingExpected = summary.hasShipments || ['Shipped', 'Fulfilled', 'Partially shipped'].includes(summary.statusLabel ?? '');
   if (inline) {
     const labeled = inline === "tracking-label";
-    const first = labeled ? packages.find(pkg => pkg.trackingNumber?.trim()) : packages[0];
+    const ordersList = inline === "orders-list";
+    // The Orders list uses the active shipment projection. Legacy numbers and
+    // the detailed no-tracking messages remain available on their own screens.
+    const inlinePackages = !ordersList ? packages : summary.hasShipments
+      ? packages.filter(pkg => pkg.trackingNumber?.trim())
+      : [];
+    const first = labeled ? inlinePackages.find(pkg => pkg.trackingNumber?.trim()) : inlinePackages[0];
     if (!first) {
       if (labeled) return <span className="shrink-0 whitespace-nowrap text-xs text-muted-foreground">Tracking: Not Avail.</span>;
-      return trackingExpected ? <span className="whitespace-nowrap text-sm" title="No active tracking number available">{summary.statusLabel || "Tracking unavailable"}</span> : null;
+      if (!ordersList) return trackingExpected ? <span className="whitespace-nowrap text-sm" title="No active tracking number available">{summary.statusLabel || "Tracking unavailable"}</span> : null;
+      return showFulfillmentStatus && ['Shipped', 'Fulfilled', 'Partially shipped', 'Picked up', 'Partially picked up'].includes(summary.statusLabel ?? '')
+        ? <span className="block truncate text-xs text-muted-foreground" title={summary.statusLabel}>{summary.statusLabel}</span>
+        : null;
     }
     const number = first.trackingNumber;
     const url = carrierTrackingUrl(first.carrier, number);
-    const numberClass = labeled ? "min-w-0 max-w-[clamp(9rem,35vw,16rem)] truncate font-mono" : "max-w-[16rem] truncate font-mono";
+    const numberClass = labeled ? "min-w-0 max-w-[clamp(9rem,35vw,16rem)] truncate font-mono"
+      : ordersList ? "min-w-0 truncate font-mono" : "max-w-[16rem] truncate font-mono";
     const groupLabel = labeled ? "Shipment tracking" : `Shipment tracking · Fulfillment: ${summary.statusLabel || "Status unavailable"}`;
-    return <span role="group" aria-label={groupLabel} onClick={event => event.stopPropagation()} className={`inline-flex ${labeled ? "relative min-w-0" : "max-w-full"} items-center gap-1 whitespace-nowrap align-middle text-xs`}>
+    const hasException = ordersList && inlinePackages.some(pkg => pkg.status === 'exception' && dateLabel(pkg.lastCarrierUpdateAt));
+    const remaining = inlinePackages.length - 1;
+    return <span role="group" aria-label={groupLabel} onClick={event => event.stopPropagation()} className={`inline-flex ${labeled ? "relative min-w-0" : ordersList ? "w-full min-w-0" : "max-w-full"} items-center gap-1 whitespace-nowrap align-middle text-xs`}>
       {labeled && <span className="shrink-0">Tracking: </span>}
-      {!labeled && summary.statusLabel === "Partially shipped" && <span>Partially shipped ·</span>}
+      {!ordersList && !labeled && summary.statusLabel === "Partially shipped" && <span>Partially shipped ·</span>}
+      {hasException && <span className="shrink-0 text-destructive" title={carrierTrackingLabels.exception}>
+        <AlertTriangle className="h-3 w-3" aria-hidden="true" /><span className="sr-only">{carrierTrackingLabels.exception}</span>
+      </span>}
       {url ? <a href={url} target="_blank" rel="noopener noreferrer" title={labeled ? number ?? undefined : `${first.carrier || "Carrier"} ${number}`} className={`${numberClass} rounded text-blue-700 underline underline-offset-2 focus-visible:ring-2 focus-visible:ring-ring dark:text-blue-300`}>{number}</a>
         : <span className={`${numberClass} select-text`} title={number || undefined}>{number || summary.statusLabel || "Tracking unavailable"}</span>}
-      {number && <button type="button" aria-label={`Copy tracking number ${number}`} className={`${labeled ? "shrink-0 " : ""}rounded p-1 hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring`} onClick={() => void copy(number)}><Copy className="h-3 w-3" aria-hidden="true" /></button>}
-      {packages.length > 1 && <Popover open={expanded} onOpenChange={setExpanded}><PopoverTrigger asChild><button type="button" aria-expanded={expanded} aria-label={`Show ${packages.length - 1} more tracking numbers`} className="rounded px-1 font-medium underline focus-visible:ring-2 focus-visible:ring-ring">+{packages.length - 1} more</button></PopoverTrigger><PopoverContent className="max-h-64 w-96 max-w-[90vw] overflow-y-auto" align="start"><ShipmentTracking summary={summary} /></PopoverContent></Popover>}
+      {number && <button type="button" aria-label={`Copy tracking number ${number}`}
+        className={`${labeled || ordersList ? "shrink-0 " : ""}rounded p-1 hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring`}
+        onClick={() => void copy(number)}><Copy className="h-3 w-3" aria-hidden="true" /></button>}
+      {remaining > 0 && <Popover open={expanded} onOpenChange={setExpanded}>
+        <PopoverTrigger asChild>
+          <button type="button" aria-expanded={expanded} aria-label={`Show ${remaining} more tracking numbers`}
+            className={`${ordersList ? "shrink-0 " : ""}rounded px-1 font-medium underline focus-visible:ring-2 focus-visible:ring-ring`}>
+            +{remaining}{ordersList ? "" : " more"}
+          </button>
+        </PopoverTrigger>
+        <PopoverContent className="max-h-64 w-96 max-w-[90vw] overflow-y-auto" align="start">
+          <ShipmentTracking summary={ordersList ? { ...summary, trackingPackages: inlinePackages } : summary} />
+        </PopoverContent>
+      </Popover>}
       <span role="status" aria-live="polite" className="sr-only">{feedback}</span>
     </span>;
   }
