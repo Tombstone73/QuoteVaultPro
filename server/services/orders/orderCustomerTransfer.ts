@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { and, asc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import {
-  auditLogs, customerAccountCreditApplications, customerAccountCredits, customerPaymentBatches, customers, customerStatementSnapshots,
+  auditLogs, customerAccountCreditApplications, customerAccountCredits, customerContacts, customerPaymentBatches, customers, customerStatementSnapshots,
   invoiceEmailDeliveryJobs, invoiceEmailLogs, invoiceGuestPaymentTokens, invoiceLineItems, invoices, lineItemProofVersions, localFileCopyJobs,
   orderLineItems, orders, outboundNotifications, payments, pickupTickets, portalFollowUpItems, proofAccessTokens, quotes, shipmentItems, shipmentOrders, shipments,
   stripePaymentAttempts, stripeRefundRequests, upsLabelPurchases,
@@ -14,13 +14,11 @@ import { accountingApprovalRevocationPatch } from "../../lib/invoiceAccountingAp
 import { hasAppliedInvoicePayment } from "../../lib/invoicePaymentEvidence";
 import { BillingOwnershipReviewError, getBillingOwnershipReview, requireBillingOwnershipReviewer } from "../billingOwnershipReview.service";
 import { updateCampaignCompletion } from "../emailQueueLifecycle.service";
-import { resolveShipmentShippingContext } from "../fulfillment/shippingContext";
 import { lockInvoicePaymentContext } from "../invoicePaymentSession.service";
 
 type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 type Target = { organizationId: string; orderId: string; customerId: string; actorUserId: string; actorOrgRole: string };
 type Confirmation = Target & { requestId: string; review: string; reason: string; confirmed: true };
-type Customer = typeof customers.$inferSelect;
 type Invoice = typeof invoices.$inferSelect;
 const transferAction = "order_customer_transferred";
 const payableTerminal = new Set(["failed", "canceled", "voided"]);
@@ -28,28 +26,6 @@ const unresolvedUps = new Set(["REQUESTING", "UNCERTAIN", "PURCHASED", "VOID_REQ
 const invoiceNumber = (invoice: Invoice) => String(invoice.displayNumber || invoice.invoiceNumber);
 const externalInvoice = (invoice: Invoice) => Boolean(invoice.qbInvoiceId || invoice.externalAccountingId || invoice.syncedAt ||
   invoice.lastQbSyncedVersion || invoice.qbSyncStatus === "synced" || invoice.syncStatus === "synced");
-
-function customerSnapshots(customer: Customer) {
-  const hasShipping = Boolean(customer.shippingStreet1);
-  return {
-    billToName: customer.displayName || customer.companyName,
-    billToCompany: customer.companyName,
-    billToAddress1: customer.billingStreet1, billToAddress2: customer.billingStreet2,
-    billToCity: customer.billingCity, billToState: customer.billingState,
-    billToPostalCode: customer.billingPostalCode, billToCountry: customer.billingCountry,
-    billToPhone: customer.phone, billToEmail: customer.email,
-    shipToName: customer.displayName || customer.companyName,
-    shipToCompany: customer.companyName,
-    shipToAddress1: hasShipping ? customer.shippingStreet1 : customer.billingStreet1,
-    shipToAddress2: hasShipping ? customer.shippingStreet2 : customer.billingStreet2,
-    shipToCity: hasShipping ? customer.shippingCity : customer.billingCity,
-    shipToState: hasShipping ? customer.shippingState : customer.billingState,
-    shipToPostalCode: hasShipping ? customer.shippingPostalCode : customer.billingPostalCode,
-    shipToCountry: hasShipping ? customer.shippingCountry : customer.billingCountry,
-    shipToPhone: customer.phone, shipToEmail: customer.email,
-    carrierAccountNumber: null, shippingInstructions: null,
-  };
-}
 
 function priorBillingSnapshot(order: typeof orders.$inferSelect) {
   return {
@@ -92,8 +68,8 @@ async function loadTransfer(tx: Tx, input: Target, lock: boolean) {
   )).orderBy(asc(orders.id)) : [];
   const transferableQuotes = linkedQuotes.filter(quote => (!quote.convertedToOrderId || quote.convertedToOrderId === orderId)
     && !siblings.some(other => other.id !== orderId && other.quoteId === quote.id)
-    && (quote.customerId !== null || quote.contactId === order.contactId)
-    && [order.customerId, customerId].includes(quote.customerId));
+    && quote.customerId === order.customerId
+    && (quote.customerId !== null || quote.contactId === order.contactId));
 
   const shipmentQuery = tx.select().from(shipments).where(and(eq(shipments.organizationId, organizationId), or(
     eq(shipments.orderId, orderId), eq(shipments.primaryOrderId, orderId),
@@ -151,7 +127,6 @@ async function loadTransfer(tx: Tx, input: Target, lock: boolean) {
   const ticketQuery = tx.select().from(pickupTickets).where(and(eq(pickupTickets.organizationId, organizationId), eq(pickupTickets.orderId, orderId)))
     .orderBy(asc(pickupTickets.id));
   const tickets = await (lock ? ticketQuery.for("update") : ticketQuery);
-  const currentTickets = tickets.filter(ticket => ["DRAFT", "READY_FOR_PICKUP"].includes(ticket.status));
   const [pendingPickupMessage] = await tx.select({ id: outboundNotifications.id }).from(outboundNotifications)
     .where(and(eq(outboundNotifications.organizationId, organizationId), eq(outboundNotifications.relatedType, "PICKUP_TICKET"),
       inArray(outboundNotifications.relatedId, tickets.map(ticket => ticket.id)), eq(outboundNotifications.status, "PENDING"))).limit(1);
@@ -164,7 +139,7 @@ async function loadTransfer(tx: Tx, input: Target, lock: boolean) {
   const currentInvoiceHolds = await Promise.all(invoiceIds.map(id => getBillingOwnershipReview(organizationId, id, tx)));
 
   const blockers: OrderCustomerTransferPreview["blockers"] = [];
-  const notes = ["Existing prices, tax amounts, terms, documents already delivered, payments and operational history are preserved."];
+  const notes = ["This correction preserves the entered PO references, billing and shipping details, prices, terms, and fulfillment records."];
   if (customerId === order.customerId) blockers.push({ message: "The Order already belongs to this Customer." });
   if (order.externalAccountingId || order.syncedAt) blockers.push({ message: "This Order has its own external accounting reference. Reconcile that reference with accounting before transferring the Order." });
   for (const invoice of activeInvoices) {
@@ -218,19 +193,19 @@ async function loadTransfer(tx: Tx, input: Target, lock: boolean) {
       blockers.push({ href: `/fulfillment/shipments/${shipment.id}`, message: "A draft shipment has an existing or unresolved carrier label. Resolve or void the label in Fulfillment first." });
     }
   }
-  if (drafts.length) notes.push("Unlabeled single-Order drafts use the new Customer's destination. Confirm Ship To and obtain fresh rates before dispatch.");
-  if (linkedShipments.some(shipment => shipment.status !== "DRAFT")) notes.push("Completed and void shipment documents retain their original sender and destination as history.");
-  if (currentTickets.length) notes.push("Current pickup tickets use the new Customer's contact details. Review the pickup instructions before handoff.");
-  if (transferableQuotes.length !== linkedQuotes.length) notes.push("Shared or third-party Quotes keep their existing ownership and historical Order link.");
+  if (transferableQuotes.length !== linkedQuotes.length) notes.push("Shared Quotes and Quotes under a different billing owner keep their existing ownership and links.");
   if (allInvoices.length !== activeInvoices.length) notes.push("Voided Invoices retain their historical billing owner.");
   if (copyJobs.some(job => job.status === "succeeded")) notes.push("Files already copied to the previous Customer's local folder require staff review. Queued copies are canceled.");
-  if (order.carrierAccountNumber || order.shippingInstructions || order.blindShippingAddress) notes.push("Review any custom shipping instructions, alternate sender, or carrier account before the next shipment.");
-  if (order.poNumber || activeInvoices.some(invoice => invoice.customerPoNumber)) notes.push("The previous Customer's PO references are retained in history. Add the new Customer's reference if applicable.");
   notes.push("Prior guest payment and public proof links are revoked. New portal access follows the new Customer's existing permissions.");
 
   const [previousCustomer] = order.customerId ? await tx.select({ name: customers.companyName }).from(customers).where(and(
     eq(customers.organizationId, organizationId), eq(customers.id, order.customerId),
   )) : [];
+  const [previousContact] = !order.customerId && order.contactId
+    ? await tx.select({ firstName: customerContacts.firstName, lastName: customerContacts.lastName }).from(customerContacts)
+      .where(and(eq(customerContacts.organizationId, organizationId), eq(customerContacts.id, order.contactId)))
+    : [];
+  const contactName = previousContact ? `${previousContact.firstName} ${previousContact.lastName}`.trim() : null;
   const invoiceReview = activeInvoices.map(invoice => ({
     id: invoice.id, number: invoiceNumber(invoice), status: invoice.status,
     reapprove: Boolean(invoice.accountingApprovedAt || invoice.accountingApprovedVersion || externalInvoice(invoice)),
@@ -240,19 +215,19 @@ async function loadTransfer(tx: Tx, input: Target, lock: boolean) {
   }));
   const preview: OrderCustomerTransferPreview = {
     orderNumber: order.displayNumber || order.orderNumber,
-    currentCustomer: { id: order.customerId, name: previousCustomer?.name || order.billToCompany || order.billToName || "Contact-only Order" },
+    currentCustomer: { id: order.customerId, name: previousCustomer?.name || contactName || order.billToCompany || order.billToName || "Contact-only Order" },
     newCustomer: { id: customer.id, name: customer.companyName }, invoices: invoiceReview, blockers, notes,
     review: createHash("sha256").update(JSON.stringify({
       order: [order.id, order.updatedAt, order.customerId, order.contactId], customer: [customer.id, customer.updatedAt],
       invoices: allInvoices.map(invoice => [invoice.id, invoice.invoiceVersion, invoice.updatedAt, invoice.status]),
       quotes: linkedQuotes.map(quote => [quote.id, quote.revision]), transferableQuotes: transferableQuotes.map(quote => quote.id),
-      shipments: linkedShipments.map(shipment => [shipment.id, shipment.updatedAt, shipment.status]),
+      shipments: linkedShipments.map(shipment => [shipment.id, shipment.updatedAt, shipment.status]), currentOwner: previousCustomer?.name || contactName,
       tickets: tickets.map(ticket => [ticket.id, ticket.updatedAt, ticket.status]),
       deliveries: deliveryJobs.map(job => [job.id, job.status]), copyJobs: copyJobs.map(job => [job.id, job.status]),
-      blockers, invoiceReview,
+      blockers, invoiceReview, notes,
     })).digest("hex"),
   };
-  return { preview, order, customer, orderScope, activeInvoices, invoiceIds, transferableQuotes, drafts, deliveryJobs, copyJobs, currentTickets, sentLogs };
+  return { preview, order, customer, orderScope, activeInvoices, invoiceIds, transferableQuotes, deliveryJobs, copyJobs, sentLogs };
 }
 
 export async function previewOrderCustomerTransfer(input: Target) {
@@ -281,28 +256,18 @@ export async function transferOrderCustomer(input: Confirmation): Promise<OrderC
       return { result: saved.result, campaignIds: [] };
     }
     const transfer = await loadTransfer(tx, input, true);
-    const { preview, order, customer, orderScope, activeInvoices, invoiceIds, transferableQuotes, drafts, deliveryJobs, copyJobs, currentTickets, sentLogs } = transfer;
+    const { preview, order, customer, orderScope, activeInvoices, invoiceIds, transferableQuotes, deliveryJobs, copyJobs, sentLogs } = transfer;
     if (preview.review !== input.review) throw new BillingOwnershipReviewError("The Order or an associated record changed. Review the transfer again.");
     if (preview.blockers.length) throw new BillingOwnershipReviewError(preview.blockers.map(blocker => blocker.message).join(" "));
 
     const now = new Date();
-    const snapshots = customerSnapshots(customer);
-    const ownership = { customerId: customer.id, contactId: null, ...snapshots };
-    await tx.update(orders).set({ ...ownership, poNumber: null, shippingAddress: null, packingSlipHtml: null,
-      blindShippingAddress: null, blindShippingAddressSource: null, updatedAt: sql`clock_timestamp()` }).where(orderScope);
+    const ownership = { customerId: customer.id, contactId: null };
+    await tx.update(orders).set({ ...ownership, updatedAt: sql`clock_timestamp()` }).where(orderScope);
     const transferredQuoteIds = transferableQuotes.map(quote => quote.id);
     if (transferredQuoteIds.length) {
       await tx.update(quotes).set({ ...ownership, customerName: customer.companyName })
         .where(and(eq(quotes.organizationId, organizationId), inArray(quotes.id, transferredQuoteIds)));
     }
-    for (const shipment of drafts) {
-      const shippingContext = await resolveShipmentShippingContext(organizationId, [orderId], tx);
-      await tx.update(shipments).set({ shippingContext, documentSnapshot: null, updatedAt: now })
-        .where(and(eq(shipments.organizationId, organizationId), eq(shipments.id, shipment.id)));
-    }
-    await tx.update(pickupTickets).set({ contactName: customer.displayName || customer.companyName, contactEmail: customer.email,
-      contactPhone: customer.phone, updatedAt: now }).where(and(eq(pickupTickets.organizationId, organizationId),
-      inArray(pickupTickets.id, currentTickets.map(ticket => ticket.id))));
     const invoiceLines = await tx.select().from(invoiceLineItems).where(inArray(invoiceLineItems.invoiceId, invoiceIds))
       .orderBy(asc(invoiceLineItems.id));
     for (const invoice of activeInvoices) {
@@ -312,7 +277,7 @@ export async function transferOrderCustomer(input: Confirmation): Promise<OrderC
       const previousEmail = sentLogs.filter(log => log.invoiceId === invoice.id).at(-1);
       await tx.update(invoices).set({
         ...accountingApprovalRevocationPatch(invoice, now),
-        customerId: customer.id, contactId: null, customerPoNumber: null, invoiceVersion: nextVersion,
+        ...ownership, invoiceVersion: nextVersion,
         modifiedAfterBilling: invoice.modifiedAfterBilling || invoice.status !== "draft",
         accountingUpdatedAt: now, updatedAt: now,
         ...(previousEmail && invoice.lastSentVersion == null ? {
@@ -352,7 +317,13 @@ export async function transferOrderCustomer(input: Confirmation): Promise<OrderC
     )).returning({ id: localFileCopyJobs.id });
     const followUps = await tx.update(portalFollowUpItems).set({ customerId: customer.id, customerName: customer.companyName, updatedAt: now })
       .where(and(eq(portalFollowUpItems.organizationId, organizationId), inArray(portalFollowUpItems.status, ["new", "pending"]),
-        or(eq(portalFollowUpItems.relatedOrderId, orderId), and(eq(portalFollowUpItems.entityType, "order"), eq(portalFollowUpItems.entityId, orderId)))))
+        or(isNull(portalFollowUpItems.customerId), order.customerId ? eq(portalFollowUpItems.customerId, order.customerId) : undefined),
+        or(
+          and(eq(portalFollowUpItems.entityType, "order"), eq(portalFollowUpItems.entityId, orderId)),
+          and(eq(portalFollowUpItems.relatedOrderId, orderId), or(
+            isNull(portalFollowUpItems.relatedQuoteId), inArray(portalFollowUpItems.relatedQuoteId, transferredQuoteIds),
+          )),
+        )))
       .returning({ id: portalFollowUpItems.id });
     const result = { customerId: customer.id, previousCustomerId: order.customerId, invoices: preview.invoices, notes: preview.notes };
     await tx.insert(auditLogs).values({
@@ -364,14 +335,10 @@ export async function transferOrderCustomer(input: Confirmation): Promise<OrderC
           postalCode: order.shipToPostalCode, country: order.shipToCountry, phone: order.shipToPhone, email: order.shipToEmail,
           carrierAccountNumber: order.carrierAccountNumber, shippingInstructions: order.shippingInstructions,
           blindShippingAddress: order.blindShippingAddress, blindShippingAddressSource: order.blindShippingAddressSource },
-        drafts: drafts.map(shipment => ({ id: shipment.id, shippingContext: shipment.shippingContext })),
-        pickupTickets: currentTickets.map(ticket => ({ id: ticket.id, contactName: ticket.contactName, contactEmail: ticket.contactEmail, contactPhone: ticket.contactPhone })),
         quotes: transferableQuotes.map(quote => ({ id: quote.id, customerId: quote.customerId, contactId: quote.contactId, revision: quote.revision })) },
       newValues: { requestId, review: input.review, reason: input.reason.trim(), transferredAt: now.toISOString(),
         customer: preview.newCustomer, orderNumber: preview.orderNumber, result,
-        records: { quoteIds: transferredQuoteIds, invoiceIds, draftShipmentIds: drafts.map(shipment => shipment.id),
-          pickupTicketIds: currentTickets.map(ticket => ticket.id),
-          followUps, revokedGuestLinks, revokedProofLinks, canceledJobs, canceledCopies } },
+        records: { quoteIds: transferredQuoteIds, invoiceIds, followUps, revokedGuestLinks, revokedProofLinks, canceledJobs, canceledCopies } },
     });
     return { result, campaignIds: [...new Set(canceledJobs.map(job => job.campaignId))] };
   });

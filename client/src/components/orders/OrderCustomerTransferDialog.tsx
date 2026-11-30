@@ -74,7 +74,7 @@ export function OrderCustomerTransferDialog({ orderId, currentCustomer, initialC
           </div>)}
         {result.notes.map(note => <p key={note}>{note}</p>)}
       </div> : <div className="space-y-3 text-sm">
-        <p><span className="font-medium">Current Customer</span> {preview?.currentCustomer.name || currentCustomer}</p>
+        <p><span className="font-medium">Current billing owner</span> {preview?.currentCustomer.name || currentCustomer}</p>
         <CustomerSelect value={customerId} label="New Customer" autoFocus={false} disabled={transfer.isPending}
           onChange={id => { transfer.reset(); setCustomerId(id); }} />
         {customerId && reviewQuery.isFetching && <p role="status">Reviewing Order and associated records…</p>}
