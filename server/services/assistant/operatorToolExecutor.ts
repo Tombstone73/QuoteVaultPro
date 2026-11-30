@@ -1,4 +1,5 @@
 import type { AssistantToolExecutionAudit } from "./orchestration";
+import type { ZodTypeAny } from "zod";
 import { AssistantOrchestrationService } from "./orchestration";
 import { createStage2AssistantToolAdapters } from "./assistantToolAdapters";
 import type { AssistantOperatorObservation, AssistantOperatorToolExecutor, AssistantOperatorTrustedContext } from "./operatorRuntime";
@@ -11,6 +12,13 @@ export type AssistantOperatorSemanticTool = {
    * the semantic service; this only helps capable providers express the small
    * business operation contract without internal persistence fields. */
   inputSchema?: Record<string, unknown>;
+  entityType?: string;
+  /** The same preparation binding supplies discovery and invocation; not another command registry. */
+  action?: Readonly<{
+    operation: string; nativeService: string; input: ZodTypeAny; preview: ZodTypeAny; result: ZodTypeAny;
+    requiredPermissions: readonly string[]; entityType: "order"; sideEffects: readonly string[];
+    overrides: string | null; validation: string; contextAvailable(context: AssistantOperatorTrustedContext): boolean;
+  }>;
   execute(input: { arguments: Record<string, unknown>; context: AssistantOperatorTrustedContext }): Promise<Omit<AssistantOperatorObservation, "step" | "toolName">>;
 };
 

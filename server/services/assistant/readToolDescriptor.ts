@@ -16,6 +16,10 @@ export interface AssistantReadSemantics {
  * refinements and normalization remain authoritative and are explicitly marked;
  * JSON Schema cannot encode arbitrary JavaScript predicates or trimming. */
 export function readInputJsonSchema(schema: ZodTypeAny): Record<string, unknown> {
+  if (schema instanceof z.ZodUnion || schema instanceof z.ZodDiscriminatedUnion) return { anyOf: schema.options.map(readInputJsonSchema) };
+  if (schema instanceof z.ZodLiteral) return { const: schema.value };
+  if (schema instanceof z.ZodNull) return { type: "null" };
+  if (schema instanceof z.ZodNullable) return { anyOf: [readInputJsonSchema(schema.unwrap()), { type: 'null' }] };
   if (schema instanceof z.ZodOptional) return readInputJsonSchema(schema.unwrap());
   if (schema instanceof z.ZodDefault) return { ...readInputJsonSchema(schema.removeDefault()), default: schema._def.defaultValue() };
   if (schema instanceof z.ZodEffects) {
@@ -43,6 +47,7 @@ export function readInputJsonSchema(schema: ZodTypeAny): Record<string, unknown>
           patterns.push(check.regex.source); break;
         case "datetime": result.format = "date-time"; result["x-runtime-datetime"] = { offset: check.offset, local: check.local, precision: check.precision }; break;
         case "trim": result["x-runtime-normalization"] = "trim"; break;
+        case "uuid": result.format = "uuid"; break;
         default: throw new Error(`Unsupported read input string check: ${check.kind}`);
       }
     }

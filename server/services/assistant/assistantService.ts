@@ -1278,15 +1278,16 @@ export class AssistantService {
       ? createQuoteEditorApplicationTools() : [];
     const physicalReadinessTools = !staffRoleDiscussion && request.context.entityType === "order" && hasPermission(actor, "assistant.fulfillment.add_note") && hasPermission(actor, "assistant.internal_staff") ? [createPhysicalReadinessTool()] : [];
     const productionCompletionTools = !staffRoleDiscussion && request.context.entityType === "order" && hasPermission(actor, "assistant.production.update_job_status") && hasPermission(actor, "assistant.internal_staff") ? [createProductionCompletionTool()] : [];
+    const forEntity = (entityType: string, tools: AssistantOperatorSemanticTool[]) => tools.map(tool => ({ ...tool, entityType }));
     const applicationOperations = createApplicationOperationTools([
       ...productionCompletionTools,
       ...physicalReadinessTools,
-      ...existingProductEditTools, ...productCloneTools, ...prepareFulfillmentPickupTools, ...purchaseOrderTools, ...orderPreparationTools.filter(tool => tool.name === "orders.prepare_create"),
-      ...quoteApplicationTools.filter((tool) => tool.name === "quotes.prepare_create"),
-      ...quoteEditorTools.filter((tool) => tool.name === "quotes.editor_save"),
-      ...materialProposalTools.filter((tool) => tool.name === "materials.prepare_action"),
+      ...forEntity("product", [...existingProductEditTools, ...productCloneTools]), ...forEntity("order", prepareFulfillmentPickupTools),
+      ...forEntity("purchase_order", purchaseOrderTools), ...forEntity("order", orderPreparationTools.filter(tool => tool.name === "orders.prepare_create")),
+      ...forEntity("quote", [...quoteApplicationTools.filter(tool => tool.name === "quotes.prepare_create"), ...quoteEditorTools.filter(tool => tool.name === "quotes.editor_save")]),
+      ...forEntity("material", materialProposalTools.filter(tool => tool.name === "materials.prepare_action")),
     ]);
-    const semanticTools: AssistantOperatorSemanticTool[] = [...productionCompletionTools, ...physicalReadinessTools, ...createAssistantAttachmentAnalysisTools(), ...purchaseOrderTools, ...orderPreparationTools, ...quoteApplicationTools, ...quoteEditorTools, ...applicationOperations, ...materialProposalTools, ...productIntentTools, ...prepareFulfillmentPickupTools, {
+    const semanticTools: AssistantOperatorSemanticTool[] = [...createAssistantAttachmentAnalysisTools(), ...purchaseOrderTools, ...orderPreparationTools, ...quoteApplicationTools, ...quoteEditorTools, ...applicationOperations, ...materialProposalTools, ...productIntentTools, ...prepareFulfillmentPickupTools, {
       name: "analysis.run",
       description: "Safely calculate over an already-authorized observation only. Arguments: purpose, dataset {source current_turn|trusted_task, toolName, optional array path}, and a declarative program. Available operations are filter, classify_range (AI-selected inclusive start/exclusive end labels), project, group, pivot, calculate (add/subtract/multiply/divide/average/percent_change), sort, limit, and summarize. Use classify_range + group + pivot + calculate for comparable-period analysis. It cannot run code, SQL, network, filesystem, or application-service access.",
       execute: async ({ arguments: args, context }) => {

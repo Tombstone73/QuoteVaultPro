@@ -36,7 +36,7 @@ globalThis.fetch = async (endpoint, init) => {
       last.result?.response ?? JSON.stringify(last.result);
     decision = { kind: 'complete', response: response || 'No result was returned.' };
   } else if (/^why are these lights red\??$/i.test(p.goal?.trim())) decision = call('orders.current_readiness', { view: 'operational' });
-  else if (/^mark line 2 production complete\.?$/i.test(p.goal?.trim())) decision = call('production.prepare_job_completion', { lineNumber: 2 });
+  else if (/^mark line 2 production complete\.?$/i.test(p.goal?.trim())) decision = call('application.prepare_change', { operation: 'production.complete_job', arguments: { lineNumber: 2 } });
   else if (/^what is the status of this order\??$/i.test(p.goal?.trim())) decision = call('orders.current_status', {});
   else decision = { kind: 'ask_user', question: 'Which single order line and operation do you mean?', missingInformation: ['operation'] };
   return Response.json({ model: 'synthetic-m5', choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: JSON.stringify(decision) } }] });

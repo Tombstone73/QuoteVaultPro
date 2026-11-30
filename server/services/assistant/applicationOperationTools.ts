@@ -1,27 +1,43 @@
 import type { AssistantOperatorSemanticTool } from "./operatorToolExecutor";
 import { canonicalCapabilityRegistry } from "./canonicalCapabilityRegistry";
+import { readInputJsonSchema } from "./readToolDescriptor";
+import type { AssistantOperatorTrustedContext } from "./operatorRuntime";
 
 /** A small, permission-filtered bridge to existing canonical preparation
  * adapters. The adapters prepare server-owned proposals; the execution-plan
  * service still validates the exact proposal, actor, tenant, and GO token. */
 export function createApplicationOperationTools(adapters: readonly AssistantOperatorSemanticTool[]): AssistantOperatorSemanticTool[] {
-  const operations = new Map(adapters.map((adapter) => [adapter.name, adapter]));
+  const operations = new Map<string, AssistantOperatorSemanticTool>();
+  for (const adapter of adapters) {
+    for (const id of adapter.action && adapter.action.operation !== adapter.name ? [adapter.name, adapter.action.operation] : [adapter.name]) {
+      if (operations.has(id)) throw new Error(`Duplicate preparation binding: ${id}`);
+      operations.set(id, adapter);
+    }
+  }
+  const available = (tool: AssistantOperatorSemanticTool, ctx: AssistantOperatorTrustedContext) => !tool.action ||
+    (tool.action.requiredPermissions.every(grant => ctx.permissions.includes(grant)) && tool.action.contextAvailable(ctx));
   const describe: AssistantOperatorSemanticTool = {
     name: "application.operations",
-    description: "Discover available application change operations, their supported fields and argument schemas. Discovery makes no change and grants no permission. Use the returned operation name with application.prepare_change.",
-    inputSchema: { type: "object", additionalProperties: false, properties: { query: { type: "string", maxLength: 80 } } },
+    description: "List available change operations for this user and context; optionally filter by entityType or query. Pass an exact returned name as operation to inspect its required arguments, effects and GO contract. Listing is not proof a particular record is eligible.",
+    inputSchema: { type: "object", additionalProperties: false, properties: { query: { type: "string", maxLength: 80 }, operation: { type: "string", maxLength: 120 }, entityType: { type: "string", maxLength: 80 } } },
     execute: async ({ arguments: args, context }) => {
-      if (Object.keys(args).some((key) => key !== "query") || args.query !== undefined && (typeof args.query !== "string" || args.query.length > 80))
-        return { status: "rejected", warning: "Supply only an optional operation query of at most 80 characters." };
+      if (Object.entries(args).some(([key,v]) => !["query","operation","entityType"].includes(key) || typeof v !== "string" || !v.trim() || v.length > (key === "operation" ? 120 : 80)))
+        return { status: "rejected", warning: "Use a short query, entity type, or exact operation name." };
+      if (typeof args.operation === "string") {
+        const tool = operations.get(args.operation);
+        if (!tool || !available(tool, context) || (args.entityType && args.entityType !== (tool.action?.entityType ?? tool.entityType))) return { status: "rejected", warning: "That operation is unavailable in the current context." };
+        const a = tool.action;
+        return { status: "succeeded", result: { status: "succeeded", data: { name: a?.operation ?? tool.name, description: tool.description, inputSchema: tool.inputSchema, confirmation: "GO after review", ...(a && { classification: "protected_change", nativeService: a.nativeService, requiredPermissions: a.requiredPermissions, entityType: a.entityType, sideEffects: a.sideEffects, overrides: a.overrides, validation: a.validation, previewSchema: readInputJsonSchema(a.preview), resultSchema: readInputJsonSchema(a.result) }) } } };
+      }
       const query = typeof args.query === "string" ? args.query.trim().toLowerCase() : "";
-      const available = Array.from(operations.values()).filter((adapter) => !query || `${adapter.name} ${adapter.description}`.toLowerCase().includes(query));
+      const matches = adapters.filter(tool => available(tool, context) && (!args.entityType || args.entityType === (tool.action?.entityType ?? tool.entityType)) && query.split(/\s+/).every(term => `${tool.action?.operation ?? tool.name} ${tool.description}`.toLowerCase().includes(term)));
       const adapterGaps = canonicalCapabilityRegistry.filter((capability) => capability.source === "ui_compatibility"
         && capability.requiredGrant && context.permissions.includes(capability.requiredGrant)
         && (!query || `${capability.sourceId} ${capability.purpose}`.toLowerCase().includes(query)))
         .map((capability) => ({ operation: capability.sourceId, classification: "application_operation_missing_assistant_adapter",
           description: capability.purpose, permissionRequired: capability.requiredGrant }));
-      return { status: "succeeded", result: { status: "succeeded", data: { operations: available.map((adapter) => ({
-        name: adapter.name, description: adapter.description, inputSchema: adapter.inputSchema ?? { type: "object" }, confirmation: "GO after review",
+      return { status: "succeeded", result: { status: "succeeded", data: { operations: matches.map((adapter) => ({
+        name: adapter.action?.operation ?? adapter.name, description: adapter.description, confirmation: "GO after review",
       })), adapterGaps, notice: "The server checks current permissions, target identity, and canonical validation again when preparing and executing a change. An adapter gap means the staff application has an operation that this assistant cannot prepare yet; an absent entry alone does not prove the application lacks an operation." } } };
     },
   };
@@ -36,7 +52,7 @@ export function createApplicationOperationTools(adapters: readonly AssistantOper
         || !args.arguments || typeof args.arguments !== "object" || Array.isArray(args.arguments))
         return { status: "rejected", warning: "Supply a discovered operation and its business arguments." };
       const adapter = operations.get(args.operation);
-      if (!adapter) return { status: "rejected", warning: "That application change operation is unavailable for this signed-in user or session." };
+      if (!adapter || !available(adapter, context)) return { status: "rejected", warning: "That application change operation is unavailable for this signed-in user or session." };
       return adapter.execute({ arguments: args.arguments as Record<string, unknown>, context });
     },
   };

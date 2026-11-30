@@ -1,6 +1,7 @@
 import { expect, jest, test } from "@jest/globals";
 import { assistantContextEnvelopeSchema } from "@shared/assistantContracts";
 import { createPhysicalReadinessTool } from "../services/assistant/physicalReadinessTool";
+import { createApplicationOperationTools } from "../services/assistant/applicationOperationTools";
 import type { readOrderFulfillmentReadiness } from "../services/assistant/orderFulfillmentReadinessRead";
 import type { previewPhysicalReadinessAdjustment } from "../services/assistant/physicalReadinessAdjustment";
 
@@ -11,9 +12,11 @@ const args = { quantity: 5, lineNumber: 2, mode: "target", reason };
 const read = jest.fn<typeof readOrderFulfillmentReadiness>();
 const preview = jest.fn<typeof previewPhysicalReadinessAdjustment>();
 function prepare(goal: string, input: Record<string, unknown> = args, context = page) {
-  return createPhysicalReadinessTool(read, preview).execute({ arguments: input, context: { goal, context, permissions: ["assistant.internal_staff", "assistant.fulfillment.add_note"], scope: { organizationId: "org", userId: "actor" }, actor: { userId: "actor", email: null }, conversationId: "conversation", correlationId: "turn" } });
+  const [, prepareChange] = createApplicationOperationTools([createPhysicalReadinessTool(read, preview)]);
+  return prepareChange.execute({ arguments: { operation: "fulfillment.adjust_physical_readiness", arguments: input }, context: { goal, context, permissions: ["assistant.internal_staff", "assistant.fulfillment.add_note"], scope: { organizationId: "org", userId: "actor" }, actor: { userId: "actor", email: null }, conversationId: "conversation", correlationId: "turn" } });
 }
 test.each([
+  [`Set line 2 ready to 5 after intaking these orders because ${reason}`, args],
   ["Is line 2 ready? Do not override anything.", args],
   ["Set line 2 ready to 5", { ...args, reason: "Set line 2 ready to 5" }],
   [`Increase line 2 unready quantity by 5 because ${reason}`, { ...args, mode: "delta" }],

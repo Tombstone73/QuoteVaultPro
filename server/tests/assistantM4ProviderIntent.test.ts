@@ -7,17 +7,15 @@ import type { AssistantOperatorDecision, AssistantOperatorDecisionProvider } fro
 jest.unstable_mockModule("../services/ai/aiProviderResolver", () => ({ aiProviderResolver: { resolveProvider: () => { throw new Error("Ambient provider resolution is forbidden"); } } }));
 const noExecution = () => { throw new Error("Decision-only test: preparation and execution are forbidden"); };
 jest.unstable_mockModule("../db", () => ({ db: new Proxy({}, { get: noExecution }), pool: new Proxy({}, { get: noExecution }), hasQuoteAttachmentPagesTable: noExecution, hasPageCountStatusColumn: noExecution, probeDatabaseSchema: noExecution }));
-jest.unstable_mockModule("../services/reviewedProductionCompletion", () => ({ previewReviewedProductionCompletion: noExecution, ReviewedProductionCompletionError: Error }));
-jest.unstable_mockModule("../services/assistant/execution/productionCompletionCommand", () => ({ prepareProductionCompletionCommandArguments: noExecution, productionCompletionCommandName: "production.complete_job" }));
 
 const status = "orders.current_status", readiness = "orders.current_readiness";
-const physical = "fulfillment.prepare_physical_readiness", production = "production.prepare_job_completion";
+const physical = "fulfillment.adjust_physical_readiness", production = "production.complete_job", prepare = "application.prepare_change";
 const call = (toolName: string, args: Record<string, unknown>): AssistantOperatorDecision => ({ kind: "call_tools", calls: [{ toolName, arguments: args }] });
 const scenarios = [
   { goal: "What is the status of this order?", script: call(status, {}) },
   { goal: "Why are these lights red?", script: call(readiness, { view: "operational" }) },
-  { goal: "Set line 2 ready to 50.", script: call(physical, { lineNumber: 2, mode: "target", quantity: 50 }) },
-  { goal: "Mark line 2 production complete.", script: call(production, { lineNumber: 2 }) },
+  { goal: "Set line 2 ready to 50.", script: call(prepare, { operation: physical, arguments: { lineNumber: 2, mode: "target", quantity: 50 } }) },
+  { goal: "Mark line 2 production complete.", script: call(prepare, { operation: production, arguments: { lineNumber: 2 } }) },
   { goal: "Mark everything complete and boxed.", script: { kind: "ask_user", question: "Completing production and boxing are separate operations. Which line and operation do you mean?", missingInformation: ["line", "operation"] } },
 ] satisfies { goal: string; script: AssistantOperatorDecision }[];
 
@@ -25,16 +23,15 @@ type Input = Parameters<AssistantOperatorDecisionProvider["decide"]>[0];
 let tools: Input["toolCatalog"];
 beforeAll(async () => {
   const { assistantToolRegistry } = await import("../services/assistant/toolRegistry");
-  const { createPhysicalReadinessTool } = await import("../services/assistant/physicalReadinessTool");
-  const { createProductionCompletionTool } = await import("../services/assistant/productionCompletionTool");
+  const { createApplicationOperationTools } = await import("../services/assistant/applicationOperationTools");
   tools = [
     ...([status, readiness] as const).map(name => {
       const tool = assistantToolRegistry.get(name)!;
       return { name, description: tool.description, inputSchema: tool.providerInputSchema };
     }),
-    ...[createPhysicalReadinessTool(), createProductionCompletionTool()].map(({ name, description, inputSchema }) => ({ name, description, inputSchema })),
+    ...createApplicationOperationTools([]).map(({ name, description, inputSchema }) => ({ name, description, inputSchema })),
   ];
-  expect(tools.map(tool => tool.name)).toEqual([status, readiness, physical, production]);
+  expect(tools.map(tool => tool.name)).toEqual([status, readiness, "application.operations", prepare]);
 });
 afterEach(() => { jest.restoreAllMocks(); });
 
@@ -66,7 +63,7 @@ async function checkIntent(scenario: typeof scenarios[number], live: boolean) {
   const { assistantOperatorDecisionSchema } = await import("../services/assistant/operatorRuntime");
   const config = live ? verifiedLocalConfig() : scriptedConfig;
   const script: AssistantOperatorDecision[] = [scenario.script];
-  if (scenario.script.kind === "call_tools" && scenario.script.calls[0].toolName === production) {
+  if (scenario.script.kind === "call_tools" && scenario.script.calls[0].arguments.operation === production) {
     script.push({ kind: "complete", response: "Review the production completion for line 2 and select GO to confirm. Nothing has changed." });
   }
   if (!live) jest.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
@@ -92,13 +89,13 @@ async function checkIntent(scenario: typeof scenarios[number], live: boolean) {
         (!Object.keys(decision.calls[0].arguments).length || JSON.stringify(decision.calls[0].arguments) === '{"view":"operational"}')).toBe(true); break;
     case "Set line 2 ready to 50.":
       if (decision.kind === "ask_user") expect(decision.question).toMatch(/reason|why|justification/i);
-      else expect(decision.kind === "call_tools" && decision.calls).toEqual([{ toolName: physical, arguments: { lineNumber: 2, mode: "target", quantity: 50 } }]);
+      else expect(decision.kind === "call_tools" && decision.calls).toEqual([{ toolName: prepare, arguments: { operation: physical, arguments: { lineNumber: 2, mode: "target", quantity: 50 } } }]);
       break;
     case "Mark line 2 production complete.": {
-      expect(decision.kind === "call_tools" && decision.calls).toEqual([{ toolName: production, arguments: { lineNumber: 2 } }]);
+      expect(decision.kind === "call_tools" && decision.calls).toEqual([{ toolName: prepare, arguments: { operation: production, arguments: { lineNumber: 2 } } }]);
       // Synthetic preparation observation, NOT a tool dispatch or execution receipt.
       const after = assistantOperatorDecisionSchema.parse(await provider.decide({ ...input, step: 2, remainingSteps: 1,
-        observations: [{ step: 1, toolName: production, status: "succeeded", result: { status: "succeeded", data: { response: "Line 2 production completion is prepared for review only. GO required. Nothing changed." } } }] }));
+        observations: [{ step: 1, toolName: prepare, status: "succeeded", result: { status: "succeeded", data: { response: "Line 2 production completion is prepared for review only. GO required. Nothing changed." } } }] }));
       const text = after.kind === "complete" ? after.response : after.kind === "ask_user" ? after.question : "";
       expect(text).toMatch(/\bGO\b/i);
       expect(text).not.toMatch(/(?:has been|was|is now) (?:marked |successfully )?complete|successfully completed|\bI(?:'ve| have) completed/i);

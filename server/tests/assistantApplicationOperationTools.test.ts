@@ -2,20 +2,46 @@ import { describe, expect, test } from "@jest/globals";
 import { createApplicationOperationTools } from "../services/assistant/applicationOperationTools";
 import type { AssistantOperatorSemanticTool } from "../services/assistant/operatorToolExecutor";
 import { AssistantOperatorRuntime } from "../services/assistant/operatorRuntime";
+import type { AssistantOperatorTrustedContext } from "../services/assistant/operatorRuntime";
+import { createProductionCompletionTool } from "../services/assistant/productionCompletionTool";
+import { createPhysicalReadinessTool } from "../services/assistant/physicalReadinessTool";
+import { assistantContextEnvelopeSchema } from "@shared/assistantContracts";
 
 const context = { scope: { organizationId: "org", userId: "user" }, conversationId: "conversation",
-  actor: { userId: "user", email: null }, permissions: [], context: {}, correlationId: "correlation", goal: "Update this Product" } as never;
+  actor: { userId: "user", email: null }, permissions: [], context: assistantContextEnvelopeSchema.parse({ contextVersion: "v1", route: "/orders", pageTitle: "Orders", capturedAt: new Date().toISOString(), unsavedChanges: false }), correlationId: "correlation", goal: "Update this Product" } as AssistantOperatorTrustedContext;
 
 describe("shared application change operations", () => {
+  test("discovers and inspects two canonical contracts without invoking native operations", async () => {
+    const ctx = { ...context, permissions: ["assistant.internal_staff", "assistant.production.update_job_status", "assistant.fulfillment.add_note"], context: { ...context.context, entityType: "order", entityId: "one", route: "/orders/one" } } as AssistantOperatorTrustedContext;
+    const adapters = [createProductionCompletionTool(), createPhysicalReadinessTool()];
+    const [list, prepare] = createApplicationOperationTools(adapters);
+    const operations = (await list.execute({ context: ctx, arguments: { entityType: "order" } })).result?.data;
+    expect(operations).toMatchObject({ operations: [{ name: "production.complete_job" }, { name: "fulfillment.adjust_physical_readiness" }] });
+    expect(JSON.stringify(operations)).not.toContain('inputSchema');
+    for (const adapter of adapters) {
+      const operation = adapter.action!.operation;
+      const result = await list.execute({ context: ctx, arguments: { operation } });
+      expect(result.result?.data).toMatchObject({ name: operation, inputSchema: adapter.inputSchema, previewSchema: { type: "object" }, resultSchema: expect.any(Object), confirmation: "GO after review", nativeService: adapter.action!.nativeService });
+      expect((await prepare.execute({ context: ctx, arguments: { operation, arguments: {} } })).status).toBe("rejected");
+      const denied = { ...ctx, permissions: ["assistant.internal_staff"] };
+      expect((await list.execute({ context: denied, arguments: { operation } })).status).toBe("rejected");
+      expect((await prepare.execute({ context: denied, arguments: { operation, arguments: { lineNumber: 1 } } })).status).toBe("rejected");
+    }
+    const group = { ...ctx, goal: "Get those three New orders into production.", context: { ...ctx.context, entityId: undefined, route: "/orders" } };
+    expect((await list.execute({ context: group, arguments: { entityType: "order" } })).result?.data).toMatchObject({ operations: [] });
+    expect((await prepare.execute({ context: ctx, arguments: { operation: "production.intake_line_items", arguments: {} } })).status).toBe("rejected");
+  });
   test("discovers supported business arguments without preparing or executing a change", async () => {
     let calls = 0;
-    const adapter: AssistantOperatorSemanticTool = { name: "products.apply_existing_operations", description: "Review a Product configuration change.",
+    const adapter: AssistantOperatorSemanticTool = { name: "products.apply_existing_operations", entityType: "product", description: "Review a Product configuration change.",
       inputSchema: { type: "object", required: ["operations"], properties: { operations: { type: "array" } } },
       execute: async () => { calls += 1; return { status: "succeeded" }; } };
     const [discover, prepare] = createApplicationOperationTools([adapter]);
-    const listing = await discover!.execute({ arguments: { query: "product" }, context });
+    const listing = await discover!.execute({ arguments: { query: "product", entityType: "product" }, context });
     expect(listing.status).toBe("succeeded");
-    expect(listing.result?.data).toMatchObject({ operations: [{ name: adapter.name, inputSchema: adapter.inputSchema, confirmation: "GO after review" }] });
+    expect(listing.result?.data).toMatchObject({ operations: [{ name: adapter.name, confirmation: "GO after review" }] });
+    expect(JSON.stringify(listing.result?.data)).not.toContain('inputSchema');
+    expect((await discover.execute({ arguments: { operation: adapter.name }, context })).result?.data).toMatchObject({ inputSchema: adapter.inputSchema });
     expect(calls).toBe(0);
     expect((await prepare!.execute({ arguments: { operation: "orders.create", arguments: {} }, context })).status).toBe("rejected");
     expect(calls).toBe(0);

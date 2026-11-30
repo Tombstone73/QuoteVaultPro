@@ -4,7 +4,7 @@ import express from "express";
 import request from "supertest";
 import { and, eq } from "drizzle-orm";
 import * as schema from "@shared/schema";
-import { assistantContextEnvelopeSchema } from "@shared/assistantContracts";
+import { assistantContextEnvelopeSchema, assistantStructuredCardSchema } from "@shared/assistantContracts";
 import { buildOrderReadinessLights } from "@shared/orderReadinessLights";
 import { db, pool } from "../db";
 import { registerProductionJobsRoutes } from "../routes/productionJobs.routes";
@@ -16,6 +16,12 @@ import { DrizzleAssistantExecutionRepository } from "../storage/assistantExecuti
 import { ExecutionPlanningService } from "../services/assistant/execution/executionPlanningService";
 import { createProductionCompletionExecutionCommand, productionCompletionCommandName, prepareProductionCompletionCommandArguments } from "../services/assistant/execution/productionCompletionCommand";
 import type { ExecutionActorScope } from "../services/assistant/execution/types";
+import { AssistantService } from "../services/assistant/assistantService";
+import { DrizzleAssistantRepository } from "../storage/assistant.repo";
+import { createAssistantOperatorToolExecutor } from "../services/assistant/operatorToolExecutor";
+import type { AssistantOperatorDecisionProvider } from "../services/assistant/operatorRuntime";
+import { registerAssistantExecutionRoutes } from "../routes/assistantExecution.routes";
+import { resolveAssistantActorAuthority } from "../services/assistant/actorAuthorityResolver";
 
 // Real isolated PostgreSQL, ordinary Production-board route and reviewed native
 // service. NO workflow/repository/provider mocks. Authenticated HTTP identity and
@@ -96,6 +102,20 @@ async function saved(f: Fixture) {
   const [line] = await db.select().from(schema.orderLineItems).where(eq(schema.orderLineItems.id, f.lineId));
   const [order] = await db.select().from(schema.orders).where(eq(schema.orders.id, f.orderId));
   return { jobs, events, timeline, audits, line, order };
+}
+
+function nativeTimeline(state: Awaited<ReturnType<typeof saved>>, f: Fixture) {
+  const ids = new Map<string, string>([[f.orderId, "order"], [f.lineId, "line"], [f.jobId, "original-job"],
+    ...state.jobs.filter(job => job.id !== f.jobId).map(job => [job.id, `successor:${job.stationKey}`] as [string, string])]);
+  const normalize = (value: unknown, key = ""): unknown => {
+    if (key === "seconds") return "elapsed-seconds";
+    if (typeof value === "string") return ids.get(value) ?? (/^\d{4}-\d\d-\d\dT/.test(value) ? "native-clock" : value);
+    if (Array.isArray(value)) return value.map(item => normalize(item));
+    if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([name, item]) => [name, normalize(item, name)]));
+    return value;
+  };
+  return state.timeline.map(event => JSON.stringify(normalize({ jobId: event.productionJobId, type: event.type,
+    actorUserId: event.actorUserId, orderId: event.orderId, lineId: event.orderLineItemId, payload: event.payload }))).sort();
 }
 
 function normalApp() {
@@ -384,4 +404,126 @@ test("normal completion after GO review invalidates that GO rather than repeatin
   expect((await service.getPlan(executionScope(), plan.id)).status).toBe("invalidated");
   expectOnlyChanged(before, await snapshot(), ["ai_execution_plans", "ai_confirmations", "ai_audit_events"]);
   expect((await saved(f)).events.filter(event => event.payload.eventType === "production_job_completed")).toHaveLength(1);
+});
+
+test("natural-language completion discovers and inspects the native action, persists its line-2 proposal, and GO replays one native receipt", async () => {
+  // A different running first line makes lineNumber:2 observable and keeps the
+  // parent unfinished. Neither the provider nor the browser supplies a job ID.
+  async function twoLines() {
+    const f = await fixture(), firstLineId = randomUUID(), firstJobId = randomUUID();
+    await db.transaction(async tx => {
+      await tx.update(schema.orderLineItems).set({ sortOrder: 1 }).where(eq(schema.orderLineItems.id, f.lineId));
+      await tx.insert(schema.orderLineItems).values({ id: firstLineId, orderId: f.orderId, productId: product, sortOrder: 0,
+        description: "Unrelated first line must remain running", quantity: 1, unitPrice: "0", totalPrice: "0",
+        workflowState: "in_production", status: "in_production", requiresPrepress: false, requiresDesign: false, requiresProofApproval: false });
+      await tx.insert(schema.productionJobs).values({ id: firstJobId, organizationId: org, orderId: f.orderId,
+        lineItemId: firstLineId, stationKey: "roll", stepKey: "queued", status: "in_progress", startedAt: new Date() });
+    });
+    return { ...f, firstLineId, firstJobId };
+  }
+  const direct = await twoLines(), assisted = await twoLines();
+  await ordinary(direct);
+  const historical = await commercial(assisted), initial = await saved(assisted);
+  const [firstJobBefore] = await db.select().from(schema.productionJobs).where(eq(schema.productionJobs.id, assisted.firstJobId));
+  const [firstLineBefore] = await db.select().from(schema.orderLineItems).where(eq(schema.orderLineItems.id, assisted.firstLineId));
+  const detail = await reader.getOrderById(org, assisted.orderId);
+  const displayed = detail!.lineItems.map(line => line.id);
+  expect(displayed).toEqual([assisted.firstLineId, assisted.lineId]);
+  const context = assistantContextEnvelopeSchema.parse({ contextVersion: "v1", route: `/orders/${assisted.orderId}`,
+    pageTitle: "Order", entityType: "order", entityId: assisted.orderId, displayedOrderLineIds: displayed,
+    capturedAt: new Date().toISOString(), unsavedChanges: false });
+  const repository = new DrizzleAssistantRepository(), assistantScope = { organizationId: org, userId: actor };
+  const conversation = await repository.createConversation({ ...assistantScope, title: "Synthetic native gateway acceptance" });
+  const goal = "Mark line 2 production complete.";
+  const expectedCalls = [
+    { toolName: "application.operations", arguments: { entityType: "order" } },
+    { toolName: "application.operations", arguments: { operation: "production.complete_job" } },
+    { toolName: "application.prepare_change", arguments: { operation: "production.complete_job", arguments: { lineNumber: 2 } } },
+  ];
+  let decisions = 0;
+  const calls: typeof expectedCalls = [];
+  const provider: AssistantOperatorDecisionProvider = { async decide(input) {
+    expect(input.goal).toBe(goal);
+    expect(input.observations).toHaveLength(decisions);
+    const last = input.observations.at(-1);
+    if (last) expect(last.status).toBe("succeeded");
+    if (decisions === 1) expect(last!.result!.data).toMatchObject({ operations: expect.arrayContaining([
+      expect.objectContaining({ name: "production.complete_job", confirmation: "GO after review" }),
+    ]) });
+    if (decisions === 2) expect(last!.result!.data).toMatchObject({ name: "production.complete_job", classification: "protected_change",
+      nativeService: "executeReviewedProductionCompletion", confirmation: "GO after review", inputSchema: expect.any(Object), previewSchema: expect.any(Object), resultSchema: expect.any(Object) });
+    // Decisions are scripted, not a live model. Discovery, preparation, native
+    // preview, persistence, the planning HTTP routes and GO are NOT mocked.
+    const call = expectedCalls[decisions++];
+    return call ? { kind: "call_tools", calls: [call] }
+      : { kind: "complete", response: "Review line 2's production completion. Nothing has been submitted; use the dedicated GO confirmation after reviewing it." };
+  } };
+  const authority = resolveAssistantActorAuthority({ actorUserId: actor, organizationId: org, organizationRole: "owner",
+    authenticationSource: "authenticated_request", tenantSource: "tenant_context" });
+  const service = new AssistantService(repository, { getCapabilities: async () => ({ enabled: true, toolsEnabled: true, providerConfigured: true }) },
+    undefined, undefined, undefined, undefined, undefined, () => provider, undefined, undefined,
+    (audit, semanticTools) => {
+      const native = createAssistantOperatorToolExecutor(audit, semanticTools);
+      return { catalog: native.catalog, execute: async input => {
+        calls.push({ toolName: input.toolName, arguments: input.arguments } as typeof expectedCalls[number]);
+        expect(input.context.context.displayedOrderLineIds).toEqual(displayed);
+        expect(input.context.scope).toEqual(assistantScope);
+        return native.execute(input);
+      } };
+    }, { resolveProvider: async () => ({ enabled: true, provider: "openai", model: "synthetic-no-transport",
+      endpoint: "https://never-called.example.invalid", apiKey: "synthetic", providerMode: "printershero_managed" }) } as any);
+  const beforePreparation = await snapshot();
+  const turn = await service.createTurn(assistantScope, conversation.id, { userId: actor, email: null, ipAddress: null,
+    userAgent: null, organizationRole: "owner", permissions: authority.grants }, { message: goal, context, attachmentIds: [] });
+  expect(turn.status).toBe("responded"); expect(decisions).toBe(4); expect(calls).toEqual(expectedCalls);
+  expect(await saved(assisted)).toEqual(initial);
+  expectOnlyChanged(beforePreparation, await snapshot(), ["ai_operator_tasks", "ai_turns", "ai_messages", "ai_context_snapshots", "ai_conversations", "ai_audit_events", "ai_tool_executions"]);
+  const stored = await new DrizzleAssistantRepository().getConversation({ ...assistantScope, conversationId: conversation.id });
+  const storedMessage = stored!.messages.find(message => message.id === turn.assistantMessage.id)!;
+  const storedCards = (storedMessage.structuredCards ?? []).map(card => assistantStructuredCardSchema.parse(card));
+  const proposal = storedCards.find(card => card.kind === "action_proposal" && card.plan?.action === productionCompletionCommandName);
+  expect(proposal).toBeDefined();
+  if (!proposal || proposal.kind !== "action_proposal" || !proposal.plan) throw new Error("Native gateway did not persist its proposal");
+  expect(proposal.plan.arguments).toMatchObject({ preview: { scope: { organizationId: org, actorUserId: actor,
+    orderId: assisted.orderId, lineItemId: assisted.lineId }, jobId: assisted.jobId } });
+  const [storedContext] = await db.select().from(schema.aiContextSnapshots).where(eq(schema.aiContextSnapshots.turnId, turn.turnId));
+  expect(storedContext.sanitizedContext.displayedOrderLineIds).toEqual(displayed);
+
+  function planningApp() {
+    const app = express(); app.use(express.json());
+    const auth: express.RequestHandler = (req, _res, next) => { Object.assign(req, { user: { id: actor, accountType: "INTERNAL_USER" } }); next(); };
+    const tenant: express.RequestHandler = async (req, res, next) => {
+      const [membership] = await db.select().from(schema.userOrganizations).where(and(eq(schema.userOrganizations.organizationId, org), eq(schema.userOrganizations.userId, actor)));
+      if (!membership) { res.sendStatus(403); return; }
+      Object.assign(req, { organizationId: org, orgRole: membership.role }); next();
+    };
+    registerAssistantExecutionRoutes(app, { isAuthenticated: auth, tenantContext: tenant }, { service: planner(),
+      conversationRepository: new DrizzleAssistantRepository(), enablement: { isEnabled: async () => true } });
+    return app;
+  }
+  const planned = await request(planningApp()).post(`/api/assistant/conversations/${conversation.id}/plans`).send({ turnId: turn.turnId, context });
+  expect(planned.status).toBe(201);
+  const { plan, confirmationToken } = planned.body.data;
+  expect(plan).toMatchObject({ action: productionCompletionCommandName, turnId: turn.turnId, status: "awaiting_confirmation", executable: true });
+  const confirm = { expectedPlanVersion: plan.planVersion, confirmationToken, context };
+  const beforeGO = await snapshot();
+  const first = await request(planningApp()).post(`/api/assistant/plans/${plan.id}/confirmations`).send(confirm);
+  expect(first.status).toBe(200); expect(first.body.data.result.status).toBe("succeeded");
+  expect(first.body.data.result.summary).toContain(`Completed production job ${assisted.jobId}`);
+  const after = await snapshot();
+  expectOnlyChanged(beforeGO, after, [...mutationTables, "ai_execution_plans", "ai_confirmations", "ai_execution_steps", "ai_idempotency_records", "ai_audit_events"]);
+  const replay = await request(planningApp()).post(`/api/assistant/plans/${plan.id}/confirmations`).send(confirm);
+  expect(replay.status).toBe(200); expect(replay.body.data.result).toEqual(first.body.data.result);
+  const restored = await request(planningApp()).get(`/api/assistant/plans/${plan.id}`);
+  expect(restored.status).toBe(200); expect(restored.body.data.executionResult).toEqual(first.body.data.result);
+  expect(await snapshot()).toEqual(after);
+  const state = await saved(assisted), native = await saved(direct);
+  expect(nativeTimeline(state, assisted)).toEqual(nativeTimeline(native, direct));
+  expect(state.jobs).toHaveLength(2);
+  expect(state.events.filter(event => event.payload.eventType === "production_job_completed")).toHaveLength(1);
+  expect(state.events.filter(event => event.type === "timer_stopped")).toHaveLength(1); expect(state.audits).toHaveLength(1);
+  expect(state.order).toMatchObject({ state: "open", status: "in_production", productionCompletedAt: null });
+  expect((await db.select().from(schema.productionJobs).where(eq(schema.productionJobs.id, assisted.firstJobId)))[0]).toEqual(firstJobBefore);
+  expect((await db.select().from(schema.orderLineItems).where(eq(schema.orderLineItems.id, assisted.firstLineId)))[0]).toEqual(firstLineBefore);
+  expect(await commercial(assisted)).toEqual(historical);
 });

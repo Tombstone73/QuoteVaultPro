@@ -1,8 +1,13 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { AssistantOperatorSemanticTool } from "./operatorToolExecutor";
+import type { AssistantOperatorTrustedContext } from "./operatorRuntime";
+import { readInputJsonSchema } from "./readToolDescriptor";
 import { readOrderFulfillmentReadiness } from "./orderFulfillmentReadinessRead";
-import { previewPhysicalReadinessAdjustment, PhysicalReadinessAdjustmentError } from "./physicalReadinessAdjustment";
+import {
+  previewPhysicalReadinessAdjustment, PhysicalReadinessAdjustmentError,
+  physicalReadinessAdjustmentPreviewSchema, physicalReadinessAdjustmentResultSchema,
+} from "./physicalReadinessAdjustment";
 import { physicalReadinessCommandName, preparePhysicalReadinessCommandArguments } from "./execution/physicalReadinessCommand";
 
 const requestSchema = z.object({
@@ -14,7 +19,22 @@ export function createPhysicalReadinessTool(read = readOrderFulfillmentReadiness
   return {
     name: "fulfillment.prepare_physical_readiness",
     description: "Prepare ONLY a directly requested physical ready/waiting quantity correction for one order line. This is NOT a production completion, boxing, pickup or shipment. For 'mark line 2 production complete' explain the distinction and ask if a physical ready-count adjustment is intended. Never substitute this operation. Resolve an explicit ID or the one-based displayed line number on the current Fulfillment order. Extract the requested integer as target (set to) or signed delta (add/remove); ask if ambiguous. Copy the operator's stated reason verbatim. Do not invent a reason. GO is required; this tool does not write.",
-    inputSchema: { type: "object", additionalProperties: false, required: ["quantity", "mode"], properties: { lineId: { type: "string" }, lineNumber: { type: "integer", minimum: 1 }, quantity: { type: "integer" }, mode: { enum: ["target", "delta"] }, reason: { type: "string" } } },
+    inputSchema: readInputJsonSchema(requestSchema),
+    action: {
+      operation: physicalReadinessCommandName,
+      nativeService: "canonicalFulfillmentOperations.adjustReadyQuantities",
+      input: requestSchema,
+      preview: physicalReadinessAdjustmentPreviewSchema,
+      result: physicalReadinessAdjustmentResultSchema,
+      requiredPermissions: ["assistant.fulfillment.add_note", "assistant.internal_staff"],
+      entityType: "order",
+      sideEffects: ["After protected GO, adjusts one line's physical ready quantity and records the reason in native fulfillment history. Production jobs stay unchanged; no shipment, pickup, customer notification or invoice is created."],
+      overrides: "An explicit physical-readiness override may use the existing 'AI Override' fallback reason; this is not a production-completion override.",
+      validation: "Requires an explicit single-line physical ready target or delta and a verbatim reason, unless the existing explicit override guard applies. Existing intent, current-order, displayed-line, native authority, nonzero-delta and fresh ready-quantity checks remain enforced; the protected command revalidates the reviewed actor, tenant, authority and readiness before native execution.",
+      contextAvailable: (context: AssistantOperatorTrustedContext) =>
+        context.permissions.includes("assistant.fulfillment.add_note") && context.permissions.includes("assistant.internal_staff") &&
+        context.context.entityType === "order" && Boolean(context.context.entityId),
+    },
     async execute({ arguments: raw, context }) {
       const clarify = (warning: string) => ({ status: "rejected" as const, failureCategory: "business_validation" as const, warning });
       const page = context.context;
@@ -28,6 +48,7 @@ export function createPhysicalReadinessTool(read = readOrderFulfillmentReadiness
       const reasonClause = /(?:\breason\s*:\s*|\bbecause\s+)([^\n]+)$/i.exec(message);
       // A provider cannot erase part of the instruction by submitting it as the reason.
       const instruction = (reasonClause ? message.slice(0, reasonClause.index) : message).replace(/[\u2018\u2019]/g, "'").trim();
+      if (/\b(?:after|before|once|then|provided|when)\b/i.test(instruction)) return clarify("A dependent operation cannot be included in this single-line review. Specify the physical adjustment separately once its prerequisites are met.");
       if (reasonClause?.[1].trim() !== reason) return clarify("Specify the reason after 'because' or 'reason:' so it can be recorded verbatim.");
       if (/\border\b/i.test(instruction.replace(/\b(?:this|current) order\b/ig, ""))) return clarify("Use the current order page and specify its line; another named order cannot be adjusted here.");
       if (!/\b(?:ready|readiness)\b/i.test(instruction) || /\bunready\b/i.test(instruction) || !/^(?:(?:please|can you|could you|would you)\s+)*(?:set|adjust|correct|mark|record|add|remove|reduce|increase|decrease|override|change|confirm)\b/i.test(instruction)
