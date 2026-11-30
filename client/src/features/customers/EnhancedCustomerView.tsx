@@ -1,5 +1,5 @@
 import { useWorkspaceTitle } from "@/features/workspaces/WorkspaceTitle";
-import { WorkspaceLabel } from "@/contexts/WorkspaceContext";
+import { WorkspaceLabel, WorkspaceLink } from "@/contexts/WorkspaceContext";
 import { PortalRoleDialog } from './PortalRoleDialog';
 import { isPortalRole } from '@shared/portalPermissions';
 import { useWorkspaceLocation as useLocation, useWorkspaceNavigate as useNavigate } from "@/contexts/WorkspaceContext";
@@ -2391,7 +2391,7 @@ function OrdersTable({
                     return <td key={columnId} className="px-4 py-3" style={{ width: `${width}px` }}><span className="inline-flex items-center rounded-full border border-slate-300 bg-slate-100 px-2 py-0.5 text-titan-xs font-medium text-slate-700">No Invoice</span></td>;
                   }
                   const invoiceLabel = primaryInvoice.displayNumber || String(primaryInvoice.invoiceNumber ?? "Invoice");
-                  return <td key={columnId} className="px-4 py-3" onClick={(event) => event.stopPropagation()} style={{ width: `${width}px` }}><div className="flex items-center gap-1.5"><button type="button" className="text-titan-sm font-medium text-titan-accent hover:underline" onClick={() => navigate(ROUTES.invoices.detail(primaryInvoice.id))}>{invoiceLabel}</button>{linkedInvoices.length > 1 ? <span className="text-xs text-titan-text-secondary">+{linkedInvoices.length - 1}</span> : null}</div></td>;
+                  return <td key={columnId} className="px-4 py-3" onClick={(event) => event.stopPropagation()} style={{ width: `${width}px` }}><div className="flex items-center gap-1.5"><WorkspaceLink to={ROUTES.invoices.detail(primaryInvoice.id)} className="text-titan-sm font-medium text-titan-accent hover:underline">{invoiceLabel}</WorkspaceLink>{linkedInvoices.length > 1 ? <span className="text-xs text-titan-text-secondary">+{linkedInvoices.length - 1}</span> : null}</div></td>;
                 }
                   
                   case "actions":
@@ -2865,7 +2865,13 @@ export function InvoicesTable({
               {canTakePayment ? <td className="px-3 py-3" onClick={event => event.stopPropagation()}><Checkbox aria-label={`Select invoice ${inv.invoiceNumber} for payment`} disabled={paymentOpen || !canTakePaymentFromInvoiceList(inv)} checked={selectedPaymentIds.includes(inv.id)} onCheckedChange={checked => setPaymentSelection({ scope: paymentScope, ids: checked === true ? [...selectedPaymentIds.filter(id => id !== inv.id), inv.id] : selectedPaymentIds.filter(id => id !== inv.id) })} /></td> : null}
               {visibleColumns.map((column) => {
                 switch (column.id) {
-                  case "invoiceNumber": return <td key={column.id} className="min-w-[132px] whitespace-nowrap px-3 py-3"><button type="button" className="text-titan-sm font-medium text-titan-accent hover:underline" onClick={(event) => { event.stopPropagation(); navigate(invoiceDetailPath(inv)); }} title={`Open invoice ${resolveDocumentDisplayNumber({ displayNumber: inv.displayNumber, numberCore: inv.numberCore, legacyNumber: inv.invoiceNumber }) || inv.invoiceNumber}`}>{resolveDocumentDisplayNumber({ displayNumber: inv.displayNumber, numberCore: inv.numberCore, legacyNumber: inv.invoiceNumber }) || inv.invoiceNumber}</button></td>;
+                  case "invoiceNumber": {
+                    const number = resolveDocumentDisplayNumber({ displayNumber: inv.displayNumber, numberCore: inv.numberCore, legacyNumber: inv.invoiceNumber }) || inv.invoiceNumber;
+                    return <td key={column.id} className="min-w-[132px] whitespace-nowrap px-3 py-3">
+                      <WorkspaceLink to={invoiceDetailPath(inv)} className="text-titan-sm font-medium text-titan-accent hover:underline"
+                        onClick={event => event.stopPropagation()} title={`Open invoice ${number}`}>{number}</WorkspaceLink>
+                    </td>;
+                  }
                   case "jobOrder": { const jobOrder = inv.jobName || inv.orderName || inv.orderNumber || "—"; return <td key={column.id} className="min-w-[180px] max-w-sm px-3 py-3 text-titan-sm text-titan-text-secondary"><span className="block truncate" title={jobOrder}>{jobOrder}</span></td>; }
                   case "poNumber": return <td key={column.id} className="min-w-[110px] px-3 py-3 text-titan-sm text-titan-text-secondary"><span className="block truncate" title={inv.purchaseOrderNumber || undefined}>{inv.purchaseOrderNumber || "—"}</span></td>;
                   case "orderNumber": return <td key={column.id} className="min-w-[120px] whitespace-nowrap px-3 py-3 text-titan-sm text-titan-text-secondary">{inv.orderNumber || "—"}</td>;
@@ -2983,7 +2989,7 @@ export default function EnhancedCustomerView({
 
   // Data fetching
   const { data: customer, isLoading: isLoadingCustomer } = useCustomer(customerId);
-  useWorkspaceTitle(layoutMode === "full" ? customer?.companyName : undefined);
+  useWorkspaceTitle(layoutMode === "full" ? customer?.companyName || (isLoadingCustomer ? "Loading Customer" : "Customer unavailable") : undefined);
   const { data: orders = [], isLoading: isLoadingOrders } = useOrders({
     customerId,
     invoice: invoiceFilter === "all" ? undefined : invoiceFilter,

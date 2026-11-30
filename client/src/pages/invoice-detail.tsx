@@ -1,4 +1,6 @@
 import { staffPaymentMethodDefinitions, type StaffPaymentMethod } from "@shared/paymentMethodCatalog";
+import { useWorkspaceTitle } from "@/features/workspaces/WorkspaceTitle";
+import { workspaceNumberTitle } from "@/features/workspaces/workspaceTitles";
 import { isFinancialPaymentHistory } from "@shared/financialPaymentHistory";
 import { formatInvoiceDocumentDate, invoiceDueDateInputValue } from "@/lib/invoiceDocumentDate";
 import { InvoiceCustomerReleaseAction } from "@/components/InvoiceCustomerReleaseAction";
@@ -274,6 +276,9 @@ export default function InvoiceDetailPage() {
   const recoverStripeRefund = useRecoverStripeInvoiceRefund();
 
   const invoice = data?.invoice;
+  useWorkspaceTitle(workspaceNumberTitle("Invoice", invoice && resolveDocumentDisplayNumber({
+    displayNumber: invoice.displayNumber, numberCore: invoice.numberCore, legacyNumber: invoice.invoiceNumber,
+  }), isLoading));
   const lineItems = data?.lineItems ?? [];
   const payments = data?.payments ?? [];
   const paymentsList: any[] = ((invoicePayments.data as any[]) ?? payments).filter(isFinancialPaymentHistory);

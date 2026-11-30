@@ -231,7 +231,7 @@ const ProductEditorPage = () => {
     enabled: !isNewProduct,
   });
 
-  useWorkspaceTitle(isNewProduct ? "New Product" : product?.name ? "Product · " + product.name : undefined);
+  useWorkspaceTitle(isNewProduct ? "New Product" : product?.name || (isLoading ? "Loading Product" : "Product unavailable"));
   const { data: productIntakeDraftLink } = useQuery<ProductIntakeDraftLink | null>({
     queryKey: ["/api/admin/product-intake-wizard/products", productId, "draft-link"],
     enabled: !isNewProduct && Boolean(productId),
@@ -503,7 +503,8 @@ const ProductEditorPage = () => {
   }, [hasUnsavedChanges, pbv2State?.isSaving]);
 
   // In-app navigation guard: register with NavigationGuardContext
-  const { registerGuard, guardedNavigate } = useNavigationGuard();
+  const { registerGuard, guardedNavigate, notifyGuardChanged } = useNavigationGuard();
+  useEffect(() => { notifyGuardChanged?.(); }, [hasUnsavedChanges, notifyGuardChanged]);
   useEffect(() => {
     const unregister = registerGuard(
       (targetPath) => {

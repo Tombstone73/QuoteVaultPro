@@ -14,7 +14,6 @@ const errors = []; page.on('pageerror', error => errors.push(error.message));
 const active = () => page.locator('[data-workspace-active="true"][role="tabpanel"]');
 const tab = name => page.getByRole('tab', {name,exact:false});
 const newWorkspace = async name => { const before=await page.getByRole('tablist',{name:'Open workspaces'}).getByRole('tab').count(); const previous=await active().getAttribute('data-workspace-id'); await page.getByRole('group',{name:'New workspaces'}).getByRole('button',{name,exact:true}).click(); await expect(page.getByRole('tablist',{name:'Open workspaces'}).getByRole('tab')).toHaveCount(before+1); await expect(active()).not.toHaveAttribute('data-workspace-id',previous); await page.keyboard.press('Escape'); };
-const navigate = async path => page.evaluate(path => window.__workspaceNavigate(path), path);
 try {
   await page.goto('http://127.0.0.1:4195/orders/new',{waitUntil:'domcontentloaded',timeout:90000});
   await expect(active().getByTestId('order-entry-workspace')).toBeVisible({timeout:60000}); await page.keyboard.press('Escape');
@@ -89,15 +88,19 @@ try {
   await expect(general).toHaveCount(0);
   await page.locator(`[role="tab"][aria-controls="panel-${secondGeneralId}"]`).click();
   // Adopting a saved record retains the general tab's identity.
-  await page.getByRole('button',{name:'Existing Order A',exact:true}).click(); await expect(tab('Order QA-ORDER-A')).toBeVisible();
+  await page.getByRole('button',{name:'Existing Order A',exact:true}).click(); await expect(tab('Order #QA-ORDER-A')).toBeVisible();
   const existingId=await active().getAttribute('data-workspace-id');
   expect(existingId).toBe(secondGeneralId);
-  await page.getByRole('button',{name:'Existing Order B',exact:true}).click(); await expect(tab('Order QA-ORDER-B')).toBeVisible();
+  await page.getByRole('button',{name:'Existing Order B',exact:true}).click(); await expect(tab('Order #QA-ORDER-B')).toBeVisible();
   await page.getByRole('button',{name:'Existing Order A',exact:true}).click(); await expect(active()).toHaveAttribute('data-workspace-id',existingId);
   await page.getByRole('button',{name:'Customer',exact:true}).click(); await expect(tab('Synthetic buyer')).toBeVisible();
+  await newWorkspace('New navigation tab');
+  const parkedId = await active().getAttribute('data-workspace-id');
+  await tab('Synthetic buyer').click();
   await active().getByRole('button',{name:'Edit Company',exact:true}).click(); await page.getByLabel('Company Name *',{exact:true}).fill('Retained company edit');
-  await navigate('/orders/existing-a'); await expect(page.getByRole('dialog')).toHaveCount(0);
-  await navigate('/customers/00000000-0000-4000-8000-000000000004'); await expect(page.getByLabel('Company Name *',{exact:true})).toHaveValue('Retained company edit');
+  await page.goBack(); await expect(active()).toHaveAttribute('data-workspace-id',parkedId);
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await tab('Synthetic buyer').click(); await expect(page.getByLabel('Company Name *',{exact:true})).toHaveValue('Retained company edit');
   page.once('dialog', dialog => dialog.accept());
   await page.keyboard.press('Escape');
   await expect(page.getByRole('dialog')).toHaveCount(0);
@@ -116,7 +119,7 @@ try {
   // R1 recovers the original uncertain submission through the same tab.
   const countBeforeSave=await page.getByRole('tablist',{name:'Open workspaces'}).getByRole('tab').count();
   await a.getByRole('button',{name:'Recover submitted Order',exact:true}).click();
-  await expect(tab('Order QA-DIRECT-1')).toBeVisible();
+  await expect(tab('Order #QA-DIRECT-1')).toBeVisible();
   await expect(active()).toHaveAttribute('data-workspace-id',aId);
   await expect(page.getByRole('tablist',{name:'Open workspaces'}).getByRole('tab')).toHaveCount(countBeforeSave);
   const readback=await page.evaluate(async()=>await(await fetch('/api/orders/qa-direct-order')).json());

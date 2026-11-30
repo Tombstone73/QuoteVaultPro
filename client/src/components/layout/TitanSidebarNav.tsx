@@ -1,6 +1,6 @@
 import * as React from "react";
 import { useState, useEffect } from "react";
-import { useLocation } from "react-router-dom";
+import { Link, useLocation } from "react-router-dom";
 import { useNavigationGuard } from "@/contexts/NavigationGuardContext";
 import {
   Plus,
@@ -80,7 +80,6 @@ interface NavItemProps {
 function NavItem({ item, isCollapsed, badgeCount }: NavItemProps) {
   const Icon = item.icon;
   const location = useLocation();
-  const { guardedNavigate } = useNavigationGuard();
   const hasBadgeSlot = item.badge && badgeCount !== undefined;
 
   // Active state: exact match or nested route prefix
@@ -94,13 +93,10 @@ function NavItem({ item, isCollapsed, badgeCount }: NavItemProps) {
   const active = isActiveCheck(location.pathname);
 
   return (
-    <button
-      type="button"
-      onClick={() =>
-        guardedNavigate(item.path, {
-          state: { referrer: buildReferrer(location) },
-        })
-      }
+    <Link
+      to={item.path}
+      state={{ referrer: buildReferrer(location) }}
+      aria-current={active ? "page" : undefined}
       title={isCollapsed ? item.name : undefined}
       className={cn(
         "w-full flex items-center gap-3 rounded-titan-md px-3 py-1.5 text-sm font-medium transition-colors",
@@ -122,7 +118,7 @@ function NavItem({ item, isCollapsed, badgeCount }: NavItemProps) {
           )}
         </>
       )}
-    </button>
+    </Link>
   );
 }
 

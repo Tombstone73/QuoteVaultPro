@@ -9,15 +9,18 @@ import { WorkspaceTitleContext } from "./WorkspaceTitle";
 import { WorkspaceLegacyNavigation } from "./WorkspaceLegacyNavigation";
 import { matchWorkspaceRoute, workspacePathname, type WorkspaceMatch } from "./workspaceRoutes";
 import { isWorkspaceShellPath, readWorkspace, workspaceStorageKey, writeWorkspace, type WorkspaceScope } from './workspacePersistence';
+import { workspaceRouteTitle } from "./workspaceTitles";
+import { WorkspaceLinkActions, WorkspaceLinkPathContext } from "./WorkspaceLinkActions";
 
 const HISTORY_KEY = "titanWorkspaceId";
-const GENERAL_KEY = "titanWorkspaceGeneral";
-type Entry = { id: string; match: WorkspaceMatch | null; general: boolean; route: WorkspaceRoute; navigationType: ReturnType<typeof useNavigationType>; title: string; outlet: React.ReactNode };
+type PageOwner = { id: string; pageKey: string };
+type Entry = PageOwner & { savedFrom?: string; match: WorkspaceMatch | null; route: WorkspaceRoute; navigationType: ReturnType<typeof useNavigationType>; title: string; outlet: React.ReactNode };
 type TabsContextValue = {
   entries: Entry[]; activeId: string | null;
   activate: (entry: Entry) => void; close: (entry: Entry) => void;
   openNew: (family: "order" | "quote" | "navigation") => void;
-  navigateOwner: (id: string, to: To | number, options?: NavigateOptions) => void;
+  navigateOwner: (entry: PageOwner, to: To | number, options?: NavigateOptions) => void;
+  updateTitle: (entry: PageOwner, title: string) => void;
 };
 const TabsContext = createContext<TabsContextValue | null>(null);
 const historyState = (state: unknown, id: string) => ({ ...(state && typeof state === "object" ? state : {}), [HISTORY_KEY]: id });
@@ -25,20 +28,17 @@ const historyId = (location: Location): string | undefined => {
   const id: unknown = location.state?.[HISTORY_KEY];
   return typeof id === "string" && /^[a-zA-Z0-9_-]{1,100}$/.test(id) ? id : undefined;
 };
-const pathOf = (location: Location) => createPath(location);
+const pathOf = createPath;
 const noSubscription = () => () => {};
-const recordTitle = (match: WorkspaceMatch) => match.family === "purchase-order" ? "Purchase Order" :
-  `${match.family === "customer" ? "Customer" : match.family === "order" ? "Order" : "Quote"} ${match.params.id?.slice(0, 8)}`;
-const draftTitle = (match: WorkspaceMatch, number: () => number) => match.family === "purchase-order" ? "New Purchase Order" :
-  `New ${match.family === "order" ? "Order" : "Quote"} ${number()}`;
-function navigationTitle(pathname: string) {
-  const parts = workspacePathname(pathname).split("/").filter(Boolean);
-  if (parts.length === 1 && parts[0] === "portal") return "Portal Home";
-  return parts.map(part => /^[a-f0-9]{8}-(?:[a-f0-9]+-)*[a-f0-9]+$/i.test(part)
-    ? part.slice(0, 8)
-    : part.replace(/(^|-)[a-z]/g, word => word.replace("-", " ").toUpperCase())).join(" · ") || "Workspace";
-}
-const sameEditor = (before: WorkspaceMatch | null, after: WorkspaceMatch | null) => Boolean(before && after && before.family === after.family && (before.recordKey ? before.recordKey === after.recordKey : after.isNew));
+const samePage = (entry: Entry, pathname: string, match = matchWorkspaceRoute(pathname)) =>
+  match && entry.match
+    ? match.family === entry.match.family && match.recordKey === entry.match.recordKey
+    : workspacePathname(entry.route.location.pathname) === workspacePathname(pathname);
+const browserIndex = (location: Location) => {
+  const state = window.history.state;
+  return (state?.key ?? "default") === location.key && pathOf(window.location) === pathOf(location) &&
+    Number.isInteger(state?.idx) ? state.idx as number : null;
+};
 
 /** Editors remain in memory; only user/tenant-scoped route identities survive refresh. */
 export function WorkspaceTabsProvider({ children, scope, landingPath }: {
@@ -50,10 +50,21 @@ export function WorkspaceTabsProvider({ children, scope, landingPath }: {
   const navigationType = useNavigationType(), outlet = useOutlet();
   const outletRef = useRef(outlet); outletRef.current = outlet;
   const guards = useContext(NavigationGuardContext);
+  const staff = scope?.kind !== "portal";
+  const matchesWorkspace = useContext(WorkspaceLinkPathContext);
   const [restored] = useState(() => { try { return scope ? readWorkspace(localStorage, scope) : null; } catch { return null; } });
   const [entries, setEntries] = useState<Entry[]>(() => restored?.tabs.map((tab,index) => {
     const match = matchWorkspaceRoute(tab.pathname);
-    return { id: tab.id, match, general: tab.general, route: { location: { pathname: tab.pathname, search: '', hash: '', state: historyState({[GENERAL_KEY]:tab.general},tab.id), key: `restored-${tab.id}` }, params: match?.params }, navigationType: 'POP' as ReturnType<typeof useNavigationType>, title: match?.isNew ? draftTitle(match, () => restored.tabs.slice(0,index+1).filter(item=>matchWorkspaceRoute(item.pathname)?.family === match.family && matchWorkspaceRoute(item.pathname)?.isNew).length) : match ? recordTitle(match) : navigationTitle(tab.pathname), outlet: null };
+    const key = `restored-${tab.id}`;
+    return {
+      id: tab.id, pageKey: key, match, route: { location: { pathname: tab.pathname, search: "", hash: "", state: historyState(null, tab.id), key }, params: match?.params },
+      navigationType: "POP" as ReturnType<typeof useNavigationType>,
+      title: workspaceRouteTitle(tab.pathname, match, () => restored.tabs.slice(0, index + 1).filter(item => {
+        const candidate = matchWorkspaceRoute(item.pathname);
+        return candidate?.family === match?.family && candidate?.isNew;
+      }).length),
+      outlet: null,
+    };
   }) ?? []);
   const entriesRef = useRef(entries); entriesRef.current = entries;
   const [activeId, setActiveId] = useState<string | null>(null);
@@ -61,7 +72,7 @@ export function WorkspaceTabsProvider({ children, scope, landingPath }: {
   const sequence = useRef({order:restored?.tabs.filter(tab=>matchWorkspaceRoute(tab.pathname)?.family === "order" && matchWorkspaceRoute(tab.pathname)?.isNew).length ?? 0,quote:restored?.tabs.filter(tab=>matchWorkspaceRoute(tab.pathname)?.family === "quote" && matchWorkspaceRoute(tab.pathname)?.isNew).length ?? 0});
   const historyOwners = useRef(new Map<string, string>());
   const initialRoute = useRef(true);
-  const replacement = useRef<{ id: string; pathname: string } | null>(null);
+  const committedIndex = useRef<number | null>(null);
   const storageKey = scope ? workspaceStorageKey(scope) : undefined;
   const write = useCallback((update: (previous: Entry[]) => Entry[]) => {
     const next = update(entriesRef.current);
@@ -73,67 +84,78 @@ export function WorkspaceTabsProvider({ children, scope, landingPath }: {
     const pathname = workspacePathname(location.pathname);
     const match = matchWorkspaceRoute(pathname);
     const requested = historyId(location);
-    const mapped = historyOwners.current.get(location.key);
     const previous = entriesRef.current;
-    const owner = previous.find(entry => entry.id === requested) ?? previous.find(entry => entry.id === mapped);
-    const activeGeneral = navigationType !== "POP" && !requested && !mapped
-      ? previous.find(entry => entry.id === activeRef.current && entry.general) : undefined;
-    const replacing = replacement.current?.pathname === pathname
-      ? previous.find(entry => entry.id === replacement.current?.id && !guards?.isGuardActive(entry.id)) : undefined;
-    replacement.current = null;
+    const active = previous.find(entry => entry.id === activeRef.current);
+    const ownerId = requested ?? historyOwners.current.get(location.key);
+    const owner = previous.find(entry => entry.id === ownerId);
+    const ownsPage = (entry: Entry) => samePage(entry, pathname, match);
+    const restoredMatch = initialRoute.current
+      ? previous.find(entry => entry.id === restored?.activeId && ownsPage(entry)) ?? previous.find(ownsPage) : undefined;
+    const explicitNew = navigationType !== "POP" && requested && !owner;
+    const existing = explicitNew ? undefined : owner ?? restoredMatch ??
+      (staff ? active : previous.find(ownsPage));
+    const keepPage = existing && ownsPage(existing);
+    const index = browserIndex(location);
 
-    const samePage = (entry: Entry) => match
-      ? sameEditor(entry.match, match)
-      : !entry.match && workspacePathname(entry.route.location.pathname) === pathname;
-    const newWorkspace = navigationType !== "POP" && Boolean(requested && !owner);
-    const initialMatch = initialRoute.current
-      ? previous.find(entry => entry.id === restored?.activeId && samePage(entry)) : undefined;
-    const restoredDraft = initialRoute.current && match?.isNew ? previous.find(samePage) : undefined;
+    // BrowserRouter receives POP after the browser moves. Keep the mounted
+    // editor and return to its history entry if the user cancels the exit.
+    if (staff && navigationType === "POP" && existing && !keepPage && guards?.isGuardActive(existing.id)) {
+      let allowed = false;
+      guards.guardedNavigate(pathOf(location), undefined, existing.id, () => { allowed = true; });
+      if (!allowed) {
+        const previousIndex = committedIndex.current;
+        if (index !== null && previousIndex !== null && index !== previousIndex) navigate(previousIndex - index);
+        else if (active) navigate(pathOf(active.route.location), { replace: true, state: historyState(active.route.location.state, active.id) });
+        return;
+      }
+    }
+    committedIndex.current = index;
     initialRoute.current = false;
-    const generalOwner = owner?.general ? owner : activeGeneral;
-    const reuseGeneral = !newWorkspace && match?.family !== "purchase-order" && generalOwner &&
-      !guards?.isGuardActive(generalOwner.id) && !(match?.isNew && generalOwner.match?.isNew);
-    // Record and route identity take precedence over history from a different page.
-    const existing = (owner && samePage(owner) ? owner : undefined)
-      ?? (match?.recordKey ? previous.find(samePage) : undefined)
-      ?? initialMatch
-      ?? (!match && !newWorkspace ? previous.find(entry => !entry.general && samePage(entry)) ?? previous.find(samePage) : undefined)
-      ?? restoredDraft
-      ?? replacing
-      ?? (reuseGeneral ? generalOwner : undefined);
-    const general = existing?.general ?? (match?.family !== "purchase-order" && location.state?.[GENERAL_KEY] === true);
-    const id = existing?.id ?? (newWorkspace && (match?.isNew || general) ? requested : undefined) ?? crypto.randomUUID();
+    const id = existing?.id ?? (explicitNew ? requested : crypto.randomUUID());
+    const continuesEditor = existing?.match?.isNew && existing.match.family === match?.family && location.state?.titanWorkspaceSaved === true;
     historyOwners.current.set(location.key, id);
     const route = { location, params: match?.params };
-    const title = existing && samePage(existing) ? existing.title
-      : match?.isNew ? draftTitle(match, () => ++sequence.current[match.family as "order" | "quote"])
-      : match ? recordTitle(match) : navigationTitle(pathname);
-    const next = { id, match, general, route, navigationType, outlet: match ? null : outletRef.current, title };
-    write(entries => {
-      const retained = replacing && replacing.id !== id ? entries.filter(entry => entry.id !== replacing.id) : entries;
-      return existing ? retained.map(entry => entry.id === id ? next : entry) : [...retained, next];
-    });
+    const title = keepPage ? existing.title
+      : continuesEditor && typeof location.state?.titanWorkspaceTitle === "string" ? location.state.titanWorkspaceTitle
+      : workspaceRouteTitle(pathname, match, () => ++sequence.current[match?.family === "quote" ? "quote" : "order"]);
+    const next = { id, pageKey: keepPage || continuesEditor ? existing.pageKey : crypto.randomUUID(),
+      savedFrom: keepPage ? existing.savedFrom : location.state?.titanWorkspaceSaved === true ? existing?.pageKey : undefined,
+      match, route, navigationType, outlet: match ? null : outletRef.current, title };
+    // Keep the synchronous owner current while child redirects and layout effects run.
+    activeRef.current = id;
+    write(entries => existing ? entries.map(entry => entry.id === id ? next : entry) : [...entries, next]);
     setActiveId(id);
-  }, [location, navigationType, write, guards?.isGuardActive, restored?.activeId]);
+  }, [location, navigationType, write, guards, restored?.activeId, navigate, staff]);
 
   useEffect(() => {
-    // Drafts can share a pathname. Stamp the committed history entry after the
-    // router is listening, so a reload followed by Back restores the right tab.
+    // Stamp direct URLs as well as in-app navigation so history can identify
+    // its owner after a refresh, even when multiple tabs share a destination.
     const owner = entriesRef.current.find(entry =>
-      entry.id === activeId && entry.route.location.key === location.key && entry.match?.isNew);
-    if (owner && historyId(location) !== owner.id) {
-      navigate(pathOf(location), { replace: true, state: historyState(location.state, owner.id), preventScrollReset: true });
+      entry.id === activeId && entry.route.location.key === location.key);
+    if (owner && historyId(location) !== owner.id && browserIndex(location) !== null) {
+      // Amend the current entry without firing navigation that can race a route redirect.
+      const state = window.history.state;
+      window.history.replaceState({ ...state, usr: historyState(state.usr, owner.id) }, "");
     }
-  }, [activeId, location, navigate]);
+  }, [activeId, location]);
 
   useLayoutEffect(() => {
-    try { if (scope) writeWorkspace(localStorage, scope, entries.map(entry => ({id:entry.id,pathname:entry.route.location.pathname,general:entry.general})), activeId); } catch { /* Browser storage may be disabled. */ }
+    // The persisted general flag allows the same destination in independent staff tabs.
+    try {
+      if (scope) writeWorkspace(localStorage, scope, entries.map(entry => ({ id: entry.id, pathname: entry.route.location.pathname, general: staff })), activeId);
+    } catch { /* Browser storage may be disabled. */ }
   }, [entries, activeId, storageKey]);
 
   const activate = useCallback((entry: Entry) => {
     if (activeRef.current === entry.id) return;
     navigate(pathOf(entry.route.location), { state: historyState(entry.route.location.state, entry.id), preventScrollReset: true });
   }, [navigate]);
+  const afterExit = useCallback((entry: Entry, proceed: () => void, target?: string) => {
+    const allowed = guards?.requestExit?.(entry.id, target) ?? (!guards?.isGuardActive(entry.id) || window.confirm(`Leave ${entry.title}? Unsaved changes will be lost.`));
+    if (typeof allowed === "boolean") {
+      if (allowed) proceed();
+    } else void Promise.resolve(allowed).then(ok => { if (ok) proceed(); });
+  }, [guards]);
   const close = useCallback((entry: Entry) => {
     const proceed = () => {
       const before = entriesRef.current, index = before.findIndex(candidate => candidate.id === entry.id);
@@ -147,56 +169,81 @@ export function WorkspaceTabsProvider({ children, scope, landingPath }: {
           entry.match?.family === "purchase-order" ? "/purchase-orders" : "/orders"), { replace: true });
       }
     };
-    const allowed = guards?.requestExit?.(entry.id) ?? (!guards?.isGuardActive(entry.id) || window.confirm(`Close ${entry.title}? Unsaved changes will be lost. Save first to keep your work.`));
-    if (typeof allowed === "boolean") { if (allowed) proceed(); } else void allowed.then(ok=>{if(ok) proceed();});
-  }, [guards, activate, landingPath, navigate, write]);
+    afterExit(entry, proceed);
+  }, [afterExit, activate, landingPath, navigate, write]);
   const openNew = useCallback((family: "order" | "quote" | "navigation") => {
-    navigate(family === "navigation" ? landingPath ?? "/orders" : `/${family === "order" ? "orders" : "quotes"}/new`, { state: historyState({ [GENERAL_KEY]: family === "navigation" }, crypto.randomUUID()) });
+    navigate(family === "navigation" ? landingPath ?? "/orders" : `/${family === "order" ? "orders" : "quotes"}/new`, { state: historyState(null, crypto.randomUUID()) });
   }, [landingPath, navigate]);
-  const navigateOwner = useCallback((id: string, to: To | number, options?: NavigateOptions) => {
-    const owner = entriesRef.current.find(entry => entry.id === id);
-    if (!owner) return; // A late completion from an intentionally closed tab cannot resurrect it.
+  const openLink = useCallback((path: To) => {
+    const destination = resolvePath(path);
+    const match = matchWorkspaceRoute(destination.pathname);
+    // The originating tab remains available. Repeated requests select a
+    // matching separate tab, except when explicitly creating a new draft.
+    const existing = !match?.isNew && entriesRef.current.find(entry =>
+      entry.id !== activeRef.current &&
+      workspacePathname(entry.route.location.pathname) === workspacePathname(destination.pathname) &&
+      entry.route.location.search === destination.search && entry.route.location.hash === destination.hash);
+    if (existing) activate(existing);
+    else navigate(path, { state: historyState(null, crypto.randomUUID()) });
+  }, [activate, navigate]);
+  const navigateOwner = useCallback((entry: PageOwner, to: To | number, options?: NavigateOptions) => {
+    const { id, pageKey } = entry;
+    const currentOwner = () => entriesRef.current.find(candidate => candidate.id === id && candidate.pageKey === pageKey);
+    const owner = currentOwner();
+    if (!owner) return; // Ignore late navigation from a page that has been replaced or closed.
     if (typeof to === "number") { if (activeRef.current === id) navigate(to); return; }
     const path = resolvePath(to, owner.route.location.pathname);
     const match = matchWorkspaceRoute(path.pathname);
-    if (match && owner.match && match.family === owner.match.family && (match.recordKey === owner.match.recordKey || (owner.match.isNew && options?.state?.titanWorkspaceSaved === true))) {
-      const { titanWorkspaceTitle, ...state } = options?.state ?? {};
-      const nextLocation = { ...path, state: historyState(state, id), key: owner.route.location.key };
-      const saved = owner.match.isNew && !match.isNew;
-      const title = saved && typeof titanWorkspaceTitle === "string" ? titanWorkspaceTitle : saved ? recordTitle(match) : owner.title;
-      write(previous => previous.map(entry => entry.id === id ? { ...entry, match, route: { location: nextLocation, params: match.params }, title } : entry));
-      // Saving an inactive editor updates its own route, never the currently active tab.
-      if (activeRef.current === id) navigate(createPath(path), { ...options, state: nextLocation.state });
-    } else if (activeRef.current === id) {
-      const destination = workspacePathname(path.pathname);
-      const current = workspacePathname(owner.route.location.pathname);
-      if (options?.replace && !owner.match && current !== destination && !guards?.isGuardActive(id)) {
-        replacement.current = { id, pathname: destination };
-      }
-      const state = owner.general || current === destination ? historyState(options?.state, id) : options?.state;
-      navigate(createPath(path), { ...options, state });
-    } else if (!owner.match && options?.replace && options.state?.titanWorkspaceSaved === true &&
-      !guards?.isGuardActive(id)) {
-      // A finished ordinary editor closes its old route without moving a
-      // different tab selected while the save was running.
-      write(previous => previous.filter(entry => entry.id !== id));
+    const same = samePage(owner, path.pathname, match);
+    const saved = options?.state?.titanWorkspaceSaved === true;
+    const remainsInShell = staff ? matchesWorkspace(path.pathname) : isWorkspaceShellPath(path.pathname, "portal");
+    const state = historyState(options?.state, id);
+    if (activeRef.current === id) {
+      const proceed = () => {
+        const latest = entriesRef.current.find(candidate => candidate.id === id);
+        if (activeRef.current === id && (currentOwner() || latest?.savedFrom === pageKey)) {
+          navigate(createPath(path), { ...options, state: remainsInShell && (staff || same) ? state : options?.state });
+        }
+      };
+      if (staff && !same && !saved && remainsInShell) afterExit(owner, proceed, createPath(path));
+      else if (!remainsInShell && guards) guards.guardedNavigate(createPath(path), options, undefined, proceed);
+      else proceed();
+    } else if (saved && remainsInShell) {
+      const continuesEditor = owner.match?.isNew && match?.family === owner.match.family;
+      const title = options?.state?.titanWorkspaceTitle;
+      const next = { ...owner, pageKey: continuesEditor ? pageKey : crypto.randomUUID(), match,
+        title: typeof title === "string" ? title : workspaceRouteTitle(path.pathname, match, () => ++sequence.current[match?.family === "quote" ? "quote" : "order"]),
+        route: { location: { ...path, state, key: owner.route.location.key }, params: match?.params }, outlet: null };
+      // Background saves follow their own workspace without moving the foreground.
+      write(previous => previous.map(candidate => candidate.id === id ? next : candidate));
     }
-  }, [guards?.isGuardActive, navigate, write]);
-  const updateTitle = useCallback((id: string, title: string) => {
-    if (entriesRef.current.some(entry => entry.id === id && entry.title !== title)) write(previous => previous.map(entry => entry.id === id ? { ...entry, title } : entry));
+  }, [afterExit, guards, matchesWorkspace, navigate, staff, write]);
+  const updateTitle = useCallback(({ id, pageKey }: PageOwner, title: string) => {
+    if (entriesRef.current.some(entry => entry.id === id && entry.pageKey === pageKey && entry.title !== title)) {
+      write(previous => previous.map(entry => entry.id === id ? { ...entry, title } : entry));
+    }
   }, [write]);
-  // Sidebar navigation and record links retain mounted tabs. They are not discard
-  // operations, even when the caller sits outside a workspace boundary.
-  const retainedNavigation = useMemo(() => guards ? { ...guards, guardedNavigate: (to: string | number, options?: NavigateOptions, workspaceId?: string, navigation?: import('@/contexts/WorkspaceContext').WorkspaceNavigation) => {
-    if ((workspaceId || activeRef.current) && (typeof to === 'number' ||
-      (!/^[a-z]+:|^\/\//i.test(to) && isWorkspaceShellPath(resolvePath(to, location.pathname).pathname, scope?.kind)))) {
-      if (navigation) { void navigation(to,options); return; }
-      if (typeof to === 'number') navigate(to); else navigate(to,options); return;
-    }
-    guards.guardedNavigate(to,options,workspaceId,navigation);
-  }} : null, [guards, location.pathname, navigate, scope?.kind]);
-  return <TabsContext.Provider value={{ entries, activeId, activate, close, openNew, navigateOwner }}>
-    <NavigationGuardContext.Provider value={retainedNavigation}><WorkspaceTitleContext.Provider value={updateTitle}>{children}</WorkspaceTitleContext.Provider></NavigationGuardContext.Provider>
+  const navigateShell = useCallback((to: To | number, options?: NavigateOptions) => {
+    const owner = entriesRef.current.find(entry => entry.id === activeRef.current);
+    if (owner) navigateOwner(owner, to, options);
+    else if (typeof to === "number") navigate(to);
+    else navigate(to, options);
+  }, [navigate, navigateOwner]);
+  const guardedNavigation = useMemo(() => guards ? { ...guards, guardedNavigate: (
+    to: string | number, options?: NavigateOptions, workspaceId?: string, navigation?: import("@/contexts/WorkspaceContext").WorkspaceNavigation,
+  ) => {
+    if (typeof to === "string" && /^[a-z]+:|^\/\//i.test(to)) {
+      guards.guardedNavigate(to, options, workspaceId, navigation);
+    } else if (navigation) void navigation(to, options);
+    else if (staff || typeof to === "number" || isWorkspaceShellPath(resolvePath(to).pathname, scope?.kind)) navigateShell(to, options);
+    else guards.guardedNavigate(to, options, workspaceId);
+  } } : null, [guards, navigateShell, staff, scope?.kind]);
+  return <TabsContext.Provider value={{ entries, activeId, activate, close, openNew, navigateOwner, updateTitle }}>
+    <NavigationGuardContext.Provider value={guardedNavigation}>
+      {staff ? <WorkspaceNavigator navigate={navigateShell}>
+        <WorkspaceLinkActions openInNewTab={openLink} navigate={navigateShell}>{children}</WorkspaceLinkActions>
+      </WorkspaceNavigator> : children}
+    </NavigationGuardContext.Provider>
   </TabsContext.Provider>;
 }
 
@@ -207,12 +254,17 @@ function WorkspaceTab({ entry, active, activate, close }: { entry: Entry; active
     entry.match?.family === "customer" ? Building2 : entry.match?.family === "purchase-order" ? ClipboardList : PanelTop;
   const button = useRef<HTMLButtonElement>(null);
   useLayoutEffect(() => {
-    if (active) button.current?.parentElement?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    const tab = button.current?.parentElement, list = tab?.parentElement;
+    if (!active || !tab || !list) return;
+    const bounds = tab.getBoundingClientRect(), viewport = list.getBoundingClientRect();
+    if (bounds.left < viewport.left) list.scrollLeft += bounds.left - viewport.left;
+    else if (bounds.right > viewport.right) list.scrollLeft += bounds.right - viewport.right;
   }, [active, entry.title]);
-  return <div className={cn("flex h-9 shrink-0 items-center border-r border-border", active ? "border-b-2 border-b-primary bg-background text-foreground" : "bg-muted/40 text-muted-foreground")}>
+  return <div className={cn("flex h-9 min-w-0 shrink-0 items-center border-r border-border",
+    active ? "border-b-2 border-b-primary bg-accent text-accent-foreground" : "bg-muted/40 text-muted-foreground")}>
     <button ref={button} type="button" role="tab" id={`tab-${entry.id}`} aria-selected={active} aria-controls={`panel-${entry.id}`}
       onClick={activate} title={`${entry.title}${dirty ? " — unsaved changes" : ""}`}
-      className={cn("flex h-full max-w-60 items-center gap-1.5 px-3 text-xs focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring", active && "font-semibold")}>
+      className={cn("flex h-full min-w-0 max-w-60 items-center gap-1.5 px-3 text-xs focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring", active && "font-semibold")}>
       <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true"/><span className="truncate">{entry.title}</span>
       {dirty && <span aria-label="Unsaved changes" className="shrink-0">●</span>}
     </button>
@@ -258,9 +310,9 @@ export function WorkspacePanels({ renderEditor, wrapOutlet, scrollMode = "contai
       const outlet = entry.outlet ?? (active ? children : null);
       return <WorkspaceBoundary key={entry.id} workspaceId={entry.id} active={active}
         id={"panel-" + entry.id} role="tabpanel" aria-labelledby={"tab-" + entry.id} tabIndex={0}
-        route={entry.route} onNavigate={(to, options) => tabs.navigateOwner(entry.id, to, options)} scrollMode={scrollMode}
+        route={entry.route} onNavigate={(to, options) => tabs.navigateOwner(entry, to, options)} scrollMode={scrollMode}
         className="min-h-0 min-w-0 flex-1 overscroll-contain outline-none">
-        <WorkspaceRouteScope entry={entry} navigateOwner={tabs.navigateOwner}>
+        <WorkspaceRouteScope key={entry.pageKey} entry={entry} navigateOwner={tabs.navigateOwner} updateTitle={tabs.updateTitle}>
           {entry.match && renderEditor ? renderEditor() : wrapOutlet && outlet ? wrapOutlet(outlet, workspacePathname(entry.route.location.pathname)) : outlet}
         </WorkspaceRouteScope>
       </WorkspaceBoundary>;
@@ -270,16 +322,29 @@ export function WorkspacePanels({ renderEditor, wrapOutlet, scrollMode = "contai
 
 /** Reuse the application's matched outlet, with its own location and navigator.
  * No second route table/router, and inactive pages cannot navigate another tab. */
-function WorkspaceRouteScope({ entry, navigateOwner, children }: { entry: Entry; navigateOwner: TabsContextValue["navigateOwner"]; children: React.ReactNode }) {
+function WorkspaceRouteScope({ entry, navigateOwner, updateTitle, children }: {
+  entry: Entry; navigateOwner: TabsContextValue["navigateOwner"]; updateTitle: TabsContextValue["updateTitle"]; children: React.ReactNode;
+}) {
+  const { id, pageKey } = entry;
+  const navigate = useCallback((to: To | number, options?: NavigateOptions) => navigateOwner({ id, pageKey }, to, options), [id, pageKey, navigateOwner]);
+  const publishTitle = useCallback((ownerId: string, title: string) => {
+    if (ownerId === id) updateTitle({ id, pageKey }, title);
+  }, [id, pageKey, updateTitle]);
+  return <WorkspaceNavigator navigate={navigate}>
+    <UNSAFE_LocationContext.Provider value={{ navigationType: entry.navigationType, location: entry.route.location }}>
+      <WorkspaceTitleContext.Provider value={publishTitle}>
+        <WorkspaceLegacyNavigation>{children}</WorkspaceLegacyNavigation>
+      </WorkspaceTitleContext.Provider>
+    </UNSAFE_LocationContext.Provider>
+  </WorkspaceNavigator>;
+}
+
+function WorkspaceNavigator({ navigate, children }: { navigate: (to: To | number, options?: NavigateOptions) => void; children: React.ReactNode }) {
   const navigation = useContext(UNSAFE_NavigationContext);
   const navigator = useMemo(() => ({ ...navigation.navigator,
-    push: (to: To, state?: unknown, options?: NavigateOptions) => navigateOwner(entry.id, to, { ...options, state }),
-    replace: (to: To, state?: unknown, options?: NavigateOptions) => navigateOwner(entry.id, to, { ...options, state, replace: true }),
-    go: (delta: number) => navigateOwner(entry.id, delta),
-  }), [navigation.navigator, navigateOwner, entry.id]);
-  return <UNSAFE_NavigationContext.Provider value={{ ...navigation, navigator }}>
-    <UNSAFE_LocationContext.Provider value={{ navigationType: entry.navigationType, location: entry.route.location }}>
-      <WorkspaceLegacyNavigation>{children}</WorkspaceLegacyNavigation>
-    </UNSAFE_LocationContext.Provider>
-  </UNSAFE_NavigationContext.Provider>;
+    push: (to: To, state?: unknown, options?: NavigateOptions) => navigate(to, { ...options, state }),
+    replace: (to: To, state?: unknown, options?: NavigateOptions) => navigate(to, { ...options, state, replace: true }),
+    go: (delta: number) => navigate(delta),
+  }), [navigation.navigator, navigate]);
+  return <UNSAFE_NavigationContext.Provider value={{ ...navigation, navigator }}>{children}</UNSAFE_NavigationContext.Provider>;
 }

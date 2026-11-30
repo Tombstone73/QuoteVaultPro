@@ -1,5 +1,7 @@
 import { editorSemanticEqual, remainingEditorPatch } from '@/lib/editorSemanticState';
 import { useWorkspaceTitle } from "@/features/workspaces/WorkspaceTitle";
+import { workspaceNumberTitle } from "@/features/workspaces/workspaceTitles";
+import { resolveDocumentDisplayNumber } from "@shared/documentNumbering";
 import { WorkspaceLabel } from "@/contexts/WorkspaceContext";
 import { useWorkspaceDom } from "@/contexts/WorkspaceContext";
 import { useWorkspaceNavigate as useNavigate, useWorkspaceLocation as useLocation } from "@/contexts/WorkspaceContext";
@@ -97,8 +99,10 @@ export function QuoteEditorPage({ mode = "edit", createTarget = "quote" }: Quote
     const { preferences: orgPreferences } = useOrgPreferences();
     const { toast } = useToast();
     const state = useQuoteEditorState({ contactOnlyOrder: createTarget === "order" });
-    const workspaceQuoteNumber = (state.quote as { quoteNumber?: string | number } | undefined)?.quoteNumber;
-    useWorkspaceTitle(workspaceQuoteNumber ? `Quote ${workspaceQuoteNumber}` : undefined);
+    const workspaceQuote = state.quote as { displayNumber?: string | null; numberCore?: number | null; quoteNumber?: string | number } | undefined;
+    useWorkspaceTitle(state.isNewQuote || createTarget === "order" ? undefined : workspaceNumberTitle("Quote", workspaceQuote && resolveDocumentDisplayNumber({
+        displayNumber: workspaceQuote.displayNumber, numberCore: workspaceQuote.numberCore, legacyNumber: workspaceQuote.quoteNumber,
+    }), state.isInitialQuoteLoading));
     const quoteListNavigation = useListDetailNavigation("quote", createTarget === "quote" ? state.quoteId ?? undefined : undefined);
     const isQuoteDetail = createTarget === "quote" && !state.isNewQuote;
     const [newQuoteEditMode, setNewQuoteEditMode] = useState(true);

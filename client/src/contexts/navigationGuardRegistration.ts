@@ -5,7 +5,7 @@ import type { NavigationGuardDiagnostics, NavigationGuardFn, NavigationGuardTarg
 
 interface NavigationGuardContextValue {
   registerGuard: (guard: NavigationGuardFn, shouldBlock: () => boolean, label?: string, workspace?: { workspaceId?: string; isWorkspaceActive?: () => boolean; save?: () => Promise<void> }) => () => void;
-  requestExit?: (workspaceId?: string) => boolean | Promise<boolean>;
+  requestExit?: (workspaceId?: string, target?: NavigationGuardTarget) => boolean | Promise<boolean>;
   guardedNavigate: (to: NavigationGuardTarget, options?: NavigateOptions, workspaceId?: string, navigation?: WorkspaceNavigation) => void;
   isGuardActive: (workspaceId?: string) => boolean;
   getGuardDiagnostics: () => NavigationGuardDiagnostics;
