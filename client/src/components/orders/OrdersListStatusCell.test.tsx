@@ -83,13 +83,13 @@ const row = {
   statusPillValue: "Design Needed",
 };
 
-async function renderCell(currentRow: React.ComponentProps<typeof OrdersListStatusCell>['row'] = row, compactCompletionWarning = false) {
+async function renderCell(currentRow: React.ComponentProps<typeof OrdersListStatusCell>['row'] = row, compactCompletionWarning = false, inlineTracking = false) {
   const { act } = require("react") as typeof import("react");
   const { createRoot } = require("react-dom/client") as typeof import("react-dom/client");
   (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
   const container = document.createElement("div");
   const root = createRoot(container);
-  await act(async () => root.render(<OrdersListStatusCell row={currentRow} compactCompletionWarning={compactCompletionWarning} />));
+  await act(async () => root.render(<OrdersListStatusCell row={currentRow} compactCompletionWarning={compactCompletionWarning} inlineTracking={inlineTracking} />));
   return { act, container, root };
 }
 
@@ -218,4 +218,83 @@ test('the shared internal/customer Order cell shows tracking beside independent 
   expect(container.querySelector('button[aria-label="Copy tracking number 9400111899223855481234"]')).not.toBeNull();
   await act(async () => root.unmount());
   delete (globalThis as any).IS_REACT_ACT_ENVIRONMENT;
+});
+
+const trackingPackage = {
+  shipmentId: 'shipped-1', packageId: 'box-1', carrier: 'UPS', serviceLevel: 'Ground',
+  trackingNumber: '1Z1234567890123456', trackingUrl: 'https://example.invalid',
+  status: 'unavailable' as const, lastCarrierUpdateAt: null, lastCheckedAt: null,
+  estimatedDeliveryDate: null, deliveredAt: null, updatesUnavailable: true,
+};
+
+test.each([
+  { scenario: 'new', state: 'open', hasShipments: false, pill: 'New' },
+  { scenario: 'in production', state: 'in_production', hasShipments: false, pill: 'In Production' },
+  { scenario: 'awaiting fulfillment', state: 'production_complete', hasShipments: false, pill: 'Ready for Shipment' },
+  { scenario: 'draft shipment', state: 'production_complete', hasShipments: true, pill: 'Ready for Shipment' },
+  { scenario: 'voided shipment', state: 'production_complete', hasShipments: false, pill: 'Ready for Shipment' },
+  { scenario: 'historical shipments only', state: 'closed', hasShipments: false, pill: 'Closed' },
+])('keeps the $scenario row free of empty tracking details', async ({ state, hasShipments, pill }) => {
+  const { act, container, root } = await renderCell({ ...row, state, statusPillId: null, statusPillValue: pill,
+    shipmentTracking: { statusLabel: 'Not shipped', hasShipments, trackingPackages: [] },
+  }, false, true);
+  try {
+    expect(container.textContent).toContain(pill);
+    expect(container.textContent).not.toMatch(/Not shipped|Tracking Unavailable|No active tracking/);
+    expect(container.querySelector('[aria-label^="Shipment tracking"]')).toBeNull();
+  } finally { await act(async () => root.unmount()); }
+});
+
+test('shows an active tracking link on one line and keeps confirmed carrier exceptions visible', async () => {
+  const { act, container, root } = await renderCell({ ...row, shipmentTracking: {
+    statusLabel: 'Partially shipped', hasShipments: true, trackingPackages: [
+      { ...trackingPackage, trackingNumber: null },
+      trackingPackage,
+      { ...trackingPackage, packageId: 'box-2', trackingNumber: '1Z9876543210987654',
+        status: 'exception', lastCarrierUpdateAt: '2026-11-30T12:00:00Z' },
+    ],
+  } }, false, true);
+  try {
+    const summary = container.querySelector('[aria-label="Shipment tracking · Fulfillment: Partially shipped"]');
+    expect(summary?.className).toContain('whitespace-nowrap');
+    expect(summary?.querySelector('a')?.hostname).toBe('www.ups.com');
+    expect(summary?.querySelector('a')?.className).toContain('truncate');
+    expect(summary?.querySelector('a')?.title).toContain(trackingPackage.trackingNumber);
+    expect(summary?.querySelector('[aria-label^="Copy tracking number"]')).not.toBeNull();
+    expect(summary?.querySelector('[aria-label="Show 1 more tracking numbers"]')?.textContent).toBe('+1');
+    expect(summary?.querySelector('[title="Delivery Exception"]')).not.toBeNull();
+    expect(summary?.textContent).not.toMatch(/Tracking Unavailable|Carrier:|No tracking number/);
+  } finally { await act(async () => root.unmount()); }
+});
+
+test.each(['Shipped', 'Fulfilled', 'Partially shipped'])('keeps %s without tracking as a single fulfillment label', async statusLabel => {
+  const { act, container, root } = await renderCell({ ...row, shipmentTracking: {
+    statusLabel, hasShipments: true, trackingPackages: [],
+  } }, false, true);
+  try {
+    expect(container.querySelector(`[title="${statusLabel}"]`)?.textContent).toBe(statusLabel);
+    expect(container.textContent).not.toMatch(/Tracking Unavailable|No active tracking/);
+  } finally { await act(async () => root.unmount()); }
+});
+
+test('does not repeat the fulfillment label when the status pill already shows it', async () => {
+  const { act, container, root } = await renderCell({ ...row, statusPillId: null, statusPillValue: 'Shipped',
+    shipmentTracking: { statusLabel: 'Shipped', hasShipments: true, trackingPackages: [] },
+  }, false, true);
+  try {
+    expect(container.querySelector('[data-testid="status-value"]')?.textContent).toBe('Shipped');
+    expect(container.querySelector('[title="Shipped"]')).toBeNull();
+  } finally { await act(async () => root.unmount()); }
+});
+
+test('leaves legacy tracking without a current shipment in the detailed views', async () => {
+  const shipmentTracking = { statusLabel: 'Not shipped', hasShipments: false,
+    trackingPackages: [{ ...trackingPackage, shipmentId: null, packageId: null, source: 'legacy' as const }],
+  };
+  const { act, container, root } = await renderCell({ ...row, shipmentTracking }, false, true);
+  try {
+    expect(container.textContent).not.toContain(trackingPackage.trackingNumber);
+    await act(async () => root.render(<OrdersListStatusCell row={{ ...row, shipmentTracking }} />));
+    expect(container.textContent).toContain(trackingPackage.trackingNumber);
+  } finally { await act(async () => root.unmount()); }
 });

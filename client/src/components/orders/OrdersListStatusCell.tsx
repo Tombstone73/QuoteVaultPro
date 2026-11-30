@@ -27,21 +27,29 @@ export function getOrdersListStatusSelectorProps(row: OrdersListStatusRow) {
   };
 }
 
-export function OrdersListStatusCell({ row, compactCompletionWarning }: { row: OrdersListStatusRow; compactCompletionWarning?: boolean }) {
+export function OrdersListStatusCell({ row, compactCompletionWarning, inlineTracking = false }: {
+  row: OrdersListStatusRow;
+  compactCompletionWarning?: boolean;
+  inlineTracking?: boolean;
+}) {
+  const terminal = row.state === "closed" || row.status === "operationally_complete";
+  const showFulfillmentStatus = !inlineTracking || terminal ||
+    row.shipmentTracking?.statusLabel?.toLowerCase() !== row.statusPillValue?.trim().toLowerCase();
 
   return (
     <div className="min-w-0 space-y-1" onClick={(event) => event.stopPropagation()}>
-      <div className="flex flex-wrap items-center gap-2">
-      {(row.state === "closed" || row.status === "operationally_complete") ? <OrderStatusBadge status={row.status ?? ""} state={row.state} /> : <>
+      <div className={inlineTracking ? "grid min-w-0 grid-cols-1 gap-1" : "flex flex-wrap items-center gap-2"}>
+      {terminal ? <OrderStatusBadge status={row.status ?? ""} state={row.state} className={inlineTracking ? "justify-self-start" : undefined} /> : <>
       <OrderStatusPillSelector
         {...getOrdersListStatusSelectorProps(row)}
         compactCompletionWarning={compactCompletionWarning}
-        className="h-7 w-[160px] text-xs"
+        className={inlineTracking ? "h-7 w-full min-w-0 gap-1 px-2 text-xs [&>span]:min-w-0 [&>svg]:shrink-0" : "h-7 w-[160px] text-xs"}
       />
-      {row.creditHold?.held && <span data-testid="awaiting-payment-badge" className="rounded-full border border-amber-500/20 bg-amber-500/10 px-2 py-1 text-xs font-medium text-amber-700">Awaiting Payment</span>}
+      {row.creditHold?.held && <span data-testid="awaiting-payment-badge" className="justify-self-start rounded-full border border-amber-500/20 bg-amber-500/10 px-2 py-1 text-xs font-medium text-amber-700">Awaiting Payment</span>}
       </>}
       </div>
-      {row.shipmentTracking && <ShipmentTracking summary={row.shipmentTracking} compact showFulfillmentStatus />}
+      {row.shipmentTracking && <ShipmentTracking summary={row.shipmentTracking} compact inline={inlineTracking ? "orders-list" : false}
+        showFulfillmentStatus={showFulfillmentStatus} />}
     </div>
   );
 }

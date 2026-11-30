@@ -852,7 +852,7 @@ export default function Orders() {
         return row.customer?.companyName || [row.contact?.firstName, row.contact?.lastName].filter(Boolean).join(" ") || row.contact?.email || <span className="text-muted-foreground italic">No customer or contact</span>;
 
       case "status": {
-        return <OrdersListStatusCell row={row} />;
+        return <OrdersListStatusCell row={row} inlineTracking />;
       }
 
       case "invoiceStatus": {
