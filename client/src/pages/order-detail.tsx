@@ -316,7 +316,7 @@ export default function OrderDetail() {
   const [isCustomerPickerOpen, setIsCustomerPickerOpen] = useState(false);
   const billingOwnershipReview = useBillingOwnershipReview('orders', orderId);
   const [ownershipOverrideContext, setOwnershipOverrideContext] = useState<BillingOwnershipOverrideContext | null>(null);
-  const [transferDialog, setTransferDialog] = useState<{ customerId: string | null; lineItemAlreadySaved?: boolean } | null>(null);
+  const [transferDialog, setTransferDialog] = useState<{ customerId: string; lineItemAlreadySaved: boolean } | null>(null);
   const [ownershipOverrideOpen, setOwnershipOverrideOpen] = useState(false);
   const [ownershipOverrideReason, setOwnershipOverrideReason] = useState('');
   const [ownershipOverridePending, setOwnershipOverridePending] = useState(false);
@@ -2466,13 +2466,7 @@ export default function OrderDetail() {
 
         <OrderCreditHoldBanner orderId={order.id} hold={order.creditHold} canOverride={isAdminOrOwner} />
         <BillingOwnershipReviewPanel hold={billingOwnershipReview.data?.hold} canResolve={isAdminOrOwner} />
-        {isAdminOrOwner && <div className="mb-3 flex flex-wrap items-center gap-2">
-          <Button type="button" variant="outline" size="sm"
-            onClick={() => setTransferDialog({ customerId: pendingOrderPatch.customerId ?? null })}
-            disabled={isSavingOrder || updateOrder.isPending || Boolean(transferDialog)}>
-            Transfer Order to Another Customer
-          </Button>
-        </div>}
+
         {transferDialog && <OrderCustomerTransferDialog key={order.id} orderId={order.id}
           currentCustomer={orderRaw?.customer?.companyName || "Contact-only Order"}
           initialCustomerId={transferDialog.customerId}

@@ -20,6 +20,7 @@ describe("Order Detail rejected-save recovery", () => {
     expect(page).toContain("if (result.customerReviewRequired && proposedCustomerId)");
     expect(page).toContain("setTransferDialog({ customerId: proposedCustomerId,");
     expect(page).toContain("initialCustomerId={transferDialog.customerId}");
+    expect(page).not.toContain("Transfer Order to Another Customer");
     expect(page).toContain("onClose={() => setTransferDialog(null)}");
     expect(page).toContain("setPendingOrderPatch(withoutOrderOwnershipDraft);");
     expect(page).toContain("[orderId, savedPoNumber]");
