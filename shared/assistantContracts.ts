@@ -1,4 +1,5 @@
 import { z } from "zod";
+export { productionJobListInputSchema, productionJobListResultSchema } from "./productionJobList";
 export {
   analyticsCustomerBalanceInputSchema,
   analyticsCustomerBalanceResultSchema,
@@ -72,6 +73,7 @@ export const assistantToolNameValues = [
   "reports.operational_summary",
   "navigation.get_current_context",
   "production.get_queue_summary",
+  "production.list_jobs",
   "operations.get_attention_summary",
   "orders.get_due_summary",
   "production.get_completed_jobs",
@@ -456,6 +458,7 @@ export const assistantOrderSearchInputSchema = z.object({
   query: z.string().trim().min(1).max(160).optional(),
   status: z.string().trim().min(1).max(80).optional(),
   state: z.enum(["open", "production_complete", "closed", "canceled"]).optional(),
+  states: z.array(z.enum(["open", "production_complete", "closed", "canceled"])).max(4).optional(),
   statusPillId: assistantSafeIdentifierSchema.optional(),
   statusPillIds: z.array(assistantSafeIdentifierSchema).optional(),
   priority: z.string().trim().min(1).max(80).optional(),
@@ -466,29 +469,75 @@ export const assistantOrderSearchInputSchema = z.object({
   page: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER).default(1),
   limit: z.number().int().min(1).max(20).default(5),
 }).strict().superRefine((value, ctx) => {
+  if (value.state !== undefined && value.states !== undefined) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["states"], message: "Use state for one work-queue bucket OR states for persisted lifecycle values, not both" });
   if (value.createdAtRange && value.createdAtRange.start > value.createdAtRange.end) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["createdAtRange", "end"], message: "created date range end must not precede start" });
+});
+const assistantOrderSearchSavedStatusSchema = z.object({
+  status: z.string().trim().min(1).max(120),
+  statusSource: z.enum(["saved_pill_value", "legacy_status"]),
+  statusPillId: assistantSafeIdentifierSchema.nullable(),
+  statusPillValue: z.string().max(100).nullable(),
 });
 export const assistantOrderSearchResultSchema = z.object({
   totalMatchingOrders: z.number().int().nonnegative(),
+  returnedOrders: z.number().int().nonnegative().max(20),
   orders: z.array(z.object({
     orderId: assistantSafeIdentifierSchema,
     orderNumber: z.string().trim().min(1).max(80),
     customer: z.object({ id: assistantSafeIdentifierSchema.optional(), name: z.string().trim().min(1).max(240), sourceLink: assistantSourceLinkSchema.optional() }).strict(),
     status: z.string().trim().min(1).max(120),
+    statusSource: assistantOrderSearchSavedStatusSchema.shape.statusSource,
+    statusPillId: assistantOrderSearchSavedStatusSchema.shape.statusPillId,
+    statusPillValue: assistantOrderSearchSavedStatusSchema.shape.statusPillValue,
     legacyStatus: z.string().trim().min(1).max(120),
-    state: z.string().trim().min(1).max(120),
+    state: z.string().trim().min(1).max(120).nullable(),
     total: z.number().finite().nonnegative(),
     createdAt: assistantIsoDateTimeSchema,
     dueDate: assistantIsoDateTimeSchema.optional(),
     priority: z.string().trim().min(1).max(120),
+    summary: z.object({
+      label: z.string().nullable().optional(),
+      listLabel: z.string().nullable().optional(),
+      lineItemsCount: z.number().int().nonnegative().optional(),
+      proofStatus: z.string().optional(),
+      proofStatusLabel: z.string().optional(),
+      proofActionRequired: z.boolean().optional(),
+      production: z.object({
+        requiredCount: z.number().int().nonnegative(), handedOffCount: z.number().int().nonnegative(),
+        pendingHandoffCount: z.number().int().nonnegative(), inProductionCount: z.number().int().nonnegative(),
+        completeCount: z.number().int().nonnegative(), status: z.string(),
+        printerNames: z.array(z.string()), stationKeys: z.array(z.string()), stationLabel: z.string(),
+      }).strict().optional(),
+    }).strict().optional(),
     sourceLink: assistantSourceLinkSchema,
   }).strict()).max(20),
+  statusGrouping: z.object({
+    scope: z.literal("returned_page"),
+    groups: z.array(assistantOrderSearchSavedStatusSchema.extend({
+      returnedOrders: z.number().int().positive().max(20),
+      orderIds: z.array(assistantSafeIdentifierSchema).min(1).max(20),
+    }).strict()).max(20),
+  }).strict(),
   appliedFilters: assistantOrderSearchInputSchema,
   pagination: z.object({
     page: z.number().int().positive(), pageSize: z.number().int().positive(),
     totalPages: z.number().int().nonnegative(), hasNext: z.boolean(), hasPrev: z.boolean(),
   }).strict(),
-}).strict();
+}).strict().superRefine((value, ctx) => {
+  if (value.returnedOrders !== value.orders.length) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["returnedOrders"], message: "Returned count must equal this page's rows" });
+  const groupedIds: string[] = [];
+  for (const group of value.statusGrouping.groups) {
+    if (group.returnedOrders !== group.orderIds.length) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["statusGrouping"], message: "Group count must equal its returned Order IDs" });
+    for (const id of group.orderIds) {
+      const row = value.orders.find(order => order.orderId === id);
+      if (!row || row.status !== group.status || row.statusSource !== group.statusSource || row.statusPillId !== group.statusPillId || row.statusPillValue !== group.statusPillValue) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["statusGrouping"], message: "Groups must match observed saved status evidence from this page" });
+      }
+      groupedIds.push(id);
+    }
+  }
+  if (groupedIds.length !== value.orders.length || new Set(groupedIds).size !== value.orders.length) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["statusGrouping"], message: "Groups must cover each returned Order exactly once" });
+});
 
 /** A suggestion is a text-only continuation. It never carries an executable
  * tool call, confirmation token, or implicit authority. The backend receives
@@ -511,7 +560,7 @@ export const assistantOperationalOrderLineSchema = z.object({
   label: z.string().trim().min(1).max(500),
   productName: z.string().trim().min(1).max(255).nullable(),
   materialName: z.string().trim().min(1).max(255).nullable(),
-  orderedPieces: z.number().int().nonnegative(),
+  orderedPieces: z.number().int().nonnegative().nullable(),
   dimensions: z.object({ widthInches: z.number().positive(), heightInches: z.number().positive() }).strict().nullable(),
   finishedSquareFeet: z.number().finite().nonnegative().nullable(),
   sidedness: z.enum(["single_sided", "double_sided", "unavailable"]),
@@ -526,6 +575,7 @@ export const assistantOperationalOrderSummarySchema = z.object({
   poNumber: z.string().trim().min(1).max(120).nullable(),
   jobLabel: z.string().trim().min(1).max(500).nullable(),
   lineItems: z.array(assistantOperationalOrderLineSchema).max(25),
+  coverage: z.object({ lineItems: z.enum(["complete", "partial", "unavailable"]), production: z.enum(["complete", "partial", "unavailable"]), invoices: z.enum(["complete", "partial", "unavailable"]), artwork: z.literal("unavailable"), proof: z.literal("unavailable"), prepress: z.literal("unavailable") }).strict().optional(),
   production: z.object({
     totalJobs: z.number().int().nonnegative(),
     queuedJobs: z.number().int().nonnegative(),
@@ -534,7 +584,7 @@ export const assistantOperationalOrderSummarySchema = z.object({
     stations: z.array(z.object({ stationLabel: z.string().trim().min(1).max(160), jobCount: z.number().int().nonnegative() }).strict()).max(10),
     printProgressAvailable: z.boolean(),
     printProgressWarning: z.string().trim().min(1).max(300).optional(),
-  }).strict(),
+  }).strict().nullable(),
   fulfillmentStatus: z.string().trim().min(1).max(160),
   billingStatus: z.string().trim().min(1).max(160),
   orderTotal: z.number().finite().nonnegative().optional(),

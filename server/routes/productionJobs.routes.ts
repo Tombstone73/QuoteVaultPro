@@ -2,7 +2,6 @@ import { resolveProductionItemLocation } from "../services/productionItemLocatio
 import { assertPhysicalProductionProofGate } from "../services/proofGateService";
 import { lockWorkflowLines } from "../services/workflowMutationLock";
 import { assertProductionCredit } from "../services/orderCreditHoldService";
-import { resolveProductionStationWork } from "../services/productionStationPopulation";
 import type { Express } from "express";
 import { and, asc, desc, eq, gte, inArray, isNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
@@ -43,7 +42,6 @@ import {
   productionViewKeySchema,
   toSeconds,
 } from "./production.shared";
-import { stationResolver } from "../services/stations/stationResolver";
 import {
   createRequestLogOnce,
   enrichAttachmentWithUrls,
@@ -96,8 +94,9 @@ import {
   hasOutstandingCanonicalProductionObligations,
   projectCanonicalProductionObligations,
 } from "../services/orderProductionCompletionPolicy";
-import { filterActiveProductionOverviewRows } from "../services/productionOverviewPopulation";
 import { completeOrdinaryProductionJob } from "../services/reviewedProductionCompletion";
+import { listProductionJobs } from "../services/productionJobList";
+import { sortProductionQueueJobs } from "@shared/productionQueueSort";
 
 /**
  * Canonical station key for the Fulfillment station.
@@ -914,103 +913,12 @@ function serializeProductionAlert(row: typeof productionAlerts.$inferSelect) {
 const productionQueueSortBySchema = z.enum(["newest", "oldest", "due_date", "customer", "priority", "status"]);
 const productionQueueSortDirectionSchema = z.enum(["asc", "desc"]);
 
-type ProductionQueueSortBy = z.infer<typeof productionQueueSortBySchema>;
-type ProductionQueueSortDirection = z.infer<typeof productionQueueSortDirectionSchema>;
-
 function normalizeProductionJobStatusFilter(value: unknown): string | undefined {
   const normalized = String(value ?? "").trim().toLowerCase();
   if (!normalized || normalized === "all") return undefined;
   if (normalized === "completed" || normalized === "complete") return "done";
   if (normalized === "cancelled") return "canceled";
   return normalized;
-}
-
-function compareNullableDates(left: unknown, right: unknown, direction: ProductionQueueSortDirection): number {
-  const missingValue = direction === "asc" ? Number.POSITIVE_INFINITY : Number.NEGATIVE_INFINITY;
-  const leftTime = left ? new Date(left as any).getTime() : missingValue;
-  const rightTime = right ? new Date(right as any).getTime() : missingValue;
-  const safeLeft = Number.isFinite(leftTime) ? leftTime : missingValue;
-  const safeRight = Number.isFinite(rightTime) ? rightTime : missingValue;
-  return direction === "asc" ? safeLeft - safeRight : safeRight - safeLeft;
-}
-
-function compareStrings(left: unknown, right: unknown, direction: ProductionQueueSortDirection): number {
-  const comparison = String(left ?? "").localeCompare(String(right ?? ""), undefined, { sensitivity: "base", numeric: true });
-  return direction === "asc" ? comparison : -comparison;
-}
-
-function priorityRank(value: unknown): number {
-  const normalized = String(value ?? "").trim().toLowerCase();
-  if (normalized === "rush" || normalized === "urgent") return 0;
-  if (normalized === "high") return 1;
-  if (normalized === "normal" || normalized === "standard") return 2;
-  if (normalized === "low") return 3;
-  return 4;
-}
-
-function statusRank(value: unknown): number {
-  const normalized = String(value ?? "").trim().toLowerCase();
-  if (normalized === "in_progress") return 0;
-  if (normalized === "paused") return 1;
-  if (normalized === "queued") return 2;
-  if (normalized === "done" || normalized === "completed") return 3;
-  return 4;
-}
-
-function sortProductionQueueJobs<T extends {
-  id?: string | null;
-  status?: string | null;
-  createdAt?: unknown;
-  updatedAt?: unknown;
-  order?: {
-    customerName?: string | null;
-    dueDate?: unknown;
-    priority?: string | null;
-    orderNumber?: string | null;
-  };
-}>(
-  jobs: T[],
-  sortBy: ProductionQueueSortBy,
-  sortDirection: ProductionQueueSortDirection,
-): T[] {
-  const sorted = [...jobs].sort((left, right) => {
-    let comparison = 0;
-    switch (sortBy) {
-      case "newest":
-        comparison = compareNullableDates(left.createdAt, right.createdAt, "desc");
-        break;
-      case "oldest":
-        comparison = compareNullableDates(left.createdAt, right.createdAt, "asc");
-        break;
-      case "due_date":
-        comparison = compareNullableDates(left.order?.dueDate, right.order?.dueDate, sortDirection);
-        break;
-      case "customer":
-        comparison = compareStrings(left.order?.customerName, right.order?.customerName, sortDirection);
-        break;
-      case "priority": {
-        const leftRank = priorityRank(left.order?.priority);
-        const rightRank = priorityRank(right.order?.priority);
-        comparison = sortDirection === "asc" ? leftRank - rightRank : rightRank - leftRank;
-        break;
-      }
-      case "status": {
-        const leftRank = statusRank(left.status);
-        const rightRank = statusRank(right.status);
-        comparison = sortDirection === "asc" ? leftRank - rightRank : rightRank - leftRank;
-        break;
-      }
-    }
-
-    if (comparison !== 0) return comparison;
-
-    const orderComparison = compareStrings(left.order?.orderNumber, right.order?.orderNumber, "asc");
-    if (orderComparison !== 0) return orderComparison;
-
-    return compareStrings(left.id, right.id, "asc");
-  });
-
-  return sorted;
 }
 
 export function registerProductionJobsRoutes(
@@ -1063,140 +971,24 @@ export function registerProductionJobsRoutes(
         return res.status(400).json({ error: "Invalid station" });
       }
       const status = statusParsed?.success ? statusParsed.data : undefined;
+      const completion = req.query.completion;
+      if (completion !== undefined && !["unfinished", "terminal", "all"].includes(completion)) {
+        return res.status(400).json({ error: "Invalid completion" });
+      }
+      if (status && completion && completion !== "all" && isTerminalProductionStatus(status) !== (completion === "terminal")) {
+        return res.status(400).json({ error: "Completion conflicts with status" });
+      }
       const view = viewParsed?.success ? viewParsed.data : undefined;
       const station = normalizeProductionStationKey(stationParsed?.data) ?? stationParsed?.data; // May be undefined for "all stations" query
-      const resolvedStationId = station
-        ? await stationResolver.resolveStationId({ organizationId, stationKey: station })
-        : null;
-      const stationAliases = station === "roll"
-        ? ["roll", "wide_roll"]
-        : station === "flatbed"
-          ? ["flatbed"]
-          : station ? [station] : [];
       const search = typeof searchRaw === "string" ? searchRaw.trim() : "";
       const sortBy = sortByParsed?.success ? sortByParsed.data : "due_date";
       const sortDirection = sortDirectionParsed?.success ? sortDirectionParsed.data : "asc";
-      const direction = sortDirection === "desc" ? desc : asc;
-      const dbOrderBy = (() => {
-        switch (sortBy) {
-          case "newest":
-            return [desc(productionJobs.createdAt), asc(productionJobs.id)];
-          case "oldest":
-            return [asc(productionJobs.createdAt), asc(productionJobs.id)];
-          case "due_date":
-            return [direction(orders.dueDate), asc(orders.orderNumber), asc(productionJobs.id)];
-          case "customer":
-            return [direction(customers.companyName), asc(orders.orderNumber), asc(productionJobs.id)];
-          case "priority":
-            return [direction(orders.priority), asc(orders.orderNumber), asc(productionJobs.id)];
-          case "status":
-            return [direction(productionJobs.status), asc(orders.orderNumber), asc(productionJobs.id)];
-        }
-      })();
-
-      const config = await getProductionConfigForOrganization(organizationId);
-      if (process.env.NODE_ENV !== "production") {
-        console.log("[DEV][GET /api/production/jobs] params:", { organizationId, status, view, station, sortBy, sortDirection, enabledViews: config.enabledViews });
-      }
-      if (station && !config.enabledViews.includes(station)) {
-        // Station not in this org's enabledViews — return empty rather than 403.
-        if (process.env.NODE_ENV !== "production") {
-          console.log("[DEV][GET /api/production/jobs] station '" + station + "' not in enabledViews " + JSON.stringify(config.enabledViews) + " — returning []");
-        }
-        return res.json({ success: true, data: [] });
-      }
-
-      // Station queues use canonical work identities. Unscoped and historical
-      // requests retain their existing Order/job population.
-      const prepressGateApplies = station && (station === 'flatbed' || station === 'roll');
-      const activeBoardQuery = !status || !["done", "void", "canceled", "cancelled"].includes(String(status).toLowerCase());
-      const stationWork = activeBoardQuery && prepressGateApplies
-        ? await resolveProductionStationWork(organizationId, station)
-        : null;
-      const whereClause = and(
-        eq(productionJobs.organizationId, organizationId),
-        // Optional customer display data must not remove an actionable station owner.
-        // Preserve the existing customer requirement for other list consumers.
-        stationWork ? undefined : sql`${customers.id} is not null`,
-        stationWork ? inArray(productionJobs.id, Array.from(stationWork.jobIds)) : station
-          ? (resolvedStationId
-              ? or(sql`production_jobs.station_id = ${resolvedStationId}`, inArray(productionJobs.stationKey as any, stationAliases))
-              : inArray(productionJobs.stationKey as any, stationAliases))
-          : undefined,
-        status ? eq(productionJobs.status, status) : undefined,
-        productionOnly ? sql`lower(coalesce(${productionJobs.stationKey}, '')) <> 'fulfillment'` : undefined,
-        orderIdRaw ? eq(productionJobs.orderId, orderIdRaw) : undefined,
-      );
-
-      const baseRows = await db
-        .select({
-          id: productionJobs.id,
-          orderId: productionJobs.orderId,
-          lineItemId: productionJobs.lineItemId,
-          stationKey: productionJobs.stationKey,
-          stepKey: productionJobs.stepKey,
-          status: productionJobs.status,
-          assignedPrinterId: productionJobs.assignedPrinterId,
-          assignedPrinterName: productionJobs.assignedPrinterName,
-          assignedPrinterByUserId: productionJobs.assignedPrinterByUserId,
-          assignedPrinterAt: productionJobs.assignedPrinterAt,
-          startedAt: productionJobs.startedAt,
-          completedAt: productionJobs.completedAt,
-          completedByUserId: productionJobs.completedByUserId,
-          previousStatus: productionJobs.previousStatus,
-          previousStation: productionJobs.previousStation,
-          restoreUntil: productionJobs.restoreUntil,
-          restoredAt: productionJobs.restoredAt,
-          restoredByUserId: productionJobs.restoredByUserId,
-          restoreReason: productionJobs.restoreReason,
-          totalSeconds: productionJobs.totalSeconds,
-          createdAt: productionJobs.createdAt,
-          updatedAt: productionJobs.updatedAt,
-          orderNumber: orders.orderNumber,
-          displayNumber: orders.displayNumber,
-          numberCore: orders.numberCore,
-          poNumber: orders.poNumber,
-          notesInternal: orders.notesInternal,
-          dueDate: orders.dueDate,
-          deadlineJson: orders.deadlineJson,
-          priority: orders.priority,
-          fulfillmentStatus: orders.fulfillmentStatus,
-          routingTarget: orders.routingTarget,
-          customerId: customers.id,
-          customerName: customers.companyName,
-          // Prepress gate fields (null when no line item linked)
-          lineItemRequiresPrepress: orderLineItems.requiresPrepress,
-          lineItemStatus: orderLineItems.status,
-          lineItemProductionNotes: orderLineItems.productionNotes,
-          standaloneProductionCompletedQuantity: orderLineItems.standaloneProductionCompletedQuantity,
-        })
-        .from(productionJobs)
-        .innerJoin(orders, eq(productionJobs.orderId, orders.id))
-        .leftJoin(customers, eq(orders.customerId, customers.id))
-        .leftJoin(orderLineItems, eq(productionJobs.lineItemId, orderLineItems.id))
-        .where(whereClause)
-        .orderBy(...dbOrderBy);
-
-      // Station identity selection is shared with the badge; other views
-      // retain their existing Overview/Fulfillment population gate.
-      const stationIssues = stationWork?.issues ?? [];
-      const filteredRows = stationWork
-        ? baseRows.filter(row => stationWork.jobIds.has(row.id))
-        : activeBoardQuery
-          ? await filterActiveProductionOverviewRows(organizationId, baseRows)
-          : baseRows;
-
-      // DEV-only logging: show how many items were gated
-      if (process.env.NODE_ENV !== "production") {
-        const gatedCount = baseRows.length - filteredRows.length;
-        if (gatedCount > 0) {
-          console.log(`[DEV][GET /api/production/jobs] owner filter excluded ${gatedCount} of ${baseRows.length} rows`, {
-            station: station ?? null,
-            prepressGateApplies,
-            activeBoardQuery,
-          });
-        }
-      }
+      const { rows: filteredRows, stationIssues, config } = await listProductionJobs(organizationId, {
+        status, station, sortBy, sortDirection, productionOnly, orderId: orderIdRaw,
+        customerId: typeof req.query.customerId === "string" ? req.query.customerId : undefined,
+        orderState: typeof req.query.orderState === "string" ? req.query.orderState : undefined,
+        completion,
+      });
 
       if (filteredRows.length === 0) {
         return res.json({ success: true, data: [], stationIssues });

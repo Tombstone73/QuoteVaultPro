@@ -1,6 +1,7 @@
 import { describe, expect, jest, test } from "@jest/globals";
 import { createAssistantOrderSearchToolAdapters } from "../services/assistant/orderSearchTools";
-import { assistantOrderSearchInputSchema } from "@shared/assistantContracts";
+import { assistantOrderSearchInputSchema, assistantOrderSearchResultSchema } from "@shared/assistantContracts";
+import { orderWorkQueueState } from "@shared/openOrderBadgePolicy";
 import { createAssistantToolRegistry } from "../services/assistant/toolRegistry";
 import { AssistantOrchestrationService } from "../services/assistant/orchestration";
 
@@ -51,6 +52,8 @@ describe("orders.search", () => {
     { state: "closed", customerId: "customer-1", priority: "rush", sort: "total_desc" },
     { query: "Acme", status: "new", statusPillId: "pill-new", createdAtRange: { start: "2026-08-01T00:00:00.000Z", end: "2026-08-12T23:59:59.000Z" } },
     { statusPillIds: [] },
+    { states: ["open", "production_complete"], customerId: "customer-1" },
+    { states: [] },
   ])("preserves independent native qualifications: %j", async (filters) => {
     const getAllOrdersPaginated = jest.fn(async () => ({ items: [], totalCount: 0, page: 1, pageSize: 5, totalPages: 0, hasNext: false, hasPrev: false }));
     const getOrganizationTimezone = jest.fn(async () => "UTC");
@@ -90,6 +93,7 @@ describe("orders.search", () => {
   test.each([
     { organizationId: "org-b" }, { tenantId: "org-b" }, { userId: "user-b" }, { dueDatePart: "2020-01-01" }, { timezone: "UTC" },
     { productionStatus: "in_progress" }, { page: 0 }, { page: 1.5 }, { due: "last_week" }, { state: "in_production" },
+    { state: "active" }, { states: ["active"] }, { state: "open", states: ["open"] }, { states: ["open", "open", "open", "open", "open"] },
     { createdAtRange: { start: "2026-08-13T00:00:00.000Z", end: "2026-08-12T00:00:00.000Z" } },
   ])("rejects unsupported/injected qualifications before any read: %j", async (filters) => {
     const getAllOrdersPaginated = jest.fn();
@@ -117,7 +121,7 @@ describe("orders.search", () => {
     const getAllOrdersPaginated = jest.fn(async () => ({ items: [{ ...order("custom-pill", null), statusPillValue: "Print pending" }], totalCount: 1, page: 1, pageSize: 5, totalPages: 1, hasNext: false, hasPrev: false }));
     const adapter = createAssistantOrderSearchToolAdapters({ getAllOrdersPaginated } as any)["orders.search"]!;
     const result = await adapter.execute({ status: "new" }, context);
-    expect((result.data as any).orders[0]).toMatchObject({ status: "Print pending", legacyStatus: "new", state: "open" });
+    expect((result.data as any).orders[0]).toMatchObject({ status: "Print pending", statusSource: "saved_pill_value", statusPillId: null, statusPillValue: "Print pending", legacyStatus: "new", state: "open" });
     expect(assistantOrderSearchInputSchema.parse({})).toMatchObject({ page: 1, limit: 5, sort: "newest" });
   });
 
@@ -137,7 +141,10 @@ describe("orders.search", () => {
     const definition = createAssistantToolRegistry().get("orders.search")!;
     expect(Object.keys((definition.providerInputSchema as any).properties).sort()).toEqual(Object.keys(assistantOrderSearchInputSchema.innerType().shape).sort());
     expect(definition.requiredPermission).toBe("internal_staff");
-    expect(definition.description).toContain("not active production-job qualification");
+    expect(definition.description).toContain("No list bucket is active production-job qualification");
+    expect(definition.description).toContain("nonterminal/unclosed Orders");
+    expect(definition.description).toContain("not lifecycle state");
+    expect(definition.readSemantics?.completeness).toContain("not global status totals");
   });
 
   test("retains the current orchestration authority check and audit for each search", async () => {
@@ -164,6 +171,96 @@ describe("orders.search", () => {
     expect(getAllOrdersPaginated.mock.calls.map(([, opts]) => opts.page)).toEqual(pages);
     expect(results.map((result) => (result.data as any).orders[0].orderId)).toEqual(pages.map((page) => `page-${page}`));
     expect((results[3].data as any).pagination).toMatchObject({ hasNext: false, hasPrev: true, totalPages: 25 });
+  });
+
+  test("groups only observed saved pill identities/values, not lifecycle or invented catalog groups", async () => {
+    const items = [
+      { ...order("one", null), statusPillId: "pill-a", statusPillValue: "Awaiting print", status: "new" },
+      { ...order("two", null), statusPillId: "pill-a", statusPillValue: "Awaiting print", state: "production_complete", status: "completed" },
+      { ...order("three", null), statusPillId: "pill-b", statusPillValue: "Awaiting print" },
+      { ...order("four", null), statusPillId: "pill-a", statusPillValue: "Old saved label" },
+      { ...order("five", null), statusPillId: null, statusPillValue: null },
+    ];
+    const getAllOrdersPaginated = jest.fn(async () => ({ items, totalCount: 37, page: 2, pageSize: 5, totalPages: 8, hasNext: true, hasPrev: true }));
+    const adapter = createAssistantOrderSearchToolAdapters({ getAllOrdersPaginated } as any)["orders.search"]!;
+    const result = await adapter.execute({ customerId: "customer-1", states: ["open", "production_complete"], page: 2 }, context);
+    const data = assistantOrderSearchResultSchema.parse(result.data);
+    expect(data).toMatchObject({ totalMatchingOrders: 37, returnedOrders: 5, statusGrouping: { scope: "returned_page" } });
+    expect(data.statusGrouping.groups).toEqual([
+      { status: "Awaiting print", statusSource: "saved_pill_value", statusPillId: "pill-a", statusPillValue: "Awaiting print", returnedOrders: 2, orderIds: ["one", "two"] },
+      { status: "Awaiting print", statusSource: "saved_pill_value", statusPillId: "pill-b", statusPillValue: "Awaiting print", returnedOrders: 1, orderIds: ["three"] },
+      { status: "Old saved label", statusSource: "saved_pill_value", statusPillId: "pill-a", statusPillValue: "Old saved label", returnedOrders: 1, orderIds: ["four"] },
+      { status: "new", statusSource: "legacy_status", statusPillId: null, statusPillValue: null, returnedOrders: 1, orderIds: ["five"] },
+    ]);
+    expect(data.statusGrouping.groups.reduce((sum, group) => sum + group.returnedOrders, 0)).toBe(data.returnedOrders);
+    expect(getAllOrdersPaginated).toHaveBeenCalledWith("org-a", expect.objectContaining({ customerId: "customer-1", states: ["open", "production_complete"], page: 2 }));
+    expect(data.orders.map(row => row.orderId)).toEqual(items.map(row => row.id));
+  });
+
+  test("preserves useful native row summary without extra reads, catalog relabeling or operational inference", async () => {
+    const productionSummary = { requiredCount: 3, handedOffCount: 2, pendingHandoffCount: 1, inProductionCount: 1, completeCount: 1, status: "partial", printerNames: ["Synthetic printer"], stationKeys: ["print"], stationLabel: "Print", privateField: "not exposed" };
+    const item = { ...order("summary", null), label: "Saved Order label", listLabel: "Native list note", lineItemsCount: 4,
+      statusPillId: "pill-complete", statusPillValue: "Historical saved wording", statusPillKey: "complete",
+      productionSummary, proofStatus: "awaiting_customer_approval", proofStatusLabel: "Awaiting Approval", proofActionRequired: false };
+    const getAllOrdersPaginated = jest.fn(async () => ({ items: [item], totalCount: 1, page: 1, pageSize: 5, totalPages: 1, hasNext: false, hasPrev: false }));
+    const result = await createAssistantOrderSearchToolAdapters({ getAllOrdersPaginated } as any)["orders.search"]!.execute({}, context);
+    const row = assistantOrderSearchResultSchema.parse(result.data).orders[0];
+    const { privateField: _, ...expectedProduction } = productionSummary;
+    expect(row.summary).toEqual({ label: item.label, listLabel: item.listLabel, lineItemsCount: 4,
+      production: expectedProduction, proofStatus: item.proofStatus, proofStatusLabel: item.proofStatusLabel, proofActionRequired: false });
+    expect(row).toMatchObject({ status: "Historical saved wording", state: "open" });
+    expect(getAllOrdersPaginated).toHaveBeenCalledTimes(1);
+  });
+
+  test("missing summaries and lifecycle stay absent/null, never inferred from a legacy status", async () => {
+    const item = { ...order("missing", null), state: undefined, statusPillValue: " ", statusPillId: "pill-without-label" };
+    const getAllOrdersPaginated = jest.fn(async () => ({ items: [item], totalCount: 1, page: 1, pageSize: 5, totalPages: 1, hasNext: false, hasPrev: false }));
+    const result = await createAssistantOrderSearchToolAdapters({ getAllOrdersPaginated } as any)["orders.search"]!.execute({}, context);
+    expect((result.data as any).orders[0]).toMatchObject({ status: "new", statusSource: "legacy_status", statusPillId: "pill-without-label", statusPillValue: " ", state: null });
+    expect((result.data as any).orders[0]).not.toHaveProperty("summary");
+  });
+
+  test("empty later page has no fabricated status groups or zero-match conclusion", async () => {
+    const getAllOrdersPaginated = jest.fn(async () => ({ items: [], totalCount: 37, page: 9, pageSize: 5, totalPages: 8, hasNext: false, hasPrev: true }));
+    const result = await createAssistantOrderSearchToolAdapters({ getAllOrdersPaginated } as any)["orders.search"]!.execute({ page: 9, customerId: "customer-1" }, context);
+    expect(result.data).toMatchObject({ totalMatchingOrders: 37, returnedOrders: 0, orders: [], statusGrouping: { scope: "returned_page", groups: [] } });
+    expect(result.warning).toContain("37 matching orders");
+  });
+
+  test("result contract rejects fabricated group identities, coverage and returned counts", async () => {
+    const getAllOrdersPaginated = jest.fn(async () => ({ items: [order("observed", null)], totalCount: 1, page: 1, pageSize: 5, totalPages: 1, hasNext: false, hasPrev: false }));
+    const result = await createAssistantOrderSearchToolAdapters({ getAllOrdersPaginated } as any)["orders.search"]!.execute({}, context);
+    const data = assistantOrderSearchResultSchema.parse(result.data);
+    expect(assistantOrderSearchResultSchema.safeParse({ ...data, returnedOrders: 20 }).success).toBe(false);
+    for (const groups of [[], [{ ...data.statusGrouping.groups[0], returnedOrders: 5 }],
+      [{ ...data.statusGrouping.groups[0], orderIds: ["not-on-this-page"] }],
+      [{ ...data.statusGrouping.groups[0], status: "Invented readiness group" }],
+      [data.statusGrouping.groups[0], data.statusGrouping.groups[0]]]) {
+      expect(assistantOrderSearchResultSchema.safeParse({ ...data, statusGrouping: { scope: "returned_page", groups } }).success).toBe(false);
+    }
+  });
+
+  test("retry re-reads fresh saved evidence and never substitutes cached success after a native failure", async () => {
+    let savedStatus = "Queued";
+    let fail = false;
+    const getAllOrdersPaginated = jest.fn(async () => {
+      if (fail) throw new Error("synthetic native failure");
+      return { items: [{ ...order("fresh", null), statusPillValue: savedStatus }], totalCount: 1, page: 1, pageSize: 5, totalPages: 1, hasNext: false, hasPrev: false };
+    });
+    const adapter = createAssistantOrderSearchToolAdapters({ getAllOrdersPaginated } as any)["orders.search"]!;
+    expect((await adapter.execute({}, context)).data).toMatchObject({ statusGrouping: { groups: [{ status: "Queued" }] } });
+    savedStatus = "Printing";
+    expect((await adapter.execute({}, context)).data).toMatchObject({ statusGrouping: { groups: [{ status: "Printing" }] } });
+    fail = true;
+    await expect(adapter.execute({}, context)).rejects.toThrow("synthetic native failure");
+    expect(getAllOrdersPaginated).toHaveBeenCalledTimes(3);
+  });
+
+  test("reusable native work-queue semantics are not interchangeable with lifecycle selection", () => {
+    expect(orderWorkQueueState({ state: "open", statusPillKey: "complete", statusPillValue: "Renamed Complete" })).toBe("production_complete");
+    expect(orderWorkQueueState({ state: "open", statusPillKey: "printing", statusPillValue: "Complete" })).toBe("open");
+    expect(orderWorkQueueState({ state: "open", statusPillValue: "Complete" })).toBe("production_complete");
+    expect(assistantOrderSearchInputSchema.parse({ states: ["open", "production_complete"] }).states).toEqual(["open", "production_complete"]);
   });
 });
 

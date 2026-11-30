@@ -4,10 +4,10 @@
 
 ## Counts
 
-- Registered: 83
-- Read: 26
+- Registered: 84
+- Read: 27
 - Mutation: 46
-- Eligible: 71
+- Eligible: 72
 - Ineligible: 8
 - Hard denied: 4
 
@@ -32,6 +32,7 @@
 | capability.read.reports.operational_summary | settings_permissions | read | read_tool | reports.operational_summary | assistant.internal_staff | eligible | — | settings.permissions | wrapped_existing |
 | capability.read.navigation.get_current_context | settings_permissions | read | read_tool | navigation.get_current_context | assistant.internal_staff | eligible | — | settings.permissions | wrapped_existing |
 | capability.read.production.get_queue_summary | production | read | read_tool | production.get_queue_summary | assistant.internal_staff | eligible | — | production.operations | wrapped_existing |
+| capability.read.production.list_jobs | production | read | read_tool | production.list_jobs | assistant.internal_staff | eligible | — | production.operations | shared_canonical |
 | capability.read.operations.get_attention_summary | settings_permissions | read | read_tool | operations.get_attention_summary | assistant.internal_staff | eligible | — | settings.permissions | wrapped_existing |
 | capability.read.orders.get_due_summary | orders | read | read_tool | orders.get_due_summary | assistant.internal_staff | eligible | — | orders.operations | wrapped_existing |
 | capability.read.production.get_completed_jobs | production | read | read_tool | production.get_completed_jobs | assistant.internal_staff | eligible | — | production.operations | wrapped_existing |

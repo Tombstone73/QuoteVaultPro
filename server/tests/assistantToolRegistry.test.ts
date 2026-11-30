@@ -81,6 +81,7 @@ describe("assistant tool registry", () => {
       "reports.operational_summary",
       "navigation.get_current_context",
       "production.get_queue_summary",
+      "production.list_jobs",
       "operations.get_attention_summary",
       "orders.get_due_summary",
       "production.get_completed_jobs",

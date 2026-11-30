@@ -149,6 +149,7 @@ const readCapabilities: readonly CanonicalCapabilityDescriptor[] = Array.from(as
     : tool.name === "orders.current_status"
     ? { ui: "Order detail; GET /api/orders/:id", operation: "storage.getOrderById" }
     : tool.name === "orders.search" ? { ui: "Orders list; GET /api/orders", operation: "OrdersRepository.getAllOrdersPaginated" }
+    : tool.name === "production.list_jobs" ? { ui: "Production board; GET /api/production/jobs?productionOnly=true", operation: "listProductionJobs" }
     : tool.name.startsWith("investigation.") ? { ui: "Order, Customer, Production, Fulfillment, and Invoice detail surfaces", operation: "InvestigationService / explicit tenant-scoped resource descriptors" } : null;
   return {
     id: `capability.read.${tool.name}`, domain, version: "v1", purpose: tool.description, mode: "read",

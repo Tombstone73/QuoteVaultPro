@@ -1,4 +1,5 @@
 import { z, type ZodTypeAny } from "zod";
+import { productionJobListReadDescriptor } from "./productionJobListReadDescriptor";
 import { customerResolutionReadDescriptor, investigationGetReadDescriptor, orderSearchReadDescriptor } from "./readToolDescriptors";
 import type { AssistantReadSemantics } from "./readToolDescriptor";
 import { currentReadinessInput, currentReadinessResult } from "./currentOrderReadinessTool";
@@ -107,6 +108,7 @@ export interface AssistantToolDefinition<TInput = unknown> {
 export type AssistantToolAdapters = Partial<Record<AssistantToolName, AssistantToolAdapter>>;
 
 const toolMetadata = {
+  "production.list_jobs": productionJobListReadDescriptor,
   "search.global": {
     description: "Find bounded tenant-scoped business records only when the relevant entity is genuinely unresolved. Arguments: query (required text), optional entityType customer|product, optional limit 1–20. For known product discovery, set entityType to product. Never rediscover a trusted task or page-context entity: use its applicable summary, detail, or pricing capability directly with the trusted product reference.",
     requiredPermission: "internal_staff",

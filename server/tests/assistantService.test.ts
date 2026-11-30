@@ -2,6 +2,7 @@ import { beforeAll, beforeEach, describe, expect, jest, test } from "@jest/globa
 import { assistantContextEnvelopeSchema } from "@shared/assistantContracts";
 
 jest.unstable_mockModule("../services/assistant/assistantCapabilities", () => ({
+  OrganizationAssistantCapabilityResolver: class { async isEnabled() { return false; } },
   getAssistantCapabilityProjection: async () => ({
     productionCommands: ["quotes.add_internal_note", "products.create_inactive_draft", "products.update_inactive_draft"],
     commandPermissions: {
@@ -141,6 +142,7 @@ describe("AssistantService", () => {
   });
 
   test("keeps successful capability answers and safe not-found results non-retryable", () => {
+    expect(responseStateForCards([{ kind: "order_summary", toolStatus: "succeeded" }, { kind: "not_found", toolStatus: "not_found" }])).toEqual({ kind: "partial", retryable: false, diagnosticsAvailable: true });
     expect(responseStateForCards([{ kind: "notice", title: "Assistant capabilities", body: "I can help.", tone: "info" }]))
       .toEqual({ kind: "success", retryable: false, diagnosticsAvailable: false });
     expect(responseStateForCards([{ kind: "not_found", title: "No matching order", summary: "Not found.", sourceLinks: [], toolStatus: "not_found" }]))

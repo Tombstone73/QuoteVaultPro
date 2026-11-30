@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { measureOperatorTool, recordResponseParseFailure } from "./operatorTurnMetrics";
+import { measureOperatorTool, recordResponseParseFailure, recordFinalDecisionDuration, recordToolEvidence } from "./operatorTurnMetrics";
 import type { AiConversationMessage } from "../ai/providers/AiProviderAdapter";
 import { ASSISTANT_MESSAGE_MAX_CONTENT_CHARS, type AssistantContextEnvelope, type AssistantStructuredCard, type AssistantToolResultEnvelope } from "@shared/assistantContracts";
 import type { ActiveSemanticProductDraftContext } from "./productManagementSkill";
@@ -115,6 +115,7 @@ export type AssistantOperatorTrustedObservation = {
   toolName: string;
   data: unknown;
   capturedAt: string;
+  warning?: string;
 };
 
 /** The durable, reduced task contract supplied on every Operator turn. It is
@@ -168,6 +169,7 @@ export interface AssistantOperatorTrustedContext {
     /** Current typed conversation subject, derived only from validated tool
      * observations and scoped by the durable Operator task. */
     activeResourceContext?: OperatorConversationResourceContext | null;
+    displayedOrderGroup?: import("./displayedOrderGroup").DisplayedOrderGroup;
     /** Non-executable action preparation. It cannot authorize or invoke a
      * mutation and is retained only while its canonical target remains active. */
     pendingAction?: PendingOperatorActionContext | null;
@@ -336,6 +338,7 @@ export class AssistantOperatorRuntime {
     let printersHeroToolDecisionCount = 0;
     let continuationCount = 0;
     const deterministicFailureKeys = new Set<string>();
+    const executedKeys = new Set<string>();
     let productResolutionEpoch = 0;
     // A rejected semantic product operation is often a correct canonical
     // safety result, not a terminal workflow failure.  Require one explicit
@@ -356,6 +359,7 @@ export class AssistantOperatorRuntime {
         providerDecisionCount += 1;
         if (observations.length) console.info("[AI_OPERATOR_TRACE]", { stage: "provider_continuation_started", taskId: input.taskId, step, observationCount: observations.length });
         const productEvidence = currentTurnProductResolution(observations);
+        const decisionStarted = performance.now();
         const received = await this.provider.decide({
           signal: input.signal,
           goal: input.goal, taskId: input.taskId, step, remainingSteps: boundedSteps - step,
@@ -379,6 +383,7 @@ export class AssistantOperatorRuntime {
           return { status: "failed", response: [response, retainedResultLimitation(observations)].filter(Boolean).join(" "), observations, safeWorkingSummary, missingInformation: [], diagnostics: runtimeDiagnostics({ configuredMaxSteps: boundedSteps, stepsConsumed: step, providerDecisionCount, printersHeroToolDecisionCount, continuationCount, finalSynthesisUsed: false, decisionValidation, terminalFailure: missingSelection ? "operator_tool_selection_missing" : "operator_decision_schema_rejected" }) };
         }
         decision = parsed.data;
+        if (decision.kind === "complete") recordFinalDecisionDuration(decisionStarted);
       } catch {
         input.signal?.throwIfAborted();
         console.warn("[AI_OPERATOR_TRACE]", { stage: "runtime_schema_validation", taskId: input.taskId, step, succeeded: false, reason: "provider_decision_unavailable" });
@@ -496,6 +501,8 @@ export class AssistantOperatorRuntime {
         try {
           console.info("[AI_OPERATOR_TRACE]", { stage: "handler_entered", taskId: input.taskId, step, toolName: call.toolName });
           const execution = await measureOperatorTool(() => this.tools.execute({ toolName: call.toolName, arguments: call.arguments, context: { ...input.trustedContext, analysisObservations: observations } }));
+          recordToolEvidence(execution.result?.data, executedKeys.has(callKey));
+          executedKeys.add(callKey);
           input.signal?.throwIfAborted();
           observations.push({ step, ...execution });
           if (isProductResolutionObservation(execution as AssistantOperatorObservation) && execution.status === "succeeded") productResolutionEpoch += 1;
@@ -517,6 +524,7 @@ export class AssistantOperatorRuntime {
       input.signal?.throwIfAborted();
       providerDecisionCount += 1;
       const productEvidence = currentTurnProductResolution(observations);
+      const synthesisStarted = performance.now();
       const synthesis = assistantOperatorDecisionSchema.parse(await this.provider.decide({
         signal: input.signal,
         goal: input.goal, taskId: input.taskId, step: boundedSteps + 1, remainingSteps: 0,
@@ -525,6 +533,7 @@ export class AssistantOperatorRuntime {
         toolCatalog: [], observations, safeWorkingSummary: productEvidence.attempted ? null : safeWorkingSummary, task: taskForCurrentProductEvidence(input.trustedContext.task, observations), finalSynthesis: true,
       }));
       input.signal?.throwIfAborted();
+      if (synthesis.kind === "complete") recordFinalDecisionDuration(synthesisStarted);
       safeWorkingSummary = synthesis.kind === "fail" ? synthesis.recoverySummary ?? safeWorkingSummary : synthesis.workingSummary ?? safeWorkingSummary;
       if (synthesis.kind === "complete") return { status: "completed", response: synthesis.response, observations, safeWorkingSummary, missingInformation: [], diagnostics: runtimeDiagnostics({ configuredMaxSteps: boundedSteps, stepsConsumed: boundedSteps, providerDecisionCount, printersHeroToolDecisionCount, continuationCount, finalSynthesisUsed: true }) };
       if (synthesis.kind === "fail") return failedDecision(synthesis, boundedSteps, true);

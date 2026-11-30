@@ -18,6 +18,8 @@ import { ConfiguredAssistantPlanner, type AssistantPlanner } from "./providerPla
 import { createStage2AssistantToolAdapters } from "./assistantToolAdapters";
 import { AssistantOperatorRuntime, parseAssistantOperatorDecisionText, type AssistantOperatorBusinessContext, type AssistantOperatorDecisionProvider, type AssistantOperatorObservation, type AssistantOperatorTrustedObservation } from "./operatorRuntime";
 import { ConfiguredAssistantOperatorDecisionProvider } from "./operatorDecisionProvider";
+import { containsOrderReadEvidence, displayedOrderGroup, mayReadOrderEvidence } from "./displayedOrderGroup";
+import { mayReplayRegisteredReads } from "./historicalReadAuthority";
 import { runOperatorAnalysis } from "./operatorAnalysisWorkspace";
 import { createAssistantAttachmentAnalysisTools } from "./attachmentAnalysisTools";
 import { activeDocumentContext } from "./activeDocumentContext";
@@ -490,7 +492,7 @@ function persistedTrustedObservations(semanticChanges: Record<string, unknown>):
     if (!item || typeof item !== "object" || Array.isArray(item)) return [];
     const value = item as Record<string, unknown>;
     return typeof value.toolName === "string" && mayPersistTrustedObservation(value.toolName) && typeof value.capturedAt === "string" && "data" in value
-      ? [{ toolName: value.toolName, data: value.data, capturedAt: value.capturedAt }]
+      ? [{ toolName: value.toolName, data: value.data, capturedAt: value.capturedAt, ...(typeof value.warning === "string" ? { warning: value.warning.slice(0, 300) } : {}) }]
       : [];
   }).slice(-MAX_TRUSTED_OPERATOR_OBSERVATIONS);
 }
@@ -595,7 +597,8 @@ function mergeTrustedOperatorObservations(
     try {
       const data = JSON.parse(JSON.stringify(observation.result.data));
       if (JSON.stringify(data).length > MAX_TRUSTED_OPERATOR_OBSERVATION_BYTES) return [];
-      return [{ toolName: observation.toolName, data, capturedAt: observation.result.provenance.freshness.capturedAt }];
+      const warning = observation.result.warning ?? observation.warning;
+      return [{ toolName: observation.toolName, data, capturedAt: observation.result.provenance.freshness.capturedAt, ...(warning ? { warning: warning.slice(0, 300) } : {}) }];
     } catch {
       return [];
     }
@@ -917,6 +920,11 @@ export class AssistantService {
     }
     const conversation = await this.repo.getConversation({ ...scope, conversationId });
     if (!conversation) throw this.notFound();
+    // Later free text and task summaries can echo an earlier protected read.
+    // Removing only its card or structured identity group is not sufficient.
+    if (!mayReadOrderEvidence(actor.permissions ?? []) && containsOrderReadEvidence(conversation)) {
+      throw new AssistantServiceError("ASSISTANT_ORDER_HISTORY_FORBIDDEN", "Your current permissions do not allow continuing this order conversation.", 403);
+    }
     const attachmentContext = activeDocumentContext(operatorConversationHistory(conversation.messages), request.attachmentIds);
     const conversationMessages = attachmentContext.history;
     const scopeForImages = { ...scope, conversationId };
@@ -936,6 +944,9 @@ export class AssistantService {
     }
     const staffRoleDiscussion = isStaffRoleDiscussion(request.message, conversationMessages);
     let task = await this.operatorTasks.getActive({ organizationId: scope.organizationId, userId: actor.userId, conversationId: conversation.id });
+    if (!mayReplayRegisteredReads(conversation, task, actor.permissions ?? [], displayToolTitle)) {
+      throw new AssistantServiceError("ASSISTANT_READ_HISTORY_FORBIDDEN", "This conversation contains evidence that cannot be verified with your current permissions. Start a new conversation.", 403);
+    }
     if (!task) {
       try { task = await this.operatorTasks.create({ organizationId: scope.organizationId, userId: actor.userId, conversationId: conversation.id, goal: request.message }); }
       catch (error) {
@@ -1347,6 +1358,7 @@ export class AssistantService {
         businessContext: operatorBusinessContext({ domain: staffRoleDiscussion ? "staff_roles" : materialCreationRequest ? "materials" : task.domain, workingSummary: staffRoleDiscussion ? null : task.workingSummary, missingInformation: staffRoleDiscussion ? [] : task.missingInformation, semanticChanges: staffRoleDiscussion ? {} : task.semanticChanges, activeSemanticProductDraft: staffRoleDiscussion ? null : activeSemanticProductDraft, canBeginProductDraft: mayBeginProductDraft, canApplyProductOperations: mayApplyProductOperations, existingProduct, canEditExistingProduct: mayEditExistingProduct, canCloneProduct: productCloneTools.length > 0 }),
         entityReferences: staffRoleDiscussion ? [] : task.entityReferences,
         activeResourceContext: staffRoleDiscussion ? null : activeResourceContext,
+        displayedOrderGroup: staffRoleDiscussion || sourceReplaced ? undefined : displayedOrderGroup(conversation, scope, actor.permissions ?? []),
         pendingAction, trustedObservations: staffRoleDiscussion ? [] : persistedTrustedObservations(task.semanticChanges),
         missingInformation: staffRoleDiscussion ? [] : task.missingInformation,
       } },
@@ -1769,7 +1781,7 @@ function renderToolResults(executions: Array<{ toolName: string; status: string;
     }
     const result = execution.result;
     if (result.status === "not_found") {
-      cards.push({ kind: "not_found", title: displayToolTitle(execution.toolName), summary: execution.toolName === "production.get_queue_summary" ? result.warning ?? "No matching production station was found." : "No matching record was found.", sourceLinks: [], toolStatus: "not_found" });
+      cards.push({ kind: "not_found", title: displayToolTitle(execution.toolName), summary: result.warning ?? `No match in the ${displayToolTitle(execution.toolName)} lookup.`, sourceLinks: [], toolStatus: "not_found" });
       continue;
     }
     const names: Record<string, AssistantResultCard["kind"]> = { "search.global": "search_results", "customers.get_summary": "customer_summary", "orders.get_summary": "order_summary", "products.get_summary": "product_summary", "reports.operational_summary": "operational_metrics", "navigation.get_current_context": "current_context", "production.get_queue_summary": "production_queue_summary", "operations.get_attention_summary": "attention_summary", "orders.get_due_summary": "order_due_summary", "production.get_completed_jobs": "completed_job_summary", "analytics.resolve_customer": "customer_resolution", "analytics.customer_product_sales": "customer_product_sales", "analytics.customer_uninvoiced_orders": "uninvoiced_order_summary" };
@@ -1992,8 +2004,8 @@ function summarizeOperationalOrder(data: any): string | null {
   const doubleSided = classified.filter((line) => line.sidedness === "double_sided").length;
   const unknownSidedness = lines.length - classified.length;
   const production = operational.production;
-  const productionText = production
-    ? `${production.totalJobs ?? 0} returned production ${production.totalJobs === 1 ? "job" : "jobs"}, with ${production.queuedJobs ?? 0} queued, ${production.inProductionJobs ?? 0} in production, and ${production.completedJobs ?? 0} completed. Line-item readiness is separate from job counts.`
+  const productionText = Number.isInteger(production?.totalJobs)
+    ? `${production.totalJobs} returned production ${production.totalJobs === 1 ? "job" : "jobs"}. Line-item readiness is separate from job counts.`
     : null;
   const sidednessText = lines.length
     ? unknownSidedness === 0
@@ -2004,7 +2016,8 @@ function summarizeOperationalOrder(data: any): string | null {
   const areaText = area > 0 ? ` totaling ${new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 }).format(area)} finished square feet` : "";
   const productText = productGroups.length ? ` (${productGroups.slice(0, 3).join(", ")}${productGroups.length > 3 ? ", and more" : ""})` : "";
   const progressWarning = production?.printProgressAvailable === false && typeof production.printProgressWarning === "string" ? ` ${production.printProgressWarning}` : "";
-  return `${label} is ${status}${due}. It has ${lines.length} line ${lines.length === 1 ? "item" : "items"}${productText}, ${pieces} ordered pieces${areaText}. ${[sidednessText, productionText].filter(Boolean).join(" ")}${billing}${progressWarning}`;
+  const piecesText = lines.length && lines.every(line => Number.isInteger(line?.orderedPieces)) ? `, ${pieces} ordered pieces` : "";
+  return `${label} is ${status}${due}. Returned ${lines.length} line ${lines.length === 1 ? "item" : "items"}${productText}${piecesText}${areaText}. ${[sidednessText, productionText].filter(Boolean).join(" ")}${billing}${progressWarning}`;
 }
 
 function formatAssistantDate(value: string): string {
@@ -2048,6 +2061,9 @@ export function responseStateForCards(cards: readonly unknown[]): AssistantRespo
     return Array.isArray(errors) && errors.some((value) => typeof value === "string" && /\bpic-[0-9a-f-]{36}\b/i.test(value));
   });
   if (kinds.has("provider_unavailable")) return { kind: "retryable_failure", retryable: true, diagnosticsAvailable: true };
+  if (values.some(card => card.toolStatus === "succeeded") && values.some(card => card.kind === "not_found" || card.kind === "tool_warning" || card.kind === "permission_denied")) {
+    return { kind: "partial", retryable: false, diagnosticsAvailable: true };
+  }
   if (values.some((card) => card.kind === "tool_warning" && card.toolStatus === "failed")) {
     return { kind: "retryable_failure", retryable: true, diagnosticsAvailable: true };
   }

@@ -45,7 +45,7 @@ describe("co-located read descriptors", () => {
       expect(entry.readSemantics).toEqual(expect.objectContaining({ classification: "read", sideEffects: ["execution_audit"] }));
       expect(entry.maxResults).toBe(descriptor.maxResults);
     }
-    expect(registry.size).toBe(26);
+    expect(registry.size).toBe(27);
     expect(Array.from(registry.keys())).not.toContain("investigation.get_snapshot");
   });
 

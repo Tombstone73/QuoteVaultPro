@@ -869,6 +869,8 @@ export class OrdersRepository {
         search?: string;
         status?: string;
         state?: string;
+        // Explicit persisted lifecycle selection, distinct from UI bucket `state`.
+        states?: Array<"open" | "production_complete" | "closed" | "canceled">;
         statusPillId?: string;
         statusPillIds?: string[];
         priority?: string;
@@ -912,6 +914,7 @@ export class OrdersRepository {
 
         const conditions = [eq(orders.organizationId, organizationId)] as any[];
         conditions.push(...buildOrderSearchConditions(organizationId, opts.search));
+        if (opts.states !== undefined) conditions.push(opts.states.length > 0 ? inArray(orders.state, opts.states) : sql`false`);
         if (opts.status) conditions.push(eq(orders.status, opts.status));
         if (opts.state === "open") {
             conditions.push(canonicalOpenOrderBucketPredicate(organizationId));

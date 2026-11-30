@@ -17,6 +17,7 @@ import { createQuoteSearchTool } from "./quoteSearchTools";
 import { createQuoteDetailTool } from "./quoteDetailTools";
 import { createStage2OrderProductToolAdapters } from "./orderProductOperationalTools";
 import { createAssistantProductionReportingToolAdapters } from "./productionReportingTools";
+import { productionJobListReadDescriptor } from "./productionJobListReadDescriptor";
 import { createAssistantAnalyticsReportingToolAdapters } from "./analyticsReportingTools";
 import { createAssistantInvoiceActivityToolAdapters } from "./invoiceActivityTools";
 import { createAssistantInvoiceFilterTotalToolAdapters } from "./invoiceFilterTotalTools";
@@ -107,6 +108,7 @@ export function createStage2AssistantToolAdapters(): AssistantToolAdapters {
     ...createAssistantInvestigationToolAdapters(),
     ...createStage2OrderProductToolAdapters(),
     ...createAssistantProductionReportingToolAdapters(),
+    [productionJobListReadDescriptor.name]: productionJobListReadDescriptor.createAdapter(),
     ...createAssistantOrderDueSummaryToolAdapters(),
     "orders.current_status": createCurrentOrderStatusTool(),
     "orders.current_readiness": createCurrentOrderReadinessTool(),
