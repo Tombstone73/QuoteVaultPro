@@ -27,9 +27,10 @@ describe("order detail action contracts", () => {
     expect(detail).not.toContain("Save & Route Eligible");
   });
 
-  test("opens the existing Order fulfillment workspace through the unsaved navigation guard", () => {
-    const action = detail.slice(detail.indexOf("onClick={() => guardedNavigate(ROUTES.fulfillment.order(order.id)"), detail.indexOf("<OrderDetailPrimaryActions"));
-    expect(action).toContain("state: { referrer: buildReferrer(location), orderReturnState: location.state }");
+  test("links to the existing Order fulfillment workspace with return context", () => {
+    expect(detail).toContain("WorkspaceLink as Link");
+    const action = detail.slice(detail.indexOf("<Link to={ROUTES.fulfillment.order(order.id)"), detail.indexOf("<OrderDetailPrimaryActions"));
+    expect(action).toContain("state={{ referrer: buildReferrer(location), orderReturnState: location.state }}");
     expect(action).toContain("Fulfillment");
     expect(action).not.toMatch(/createShipment|handleAddShipment|handleSaveOrder|mutate|production/i);
   });

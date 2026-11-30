@@ -2,6 +2,7 @@ import { UpsPurchaseRecovery } from "@/components/fulfillment/UpsPurchaseRecover
 import { FulfillmentProductionOverride } from "@/components/fulfillment/FulfillmentProductionOverride";
 import { Button } from "@/components/ui/button";
 import { boxTitle, shipmentTitle } from "@/lib/shipmentDisplay";
+import { useWorkspaceTitle } from "@/features/workspaces/WorkspaceTitle";
 import { StockFulfillmentSummary } from "@/components/fulfillment/StockFulfillmentSummary";
 import { UpsLabelVoidControl } from '@/components/fulfillment/UpsLabelVoidControl';
 import { SaveCustomerShippingAddress } from "@/components/fulfillment/SaveCustomerShippingAddress";
@@ -383,6 +384,9 @@ function ShipmentEditor({
   const createPackage = useCreateShipmentPackageMutation(shipmentId || "");
 
   const shipment = shipmentQuery.data;
+  useWorkspaceTitle(embedded ? undefined : shipment
+    ? shipment.shipmentReference || shipmentTitle(shipment.scope, null, shipment.orders.map(order => order.orderNumber))
+    : shipmentQuery.isLoading ? "Loading Shipment" : "Shipment unavailable");
   const copyReference = async (reference: string) => {
     try {
       await navigator.clipboard.writeText(reference);

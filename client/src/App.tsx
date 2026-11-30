@@ -1,7 +1,9 @@
 import { workspaceRoutes } from "@/features/workspaces/workspaceRoutes";
 import { WorkspaceEditor } from "@/features/workspaces/WorkspaceEditor";
+import { WorkspaceLinkPathContext } from "@/features/workspaces/WorkspaceLinkActions";
+import { isWorkspaceShellPath } from "@/features/workspaces/workspacePersistence";
 import { useEffect, useRef } from "react";
-import { Routes, Route, Navigate, useLocation, useParams } from "react-router-dom";
+import { Routes, Route, Navigate, createRoutesFromElements, matchRoutes, useLocation, useParams } from "react-router-dom";
 import { AppLayout } from "@/components/layout/AppLayout";
 import { SettingsLayout, CompanySettings, PreferencesSettings, AccountingSettings, ProductionSettings, InventorySettings, NotificationsSettings, AppearanceSettings } from "@/pages/settings/SettingsLayout";
 import LocalBridgeSettings from "@/pages/settings/LocalBridgeSettings";
@@ -252,8 +254,7 @@ function Router() {
     );
   }
 
-  return (
-    <Routes>
+  const routes = <>
       <Route path="/pay/invoice/:token" element={<GuestInvoicePaymentPage />} />
       {/* Public marketing landing page. Authenticated users keep /dashboard as the app home. */}
       <Route path="/" element={<Landing />} />
@@ -265,7 +266,7 @@ function Router() {
       <Route path="/request-portal-access" element={<RequestPortalAccessPage />} />
 
       {/* All authenticated routes share the AppLayout */}
-      <Route element={<AppLayout />}>
+      <Route id="staff-workspace" element={<AppLayout />}>
         {/* Admin dashboard */}
         <Route path="/system/admin" element={<AdminDashboard />} />
         <Route path={ROUTES.inkMaster} element={<InkMasterPage />} />
@@ -454,8 +455,11 @@ function Router() {
 
       {/* Catch-all not found */}
       <Route path="*" element={<NotFound />} />
-    </Routes>
-  );
+  </>;
+  const routeConfig = createRoutesFromElements(routes);
+  const matchesWorkspace = (path: string) => isWorkspaceShellPath(path) &&
+    Boolean(matchRoutes(routeConfig, path)?.some(match => match.route.id === "staff-workspace"));
+  return <WorkspaceLinkPathContext.Provider value={matchesWorkspace}><Routes>{routes}</Routes></WorkspaceLinkPathContext.Provider>;
 }
 
 function MaterialDetailRoute() {

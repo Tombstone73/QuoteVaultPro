@@ -96,7 +96,7 @@ export default function PurchaseOrderDetailPage() {
   const query = usePurchaseOrder(id);
   const queryClient = useQueryClient();
   const po = query.data;
-  useWorkspaceTitle(po?.poNumber);
+  useWorkspaceTitle(po?.poNumber || (query.isLoading ? "Loading Purchase Order" : "Purchase Order unavailable"));
   const { isAdminOrOwner } = useActiveOrganizationRole();
   const issueMutation = useSendPurchaseOrder(id || "");
   const updateMutation = useUpdatePurchaseOrder(id || "");

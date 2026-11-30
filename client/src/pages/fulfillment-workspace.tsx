@@ -1,4 +1,6 @@
 import { FulfillmentProductionOverride } from "@/components/fulfillment/FulfillmentProductionOverride";
+import { useWorkspaceTitle } from "@/features/workspaces/WorkspaceTitle";
+import { workspaceNumberTitle } from "@/features/workspaces/workspaceTitles";
 import { StockFulfillmentSummary } from "@/components/fulfillment/StockFulfillmentSummary";
 import { UpsLabelVoidControl } from '@/components/fulfillment/UpsLabelVoidControl';
 import { ShipmentTracking } from "@/components/orders/ShipmentTracking";
@@ -67,6 +69,7 @@ export default function FulfillmentWorkspacePage() {
   const [pickupReversalQuantities, setPickupReversalQuantities] = useState<Record<string, number>>({});
   const [pickupReversalConfirmed, setPickupReversalConfirmed] = useState(false);
   const detail = detailQuery.data;
+  useWorkspaceTitle(workspaceNumberTitle("Fulfillment", detail?.orderNumber, detailQuery.isLoading));
   const selectedPickupDate = pickupDate || detail?.operationalPickupDate || currentLocalPickupDate();
   const queryError = detailQuery.isError ? toFulfillmentError(detailQuery.error) : null;
   const loadState = getFulfillmentWorkspaceLoadState({ orderId, isLoading: detailQuery.isLoading, isError: detailQuery.isError, errorStatus: queryError?.status, hasDetail: !!detail });

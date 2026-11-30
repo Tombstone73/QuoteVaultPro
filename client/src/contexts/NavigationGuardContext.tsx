@@ -40,11 +40,13 @@ export const NavigationGuardProvider: React.FC<{ children: React.ReactNode }> = 
   const [exit, setExit] = useState<{ workspaceId?: string; resolve: (allowed: boolean) => void; busy: boolean; saved?: boolean; error?: string } | null>(null);
   const exitPromise = useRef<Promise<boolean> | null>(null);
   const finishExit = (allowed: boolean) => { exit?.resolve(allowed); exitPromise.current = null; setExit(null); };
-  const requestExit = useCallback((workspaceId?: string): boolean | Promise<boolean> => {
+  const requestExit = useCallback((workspaceId?: string, target?: NavigationGuardTarget): boolean | Promise<boolean> => {
     const blocking = registryRef.current.getBlockingEntries(workspaceId);
     if (!blocking.length) return true;
     if (exitPromise.current) return exitPromise.current;
-    if (!blocking.every(entry=>entry.save)) return window.confirm('Unsaved changes will be lost. Discard Changes and continue? Cancel to stay and save your work.');
+    if (!blocking.every(entry => entry.save)) return target === undefined
+      ? window.confirm("Unsaved changes will be lost. Discard Changes and continue? Cancel to stay and save your work.")
+      : registryRef.current.decideNavigation(target, message => window.confirm(message), window.location.origin, workspaceId).allowed;
     const promise = new Promise<boolean>(resolve => setExit({workspaceId,resolve,busy:false}));
     exitPromise.current = promise; return promise;
   }, []);

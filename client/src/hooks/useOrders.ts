@@ -383,6 +383,8 @@ export type PrepressQueueItem = {
 };
 
 export type OrderWithRelations = Order & {
+  displayNumber?: string | null;
+  numberCore?: number | null;
   creditHold?: OrderCreditHold;
   productionSummary?: OrderRow["productionSummary"];
   paymentSummary?: import('@shared/orderPaymentSummary').OrderPaymentSummary;

@@ -39,6 +39,15 @@ test("ordinary routes restore by pathname and explicit navigation slots keep sep
   });
 });
 
+test("independent staff tabs can restore the same record without losing the active owner", () => {
+  const tabs = [
+    { id: "first", pathname: "/orders/order-1", general: true },
+    { id: "second", pathname: "/orders/order-1", general: true },
+  ];
+  writeWorkspace(localStorage, scope, tabs, "second");
+  expect(readWorkspace(localStorage, scope)).toEqual({ version: 1, tabs, activeId: "second" });
+});
+
 test("portal metadata is scoped to its own account and excludes token and staff routes", () => {
   const portal = { kind: "portal" as const, userId: scope.userId, customerId: scope.organizationId };
   const invoice = { id: "invoice", pathname: "/portal/invoices/invoice-1", general: false };

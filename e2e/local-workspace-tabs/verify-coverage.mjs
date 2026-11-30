@@ -10,7 +10,9 @@ const reviews = {
   'fixture-b': 'Synthetic Sign Review',
 };
 const reviewPath = id => '/admin/product-intake/sessions/' + id + '/review';
-const orderTitle = id => 'QA-ORDER-' + id.at(-1).toUpperCase();
+const orderA = '31b8cf55-2850-4915-8f95-49a1bde27d93';
+const orderB = 'fixture-b';
+const orderTitle = id => id === orderA ? '21127' : '21128';
 
 function reviewData(id) {
   return {
@@ -46,6 +48,17 @@ function intakeSession(id) {
 
 const envelope = data => ({ success: true, data });
 
+function orderData(id) {
+  return {
+    id, orderNumber: orderTitle(id), customerId: 'fixture-customer', contactId: null,
+    customer: { id: 'fixture-customer', companyName: 'Synthetic buyer' }, customerName: 'Synthetic buyer',
+    status: 'new', state: 'draft', canonicalState: 'new', priority: 'normal', label: 'Synthetic order',
+    subtotal: '165.00', tax: '0', total: '165.00', balanceDue: '165.00', amountPaid: '0', discount: '0',
+    createdAt: timestamp, updatedAt: timestamp, lineItems: [], payments: [], invoices: [], attachments: [],
+    shippingMethod: 'pickup',
+  };
+}
+
 function responseFor(pathname, accountType) {
   if (pathname === '/api/auth/session') {
     if (accountType === 'ANONYMOUS') return { authenticated: false };
@@ -62,21 +75,22 @@ function responseFor(pathname, accountType) {
   if (pathname === '/api/me/orgs') {
     return envelope({ orgs: [{ id: 'fixture-org', name: 'Synthetic workspace company', slug: 'fixture-org', role: 'owner' }], lastActiveOrgId: 'fixture-org' });
   }
-  if (pathname === '/api/orders') return { items: [], total: 0, page: 1, pageSize: 50 };
+  if (pathname === '/api/orders') return { items: [orderData(orderA), orderData(orderB)], total: 2, page: 1, pageSize: 50 };
   if (pathname === '/api/quotes') return { items: [], data: [], total: 0, page: 1, pageSize: 50 };
   if (pathname === '/api/invoices') {
     return { data: [], pagination: { page: 1, pageSize: 50, totalCount: 0, totalPages: 0 }, summary: { total: 0, outstanding: 0, overdue: 0, paid: 0 } };
   }
-  if (/^\/api\/orders\/fixture-[ab]$/.test(pathname)) {
-    const id = pathname.split('/').at(-1);
-    return {
-      id, orderNumber: orderTitle(id), customerId: 'fixture-customer', contactId: null,
-      customer: { id: 'fixture-customer', companyName: 'Synthetic buyer' }, customerName: 'Synthetic buyer',
-      status: 'new', state: 'draft', canonicalState: 'new', label: 'Synthetic order',
-      subtotal: '165.00', tax: '0', total: '165.00', balanceDue: '165.00', amountPaid: '0', discount: '0',
-      createdAt: timestamp, updatedAt: timestamp, lineItems: [], payments: [], invoices: [], attachments: [],
-      shippingMethod: 'pickup',
-    };
+  if (pathname === '/api/orders/' + orderA) return orderData(orderA);
+  if (pathname === '/api/orders/' + orderB) return orderData(orderB);
+  if (pathname === '/api/fulfillment/orders/' + orderA) {
+    return envelope({
+      orderId: orderA, orderNumber: orderTitle(orderA), fulfillmentType: 'SHIP', fulfillmentMethod: 'ship',
+      customer: { name: 'Synthetic buyer' }, remainingQuantity: 0, lineItems: [], shipments: [], events: [],
+      pickupHandoffs: [], pickupTravelers: [],
+    });
+  }
+  if (pathname === '/api/customers/fixture-customer') {
+    return { id: 'fixture-customer', companyName: 'Synthetic buyer', contacts: [], orders: [], quotes: [], createdAt: timestamp };
   }
   if (pathname === '/api/vendors/fixture-vendor') {
     return envelope({ id: 'fixture-vendor', name: 'Synthetic Supplier', paymentTerms: 'Net 30', isActive: true });
@@ -158,6 +172,8 @@ try {
   const appNavigate = (page, pathname) => page.evaluate(to => window.__navigateAppFixture(to), pathname);
   const openUrl = (page, pathname) => page.goto(origin + pathname, { waitUntil: 'domcontentloaded', timeout: 90000 });
   const closeActive = page => selected(page).locator('..').getByRole('button', { name: /^Close / }).click();
+  const chooseTab = (page, id) => page.locator('[role="tab"][aria-controls="panel-' + id + '"]').click();
+  const sidebar = (page, destination) => page.locator('aside a[href="' + destination + '"]').first();
 
   async function assertWorkspace(page, pathname, heading, tabLabel) {
     await expect.poll(() => new URL(page.url()).pathname).toBe(pathname);
@@ -171,7 +187,8 @@ try {
     })).toBe(true);
     if (heading) await expect(active(page).getByRole('heading', { name: heading }).first()).toBeVisible();
     if (tabLabel) await expect(selected(page)).toHaveAccessibleName(tabLabel);
-    await expect(page.getByText('Route Render Error', { exact: true })).toHaveCount(0);
+    const routeError = active(page).getByText('Route Render Error', { exact: true });
+    if (await routeError.count()) throw new Error(pathname + ': ' + await routeError.locator('..').textContent());
     return active(page).getAttribute('data-workspace-id');
   }
 
@@ -194,11 +211,11 @@ try {
 
   await appNavigate(staff, reviewPath('fixture-b'));
   const secondReview = await assertWorkspace(staff, reviewPath('fixture-b'), reviews['fixture-b'], /Product Intake/i);
-  expect(secondReview).not.toBe(firstReview);
-  await expect(tabs(staff)).toHaveCount(2);
+  expect(secondReview).toBe(firstReview);
+  await expect(tabs(staff)).toHaveCount(1);
   await appNavigate(staff, reviewPath('fixture-a'));
   expect(await assertWorkspace(staff, reviewPath('fixture-a'), reviews['fixture-a'])).toBe(firstReview);
-  await expect(tabs(staff)).toHaveCount(2);
+  await expect(tabs(staff)).toHaveCount(1);
   await staff.goBack();
   expect(await assertWorkspace(staff, reviewPath('fixture-b'), reviews['fixture-b'])).toBe(secondReview);
   await staff.goForward();
@@ -208,14 +225,19 @@ try {
   await active(staff).getByRole('link', { name: 'Catalog Migration Lab', exact: true }).click();
   await assertWorkspace(staff, '/admin/catalog-migration-lab', undefined, /Catalog Migration Lab|Product Intake/i);
   await active(staff).getByRole('row', { name: /Synthetic Banner Review/ }).getByRole('button', { name: 'Open', exact: true }).click();
-  await active(staff).getByRole('link', { name: 'Review Draft Product' }).click();
-  expect(await assertWorkspace(staff, reviewPath('fixture-a'), reviews['fixture-a'])).toBe(firstReview);
-  await staff.locator('[role="tab"][aria-controls="panel-' + secondReview + '"]').click();
-  expect(await assertWorkspace(staff, reviewPath('fixture-b'), reviews['fixture-b'])).toBe(secondReview);
+  const reviewLink = active(staff).getByRole('link', { name: 'Review Draft Product' });
+  await reviewLink.click({ button: 'right' });
+  await staff.getByRole('menuitem', { name: 'Open in New Workspace Tab' }).click();
+  const separateReview = await assertWorkspace(staff, reviewPath('fixture-a'), reviews['fixture-a']);
+  expect(separateReview).not.toBe(firstReview);
+  await chooseTab(staff, firstReview);
+  await reviewLink.click({ modifiers: ['Control'] });
+  expect(await assertWorkspace(staff, reviewPath('fixture-a'), reviews['fixture-a'])).toBe(separateReview);
+  await expect(tabs(staff)).toHaveCount(2);
   await closeActive(staff);
-  await expect(staff.locator('[role="tab"][aria-controls="panel-' + secondReview + '"]')).toHaveCount(0);
-  await expect(active(staff)).toHaveCount(1);
-  await expect(selected(staff)).toHaveCount(1);
+  await expect(tabs(staff)).toHaveCount(1);
+  await reviewLink.click();
+  expect(await assertWorkspace(staff, reviewPath('fixture-a'), reviews['fixture-a'])).toBe(firstReview);
 
   // Representative normal routes go through the production route table and layouts.
   const routes = [
@@ -227,25 +249,66 @@ try {
   ];
   for (const [pathname, heading, tabLabel] of routes) {
     await appNavigate(staff, pathname);
-    await assertWorkspace(staff, pathname, heading, tabLabel);
+    expect(await assertWorkspace(staff, pathname, heading, tabLabel)).toBe(firstReview);
   }
 
-  await appNavigate(staff, '/orders/fixture-a');
-  const firstOrder = await assertWorkspace(staff, '/orders/fixture-a', undefined, new RegExp(orderTitle('fixture-a')));
-  await appNavigate(staff, '/orders/fixture-b');
-  const otherOrder = await assertWorkspace(staff, '/orders/fixture-b', undefined, new RegExp(orderTitle('fixture-b')));
+  await sidebar(staff, '/orders').click();
+  const firstOrder = await assertWorkspace(staff, '/orders', 'Orders');
+  expect(firstOrder).toBe(firstReview);
+  const orderLink = id => active(staff).locator('a[href^="/orders/' + id + '"]').first();
+  await orderLink(orderA).click();
+  expect(await assertWorkspace(staff, '/orders/' + orderA, undefined, 'Order #21127')).toBe(firstOrder);
+  await active(staff).locator('a[href="/customers/fixture-customer"]').first().click();
+  expect(await assertWorkspace(staff, '/customers/fixture-customer', undefined, 'Synthetic buyer')).toBe(firstOrder);
+  await staff.goBack();
+  expect(await assertWorkspace(staff, '/orders/' + orderA, undefined, 'Order #21127')).toBe(firstOrder);
+  await active(staff).getByRole('link', { name: 'Fulfillment', exact: true }).click();
+  expect(await assertWorkspace(staff, '/fulfillment/orders/' + orderA, 'Order #21127', 'Fulfillment · #21127')).toBe(firstOrder);
+  await expect(selected(staff)).toHaveAttribute('title', 'Fulfillment · #21127');
+  await expect(tabs(staff)).toHaveCount(1);
+  await sidebar(staff, '/orders').click();
+
+  // A targeting modifier opens an app workspace. A native target or file
+  // link keeps the browser's default event and never creates a workspace.
+  const nativeLinkWasHandled = await active(staff).evaluate(panel => {
+    const link = document.createElement('a');
+    link.href = '/orders';
+    link.target = '_blank';
+    panel.appendChild(link);
+    const rightClick = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 });
+    link.dispatchEvent(rightClick);
+    link.remove();
+    return rightClick.defaultPrevented;
+  });
+  expect(nativeLinkWasHandled).toBe(false);
+  const nativeLink = await active(staff).evaluateHandle(panel => {
+    const link = document.createElement('a');
+    link.href = '/orders';
+    link.target = '_blank';
+    link.textContent = 'Native Orders tab';
+    panel.prepend(link);
+    return link;
+  });
+  const [browserTab] = await Promise.all([
+    staff.waitForEvent('popup'),
+    nativeLink.asElement().click(),
+  ]);
+  await browserTab.close();
+  await nativeLink.evaluate(link => link.remove());
+  await expect(tabs(staff)).toHaveCount(1);
+  await orderLink(orderA).click({ button: 'middle' });
+  const otherOrder = await assertWorkspace(staff, '/orders/' + orderA, undefined, 'Order #21127');
   expect(otherOrder).not.toBe(firstOrder);
-  const countBeforeReopen = await tabs(staff).count();
-  await appNavigate(staff, '/orders/fixture-a');
-  expect(await assertWorkspace(staff, '/orders/fixture-a', undefined, new RegExp(orderTitle('fixture-a')))).toBe(firstOrder);
-  await expect(tabs(staff)).toHaveCount(countBeforeReopen);
-  await staff.locator('[role="tab"][aria-controls="panel-' + otherOrder + '"]').click();
-  expect(await assertWorkspace(staff, '/orders/fixture-b', undefined, new RegExp(orderTitle('fixture-b')))).toBe(otherOrder);
+  expect(staff.context().pages()).toHaveLength(1);
+  await chooseTab(staff, firstOrder);
+  await orderLink(orderA).click({ modifiers: ['Meta'] });
+  expect(await assertWorkspace(staff, '/orders/' + orderA, undefined, 'Order #21127')).toBe(otherOrder);
+  await expect(tabs(staff)).toHaveCount(2);
 
   for (const [theme, htmlClass] of [['light', null], ['dark', 'dark'], ['command', 'theme-command'], ['high-contrast', 'theme-high-contrast']]) {
     await staff.evaluate(value => localStorage.setItem('themeId', value), theme);
     await staff.reload({ waitUntil: 'domcontentloaded' });
-    await assertWorkspace(staff, '/orders/fixture-b', undefined, new RegExp(orderTitle('fixture-b')));
+    await assertWorkspace(staff, '/orders/' + orderA, undefined, 'Order #21127');
     await expect.poll(() => selected(staff).evaluate(button => {
       const tab = button.parentElement.getBoundingClientRect();
       const strip = button.closest('[role="tablist"]').getBoundingClientRect();
@@ -268,12 +331,8 @@ try {
   // This older route reads the location and opens its PO link through Wouter.
   await appNavigate(staff, '/vendors/fixture-vendor');
   const vendor = await assertWorkspace(staff, '/vendors/fixture-vendor', 'Vendor: Synthetic Supplier');
-  await appNavigate(staff, '/reports');
-  await assertWorkspace(staff, '/reports', 'Reports');
-  await staff.locator('[role="tab"][aria-controls="panel-' + vendor + '"]').click();
-  expect(await assertWorkspace(staff, '/vendors/fixture-vendor', 'Vendor: Synthetic Supplier')).toBe(vendor);
   await active(staff).getByRole('link', { name: 'New PO' }).click();
-  await assertWorkspace(staff, '/purchase-orders/new', 'New Purchase Order');
+  expect(await assertWorkspace(staff, '/purchase-orders/new', 'New Purchase Order')).toBe(vendor);
   expect(new URL(staff.url()).searchParams.get('vendorId')).toBe('fixture-vendor');
   await staff.goBack();
   expect(await assertWorkspace(staff, '/vendors/fixture-vendor', 'Vendor: Synthetic Supplier')).toBe(vendor);
@@ -281,9 +340,17 @@ try {
   await appNavigate(staff, '/products/new');
   const newProduct = await assertWorkspace(staff, '/products/new', undefined, /New Product|Products.*New/i);
   await active(staff).getByPlaceholder('Product name').fill('Unsaved Synthetic Product');
-  await appNavigate(staff, '/reports');
-  await assertWorkspace(staff, '/reports', 'Reports');
-  await staff.locator('[role="tab"][aria-controls="panel-' + newProduct + '"]').click();
+  await expect(selected(staff)).toHaveAccessibleName(/^New Product Unsaved changes$/);
+  staff.once('dialog', dialog => dialog.dismiss());
+  await sidebar(staff, '/orders').click();
+  await assertWorkspace(staff, '/products/new', undefined, /^New Product Unsaved changes$/);
+  await expect(active(staff).getByPlaceholder('Product name')).toHaveValue('Unsaved Synthetic Product');
+  staff.once('dialog', dialog => dialog.dismiss());
+  await staff.goBack();
+  await assertWorkspace(staff, '/products/new', undefined, /^New Product Unsaved changes$/);
+  await staff.getByRole('button', { name: 'New navigation tab', exact: true }).click();
+  await assertWorkspace(staff, '/orders', 'Orders');
+  await chooseTab(staff, newProduct);
   await assertWorkspace(staff, '/products/new', undefined, /New Product|Products.*New/i);
   await expect(active(staff).getByPlaceholder('Product name')).toHaveValue('Unsaved Synthetic Product');
   const productConfirmation = staff.waitForEvent('dialog');
@@ -294,8 +361,7 @@ try {
   await productClose;
   await expect(active(staff).getByPlaceholder('Product name')).toHaveValue('Unsaved Synthetic Product');
   await active(staff).getByRole('button', { name: 'Cancel', exact: true }).click();
-  await assertWorkspace(staff, '/products', 'Product Catalog');
-  await expect(staff.locator('[role="tab"][aria-controls="panel-' + newProduct + '"]')).toHaveCount(0);
+  expect(await assertWorkspace(staff, '/products', 'Product Catalog')).toBe(newProduct);
 
   // Going directly to a different address with saved metadata must follow that URL.
   await openUrl(staff, '/reports');
@@ -336,7 +402,7 @@ try {
 
   expect(unexpectedRequests).toEqual([]);
   expect(errors).toEqual([]);
-  console.log('PASS: production staff and portal routes use real visible workspaces in local Chrome. Verified two Product Intake reviews and Orders, Wouter navigation, dirty Product retention, state restoration, history, close and landing, and four active-tab themes with synthetic read-only HTTP.');
+  console.log('PASS: application routes in local Chrome with synthetic HTTP. Verified stable sidebar and record navigation, explicit tab gestures, business titles, Wouter, edit guards, refresh and history, landing behavior, and four themes.');
 } catch (error) {
   if (currentPage) {
     await currentPage.screenshot({ path: output + '/failure.png' }).catch(() => {});

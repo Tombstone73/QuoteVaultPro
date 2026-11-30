@@ -12,6 +12,7 @@ import { NavigationGuardProvider, useWorkspaceUnsavedChanges, useNavigationGuard
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { matchWorkspaceRoute } from "./workspaceRoutes";
+import { workspaceNumberTitle } from "./workspaceTitles";
 
 type InitialLocation = string | Partial<Location>;
 const scope = { userId: "staff-a", organizationId: "tenant-a" };
@@ -48,9 +49,7 @@ function Controls() {
   return <>
     <button onClick={()=>guard.guardedNavigate("/quotes/new")}>Guarded sidebar Quote</button>
     <output data-testid="global-route">{location.pathname}</output>
-    <button onClick={() => navigate("/orders/new", { state: { titanWorkspaceId: crypto.randomUUID() } })}>Another order</button>
     <button onClick={() => navigate("/orders/new")}>Sidebar New Order</button>
-    <button onClick={() => navigate("/quotes/new")}>Another quote</button>
     <button onClick={() => navigate("/orders/existing-1")}>Existing order</button>
     <button onClick={() => navigate("/customers/customer-1")}>Customer</button>
     <button onClick={() => navigate("/orders")}>Order list</button>
@@ -61,6 +60,10 @@ function Controls() {
     <button onClick={() => navigate("/purchase-orders/1000")}>PO 1000 fixture</button>
     <button onClick={() => navigate("/purchase-orders/1001")}>PO 1001 fixture</button>
     <button onClick={() => navigate(-1)}>Back</button><button onClick={() => navigate(1)}>Forward</button>
+    <Link to="/orders/existing-1" data-test-launch>Open Order separately</Link>
+    <Link to="/purchase-orders/new" data-test-launch>Open Purchase Order draft separately</Link>
+    <Link to="/purchase-orders/1001" data-test-launch>Open PO 1001 separately</Link>
+    <Link to="/orders/1000" data-test-launch>Open Order 1000 separately</Link>
   </>;
 }
 function App({ scope, initial = "/orders/new", history }: { scope?: WorkspaceScope; initial?: InitialLocation; history?: InitialLocation[] } = {}) {
@@ -84,6 +87,11 @@ const click = (text: string, within: ParentNode = host) => act(() => { Array.fro
 const change = (input: HTMLInputElement, value: string) => act(() => { input.value = value; Simulate.change(input, { target: { value } } as never); });
 const close = (index: number) => act(() => { host.querySelectorAll<HTMLButtonElement>('button[aria-label^="Close "]')[index].click(); });
 const newAction = (name: string) => act(() => host.querySelector<HTMLButtonElement>(`button[aria-label="New ${name}"]`)!.click());
+const openSeparate = (path: string, within: ParentNode = host) => act(() => {
+  const selector = `a[href="${path}"]`;
+  const link = within.querySelector<HTMLAnchorElement>(selector + "[data-test-launch]") ?? within.querySelector<HTMLAnchorElement>(selector)!;
+  link.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, ctrlKey: true, button: 0 }));
+});
 
 let inactiveNavigate: (() => void) | undefined;
 function NavigationPage() {
@@ -116,7 +124,7 @@ function IntakeReview() {
   const { sessionId } = useParams();
   const location = useLocation();
   const [notes, setNotes] = useState("");
-  useWorkspaceTitle(`Product Intake · ${sessionId}`);
+  useWorkspaceTitle(notes === "Renamed review" ? "Product Intake Review · Renamed banner" : "Product Intake Review");
   useWorkspaceUnsavedChanges(Boolean(notes), "product intake fixture");
   return <>
     <output data-testid="intake-review">{sessionId}</output>
@@ -134,6 +142,7 @@ function renderNavigationApp(initial: InitialLocation = "/orders", storageScope?
     <Route path="/orders" element={<NavigationPage/>}/><Route path="/invoices" element={<NavigationPage/>}/>
     <Route path="/admin/users" element={<Navigate to="/invoices" replace/>}/>
     <Route path="/orders/:id" element={<Editor/>}/><Route path="/quotes/:id" element={<Editor/>}/><Route path="/customers/:id" element={<Editor/>}/>
+    <Route path="/invoices/:id" element={<NavigationPage/>}/><Route path="/fulfillment/orders/:orderId" element={<NavigationPage/>}/>
     <Route path={ROUTES.admin.catalogMigrationLab} element={<IntakeSessions/>}/>
     <Route path={reviewPath(":sessionId")} element={<IntakeReview/>}/>
   </Route></Routes></NavigationGuardProvider></MemoryRouter>));
@@ -162,7 +171,7 @@ test("PO save promotes its existing tab and retained POs and Orders have separat
   click("Similar order");
   const order = activePanel();
   change(order.querySelector("input")!, "Independent Order");
-  click("New PO fixture");
+  openSeparate("/purchase-orders/new");
   const draft = activePanel();
   const draftTab = tabs().find(tab => tab.getAttribute("aria-selected") === "true")!;
   expect(draftTab.textContent).toBe("New Purchase Order");
@@ -172,15 +181,15 @@ test("PO save promotes its existing tab and retained POs and Orders have separat
   expect(activePanel()).toBe(draft);
   expect(draftTab.textContent).toBe("PO-1000");
   expect(draftTab.getAttribute("title")).toBe("PO-1000");
-  click("PO 1001 fixture");
+  openSeparate("/purchase-orders/1001");
   const second = activePanel();
   change(second.querySelector("input")!, "Delivery");
-  click("PO 1000 fixture");
+  act(() => draftTab.click());
   expect(activePanel()).toBe(draft);
   expect(draft.querySelector("input")!.value).toBe("Real estate frames");
   const selected = tabs().filter(tab => tab.getAttribute("aria-selected") === "true");
   expect(selected).toEqual([draftTab]);
-  expect(new Set(tabs().map(tab => tab.id)).size).toBe(4);
+  expect(new Set(tabs().map(tab => tab.id)).size).toBe(3);
   act(() => host.querySelector<HTMLButtonElement>('button[aria-label="Close PO-1000"]')!.click());
   expect(tabs().some(tab => tab.getAttribute("title")?.startsWith("order saved 1000"))).toBe(true);
   expect(order.querySelector("input")!.value).toBe("Independent Order");
@@ -191,7 +200,7 @@ test("saved PO tab titles and independent identities restore from persisted rout
   const scope = { userId: "po-user", organizationId: "po-org" };
   act(() => root.unmount()); root = createRoot(host);
   act(() => root.render(<App scope={scope} initial="/purchase-orders/1000" />));
-  click("PO 1001 fixture"); click("Similar order");
+  openSeparate("/purchase-orders/1001"); openSeparate("/orders/1000");
   const identities = tabs().map(tab => tab.id);
   act(() => root.unmount()); root = createRoot(host);
   act(() => root.render(<App scope={scope} initial="/orders/1000" />));
@@ -203,8 +212,8 @@ test("saved PO tab titles and independent identities restore from persisted rout
 test("two new Orders and a Quote retain independent business fields without remounting", () => {
   const a = activePanel(); change(a.querySelector("input")!, "PBV2, quantity 28, size 24x18, $165, artwork A");
   expect(tabs()[0].querySelector('[aria-label="Unsaved changes"]')).not.toBeNull();
-  click("Another order"); const b = activePanel(); expect(b).not.toBe(a);
-  change(b.querySelector("input")!, "Independent order B"); click("Another quote");
+  newAction("Order"); const b = activePanel(); expect(b).not.toBe(a);
+  change(b.querySelector("input")!, "Independent order B"); newAction("Quote");
   change(activePanel().querySelector("input")!, "Quote options");
   act(() => tabs()[0].click()); expect(activePanel()).toBe(a);
   expect(a.querySelector("input")!.value).toContain("$165");
@@ -212,19 +221,21 @@ test("two new Orders and a Quote retain independent business fields without remo
   expect(mounts).toBe(3);
 });
 
-test("saved record links reuse one workspace while Customer and outside navigation retain it", () => {
-  click("Existing order"); const existing = activePanel(); change(existing.querySelector("input")!, "Keep customer and artwork");
-  click("Customer"); expect(activePanel()).not.toBe(existing);
-  click("Existing order"); expect(activePanel()).toBe(existing); expect(tabs()).toHaveLength(3);
+test("normal navigation reuses the active workspace and resets the old page form", () => {
+  const panel = activePanel();
   click("Order list");
-  const orders = expectRouteInActiveTab("/orders");
-  expect(orders.textContent).toContain("Outside editor");
-  expect(existing.hidden).toBe(true);
-  click("Existing order"); expect(existing.querySelector("input")!.value).toBe("Keep customer and artwork"); expect(mounts).toBe(3);
+  expect(expectRouteInActiveTab("/orders")).toBe(panel);
+  click("Existing order");
+  expect(expectRouteInActiveTab("/orders/existing-1")).toBe(panel);
+  const previousEditor = panel.querySelector("input")!;
+  click("Customer");
+  expect(expectRouteInActiveTab("/customers/customer-1")).toBe(panel);
+  expect(previousEditor.isConnected).toBe(false);
+  expect(tabs()).toHaveLength(1);
 });
 
 test("dirty close cancellation preserves state; confirmed close affects only its own editor", () => {
-  const a = activePanel(); change(a.querySelector("input")!, "Unsaved A"); click("Another order");
+  const a = activePanel(); change(a.querySelector("input")!, "Unsaved A"); newAction("Order");
   change(activePanel().querySelector("input")!, "Unsaved B");
   const confirm = jest.spyOn(window, "confirm").mockReturnValue(false);
   close(0); expect(confirm).toHaveBeenCalledTimes(1); expect(tabs()).toHaveLength(2);
@@ -252,7 +263,7 @@ test("saving updates route identity/title and dirty status without remounting an
 
 test("late save changes its inactive owner without retargeting another tab", () => {
   const a = activePanel(); change(a.querySelector("input")!, "A"); click("Prepare late save", a);
-  click("Another order"); const b = activePanel(); change(b.querySelector("input")!, "B");
+  newAction("Order"); const b = activePanel(); change(b.querySelector("input")!, "B");
   act(() => lateSave!()); expect(activePanel()).toBe(b);
   expect(a.querySelector('[data-testid="route"]')?.textContent).toBe("/orders/late-1");
   expect(b.querySelector("input")!.value).toBe("B");
@@ -260,20 +271,37 @@ test("late save changes its inactive owner without retargeting another tab", () 
 
 test("ordinary record navigation cannot replace an unsaved new editor", () => {
   const a = activePanel(); change(a.querySelector("input")!, "Keep my unsaved draft");
+  const confirm = jest.spyOn(window, "confirm").mockReturnValue(false);
   click("Open another saved record", a);
-  expect(allPanels()).toHaveLength(2); expect(activePanel()).not.toBe(a);
-  act(() => tabs()[0].click()); expect(a.querySelector("input")!.value).toBe("Keep my unsaved draft");
+  expect(confirm).toHaveBeenCalledTimes(1);
+  expect(allPanels()).toHaveLength(1); expect(expectRouteInActiveTab("/orders/new")).toBe(a);
+  expect(a.querySelector("input")!.value).toBe("Keep my unsaved draft");
+  confirm.mockReturnValue(true);
+  click("Open another saved record", a);
+  expect(expectRouteInActiveTab("/orders/existing-1")).toBe(a);
+  expect(a.querySelector("input")!.value).toBe("");
 });
 
 test("multiple new Quotes use separate identities and editor state", () => {
-  click("Another quote");const first=activePanel();change(first.querySelector("input")!,"Quote A options");
-  click("Another quote");expect(activePanel()).not.toBe(first);change(activePanel().querySelector("input")!,"Quote B prices");
+  newAction("Quote");const first=activePanel();change(first.querySelector("input")!,"Quote A options");
+  newAction("Quote");expect(activePanel()).not.toBe(first);change(activePanel().querySelector("input")!,"Quote B prices");
   act(()=>tabs()[1].click());expect(activePanel()).toBe(first);expect(first.querySelector("input")!.value).toBe("Quote A options");
 });
 
 test("late completion after a confirmed close cannot resurrect a workspace", () => {
-  const a = activePanel(); click("Prepare late save", a); click("Another order"); const b = activePanel();
+  const a = activePanel(); click("Prepare late save", a); newAction("Order"); const b = activePanel();
   close(0); act(() => lateSave!()); expect(tabs()).toHaveLength(1); expect(activePanel()).toBe(b);
+});
+
+test("a late save from an earlier visit cannot replace the same tab's new page", () => {
+  const pane = activePanel();
+  click("Prepare late save", pane);
+  click("Order list");
+  click("Back");
+  change(pane.querySelector("input")!, "Keep the new visit's work");
+  act(() => lateSave!());
+  expect(expectRouteInActiveTab("/orders/new")).toBe(pane);
+  expect(pane.querySelector("input")?.value).toBe("Keep the new visit's work");
 });
 
 test("Strict Mode effect replay does not create duplicate unsaved workspaces", () => {
@@ -285,16 +313,18 @@ test("Strict Mode effect replay does not create duplicate unsaved workspaces", (
 test("Back/Forward activates the original unsaved workspace and preserves scroll", () => {
   const a = activePanel(); change(a.querySelector("input")!, "History A");
   a.scrollTop = 420; act(() => a.dispatchEvent(new Event("scroll")));
-  click("Another order"); const b = activePanel(); change(b.querySelector("input")!, "History B");
+  newAction("Order"); const b = activePanel(); change(b.querySelector("input")!, "History B");
   click("Back"); expect(activePanel()).toBe(a); expect(a.scrollTop).toBe(420);
   click("Forward"); expect(activePanel()).toBe(b); expect(tabs()).toHaveLength(2);
 });
 
 test("Back/Forward after refresh restores earlier identical new Order URLs to their own tabs", () => {
-  remountScoped(scope, "/orders/new");
+  remountScoped(scope, "/orders");
+  newAction("Order");
+  close(0);
   const firstId = activePanel().dataset.workspaceId;
   const firstLocation = currentLocation;
-  click("Sidebar New Order");
+  newAction("Order");
   const secondId = activePanel().dataset.workspaceId;
   const secondLocation = currentLocation;
   newAction("Order");
@@ -318,14 +348,14 @@ test("inactive dialogs are parked and retained, and refresh warning covers dirty
   click("Open editor dialog", activePanel()); const input = document.querySelector<HTMLInputElement>('[aria-label="Dialog edits"]')!;
   change(input, "Dialog retained"); change(activePanel().querySelector("input")!, "Dirty A");
   // A dialog may be programmatically switched away from (e.g. history navigation).
-  click("Another order"); expect(document.querySelector('[aria-label="Dialog edits"]')).toBeNull();
+  newAction("Order"); expect(document.querySelector('[aria-label="Dialog edits"]')).toBeNull();
   const event = new Event("beforeunload", { cancelable: true }); window.dispatchEvent(event); expect(event.defaultPrevented).toBe(true);
   act(() => tabs()[0].click()); expect(document.querySelector<HTMLInputElement>('[aria-label="Dialog edits"]')!.value).toBe("Dialog retained");
   expect(localStorage.length).toBe(0); expect(sessionStorage.length).toBe(0);
 });
 
 test("keyboard arrows activate tabs; three explicit toolbar actions open independent workspaces", () => {
-  click("Another quote");
+  newAction("Quote");
   act(() => { tabs()[1].focus(); Simulate.keyDown(tabs()[1], { key: "ArrowLeft" }); });
   expect(tabs()[0].getAttribute("aria-selected")).toBe("true");
   const toolbar = host.querySelector('[role="group"][aria-label="New workspaces"]')!;
@@ -345,35 +375,36 @@ test("only retained editor routes use specialized record matching", () => {
   expect(matchWorkspaceRoute("/quotes/123")?.recordKey).toBe("quote:123");
 });
 
-test("Product Intake reviews open real, distinct tabs and reopening a review retains its edits", () => {
+test("explicit Product Intake review tabs deduplicate, update their title, and retain edits", () => {
   renderNavigationApp(ROUTES.admin.catalogMigrationLab);
   const sessions = expectRouteInActiveTab(ROUTES.admin.catalogMigrationLab);
   expect(sessions.querySelector('[data-testid="intake-sessions"]')).not.toBeNull();
   const sessionsTab = selectedTabs()[0];
 
   const firstPath = reviewPath("session-a");
-  act(() => sessions.querySelector<HTMLAnchorElement>('a')!.click());
+  openSeparate(firstPath, sessions);
   const first = expectRouteInActiveTab(firstPath);
   expect(first.querySelector('[data-testid="intake-review"]')?.textContent).toBe("session-a");
   const firstTab = selectedTabs()[0];
-  expect(firstTab.textContent).toContain("Product Intake · session-a");
-  change(first.querySelector("input")!, "Keep the first review notes");
+  expect(firstTab.textContent).toBe("Product Intake Review");
+  change(first.querySelector("input")!, "Renamed review");
+  expect(firstTab.textContent).toContain("Product Intake Review · Renamed banner");
   expect(firstTab.querySelector('[aria-label="Unsaved changes"]')).not.toBeNull();
 
   act(() => sessionsTab.click());
   const secondPath = reviewPath("session-b");
-  act(() => sessions.querySelectorAll<HTMLAnchorElement>('a')[1].click());
+  openSeparate(secondPath, sessions);
   const second = expectRouteInActiveTab(secondPath);
   expect(second.querySelector('[data-testid="intake-review"]')?.textContent).toBe("session-b");
   expect(second.querySelector("input")?.value).toBe("");
   expect(second).not.toBe(first);
 
   act(() => sessionsTab.click());
-  act(() => sessions.querySelector<HTMLAnchorElement>('a')!.click());
+  openSeparate(firstPath, sessions);
   expect(expectRouteInActiveTab(firstPath)).toBe(first);
   expect(selectedTabs()).toEqual([firstTab]);
-  expect(firstTab.textContent).toContain("Product Intake · session-a");
-  expect(first.querySelector("input")?.value).toBe("Keep the first review notes");
+  expect(firstTab.textContent).toContain("Product Intake Review · Renamed banner");
+  expect(first.querySelector("input")?.value).toBe("Renamed review");
   expect(tabs()).toHaveLength(3);
   const confirm = jest.spyOn(window, "confirm").mockReturnValue(false);
   act(() => first.querySelector("input")!.focus());
@@ -406,7 +437,7 @@ test("refresh and browser Back/Forward preserve a directly opened ordinary works
   const restored = expectRouteInActiveTab(pathname);
   expect(restored.dataset.workspaceId).toBe(firstId);
   expectReviewLocation(restored);
-  expect(tabs()).toHaveLength(2);
+  expect(tabs()).toHaveLength(1);
   expect(localStorage.getItem("titanos.workspaces.v1:staff-a:tenant-a")).not.toMatch(/intake-bookmark|view=errors|unmapped/);
 });
 
@@ -422,7 +453,7 @@ test("a fresh direct landing URL wins over an unrelated active persisted tab", (
   expect(tabs()).toHaveLength(2);
 });
 
-test("redirects resolve to the existing destination tab without leaving an empty alias tab", () => {
+test("redirects keep the same workspace without leaving an empty alias tab", () => {
   renderNavigationApp("/admin/users");
   const invoices = expectRouteInActiveTab("/invoices");
   expect(invoices.querySelector('[data-testid="local-route"]')?.textContent).toBe("/invoices");
@@ -431,7 +462,7 @@ test("redirects resolve to the existing destination tab without leaving an empty
   expectRouteInActiveTab("/orders");
   click("Settings redirect");
   expect(expectRouteInActiveTab("/invoices")).toBe(invoices);
-  expect(tabs()).toHaveLength(2);
+  expect(tabs()).toHaveLength(1);
 });
 
 test("multiple clean general tabs retain independent real outlet routes, selection, query filters and scroll", () => {
@@ -455,14 +486,14 @@ test("multiple clean general tabs retain independent real outlet routes, selecti
   expect(localStorage.length).toBe(0); expect(sessionStorage.length).toBe(0);
 });
 
-test("general tab adopts supported editors without duplicates and reuses records already open elsewhere", () => {
+test("normal navigation never repurposes an existing tab that already shows the record", () => {
   startIndependentNavigationTab(); const general = activePanel();
   act(() => general.querySelector<HTMLAnchorElement>('a[href="/orders/existing-1"]')!.click());
   expect(activePanel()).toBe(general); expect(tabs()).toHaveLength(1);
   newAction("navigation tab"); const other = activePanel(); click("Existing order");
-  expect(activePanel()).toBe(general); expect(tabs()).toHaveLength(2);
-  act(() => tabs()[1].click()); expect(activePanel()).toBe(other);
-  expect(other.querySelector('[data-testid="local-route"]')?.textContent).toBe("/orders");
+  expect(expectRouteInActiveTab("/orders/existing-1")).toBe(other); expect(tabs()).toHaveLength(2);
+  expect(general.hidden).toBe(true);
+  expect(general.querySelector('[data-testid="route"]')?.textContent).toBe("/orders/existing-1");
 });
 
 test("ordinary sidebar New Order retains its route and never replaces an already open new editor", () => {
@@ -470,15 +501,15 @@ test("ordinary sidebar New Order retains its route and never replaces an already
   click("Sidebar New Order"); expect(activePanel()).toBe(general);
   expect(tabs()[0].textContent).toContain("New Order 1");
   change(general.querySelector('input')!, "Keep sidebar-created Order");
-  click("Sidebar New Order"); expect(activePanel()).not.toBe(general);
+  click("Sidebar New Order"); expect(activePanel()).toBe(general);
   expect(general.querySelector('input')!.value).toBe("Keep sidebar-created Order");
-  expect(tabs()[1].textContent).toContain("New Order 2");
+  expect(tabs()).toHaveLength(1);
 });
 
-test("dirty editors adopted by general tabs survive sidebar navigation; clean navigation close needs no confirmation", () => {
+test("switching to an explicit tab and closing it leaves the dirty editor in place", () => {
   startIndependentNavigationTab(); click("Existing order"); const editor = activePanel();
   change(editor.querySelector('input')!, "Unsaved artwork and options");
-  click("Order list"); expect(activePanel()).not.toBe(editor); expect(editor.hidden).toBe(true);
+  newAction("navigation tab"); expect(activePanel()).not.toBe(editor); expect(editor.hidden).toBe(true);
   const confirm = jest.spyOn(window, "confirm").mockReturnValue(false);
   close(1); expect(confirm).not.toHaveBeenCalled(); expect(activePanel()).toBe(editor);
   expect(editor.querySelector('input')!.value).toBe("Unsaved artwork and options");
@@ -497,7 +528,7 @@ test("general navigation Back/Forward keeps identity, inactive routes are pinned
   click("Forward"); expect(activePanel()).toBe(second); expect(tabs()).toHaveLength(2);
 });
 
-test("late ordinary save completion retires its owner without changing the active workspace", () => {
+test("late ordinary saves update their owner without changing the active workspace", () => {
   renderNavigationApp("/invoices");
   const completed = expectRouteInActiveTab("/invoices");
   click("Prepare background completion", completed);
@@ -507,8 +538,10 @@ test("late ordinary save completion retires its owner without changing the activ
   act(() => inactiveNavigate!());
   expect(expectRouteInActiveTab("/orders/new")).toBe(current);
   expect(current.querySelector("input")?.value).toBe("Keep the active Order draft");
-  expect(completed.isConnected).toBe(false);
-  expect(tabs()).toHaveLength(1);
+  expect(completed.hidden).toBe(true);
+  expect(tabs()).toHaveLength(2);
+  act(() => tabs()[0].click());
+  expect(expectRouteInActiveTab("/orders")).toBe(completed);
 });
 
 test("general tab dialogs remain parked with retained form state while another workspace is active", () => {
@@ -579,11 +612,24 @@ test("corrupt or old workspace storage falls back to a real tab without a hydrat
   expect(tabs()).toHaveLength(1);
   expect(expectRouteInActiveTab("/orders").dataset.workspaceId).toBe(landingId);
 });
-test('guarded sidebar navigation retains a dirty editor without asking to discard it',()=>{
+test('guarded sidebar navigation asks to discard and leaves the dirty editor intact on cancellation',()=>{
   const confirm=jest.spyOn(window,'confirm').mockReturnValue(false);const original=activePanel();change(original.querySelector('input')!,'Keep unsaved work');
-  click('Guarded sidebar Quote');expect(confirm).not.toHaveBeenCalled();expect(tabs()).toHaveLength(2);
-  act(()=>tabs()[0].click());expect(activePanel()).toBe(original);expect(original.querySelector('input')!.value).toBe('Keep unsaved work');
-  close(0);expect(confirm).toHaveBeenCalledTimes(1);expect(tabs()).toHaveLength(2);
+  click('Guarded sidebar Quote');expect(confirm).toHaveBeenCalledTimes(1);expect(tabs()).toHaveLength(1);
+  expect(activePanel()).toBe(original);expect(original.querySelector('input')!.value).toBe('Keep unsaved work');
+  close(0);expect(confirm).toHaveBeenCalledTimes(2);expect(tabs()).toHaveLength(1);
+});
+
+test("tab placeholders never display route IDs and loaded titles use business numbers", () => {
+  const id = "31b8cf55-2850-4915-8f95-49a1bde27d93";
+  renderNavigationApp(`/invoices/${id}`);
+  expect(selectedTabs()[0].textContent).toBe("Loading Invoice");
+  renderNavigationApp(`/fulfillment/orders/${id}`);
+  expect(selectedTabs()[0].textContent).toBe("Loading Fulfillment");
+  renderNavigationApp(reviewPath(id));
+  expect(selectedTabs()[0].textContent).toBe("Product Intake Review");
+  expect(workspaceNumberTitle("Order", "21127", false)).toBe("Order #21127");
+  expect(workspaceNumberTitle("Fulfillment", "#21127", false)).toBe("Fulfillment · #21127");
+  expect(workspaceNumberTitle("Order", undefined, false)).toBe("Order unavailable");
 });
 
 test('Save and Continue waits for success, retains failed saves, and protects edits made while saving',async()=>{

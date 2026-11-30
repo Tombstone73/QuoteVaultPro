@@ -29,7 +29,7 @@ export function readWorkspace(storage: Pick<Storage, 'getItem'>, scope: Workspac
     for (const tab of value.tabs) {
       if (!tab || typeof tab.id !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(tab.id) || !safePath(tab.pathname, scope.kind) || typeof tab.general !== 'boolean') return null;
       const match = matchWorkspaceRoute(tab.pathname);
-      const route = match?.recordKey ?? (!match && !tab.general ? workspacePathname(tab.pathname) : null);
+      const route = scope.kind !== "portal" && tab.general ? null : match?.recordKey ?? (!match && !tab.general ? workspacePathname(tab.pathname) : null);
       if (ids.has(tab.id) || route && routes.has(route)) continue;
       ids.add(tab.id);
       if (route) routes.add(route);

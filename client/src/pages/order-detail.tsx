@@ -1,5 +1,7 @@
 import { editorSemanticEqual } from '@/lib/editorSemanticState';
 import { useWorkspaceTitle } from "@/features/workspaces/WorkspaceTitle";
+import { workspaceNumberTitle } from "@/features/workspaces/workspaceTitles";
+import { resolveDocumentDisplayNumber } from "@shared/documentNumbering";
 import { ShipmentTracking } from "@/components/orders/ShipmentTracking";
 import { OrderReconciliationDiagnostic } from '@/components/orders/OrderReconciliationDiagnostic';
 import { useWorkspaceDom, WorkspaceLink as Link, useWorkspaceLocation as useLocation, useWorkspaceNavigate as useNavigate, useWorkspaceParams as useParams, useWorkspaceSearchParams as useSearchParams } from "@/contexts/WorkspaceContext";
@@ -415,7 +417,9 @@ export default function OrderDetail() {
   }, [shipToAutofillQuery]);
 
   const { data: orderRaw, isLoading } = useOrder(orderId);
-  useWorkspaceTitle(orderRaw?.orderNumber ? `Order ${orderRaw.orderNumber}` : undefined);
+  useWorkspaceTitle(workspaceNumberTitle("Order", orderRaw && resolveDocumentDisplayNumber({
+    displayNumber: orderRaw.displayNumber, numberCore: orderRaw.numberCore, legacyNumber: orderRaw.orderNumber,
+  }), isLoading));
   const { data: inboundAttachmentAudit = [] } = useQuery<OrderInboundAttachmentAudit[]>({
     queryKey: ["/api/orders", orderId, "inbound-attachments"],
     queryFn: async () => {
@@ -2352,16 +2356,14 @@ export default function OrderDetail() {
               </Button>
             ) : null}
 
-            <Button
-              type="button"
+            <Button asChild
               variant="outline"
               size="sm"
               className={ORDER_DETAIL_SECONDARY_ACTION_CLASS}
-              onClick={() => guardedNavigate(ROUTES.fulfillment.order(order.id), {
-                state: { referrer: buildReferrer(location), orderReturnState: location.state },
-              })}
             >
-              Fulfillment
+              <Link to={ROUTES.fulfillment.order(order.id)} state={{ referrer: buildReferrer(location), orderReturnState: location.state }}>
+                Fulfillment
+              </Link>
             </Button>
             {!orderIsCanceled && <PrintTicketButton orderId={order.id} label="Print Traveler" showIcon={false} className={ORDER_DETAIL_SECONDARY_ACTION_CLASS} />}
 

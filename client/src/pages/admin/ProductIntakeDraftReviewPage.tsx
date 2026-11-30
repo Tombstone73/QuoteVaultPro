@@ -139,7 +139,7 @@ export default function ProductIntakeDraftReviewPage() {
   const review = reviewQuery.data;
   const productName = review?.product.name;
   useWorkspaceTitle(productName ? "Product Intake Review · " + productName
-    : sessionId ? "Product Intake Review · " + sessionId.slice(0, 8) : "Product Intake Review");
+    : reviewQuery.isError ? "Product Intake Review unavailable" : "Product Intake Review");
   const draftQuality = maybeDraftQuality(review?.pbv2Tree.draftQuality);
   useEffect(() => {
     if (!review) return;
