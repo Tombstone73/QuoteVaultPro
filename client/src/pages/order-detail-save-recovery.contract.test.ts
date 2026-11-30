@@ -13,6 +13,19 @@ describe("Order Detail rejected-save recovery", () => {
     expect(page).not.toContain('body: JSON.stringify({ subtotal: subtotal.toFixed(2), total: total.toFixed(2) })');
   });
 
+  test("opens the preselected transfer before a blocked Save and clears only committed ownership edits", () => {
+    const page = read("client/src/pages/order-detail.tsx");
+    expect(page).toContain("changedOrderCustomerId(persistedOrder?.customerId, nextPatch.customerId)");
+    expect(page).toContain("/customer-transfer/requirement");
+    expect(page).toContain("if (result.customerReviewRequired && proposedCustomerId)");
+    expect(page).toContain("setTransferDialog({ customerId: proposedCustomerId,");
+    expect(page).toContain("initialCustomerId={transferDialog.customerId}");
+    expect(page).toContain("onClose={() => setTransferDialog(null)}");
+    expect(page).toContain("setPendingOrderPatch(withoutOrderOwnershipDraft);");
+    expect(page).toContain("[orderId, savedPoNumber]");
+    expect(page).toContain("[orderId, savedJobLabel]");
+  });
+
   test("restores server state after a rejected line save or removal without discarding its editable draft", () => {
     const section = read("client/src/components/orders/OrderLineItemsSection.tsx");
 

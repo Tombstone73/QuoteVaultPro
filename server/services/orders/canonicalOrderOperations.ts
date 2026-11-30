@@ -1,12 +1,14 @@
 import { BILLING_OWNERSHIP_REVIEW_MESSAGE, type BillingOwnershipOverrideContext } from '@shared/billingOwnershipReview';
 import { hasAdminOrOwnerOperationalRole } from '@shared/roleAccess';
+import { isCanceledOrder } from "@shared/operationalState";
+import type { OrderCustomerChangeRequirement } from "@shared/orderCustomerTransfer";
 import { accountingApprovalRevocationPatch } from '../../lib/invoiceAccountingApproval';
 import { assertBillingOwnershipReconciled, requireBillingOwnershipReviewer, BillingOwnershipReviewError } from '../billingOwnershipReview.service';
 import { hasAppliedInvoicePayment } from '../../lib/invoicePaymentEvidence';
 import { InvoicePaymentContextError, lockInvoicePaymentContext, retireInvoicePaymentSessions } from '../invoicePaymentSession.service';
 import { and, eq, ne, sql } from "drizzle-orm";
 
-import { auditLogs, stripePaymentAttempts, customerPaymentBatches, invoiceGuestPaymentTokens, customerAccountCreditApplications, customerAccountCredits, stripeRefundRequests, invoiceEmailDeliveryJobs, invoiceEmailLogs, invoices, orders, payments, type OrderWithRelations } from "@shared/schema";
+import { auditLogs, stripePaymentAttempts, customerPaymentBatches, invoiceGuestPaymentTokens, customerAccountCreditApplications, customerAccountCredits, stripeRefundRequests, invoiceEmailDeliveryJobs, invoiceEmailLogs, customers, invoices, orders, payments, type OrderWithRelations } from "@shared/schema";
 import { db } from "../../db";
 import { storage } from "../../storage";
 import { OrdersRepository } from "../../storage/orders.repo";
@@ -25,10 +27,56 @@ export class CanonicalOrderOperationError extends Error {
   constructor(readonly code: "ORDER_NOT_FOUND" | "ORDER_NOT_EDITABLE" | "ORDER_STALE" | "ORDER_IDENTITY_REQUIRED" | "ORDER_INVOICE_CUSTOMER_REVIEW_REQUIRED" | "ORDER_DISCOUNT_FORBIDDEN" | "ORDER_DISCOUNT_INVOICE_BLOCKED", message: string, readonly details?: { billingOwnershipOverride: BillingOwnershipOverrideContext }, readonly statusCode = 400) { super(message); }
 }
 
+const multipleInvoiceReview = "This Order has multiple live Invoices. Resolve billing ownership through a reviewed correction.";
+
+function linkedOrderInvoices(tx: Pick<OrderTransaction, "select">, organizationId: string, orderId: string) {
+  return tx.select().from(invoices).where(and(
+    eq(invoices.organizationId, organizationId), eq(invoices.orderId, orderId), ne(invoices.status, "void"),
+  ));
+}
+
+async function loadInvoiceOwnerTransitionEvidence(tx: Pick<OrderTransaction, "select">, organizationId: string, invoiceId: string) {
+  const [paymentRows, [email], [delivery], [autoCreated], [credit], [creditSource], [refund]] = await Promise.all([
+    tx.select().from(payments).where(and(eq(payments.organizationId, organizationId), eq(payments.invoiceId, invoiceId))),
+    tx.select({ id: invoiceEmailLogs.id }).from(invoiceEmailLogs).where(and(eq(invoiceEmailLogs.organizationId, organizationId), eq(invoiceEmailLogs.invoiceId, invoiceId), eq(invoiceEmailLogs.status, "sent"))).limit(1),
+    tx.select({ id: invoiceEmailDeliveryJobs.id }).from(invoiceEmailDeliveryJobs).where(and(eq(invoiceEmailDeliveryJobs.organizationId, organizationId), eq(invoiceEmailDeliveryJobs.invoiceId, invoiceId))).limit(1),
+    tx.select({ id: auditLogs.id }).from(auditLogs).where(and(eq(auditLogs.organizationId, organizationId), eq(auditLogs.entityId, invoiceId), eq(auditLogs.entityType, "invoice"), eq(auditLogs.actionType, "invoice_order_backed_created"))).limit(1),
+    tx.select({ id: customerAccountCreditApplications.id }).from(customerAccountCreditApplications).where(and(eq(customerAccountCreditApplications.organizationId, organizationId), eq(customerAccountCreditApplications.invoiceId, invoiceId))).limit(1),
+    tx.select({ id: customerAccountCredits.id }).from(customerAccountCredits).where(and(eq(customerAccountCredits.organizationId, organizationId), eq(customerAccountCredits.sourceInvoiceId, invoiceId))).limit(1),
+    tx.select({ id: stripeRefundRequests.id }).from(stripeRefundRequests).where(and(eq(stripeRefundRequests.organizationId, organizationId), eq(stripeRefundRequests.invoiceId, invoiceId))).limit(1),
+  ]);
+  return { paymentRows, evidence: { paymentExists: paymentRows.some(hasAppliedInvoicePayment), creditExists: !!credit || !!creditSource, refundExists: !!refund, successfulEmailExists: !!email, deliveryJobExists: !!delivery, autoCreatedInvoiceEvidence: !!autoCreated } };
+}
+
 /** Shared boundary for Order header/create/conversion writes. */
 class CanonicalOrderOperations {
   previewCustomerTransfer = previewOrderCustomerTransfer;
   transferCustomer = transferOrderCustomer;
+
+  async checkCustomerChange(input: { organizationId: string; orderId: string; customerId: string; actorOrgRole: string }): Promise<OrderCustomerChangeRequirement> {
+    const { organizationId, orderId, customerId } = input;
+    const [order] = await db.select().from(orders).where(and(eq(orders.id, orderId), eq(orders.organizationId, organizationId))).limit(1);
+    if (!order) throw new CanonicalOrderOperationError("ORDER_NOT_FOUND", "Order not found.", undefined, 404);
+    if (order.customerId === customerId) return { reviewRequired: false };
+    if (isCanceledOrder(order)) {
+      throw new CanonicalOrderOperationError("ORDER_NOT_EDITABLE", "Cancelled orders require the dedicated recovery workflow for customer-identity changes.", undefined, 403);
+    }
+    if ((order.status === "completed" || order.state === "closed" || order.state === "production_complete") && !hasAdminOrOwnerOperationalRole(input.actorOrgRole)) {
+      throw new CanonicalOrderOperationError("ORDER_NOT_EDITABLE", "An organization Admin or Owner must change the Customer on a completed Order.", undefined, 403);
+    }
+    const [customer] = await db.select({ id: customers.id }).from(customers).where(and(
+      eq(customers.organizationId, organizationId), eq(customers.id, customerId),
+    )).limit(1);
+    if (!customer) throw new CanonicalOrderOperationError("ORDER_IDENTITY_REQUIRED", "Select an existing Customer in this organization.", undefined, 400);
+
+    const linkedInvoices = await linkedOrderInvoices(db, organizationId, orderId);
+    if (linkedInvoices.length > 1) return { reviewRequired: true, reason: multipleInvoiceReview };
+    const [invoice] = linkedInvoices;
+    if (!invoice) return { reviewRequired: false };
+    const { evidence } = await loadInvoiceOwnerTransitionEvidence(db, organizationId, invoice.id);
+    const reason = getInvoiceBillingOwnerTransitionBlocker(invoice, evidence);
+    return reason ? { reviewRequired: true, reason } : { reviewRequired: false };
+  }
 
   async normalizeOwnerIdentity(input: { organizationId: string; customerId?: string | null; contactId?: string | null; preserveExplicitCustomerClear?: boolean }) { return resolveOrderCustomerContactIds(input); }
 
@@ -107,28 +155,22 @@ class CanonicalOrderOperations {
           throw new CanonicalOrderOperationError("ORDER_STALE", "Order ownership changed while saving. Reload the Order and try again.");
         }
         if (override && new Date(lockedOrder.updatedAt).getTime() !== Date.parse(override.orderUpdatedAt)) throw new CanonicalOrderOperationError('ORDER_STALE', 'Order changed. Reload and attempt normal Save again.');
-        const linkedInvoices = await tx.select().from(invoices).where(and(eq(invoices.organizationId, input.organizationId), eq(invoices.orderId, input.orderId), ne(invoices.status, "void")));
-        if (linkedInvoices.length > 1) throw new CanonicalOrderOperationError("ORDER_INVOICE_CUSTOMER_REVIEW_REQUIRED", "This Order has multiple live Invoices. Resolve billing ownership through a reviewed correction.");
+        const linkedInvoices = await linkedOrderInvoices(tx, input.organizationId, input.orderId);
+        const differsFromInvoiceOwner = (invoice: typeof invoices.$inferSelect) =>
+          invoice.customerId !== nextCustomerId || invoice.contactId !== (nextCustomerId ? null : nextContactId);
+        if (linkedInvoices.length > 1 && (billingOwnerChanges || linkedInvoices.some(differsFromInvoiceOwner))) {
+          throw new CanonicalOrderOperationError("ORDER_INVOICE_CUSTOMER_REVIEW_REQUIRED", multipleInvoiceReview);
+        }
         let invoice = linkedInvoices[0];
         if (override && !invoice) throw new BillingOwnershipReviewError("No linked Invoice requires an override.");
         // Reselecting the current Order owner must also inspect a legacy stale
         // Invoice. Run the same financial-history protections, never a blind repair.
-        if (invoice && (billingOwnerChanges || invoice.customerId !== nextCustomerId
-          || invoice.contactId !== (nextCustomerId ? null : nextContactId))) {
+        if (invoice && (billingOwnerChanges || differsFromInvoiceOwner(invoice))) {
           await lockInvoicePaymentContext(tx, input.organizationId, [invoice.id]);
           await tx.execute(sql`select id from ${invoices} where ${invoices.id} = ${invoice.id} for update`);
           [invoice] = await tx.select().from(invoices).where(and(eq(invoices.id, invoice.id), eq(invoices.organizationId, input.organizationId))).limit(1);
           if (!invoice) throw new CanonicalOrderOperationError("ORDER_INVOICE_CUSTOMER_REVIEW_REQUIRED", "Invoice changed while its billing owner was being reviewed. Retry the Order edit.");
-          const [paymentRows, [email], [delivery], [autoCreated], [credit], [creditSource], [refund]] = await Promise.all([
-            tx.select().from(payments).where(and(eq(payments.organizationId, input.organizationId), eq(payments.invoiceId, invoice.id))),
-            tx.select({ id: invoiceEmailLogs.id }).from(invoiceEmailLogs).where(and(eq(invoiceEmailLogs.organizationId, input.organizationId), eq(invoiceEmailLogs.invoiceId, invoice.id), eq(invoiceEmailLogs.status, "sent"))).limit(1),
-            tx.select({ id: invoiceEmailDeliveryJobs.id }).from(invoiceEmailDeliveryJobs).where(and(eq(invoiceEmailDeliveryJobs.organizationId, input.organizationId), eq(invoiceEmailDeliveryJobs.invoiceId, invoice.id))).limit(1),
-            tx.select({ id: auditLogs.id }).from(auditLogs).where(and(eq(auditLogs.organizationId, input.organizationId), eq(auditLogs.entityId, invoice.id), eq(auditLogs.entityType, "invoice"), eq(auditLogs.actionType, "invoice_order_backed_created"))).limit(1),
-            tx.select({ id: customerAccountCreditApplications.id }).from(customerAccountCreditApplications).where(and(eq(customerAccountCreditApplications.organizationId, input.organizationId), eq(customerAccountCreditApplications.invoiceId, invoice.id))).limit(1),
-            tx.select({ id: customerAccountCredits.id }).from(customerAccountCredits).where(and(eq(customerAccountCredits.organizationId, input.organizationId), eq(customerAccountCredits.sourceInvoiceId, invoice.id))).limit(1),
-            tx.select({ id: stripeRefundRequests.id }).from(stripeRefundRequests).where(and(eq(stripeRefundRequests.organizationId, input.organizationId), eq(stripeRefundRequests.invoiceId, invoice.id))).limit(1),
-          ]);
-          const evidence = { paymentExists: paymentRows.some(hasAppliedInvoicePayment), creditExists: !!credit || !!creditSource, refundExists: !!refund, successfulEmailExists: !!email, deliveryJobExists: !!delivery, autoCreatedInvoiceEvidence: !!autoCreated };
+          const { paymentRows, evidence } = await loadInvoiceOwnerTransitionEvidence(tx, input.organizationId, invoice.id);
           const reason = getInvoiceBillingOwnerTransitionBlocker(invoice, evidence);
           const synced = Boolean(invoice.lastQbSyncedVersion || invoice.syncedAt || invoice.syncStatus === 'synced' || invoice.qbSyncStatus === 'synced');
           let overrideEligible = false;

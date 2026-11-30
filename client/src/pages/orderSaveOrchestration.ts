@@ -3,21 +3,32 @@
  *
  * Save Order is the "save all dirty work on this page" action. It persists, in
  * strict order:
- *   1. the open dirty line item
- *   2. order-level field edits
+ *   1. check any Customer ownership change before writes
+ *   2. the open dirty line item
+ *   3. order-level field edits
  *
- * A failure at step 1 aborts before any order-level write, so the order can
- * never be saved on top of an unsaved line item draft.
+ * A required review stops both writes. A line-item failure stops the header save.
  */
 
-export type OrderSaveStepResult = { ok: boolean; error?: string };
+export function changedOrderCustomerId(persistedCustomerId: string | null | undefined, proposedCustomerId: unknown): string | null {
+  return typeof proposedCustomerId === "string" && proposedCustomerId !== "" && proposedCustomerId !== persistedCustomerId
+    ? proposedCustomerId : null;
+}
+
+export function withoutOrderOwnershipDraft<T extends { customerId?: unknown; contactId?: unknown }>(draft: T) {
+  const { customerId: _customerId, contactId: _contactId, ...otherEdits } = draft;
+  return otherEdits;
+}
+
+export type OrderSaveStepResult = { ok: boolean; error?: string; customerReviewRequired?: true };
 export type OrderSaveStep = () => Promise<OrderSaveStepResult>;
 
 export type OrchestrateOrderSaveResult =
   | { ok: true }
-  | { ok: false; failedStep: "lineItem" | "order"; error?: string };
+  | { ok: false; failedStep: "preflight" | "lineItem" | "order"; error?: string; customerReviewRequired?: true };
 
 export async function orchestrateOrderSave(input: {
+  checkCustomerChange?: OrderSaveStep;
   hasDirtyLineItem: boolean;
   saveDirtyLineItem: OrderSaveStep;
   hasOrderLevelChanges: boolean;
@@ -25,7 +36,10 @@ export async function orchestrateOrderSave(input: {
 }): Promise<OrchestrateOrderSaveResult> {
   const { hasDirtyLineItem, saveDirtyLineItem, hasOrderLevelChanges, saveOrderLevelChanges } = input;
 
-  // Step 1 — open dirty line item first.
+  const preflight = await input.checkCustomerChange?.();
+  if (preflight && !preflight.ok) return { ...preflight, ok: false, failedStep: "preflight" };
+
+  // Save the open dirty line item before the header for normal saves.
   if (hasDirtyLineItem) {
     const result = await saveDirtyLineItem();
     if (!result.ok) {
@@ -34,11 +48,11 @@ export async function orchestrateOrderSave(input: {
     }
   }
 
-  // Step 2 — order-level field edits, only after the line item succeeded.
+  // Save the header only after the line item succeeded.
   if (hasOrderLevelChanges) {
     const result = await saveOrderLevelChanges();
     if (!result.ok) {
-      return { ok: false, failedStep: "order", error: result.error };
+      return { ...result, ok: false, failedStep: "order" };
     }
   }
 

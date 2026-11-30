@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { invoices } from '@shared/schema';
 import { db } from '../db';
 import { getRequestOrganizationId } from '../tenantContext';
-import { canonicalOrderOperations } from '../services/orders/canonicalOrderOperations';
+import { canonicalOrderOperations, CanonicalOrderOperationError } from '../services/orders/canonicalOrderOperations';
 import { acknowledgeBillingOwnershipReview, BillingOwnershipReviewError, getBillingOwnershipReview, requireBillingOwnershipReviewer } from '../services/billingOwnershipReview.service';
 import { orderCustomerTransferConfirmation, orderCustomerTransferTarget } from '@shared/orderCustomerTransfer';
 
@@ -21,6 +21,19 @@ export function registerBillingOwnershipRoutes(app: Express, middleware: { isAut
     return { organizationId, actorUserId, actorOrgRole: String(req.actorOrgRole ?? req.orgRole ?? '') };
   };
   const failure = (res: any, error: any) => res.status(error instanceof z.ZodError ? 400 : error.statusCode || 409).json({ message: error.message, code: error.code });
+
+  app.post('/api/orders/:id/customer-transfer/requirement', ...auth, async (req: any, res) => {
+    try {
+      const actor = context(req);
+      const target = orderCustomerTransferTarget.parse(req.body);
+      const data = await canonicalOrderOperations.checkCustomerChange({ ...actor, ...target, orderId: req.params.id });
+      return res.json({ success: true, data });
+    } catch (error) {
+      if (error instanceof CanonicalOrderOperationError || error instanceof z.ZodError || (error as { statusCode?: number })?.statusCode === 401) return failure(res, error);
+      console.error('[Order customer transfer] Requirement check failed', (error as { code?: string })?.code);
+      return res.status(500).json({ message: 'Could not check whether this Customer change requires review. Try saving again.' });
+    }
+  });
 
   app.post('/api/orders/:id/customer-transfer/preview', ...auth, async (req: any, res) => {
     try {

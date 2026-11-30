@@ -6,7 +6,7 @@ import {
   orderLineItems, orders, outboundNotifications, payments, pickupTickets, portalFollowUpItems, proofAccessTokens, quotes, shipmentItems, shipmentOrders, shipments,
   stripePaymentAttempts, stripeRefundRequests, upsLabelPurchases,
 } from "@shared/schema";
-import type { OrderCustomerTransferPreview, OrderCustomerTransferResult } from "@shared/orderCustomerTransfer";
+import { ORDER_CUSTOMER_TRANSFER_STALE, type OrderCustomerTransferPreview, type OrderCustomerTransferResult } from "@shared/orderCustomerTransfer";
 import { BILLING_OWNERSHIP_REVIEW_MESSAGE } from "@shared/billingOwnershipReview";
 import { db } from "../../db";
 import { lockInvoiceOrderCreation } from "../../invoicesService";
@@ -257,7 +257,7 @@ export async function transferOrderCustomer(input: Confirmation): Promise<OrderC
     }
     const transfer = await loadTransfer(tx, input, true);
     const { preview, order, customer, orderScope, activeInvoices, invoiceIds, transferableQuotes, deliveryJobs, copyJobs, sentLogs } = transfer;
-    if (preview.review !== input.review) throw new BillingOwnershipReviewError("The Order or an associated record changed. Review the transfer again.");
+    if (preview.review !== input.review) throw new BillingOwnershipReviewError("The Order or an associated record changed. Review the transfer again.", 409, ORDER_CUSTOMER_TRANSFER_STALE);
     if (preview.blockers.length) throw new BillingOwnershipReviewError(preview.blockers.map(blocker => blocker.message).join(" "));
 
     const now = new Date();

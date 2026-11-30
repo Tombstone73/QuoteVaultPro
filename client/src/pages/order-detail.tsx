@@ -97,7 +97,8 @@ import {
 } from "@/components/orders/OrderDetailActionPanels";
 import { ORDER_DETAIL_SECONDARY_ACTION_CLASS } from "@/components/orders/orderDetailActionStyles";
 import { DetailBottomGrid, DetailFulfillmentBody, DetailFulfillmentDisclosure, DetailPageHeaderShell, DetailTopCard, DetailTopGrid, DetailTotalsCard, DetailUtilitySection as OrderUtilitySection } from "@/components/orders/DetailSurface";
-import { orchestrateOrderSave } from "@/pages/orderSaveOrchestration";
+import { changedOrderCustomerId, orchestrateOrderSave, withoutOrderOwnershipDraft } from "@/pages/orderSaveOrchestration";
+import type { OrderCustomerChangeRequirement } from "@shared/orderCustomerTransfer";
 import { createOrderNavigationGuard } from "@/pages/orderNavigationGuard";
 import { ManualReservationsCard } from "@/components/orders/ManualReservationsCard";
 import BackNavControls from "@/components/BackNavControls";
@@ -316,8 +317,7 @@ export default function OrderDetail() {
   const [isCustomerPickerOpen, setIsCustomerPickerOpen] = useState(false);
   const billingOwnershipReview = useBillingOwnershipReview('orders', orderId);
   const [ownershipOverrideContext, setOwnershipOverrideContext] = useState<BillingOwnershipOverrideContext | null>(null);
-  const [transferOpen, setTransferOpen] = useState(false);
-  const [transferSuggested, setTransferSuggested] = useState(false);
+  const [transferDialog, setTransferDialog] = useState<{ customerId: string | null; lineItemAlreadySaved?: boolean } | null>(null);
   const [ownershipOverrideOpen, setOwnershipOverrideOpen] = useState(false);
   const [ownershipOverrideReason, setOwnershipOverrideReason] = useState('');
   const [ownershipOverridePending, setOwnershipOverridePending] = useState(false);
@@ -450,7 +450,8 @@ export default function OrderDetail() {
   });
   const [draftLineItemTotalsCents, setDraftLineItemTotalsCents] = useState<Record<string, number>>({});
   const [lineItemsEditorResetKey, setLineItemsEditorResetKey] = useState(0);
-  let order = orderRaw as OrderDetailOrder | undefined;
+  const persistedOrder = orderRaw as OrderDetailOrder | undefined;
+  let order = persistedOrder;
   if (order && Object.keys(pendingOrderPatch).length > 0) {
     order = {
       ...order,
@@ -1536,15 +1537,15 @@ export default function OrderDetail() {
     return cleaned.length ? cleaned.join(", ") : null;
   };
 
+  const savedJobLabel = persistedOrder?.label ?? "";
+  const savedPoNumber = persistedOrder?.poNumber ?? "";
   useEffect(() => {
-    const persistedOrder = orderRaw as OrderDetailOrder | undefined;
-    setJobLabelDraft(persistedOrder?.label ?? "");
-  }, [orderRaw]);
+    setJobLabelDraft(savedJobLabel);
+  }, [orderId, savedJobLabel]);
 
   useEffect(() => {
-    const persistedOrder = orderRaw as OrderDetailOrder | undefined;
-    setPoNumberDraft(persistedOrder?.poNumber ?? "");
-  }, [orderRaw]);
+    setPoNumberDraft(savedPoNumber);
+  }, [orderId, savedPoNumber]);
 
   useEffect(() => {
     setFlags(parseFlagsFromLabel(listNoteQuery.data?.listLabel ?? null));
@@ -1627,7 +1628,7 @@ export default function OrderDetail() {
   // the pure `orchestrateOrderSave` helper; the step closures below perform the
   // actual mutations.
   const handleSaveOrder = async (routeEligible = false) => {
-    if (!orderId || !order || savingOrderRef.current || savingShippingRef.current || updateOrder.isPending) return;
+    if (!orderId || !order || transferDialog || savingOrderRef.current || savingShippingRef.current || updateOrder.isPending) return;
     if (!order.customerId && !order.contactId) {
       toast({ title: "Select a customer or contact for this order.", variant: "destructive" });
       return;
@@ -1636,7 +1637,6 @@ export default function OrderDetail() {
     setIsSavingOrder(true);
     try {
       logOrderDirtyAudit("before-save");
-      const persistedOrder = orderRaw as OrderDetailOrder | undefined;
       const nextPatch: Record<string, any> = { ...pendingOrderPatch };
       const normalizedLabel = normalizeNullableString(jobLabelDraft);
       const normalizedPoNumber = normalizeNullableString(poNumberDraft);
@@ -1651,7 +1651,23 @@ export default function OrderDetail() {
       if (intendedShipTo) Object.assign(nextPatch, intendedShipTo);
       const hasOrderLevelChanges = Object.keys(nextPatch).length > 0;
 
+      const proposedCustomerId = changedOrderCustomerId(persistedOrder?.customerId, nextPatch.customerId);
       const result = await orchestrateOrderSave({
+        checkCustomerChange: proposedCustomerId ? async () => {
+          try {
+            const response = await apiFetch(`/api/orders/${encodeURIComponent(orderId)}/customer-transfer/requirement`, {
+              method: "POST", headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ customerId: proposedCustomerId }),
+            });
+            const body = await response.json() as { data?: OrderCustomerChangeRequirement; message?: string };
+            if (!response.ok || !body.data) return { ok: false, error: body.message || "Could not check this Customer change." };
+            return body.data.reviewRequired
+              ? { ok: false, customerReviewRequired: true, error: body.data.reason }
+              : { ok: true };
+          } catch {
+            return { ok: false, error: "Could not check this Customer change. Try saving again." };
+          }
+        } : undefined,
         hasDirtyLineItem,
         saveDirtyLineItem: async () => {
           const api = orderLineItemsApiRef.current;
@@ -1690,14 +1706,29 @@ export default function OrderDetail() {
             await queryClient.refetchQueries({ queryKey: ["invoices"], type: "active" });
             return { ok: true };
           } catch (error: any) {
+            if (proposedCustomerId && error?.code === "ORDER_INVOICE_CUSTOMER_REVIEW_REQUIRED") {
+              return { ok: false, customerReviewRequired: true, error: error.message };
+            }
             setOwnershipOverrideContext(error?.details?.billingOwnershipOverride ?? null);
-            if (error?.code === "ORDER_INVOICE_CUSTOMER_REVIEW_REQUIRED") setTransferSuggested(true);
             return { ok: false, error: error?.message || "Failed to save order" };
           }
         },
       });
 
       if (!result.ok) {
+        if (result.customerReviewRequired && proposedCustomerId) {
+          if (isAdminOrOwner) {
+            setOwnershipOverrideContext(null);
+            setTransferDialog({ customerId: proposedCustomerId, lineItemAlreadySaved: result.failedStep === "order" && hasDirtyLineItem });
+          } else {
+            toast({ title: "Customer change requires review", description: "Ask an organization Admin or Owner to review the Customer change. " + (result.error ?? ""), variant: "destructive" });
+          }
+          return;
+        }
+        if (result.failedStep === "preflight") {
+          toast({ title: "Customer change could not be checked", description: result.error, variant: "destructive" });
+          return;
+        }
         // A line-item mutation can have committed before a later header PATCH
         // is rejected.  Drop transient total previews and reload the Order so
         // the Lines and Totals panels always describe the same authoritative
@@ -2460,20 +2491,23 @@ export default function OrderDetail() {
         <OrderCreditHoldBanner orderId={order.id} hold={order.creditHold} canOverride={isAdminOrOwner} />
         <BillingOwnershipReviewPanel hold={billingOwnershipReview.data?.hold} canResolve={isAdminOrOwner} />
         {isAdminOrOwner && <div className="mb-3 flex flex-wrap items-center gap-2">
-          <Button type="button" variant="outline" size="sm" onClick={() => setTransferOpen(true)}
-            disabled={isSavingOrder || updateOrder.isPending || hasDirtyLineItem ||
-              Object.keys(pendingOrderPatch).some(key => key !== "customerId" && key !== "contactId")}>
+          <Button type="button" variant="outline" size="sm"
+            onClick={() => setTransferDialog({ customerId: pendingOrderPatch.customerId ?? null })}
+            disabled={isSavingOrder || updateOrder.isPending || Boolean(transferDialog)}>
             Transfer Order to Another Customer
           </Button>
-          {transferSuggested && <p className="text-sm text-muted-foreground">Review the Customer change with its linked Invoices and records.</p>}
         </div>}
-        {transferOpen && <OrderCustomerTransferDialog orderId={order.id} currentCustomer={orderRaw?.customer?.companyName || "Contact-only Order"}
-          initialCustomerId={pendingOrderPatch.customerId ?? null} onClose={() => setTransferOpen(false)}
+        {transferDialog && <OrderCustomerTransferDialog key={order.id} orderId={order.id}
+          currentCustomer={orderRaw?.customer?.companyName || "Contact-only Order"}
+          initialCustomerId={transferDialog.customerId}
+          hasOtherOrderEdits={hasDirtyLineItem || Object.keys(withoutOrderOwnershipDraft(pendingOrderPatch)).length > 0 ||
+            jobLabelDraft !== savedJobLabel || poNumberDraft !== savedPoNumber}
+          lineItemAlreadySaved={transferDialog.lineItemAlreadySaved}
+          onClose={() => setTransferDialog(null)}
           onTransferred={() => {
-            setPendingOrderPatch({});
+            setPendingOrderPatch(withoutOrderOwnershipDraft);
             setOwnerDisplayDraft({});
             setOwnershipOverrideContext(null);
-            setTransferSuggested(false);
           }} />}
         {ownershipOverrideContext && isAdminOrOwner && !billingOwnershipReview.data?.hold && (
           <div className="my-3 rounded-md border p-3 space-y-2 text-sm">
