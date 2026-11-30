@@ -61,6 +61,7 @@ import { orderIntakeService } from "./orderIntakeService";
 import { createOrderPreparationTools } from "./orderPreparationTools";
 import { crmManagementService } from "./crmManagementService";
 import { productionOperationsService } from "./productionOperationsService";
+import { productionIntakeBinding } from "./productionIntakeBinding";
 import { fulfillmentOperationsService } from "./fulfillmentOperationsService";
 import { billingInvoiceOperationsService } from "./billingInvoiceOperationsService";
 import { paymentOperationsService } from "./paymentOperationsService";
@@ -1280,6 +1281,7 @@ export class AssistantService {
     const productionCompletionTools = !staffRoleDiscussion && request.context.entityType === "order" && hasPermission(actor, "assistant.production.update_job_status") && hasPermission(actor, "assistant.internal_staff") ? [createProductionCompletionTool()] : [];
     const forEntity = (entityType: string, tools: AssistantOperatorSemanticTool[]) => tools.map(tool => ({ ...tool, entityType }));
     const applicationOperations = createApplicationOperationTools([
+      ...(!staffRoleDiscussion && hasPermission(actor, "assistant.production.intake_line_items") && hasPermission(actor, "assistant.internal_staff") ? [productionIntakeBinding()] : []),
       ...productionCompletionTools,
       ...physicalReadinessTools,
       ...forEntity("product", [...existingProductEditTools, ...productCloneTools]), ...forEntity("order", prepareFulfillmentPickupTools),

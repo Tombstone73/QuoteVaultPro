@@ -27,7 +27,7 @@ export function createApplicationOperationTools(adapters: readonly AssistantOper
         const tool = operations.get(args.operation);
         if (!tool || !available(tool, context) || (args.entityType && args.entityType !== (tool.action?.entityType ?? tool.entityType))) return { status: "rejected", warning: "That operation is unavailable in the current context." };
         const a = tool.action;
-        return { status: "succeeded", result: { status: "succeeded", data: { name: a?.operation ?? tool.name, description: tool.description, inputSchema: a ? readInputJsonSchema(a.input) : tool.inputSchema, confirmation: "GO after review", ...(a && { classification: "protected_change", nativeService: a.nativeService, requiredPermissions: a.requiredPermissions, entityType: a.entityType, sideEffects: a.sideEffects, overrides: a.overrides, validation: a.validation, previewSchema: readInputJsonSchema(a.preview), resultSchema: readInputJsonSchema(a.result) }) } } };
+        return { status: "succeeded", result: { status: "succeeded", data: { name: a?.operation ?? tool.name, description: tool.description, inputSchema: a ? readInputJsonSchema(a.input) : tool.inputSchema, confirmation: a?.inspectionOnly ? "unavailable" : "GO after review", ...(a && { classification: a.inspectionOnly ? "inspection_only" : "protected_change", nativeService: a.nativeService, requiredPermissions: a.requiredPermissions, entityType: a.entityType, sideEffects: a.sideEffects, overrides: a.overrides, validation: a.validation, previewSchema: readInputJsonSchema(a.preview), resultSchema: readInputJsonSchema(a.result) }) } } };
       }
       const query = typeof args.query === "string" ? args.query.trim().toLowerCase() : "";
       const matches = adapters.filter(tool => available(tool, context) && (!args.entityType || args.entityType === (tool.action?.entityType ?? tool.entityType)) && query.split(/\s+/).every(term => `${tool.action?.operation ?? tool.name} ${tool.description}`.toLowerCase().includes(term)));
@@ -37,7 +37,7 @@ export function createApplicationOperationTools(adapters: readonly AssistantOper
         .map((capability) => ({ operation: capability.sourceId, classification: "application_operation_missing_assistant_adapter",
           description: capability.purpose, permissionRequired: capability.requiredGrant }));
       return { status: "succeeded", result: { status: "succeeded", data: { operations: matches.map((adapter) => ({
-        name: adapter.action?.operation ?? adapter.name, description: adapter.description, confirmation: "GO after review",
+        name: adapter.action?.operation ?? adapter.name, description: adapter.description, confirmation: adapter.action?.inspectionOnly ? "unavailable" : "GO after review",
       })), adapterGaps, notice: "The server checks current permissions, target identity, and canonical validation again when preparing and executing a change. An adapter gap means the staff application has an operation that this assistant cannot prepare yet; an absent entry alone does not prove the application lacks an operation." } } };
     },
   };

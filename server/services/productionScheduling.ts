@@ -1,15 +1,18 @@
 import { db } from "../db";
-import { orderLineItems, products, orders } from "@shared/schema";
+import { orderLineItems, products, orders, productionJobs } from "@shared/schema";
 import { eq, and, inArray } from "drizzle-orm";
+import { createHash } from "node:crypto";
+import { z } from "zod";
 import { routeLineItemToProduction } from "./productionRoutingService";
 import { resolveInitialProductionRoute } from "./productionRoutingResolver";
-import { isCanceledOrder } from "@shared/operationalState";
+import { isCanceledOrder, isTerminalProductionStatus } from "@shared/operationalState";
 import { syncParentOrderForOperationalChildren } from "./orderWorkflowSyncService";
 import { resolveLineItemProofReleaseGate } from "./proofGateService";
 import { transitionLineItemWorkflowState } from "./lineItemWorkflowService";
 import { isUnprintedCoroplastOrderSnapshot } from "@shared/blankCoroplast";
+import { getOrderCreditHold, isPhysicalProductionDestination } from "./orderCreditHoldService";
 
-type SchedulingCandidateLineItem = {
+export type SchedulingCandidateLineItem = {
   lineItemId: string;
   productId: string;
   productTypeId: string | null;
@@ -70,6 +73,160 @@ const WORKFLOW_STATES_REQUIRING_APPROVED_PROOF = new Set(["ready_for_production"
 
 export function isProductionEligibleBundleLineItem(item: Pick<SchedulingCandidateLineItem, "lineItemRole" | "requiresProductionJob" | "workflowIntent" | "productionBypassed">): boolean {
   return item.productionBypassed !== true && item.lineItemRole !== "parent" && item.requiresProductionJob === true && item.workflowIntent !== "service_fee";
+}
+
+function completedOutsideIntake(line: SchedulingCandidateLineItem): boolean {
+  return line.workflowState === "completed" && Number(line.standaloneProductionCompletedQuantity ?? 0) > 0;
+}
+
+/** One decision path for inspection and scheduling. This is a route candidate,
+ * NOT a read-only implementation of the workflow/ownership mutation service. */
+export async function resolveProductionSchedulingCandidate(
+  organizationId: string,
+  item: SchedulingCandidateLineItem,
+  resolveRoute: typeof resolveInitialProductionRoute = resolveInitialProductionRoute,
+) {
+  const route = await resolveRoute({
+    organizationId,
+    productTypeId: item.productTypeId,
+    lineItemRequiresDesignSnapshot: typeof item.lineItemRequiresDesignSnapshot === "boolean" ? item.lineItemRequiresDesignSnapshot : undefined,
+    lineItemRequiresPrepressSnapshot: typeof item.lineItemRequiresPrepressSnapshot === "boolean" ? item.lineItemRequiresPrepressSnapshot : undefined,
+    lineItemIsUnprintedCoroplast: isUnprintedCoroplastOrderSnapshot(item.pbv2SnapshotJson),
+  });
+  const initialWorkflowState = route.stationKey === "design" || route.stepKey === "design"
+    ? "needs_design" as const
+    : route.stationKey === "prepress" || route.stepKey === "prepress"
+      ? "ready_for_prepress" as const : "ready_for_production" as const;
+  const proofFirst = item.lineItemRequiresProofApprovalSnapshot === true && !item.approvedProofVersionId && initialWorkflowState !== "needs_design";
+  return { route, initialWorkflowState, proofFirst,
+    targetWorkflowState: proofFirst ? "awaiting_proof_approval" as const : initialWorkflowState };
+}
+
+const inspectionId = z.string().trim().min(1).max(128);
+export const reviewedProductionIntakeInputSchema = z.object({
+  organizationId: inspectionId,
+  actorUserId: inspectionId,
+  orderId: inspectionId,
+  lineItemIds: z.array(inspectionId).min(1).max(25).refine(ids => new Set(ids).size === ids.length, "Select unique explicit line items."),
+}).strict();
+export type ReviewedProductionIntakeInput = z.infer<typeof reviewedProductionIntakeInputSchema>;
+
+const inspectionRouteSchema = z.object({ stationKey: z.string().min(1), stepKey: z.string().min(1), reason: z.string().min(1) }).strict();
+const inspectionLineSchema = z.object({
+  lineItemId: inspectionId,
+  currentStatus: z.string().nullable(),
+  currentWorkflowState: z.string().nullable(),
+  productionEligible: z.boolean().nullable(),
+  activeOwnerJobIds: z.array(inspectionId),
+  historicalJobCount: z.number().int().nonnegative(),
+  initialRoute: inspectionRouteSchema.nullable(),
+  targetWorkflowState: z.enum(["needs_design", "ready_for_prepress", "ready_for_production", "awaiting_proof_approval"]).nullable(),
+  routingMode: z.enum(["initial_route", "proof_workflow"]).nullable(),
+  proofRelease: z.object({ allowed: z.boolean(), approved: z.boolean(), bypassed: z.boolean(), earlyReleaseId: inspectionId.nullable() }).strict().nullable(),
+  credit: z.object({ held: z.boolean(), overrideApplied: z.boolean() }).strict().nullable(),
+  blockers: z.array(z.string()),
+  // There is no native read-only workflow planner. Never promote a candidate
+  // route to a claimed applied destination, owner, or certified effect.
+  expectedEffects: z.null(),
+}).strict();
+export const reviewedProductionIntakePreviewSchema = z.object({
+  version: z.literal("v1"),
+  status: z.literal("inspection_only"),
+  readOnly: z.literal(true),
+  executionAvailable: z.literal(false),
+  input: reviewedProductionIntakeInputSchema,
+  fingerprint: z.string().regex(/^[a-f0-9]{64}$/),
+  lines: z.array(inspectionLineSchema).min(1).max(25),
+  limitations: z.array(z.string()).min(1),
+}).strict();
+export type ReviewedProductionIntakePreview = z.infer<typeof reviewedProductionIntakePreviewSchema>;
+
+/** Inspection only: no proposal/session, workflow locks, station repair, job,
+ * event or status-pill writes. The initial resolver currently reads through
+ * its own db connection, so even a repeatable-read inspection is NOT an exact
+ * executable review. Keep reviewed GO closed until the native workflow and
+ * routing authorities can certify effects in the same transaction. */
+export async function previewReviewedProductionIntake(raw: ReviewedProductionIntakeInput): Promise<ReviewedProductionIntakePreview> {
+  const input = reviewedProductionIntakeInputSchema.parse(raw);
+  return db.transaction(async tx => {
+    const [order] = await tx.select({ id: orders.id, state: orders.state, status: orders.status, canceledAt: orders.canceledAt, updatedAt: orders.updatedAt })
+      .from(orders).where(and(eq(orders.organizationId, input.organizationId), eq(orders.id, input.orderId))).limit(1);
+    if (!order) throw Object.assign(new Error("Order not found"), { statusCode: 404, code: "ORDER_NOT_FOUND" });
+    const records = await tx.select({
+      lineItemId: orderLineItems.id, productId: orderLineItems.productId, productTypeId: products.productTypeId,
+      materialId: orderLineItems.materialId, status: orderLineItems.status, workflowState: orderLineItems.workflowState,
+      lineItemRequiresDesignSnapshot: orderLineItems.requiresDesign,
+      lineItemRequiresProofApprovalSnapshot: orderLineItems.requiresProofApproval,
+      lineItemRequiresPrepressSnapshot: orderLineItems.requiresPrepress,
+      approvedProofVersionId: orderLineItems.approvedProofVersionId,
+      requiresProductionJob: products.requiresProductionJob, workflowIntent: products.workflowIntent,
+      lineItemRole: orderLineItems.lineItemRole, productionBypassed: orderLineItems.productionBypassed,
+      pbv2SnapshotJson: orderLineItems.pbv2SnapshotJson, updatedAt: orderLineItems.updatedAt,
+      standaloneProductionCompletedQuantity: orderLineItems.standaloneProductionCompletedQuantity,
+    }).from(orderLineItems).innerJoin(products, and(eq(orderLineItems.productId, products.id), eq(products.organizationId, input.organizationId)))
+      .where(and(eq(orderLineItems.orderId, input.orderId), inArray(orderLineItems.id, input.lineItemIds)));
+    const verifiedLineIds = records.map(row => row.lineItemId);
+    const jobs = verifiedLineIds.length ? await tx.select({ id: productionJobs.id, lineItemId: productionJobs.lineItemId, orderId: productionJobs.orderId,
+      status: productionJobs.status, stationKey: productionJobs.stationKey, stepKey: productionJobs.stepKey, updatedAt: productionJobs.updatedAt })
+      .from(productionJobs).where(and(eq(productionJobs.organizationId, input.organizationId), eq(productionJobs.orderId, input.orderId),
+        inArray(productionJobs.lineItemId, verifiedLineIds))) : [];
+    const lines: Array<z.infer<typeof inspectionLineSchema>> = [];
+    const authority: unknown[] = [];
+    for (const lineItemId of input.lineItemIds) {
+      const item = records.find(row => row.lineItemId === lineItemId);
+      const history = jobs.filter(job => job.lineItemId === lineItemId);
+      const activeOwnerJobIds = history.filter(job => !isTerminalProductionStatus(job.status)).map(job => job.id).sort();
+      const line: z.infer<typeof inspectionLineSchema> = {
+        lineItemId, currentStatus: item?.status ?? null, currentWorkflowState: item?.workflowState ?? null,
+        productionEligible: item ? isProductionEligibleBundleLineItem(item as SchedulingCandidateLineItem) : null,
+        activeOwnerJobIds, historicalJobCount: history.length - activeOwnerJobIds.length,
+        initialRoute: null, targetWorkflowState: null, routingMode: null, proofRelease: null, credit: null,
+        blockers: [], expectedEffects: null,
+      };
+      if (!item) line.blockers.push("LINE_ITEM_UNAVAILABLE_IN_ORDER");
+      if (isCanceledOrder(order)) line.blockers.push("ORDER_CANCELLED");
+      if (item && !line.productionEligible) line.blockers.push("LINE_ITEM_NON_PRODUCTION_OR_BYPASSED");
+      if (item && completedOutsideIntake(item as SchedulingCandidateLineItem)) line.blockers.push("LINE_ITEM_COMPLETED_OUTSIDE_INTAKE");
+      if (item && line.productionEligible && !isCanceledOrder(order) && !completedOutsideIntake(item as SchedulingCandidateLineItem)) {
+        try {
+          const candidate = await resolveProductionSchedulingCandidate(input.organizationId, item as SchedulingCandidateLineItem);
+          line.initialRoute = candidate.route;
+          line.targetWorkflowState = candidate.targetWorkflowState;
+          line.routingMode = candidate.proofFirst ? "proof_workflow" : "initial_route";
+          // This is the existing release authority, not an invented approved-ID
+          // rule. Preparation intake is permitted while physical release waits.
+          const proof = await resolveLineItemProofReleaseGate(tx, { organizationId: input.organizationId, lineItemId });
+          line.proofRelease = { allowed: proof.allowed, approved: proof.approved, bypassed: proof.bypassed, earlyReleaseId: proof.earlyRelease?.id ?? null };
+          authority.push({ lineItemId, proof });
+          if (!candidate.proofFirst && isPhysicalProductionDestination(candidate.route)) {
+            if (!proof.allowed) line.blockers.push("PROOF_APPROVAL_REQUIRED");
+            const { creditHold } = await getOrderCreditHold(tx, input);
+            line.credit = { held: creditHold.held, overrideApplied: creditHold.overrideApplied };
+            authority.push({ lineItemId, creditHold });
+            if (creditHold.held) line.blockers.push("PRODUCTION_CREDIT_HOLD");
+          }
+        } catch {
+          // Do not expose database diagnostics or manufacture a fallback route.
+          line.blockers.push("NATIVE_ROUTING_OR_GATE_INSPECTION_UNAVAILABLE");
+        }
+      }
+      line.blockers.push("NATIVE_WORKFLOW_EFFECTS_NOT_VERIFIED");
+      lines.push(line);
+    }
+    return reviewedProductionIntakePreviewSchema.parse({
+      version: "v1", status: "inspection_only", readOnly: true, executionAvailable: false, input, lines,
+      fingerprint: createHash("sha256").update(JSON.stringify({ input, order,
+        records: records.slice().sort((a, b) => a.lineItemId.localeCompare(b.lineItemId)),
+        jobs: jobs.slice().sort((a, b) => a.id.localeCompare(b.id)), authority, lines })).digest("hex"),
+      limitations: [
+        "Routing candidates are diagnostic only, not certified workflow transitions or job effects. Reviewed intake execution is unavailable.",
+        "Native workflow/ownership validation has no read-only effect planner; the initial routing resolver is not transaction-bound.",
+        "Active and historical jobs are evidence only. Native owner reuse and applied destinations are unknown, not prohibited by this inspection.",
+        "Artwork completion requirements remain owned by native Design/Prepress operations. No artwork approval or completion is inferred here.",
+        "Ordinary scheduling may partially commit and has a separate fail-soft status-pill/notification hook; neither is certified by this inspection.",
+      ],
+    });
+  }, { isolationLevel: "repeatable read", accessMode: "read only" });
 }
 
 function logProofSchedulingBlock(args: {
@@ -240,9 +397,6 @@ export async function scheduleOrderLineItemsForProduction(args: {
   };
 
   const loadLineItems = loadLineItemsForSchedulingFn ?? defaultLoadLineItemsForScheduling;
-  const completedOutsideIntake = (line: SchedulingCandidateLineItem) => line.workflowState === "completed"
-    && Number(line.standaloneProductionCompletedQuantity ?? 0) > 0;
-
   async function completedWhileScheduling(tx: Pick<typeof db, "select">, lineItemId: string) {
     // Read the selected line under the same lock as Fulfillment and workflow
     // completion before ordinary scheduling can create an owner or write state.
@@ -325,31 +479,11 @@ export async function scheduleOrderLineItemsForProduction(args: {
       const currentWorkflowState = String(item.workflowState || "").trim().toLowerCase();
 
       step = "resolve_initial_route";
-      const route = await resolveRoute({
-        organizationId,
-        productTypeId: item.productTypeId,
-        lineItemRequiresDesignSnapshot:
-          typeof item.lineItemRequiresDesignSnapshot === "boolean"
-            ? item.lineItemRequiresDesignSnapshot
-            : undefined,
-        lineItemRequiresPrepressSnapshot:
-          typeof item.lineItemRequiresPrepressSnapshot === "boolean"
-            ? item.lineItemRequiresPrepressSnapshot
-            : undefined,
-        lineItemIsUnprintedCoroplast: isUnprintedCoroplastOrderSnapshot(item.pbv2SnapshotJson),
-      });
-
-      const targetWorkflowState =
-        route.stationKey === "design" || route.stepKey === "design"
-          ? "needs_design"
-          : route.stationKey === "prepress" || route.stepKey === "prepress"
-            ? "ready_for_prepress"
-            : "ready_for_production";
-
-      const proofRequiredWithoutApproval = item.lineItemRequiresProofApprovalSnapshot === true && !item.approvedProofVersionId;
+      const candidate = await resolveProductionSchedulingCandidate(organizationId, item, resolveRoute);
+      const { route, initialWorkflowState: targetWorkflowState } = candidate;
       // Design remains the first gate. Otherwise a required proof is itself the
       // first production stage, rather than a reason to reject production intake.
-      if (proofRequiredWithoutApproval && targetWorkflowState !== "needs_design") {
+      if (candidate.proofFirst) {
         const scheduledItem = await txRunner.transaction(async (tx) => {
           if (await completedWhileScheduling(tx, item.lineItemId)) return null;
           step = "route_line_item_to_proofing";

@@ -8,10 +8,8 @@ import {
   type AssistantProductionIntakeSessionRow,
 } from "@shared/schema";
 import { db } from "../../db";
-import { appendEvent } from "../../productionHelpers";
-import { isProductionEligibleBundleLineItem } from "../productionScheduling";
-import { loadProductionLineItemStatusRulesForOrganization } from "../../routes/production.shared";
 import { canonicalProductionOperations } from "../canonicalProductionOperations";
+import { reviewedProductionIntakeInputSchema, type ReviewedProductionIntakeInput } from "../productionScheduling";
 
 export const productionOperationCommandNames = [
   "production.intake_line_items",
@@ -21,6 +19,7 @@ export const productionOperationCommandNames = [
 ] as const;
 export type ProductionOperationCommandName =
   (typeof productionOperationCommandNames)[number];
+export const productionIntakeRequestSchema = reviewedProductionIntakeInputSchema.pick({ orderId: true, lineItemIds: true });
 type Intake = {
   command: ProductionOperationCommandName;
   lineItemIds?: string[];
@@ -43,6 +42,21 @@ export class ProductionOperationError extends Error {
  * scheduler/workflow/event services and never lets chat input select a station,
  * step, routing destination, or arbitrary status. */
 export class ProductionOperationsService {
+  // The native inspector cannot certify effects. Its fingerprint is diagnostic,
+  // not a proposal fingerprint; never mint a session or GO control from it.
+  async prepareIntake(input: Omit<ReviewedProductionIntakeInput, "actorUserId"> & { userId: string; conversationId: string }) {
+    const { userId, conversationId: _conversationId, ...request } = input;
+    return canonicalProductionOperations.previewIntakeLineItems({ ...request, actorUserId: userId });
+  }
+  private assertBinding(session: AssistantProductionIntakeSessionRow, input: {
+    organizationId: string; actorUserId: string; commandName: ProductionOperationCommandName;
+  }, fingerprint: string) {
+    if (session.organizationId !== input.organizationId || session.userId !== input.actorUserId ||
+        session.commandName !== input.commandName || session.intakeJson.command !== input.commandName ||
+        !fingerprint || session.proposalFingerprint !== fingerprint) {
+      throw new ProductionOperationError("PRODUCTION_PROPOSAL_MISMATCH", "This production proposal does not match this actor or command.");
+    }
+  }
   async respond(input: {
     organizationId: string;
     userId: string;
@@ -93,6 +107,7 @@ export class ProductionOperationsService {
       };
     if (!intake) return { handled: false, response: "", cards: [] };
     try {
+      if (intake.command === "production.intake_line_items") throw legacyIntakeError();
       const proposal = await this.createProposal({ ...input, intake });
       return {
         handled: true,
@@ -196,10 +211,8 @@ export class ProductionOperationsService {
     const links: { label: string; href: string }[] = [];
     let fingerprintSource: unknown;
     let summary = "";
-    if (
-      intake.command === "production.intake_line_items" ||
-      intake.command === "production.send_to_prepress"
-    ) {
+    if (intake.command === "production.intake_line_items") throw legacyIntakeError();
+    if (intake.command === "production.send_to_prepress") {
       const lineItemIds = Array.from(new Set(intake.lineItemIds ?? []));
       if (!lineItemIds.length || lineItemIds.length > 25)
         throw new ProductionOperationError(
@@ -230,21 +243,6 @@ export class ProductionOperationsService {
           "One or more selected line items are unavailable.",
         );
       if (
-        intake.command === "production.intake_line_items" &&
-        rows.some(
-          (row) =>
-            row.productionBypassed ||
-            row.lineItemRole === "parent" ||
-            ["cancelled", "canceled", "done"].includes(
-              String(row.status).toLowerCase(),
-            ),
-        )
-      )
-        throw new ProductionOperationError(
-          "LINE_ITEM_INELIGIBLE",
-          "All selected line items must be production-eligible and non-terminal.",
-        );
-      if (
         intake.command === "production.send_to_prepress" &&
         (!intake.note || intake.note.length > 1000 || rows.length !== 1)
       )
@@ -258,10 +256,7 @@ export class ProductionOperationsService {
         ),
       );
       fingerprintSource = rows;
-      summary =
-        intake.command === "production.intake_line_items"
-          ? `Route ${rows.length} selected line item(s) through canonical production intake.`
-          : "Return the selected line item to Prepress with the supplied internal edit-request note.";
+      summary = "Return the selected line item to Prepress with the supplied internal edit-request note.";
     } else {
       if (!intake.jobId)
         throw new ProductionOperationError(
@@ -333,6 +328,8 @@ export class ProductionOperationsService {
   }
   async revalidateProposal(input: {
     organizationId: string;
+    actorUserId: string;
+    commandName: ProductionOperationCommandName;
     productionIntakeSessionId: string;
     expectedProposalFingerprint: string;
   }) {
@@ -340,6 +337,7 @@ export class ProductionOperationsService {
       input.organizationId,
       input.productionIntakeSessionId,
     );
+    this.assertBinding(session, input, input.expectedProposalFingerprint);
     if (session.status !== "preview_ready")
       return {
         valid: false as const,
@@ -359,6 +357,7 @@ export class ProductionOperationsService {
   async executeConfirmed(input: {
     organizationId: string;
     actorUserId: string;
+    commandName: ProductionOperationCommandName;
     productionIntakeSessionId: string;
     proposalFingerprint: string;
   }) {
@@ -366,54 +365,17 @@ export class ProductionOperationsService {
       input.organizationId,
       input.productionIntakeSessionId,
     );
-    if (session.userId !== input.actorUserId)
-      throw new ProductionOperationError(
-        "SESSION_FORBIDDEN",
-        "Only the user who created the proposal can confirm it.",
-      );
+    this.assertBinding(session, input, input.proposalFingerprint);
     const intake = session.intakeJson as Intake;
+    if (intake.command === "production.intake_line_items") throw legacyIntakeError();
     if (session.status === "created") return { sourceLinks: [] };
     const validation = await this.revalidateProposal({
-      organizationId: input.organizationId,
+      ...input,
       productionIntakeSessionId: session.id,
       expectedProposalFingerprint: input.proposalFingerprint,
     });
     if (!validation.valid)
       throw new ProductionOperationError(validation.code, validation.summary);
-    if (intake.command === "production.intake_line_items") {
-      const lineItemIds = intake.lineItemIds!;
-      const rows = await db
-        .select({ orderId: orderLineItems.orderId })
-        .from(orderLineItems)
-        .where(inArray(orderLineItems.id, lineItemIds));
-      const orderIds = Array.from(new Set(rows.map((row) => row.orderId)));
-      if (orderIds.length !== 1)
-        throw new ProductionOperationError(
-          "MULTI_ORDER_INTAKE_FORBIDDEN",
-          "Selected line items must belong to one order.",
-        );
-      const result = await canonicalProductionOperations.intakeLineItems({
-        organizationId: input.organizationId,
-        orderId: orderIds[0],
-        lineItemIds,
-        actorUserId: input.actorUserId,
-        loadRoutingRules: loadProductionLineItemStatusRulesForOrganization,
-        appendEvent,
-      });
-      if (result.data.failed.length || result.data.skippedNonProductionCount)
-        throw new ProductionOperationError(
-          "INTAKE_INCOMPLETE",
-          "One or more line items could not be routed safely.",
-        );
-      await db
-        .update(assistantProductionIntakeSessions)
-        .set({ status: "created", updatedAt: new Date() })
-        .where(eq(assistantProductionIntakeSessions.id, session.id));
-      return {
-        sourceLinks: validation.proposal.sourceLinks,
-        summary: result.message,
-      };
-    }
     if (intake.command === "production.send_to_prepress") {
       const lineItemId = intake.lineItemIds![0];
       await canonicalProductionOperations.returnLineItemToPrepress({
@@ -447,3 +409,6 @@ export class ProductionOperationsService {
   }
 }
 export const productionOperationsService = new ProductionOperationsService();
+function legacyIntakeError() {
+  return new ProductionOperationError("NATIVE_INTAKE_REVIEW_REQUIRED", "This request has no reviewed native route. Open the order and review its selected lines before scheduling.");
+}

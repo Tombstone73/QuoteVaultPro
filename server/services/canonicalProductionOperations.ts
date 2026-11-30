@@ -9,7 +9,7 @@ import { appendEvent, getTimerStateForJob } from "../routes/production.shared";
 import { isTerminalProductionStatus } from "@shared/operationalState";
 import { assertParentOrderInProductionForJob } from "./orderProductionGate";
 import { canonicalPrepressOperations } from "./canonicalPrepressOperations";
-import { scheduleOrderLineItemsForProduction } from "./productionScheduling";
+import { previewReviewedProductionIntake, scheduleOrderLineItemsForProduction, type ReviewedProductionIntakeInput } from "./productionScheduling";
 import { resolveProductionCompletionLineItemState } from "./productionCompletionLineItemState";
 
 type ProductionTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
@@ -22,6 +22,11 @@ export class CanonicalProductionOperationError extends Error {
 
 /** Shared production operation family for UI and confirmed Assistant adapters. */
 export class CanonicalProductionOperations {
+  /** Inspection only; never an actionable review or authorization to intake. */
+  async previewIntakeLineItems(input: ReviewedProductionIntakeInput) {
+    return previewReviewedProductionIntake(input);
+  }
+
   async intakeLineItems(input: Parameters<typeof scheduleOrderLineItemsForProduction>[0]) {
     return scheduleOrderLineItemsForProduction(input);
   }

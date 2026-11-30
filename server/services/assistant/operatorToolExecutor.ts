@@ -15,6 +15,7 @@ export type AssistantOperatorSemanticTool = {
   entityType?: string;
   /** The same preparation binding supplies discovery and invocation; not another command registry. */
   action?: Readonly<{
+    inspectionOnly?: boolean;
     operation: string; nativeService: string; input: ZodTypeAny; preview: ZodTypeAny; result: ZodTypeAny;
     requiredPermissions: readonly string[]; entityType: "order"; sideEffects: readonly string[];
     overrides: string | null; validation: string; contextAvailable(context: AssistantOperatorTrustedContext): boolean;
