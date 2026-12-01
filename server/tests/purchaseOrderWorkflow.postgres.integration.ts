@@ -14,6 +14,8 @@ import { materialFamilyCreationService as families } from "../services/materialF
 import { materialFamilyAssignmentService } from "../services/materialFamilyAssignment.service";
 import { materialMutationService } from "../services/materialMutation.service";
 import { InventoryRepository } from "../storage/inventory.repo";
+import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
+import { tenantContext } from "../tenantContext";
 import type { PurchaseAllocation } from "@shared/purchaseOrderWorkflow";
 
 const url = safeTestDatabaseUrl({ TEST_DATABASE_URL: process.env.TEST_DATABASE_URL });
@@ -27,15 +29,16 @@ const foreignVendor = randomUUID();
 const alternateVendor = randomUUID();
 let orderId: string;
 const sendEmail = jest.fn<typeof emailService.sendEmail>().mockResolvedValue("gmail-accepted");
-function app(tenant = org, canWrite = true) {
+function app(tenant = org, canWrite = true, identity: "staff" | "anonymous" | "portal" = "staff") {
   const api = express();
   api.use(express.json());
   registerProcurementRoutes(api, {
-    isAuthenticated: (req: express.Request, _res: express.Response, next: express.NextFunction) => {
-      Object.assign(req, { user: { id: actor, firstName: "Synthetic Buyer" } });
+    isAuthenticated: (req: express.Request, res: express.Response, next: express.NextFunction) => {
+      if (identity === "anonymous") { res.sendStatus(401); return; }
+      Object.assign(req, { user: { id: actor, firstName: "Synthetic Buyer", accountType: identity === "portal" ? "PORTAL_CUSTOMER" : "STAFF" } });
       next();
     },
-    tenantContext: (req: express.Request, _res: express.Response, next: express.NextFunction) => {
+    tenantContext: identity === "portal" ? tenantContext : (req: express.Request, _res: express.Response, next: express.NextFunction) => {
       Object.assign(req, { organizationId: tenant });
       next();
     },
@@ -63,11 +66,12 @@ const endpoint = "/api/purchase-orders";
 const line = (description: string, quantityOrdered: string, unitCost: string) => ({ description, quantityOrdered, unitCost });
 const frames = line("36x36x60 Real Estate Frames", "60", "31.50");
 const freight = line("Delivery", "1", "30");
-const draft = (lineItems: Array<ReturnType<typeof line> & { materialId?: string; manualLandedAmount?: string }> = [frames, freight]) => ({
+const draft = (lineItems: Array<ReturnType<typeof line> & { materialId?: string; manualLandedAmount?: string; vendorSku?: string; notes?: string }> = [frames, freight]) => ({
   vendorId, relatedOrderId: orderId, issueDate: "2026-11-12", expectedDate: "2026-11-20",
   paymentTerms: "cod", paymentMethod: "check", paymentInstructions: "Collect check at delivery", lineItems,
 });
 async function create(input: ReturnType<typeof draft> & {
+  notes?: string;
   shippingTotal?: string;
   taxTotal?: string;
   otherCharges?: Array<{ description: string; amount: string; allocatable?: boolean }>;
@@ -222,6 +226,43 @@ test("duplicate submits and stale writes are rejected, invalid edits roll back a
   expect((await app().get(path)).body.data).toEqual(stable);
 });
 
+test("saved drafts download and open inline with their saved values and no issue or revision", async () => {
+  const po = await create({
+    ...draft([{ ...line("Saved roll stock", "3", "12.50"), vendorSku: "ROLL-QA", notes: "Use unopened stock" }]),
+    notes: "Hold for morning pickup", shippingTotal: "4", taxTotal: "2",
+  });
+  const path = endpoint + "/" + po.id;
+  const before = (await app().get(path)).body.data;
+  const emailCalls = sendEmail.mock.calls.length;
+  const inline = await app(org, false).get(path + "/pdf");
+  const download = await app(org, false).get(path + "/pdf?download=1");
+  expect(inline.status).toBe(200);
+  expect(download.status).toBe(200);
+  expect(inline.headers["content-type"]).toBe("application/pdf");
+  expect(inline.headers["cache-control"]).toBe("private, no-store");
+  expect(inline.headers["content-disposition"]).toBe('inline; filename="' + po.poNumber + '-draft.pdf"');
+  expect(download.headers["content-disposition"]).toBe('attachment; filename="' + po.poNumber + '-draft.pdf"');
+
+  const document = await getDocument({ data: Uint8Array.from(download.body), useSystemFonts: true }).promise;
+  try {
+    const { items } = await (await document.getPage(1)).getTextContent();
+    const text = items.map(item => "str" in item ? item.str : "").join(" ");
+    for (const value of [po.poNumber, "DRAFT", "Synthetic Vendor", "Saved roll stock", "ROLL-QA",
+      "3.00 purchase units x $12.5000", "Purchase order total $43.50", "Hold for morning pickup", "Use unopened stock"]) {
+      expect(text).toContain(value);
+    }
+    expect(text).not.toContain("Issued");
+  } finally {
+    await document.destroy();
+  }
+  expect(before).toMatchObject({ status: "draft", revision: null, revisions: [] });
+  expect((await app().get(path)).body.data).toEqual(before);
+  expect(sendEmail.mock.calls).toHaveLength(emailCalls);
+  expect((await app(otherOrg).get(path + "/pdf")).status).toBe(404);
+  expect((await app(org, false, "anonymous").get(path + "/pdf")).status).toBe(401);
+  expect((await app(org, false, "portal").get(path + "/pdf")).status).toBe(403);
+});
+
 test("issued revision preserves original snapshot and received quantities", async () => {
   const po = await create();
   const issued = await issue(po);
@@ -248,7 +289,17 @@ test("issued revision preserves original snapshot and received quantities", asyn
   const pdf1 = await app().get(path + "/revisions/1/pdf");
   expect(pdf0.status).toBe(200);
   expect(pdf0.body.equals(pdf1.body)).toBe(false);
+  const current = await app(org, false).get(path + "/pdf");
+  const download = await app(org, false).get(path + "/pdf?download=1");
+  expect(current.status).toBe(200);
+  expect(download.status).toBe(200);
+  expect(current.headers["content-disposition"]).toBe('inline; filename="' + po.poNumber + '-r1.pdf"');
+  expect(download.headers["content-disposition"]).toBe('attachment; filename="' + po.poNumber + '-r1.pdf"');
+  expect(current.body.equals(pdf1.body)).toBe(true);
+  expect(download.body.equals(pdf1.body)).toBe(true);
   expect((await app().get(path + "/revisions/0/pdf")).body.equals(pdf0.body)).toBe(true);
+  expect((await app().get(path)).body.data).toEqual(detail);
+  expect((await app(otherOrg).get(path + "/pdf?download=1")).status).toBe(404);
 });
 
 test("actual adjustments stay provisional until complete and retain both overage and credit history", async () => {

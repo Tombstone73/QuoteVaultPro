@@ -352,6 +352,20 @@ export function registerProcurementRoutes(
     }
   });
 
+  app.get('/api/purchase-orders/:id/pdf', isAuthenticated, tenantContext, async (req, res) => {
+    try {
+      const saved = await storage.getCurrentPurchaseOrderPdf(getRequestOrganizationId(req), req.params.id);
+      const disposition = req.query.download === '1' ? 'attachment' : 'inline';
+      res.set({
+        'Content-Type': 'application/pdf',
+        'Content-Disposition': disposition + '; filename="' + purchaseOrderPdfFilename(saved.poNumber, saved.revision) + '"',
+        'Cache-Control': 'private, no-store',
+      }).send(saved.pdfBytes);
+    } catch (error) {
+      purchaseOrderFailure(res, error);
+    }
+  });
+
   app.get('/api/purchase-orders/:id/revisions/:revision/pdf', isAuthenticated, tenantContext, async (req, res) => {
     try {
       const revision = z.string().regex(/^\d+$/).transform(Number).pipe(z.number().int().safe()).parse(req.params.revision);
