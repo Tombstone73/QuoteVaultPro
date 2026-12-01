@@ -39,6 +39,7 @@ export function ProductionStationSortHeader({
   children,
   className,
   align = "left",
+  accessory,
 }: {
   field: ProductionStationSortField;
   sort: ProductionStationSort | null;
@@ -46,6 +47,7 @@ export function ProductionStationSortHeader({
   children: ReactNode;
   className?: string;
   align?: "left" | "right";
+  accessory?: ReactNode;
 }) {
   const direction = sort?.field === field ? sort.direction : null;
   const Icon = direction === "asc" ? ArrowUp : direction === "desc" ? ArrowDown : ArrowUpDown;
@@ -59,6 +61,7 @@ export function ProductionStationSortHeader({
       >
         <span>{children}</span><Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
       </button>
+      {accessory}
     </TableHead>
   );
 }

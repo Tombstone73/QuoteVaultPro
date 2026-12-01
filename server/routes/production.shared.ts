@@ -547,6 +547,9 @@ export const appendEvent = async (args: {
     orderLineItemId,
     actorUserId,
     type: args.type,
+    // Timer writes are serialized on the job. PostgreSQL defaultNow() is
+    // transaction start time, which can precede a timer write we waited for.
+    ...(args.type === "timer_started" || args.type === "timer_stopped" ? { createdAt: sql`clock_timestamp()` } : {}),
     payload,
   });
 };

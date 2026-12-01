@@ -90,7 +90,7 @@ describe("productionBoard helpers", () => {
     expect(getProductionTabCounts(jobs, now)).toEqual({
       all: 4,
       queued: 1,
-      in_progress: 1,
+      in_progress: 2,
       paused: 1,
       done: 1,
     });
@@ -100,7 +100,7 @@ describe("productionBoard helpers", () => {
     expect(getProductionTabCountsWithRecentlyCompleted(jobs, 2, now)).toEqual({
       all: 4,
       queued: 1,
-      in_progress: 1,
+      in_progress: 2,
       paused: 1,
       done: 2,
     });

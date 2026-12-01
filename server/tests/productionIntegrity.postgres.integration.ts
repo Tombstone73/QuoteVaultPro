@@ -1,3 +1,4 @@
+import { getTimerStateForJob } from "../routes/production.shared";
 import { afterAll, beforeAll, expect, test } from '@jest/globals';
 import { randomUUID } from 'node:crypto';
 import { and, eq } from 'drizzle-orm';
@@ -5,6 +6,7 @@ import express from 'express';
 import request from 'supertest';
 import { db, pool } from '../db';
 import { organizations, users, customers, products, orders, orderLineItems, productionJobs, productionRuns, productionRunMembers, productionEvents, auditLogs, stations, productionStationSteps, prepressSessions, lineItemFiles } from '@shared/schema';
+import { canonicalProductionOperations } from '../services/canonicalProductionOperations';
 import { recordProductionRunOutcome, transitionProductionRun } from '../services/productionRunService';
 import { completeProductionJobWorkflow } from '../routes/productionJobs.routes';
 
@@ -146,4 +148,39 @@ test('legacy Prepress step ownership and Proofing cannot bypass canonical handof
 test('generic completion cannot act on another tenant job or change its history',async()=>{
   const f=await fixture();await expect(db.transaction(tx=>completeProductionJobWorkflow(tx,{organizationId:otherOrg,userId:actor,jobId:f.job.id,skipProduction:true}))).rejects.toMatchObject({statusCode:404});
   expect((await db.select().from(productionJobs).where(eq(productionJobs.id,f.job.id)))[0].status).toBe('in_progress');expect(await events(f)).toHaveLength(0);
+});
+
+test('ordinary roll jobs pause and resume with exactly one timer event per concurrent request', async () => {
+  const f = await fixture();
+  const action = { organizationId: org, jobId: f.job.id, actorUserId: actor };
+  await expect(canonicalProductionOperations.stopJobTimer(action)).rejects.toMatchObject({ code: 'PRODUCTION_ACTIVE_RUN' });
+  await expect(db.transaction(tx => completeProductionJobWorkflow(tx, {
+    organizationId: org, jobId: f.job.id, userId: actor, skipProduction: false,
+  }))).rejects.toMatchObject({ code: 'PRODUCTION_ACTIVE_RUN' });
+  await db.delete(productionRunMembers).where(eq(productionRunMembers.id, f.member.id));
+  await db.delete(productionRuns).where(eq(productionRuns.id, f.run.id));
+  await db.update(productionJobs).set({ status: 'queued', startedAt: null }).where(eq(productionJobs.id, f.job.id));
+  expect(await canonicalProductionOperations.startJob(action)).toMatchObject({ status: 'in_progress' });
+  await db.transaction(async tx => {
+    // Begin the resume transaction before the stop commits. Its timer event
+    // must still be newer than the stop once it can run.
+    await tx.select({ id: orders.id }).from(orders).where(eq(orders.id, f.order.id));
+    await new Promise(resolve => setTimeout(resolve, 15));
+    const paused = await Promise.all([canonicalProductionOperations.stopJobTimer(action), canonicalProductionOperations.stopJobTimer(action)]);
+    expect(paused.every(job => job.status === 'paused')).toBe(true);
+    expect(await canonicalProductionOperations.startJobInTransaction(tx, action)).toMatchObject({ status: 'in_progress' });
+  });
+  expect(await getTimerStateForJob(org, f.job.id)).toMatchObject({ isRunning: true });
+  expect((await db.select().from(orders).where(eq(orders.id, f.order.id)))[0]).toMatchObject({ productionCompletedAt: null, status: 'in_production' });
+  expect(await canonicalProductionOperations.startJob(action)).toMatchObject({ status: 'in_progress' });
+  const history = await db.select().from(productionEvents).where(eq(productionEvents.productionJobId, f.job.id));
+  expect(history.filter(event => event.type === 'timer_started')).toHaveLength(2);
+  expect(history.filter(event => event.type === 'timer_stopped')).toEqual([expect.objectContaining({ actorUserId: actor })]);
+  expect(history.filter(event => event.type === 'status_changed')).toHaveLength(2);
+  expect(await canonicalProductionOperations.stopJobTimer(action)).toMatchObject({ status: 'paused' });
+  const completed = await db.transaction(tx => completeProductionJobWorkflow(tx, {
+    organizationId: org, jobId: f.job.id, userId: actor, skipProduction: false,
+  }));
+  expect(completed).toMatchObject({ status: 'done' });
+  expect(await db.select().from(productionJobs).where(and(eq(productionJobs.lineItemId, f.line.id), eq(productionJobs.stationKey, 'fulfillment')))).toHaveLength(1);
 });

@@ -1,3 +1,4 @@
+import { ProductionInkDialog } from "@/features/production/ProductionInkDialog";
 import { formatOrderDeadline, type OrderDeadlineState } from "@shared/orderDeadline";
 import { useMemo, useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
@@ -18,7 +19,11 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table";
+import { ProductionDetailPanels } from "@/features/production/ProductionDetailPanels";
+import { normalizeArtworkForSides, ProductionArtworkPositions } from "@/features/production/ProductionArtworkPositions";
+import { ProductionJobQueueActions } from "@/features/production/ProductionJobQueueActions";
+import { ProductionQueueCells, ProductionQueueColumnControls, ProductionQueueHeader, useProductionQueueColumns } from "@/features/production/ProductionQueueColumns";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
   Select,
@@ -29,7 +34,7 @@ import {
 } from "@/components/ui/select";
 import { ROUTES } from "@/config/routes";
 import { buildOrderDetailReturnPath } from "@/lib/listDetailNavigationContext";
-import { describeProductionPrintPasses, resolveProductionArtworkSides } from "@shared/productionHydration";
+import { describeProductionPrintPasses } from "@shared/productionHydration";
 import {
   ProductionJobListItem,
   ProductionFileSummary,
@@ -45,7 +50,6 @@ import {
   useSetProductionMediaUsed,
   useStartProductionTimer,
   useStopProductionTimer,
-  useUpdateProductionJobStatus,
   useReturnProductionJobsToPrepress,
   useSendLineItemToPrepress,
 } from "@/hooks/useProduction";
@@ -79,7 +83,7 @@ import { PrinterMachineAssignment, hasProductionPrinterAssignment } from "@/comp
 import { ProductionAlertsPanel } from "@/components/production/ProductionAlertsPanel";
 import { ProductionNotesSection } from "@/components/production/ProductionNotesSection";
 import { ProductionPreviewArea, type ProductionPreviewSize } from "@/components/production/ProductionPreviewArea";
-import { ProductionStationSortHeader, useProductionStationSort } from "@/components/production/ProductionStationSortHeader";
+import { useProductionStationSort } from "@/components/production/ProductionStationSortHeader";
 import { RecentlyCompletedProductionJobs } from "@/components/production/RecentlyCompletedProductionJobs";
 import { ProductionBulkActions } from "@/features/production/ProductionBulkActions";
 import { isProductionRunItem, ProductionRunPanel, productionRunToBoardItem } from "@/features/production/ProductionRunPanel";
@@ -105,24 +109,6 @@ function ArtworkFallback({ artwork, className, assignedLabel = "No Preview" }: {
       </div>
     </div>
   );
-}
-
-function ArtworkImage({ artwork, alt, className, onClick }: { artwork: ProductionOrderArtworkSummary | null; alt: string; className?: string; onClick?: () => void }) {
-  return <AuthenticatedArtworkThumbnail fileRecordId={artwork?.fileRecordId} fileName={artwork?.fileName} mimeType={artwork?.mimeType} previewStatus={artwork?.thumbStatus} previewError={artwork?.thumbError} alt={alt} className={className} onClick={onClick} fallback={<ArtworkFallback artwork={artwork} className={className} assignedLabel="File assigned" />} />;
-}
-
-function ProductionThumbnail({
-  artwork,
-  alt,
-  className,
-  onClick,
-}: {
-  artwork: ProductionOrderArtworkSummary | null;
-  alt: string;
-  className?: string;
-  onClick?: () => void;
-}) {
-  return <AuthenticatedArtworkThumbnail fileRecordId={artwork?.fileRecordId} fileName={artwork?.fileName} mimeType={artwork?.mimeType} previewStatus={artwork?.thumbStatus} previewError={artwork?.thumbError} alt={alt} className={className} onClick={onClick} fallback={<ArtworkFallback artwork={artwork} className={className} />} />;
 }
 
 function formatSeconds(totalSeconds: number) {
@@ -250,73 +236,6 @@ function productionDesignQuantities(job: ProductionJobListItem) {
     });
 }
 
-function normalizeSide(side: string | null | undefined): "front" | "back" | "na" {
-  const s = String(side || "").toLowerCase();
-  if (s === "front") return "front";
-  if (s === "back") return "back";
-  return "na";
-}
-
-function pickArtworkForPreview(artwork: ProductionOrderArtworkSummary[]) {
-  const list = [...(artwork || [])];
-  const byFront = list.filter((a) => normalizeSide(a.side) === "front");
-  const byBack = list.filter((a) => normalizeSide(a.side) === "back");
-
-  const pickBest = (items: ProductionOrderArtworkSummary[]) => {
-    if (items.length === 0) return null;
-    const primary = items.find((a) => a.isPrimary);
-    return primary || items[0];
-  };
-
-  const front = pickBest(byFront) ?? pickBest(list);
-  const back = pickBest(byBack);
-  return { front, back };
-}
-
-/**
- * Normalize artwork from explicit attachment-side assignments. Artwork order is
- * never used to infer a Front or Back assignment.
- */
-function normalizeArtworkForSides(
-  sides: string,
-  artwork: ProductionOrderArtworkSummary[],
-): {
-  front: ProductionOrderArtworkSummary | null;
-  back: ProductionOrderArtworkSummary | null;
-  unassigned: ProductionOrderArtworkSummary[];
-  showBackSlot: boolean;
-  backMissingReason: "not_uploaded" | null;
-} {
-  const list = [...(artwork || [])];
-  const isDouble = String(sides).toLowerCase().includes("double") || sides === "2" || String(sides).toLowerCase() === "ds";
-  const assignedSides = resolveProductionArtworkSides(list);
-  const pickBest = (items: ProductionOrderArtworkSummary[]) => items.find((item) => item.isPrimary) ?? items[0] ?? null;
-
-  // DEV logging for debugging artwork mapping
-  if (process.env.NODE_ENV === "development" && list.length > 0) {
-    console.log("[normalizeArtworkForSides]", {
-      sides,
-      isDouble,
-      artworkCount: list.length,
-      frontFile: list[0]?.fileName ?? null,
-      backFile: list[1]?.fileName ?? null,
-    });
-  }
-
-  if (!isDouble) {
-    return { front: pickBest(assignedSides.front ? [assignedSides.front] : []) ?? pickBest(assignedSides.unassigned), back: null, unassigned: [], showBackSlot: false, backMissingReason: null };
-  }
-
-  // For double-sided work, position is not side metadata. Keep unknown files explicit.
-  return {
-    front: pickBest(assignedSides.front ? [assignedSides.front] : []),
-    back: pickBest(assignedSides.back ? [assignedSides.back] : []),
-    unassigned: assignedSides.unassigned,
-    showBackSlot: true,
-    backMissingReason: assignedSides.back ? null : "not_uploaded",
-  };
-}
-
 function deriveRuntimeFromEvents(
   events: Array<{ type: string; createdAt: string }> | undefined,
 ): { seconds: number | null; isRunning: boolean; runningSince: string | null } {
@@ -441,7 +360,7 @@ function ActionRail({
 
   const canAct = job.status !== "done";
   const canStart = canAct && !timerIsRunning;
-  const canPause = canAct && timerIsRunning;
+  const canPause = canAct && (job.status === "in_progress" || timerIsRunning);
   const reprintCompletedAt = job.completedAt ? new Date(job.completedAt) : null;
   const reprintCompletedLabel =
     reprintCompletedAt && !Number.isNaN(reprintCompletedAt.getTime())
@@ -494,7 +413,7 @@ function ActionRail({
             }}
             disabled={!canStart || isBusy}
           >
-            <Play className="w-4 h-4 mr-2" /> START
+            <Play className="w-4 h-4 mr-2" /> {job.status === "paused" ? "RESUME" : "START"}
           </Button>
           <Button
             className="w-full justify-start bg-blue-600 hover:bg-blue-600/90 text-white"
@@ -570,6 +489,7 @@ function ActionRail({
           <Button className="w-full justify-start bg-red-600 hover:bg-red-600/90 text-white" onClick={() => setWasteOpen(true)} disabled={isBusy}>
             <Undo2 className="w-4 h-4 mr-2" /> LOG WASTE
           </Button>
+          <ProductionInkDialog station="flatbed" preferredMachine={job.assignedPrinterName} inRail />
           <Button className="w-full justify-start whitespace-normal h-auto min-h-10 bg-orange-600 hover:bg-orange-600/90 text-white" onClick={() => setSendToPrepressOpen(true)} disabled={isBusy || !job.returnToPrepressEligible} title={job.returnToPrepressBlockedReason || undefined}>
             <Square className="w-4 h-4 mr-2 shrink-0" /> Return to Prepress
           </Button>
@@ -935,43 +855,6 @@ function Fact({ label, value, valueClassName }: { label: string; value: React.Re
   );
 }
 
-function StatusDropdown({ jobId, currentStatus }: { jobId: string; currentStatus: string }) {
-  const updateStatus = useUpdateProductionJobStatus(jobId);
-  
-  const statusDisplay: Record<string, string> = {
-    queued: "Queued",
-    in_progress: "In Progress",
-    done: "Done",
-  };
-  
-  const statusColors: Record<string, string> = {
-    queued: "bg-gray-100 text-gray-800 border-gray-300",
-    in_progress: "bg-blue-100 text-blue-800 border-blue-300",
-    done: "bg-green-100 text-green-800 border-green-300",
-  };
-  
-  return (
-    <Select
-      value={currentStatus}
-      onValueChange={(value) => {
-        if (value !== currentStatus) {
-          updateStatus.mutate(value as "queued" | "in_progress" | "done");
-        }
-      }}
-      disabled={updateStatus.isPending}
-    >
-      <SelectTrigger className={`w-[130px] h-8 text-xs font-medium border ${statusColors[currentStatus] || ""}`}>
-        <SelectValue />
-      </SelectTrigger>
-      <SelectContent>
-        <SelectItem value="queued">Queued</SelectItem>
-        <SelectItem value="in_progress">In Progress</SelectItem>
-        <SelectItem value="done">Done</SelectItem>
-      </SelectContent>
-    </Select>
-  );
-}
-
 function PreviewPanel({
   job,
   timerSeconds,
@@ -998,10 +881,6 @@ function PreviewPanel({
   
   // Use backend-derived sides and normalize artwork accordingly
   const sidesValue = (job as any).sides ?? "—";
-  const { front, back, unassigned, showBackSlot, backMissingReason } = useMemo(
-    () => normalizeArtworkForSides(sidesValue, thumbs),
-    [sidesValue, thumbs]
-  );
 
   const due = dueMeta(job.order.dueDate,job.order.deadlineJson);
   
@@ -1025,11 +904,6 @@ function PreviewPanel({
   const productionFiles = job.productionFiles ?? job.order.productionFiles ?? [];
   const primaryProductionFile = productionFiles[0] ?? null;
   const designQuantities = productionDesignQuantities(job);
-  const previewColumnClass = previewSize === "compact"
-      ? "xl:grid-cols-[minmax(320px,0.75fr)_minmax(260px,1.25fr)_minmax(280px,340px)]"
-      : previewSize === "large"
-        ? "xl:grid-cols-[minmax(520px,1.5fr)_minmax(240px,0.75fr)_minmax(280px,340px)]"
-        : "xl:grid-cols-[minmax(420px,1fr)_minmax(260px,1fr)_minmax(280px,360px)]";
 
   const laminationLabel = sanitizeDisplayText((job as any).lamination?.label ?? "None");
   const finishingRequirements = Array.isArray((job as any).finishingRequirements)
@@ -1051,7 +925,7 @@ function PreviewPanel({
 
   return (
     <div className="rounded-lg border border-titan-border-subtle bg-titan-bg-card p-4">
-      <div className={`grid grid-cols-1 gap-4 ${previewColumnClass}`}>
+      <ProductionDetailPanels station="flatbed">
         <ProductionPreviewArea
           jobId={job.id}
           size={previewSize}
@@ -1060,62 +934,7 @@ function PreviewPanel({
           productionFileName={primaryProductionFile?.fileName}
           productionFileStatus={primaryProductionFile?.previewAvailabilityStatus}
           onSizeChange={onPreviewSizeChange}
-          artworkPreview={
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          {/* FRONT preview - always shown */}
-          <div className="min-w-0 space-y-1">
-            <div
-              className="relative flex aspect-square w-full items-center justify-center overflow-hidden rounded-lg border-2 border-titan-border-subtle bg-titan-bg-card transition-colors hover:border-blue-500 cursor-pointer"
-              onClick={() => onPreviewArtwork("front")}
-            >
-              <ProductionThumbnail
-                artwork={front}
-                alt="Front artwork"
-                className="w-full h-full object-contain"
-              />
-            </div>
-            <div className="text-xs text-titan-text-muted text-center">FRONT ARTWORK (click to enlarge)</div>
-          </div>
-
-          {/* BACK preview - only shown for double-sided */}
-          {showBackSlot && (
-            <div className="min-w-0 space-y-1">
-              <div
-                className={`relative flex aspect-square w-full items-center justify-center overflow-hidden rounded-lg ${backMissingReason === "not_uploaded" ? "border-2 border-dashed border-muted-foreground/30" : "border-2 border-titan-border-subtle"} bg-titan-bg-card transition-colors hover:border-blue-500 cursor-pointer`}
-                onClick={() => onPreviewArtwork("back")}
-              >
-                {backMissingReason === "not_uploaded" ? (
-                  <div className="flex flex-col items-center justify-center text-muted-foreground p-8 text-center">
-                    <FileText className="h-16 w-16 mb-4" />
-                    <p className="text-sm font-medium">Back artwork not assigned</p>
-                  </div>
-                ) : (
-                  <ProductionThumbnail
-                    artwork={back}
-                    alt="Back artwork"
-                    className="h-full w-full object-contain"
-                  />
-                )}
-              </div>
-              <div className="text-xs text-titan-text-muted text-center">
-                BACK ARTWORK (click to enlarge)
-                {back?.sameAsFront && <span className="ml-1 text-[10px] text-violet-300">(Same as front)</span>}
-                {backMissingReason === "not_uploaded" && <span className="ml-1 text-[10px] text-amber-500">(Not assigned)</span>}
-              </div>
-            </div>
-          )}
-          {showBackSlot && unassigned.length > 0 && (
-            <div className="min-w-0 space-y-1">
-              <div className="relative flex aspect-square w-full items-center justify-center overflow-hidden rounded-lg border-2 border-dashed border-amber-500/60 bg-titan-bg-card">
-                <ProductionThumbnail artwork={unassigned[0]} alt="Unassigned artwork" className="h-full w-full object-contain" />
-              </div>
-              <div className="text-center text-xs text-amber-600">
-                Unassigned artwork — assign Front or Back in the order line Artwork panel.
-              </div>
-            </div>
-          )}
-          </div>
-          }
+          artworkPreview={<ProductionArtworkPositions sides={sidesValue} artwork={thumbs} onPreview={onPreviewArtwork} />}
           productionFilePreview={
           <ProductionFilePreviewPanel
             files={productionFiles}
@@ -1186,7 +1005,7 @@ function PreviewPanel({
           )}
         </div>
 
-        <div className="grid grid-cols-2 gap-x-8 gap-y-3">
+        <div className="grid grid-cols-2 gap-x-3 gap-y-3">
           <div className="space-y-3">
             <Fact
               label="Due date"
@@ -1278,7 +1097,7 @@ function PreviewPanel({
             </div>
           ) : null}
         </div>
-      </div>
+      </ProductionDetailPanels>
     </div>
   );
 }
@@ -1318,6 +1137,7 @@ export default function FlatbedProductionView(props: { viewKey: string; status: 
   const [printerFilter, setPrinterFilter] = useState("all");
   useEffect(() => { setPrinterFilter("all"); }, [props.filterResetVersion]);
   const { sort, toggleSort } = useProductionStationSort("flatbed");
+  const columnLayout = useProductionQueueColumns("flatbed");
 
   useEffect(() => {
     window.localStorage.setItem("titan.production.flatbed.previewSize", previewSize);
@@ -1453,7 +1273,7 @@ export default function FlatbedProductionView(props: { viewKey: string; status: 
 
   if (shouldFetchJobs && isLoading) {
     return (
-      <div className="grid grid-cols-1 lg:grid-cols-[200px_1fr] gap-4">
+      <div className="grid grid-cols-1 lg:grid-cols-[200px_minmax(0,1fr)] gap-4">
         <div className="rounded-lg border border-titan-border-subtle bg-titan-bg-card p-3">
           <div className="h-9 w-full bg-titan-bg-muted rounded" />
           <div className="h-9 w-full bg-titan-bg-muted rounded mt-2" />
@@ -1544,7 +1364,7 @@ export default function FlatbedProductionView(props: { viewKey: string; status: 
   }
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-[200px_1fr] gap-4">
+    <div className="grid grid-cols-1 lg:grid-cols-[200px_minmax(0,1fr)] gap-4">
       <div className="space-y-4">
         {previewsDisabled ? <PreviewDisabledHint /> : null}
         {selectedRun ? (
@@ -1560,7 +1380,7 @@ export default function FlatbedProductionView(props: { viewKey: string; status: 
         )}
       </div>
 
-      <div className="space-y-4">
+      <div className="min-w-0 space-y-4">
         {selectedRun ? (
           <ProductionRunPanel run={selectedRun} />
         ) : selectedDisplayJob ? (
@@ -1609,23 +1429,10 @@ export default function FlatbedProductionView(props: { viewKey: string; status: 
             selectedJobIds={bulkSelectedJobIds}
             onSelectedJobIdsChange={setBulkSelectedJobIds}
           />
+          <div className="mt-2 flex justify-end"><ProductionQueueColumnControls layout={columnLayout} /></div>
           <div className="mt-2 rounded-lg border border-titan-border-subtle bg-titan-bg-card overflow-hidden">
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead className="w-[44px]">SELECT</TableHead>
-                  <ProductionStationSortHeader field="customer" sort={sort} onSort={toggleSort}>CLIENT</ProductionStationSortHeader>
-                  <ProductionStationSortHeader field="order" sort={sort} onSort={toggleSort} className="w-[100px]">ORDER #</ProductionStationSortHeader>
-                  <ProductionStationSortHeader field="poJob" sort={sort} onSort={toggleSort} className="w-[180px]">PO / JOB</ProductionStationSortHeader>
-                  <TableHead className="w-[120px]">ART</TableHead>
-                  <ProductionStationSortHeader field="media" sort={sort} onSort={toggleSort} className="w-[140px]">MEDIA</ProductionStationSortHeader>
-                  <ProductionStationSortHeader field="due" sort={sort} onSort={toggleSort} className="w-[200px]">DUE DATE</ProductionStationSortHeader>
-                  <ProductionStationSortHeader field="qty" sort={sort} onSort={toggleSort} align="right" className="text-right w-[80px]">QTY</ProductionStationSortHeader>
-                  <ProductionStationSortHeader field="sides" sort={sort} onSort={toggleSort} align="right" className="text-right w-[80px]">SIDES</ProductionStationSortHeader>
-                  <ProductionStationSortHeader field="machine" sort={sort} onSort={toggleSort} className="w-[120px]">MACHINE</ProductionStationSortHeader>
-                  <ProductionStationSortHeader field="status" sort={sort} onSort={toggleSort} className="w-[140px]">STATUS</ProductionStationSortHeader>
-                </TableRow>
-              </TableHeader>
+            <Table className="table-fixed" style={{ minWidth: columnLayout.columns.reduce((sum, column) => sum + (column.width ?? 120), 0) }}>
+              <ProductionQueueHeader layout={columnLayout} sort={sort} onSort={toggleSort} />
               <TableBody>
                 {printerFilter !== "all" ? (
                   <TableRow><TableCell colSpan={11} className="text-sm">
@@ -1657,12 +1464,6 @@ export default function FlatbedProductionView(props: { viewKey: string; status: 
                   const mediaName = (job as any).media ?? "—";
                   const sidesDisplay = (job as any).sides ?? "—";
 
-                  // Normalize artwork based on sides for UI display
-                  const thumbs = artworkThumbs(job);
-                  const { front, back, unassigned, showBackSlot, backMissingReason } = normalizeArtworkForSides(sidesDisplay, thumbs);
-                  const hasFront = !!front;
-                  const hasBack = !!back;
-
                   // Extract order number and ID for linking
                   const orderNumber = getProductionOrderNumber(job, productionNumberDisplayMode) || (job as any).orderNumber || job.order?.orderNumber || "—";
                   const poJob = productionStationPoJob(job);
@@ -1673,10 +1474,11 @@ export default function FlatbedProductionView(props: { viewKey: string; status: 
                     <TableRow
                       key={job.id}
                       data-production-work-id={job.id}
-                      className={selected ? "bg-titan-bg-muted" : "hover:bg-titan-bg-muted/40"}
+                      className={selected ? "cursor-pointer bg-titan-bg-muted" : "cursor-pointer hover:bg-titan-bg-muted/60"}
                       onClick={() => setSelectedJobId(job.id)}
-                      style={{ cursor: "pointer" }}
+                      aria-selected={selected}
                     >
+                      <ProductionQueueCells layout={columnLayout}>
                       <TableCell className="py-5" onClick={(e) => e.stopPropagation()}>
                         <span title={selectionEligible ? "Selectable for the available production actions." : selectionDisabledReason}>
                           <Checkbox
@@ -1733,104 +1535,13 @@ export default function FlatbedProductionView(props: { viewKey: string; status: 
                         <div className="truncate" title={poJob.po ?? poJob.job ?? undefined}>{poJob.po ? `PO # ${poJob.po}` : poJob.job ?? "—"}</div>
                         {poJob.po && poJob.job ? <div className="truncate text-xs text-titan-text-muted" title={poJob.job}>{poJob.job}</div> : null}
                       </TableCell>
-                      <TableCell className="py-5">
-                        <div className="flex items-center gap-1.5">
-                          {showBackSlot && !hasFront && !hasBack && unassigned.length > 0 ? (
-                            <div className="relative cursor-pointer" title="Unassigned artwork — assign Front or Back in the order line Artwork panel">
-                              <ProductionThumbnail artwork={unassigned[0]} alt="Unassigned artwork" className="w-12 h-12 rounded object-cover border-2 border-dashed border-amber-500" />
-                              <div className="absolute top-0.5 left-0.5 bg-amber-600 text-white text-[9px] font-bold px-1 py-0.5 rounded">U</div>
-                            </div>
-                          ) : !showBackSlot ? (
-                            // Single-sided: show only Front thumbnail
-                            <div
-                              className="relative cursor-pointer"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setSelectedJobId(job.id);
-                                setPreviewSide("front");
-                                setPreviewModalOpen(true);
-                              }}
-                            >
-                              {hasFront ? (
-                                <div className="relative">
-                                  <ProductionThumbnail
-                                    artwork={front}
-                                    alt="Front"
-                                    className="w-12 h-12 rounded object-cover border-2 border-blue-500 hover:border-blue-600 transition-colors"
-                                  />
-                                  <div className="absolute top-0.5 left-0.5 bg-blue-600 text-white text-[9px] font-bold px-1 py-0.5 rounded">
-                                    F
-                                  </div>
-                                </div>
-                              ) : (
-                                <span className="inline-flex items-center justify-center w-12 h-12 rounded bg-blue-600 text-white text-sm font-semibold hover:bg-blue-700 transition-colors">
-                                  F
-                                </span>
-                              )}
-                            </div>
-                          ) : (
-                            // Double-sided: ALWAYS show both Front and Back thumbnails
-                            <>
-                              {/* Front Thumbnail */}
-                              <div
-                                className="relative cursor-pointer"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  setSelectedJobId(job.id);
-                                  setPreviewSide("front");
-                                  setPreviewModalOpen(true);
-                                }}
-                              >
-                                {hasFront ? (
-                                  <div className="relative">
-                                    <ProductionThumbnail
-                                      artwork={front}
-                                      alt="Front"
-                                      className="w-11 h-11 rounded object-cover border-2 border-rose-500 hover:border-rose-600 transition-colors"
-                                    />
-                                    <div className="absolute top-0.5 left-0.5 bg-rose-600 text-white text-[9px] font-bold px-1 py-0.5 rounded">
-                                      F
-                                    </div>
-                                  </div>
-                                ) : (
-                                  <span className="inline-flex items-center justify-center w-11 h-11 rounded bg-rose-500 text-white text-sm font-semibold hover:bg-rose-600 transition-colors">
-                                    F
-                                  </span>
-                                )}
-                              </div>
-                              
-                              {/* Back Thumbnail - ALWAYS shown for double-sided */}
-                              <div
-                                className="relative cursor-pointer"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  setSelectedJobId(job.id);
-                                  setPreviewSide("back");
-                                  setPreviewModalOpen(true);
-                                }}
-                              >
-                                {hasBack ? (
-                                  // Back has artwork
-                                  <div className="relative">
-                                    <ProductionThumbnail
-                                      artwork={back}
-                                      alt="Back"
-                                      className="w-11 h-11 rounded object-cover border-2 border-teal-500 hover:border-teal-600 transition-colors"
-                                    />
-                                    <div className="absolute top-0.5 left-0.5 bg-teal-600 text-white text-[9px] font-bold px-1 py-0.5 rounded">
-                                      B
-                                    </div>
-                                  </div>
-                                ) : (
-                                  // Back side has not been explicitly assigned.
-                                  <div className="relative inline-flex items-center justify-center w-11 h-11 rounded bg-muted border-2 border-dashed border-muted-foreground/30 hover:border-muted-foreground/50 transition-colors" title="Back artwork not assigned">
-                                    <div className="text-[9px] font-bold text-muted-foreground">B</div>
-                                  </div>
-                                )}
-                              </div>
-                            </>
-                          )}
-                        </div>
+                      <TableCell className="py-2">
+                        <ProductionArtworkPositions compact sides={sidesDisplay} artwork={artworkThumbs(job)}
+                          onPreview={side => {
+                            setSelectedJobId(job.id);
+                            setPreviewSide(side);
+                            setPreviewModalOpen(true);
+                          }} />
                       </TableCell>
                       <TableCell className="py-5 text-sm">{mediaName}</TableCell>
                       <TableCell className={`py-5 text-sm font-semibold ${due ? dueClass(due.urgency) : "text-titan-text-primary"}`}>
@@ -1848,11 +1559,16 @@ export default function FlatbedProductionView(props: { viewKey: string; status: 
                       </TableCell>
                       <TableCell className="py-5" onClick={(e) => e.stopPropagation()}>
                         {isProductionRunItem(job) ? (
-                          <Badge variant="secondary">{job.runStatus.replace(/_/g, " ")}</Badge>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <Badge variant="secondary">{job.runStatus.replace(/_/g, " ")}</Badge>
+                            <Button type="button" size="sm" className="min-h-11" variant="outline" aria-pressed={selected}
+                              onClick={() => setSelectedJobId(job.id)}>View</Button>
+                          </div>
                         ) : (
-                          <StatusDropdown jobId={job.id} currentStatus={job.status} />
+                          <ProductionJobQueueActions job={job} selected={selected} onView={() => setSelectedJobId(job.id)} />
                         )}
                       </TableCell>
+                      </ProductionQueueCells>
                     </TableRow>
                   );
                 })}

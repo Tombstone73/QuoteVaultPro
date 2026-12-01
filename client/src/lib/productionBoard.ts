@@ -171,7 +171,7 @@ export function matchesProductionTab(
   retentionDays = DONE_RETENTION_DAYS,
 ): boolean {
   if (tab === "queued") return job.status === "queued";
-  if (tab === "in_progress") return job.status === "in_progress";
+  if (tab === "in_progress") return job.status === "in_progress" || job.status === "paused";
   if (tab === "paused") return job.status === "paused";
   if (tab === "done") return isJobInDoneRetentionWindow(job, nowMs, retentionDays);
 

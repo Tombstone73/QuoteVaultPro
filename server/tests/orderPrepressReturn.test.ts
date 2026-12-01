@@ -6,6 +6,7 @@ import { PgDialect } from "drizzle-orm/pg-core";
 // operations, but is deliberately not evidence of PostgreSQL concurrency.
 await jest.unstable_mockModule("../db", () => ({ db: {} }));
 await jest.unstable_mockModule("../services/productionOwnership", () => ({
+  completeActiveJob: jest.fn(),
   findActiveJobForLineItem: async (tx: any, input: any) => input.organizationId === tx.state.org ? tx.state.owner : null,
   isPrepressOwnershipJob: (job: any) => job.stationKey === "prepress" || job.stepKey === "prepress",
 }));
@@ -24,9 +25,10 @@ await jest.unstable_mockModule("../services/fulfillment/repository", () => ({
 await jest.unstable_mockModule("../services/proofGateService", () => ({ assertPhysicalProductionProofGate: jest.fn() }));
 await jest.unstable_mockModule("../services/orderCreditHoldService", () => ({ assertProductionCredit: jest.fn() }));
 await jest.unstable_mockModule("../services/orderProductionGate", () => ({ assertParentOrderInProductionForJob: jest.fn() }));
-await jest.unstable_mockModule("../services/productionScheduling", () => ({ scheduleOrderLineItemsForProduction: jest.fn() }));
+await jest.unstable_mockModule("../services/productionScheduling", () => ({ scheduleOrderLineItemsForProduction: jest.fn(), previewReviewedProductionIntake: jest.fn(), executeReviewedProductionIntake: jest.fn() }));
 await jest.unstable_mockModule("../routes/production.shared", () => ({
   getTimerStateForJob: async () => ({ isRunning: false }),
+  toSeconds: (ms: number) => Math.max(0, Math.floor(ms / 1000)),
   appendEvent: async ({ tx, type }: any) => { tx.state.events.push({ type }); },
 }));
 const { CanonicalPrepressOperations } = await import("../services/canonicalPrepressOperations");

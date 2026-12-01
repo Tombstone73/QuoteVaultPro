@@ -1378,6 +1378,7 @@ export function useStartProductionTimer(jobId: string) {
   const qc = useQueryClient();
   const { toast } = useToast();
   return useMutation({
+    mutationKey: ["production-job-action", jobId],
     mutationFn: async () => {
       const res = await fetch(`/api/production/jobs/${jobId}/start`, {
         method: "POST",
@@ -1560,6 +1561,7 @@ export function useStopProductionTimer(jobId: string) {
   const qc = useQueryClient();
   const { toast } = useToast();
   return useMutation({
+    mutationKey: ["production-job-action", jobId],
     mutationFn: async () => {
       const res = await fetch(`/api/production/jobs/${jobId}/stop`, {
         method: "POST",
@@ -1583,6 +1585,7 @@ export function useCompleteProductionJob(jobId: string) {
   const qc = useQueryClient();
   const { toast } = useToast();
   return useMutation({
+    mutationKey: ["production-job-action", jobId],
     mutationFn: async (opts?: { skipProduction?: boolean }) => {
       const res = await fetch(`/api/production/jobs/${jobId}/complete`, {
         method: "POST",
