@@ -1,11 +1,11 @@
 {
   "version": 1,
   "purpose": "CI trust anchor for immutable V2 migration history",
-  "entryCount": 258,
+  "entryCount": 260,
   "immutableThrough": {
-    "idx": 263,
-    "when": 1796169600000,
-    "tag": "0264_ups_transportation_payers"
+    "idx": 265,
+    "when": 1796342400000,
+    "tag": "0266_purchase_order_payments"
   },
-  "canonicalSha256": "ccd169c26d497baa62dce849a562d4a4bb229e7cb0550e8417f8435206502593"
+  "canonicalSha256": "bdf8a127bd2823bb8b316b9797dc9109e1922078c83aa8502f6c160c9c1e0f2d"
 }

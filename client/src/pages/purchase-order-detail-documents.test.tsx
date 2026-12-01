@@ -1,24 +1,28 @@
+import { randomUUID } from "node:crypto";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, jest, test } from "@jest/globals";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import PurchaseOrderDetailPage from "./purchase-order-detail";
 
 const fixture = { id: "order with space", poNumber: "PO-200", version: 1, revision: null as number | null,
-  status: "draft", vendor: { name: "Synthetic vendor" }, lineItems: [], revisions: [], timeline: [] };
+  status: "draft", paymentMethod: "check", vendor: { name: "Synthetic vendor" }, lineItems: [], revisions: [], timeline: [] };
 const mutation = { isPending: false };
+const role = { isAdminOrOwner: true };
 
 jest.mock("@/lib/apiConfig", () => ({ getApiUrl: (path: string) => "https://api.example.invalid" + path }));
 jest.mock("@/contexts/WorkspaceContext", () => ({
   useWorkspaceNavigate: () => jest.fn(), useWorkspaceParams: () => ({ id: fixture.id }),
   useWorkspaceFieldProps: (props: object) => props,
+  useWorkspace: () => null,
 }));
 jest.mock("@/features/workspaces/WorkspaceTitle", () => ({ useWorkspaceTitle: () => undefined }));
-jest.mock("@/hooks/useActiveOrganizationRole", () => ({ useActiveOrganizationRole: () => ({ isAdminOrOwner: true }) }));
+jest.mock("@/hooks/useActiveOrganizationRole", () => ({ useActiveOrganizationRole: () => role }));
 jest.mock("@/hooks/usePurchaseOrders", () => ({
+  ...jest.requireActual<typeof import("@/hooks/usePurchaseOrders")>("@/hooks/usePurchaseOrders"),
   usePurchaseOrder: () => ({ data: fixture }), useSendPurchaseOrder: () => mutation,
   useUpdatePurchaseOrder: () => mutation, useDeletePurchaseOrder: () => mutation,
 }));
-jest.mock("@tanstack/react-query", () => ({ useQueryClient: () => ({ invalidateQueries: jest.fn() }) }));
 jest.mock("@/components/PurchaseOrderForm", () => ({
   PurchaseOrderForm: ({ onDirtyChange, onSaved }: { onDirtyChange: (dirty: boolean) => void; onSaved: () => void }) => <>
     <button onClick={() => onDirtyChange(true)}>Make unsaved change</button>
@@ -38,18 +42,34 @@ jest.mock("@/components/titan", () => ({
 
 let host: HTMLDivElement;
 let root: Root;
+let queryClient: QueryClient;
+const previousFetch = globalThis.fetch;
+const previousRandomUUID = Object.getOwnPropertyDescriptor(crypto, "randomUUID");
+const fetchList = jest.fn<typeof fetch>();
+const response = (data: unknown) => ({ ok: true, json: async () => ({ success: true, data }) }) as Response;
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  Object.defineProperty(crypto, "randomUUID", { configurable: true, value: randomUUID });
   fixture.status = "draft";
   fixture.revision = null;
   mutation.isPending = false;
+  role.isAdminOrOwner = true;
   host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);
+  queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  globalThis.fetch = fetchList.mockReset().mockResolvedValue(response([]));
 });
-afterEach(() => { act(() => root.unmount()); host.remove(); });
+afterEach(() => {
+  act(() => root.unmount());
+  host.remove();
+  queryClient.clear();
+  globalThis.fetch = previousFetch;
+  if (previousRandomUUID) Object.defineProperty(crypto, "randomUUID", previousRandomUUID);
+  else Reflect.deleteProperty(crypto, "randomUUID");
+});
 
-function render() { act(() => root.render(<PurchaseOrderDetailPage />)); }
+function render() { act(() => root.render(<QueryClientProvider client={queryClient}><PurchaseOrderDetailPage /></QueryClientProvider>)); }
 function action<T extends HTMLElement>(tag: string, label: string) {
   return Array.from(host.querySelectorAll<T>(tag)).find(element => element.textContent === label);
 }
@@ -85,4 +105,62 @@ test("legacy issued POs without an agreement keep the existing explicit archive 
   expect(action<HTMLButtonElement>("header button", "Print PO")?.disabled).toBe(true);
   expect(action("header button", "Save Current Agreement PDF")).toBeDefined();
   expect(host.textContent).toContain("No saved agreement PDF");
+});
+
+test("records a closed PO payment with the saved method and pays the reliable balance only once", async () => {
+  fixture.status = "closed";
+  const payment = { id: "entry-1", method: "check", amount: "400.00", paymentDate: "2026-12-01", reference: "001570",
+    recordedBy: "Synthetic Buyer", voidedAt: null };
+  let resolveWrite: (value: Response) => void = () => { throw new Error("Expected a pending vendor payment"); };
+  const outstanding = { currency: "USD", entries: [], totalPayable: "400.00", totalPaid: "0.00", balance: "400.00", status: "unpaid" };
+  queryClient.setQueryData(["/api/purchase-orders", fixture.id, "payments"], outstanding);
+  let paid = false;
+  fetchList.mockImplementation(async (input, init) => {
+    if (!String(input).endsWith("/payments")) return response([]);
+    if (init?.method === "POST") return new Promise(resolve => {
+      resolveWrite = value => { paid = true; resolve(value); };
+    });
+    return response(paid ? { ...outstanding, entries: [payment], totalPaid: "400.00", balance: "0.00", status: "paid" } : outstanding);
+  });
+  await act(async () => render());
+  await act(async () => action<HTMLButtonElement>("header button", "Record Payment")!.click());
+  const modal = document.querySelector('[role="dialog"]')!;
+  const form = modal.querySelector('form')!;
+  expect(modal.querySelector<HTMLInputElement>('input[name="amount"]')?.value).toBe("400.00");
+  expect(modal.querySelector<HTMLInputElement>('input[name="paymentDate"]')?.value).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+  expect(modal.querySelector('select')?.value).toBe("check");
+  const checkNumber = modal.querySelector<HTMLInputElement>('input[name="reference"]')!;
+  expect(checkNumber.required).toBe(true);
+  const submit = () => form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  act(() => { submit(); });
+  expect(modal.textContent).toContain("Enter the check number.");
+  expect(fetchList.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(0);
+  checkNumber.value = "001570";
+  act(() => { submit(); submit(); });
+  const writes = fetchList.mock.calls.filter(([, init]) => init?.method === "POST");
+  expect(writes).toHaveLength(1);
+  expect(writes[0][0]).toBe("/api/purchase-orders/order%20with%20space/payments");
+  expect(JSON.parse(String(writes[0][1]?.body))).toMatchObject({
+    requestId: expect.any(String), method: "check", amount: "400.00", reference: "001570",
+  });
+  await act(async () => resolveWrite(response(payment)));
+  render();
+  expect(document.querySelector('[role="dialog"]')).toBeNull();
+  expect(host.textContent).toContain("Check 001570");
+  expect(host.textContent).toContain("Total paid $400.00");
+  expect(host.textContent).toContain("QuickBooks synchronization and bank clearance are unverified");
+  expect(host.textContent).toContain("closed");
+});
+
+test("hides unreliable balances and restricts payment actions to the purchasing role", async () => {
+  fixture.status = "partially_received";
+  role.isAdminOrOwner = false;
+  const provisional = { currency: "USD", entries: [], totalPayable: null, totalPaid: "600.00", balance: null, status: null };
+  queryClient.setQueryData(["/api/purchase-orders", fixture.id, "payments"], provisional);
+  fetchList.mockResolvedValue(response(provisional));
+  await act(async () => render());
+  expect(action("header button", "Record Payment")).toBeUndefined();
+  expect(host.textContent).toContain("Total paid $600.00");
+  expect(host.textContent).toContain("Balance pending final vendor costs");
+  expect(host.textContent).not.toContain("Remaining balance");
 });

@@ -2,6 +2,7 @@ import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useToast } from "@/hooks/use-toast";
 import type { ActualPurchaseCost, PurchaseAllocation, PurchaseOtherCharge } from "@shared/purchaseOrderWorkflow";
 import type { actualPurchaseLandedCosts, expectedPurchaseLandedCosts } from "@shared/purchaseLandedCosts";
+import type { PurchaseOrderPaymentHistory } from "@shared/purchaseOrderPayments";
 
 export interface PurchaseOrderLineItem {
   id: string;
@@ -123,6 +124,22 @@ export function usePurchaseOrder(id: string | undefined) {
       if (typeof po?.version !== "number") throw new Error("The purchasing service is updating. Try again shortly.");
       return po;
     }
+  });
+}
+
+export const purchaseOrderPaymentsPath = (id: string) => "/api/purchase-orders/" + encodeURIComponent(id) + "/payments";
+
+export function usePurchaseOrderPayments(id: string | undefined) {
+  return useQuery<PurchaseOrderPaymentHistory>({
+    queryKey: ["/api/purchase-orders", id, "payments"],
+    enabled: Boolean(id),
+    queryFn: async ({ signal }) => {
+      const res = await fetch(purchaseOrderPaymentsPath(id!), { credentials: "include", signal });
+      if (!res.ok) throw new Error("Could not load Payment History.");
+      const history = await parseResponse<PurchaseOrderPaymentHistory>(res);
+      if (!Array.isArray(history?.entries)) throw new Error("Could not load Payment History.");
+      return history;
+    },
   });
 }
 

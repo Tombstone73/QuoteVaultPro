@@ -3,13 +3,15 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useWorkspaceNavigate, useWorkspaceParams } from "@/contexts/WorkspaceContext";
 import { useWorkspaceTitle } from "@/features/workspaces/WorkspaceTitle";
 import { useActiveOrganizationRole } from "@/hooks/useActiveOrganizationRole";
-import { purchaseOrderRequest, useDeletePurchaseOrder, usePurchaseOrder, useSendPurchaseOrder, useUpdatePurchaseOrder, type PurchaseOrder } from "@/hooks/usePurchaseOrders";
+import { purchaseOrderRequest, useDeletePurchaseOrder, usePurchaseOrder, usePurchaseOrderPayments, useSendPurchaseOrder, useUpdatePurchaseOrder, type PurchaseOrder } from "@/hooks/usePurchaseOrders";
 import { getApiUrl } from "@/lib/apiConfig";
 import { PurchaseOrderForm } from "@/components/PurchaseOrderForm";
 import { ReceivePurchaseOrderItemsForm } from "@/components/ReceivePurchaseOrderItemsForm";
 import { PurchaseOrderActualCostDialog } from "@/components/PurchaseOrderActualCostDialog";
 import { PurchaseOrderEmailDialog, purchaseOrderPdfUrl } from "@/components/PurchaseOrderEmailDialog";
 import { PurchaseOrderSummary, purchaseMoney } from "@/components/PurchaseOrderSummary";
+import { PurchaseOrderPaymentDialog, PurchaseOrderPaymentHistoryPanel } from "@/components/PurchaseOrderPayments";
+import { canRecordPurchaseOrderPayment, type PurchaseOrderPaymentEntry } from "@shared/purchaseOrderPayments";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
@@ -103,7 +105,9 @@ export default function PurchaseOrderDetailPage() {
   const updateMutation = useUpdatePurchaseOrder(id || "");
   const deleteMutation = useDeletePurchaseOrder();
   const [dirty, setDirty] = useState(false);
-  const [dialog, setDialog] = useState<"receive" | "actual" | "email" | null>(null);
+  const [dialog, setDialog] = useState<"receive" | "actual" | "email" | "payment" | null>(null);
+  const [voidEntry, setVoidEntry] = useState<PurchaseOrderPaymentEntry | null>(null);
+  const paymentHistory = usePurchaseOrderPayments(po && po.status !== "draft" ? po.id : undefined);
   const [emailRevision, setEmailRevision] = useState<number | null>(null);
   const [actionError, setActionError] = useState("");
   const [archiving, setArchiving] = useState(false);
@@ -116,7 +120,8 @@ export default function PurchaseOrderDetailPage() {
   const canEdit = isAdminOrOwner && editablePurchaseOrderStatuses.includes(po.status);
   const canIssue = isAdminOrOwner && po.status === "draft";
   const canReceive = isAdminOrOwner && receivablePurchaseOrderStatuses.includes(po.status);
-  const canCost = isAdminOrOwner && ["issued", "sent", "partially_received", "received", "closed"].includes(po.status);
+  const paymentEligible = canRecordPurchaseOrderPayment(po.status);
+  const canCost = isAdminOrOwner && paymentEligible;
   const canSend = canCost && po.revision !== null && Boolean(po.vendor);
   const canCancel = isAdminOrOwner && ["draft", "sent", "issued"].includes(po.status) && po.lineItems.every(line => Number(line.quantityReceived) === 0);
   const canClose = isAdminOrOwner && po.status === "received";
@@ -159,6 +164,8 @@ export default function PurchaseOrderDetailPage() {
         <PackageCheck className="mr-2 h-4 w-4" />Receive Items
       </Button>}
       {canCost && <Button variant="outline" disabled={dirty || actionPending} onClick={() => setDialog("actual")}>Record Actual Cost</Button>}
+      {isAdminOrOwner && paymentEligible && <Button type="button" variant="secondary" disabled={!paymentHistory.data || actionPending}
+        onClick={() => setDialog("payment")}>Record Payment</Button>}
       {(canCancel || canClose) && <Button variant="outline" disabled={dirty || actionPending} onClick={() => {
         if (window.confirm(canClose ? "Close this received purchase order?" : "Cancel this purchase order?"))
           void runAction(() => updateMutation.mutateAsync({ expectedVersion: po.version, status: canClose ? "closed" : "cancelled" }));
@@ -175,12 +182,23 @@ export default function PurchaseOrderDetailPage() {
       {!dirty && !hasSavedPdf && <p className="text-sm text-muted-foreground">No saved agreement PDF is available for this purchase order.</p>}
       {actionError && <p role="alert" className="text-sm text-destructive">{actionError}</p>}
       <DataCard title="Purchase and actual costs"><PurchaseOrderSummary po={po} /></DataCard>
+      {po.status !== "draft" && <DataCard title="Payment History">
+        {paymentHistory.data ? <PurchaseOrderPaymentHistoryPanel history={paymentHistory.data} canManage={isAdminOrOwner} onVoid={setVoidEntry} />
+          : paymentHistory.isError ? <div className="flex items-center gap-2 text-sm">
+            <span role="alert">Could not load Payment History.</span>
+            <Button type="button" variant="outline" size="sm" onClick={() => void paymentHistory.refetch()}>Retry</Button>
+          </div> : <p role="status" className="text-sm text-muted-foreground">Loading payment history…</p>}
+      </DataCard>}
       <PurchaseOrderForm key={po.id} purchaseOrder={po} readOnly={!canEdit} onDirtyChange={setDirty}
         onCancel={() => navigate("/purchase-orders")} onSaved={() => setDirty(false)} />
       <PurchaseOrderHistory po={po} dirty={dirty} canManage={isAdminOrOwner} />
     </ContentLayout>
     {dialog === "receive" && <ReceivePurchaseOrderItemsForm open onOpenChange={open => { if (!open) setDialog(null); }} purchaseOrder={po} />}
     {dialog === "actual" && <PurchaseOrderActualCostDialog po={po} onClose={() => setDialog(null)} />}
+    {isAdminOrOwner && dialog === "payment" && paymentEligible && <PurchaseOrderPaymentDialog key={po.id} poId={po.id}
+      method={po.paymentMethod} balance={paymentHistory.data?.balance ?? null} onClose={() => setDialog(null)} />}
+    {isAdminOrOwner && voidEntry && <PurchaseOrderPaymentDialog key={voidEntry.id} poId={po.id} entry={voidEntry}
+      method={null} balance={null} onClose={() => setVoidEntry(null)} />}
     {dialog === "email" && emailRevision !== null && !dirty && <PurchaseOrderEmailDialog po={po} revision={emailRevision} open
       onRevisionChange={setEmailRevision} onOpenChange={open => { if (!open) setDialog(null); }} />}
   </Page>;

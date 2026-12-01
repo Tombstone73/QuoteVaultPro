@@ -370,6 +370,9 @@ export const storage = {
     recordPurchaseOrderActivity: accountingRepo.recordPurchaseOrderActivity.bind(accountingRepo),
     claimPurchaseOrderEmail: accountingRepo.claimPurchaseOrderEmail.bind(accountingRepo),
     recordPurchaseOrderActualCost: accountingRepo.recordPurchaseOrderActualCost.bind(accountingRepo),
+    getPurchaseOrderPayments: accountingRepo.getPurchaseOrderPayments.bind(accountingRepo),
+    recordPurchaseOrderPayment: accountingRepo.recordPurchaseOrderPayment.bind(accountingRepo),
+    voidPurchaseOrderPayment: accountingRepo.voidPurchaseOrderPayment.bind(accountingRepo),
 
     // Inventory
     getAllMaterials,
