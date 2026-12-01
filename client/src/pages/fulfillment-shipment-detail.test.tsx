@@ -1,4 +1,5 @@
 import React, { act } from 'react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { createRoot } from 'react-dom/client';
 import { Simulate } from 'react-dom/test-utils';
 
@@ -73,7 +74,8 @@ jest.mock('@/hooks/useFulfillment', () => ({
       : path.endsWith('/ready-quantities') ? readyCall(path, init)
       : path.endsWith('/ups-customer-charge') ? upsChargeCall(path, init)
         : path.endsWith('/ups-labels/purchase') ? upsPurchaseCall(path, init)
-          : path.endsWith('/ups-verify-address') ? upsVerifyCall(path, init) : upsRateCall(path, init),
+          : path.endsWith('/ups-payer') ? Promise.resolve({ mode: 'company' })
+            : path.endsWith('/ups-verify-address') ? upsVerifyCall(path, init) : upsRateCall(path, init),
   useShipmentDetailQuery: (id: string) => {
     const read = () => JSON.parse(JSON.stringify(shipmentFixtures[id] ?? shipment));
     const [data, setData] = jest.requireActual('react').useState(read);
@@ -118,7 +120,17 @@ test('UPS estimates remain read-only, clear when package type changes, and retai
     expect((weightLabel?.querySelector('input') as HTMLInputElement).value).toBe('2');
   } finally { act(() => root.unmount()); container.remove(); shipment.packages = originalPackages; upsRateCall.mockClear(); }
 });
-const { FulfillmentShipmentEditor, matchRefreshedUpsOption } = require('./fulfillment-shipment-detail');
+const { FulfillmentShipmentEditor: Editor, matchRefreshedUpsOption } =
+  require('./fulfillment-shipment-detail') as typeof import('./fulfillment-shipment-detail');
+
+function FulfillmentShipmentEditor(props: React.ComponentProps<typeof Editor>) {
+  const [queryClient] = React.useState(() => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity, gcTime: Infinity } } });
+    client.setQueryData(['shipment-ups-payer', props.shipmentId ?? 'shipment-1'], { mode: 'company' });
+    return client;
+  });
+  return <QueryClientProvider client={queryClient}><Editor {...props} /></QueryClientProvider>;
+}
 function button(container: HTMLElement, text: string) { return Array.from(container.querySelectorAll('button')).find(button => button.textContent?.trim() === text)!; }
 function packageInput(container: HTMLElement, label: string) { return Array.from(container.querySelectorAll('label')).find(element => element.textContent?.includes(label))?.querySelector('input') as HTMLInputElement; }
 afterEach(() => { for (const key of Object.keys(shipment)) delete shipment[key]; Object.assign(shipment, JSON.parse(JSON.stringify(initialShipment))); save.mockImplementation(persistDraft); upsRateCall.mockImplementation(async () => ({ rates: [{ optionId: '0', serviceCode: '03', serviceName: 'UPS Ground', currency: 'USD', total: '18.75', negotiated: false, estimatedArrival: null }] })); jest.clearAllMocks(); fulfillmentByOrder = {}; immutableQuery = false; shipmentFixtures = {}; documentSource = { data: { sender: sourceSender }, isLoading: false }; location = { pathname: '/fulfillment/shipments/shipment-1', search: '', hash: '', state: null }; });
@@ -817,6 +829,45 @@ test('Reopen for Shipping requires confirmation, retains a carrier error, and op
     expect(navigate).toHaveBeenCalledWith('/fulfillment/shipments/replacement-1', expect.anything());
     expect(save).not.toHaveBeenCalled(); expect(mark).not.toHaveBeenCalled();
   } finally { act(() => root.unmount()); container.remove(); shipment.items = originalItems; shipment.packages = originalPackages; shipment.status = originalStatus; repackAvailability = undefined; }
+});
+
+test('a saved FedEx carrier opens manual tracking without launching UPS', async () => {
+  shipment.carrier = 'FedEx';
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  try {
+    await act(async () => root.render(<FulfillmentShipmentEditor />));
+    expect(container.querySelector<HTMLSelectElement>('section[aria-label="Shipment carrier"] select')?.value).toBe('FedEx');
+    expect(container.textContent).toContain('Carrier & Tracking');
+    expect(button(container, 'Get UPS Rates')).toBeUndefined();
+    expect(button(container, 'Buy UPS Label')).toBeUndefined();
+    expect(upsRateCall).not.toHaveBeenCalled();
+  } finally { act(() => root.unmount()); }
+});
+
+test('changing the shipment carrier hides UPS and clears the old quote while retaining packed items', async () => {
+  jest.useFakeTimers();
+  shipment.carrier = 'UPS';
+  Object.assign(shipment.packages[0], { weightLbs: '2', dimLengthIn: '10', dimWidthIn: '8', dimHeightIn: '4' });
+  upsRateCall.mockResolvedValueOnce({ rates: [quotedGround()], quoteId: 'prior-ups-quote',
+    environment: 'live', expiresAt: '2099-01-01T00:00:00Z' });
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  try {
+    await act(async () => root.render(<FulfillmentShipmentEditor />));
+    await selectGroundRate(container);
+    const selector = container.querySelector<HTMLSelectElement>('section[aria-label="Shipment carrier"] select')!;
+    act(() => Simulate.change(selector, { target: { value: 'USPS' } } as any));
+    expect(button(container, 'Buy UPS Label')).toBeUndefined();
+    await act(async () => { jest.advanceTimersByTime(500); await Promise.resolve(); });
+    expect(save).toHaveBeenCalledWith(expect.objectContaining({ carrier: 'USPS' }));
+    expect(shipment.items).toEqual(initialShipment.items);
+    expect(shipment.shippingContext).toEqual(initialShipment.shippingContext);
+    act(() => Simulate.change(selector, { target: { value: 'UPS' } } as any));
+    expect(button(container, 'Buy UPS Label').disabled).toBe(true);
+    expect(upsRateCall).toHaveBeenCalledTimes(1);
+    expect(upsPurchaseCall).not.toHaveBeenCalled();
+  } finally { act(() => root.unmount()); jest.useRealTimers(); }
 });
 
 test('package inputs are visible immediately and Get UPS Rates saves the current values first', async () => {

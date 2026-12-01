@@ -5,6 +5,8 @@ import { resolveShipmentShippingContext, validateShipmentShippingContext } from 
 import { getShippingDocumentSource } from '../shippingDocumentService';
 import { administrativeCorrectionPreview, administrativeReopenedByLine, ADMINISTRATIVE_FULFILLMENT_REOPENED } from '@shared/administrativeFulfillment';
 import { effectiveOrderFulfillmentMethod } from '@shared/orderFulfillmentMethod';
+import { inheritedShipmentCarrier, normalizeShippingCarrier } from '@shared/shippingCarrier';
+import { carrierSelectionRequiredSql, chooseShipmentCarrierMessage } from './shipmentCarrier';
 import { currentPickupHistoryNote, fulfillmentHistoryNoteSchema, PICKUP_HISTORY_NOTE_UPDATED } from "@shared/fulfillmentHistoryNote";
 import { effectivePickupDateSchema } from '@shared/pickupEffectiveDate';
 import { organizationBusinessToday, validOrganizationTimezone } from '../../lib/orderDueDate';
@@ -39,6 +41,7 @@ import {
   shipments,
   upsLabelPurchases,
   upsPackageLabels,
+  upsShipmentRateQuotes,
   users,
 } from '@shared/schema';
 import { FulfillmentHttpError, type DerivedOrderFulfillmentStatus, type FulfillmentDetailDto, type QueueRowDto } from './types';
@@ -339,6 +342,7 @@ export class ShipmentRepo {
     primaryOrderId?: string;
     createdByUserId?: string | null;
     autoInitializeAllocations?: boolean;
+    carrier?: string | null;
     shippingContext?: ShipmentShippingContext | null;
   }, executor?: DbExecutor) {
     const primaryOrderId = payload.primaryOrderId || payload.orderIds[0];
@@ -349,7 +353,7 @@ export class ShipmentRepo {
       await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${orgId} || ':' || ${primaryOrderId || ''}))`);
       // Coordinate with method recovery: a Pickup Order cannot acquire a new
       // active DRAFT after recovery has inspected and voided existing drafts.
-      const linkedOrders = await tx.select({ id: orders.id, shippingMethod: orders.shippingMethod,
+      const linkedOrders = await tx.select({ id: orders.id, shippingMethod: orders.shippingMethod, carrier: orders.carrier,
         state: orders.state, status: orders.status, canceledAt: orders.canceledAt })
         .from(orders).where(and(eq(orders.organizationId, orgId), inArray(orders.id, payload.orderIds)))
         .orderBy(orders.id).for('no key update', { of: orders });
@@ -362,9 +366,13 @@ export class ShipmentRepo {
       const [{ count }] = await tx.select({ count: sql<number>`COUNT(*)::int` }).from(shipments)
         .where(and(eq(shipments.organizationId, orgId), eq(shipments.primaryOrderId, primaryOrderId)));
       const reference = `SH-${order?.orderNumber || 'MULTI'}-${String(Number(count || 0) + 1).padStart(2, '0')}`;
+      const carrierSelection = payload.carrier === undefined
+        ? inheritedShipmentCarrier(linkedOrders.map(order => effectiveOrderFulfillmentMethod(order.shippingMethod) === 'ship' ? order.carrier : null))
+        : { carrier: payload.carrier, carrierSelectionRequired: false };
       const [shipment] = await tx.insert(shipments).values({
         organizationId: orgId, status: 'DRAFT', scope: payload.scope, orderId: primaryOrderId,
         primaryOrderId, shipmentReference: reference, createdByUserId: safeCreatedByUserId,
+        carrier: carrierSelection.carrier,
         shippingContext: payload.shippingContext ?? await resolveShipmentShippingContext(orgId, payload.orderIds, tx),
       }).returning();
       if (payload.orderIds.length > 0) {
@@ -376,6 +384,7 @@ export class ShipmentRepo {
         organizationId: orgId, actorUserId: safeCreatedByUserId, entityType: 'SHIPMENT', entityId: shipment.id,
         eventType: 'SHIPMENT_CREATED', payloadJson: {
           orderIds: payload.orderIds, scope: payload.scope, shipmentReference: reference,
+          ...(carrierSelection.carrierSelectionRequired ? { carrierSelectionRequired: true } : {}),
           ...(payload.autoInitializeAllocations ? { autoInitializeAllocations: true } : {}),
         },
       });
@@ -515,7 +524,13 @@ export class ShipmentRepo {
         const ids = links.map(link => link.orderId);
         const shippingContext = validateShipmentShippingContext(input.patch.shippingContext ?? shipment.shippingContext
           ?? await resolveShipmentShippingContext(orgId, ids, tx as any), ids);
-        await this.patchDraftShipment(orgId, shipmentId, { ...input.patch, shippingContext }, tx as any);
+        const carrier = input.patch.carrier === undefined ? undefined : normalizeShippingCarrier(input.patch.carrier);
+        if (carrier !== undefined && carrier !== normalizeShippingCarrier(shipment.carrier)) {
+          const now = new Date();
+          await tx.update(upsShipmentRateQuotes).set({ expiresAt: now }).where(and(eq(upsShipmentRateQuotes.organizationId, orgId),
+            eq(upsShipmentRateQuotes.shipmentId, shipmentId), gt(upsShipmentRateQuotes.expiresAt, now)));
+        }
+        await this.patchDraftShipment(orgId, shipmentId, { ...input.patch, carrier, shippingContext }, tx as any);
         if (input.packages) await this.patchDraftShipmentPackages(orgId, shipmentId, input.packages, tx as any);
         if (input.items) {
           const replacement = await this.replaceDraftShipmentItems(orgId, shipmentId, input.items, tx as any);
@@ -808,7 +823,7 @@ export class ShipmentRepo {
       `);
 
       const [shipment] = await tx
-        .select({ ...getTableColumns(shipments), repackSourceId: repackSourceSql })
+        .select({ ...getTableColumns(shipments), repackSourceId: repackSourceSql, carrierSelectionRequired: carrierSelectionRequiredSql })
         .from(shipments)
         .where(and(eq(shipments.id, shipmentId), eq(shipments.organizationId, orgId)))
         .limit(1);
@@ -821,6 +836,9 @@ export class ShipmentRepo {
         if (replay) return { ok: true as const, shipment, replayed: true, repackSourceId: shipment.repackSourceId };
       }
       if (shipment.status !== 'DRAFT') return { ok: false as const, code: 'INVALID_STATE', message: 'Only DRAFT shipments can be marked SHIPPED' };
+      if (shipment.carrierSelectionRequired) return {
+        ok: false as const, code: 'SHIPMENT_CARRIER_REQUIRED', message: chooseShipmentCarrierMessage,
+      };
       if (options.expectedUpdatedAt && new Date(shipment.updatedAt).toISOString() !== options.expectedUpdatedAt) return {
         ok: false as const, code: 'SHIPMENT_CHANGED', message: 'Shipment details or allocations changed after review. Preview the bulk action again.' };
       const [unresolvedUps] = await tx.select({ id: upsLabelPurchases.id }).from(upsLabelPurchases).where(and(
@@ -1069,7 +1087,7 @@ export class ShipmentRepo {
       if (!orderIds.includes(primaryOrderId)) throw new FulfillmentHttpError(409, 'The original shipment has no allocation for its primary order. Review the original allocations.', 'REPACK_ALLOCATION_MISMATCH');
       const replacement = await this.createDraftShipment(orgId, {
         orderIds, primaryOrderId, scope: orderIds.length > 1 ? 'MULTI_ORDER' : 'SINGLE_ORDER',
-        createdByUserId: actorUserId, shippingContext: source.shippingContext,
+        createdByUserId: actorUserId, carrier: source.carrier, shippingContext: source.shippingContext,
       }, runner);
       const linkedOrders = await tx.select().from(orders).where(and(eq(orders.organizationId, orgId), inArray(orders.id, orderIds)));
       if (linkedOrders.some(order => !['open', 'production_complete', 'closed'].includes(String(order.state)))) {
@@ -1279,7 +1297,7 @@ export class ShipmentRepo {
 
   async getShipmentById(orgId: string, shipmentId: string) {
     const [shipment] = await this.dbInstance
-      .select({ ...getTableColumns(shipments), repackSourceId: repackSourceSql })
+      .select({ ...getTableColumns(shipments), repackSourceId: repackSourceSql, carrierSelectionRequired: carrierSelectionRequiredSql })
       .from(shipments)
       .where(and(eq(shipments.id, shipmentId), eq(shipments.organizationId, orgId)))
       .limit(1);

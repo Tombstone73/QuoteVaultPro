@@ -4,6 +4,7 @@ import { Simulate } from "react-dom/test-utils";
 import { afterEach, beforeEach, describe, expect, it, jest } from "@jest/globals";
 import { UpsPayerFields, upsPayerDraft } from "./UpsPayerFields";
 import { OrderFulfillmentPanel } from "./OrderFulfillmentPanel";
+import { ShippingCarrierField } from "./ShippingCarrierField";
 
 describe("OrderFulfillmentPanel customer address copy", () => {
   let container: HTMLDivElement;
@@ -62,6 +63,28 @@ describe("OrderFulfillmentPanel customer address copy", () => {
     expect(container.querySelector("textarea")).toBeNull();
     expect(container.textContent).not.toContain("Bill UPS Transportation To");
     expect(container.textContent).toContain("Ship To");
+  });
+
+  it("offers one preferred carrier with Not Specified as the default and an Other name", () => {
+    function OrderShippingFields() {
+      const [carrier, setCarrier] = React.useState("");
+      return <OrderFulfillmentPanel presentation="order-entry" mode="quote" fulfillmentMethod="ship" isEditingFulfillment
+        shippingCarrierFields={<ShippingCarrierField label="Preferred Shipping Carrier" value={carrier} onChange={setCarrier} />}
+        upsBillingFields={carrier === "UPS" ? <UpsPayerFields value={{ mode: "company" }} onChange={jest.fn()} /> : undefined} />;
+    }
+    act(() => root.render(<OrderShippingFields />));
+    const selector = Array.from(container.querySelectorAll("label")).find(label => label.textContent?.startsWith("Preferred Shipping Carrier"))!.querySelector("select")!;
+    expect(selector.value).toBe("Not Specified");
+    expect(Array.from(selector.options).map(option => option.value)).toEqual(["Not Specified", "UPS", "FedEx", "USPS", "Other"]);
+    expect(container.textContent).not.toContain("Bill UPS Transportation To");
+    act(() => { selector.value = "UPS"; Simulate.change(selector); });
+    expect(container.textContent).toContain("Bill UPS Transportation To");
+    act(() => { selector.value = "Other"; Simulate.change(selector); });
+    expect(container.textContent).not.toContain("Bill UPS Transportation To");
+    const name = Array.from(container.querySelectorAll("label")).find(label => label.textContent === "Carrier name")!.querySelector("input")!;
+    act(() => { name.value = "Regional Freight"; Simulate.change(name); });
+    expect(name.value).toBe("Regional Freight");
+    expect(selector.value).toBe("Other");
   });
 
   it("defaults to our account, revealing separate account details only when selected", () => {

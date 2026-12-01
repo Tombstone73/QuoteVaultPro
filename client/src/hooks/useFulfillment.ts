@@ -247,6 +247,7 @@ export interface ShipmentDetail {
   scope: "SINGLE_ORDER" | "MULTI_ORDER";
   orderId: string | null;
   primaryOrderId: string | null;
+  carrierSelectionRequired?: boolean;
   carrier: string | null;
   serviceLevel: string | null;
   trackingNumber: string | null;

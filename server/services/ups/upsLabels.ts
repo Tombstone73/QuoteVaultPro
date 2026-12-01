@@ -1,3 +1,4 @@
+import { assertUpsShipmentCarrier, carrierSelectionRequiredSql } from '../fulfillment/shipmentCarrier';
 import { createHash, randomUUID } from 'node:crypto';
 import { and, eq, getTableColumns, inArray, ne, sql } from 'drizzle-orm';
 import { companySettings, fulfillmentEvents, invoices, orderLineItems, orders, shipmentItems, shipmentOrders, shipmentPackages, shipments,
@@ -298,8 +299,8 @@ export async function buyUpsLabel(orgId: string, shipmentId: string, input: {
   customerCharge?: { source: 'selected_rate'; expectedShippingCents?: number }
     | { source: 'manual'; shippingCents: number; expectedOrderUpdatedAt: string };
 }, actorUserId?: string | null) {
-  const credentials = await upsRateCredentials(orgId);
   const details = await resolveUpsShippingContext(orgId, shipmentId);
+  const credentials = await upsRateCredentials(orgId);
   if (!details.packages.length) throw new FulfillmentHttpError(409, 'All boxes already have external tracking.', 'UPS_NO_UNLABELED_PACKAGES');
   if (details.packages.length > 1 && !supportsUpsPackageReference(details.origin.country, details.destination.country))
     throw new FulfillmentHttpError(409,
@@ -312,9 +313,10 @@ export async function buyUpsLabel(orgId: string, shipmentId: string, input: {
   // Validate the carrier's payer requirements before recording a purchase attempt.
   upsTransportationCharge(credentials.accountNumber, details.payer, details.destination.country);
   const attempt = await db.transaction(async tx => {
-    const [shipment] = await tx.select({ ...getTableColumns(shipments), repackSourceId: repackSourceSql })
+    const [shipment] = await tx.select({ ...getTableColumns(shipments), repackSourceId: repackSourceSql, carrierSelectionRequired: carrierSelectionRequiredSql })
       .from(shipments).where(and(eq(shipments.organizationId, orgId), eq(shipments.id, shipmentId))).for('update').limit(1);
     if (!shipment || shipment.status !== 'DRAFT') throw new FulfillmentHttpError(409, 'Only a saved DRAFT shipment can purchase a label.', 'UPS_INVALID_SHIPMENT');
+    assertUpsShipmentCarrier(shipment);
     if (shipment.updatedAt.getTime() !== details.shipment.updatedAt.getTime()) throw new FulfillmentHttpError(409,
       'Shipment changed. Get fresh UPS rates before purchasing.', 'UPS_RATE_STALE');
     const [active] = await tx.select({ id: upsLabelPurchases.id, status: upsLabelPurchases.status }).from(upsLabelPurchases)

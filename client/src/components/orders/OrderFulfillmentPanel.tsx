@@ -60,6 +60,7 @@ type OrderFulfillmentPanelProps = {
   shippingInstructions?: string | null;
   shipToData?: ShipToData;
   shippingCents?: number | null; // Shipping cost in cents (quote mode)
+  shippingCarrierFields?: ReactNode;
   upsBillingFields?: ReactNode;
   shippingPriceLabel?: string;
   shipments?: Shipment[];
@@ -122,6 +123,7 @@ export function OrderFulfillmentPanel({
   shippingInstructions,
   shipToData,
   shippingCents,
+  shippingCarrierFields,
   upsBillingFields,
   shippingPriceLabel,
   shipments = [],
@@ -564,6 +566,7 @@ export function OrderFulfillmentPanel({
               )}
             </div>
 
+            {shippingCarrierFields}
             {upsBillingFields}
             {/* Shipping / Delivery Price */}
             {(fulfillmentMethod === "ship" || fulfillmentMethod === "deliver") && (

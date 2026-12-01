@@ -1,3 +1,5 @@
+import { ShippingCarrierField } from '@/components/orders/ShippingCarrierField';
+import { allowsUpsShipping, normalizeShippingCarrier } from '@shared/shippingCarrier';
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { UpsPayerFields, upsPayerDraft, upsPayerLabel } from "@/components/orders/UpsPayerFields";
 import { upsTransportationPayerInputSchema, type UpsPayerEvidence, type UpsPayerView, type UpsTransportationPayerInput } from "@shared/upsTransportationPayer";
@@ -389,17 +391,21 @@ function ShipmentEditor({
   const createPackage = useCreateShipmentPackageMutation(shipmentId || "");
 
   const shipment = shipmentQuery.data;
+  const selectedCarrier = normalizeShippingCarrier(form.carrier);
+  const carrierSelectionRequired = !!shipment?.carrierSelectionRequired && selectedCarrier === null;
+  const carrierNameRequired = selectedCarrier === "Other" && form.carrier !== shipment?.carrier;
+  const upsCarrierPermitted = !carrierSelectionRequired && allowsUpsShipping(selectedCarrier);
   const queryClient = useQueryClient();
   const upsPayerPath = `/api/fulfillment/shipments/${shipmentId}/ups-payer`;
   const upsPayerQueryKey = ["shipment-ups-payer", shipmentId];
   const upsPayerQuery = useQuery({
     queryKey: upsPayerQueryKey,
     queryFn: ({ signal }) => apiCall<UpsPayerView>(upsPayerPath, { signal }),
-    enabled: !!shipmentId && shipment?.status === 'DRAFT',
+    enabled: !!shipmentId && shipment?.status === 'DRAFT' && upsCarrierPermitted,
   });
   const upsPayer = upsPayerQuery.data;
   const pinnedPayer = upsLabelHistory.find(row => row.status === 'PURCHASED')?.transportationPayer;
-  const visiblePayer = shipment?.status === 'DRAFT' ? upsPayer : pinnedPayer;
+  const visiblePayer = shipment?.status === 'DRAFT' ? (upsCarrierPermitted ? upsPayer : undefined) : pinnedPayer;
   const externalPayer = visiblePayer?.mode === 'third_party' || visiblePayer?.mode === 'receiver';
   const payerBlocksUps = !upsPayer || upsPayer.mode === 'conflict' || upsPayerQuery.isError || payerDraft !== null || payerSaving;
   useWorkspaceTitle(embedded ? undefined : shipment
@@ -418,7 +424,7 @@ function ShipmentEditor({
   const hasManualTracking = Boolean(shipment?.packages.some(pkg => pkg.manualTrackingNumber));
   const editableCustomerCharge = !isReplacement && singleCustomerCharge &&
     ['pending', 'no_charge'].includes(singleCustomerCharge.billingStatus) ? singleCustomerCharge : null;
-  const eligibleRateChargeCents = upsPayer?.mode === 'company' && shipment?.status === 'DRAFT' && upsEnvironment === 'live' && !hasManualTracking &&
+  const eligibleRateChargeCents = upsCarrierPermitted && upsPayer?.mode === 'company' && shipment?.status === 'DRAFT' && upsEnvironment === 'live' && !hasManualTracking &&
     editableCustomerCharge && selectedUpsRate && upsQuoteId && !upsRatesStale
     ? upsCustomerChargeCents(selectedUpsRate, customerShippingHandlingFeeCents) : null;
   const selectedRateChargeCents = editableCustomerCharge?.shippingChargeDecision === 'unset' ? eligibleRateChargeCents : null;
@@ -797,7 +803,7 @@ function ShipmentEditor({
     }
   }, [draftKey]);
   const documentActionsDisabled = trackingDirty || trackingBusy || !!hasUnsavedChanges || validationErrors.size > 0 || draftSaveState === 'saving' || draftSaveState === 'failed' || loadingOrders || updateShipment.isPending;
-  const upsRateKey = JSON.stringify({ shipmentId: shipment?.id, payer: upsPayer,
+  const upsRateKey = JSON.stringify({ shipmentId: shipment?.id, payer: upsPayer, carrier: selectedCarrier, carrierSelectionRequired,
     destination: addressKey(shippingContext?.destination),
     sender: shippingContext?.blindShipping ? addressKey(shippingContext.blindSender) : null,
     packages: shipment?.packages.map((pkg, index) => [pkg.id, pkg.manualTrackingNumber ?? null, upsPackageTypes[pkg.id] ?? pkg.upsPackagingType,
@@ -813,7 +819,9 @@ function ShipmentEditor({
   }, [upsRateKey]);
 
   const requestUpsRates = async (): Promise<UpsQuoteResponse | null> => {
-    if (!shipment || shipment.status !== 'DRAFT' || payerBlocksUps || upsRequestInFlight.current || trackingDirty || trackingBusy) return null;
+    if (!upsCarrierPermitted || !shipment || shipment.status !== 'DRAFT' || payerBlocksUps ||
+      upsRequestInFlight.current || trackingDirty || trackingBusy) return null;
+    const ratedShipmentId = shipment.id;
     upsRequestInFlight.current = true;
     setUpsRatesLoading(true);
     setUpsRateError(null);
@@ -825,13 +833,16 @@ function ShipmentEditor({
     const requestedKey = upsRateKeyRef.current;
     const requestedEpoch = upsRateEpoch.current;
     const current = latestDraft.current;
-    const packages = readUpsPackages(current.shipment!.packages, current.form, current.packageFieldsById, current.upsPackageTypes);
+    if (!mounted.current || current.shipment?.id !== ratedShipmentId || !allowsUpsShipping(current.form.carrier)) {
+      setUpsRatesLoading(false); upsRequestInFlight.current = false; return null;
+    }
+    const packages = readUpsPackages(current.shipment.packages, current.form, current.packageFieldsById, current.upsPackageTypes);
     if (!packages.length || packages.some(pkg => pkg.invalid.length > 0)) {
       setUpsRateError('Enter a positive weight and length, width, and height for every package.');
       setUpsRatesLoading(false); upsRequestInFlight.current = false; return null;
     }
     try {
-      const result = await apiCall<UpsQuoteResponse>(`/api/fulfillment/shipments/${current.shipment!.id}/ups-rates`,
+      const result = await apiCall<UpsQuoteResponse>(`/api/fulfillment/shipments/${ratedShipmentId}/ups-rates`,
         { method: 'POST', body: JSON.stringify({ packages: packages.map(pkg => pkg.body) }) });
       if (requestedKey === upsRateKeyRef.current && requestedEpoch === upsRateEpoch.current) {
         upsRatePresented.current = true; setUpsRatesStale(false); setUpsRates(result.rates); setUpsQuoteId(result.quoteId);
@@ -1006,7 +1017,7 @@ function ShipmentEditor({
   };
 
   const buySelectedUpsLabel = async () => {
-    if (!shipmentId || !upsQuoteId || !selectedUpsOptionId || purchaseBlockers.length || upsPurchaseInFlight.current || billingInFlight.current) return;
+    if (!upsCarrierPermitted || !shipmentId || !upsQuoteId || !selectedUpsOptionId || purchaseBlockers.length || upsPurchaseInFlight.current || billingInFlight.current) return;
     let customerCharge = editedChargeReady && chargeCents !== null && editableCustomerCharge
       ? { source: 'manual' as const, shippingCents: chargeCents, expectedOrderUpdatedAt: new Date(editableCustomerCharge.updatedAt).toISOString() }
       : useAutomaticCharge && selectedRateChargeCents !== null
@@ -1021,7 +1032,7 @@ function ShipmentEditor({
           : draftSaveError ?? 'The latest draft details could not be verified as saved. Review the save status and retry; no purchase request was sent.');
         return;
       }
-      if (!mounted.current || latestDraft.current.shipment?.id !== shipmentId) return;
+      if (!mounted.current || latestDraft.current.shipment?.id !== shipmentId || !allowsUpsShipping(latestDraft.current.form.carrier)) return;
       let purchaseQuoteId = upsQuoteId;
       let purchaseOptionId = selectedUpsOptionId;
       if (!upsQuoteExpiresAt || Date.parse(upsQuoteExpiresAt) <= Date.now() + 5_000) {
@@ -1194,7 +1205,7 @@ function ShipmentEditor({
   const allBoxesHaveManualTracking = hasManualTracking && shipment?.packages.every(box => box.manualTrackingNumber);
   const markShippedDisabled =
     loadingOrders || shipment?.orders.some(order => !fulfillmentByOrderId[order.orderId]) || !shipment ||
-    shipment.status !== "DRAFT" ||
+    shipment.status !== "DRAFT" || carrierSelectionRequired || carrierNameRequired ||
     trackingDirty || trackingBusy ||
     ((isReplacement || hasManualTracking) && shipment.packages.some(box => !box.manualTrackingNumber &&
       !shipment.trackingPackages?.some(track => track.packageId === box.id && track.source === 'purchased'))) ||
@@ -1220,6 +1231,7 @@ function ShipmentEditor({
     const snapshot = latestDraft.current;
     const currentShipment = snapshot.shipment;
     if (!shipmentId || !currentShipment || currentShipment.status !== 'DRAFT') return false;
+    if (normalizeShippingCarrier(snapshot.form.carrier) === "Other" && snapshot.form.carrier !== currentShipment.carrier) return false;
     const allocationsReady = !snapshot.loadingOrders &&
       currentShipment.orders.every(order => Boolean(snapshot.fulfillmentByOrderId[order.orderId])) &&
       snapshot.validationErrors.size === 0;
@@ -1255,7 +1267,7 @@ function ShipmentEditor({
     const payload: DraftPatch = {
       expectedUpdatedAt: savedShipmentRevision.current ?? new Date(currentShipment.updatedAt).toISOString(),
       clientRequestId: mutationId,
-      carrier: snapshot.form.carrier || null, serviceLevel: snapshot.form.serviceLevel || null,
+      carrier: normalizeShippingCarrier(snapshot.form.carrier), serviceLevel: snapshot.form.serviceLevel || null,
       trackingNumber: snapshot.form.trackingNumber || null, shipDate: snapshot.form.shipDate || null,
       internalNotes: snapshot.form.internalNotes || null,
       ...(snapshot.shippingContext ? { shippingContext: snapshot.shippingContext } : {}),
@@ -2024,7 +2036,15 @@ function ShipmentEditor({
                 })}
               </div>
             </div>
-            {isDraft && <section className="rounded-xl border border-border bg-card p-4 space-y-3" aria-label="UPS rates">
+            {isDraft && <section aria-label="Shipment carrier" className="rounded-xl border border-border bg-card p-4 space-y-2">
+              <ShippingCarrierField label="Shipment Carrier" value={form.carrier}
+                disabled={upsDraftLocked || !upsStateLoaded || upsPurchaseInFlight.current || payerSaving || payerDraft !== null}
+                onChange={carrier => setForm(previous => ({ ...previous, carrier }))} />
+              {carrierSelectionRequired && <p role="alert" className="text-sm text-destructive">The linked Orders specify different carriers. Choose a carrier for this shipment.</p>}
+              {carrierNameRequired && <p role="alert" className="text-sm text-destructive">Enter the carrier name.</p>}
+              {!upsCarrierPermitted && !carrierSelectionRequired && <p className="text-xs text-muted-foreground">Enter tracking for labels obtained outside PrintersHero.</p>}
+            </section>}
+            {isDraft && upsCarrierPermitted && <section className="rounded-xl border border-border bg-card p-4 space-y-3" aria-label="UPS rates">
               <div><h3 className="text-sm font-bold">UPS carrier rate estimates</h3><p className="text-xs text-muted-foreground">Rates use the saved DRAFT destination and Company Settings origin. Selecting a service does not buy a label. Customer shipping charge is saved separately from UPS carrier cost.</p>
                 <label className="mt-3 grid max-w-xs gap-1 text-xs font-medium">Planned Ship Date
                   <input aria-label="Planned Ship Date" type="date" value={form.shipDate} disabled={!isDraft || upsDraftLocked}
@@ -2116,7 +2136,7 @@ function ShipmentEditor({
                     {automaticPreview && selectedUpsRate && <p>{selectedUpsRate.serviceName} · Estimated carrier cost: {selectedUpsRate.currency} {selectedUpsRate.total}</p>}
                     <p>Customer shipping charge · Order {row.orderNumber}: <strong>{displayCents === null ? 'Unset' : `USD ${(displayCents / 100).toFixed(2)}`}</strong></p>
                     {automaticPreview && <p className="text-xs text-muted-foreground">Automatically based on the selected UPS rate. Editable. Buying the label saves this amount.</p>}
-                    {editedPreview && <p className="text-xs text-muted-foreground">{isDraft ? 'Manual amount. Buying the label saves this amount.' : 'Manual amount. Save it to update the customer shipping charge.'}</p>}
+                    {editedPreview && <p className="text-xs text-muted-foreground">{isDraft && upsCarrierPermitted ? 'Manual amount. Buying the label saves this amount.' : 'Manual amount. Save it to update the customer shipping charge.'}</p>}
                     {!automaticPreview && !editedPreview && row.shippingChargeDecision === 'ups_rate' &&
                       <p className="text-xs text-muted-foreground">Saved from a UPS rate.</p>}
                     <p>Billing status: {row.billingStatus === 'invoiced' ? 'Invoiced' : row.billingStatus === 'review'
@@ -2131,7 +2151,7 @@ function ShipmentEditor({
                   </div>
                 );
               })}
-              {shipment.status === 'SHIPPED' && customerChargeControls}
+              {(shipment.status === 'SHIPPED' || (isDraft && !upsCarrierPermitted)) && customerChargeControls}
             </section>}
             {(upsLabelHistory.length > 0 || upsActionError || upsActionMessage) && <section ref={upsLabelHistorySection} aria-label="UPS label history" className="rounded-xl border border-border bg-card p-4 space-y-3">
               <h3 className="text-sm font-bold">UPS labels and carrier cost</h3>
@@ -2241,7 +2261,8 @@ function ShipmentEditor({
                 <div className="border-b border-border bg-muted/30 px-4 py-3"><h3 className="text-sm font-bold">Carrier &amp; Tracking</h3></div>
                 <div className="grid grid-cols-1 gap-3 p-4 sm:grid-cols-2">
                   {([["carrier", "Carrier"], ["serviceLevel", "Service Level"], ["trackingNumber", "Tracking Number"]] as const)
-                    .filter(([key]) => key !== 'trackingNumber' || shipment.packages.length <= 1 || shipment.trackingPackages?.some(track => track.source === 'legacy'))
+                    .filter(([key]) => !(isDraft && key === 'carrier') &&
+                      (key !== 'trackingNumber' || shipment.packages.length <= 1 || shipment.trackingPackages?.some(track => track.source === 'legacy')))
                     .map(([key, label]) => <label key={key} className="grid min-w-0 gap-1 text-xs font-medium text-muted-foreground">{label}<div className="flex gap-1">
                       <input aria-label={label} type="text" className="h-9 min-w-0 flex-1 rounded border border-input bg-background px-2 text-sm text-foreground"
                         value={form[key]} disabled={!isDraft || upsDraftLocked} onChange={event => setForm(previous => ({ ...previous, [key]: event.target.value }))} />

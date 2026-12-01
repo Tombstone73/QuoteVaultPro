@@ -1,3 +1,4 @@
+import { assertUpsShipmentCarrier } from '../fulfillment/shipmentCarrier';
 import { readShipmentUpsPayer } from './upsPayers';
 import { and, eq, inArray } from 'drizzle-orm';
 import { auditLogs, companySettings, invoices, orders, shipmentOrders, shipments, upsShipmentRateQuotes } from '@shared/schema';
@@ -101,6 +102,7 @@ export async function billShipmentCustomerCharge(input: {
     if (linkedOrders.length !== 1) throw new FulfillmentHttpError(409,
       'Set each customer charge through its Order. Combined shipments require a reviewed allocation.', 'UPS_COMBINED_CHARGE_ALLOCATION_REQUIRED');
     const order = linkedOrders[0].order;
+    if (charge.shippingChargeRateQuoteId) assertUpsShipmentCarrier(shipment);
     if (charge.shippingChargeRateQuoteId && (await readShipmentUpsPayer(tx, organizationId, shipmentId, [order.id])).mode !== 'company') {
       throw new FulfillmentHttpError(409, 'Customer UPS transportation cannot be added to the Invoice. Enter a separate handling charge if authorized.', 'UPS_EXTERNAL_PAYER_CHARGE');
     }

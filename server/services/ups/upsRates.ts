@@ -1,3 +1,4 @@
+import { assertUpsShipmentCarrier } from '../fulfillment/shipmentCarrier';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { eq } from 'drizzle-orm';
 import { companySettings, upsShipmentRateQuotes } from '@shared/schema';
@@ -148,6 +149,7 @@ export async function resolveUpsShippingContext(orgId: string, shipmentId: strin
   const shipment = await canonicalFulfillmentOperations.getShipment(orgId, shipmentId);
   if (!shipment) throw new FulfillmentHttpError(404, 'Shipment not found.', 'NOT_FOUND');
   if (shipment.status !== 'DRAFT') throw new FulfillmentHttpError(409, 'UPS labels and rates require a DRAFT shipment.', 'UPS_INVALID_SHIPMENT');
+  assertUpsShipmentCarrier(shipment);
   const context = shipment.shippingContext;
   if (!context) throw new FulfillmentHttpError(409, 'Save a shipping destination before requesting rates.', 'UPS_DESTINATION_MISSING');
   const destination = normalizeUpsAddress(context.destination);

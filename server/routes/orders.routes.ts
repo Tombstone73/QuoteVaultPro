@@ -1,3 +1,4 @@
+import { shippingCarrierSchema } from '@shared/shippingCarrier';
 import { runProofGenerationRequest } from "../services/proofGenerationRequest";
 import { lockOrderProductionOverrideLines, productionOverrideRetryError, productionOverrideTiming } from "../services/orderProductionOverrideBoundary";
 import { FulfillmentService } from "../services/fulfillment/service";
@@ -2784,7 +2785,7 @@ export async function registerOrderRoutes(
                 status: orderFields.status || 'new',
                 ...snapshotData,
                 trackingNumber: orderFields.trackingNumber || undefined,
-                carrier: orderFields.carrier || undefined,
+                carrier: orderFields.carrier === undefined ? undefined : shippingCarrierSchema.parse(orderFields.carrier),
                 carrierAccountNumber: orderFields.carrierAccountNumber || undefined,
                 shippingInstructions: orderFields.shippingInstructions || undefined,
             } };
@@ -3013,6 +3014,7 @@ export async function registerOrderRoutes(
 
             // Normalize an explicitly submitted shipping change only. Header-only
             // PATCHes on pickup orders must not gain a synthetic financial field.
+            if (req.body.carrier !== undefined) req.body.carrier = shippingCarrierSchema.parse(req.body.carrier);
             const normalizedShipping = normalizeOrderPatchShipping(req.body, existingOrder.shippingMethod);
             if (normalizedShipping.error) {
                 return res.status(400).json({ message: normalizedShipping.error });
