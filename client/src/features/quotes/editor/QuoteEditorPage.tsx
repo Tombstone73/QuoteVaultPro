@@ -1,3 +1,5 @@
+import { UpsPayerFields } from '@/components/orders/UpsPayerFields';
+import { upsTransportationPayerInputSchema, type UpsTransportationPayerInput } from '@shared/upsTransportationPayer';
 import { editorSemanticEqual, remainingEditorPatch } from '@/lib/editorSemanticState';
 import { useWorkspaceTitle } from "@/features/workspaces/WorkspaceTitle";
 import { workspaceNumberTitle } from "@/features/workspaces/workspaceTitles";
@@ -98,6 +100,7 @@ export function QuoteEditorPage({ mode = "edit", createTarget = "quote" }: Quote
     const { user, isAuthenticated } = useAuth();
     const { preferences: orgPreferences } = useOrgPreferences();
     const { toast } = useToast();
+    const [upsPayer, setUpsPayer] = useState<UpsTransportationPayerInput>({ mode: "company" });
     const state = useQuoteEditorState({ contactOnlyOrder: createTarget === "order" });
     const workspaceQuote = state.quote as { displayNumber?: string | null; numberCore?: number | null; quoteNumber?: string | number } | undefined;
     useWorkspaceTitle(state.isNewQuote || createTarget === "order" ? undefined : workspaceNumberTitle("Quote", workspaceQuote && resolveDocumentDisplayNumber({
@@ -109,7 +112,7 @@ export function QuoteEditorPage({ mode = "edit", createTarget = "quote" }: Quote
     const [detailActionTarget, setDetailActionTarget] = useState<HTMLDivElement | null>(null);
     const [draftShipToData, setDraftShipToData] = useState<Record<string, string | null>>({});
     const draftShipToDataRef = useRef<Record<string, string | null>>({});
-    const hasUnsavedQuoteChanges = state.hasUnsavedChanges || Object.entries(mapShipToPayloadToQuotePatch(draftShipToData)).some(([field,value])=>!editorSemanticEqual(value,(state.quote as unknown as Record<string,unknown> | undefined)?.[field]));
+    const hasUnsavedQuoteChanges = (createTarget === "order" && state.deliveryMethod === "ship" && upsPayer.mode !== "company") || state.hasUnsavedChanges || Object.entries(mapShipToPayloadToQuotePatch(draftShipToData)).some(([field,value])=>!editorSemanticEqual(value,(state.quote as unknown as Record<string,unknown> | undefined)?.[field]));
     const unsavedQuoteRef=useRef(hasUnsavedQuoteChanges);unsavedQuoteRef.current=hasUnsavedQuoteChanges;
     const clearDraftShipToData = (submitted?:Record<string,string|null>) => {
         const remaining=submitted ? remainingEditorPatch(draftShipToDataRef.current,submitted) : {};
@@ -332,6 +335,7 @@ export function QuoteEditorPage({ mode = "edit", createTarget = "quote" }: Quote
         },
         onSuccess: ({ order, warning, recovered }) => {
             markCreateOrderSubmitSucceeded(createOrderSubmitGuardRef.current);
+            setUpsPayer({ mode: "company" });
             queryClient.invalidateQueries({ queryKey: ["orders", "list"] });
             queryClient.invalidateQueries({ queryKey: ["/api/orders", order.id] });
             queryClient.invalidateQueries({ queryKey: ["/api/operational-summary"] });
@@ -970,6 +974,11 @@ export function QuoteEditorPage({ mode = "edit", createTarget = "quote" }: Quote
     const handleCreateOrder = async () => {
         const guard = createOrderSubmitGuardRef.current;
         const recovering = !!guard.submission;
+        const externalPayer = state.deliveryMethod === "ship" && upsPayer.mode !== "company" ? upsPayer : undefined;
+        if (!recovering && externalPayer && (!externalPayer.accountNumber || !upsTransportationPayerInputSchema.safeParse(externalPayer).success)) {
+            toast({ title: "Check the UPS payer details", description: "Enter the six-character account number and its registered billing postal code and country.", variant: "destructive" });
+            return;
+        }
         if (!recovering && configuredOrderSaveRouting === "ask_each_time" && !orderRouteAfterSave) {
             toast({ title: "Choose what happens after save", description: "Select whether to keep line items on the order or route eligible items.", variant: "destructive" });
             return;
@@ -990,6 +999,7 @@ export function QuoteEditorPage({ mode = "edit", createTarget = "quote" }: Quote
                 return {
                     ...state.handlers.buildDirectOrderPayload(idempotencyKey),
                     ...mapShipToPayloadToQuotePatch(draftShipToData),
+                    ...(externalPayer ? { upsPayer: externalPayer } : {}),
                     routeAfterSave: orderRouteAfterSave ?? "save_only",
                 };
             });
@@ -1324,6 +1334,10 @@ export function QuoteEditorPage({ mode = "edit", createTarget = "quote" }: Quote
             shipToData={fulfillmentShipToData}
             shippingInstructions={state.quoteNotes}
             shippingCents={state.shippingCents}
+            upsBillingFields={createTarget === "order" && state.deliveryMethod === "ship" ? (
+                <UpsPayerFields value={upsPayer} onChange={setUpsPayer} disabled={readOnly || createOrderSubmitting || recoveringOrderCreate} />
+            ) : undefined}
+            shippingPriceLabel={createTarget === "order" && state.deliveryMethod === "ship" && upsPayer.mode !== "company" ? "Separate handling charge" : undefined}
             canEditOrder={!readOnly}
             isEditingFulfillment={!readOnly}
             onFulfillmentMethodChange={!readOnly ? saveFulfillmentMethod : undefined}

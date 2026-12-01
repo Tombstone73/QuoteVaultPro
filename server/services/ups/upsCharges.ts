@@ -1,3 +1,4 @@
+import { readShipmentUpsPayer } from './upsPayers';
 import { and, eq, inArray } from 'drizzle-orm';
 import { auditLogs, companySettings, invoices, orders, shipmentOrders, shipments, upsShipmentRateQuotes } from '@shared/schema';
 import { ORDER_SHIPPING_INVOICE_MILESTONE } from '@shared/billingInvoicePolicy';
@@ -100,6 +101,9 @@ export async function billShipmentCustomerCharge(input: {
     if (linkedOrders.length !== 1) throw new FulfillmentHttpError(409,
       'Set each customer charge through its Order. Combined shipments require a reviewed allocation.', 'UPS_COMBINED_CHARGE_ALLOCATION_REQUIRED');
     const order = linkedOrders[0].order;
+    if (charge.shippingChargeRateQuoteId && (await readShipmentUpsPayer(tx, organizationId, shipmentId, [order.id])).mode !== 'company') {
+      throw new FulfillmentHttpError(409, 'Customer UPS transportation cannot be added to the Invoice. Enter a separate handling charge if authorized.', 'UPS_EXTERNAL_PAYER_CHARGE');
+    }
     if (effectiveOrderFulfillmentMethod(order.shippingMethod) === 'pickup' || isCanceledOrder(order)) throw new FulfillmentHttpError(409,
       'An active Shipping or Delivery Order is required to bill shipping.', 'ORDER_NOT_SHIP_ELIGIBLE');
     await lockInvoiceOrderCreation(tx, organizationId, order.id);
@@ -172,6 +176,8 @@ export async function applyUpsRateToCustomerCharge(input: { organizationId: stri
   if (input.intent === 'default_if_unset' && order.shippingChargeDecision !== 'unset')
     return { applied: false, reason: 'An existing customer shipping decision was preserved.', order };
   const details = await resolveUpsShippingContext(input.organizationId, input.shipmentId);
+  if (details.payer.mode !== 'company') throw new FulfillmentHttpError(409,
+    'Customer UPS transportation cannot be added to the Invoice. Enter a separate handling charge if authorized.', 'UPS_EXTERNAL_PAYER_CHARGE');
   if (details.shipment.packages.some(pkg => pkg.manualTrackingNumber)) {
     throw new FulfillmentHttpError(409, 'Set the customer shipping charge on the Order. This UPS quote covers only the boxes without external tracking.', 'UPS_PARTIAL_BOX_QUOTE');
   }

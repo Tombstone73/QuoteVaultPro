@@ -1,12 +1,12 @@
 import { and, eq, inArray, ne, sql } from 'drizzle-orm';
-import { auditLogs, invoices, orders } from '@shared/schema';
+import { auditLogs, invoices, orders, upsLabelPurchases } from '@shared/schema';
 import type { db } from '../../db';
 import { FulfillmentHttpError } from './types';
 
 /** Only the Pickup-to-Shipping workflow introduces this billing checkpoint.
  * Legacy shipments and replacement labels keep their existing policies. */
 export async function assertChangedOrderShippingBilled(
-  tx: Pick<typeof db, 'select'>, organizationId: string, orderIds: string[],
+  tx: Pick<typeof db, 'select'>, organizationId: string, orderIds: string[], externalUpsCandidateId?: string,
 ) {
   if (!orderIds.length) return;
   const changed = await tx.select({
@@ -20,9 +20,17 @@ export async function assertChangedOrderShippingBilled(
   if (!changed.length) return;
   const linked = await tx.select({ orderId: invoices.orderId, shippingCents: invoices.shippingCents }).from(invoices)
     .where(and(eq(invoices.organizationId, organizationId), inArray(invoices.orderId, changed.map(order => order.id)), ne(invoices.status, 'void')));
+  // Use confirmed label evidence for dispatch. A payer draft or a rate quote
+  // cannot replace the billing checkpoint.
+  const [externalLabel] = externalUpsCandidateId ? await tx.select({ id: upsLabelPurchases.id }).from(upsLabelPurchases).where(and(
+    eq(upsLabelPurchases.organizationId, organizationId), eq(upsLabelPurchases.id, externalUpsCandidateId),
+    eq(upsLabelPurchases.status, 'PURCHASED'), eq(upsLabelPurchases.environment, 'live'),
+    sql`${upsLabelPurchases.providerEvidence}->'transportationPayer'->>'mode' in ('receiver', 'third_party')`,
+  )).limit(1) : [];
   for (const order of changed) {
     const active = linked.filter(invoice => invoice.orderId === order.id);
     const billed = active.filter(invoice => invoice.shippingCents > 0);
+    if (externalLabel && order.shippingCents === 0 && billed.length === 0) continue;
     if (order.decision !== 'unset' && (order.shippingCents === 0
       ? order.decision === 'free' && billed.length === 0
       : billed.length === 1 && billed[0].shippingCents === order.shippingCents)) continue;

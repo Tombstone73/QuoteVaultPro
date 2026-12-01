@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, jest, test } from '@jest/globa
 
 const selectRows = jest.fn<() => unknown[]>();
 const getShipment = jest.fn<() => Promise<unknown>>();
+const readShipmentUpsPayer = jest.fn<() => Promise<import('@shared/upsTransportationPayer').UpsTransportationPayer>>();
 const upsRateCredentials = jest.fn<() => Promise<unknown>>();
 const markUpsAccountVerified = jest.fn<() => Promise<void>>();
 const dbMock = { select: jest.fn(() => ({ from: () => ({ where: () => ({ limit: async () => selectRows() }) }) })),
@@ -9,6 +10,9 @@ const dbMock = { select: jest.fn(() => ({ from: () => ({ where: () => ({ limit: 
 jest.unstable_mockModule('../db', () => ({ db: dbMock }));
 jest.unstable_mockModule('../services/fulfillment/canonicalFulfillmentOperations', () => ({ canonicalFulfillmentOperations: { getShipment } }));
 jest.unstable_mockModule('../services/ups/upsConnection', () => ({ upsRateCredentials, markUpsAccountVerified }));
+
+const realPayers = await import('../services/ups/upsPayers');
+jest.unstable_mockModule('../services/ups/upsPayers', () => ({ ...realPayers, readShipmentUpsPayer }));
 
 const { buildUpsRateRequest, normalizeUpsRates, selectedUpsQuoteRate, getUpsRates, upsProviderRateError,
   upsShippingFingerprint, upsQuoteLifetimeMs } = await import('../services/ups/upsRates');
@@ -19,6 +23,7 @@ const packages = [{ id: 'package-1', packagingType: '02' as const, weightLbs: 2,
 const originalEnv = { ...process.env };
 
 beforeEach(() => {
+  readShipmentUpsPayer.mockReset().mockResolvedValue({ mode: 'company' });
   dbMock.insert.mockClear(); dbMock.update.mockClear(); selectRows.mockReset(); getShipment.mockReset();
   upsRateCredentials.mockReset(); markUpsAccountVerified.mockReset();
   upsRateCredentials.mockResolvedValue({ token: 'tenant-token', accountNumber: 'QA1234', baseUrl: 'https://wwwcie.ups.com', row: { mode: 'test', verifiedAt: null } });
@@ -36,9 +41,48 @@ describe('UPS rating boundary', () => {
     expect(request.RateRequest.Shipment.ShipTo.Address.AddressLine).toEqual(['10 QA Street']);
     expect(request.RateRequest.Shipment.ShipFrom.Address.AddressLine).toEqual(['20 Origin Road']);
     expect(request.RateRequest.Shipment.Shipper.ShipperNumber).toBe('QA1234');
-    expect(request.RateRequest.Shipment.ShipmentRatingOptions.NegotiatedRatesIndicator).toBe('Y');
+    expect(request.RateRequest.Shipment.ShipmentRatingOptions?.NegotiatedRatesIndicator).toBe('Y');
     expect(request.RateRequest.Request.RequestOption).toBe('Shop');
     expect(request.RateRequest.Shipment.Package).toHaveLength(1);
+  });
+
+  test('rates customer UPS accounts without company discounts, keeping blind sender and destination', async () => {
+    process.env.AI_SETTINGS_ENCRYPTION_KEY = 'synthetic-credential-encryption';
+    const payer = { mode: 'third_party' as const, accountNumber: 'T1A2B3', country: 'US', postalCode: '90210' };
+    const sender = { ...party, company: 'Trade customer', address1: '30 Synthetic Way' };
+    readShipmentUpsPayer.mockResolvedValue(payer);
+    getShipment.mockResolvedValue({
+      status: 'DRAFT', shippingContext: { destination: party, blindShipping: true, blindSender: sender },
+      packages: [{ id: 'package-1', upsPackagingType: '02', weightLbs: '2',
+        dimLengthIn: '10', dimWidthIn: '8', dimHeightIn: '4' }],
+    });
+    const fetchMock = jest.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ RateResponse: {
+      RatedShipment: { Service: { Code: '03' }, TotalCharges: { CurrencyCode: 'USD', MonetaryValue: '21.00' },
+        NegotiatedRateCharges: { TotalCharge: { CurrencyCode: 'USD', MonetaryValue: '9.00' } } },
+    } }));
+    const quote = await getUpsRates('qa-org', 'draft-1', packages);
+    const call = fetchMock.mock.calls.find(([url]) => String(url).includes('/api/rating/'));
+    const rated = JSON.parse(String(call?.[1]?.body)).RateRequest.Shipment;
+    expect(rated.PaymentDetails.ShipmentCharge).toEqual([{ Type: '01', BillThirdParty: {
+      AccountNumber: 'T1A2B3', Address: { PostalCode: '90210', CountryCode: 'US' },
+    } }]);
+    expect(rated.ShipmentRatingOptions).toBeUndefined();
+    expect(rated.Shipper.ShipperNumber).toBe('QA1234');
+    expect(rated.ShipFrom.Name).toBe('Trade customer');
+    expect(rated.ShipTo.Name).toBe('Custom Destination');
+    expect(quote).toMatchObject({ customerShippingHandlingFeeCents: 0, rates: [{ total: '21.00', negotiated: false }] });
+    expect(JSON.stringify(quote)).not.toContain('T1A2B3');
+  });
+
+  test('rejects incompatible receiver country before submitting a rate request', () => {
+    const payer = { mode: 'receiver' as const, accountNumber: 'T1A2B3', country: 'CA', postalCode: 'A1A 1A1' };
+    expect(() => buildUpsRateRequest({ origin, destination: party, shipperNumber: 'QA1234', packages, payer }))
+      .toThrow('Receiver billing requires a UPS account in the destination country');
+    expect(buildUpsRateRequest({ origin, destination: party, shipperNumber: 'QA1234', packages,
+      payer: { ...payer, country: 'US', postalCode: '90210' },
+    }).RateRequest.Shipment.PaymentDetails.ShipmentCharge).toEqual([{ Type: '01', BillReceiver: {
+      AccountNumber: 'T1A2B3', Address: { PostalCode: '90210' },
+    } }]);
   });
 
   test('normalizes both saved origin and destination before calling UPS without changing saved records', async () => {

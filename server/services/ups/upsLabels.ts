@@ -16,6 +16,9 @@ import { countryCode, resolveUpsShippingContext, upsProviderRateError, upsShippi
 import { assertExpectedUpsCustomerCharge, billShipmentCustomerCharge, customerShippingChargeFromUpsRate, manualCustomerShippingCharge, readUpsShippingHandlingFeeCents } from './upsCharges';
 import { methodChangeAccountingBlock } from '../fulfillment/methodChangePolicy';
 
+import { readShipmentUpsPayer, sameUpsPayer, upsPayerEvidence, upsTransportationCharge } from './upsPayers';
+import type { UpsPayerEvidence, UpsTransportationPayer } from '@shared/upsTransportationPayer';
+
 type UpsPurchaseResult = { providerShipmentId: string; carrierCostCents: number; carrierCurrency: string;
   labels: Array<{ trackingNumber: string; format: 'GIF'; base64: string; sha256: string }> };
 const object = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -49,12 +52,13 @@ export function supportsUpsPackageReference(originCountry: string | null, destin
 
 /** Official UPS Shipping API v2409 uses one ShipmentRequest for the entire package set. */
 export function buildUpsLabelRequest(input: { origin: ShippingParty; sender: ShippingParty; destination: ShippingParty;
-  accountNumber: string; serviceCode: string; packages: Array<UpsRatePackage & { packageReference?: string }> }) {
+  accountNumber: string; serviceCode: string; payer?: UpsTransportationPayer; packages: Array<UpsRatePackage & { packageReference?: string }> }) {
   return { ShipmentRequest: { Request: { RequestOption: 'nonvalidate', SubVersion: '1601' },
     Shipment: { Shipper: { ...upsParty(input.origin), ShipperNumber: input.accountNumber },
       ShipFrom: upsParty(input.sender), ShipTo: upsParty(input.destination),
-      PaymentInformation: { ShipmentCharge: { Type: '01', BillShipper: { AccountNumber: input.accountNumber } } },
-      Service: { Code: input.serviceCode }, ShipmentRatingOptions: { NegotiatedRatesIndicator: 'Y' },
+      PaymentInformation: { ShipmentCharge: upsTransportationCharge(input.accountNumber, input.payer, input.destination.country) },
+      Service: { Code: input.serviceCode },
+      ...(!input.payer || input.payer.mode === 'company' ? { ShipmentRatingOptions: { NegotiatedRatesIndicator: 'Y' } } : {}),
       Package: input.packages.map(pkg => ({ Packaging: { Code: pkg.packagingType },
         ...(pkg.packageReference && supportsUpsPackageReference(input.origin.country, input.destination.country)
           ? { ReferenceNumber: [{ Value: pkg.packageReference.slice(-35) }] } : {}),
@@ -63,15 +67,15 @@ export function buildUpsLabelRequest(input: { origin: ShippingParty; sender: Shi
     LabelSpecification: { LabelImageFormat: { Code: 'GIF' }, LabelStockSize: { Height: '6', Width: '4' } } } };
 }
 
-export function normalizeUpsPurchase(payload: unknown, expectedPackages: number): UpsPurchaseResult | null {
+export function normalizeUpsPurchase(payload: unknown, expectedPackages: number, externalQuoteCurrency?: string): UpsPurchaseResult | null {
   const results = object(object(payload).ShipmentResponse).ShipmentResults;
   const row = object(results);
   const providerShipmentId = str(row.ShipmentIdentificationNumber);
   const negotiated = object(object(row.NegotiatedRateCharges).TotalCharge);
   const published = object(object(row.ShipmentCharges).TotalCharges);
   const charge = str(negotiated.MonetaryValue) ? negotiated : published;
-  const carrierCostCents = cents(str(charge.MonetaryValue));
-  const carrierCurrency = str(charge.CurrencyCode).toUpperCase();
+  const carrierCostCents = externalQuoteCurrency ? 0 : cents(str(charge.MonetaryValue));
+  const carrierCurrency = (externalQuoteCurrency ?? str(charge.CurrencyCode)).toUpperCase();
   const labels = array(row.PackageResults).map(raw => {
     const pkg = object(raw);
     const label = object(pkg.ShippingLabel);
@@ -89,6 +93,30 @@ export function normalizeUpsPurchase(payload: unknown, expectedPackages: number)
     || labels.length !== expectedPackages || labels.some(label => !label)
     || new Set(labels.map(label => label?.trackingNumber)).size !== labels.length) return null;
   return { providerShipmentId, carrierCostCents, carrierCurrency, labels: labels as UpsPurchaseResult['labels'] };
+}
+
+function purchasePayerEvidence(evidence: unknown): UpsPayerEvidence {
+  const payer = object(object(evidence).transportationPayer);
+  const accountLast4 = str(payer.accountLast4);
+  if ((payer.mode === 'third_party' || payer.mode === 'receiver') && /^[A-Z0-9]{4}$/.test(accountLast4)) {
+    return { mode: payer.mode, accountLast4 };
+  }
+  return { mode: 'company' };
+}
+
+function recoverablePurchaseResponse(payload: unknown, external: boolean) {
+  if (!external) return object(payload);
+  const row = object(object(object(payload).ShipmentResponse).ShipmentResults);
+  return { ShipmentResponse: { ShipmentResults: {
+    ShipmentIdentificationNumber: str(row.ShipmentIdentificationNumber),
+    PackageResults: array(row.PackageResults).map(raw => {
+      const pkg = object(raw);
+      const label = object(pkg.ShippingLabel);
+      return { TrackingNumber: str(pkg.TrackingNumber), ShippingLabel: {
+        ImageFormat: { Code: str(object(label.ImageFormat).Code) }, GraphicImage: str(label.GraphicImage),
+      } };
+    }),
+  } } };
 }
 
 /** UPS Shipping v2409: package status 1 means voided OR already voided; 0 means not voided. */
@@ -137,6 +165,7 @@ async function purchaseHistory(orgId: string, shipmentId: string) {
     createdAt: upsCarrierAdjustments.createdAt }).from(upsCarrierAdjustments).where(and(
       eq(upsCarrierAdjustments.organizationId, orgId), inArray(upsCarrierAdjustments.purchaseId, rows.map(row => row.id)))) : [];
   return rows.map(({ providerEvidence, providerTransactionId, requestFingerprint, ...row }) => ({ ...row,
+    transportationPayer: purchasePayerEvidence(providerEvidence),
     packageIds: purchasedBoxIds(providerEvidence),
     savedPurchaseResponseAvailable: Boolean(object(providerEvidence).response),
     voidProviderCode: str(object(providerEvidence).voidProviderCode) || null,
@@ -277,8 +306,11 @@ export async function buyUpsLabel(orgId: string, shipmentId: string, input: {
       'UPS does not support the box references needed to verify labels for this route. Use separate one-box shipments.',
       'UPS_MULTI_BOX_ROUTE_UNSUPPORTED');
   const fingerprint = upsShippingFingerprint({ origin: details.origin, sender: details.sender,
-    destination: details.destination, accountNumber: credentials.accountNumber, packages: details.packages,
+    destination: details.destination, accountNumber: credentials.accountNumber, packages: details.packages, payer: details.payer,
     shipDate: details.shipment.shipDate ? new Date(details.shipment.shipDate).toISOString().slice(0, 10) : null });
+  const external = details.payer.mode !== 'company';
+  // Validate the carrier's payer requirements before recording a purchase attempt.
+  upsTransportationCharge(credentials.accountNumber, details.payer, details.destination.country);
   const attempt = await db.transaction(async tx => {
     const [shipment] = await tx.select({ ...getTableColumns(shipments), repackSourceId: repackSourceSql })
       .from(shipments).where(and(eq(shipments.organizationId, orgId), eq(shipments.id, shipmentId))).for('update').limit(1);
@@ -289,11 +321,6 @@ export async function buyUpsLabel(orgId: string, shipmentId: string, input: {
       .where(and(eq(upsLabelPurchases.organizationId, orgId), eq(upsLabelPurchases.shipmentId, shipmentId),
         inArray(upsLabelPurchases.status, ['REQUESTING', 'UNCERTAIN', 'PURCHASED', 'MAPPING_REQUIRED', 'VOID_REQUESTING', 'VOID_UNCERTAIN']))).limit(1);
     if (active) throw new FulfillmentHttpError(409, 'A UPS label exists or its outcome needs investigation. Review the purchase history before another purchase.', 'UPS_PURCHASE_EXISTS');
-    const [quote] = await tx.select().from(upsShipmentRateQuotes).where(and(eq(upsShipmentRateQuotes.id, input.quoteId),
-      eq(upsShipmentRateQuotes.organizationId, orgId), eq(upsShipmentRateQuotes.shipmentId, shipmentId))).limit(1);
-    const rate = quote?.rates.find(item => item.optionId === input.optionId);
-    if (!quote || quote.environment !== credentials.row.mode || !rate || quote.expiresAt.getTime() <= Date.now() || quote.requestFingerprint !== fingerprint) throw new FulfillmentHttpError(409,
-        'UPS rates expired or shipment details changed. Get fresh rates before buying.', 'UPS_RATE_STALE');
     const [packages, links, items] = await Promise.all([
       tx.select().from(shipmentPackages).where(and(eq(shipmentPackages.organizationId, orgId), eq(shipmentPackages.shipmentId, shipmentId))).orderBy(shipmentPackages.ordinal),
       tx.select({ id: orders.id, state: orders.state, status: orders.status, canceledAt: orders.canceledAt,
@@ -304,6 +331,14 @@ export async function buyUpsLabel(orgId: string, shipmentId: string, input: {
         .orderBy(orders.id).for('update', { of: orders }),
       tx.select().from(shipmentItems).where(and(eq(shipmentItems.organizationId, orgId), eq(shipmentItems.shipmentId, shipmentId))),
     ]);
+    const currentPayer = await readShipmentUpsPayer(tx, orgId, shipmentId, links.map(link => link.id));
+    if (!sameUpsPayer(currentPayer, details.payer)) throw new FulfillmentHttpError(409,
+      'The UPS payer changed. Get fresh rates before buying.', 'UPS_RATE_STALE');
+    const [quote] = await tx.select().from(upsShipmentRateQuotes).where(and(eq(upsShipmentRateQuotes.id, input.quoteId),
+      eq(upsShipmentRateQuotes.organizationId, orgId), eq(upsShipmentRateQuotes.shipmentId, shipmentId))).limit(1);
+    const rate = quote?.rates.find(item => item.optionId === input.optionId);
+    if (!quote || quote.environment !== credentials.row.mode || !rate || quote.expiresAt.getTime() <= Date.now() || quote.requestFingerprint !== fingerprint) throw new FulfillmentHttpError(409,
+        'UPS rates expired or shipment details changed. Get fresh rates before buying.', 'UPS_RATE_STALE');
     const boxesForUps = packages.filter(pkg => !pkg.manualTrackingNumber);
     if (boxesForUps.length !== details.packages.length || boxesForUps.some((pkg, i) => pkg.id !== details.packages[i].id ||
       Number(pkg.weightLbs) !== details.packages[i].weightLbs || Number(pkg.dimLengthIn) !== details.packages[i].lengthIn ||
@@ -313,7 +348,12 @@ export async function buyUpsLabel(orgId: string, shipmentId: string, input: {
     if (!links.length || links.some(link => link.shippingMethod === 'pickup' || (!isFulfillmentQueueEligibleOrder(link) &&
       !(shipment.repackSourceId && link.state === 'closed' && !isCanceledOrder(link)))))
       throw new FulfillmentHttpError(409, 'An associated Order is not eligible for shipping.', 'UPS_ORDER_INELIGIBLE');
-    const needsCharge = !shipment.repackSourceId && links.some(link => link.shippingChargeDecision === 'unset');
+    if (external && input.customerCharge?.source === 'selected_rate') throw new FulfillmentHttpError(409,
+      'Customer UPS transportation cannot be added to the Invoice. Enter a separate handling charge if authorized.',
+      'UPS_EXTERNAL_PAYER_CHARGE');
+    if (external && links.some(link => link.shippingChargeDecision === 'ups_rate')) throw new FulfillmentHttpError(409,
+      'Review the existing UPS rate-based shipping charge in Billing before buying this label.', 'SHIPPING_BILLING_REVIEW');
+    const needsCharge = !external && !shipment.repackSourceId && links.some(link => link.shippingChargeDecision === 'unset');
     const override = input.customerCharge?.source === 'manual' ? input.customerCharge : null;
     const automatic = input.customerCharge?.source === 'selected_rate' ? input.customerCharge : null;
     const useSelectedRate = needsCharge && automatic &&
@@ -388,7 +428,7 @@ export async function buyUpsLabel(orgId: string, shipmentId: string, input: {
     const [created] = await tx.insert(upsLabelPurchases).values({ organizationId: orgId, shipmentId, quoteId: quote.id,
       environment: credentials.row.mode,
       serviceCode: rate.serviceCode, serviceName: rate.serviceName, estimateCents, estimateCurrency: rate.currency,
-      providerEvidence: { packageIds: boxesForUps.map(box => box.id), selectedQuoteOptionId: rate.optionId, selectedEstimatedArrival: rate.estimatedArrival,
+      providerEvidence: { transportationPayer: upsPayerEvidence(details.payer), packageIds: boxesForUps.map(box => box.id), selectedQuoteOptionId: rate.optionId, selectedEstimatedArrival: rate.estimatedArrival,
         selectedEstimatedDeliveryTime: rate.estimatedDeliveryTime ?? null, selectedQuotedTotal: rate.total,
         selectedQuoteCurrency: rate.currency },
       providerTransactionId: randomUUID().replace(/-/g, ''), requestFingerprint: fingerprint,
@@ -402,7 +442,7 @@ export async function buyUpsLabel(orgId: string, shipmentId: string, input: {
       headers: { Authorization: `Bearer ${credentials.token}`, 'Content-Type': 'application/json', Accept: 'application/json',
         transId: attempt.providerTransactionId, transactionSrc: 'PrintersHero' },
       body: JSON.stringify(buildUpsLabelRequest({ origin: details.origin, sender: details.sender, destination: details.destination,
-        accountNumber: credentials.accountNumber, serviceCode: attempt.serviceCode,
+        accountNumber: credentials.accountNumber, payer: details.payer, serviceCode: attempt.serviceCode,
         packages: details.packages.map(pkg => ({ ...pkg,
           packageReference: details.shipment.packages.find(saved => saved.id === pkg.id)?.packageReference })) })) });
   } catch {
@@ -417,7 +457,7 @@ export async function buyUpsLabel(orgId: string, shipmentId: string, input: {
         .where(and(eq(upsLabelPurchases.organizationId, orgId), eq(upsLabelPurchases.id, attempt.id)));
       if (response.status === 401 || response.status === 403) throw new FulfillmentHttpError(409,
         'UPS authorization failed. Reconnect in Shipping Settings before requesting fresh rates.', 'UPS_PURCHASE_REJECTED');
-      const { description, code, affectedField } = upsProviderRateError(body, details.packages);
+      const { description, code, affectedField } = upsProviderRateError(body, details.packages, details.payer);
       const reason = description ? `: ${description}${code ? ` (UPS ${code})` : ''}` : '';
       throw new FulfillmentHttpError(422,
         `UPS rejected the label request${reason}. Check ${affectedField ?? 'the addresses, package details, and account permissions'}, then request fresh rates.`,
@@ -426,28 +466,29 @@ export async function buyUpsLabel(orgId: string, shipmentId: string, input: {
     await markUncertain(orgId, attempt.id, `UPS_HTTP_${response.status}`).catch(() => undefined);
     throw new FulfillmentHttpError(409, 'UPS purchase response is uncertain. Do not buy again; inspect the UPS account.', 'UPS_PURCHASE_UNCERTAIN');
   }
-  const normalized = normalizeUpsPurchase(body, details.packages.length);
+  const normalized = normalizeUpsPurchase(body, details.packages.length, external ? attempt.estimateCurrency : undefined);
   if (!normalized) {
     const results = object(object(body).ShipmentResponse).ShipmentResults;
     await markUncertain(orgId, attempt.id, 'UPS_RESPONSE_INCOMPLETE', { providerShipmentId: str(object(results).ShipmentIdentificationNumber),
-      response: object(body) }).catch(() => undefined);
+      response: recoverablePurchaseResponse(body, external) }).catch(() => undefined);
     throw new FulfillmentHttpError(409, 'UPS accepted the request but tracking, cost, or labels were incomplete. Do not buy again; investigate this attempt.', 'UPS_PURCHASE_UNCERTAIN');
   }
   if (attempt.environment === 'live' && (isUpsPlaceholderTracking(normalized.providerShipmentId) ||
     normalized.labels.some(label => isUpsPlaceholderTracking(label.trackingNumber)))) {
     await markUncertain(orgId, attempt.id, 'UPS_LIVE_PLACEHOLDER_TRACKING', {
       providerShipmentId: normalized.providerShipmentId, trackingNumbers: normalized.labels.map(label => label.trackingNumber),
-      response: object(body) }).catch(() => undefined);
+      response: recoverablePurchaseResponse(body, external) }).catch(() => undefined);
     throw new FulfillmentHttpError(409, 'UPS returned sample tracking from the live endpoint. Do not buy again; investigate this attempt with UPS.', 'UPS_PURCHASE_UNCERTAIN');
   }
   try {
     await persistUpsPurchase(orgId, attempt, normalized, details.packages.map(pkg => pkg.id), actorUserId);
   } catch {
     await markUncertain(orgId, attempt.id, 'LOCAL_PERSISTENCE_UNCERTAIN', { providerShipmentId: normalized.providerShipmentId,
-      trackingNumbers: normalized.labels.map(label => label.trackingNumber), response: object(body) }).catch(() => undefined);
+      trackingNumbers: normalized.labels.map(label => label.trackingNumber), response: recoverablePurchaseResponse(body, external) }).catch(() => undefined);
     throw new FulfillmentHttpError(409, `UPS returned a purchased label, but local recording needs recovery. Do not buy again. Review attempt ${attempt.id} in UPS label history and recover its saved response.`, 'UPS_LOCAL_RECOVERY_REQUIRED');
   }
   return { attemptId: attempt.id, environment: attempt.environment, providerShipmentId: normalized.providerShipmentId,
+    transportationPayer: upsPayerEvidence(details.payer),
     carrierCostCents: normalized.carrierCostCents, carrierCurrency: normalized.carrierCurrency,
     mappingRequired: details.packages.length > 1,
     labels: normalized.labels.map((label, i) => ({ packageId: details.packages.length === 1 ? details.packages[i].id : null,
@@ -464,7 +505,8 @@ export async function recoverRecordedUpsPurchase(orgId: string, shipmentId: stri
   const allPackages = await db.select({ id: shipmentPackages.id }).from(shipmentPackages).where(and(
     eq(shipmentPackages.organizationId, orgId), eq(shipmentPackages.shipmentId, shipmentId))).orderBy(shipmentPackages.ordinal);
   const packages = boxesInPurchase(allPackages, attempt.providerEvidence);
-  const normalized = normalizeUpsPurchase(response, packages.length);
+  const normalized = normalizeUpsPurchase(response, packages.length,
+    purchasePayerEvidence(attempt.providerEvidence).mode !== 'company' ? attempt.estimateCurrency : undefined);
   if (!normalized) throw new FulfillmentHttpError(409,
     'No complete UPS purchase response is saved. Verify this attempt in the UPS account before any replacement.', 'UPS_MANUAL_RECOVERY_REQUIRED');
   if (attempt.environment === 'live' && (isUpsPlaceholderTracking(normalized.providerShipmentId) ||

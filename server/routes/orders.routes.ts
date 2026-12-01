@@ -226,6 +226,7 @@ import { mergeOrderHeaderWithCustomerSnapshot, normalizeOrderPatchFulfillmentMet
 import { classifyTerminalOrderPatch } from "@shared/terminalOrderEditPolicy";
 import { CustomerCreditPolicyError } from "../services/customerCreditPolicyService";
 import { canonicalFulfillmentOperations } from "../services/fulfillment/canonicalFulfillmentOperations";
+import { getOrderUpsPayerView, parseUpsPayerInput } from "../services/ups/upsPayers";
 import { FulfillmentHttpError } from "../services/fulfillment/types";
 import { recalculateEditableOrderFinancials, recalculateEditableOrderFinancialsInTransaction } from "../services/orders/orderTaxCalculationService";
 import { reconcileParentOrderForHistoricalProductionOverride } from "../services/orderHistoricalProductionOverrideService";
@@ -2529,6 +2530,18 @@ export async function registerOrderRoutes(
         }
     });
 
+    app.get("/api/orders/:id/ups-payer", isAuthenticated, tenantContext, async (req: any, res) => {
+        const organizationId = getRequestOrganizationId(req);
+        if (!organizationId || !getUserId(req.user)) return res.status(401).json({ message: "User not authenticated" });
+        res.set("Cache-Control", "private, no-store");
+        try {
+            return res.json({ data: await getOrderUpsPayerView(organizationId, req.params.id) });
+        } catch (error) {
+            if (error instanceof FulfillmentHttpError) return res.status(error.status).json({ code: error.code, message: error.message });
+            return res.status(500).json({ message: "Could not load the Order UPS payer." });
+        }
+    });
+
     app.post("/api/orders", isAuthenticated, tenantContext, async (req: any, res) => {
         try {
             const organizationId = getRequestOrganizationId(req);
@@ -2549,6 +2562,9 @@ export async function registerOrderRoutes(
                 }
             }
 
+            const rawUpsPayer = req.body.upsPayer;
+            delete req.body.upsPayer;
+            const upsPayer = rawUpsPayer === undefined ? undefined : parseUpsPayerInput(rawUpsPayer);
             // Validate the order data (excluding line items for now)
             const { lineItems, idempotencyKey: _bodyIdempotencyKey, creditOverride, creditOverrideReason, jobNumber: _callerJobNumber, ...orderFields } = req.body;
 
@@ -2751,7 +2767,7 @@ export async function registerOrderRoutes(
             }
 
             // Create order with line items and tax totals
-            const creation = { organizationId, actorUserId: userId, actorOrgRole: String(req.actorOrgRole ?? req.orgRole ?? ""), creditOverride: creditOverride === true, creditOverrideReason: creditOverrideReason ?? null, payload: {
+            const creation = { organizationId, actorUserId: userId, actorOrgRole: String(req.actorOrgRole ?? req.orgRole ?? ""), creditOverride: creditOverride === true, creditOverrideReason: creditOverrideReason ?? null, upsPayer, payload: {
                 ...orderFields,
                 dueDate: sanitizeDateField(orderFields.dueDate),
                 promisedDate: sanitizeDateField(orderFields.promisedDate),
@@ -2856,6 +2872,7 @@ export async function registerOrderRoutes(
                 return sendDirectOrderCreateResult(res, order, unverifiedOrderFollowUp);
             }
         } catch (error) {
+            if (error instanceof FulfillmentHttpError) return res.status(error.status).json({ success: false, code: error.code, message: error.message });
             if (error instanceof CustomerCreditPolicyError) {
                 return res.status(409).json({
                     success: false,
@@ -2932,6 +2949,10 @@ export async function registerOrderRoutes(
             const userId = getUserId(req.user);
             if (!userId) return res.status(401).json({ message: "User not authenticated" });
             const userRole = String(req.actorOrgRole ?? req.orgRole ?? '').toLowerCase();
+
+            const rawUpsPayer = req.body.upsPayer;
+            delete req.body.upsPayer;
+            const upsPayer = rawUpsPayer === undefined ? undefined : parseUpsPayerInput(rawUpsPayer);
 
             // Safe per-order billing readiness policy updates
             if (req.body.billingReadyPolicy !== undefined) {
@@ -3010,7 +3031,7 @@ export async function registerOrderRoutes(
                 existingOrder.state === 'closed' ||
                 existingOrder.state === 'production_complete'
             );
-            const terminalPatchClassification = classifyTerminalOrderPatch(req.body ?? {});
+            const terminalPatchClassification = classifyTerminalOrderPatch(upsPayer === undefined ? req.body : { ...req.body, upsPayer });
 
             if (isCanceled && terminalPatchClassification === "high_risk") {
                 return res.status(403).json({
@@ -3129,6 +3150,7 @@ export async function registerOrderRoutes(
                 creditOverride,
                 creditOverrideReason,
                 orderId: req.params.id,
+                upsPayer,
                 allowNonNew: true, // route already enforces its terminal-edit policy
                 changes: {
                 ...mergeOrderHeaderWithCustomerSnapshot(updateDataWithCustomer, snapshotData),

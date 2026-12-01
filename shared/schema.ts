@@ -6186,6 +6186,13 @@ export const upsShipmentRateQuotes = pgTable("ups_shipment_rate_quotes", {
 }, table => [index("ups_rate_quotes_org_shipment_idx").on(table.organizationId, table.shipmentId)]);
 
 /** One durable UPS purchase attempt per provider call. Historical rows are retained on void/replacement. */
+export const upsTransportationPayers = pgTable("ups_transportation_payers", {
+  organizationId: varchar("organization_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  orderId: varchar("order_id").unique().references(() => orders.id, { onDelete: "cascade" }),
+  shipmentId: varchar("shipment_id").unique().references(() => shipments.id, { onDelete: "cascade" }),
+  encryptedPayer: text("encrypted_payer"),
+});
+
 export const upsLabelPurchases = pgTable("ups_label_purchases", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
   organizationId: varchar("organization_id").notNull().references(() => organizations.id, { onDelete: 'cascade' }),

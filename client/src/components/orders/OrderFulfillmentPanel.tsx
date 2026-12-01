@@ -60,6 +60,8 @@ type OrderFulfillmentPanelProps = {
   shippingInstructions?: string | null;
   shipToData?: ShipToData;
   shippingCents?: number | null; // Shipping cost in cents (quote mode)
+  upsBillingFields?: ReactNode;
+  shippingPriceLabel?: string;
   shipments?: Shipment[];
   isManagerOrHigher?: boolean;
   canEditOrder?: boolean;
@@ -120,6 +122,8 @@ export function OrderFulfillmentPanel({
   shippingInstructions,
   shipToData,
   shippingCents,
+  upsBillingFields,
+  shippingPriceLabel,
   shipments = [],
   isManagerOrHigher = false,
   canEditOrder = false,
@@ -560,11 +564,12 @@ export function OrderFulfillmentPanel({
               )}
             </div>
 
+            {upsBillingFields}
             {/* Shipping / Delivery Price */}
             {(fulfillmentMethod === "ship" || fulfillmentMethod === "deliver") && (
               <div className="space-y-2">
                 <WorkspaceLabel className="text-sm font-medium">
-                  {(parentType === "order" || presentation === "order-entry") && fulfillmentMethod === "deliver" ? "Delivery Fee" : "Shipping Price"}
+                  {shippingPriceLabel ?? ((parentType === "order" || presentation === "order-entry") && fulfillmentMethod === "deliver" ? "Delivery Fee" : "Shipping Price")}
                 </WorkspaceLabel>
                 <div className="relative">
                   <span className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground">$</span>

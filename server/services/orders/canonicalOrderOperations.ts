@@ -17,6 +17,9 @@ import { orderChangesRequireOrderBackedInvoiceSynchronization } from "./orderHea
 import { getInvoiceBillingOwnerTransitionBlocker } from "./invoiceBillingOwnerTransition";
 import { previewOrderCustomerTransfer, transferOrderCustomer } from "./orderCustomerTransfer";
 
+import { writeOrderUpsPayer } from "../ups/upsPayers";
+import type { UpsTransportationPayerInput } from "@shared/upsTransportationPayer";
+
 type CreateOrderPayload = Parameters<typeof storage.createOrder>[1];
 type UpdateOrderPayload = Parameters<typeof storage.updateOrder>[2];
 type OrderTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
@@ -93,33 +96,41 @@ class CanonicalOrderOperations {
     return order;
   }
 
-  async create(input: { organizationId: string; actorUserId: string; actorOrgRole?: string | null; creditOverride?: boolean; creditOverrideReason?: string | null; payload: CreateOrderPayload; auditDescription?: string }) {
+  async create(input: { organizationId: string; actorUserId: string; actorOrgRole?: string | null; creditOverride?: boolean; creditOverrideReason?: string | null; payload: CreateOrderPayload; upsPayer?: UpsTransportationPayerInput; auditDescription?: string }) {
     const order = await this.createCommercialOrder(input);
     await this.auditCreatedOrder(input, order);
     return order;
   }
 
-  async createCommercialOrder(input: OrderCreationActor & { payload: CreateOrderPayload }, tx?: OrderTransaction) {
+  async createCommercialOrder(input: OrderCreationActor & { payload: CreateOrderPayload; upsPayer?: UpsTransportationPayerInput }, tx?: OrderTransaction) {
     const identity = await resolveOrderCustomerContactIds({
       organizationId: input.organizationId, customerId: input.payload.customerId, contactId: input.payload.contactId,
       preserveExplicitCustomerClear: input.payload.customerId === null,
     }, tx);
     const payload = { ...input.payload, createdByUserId: input.actorUserId, ...identity };
-    return tx
-      ? new OrdersRepository(tx, true).createOrder(input.organizationId, payload)
-      : storage.createOrder(input.organizationId, payload);
+    const persist = async (runner: OrderTransaction) => {
+      const order = await new OrdersRepository(runner, true).createOrder(input.organizationId, payload);
+      if (input.upsPayer && input.upsPayer.mode !== "company") {
+        await writeOrderUpsPayer(runner, input.organizationId, order, input.actorUserId, input.upsPayer, true);
+      }
+      return order;
+    };
+    if (tx) return persist(tx);
+    if (input.upsPayer && input.upsPayer.mode !== "company") return db.transaction(persist);
+    return storage.createOrder(input.organizationId, payload);
   }
 
   async auditCreatedOrder(input: OrderCreationActor, order: Pick<OrderWithRelations, "id" | "displayNumber" | "orderNumber">) {
     await db.insert(auditLogs).values({ organizationId: input.organizationId, userId: input.actorUserId, actionType: "CREATE", entityType: "order", entityId: order.id, entityName: order.displayNumber || order.orderNumber, description: input.auditDescription ?? `Created order ${order.displayNumber || order.orderNumber}.` });
   }
 
-  async updateEditableHeader(input: { organizationId: string; actorUserId: string; actorOrgRole?: string | null; creditOverride?: boolean; creditOverrideReason?: string | null; orderId: string; changes: UpdateOrderPayload; expectedUpdatedAt?: Date | string | null; billingOwnershipOverride?: BillingOwnershipOverrideContext & { reason: string; confirmed: boolean }; allowNonNew?: boolean; requireInvoiceParity?: boolean; auditDescription?: string }) {
+  async updateEditableHeader(input: { organizationId: string; actorUserId: string; actorOrgRole?: string | null; creditOverride?: boolean; creditOverrideReason?: string | null; orderId: string; changes: UpdateOrderPayload; upsPayer?: UpsTransportationPayerInput; expectedUpdatedAt?: Date | string | null; billingOwnershipOverride?: BillingOwnershipOverrideContext & { reason: string; confirmed: boolean }; allowNonNew?: boolean; requireInvoiceParity?: boolean; auditDescription?: string }) {
     if (input.changes.discount !== undefined && !hasAdminOrOwnerOperationalRole(input.actorOrgRole)) {
       throw new CanonicalOrderOperationError("ORDER_DISCOUNT_FORBIDDEN", "Only an Admin or Owner can change a saved Order discount.", undefined, 403);
     }
     const override = input.billingOwnershipOverride;
     if (override) {
+      if (input.upsPayer) throw new BillingOwnershipReviewError('Save the UPS payer separately from the ownership override.', 400);
       requireBillingOwnershipReviewer(input.actorOrgRole);
       if (override.confirmed !== true || !override.reason?.trim()) throw new BillingOwnershipReviewError('Confirm the ownership override and provide a reason.', 400);
       if (Object.keys(input.changes).some(key => !['customerId', 'contactId'].includes(key))) throw new BillingOwnershipReviewError('The override may change only Customer and Contact.', 400);
@@ -224,6 +235,14 @@ class CanonicalOrderOperations {
                 syncedAt: invoice.syncedAt, lastQbSyncedVersion: invoice.lastQbSyncedVersion } } });
           else await tx.insert(auditLogs).values({ organizationId: input.organizationId, userId: input.actorUserId, actionType: "invoice_billing_owner_changed", entityType: "invoice", entityId: invoice.id, entityName: String(invoice.displayNumber || invoice.invoiceNumber), description: "Changed an untouched Invoice billing owner with its Order in one transaction.", oldValues: { customerId: invoice.customerId, contactId: invoice.contactId } as any, newValues: { customerId: nextCustomerId, contactId: nextCustomerId ? null : nextContactId } as any } as any);
         }
+      }
+      if (input.upsPayer) {
+        const [locked] = await tx.select().from(orders).where(and(
+          eq(orders.id, input.orderId), eq(orders.organizationId, input.organizationId))).for("update").limit(1);
+        if (!locked) throw new CanonicalOrderOperationError("ORDER_NOT_FOUND", "Order not found.");
+        await writeOrderUpsPayer(tx, input.organizationId, {
+          ...locked, shippingMethod: input.changes.shippingMethod ?? locked.shippingMethod,
+        }, input.actorUserId, input.upsPayer);
       }
       let order = await new OrdersRepository(tx).updateOrder(input.organizationId, input.orderId, {
         ...input.changes,

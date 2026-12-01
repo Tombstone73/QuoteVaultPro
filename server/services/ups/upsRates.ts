@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { eq } from 'drizzle-orm';
 import { companySettings, upsShipmentRateQuotes } from '@shared/schema';
 import { shippingPartyValidationErrors, type ShippingParty } from '@shared/shippingDocuments';
@@ -8,6 +8,8 @@ import { canonicalFulfillmentOperations } from '../fulfillment/canonicalFulfillm
 import { FulfillmentHttpError } from '../fulfillment/types';
 import { markUpsAccountVerified, upsRateCredentials } from './upsConnection';
 import { verifyUpsAddress } from './upsAddressVerification';
+import { readShipmentUpsPayer, upsTransportationCharge } from './upsPayers';
+import type { UpsTransportationPayer } from '@shared/upsTransportationPayer';
 
 export type UpsPackageType = '02' | '21';
 export type UpsRatePackage = { id: string; packagingType: UpsPackageType; weightLbs: number; lengthIn: number; widthIn: number; heightIn: number };
@@ -25,18 +27,18 @@ function address(party: ShippingParty) {
     PostalCode: party.postalCode, CountryCode: countryCode(party.country) };
 }
 
-export function buildUpsRateRequest(input: { origin: ShippingParty; sender?: ShippingParty; destination: ShippingParty; shipperNumber: string; packages: UpsRatePackage[]; shipDate?: string | null }) {
+export function buildUpsRateRequest(input: { origin: ShippingParty; sender?: ShippingParty; destination: ShippingParty; shipperNumber: string; packages: UpsRatePackage[]; shipDate?: string | null; payer?: UpsTransportationPayer }) {
   const { origin, destination, shipperNumber, packages } = input;
   const sender = input.sender ?? origin;
   return { RateRequest: { Request: { RequestOption: input.shipDate ? 'shopTimeInTransit' : 'Shop' }, Shipment: {
     Shipper: { Name: origin.company || origin.name, ShipperNumber: shipperNumber, Address: address(origin) },
     ShipFrom: { Name: sender.company || sender.name, Address: address(sender) },
     ShipTo: { Name: destination.company || destination.name, Address: address(destination) },
-    PaymentDetails: { ShipmentCharge: [{ Type: '01', BillShipper: { AccountNumber: shipperNumber } }] },
+    PaymentDetails: { ShipmentCharge: [upsTransportationCharge(shipperNumber, input.payer, destination.country)] },
     Package: packages.map(pkg => ({ PackagingType: { Code: pkg.packagingType },
       Dimensions: { UnitOfMeasurement: { Code: 'IN' }, Length: String(pkg.lengthIn), Width: String(pkg.widthIn), Height: String(pkg.heightIn) },
       PackageWeight: { UnitOfMeasurement: { Code: 'LBS' }, Weight: String(pkg.weightLbs) } })),
-    ShipmentRatingOptions: { NegotiatedRatesIndicator: 'Y' },
+    ...(!input.payer || input.payer.mode === 'company' ? { ShipmentRatingOptions: { NegotiatedRatesIndicator: 'Y' } } : {}),
     ...(input.shipDate && /^\d{4}-\d{2}-\d{2}$/.test(input.shipDate) ? { DeliveryTimeInformation: { PackageBillType: '03', Pickup: { Date: input.shipDate.replace(/-/g, ''), Time: '1200' } } } : {}),
   } } };
 }
@@ -58,7 +60,11 @@ function safeProviderText(value: unknown): string | null {
     .replace(/\b\d{6,}\b/g, '[number]').replace(/\b(?:bearer|token|secret|password)\s*[:=]?\s*\S+/gi, '[credential]').trim() || null;
 }
 
-export function upsProviderRateError(payload: unknown, packages: UpsRatePackage[]) {
+export function upsProviderRateError(payload: unknown, packages: UpsRatePackage[], payer?: UpsTransportationPayer) {
+  if (payer && payer.mode !== 'company') {
+    // Carrier diagnostics can echo the supplied account. Use safe, actionable text.
+    return { code: null, description: null, affectedField: 'the addresses, packages, and customer UPS billing details and permissions' };
+  }
   const response = object(object(payload).response);
   const first = object(list(response.errors)[0]);
   const code = /^[A-Za-z0-9_-]{1,24}$/.test(text(first.code)) ? text(first.code) : null;
@@ -78,13 +84,13 @@ export class UpsRateRejection extends FulfillmentHttpError {
     public readonly affectedField: string | null) { super(status, message, 'UPS_RATE_REJECTED'); }
 }
 
-export function normalizeUpsRates(payload: unknown): UpsRate[] {
+export function normalizeUpsRates(payload: unknown, preferNegotiated = true): UpsRate[] {
   return list(object(object(payload).RateResponse).RatedShipment).flatMap((value, index) => {
     const row = object(value);
     const code = text(object(row.Service).Code);
     const negotiated = object(object(row.NegotiatedRateCharges).TotalCharge);
     const published = object(row.TotalCharges);
-    const charge = text(negotiated.MonetaryValue) ? negotiated : published;
+    const charge = preferNegotiated && text(negotiated.MonetaryValue) ? negotiated : published;
     const total = text(charge.MonetaryValue);
     const currency = text(charge.CurrencyCode);
     if (!code || !currency || !/^\d+(?:\.\d{1,2})?$/.test(total)) return [];
@@ -119,14 +125,18 @@ function validatePackages(packages: UpsRatePackage[], saved: SavedPackage[]) {
   }
 }
 
-export function upsShippingFingerprint(input: { origin: ShippingParty; sender: ShippingParty; destination: ShippingParty; accountNumber: string; packages: UpsRatePackage[]; shipDate?: string | null }) {
+export function upsShippingFingerprint(input: { origin: ShippingParty; sender: ShippingParty; destination: ShippingParty; accountNumber: string; packages: UpsRatePackage[]; shipDate?: string | null; payer?: UpsTransportationPayer }) {
   const rateAddress = (party: ShippingParty) => {
     const normalized = normalizeUpsAddress(party);
     return [normalized.address1, normalized.address2, normalized.city, normalized.state, normalized.postalCode, normalized.country];
   };
-  return createHash('sha256').update(JSON.stringify({ origin: rateAddress(input.origin), sender: rateAddress(input.sender),
+  const context = { origin: rateAddress(input.origin), sender: rateAddress(input.sender),
     destination: rateAddress(input.destination), accountNumber: input.accountNumber, packages: input.packages,
-    shipDate: input.shipDate ?? null })).digest('hex');
+    shipDate: input.shipDate ?? null };
+  if (!input.payer || input.payer.mode === 'company') return createHash('sha256').update(JSON.stringify(context)).digest('hex');
+  const key = process.env.AI_SETTINGS_ENCRYPTION_KEY?.trim() || process.env.AI_ENCRYPTION_KEY?.trim();
+  if (!key) throw new FulfillmentHttpError(503, 'UPS payer credential encryption is unavailable.', 'UPS_PAYER_UNAVAILABLE');
+  return createHmac('sha256', key).update(JSON.stringify({ ...context, payer: input.payer })).digest('hex');
 }
 
 export function upsQuoteLifetimeMs(): number {
@@ -167,31 +177,33 @@ export async function resolveUpsShippingContext(orgId: string, shipmentId: strin
   const packages: UpsRatePackage[] = boxesForUps.map(pkg => ({ id: pkg.id, packagingType: pkg.upsPackagingType as UpsPackageType,
     weightLbs: Number(pkg.weightLbs), lengthIn: Number(pkg.dimLengthIn), widthIn: Number(pkg.dimWidthIn), heightIn: Number(pkg.dimHeightIn) }));
   if (packages.length) validatePackages(packages, boxesForUps);
-  return { shipment, origin: normalizedOrigin, sender, destination, packages,
-    customerShippingHandlingFeeCents: settings?.handlingFeeCents ?? 0 };
+  const payer = await readShipmentUpsPayer(db, orgId, shipmentId);
+  return { shipment, origin: normalizedOrigin, sender, destination, packages, payer,
+    customerShippingHandlingFeeCents: payer.mode === 'company' ? settings?.handlingFeeCents ?? 0 : 0 };
 }
 
 export async function getUpsRates(orgId: string, shipmentId: string, packages: UpsRatePackage[]) {
-  const { origin, sender, destination, shipment, customerShippingHandlingFeeCents = 0 } = await resolveUpsShippingContext(orgId, shipmentId);
+  const { origin, sender, destination, shipment, payer, customerShippingHandlingFeeCents = 0 } = await resolveUpsShippingContext(orgId, shipmentId);
   validatePackages(packages, shipment.packages.filter(pkg => !pkg.manualTrackingNumber));
   const credentials = await upsRateCredentials(orgId);
   const verification = await Promise.all([verifyUpsAddress(origin, { ...credentials, mode: credentials.row.mode }),
     verifyUpsAddress(destination, { ...credentials, mode: credentials.row.mode })]);
   const shipDate = shipment.shipDate ? new Date(shipment.shipDate).toISOString().slice(0, 10) : null;
-  const fingerprint = upsShippingFingerprint({ origin, sender, destination, accountNumber: credentials.accountNumber, packages, shipDate });
+  const fingerprint = upsShippingFingerprint({ origin, sender, destination, accountNumber: credentials.accountNumber, packages, shipDate, payer });
+  const request = buildUpsRateRequest({ origin, sender, destination, shipperNumber: credentials.accountNumber, packages, shipDate, payer });
   const requestReference = randomUUID().replace(/-/g, '');
   let response: Response;
   try {
     response = await fetch(`${credentials.baseUrl}/api/rating/v2409/${shipDate ? 'Shoptimeintransit' : 'Shop'}`, { method: 'POST', signal: AbortSignal.timeout(15_000),
       headers: { Authorization: `Bearer ${credentials.token}`, 'Content-Type': 'application/json', Accept: 'application/json', transactionSrc: 'PrintersHero', transId: requestReference },
-      body: JSON.stringify(buildUpsRateRequest({ origin, sender, destination, shipperNumber: credentials.accountNumber, packages, shipDate })) });
+      body: JSON.stringify(request) });
   } catch { throw new FulfillmentHttpError(503, 'UPS rating timed out or is unavailable. Package inputs are unchanged.', 'UPS_RATE_UNAVAILABLE'); }
   const body = object(await response.json().catch(() => ({})));
   if (response.status === 401 || response.status === 403) {
     throw new FulfillmentHttpError(409, 'UPS authorization or Rating API access failed. Reconnect in Shipping Settings or check account entitlement.', 'UPS_AUTH_FAILED');
   }
   if (!response.ok) {
-    const provider = upsProviderRateError(body, packages);
+    const provider = upsProviderRateError(body, packages, payer);
     console.warn('[UPS RATE] Provider rejection', { status: response.status, requestReference,
       providerCode: provider.code, providerDescription: provider.description, affectedField: provider.affectedField, boxCount: packages.length });
     const reason = provider.description ? `${provider.description}${provider.code ? ` (UPS ${provider.code})` : ''}` : 'UPS did not return a specific reason.';
@@ -200,7 +212,7 @@ export async function getUpsRates(orgId: string, shipmentId: string, packages: U
       response.status === 429 ? 'UPS rate limits are active. Try again shortly.' : `UPS rejected this rate request: ${reason}${action}`,
       provider.code, provider.description, requestReference, provider.affectedField);
   }
-  const rates = normalizeUpsRates(body);
+  const rates = normalizeUpsRates(body, payer.mode === 'company');
   if (!rates.length) throw new FulfillmentHttpError(422, 'UPS returned no available services for these addresses and packages.', 'UPS_NO_SERVICES');
   if (!credentials.row.verifiedAt) await markUpsAccountVerified(orgId, credentials.row);
   const expiresAt = new Date(Date.now() + upsQuoteLifetimeMs());
