@@ -13,6 +13,7 @@ export type AssistantOperatorSemanticTool = {
    * business operation contract without internal persistence fields. */
   inputSchema?: Record<string, unknown>;
   entityType?: string;
+  conditionalPreparation?: { requiredPermissions: readonly string[]; missingInput(context: AssistantOperatorTrustedContext): string | null };
   verifiedTargetArguments?(context: AssistantOperatorTrustedContext, args: Record<string, unknown>): Record<string, unknown> | null;
   /** The same preparation binding supplies discovery and invocation; not another command registry. */
   action?: Readonly<{
@@ -59,7 +60,7 @@ export function createAssistantOperatorToolExecutor(
         });
         return { toolName, status: "succeeded" as const, result: { status: "succeeded" as const,
           data: { capabilities: matches.slice(offset, offset + limit), total: matches.length, nextOffset: offset + limit < matches.length ? offset + limit : null,
-            notice: "Only listed tools can be called; execution still checks the signed-in actor and tenant." },
+            notice: "These are callable tools. Use application.operations to discover authorized changes and any missing prerequisites; an empty tool search does not mean an operation is unsupported." },
           provenance: { sourceLinks: [], freshness: { capturedAt: new Date().toISOString() } } } };
       }
       const semanticTool = semantic.get(toolName);

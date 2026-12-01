@@ -17,6 +17,12 @@ export function createApplicationOperationTools(adapters: readonly AssistantOper
   }
   const available = (tool: AssistantOperatorSemanticTool, ctx: AssistantOperatorTrustedContext) => !tool.action ||
     (tool.action.requiredPermissions.every(grant => ctx.permissions.includes(grant)) && tool.action.contextAvailable(ctx));
+  const discoverable = (tool: AssistantOperatorSemanticTool, ctx: AssistantOperatorTrustedContext) => tool.conditionalPreparation
+    ? [...tool.conditionalPreparation.requiredPermissions, ...(tool.action?.requiredPermissions ?? [])].every(grant => ctx.permissions.includes(grant)) : available(tool, ctx);
+  const readiness = (tool: AssistantOperatorSemanticTool, ctx: AssistantOperatorTrustedContext) => {
+    const missingInput = tool.conditionalPreparation?.missingInput(ctx);
+    return missingInput ? { availability: "needs_input", missingInput } : { availability: "ready" };
+  };
   const describe: AssistantOperatorSemanticTool = {
     name: "application.operations",
     description: "List available change operations for this user and context; optionally filter by entityType or query. Pass an exact returned name as operation to inspect its required arguments, effects and GO contract. Listing is not proof a particular record is eligible.",
@@ -26,19 +32,19 @@ export function createApplicationOperationTools(adapters: readonly AssistantOper
         return { status: "rejected", warning: "Use a short query, entity type, or exact operation name." };
       if (typeof args.operation === "string") {
         const tool = operations.get(args.operation);
-        if (!tool || !available(tool, context) || (args.entityType && args.entityType !== (tool.action?.entityType ?? tool.entityType))) return { status: "rejected", warning: "That operation is unavailable in the current context." };
+        if (!tool || !discoverable(tool, context) || (args.entityType && args.entityType !== (tool.action?.entityType ?? tool.entityType))) return { status: "rejected", warning: "That operation is unavailable in the current context." };
         const a = tool.action;
-        return { status: "succeeded", result: { status: "succeeded", data: { name: a?.operation ?? tool.name, description: tool.description, inputSchema: a ? readInputJsonSchema(a.input) : tool.inputSchema, confirmation: a?.inspectionOnly ? "unavailable" : "GO after review", ...(a && { classification: a.inspectionOnly ? "inspection_only" : "protected_change", nativeService: a.nativeService, requiredPermissions: a.requiredPermissions, entityType: a.entityType, sideEffects: a.sideEffects, overrides: a.overrides, validation: a.validation, previewSchema: readInputJsonSchema(a.preview), resultSchema: readInputJsonSchema(a.result) }) } } };
+        return { status: "succeeded", result: { status: "succeeded", data: { name: a?.operation ?? tool.name, description: tool.description, ...readiness(tool, context), inputSchema: a ? readInputJsonSchema(a.input) : tool.inputSchema, confirmation: a?.inspectionOnly ? "unavailable" : "GO after review", ...(a && { classification: a.inspectionOnly ? "inspection_only" : "protected_change", nativeService: a.nativeService, requiredPermissions: a.requiredPermissions, entityType: a.entityType, sideEffects: a.sideEffects, overrides: a.overrides, validation: a.validation, previewSchema: readInputJsonSchema(a.preview), resultSchema: readInputJsonSchema(a.result) }) } } };
       }
       const query = typeof args.query === "string" ? args.query.trim().toLowerCase() : "";
-      const matches = adapters.filter(tool => available(tool, context) && (!args.entityType || args.entityType === (tool.action?.entityType ?? tool.entityType)) && query.split(/\s+/).every(term => `${tool.action?.operation ?? tool.name} ${tool.description}`.toLowerCase().includes(term)));
+      const matches = adapters.filter(tool => discoverable(tool, context) && (!args.entityType || args.entityType === (tool.action?.entityType ?? tool.entityType)) && query.split(/\s+/).every(term => `${tool.action?.operation ?? tool.name} ${tool.entityType ?? ""} ${tool.description} ${tool.conditionalPreparation?.missingInput(context) ?? ""}`.toLowerCase().includes(term)));
       const adapterGaps = canonicalCapabilityRegistry.filter((capability) => capability.source === "ui_compatibility"
         && capability.requiredGrant && context.permissions.includes(capability.requiredGrant)
         && (!query || `${capability.sourceId} ${capability.purpose}`.toLowerCase().includes(query)))
         .map((capability) => ({ operation: capability.sourceId, classification: "application_operation_missing_assistant_adapter",
           description: capability.purpose, permissionRequired: capability.requiredGrant }));
       return { status: "succeeded", result: { status: "succeeded", data: { operations: matches.map((adapter) => ({
-        name: adapter.action?.operation ?? adapter.name, description: adapter.description, confirmation: adapter.action?.inspectionOnly ? "unavailable" : "GO after review",
+        name: adapter.action?.operation ?? adapter.name, description: adapter.description, ...readiness(adapter, context), confirmation: adapter.action?.inspectionOnly ? "unavailable" : "GO after review",
       })), adapterGaps, notice: "The server checks current permissions, target identity, and canonical validation again when preparing and executing a change. An adapter gap means the staff application has an operation that this assistant cannot prepare yet; an absent entry alone does not prove the application lacks an operation." } } };
     },
   };
@@ -59,6 +65,11 @@ export function createApplicationOperationTools(adapters: readonly AssistantOper
         || !args.arguments || typeof args.arguments !== "object" || Array.isArray(args.arguments))
         return { status: "rejected", warning: "Supply a discovered operation and its business arguments." };
       const adapter = operations.get(args.operation);
+      if (adapter?.conditionalPreparation) {
+        if (!discoverable(adapter, context)) return { status: "rejected", warning: "That application change operation is unavailable for this signed-in user or session." };
+        const missing = adapter.conditionalPreparation.missingInput(context);
+        if (missing) return { status: "rejected", failureCategory: "business_validation", warning: missing };
+      }
       if (adapter?.action?.targetBinding && adapter.action.requiredPermissions.every(p => context.permissions.includes(p)) && !adapter.action.contextAvailable(context)) {
         return { status: "rejected", failureCategory: "business_validation", failureCode: TARGET_BINDING_REJECTED, warning: "Resolve the intended target in the current context before preparing this operation. Nothing was submitted." };
       }

@@ -8,15 +8,19 @@ import { readInputJsonSchema } from "./readToolDescriptor";
 const lineSelector = z.union([z.object({ lineId: z.string().min(1).max(100) }).strict(), z.object({ lineNumber: z.number().int().positive().max(100) }).strict()]);
 
 export function createProductionCompletionTool(preview = previewReviewedProductionCompletion): AssistantOperatorSemanticTool {
+  const requiredPermissions = ["assistant.production.update_job_status", "assistant.internal_staff"];
+  const contextAvailable = ({ context: page }: Parameters<NonNullable<AssistantOperatorSemanticTool["action"]>["contextAvailable"]>[0]) =>
+    !!page.entityId && page.entityType === "order" && [`/orders/${page.entityId}`, `/fulfillment/orders/${page.entityId}`].includes(page.route);
   return { name: "production.prepare_job_completion", description: "Prepare a GO review to complete ONE running individual production job on one specified line of the open order. For 'mark line 2 production complete' supply lineNumber:2. This is not a physical ready-quantity adjustment, boxing, shipment preparation, or shipment completion. For multiple operations, explain the distinctions and clarify; never prepare one as a substitute. Never claim completion from a preview. No skip or override.",
     inputSchema: readInputJsonSchema(lineSelector),
+    conditionalPreparation: { requiredPermissions, missingInput: ctx => contextAvailable(ctx) ? null : "Open the order and identify one production line to prepare its job completion." },
     action: {
       operation: productionCompletionCommandName,
       nativeService: "executeReviewedProductionCompletion",
       input: lineSelector,
       preview: reviewedProductionCompletionPreviewSchema,
       result: reviewedProductionCompletionResultSchema,
-      requiredPermissions: ["assistant.production.update_job_status", "assistant.internal_staff"],
+      requiredPermissions,
       entityType: "order",
       sideEffects: [
         "Preparation reads the native job review only; completion requires protected GO.",
@@ -25,10 +29,7 @@ export function createProductionCompletionTool(preview = previewReviewedProducti
       ],
       overrides: null,
       validation: "One explicitly requested order line and one started individual in-progress production job; native review verifies current actor, tenant, ownership, state, configured route and revision. Protected GO revalidates the stored review. No skip, override or compound request.",
-      contextAvailable(context) {
-        const page = context.context;
-        return !!page.entityId && page.entityType === "order" && [`/orders/${page.entityId}`, `/fulfillment/orders/${page.entityId}`].includes(page.route);
-      },
+      contextAvailable,
     } satisfies NonNullable<AssistantOperatorSemanticTool["action"]>,
     async execute({ arguments: raw, context }) {
       const reject = (warning: string) => ({ status: "rejected" as const, warning, failureCategory: "business_validation" as const });

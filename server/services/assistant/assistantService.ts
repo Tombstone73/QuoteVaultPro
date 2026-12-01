@@ -1279,10 +1279,10 @@ export class AssistantService {
     const quoteEditorTools = !staffRoleDiscussion && mayEditQuote && hasPermission(actor, "assistant.internal_staff")
       ? createQuoteEditorApplicationTools() : [];
     const physicalReadinessTools = !staffRoleDiscussion && request.context.entityType === "order" && hasPermission(actor, "assistant.fulfillment.add_note") && hasPermission(actor, "assistant.internal_staff") ? [createPhysicalReadinessTool()] : [];
-    const productionCompletionTools = !staffRoleDiscussion && request.context.entityType === "order" && hasPermission(actor, "assistant.production.update_job_status") && hasPermission(actor, "assistant.internal_staff") ? [createProductionCompletionTool()] : [];
+    const productionCompletionTools = !staffRoleDiscussion && hasPermission(actor, "assistant.production.update_job_status") && hasPermission(actor, "assistant.internal_staff") ? [createProductionCompletionTool()] : [];
     const forEntity = (entityType: string, tools: AssistantOperatorSemanticTool[]) => tools.map(tool => ({ ...tool, entityType }));
     const applicationOperations = createApplicationOperationTools([
-      ...(!staffRoleDiscussion && activeDocumentSource && hasPermission(actor, "assistant.purchasing.attach_vendor_document") ? [createVendorPurchasingBinding({ attachmentIds: attachmentContext.activeAttachmentIds })] : []),
+      ...(!staffRoleDiscussion && hasPermission(actor, "assistant.purchasing.attach_vendor_document") ? [createVendorPurchasingBinding({ attachmentIds: attachmentContext.activeAttachmentIds })] : []),
       ...(!staffRoleDiscussion && hasPermission(actor, "assistant.production.intake_line_items") && hasPermission(actor, "assistant.internal_staff") ? [productionIntakeBinding()] : []),
       ...productionCompletionTools,
       ...physicalReadinessTools,
@@ -1779,6 +1779,8 @@ export class AssistantService {
 function renderToolResults(executions: Array<{ toolName: string; status: string; result?: any; warning?: string; failureCategory?: string; failureCode?: string; failingStep?: string; coreResultSucceeded?: boolean }>) {
   const cards: AssistantResultCard[] = [];
   for (const execution of executions) {
+    // Capability metadata is useful to the model, not a historical business-record result.
+    if (execution.status === "succeeded" && ["application.operations", "application.capabilities"].includes(execution.toolName)) continue;
     if (!execution.result || (execution.toolName === "orders.current_readiness" && ["failed", "permission_denied"].includes(execution.status))) {
       const permissionDenied = execution.status === "permission_denied";
       cards.push({ kind: permissionDenied ? "permission_denied" : "tool_warning", title: displayToolTitle(execution.toolName), summary: permissionDenied ? "You don't have permission to view that record." : execution.warning ?? "The lookup could not be completed.", sourceLinks: [], toolStatus: execution.status === "rejected" ? "failed" : execution.status as any });

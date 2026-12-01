@@ -43,7 +43,7 @@ describe("shared application change operations", () => {
       expect((await prepare.execute({ context: denied, arguments: { operation, arguments: { lineNumber: 1 } } })).status).toBe("rejected");
     }
     const group = { ...ctx, goal: "Get those three New orders into production.", context: { ...ctx.context, entityId: undefined, route: "/orders" } };
-    expect((await list.execute({ context: group, arguments: { entityType: "order" } })).result?.data).toMatchObject({ operations: [] });
+    expect((await list.execute({ context: group, arguments: { entityType: "order" } })).result?.data).toMatchObject({ operations: [{ name: "production.complete_job", availability: "needs_input", missingInput: expect.stringContaining("order") }] });
     expect((await prepare.execute({ context: ctx, arguments: { operation: "production.intake_line_items", arguments: {} } })).status).toBe("rejected");
   });
   test("discovers supported business arguments without preparing or executing a change", async () => {
