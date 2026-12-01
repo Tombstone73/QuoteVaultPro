@@ -1,3 +1,4 @@
+import type { UpsPurchaseRejection } from '@shared/upsPurchaseRejection';
 import { ShippingCarrierField } from '@/components/orders/ShippingCarrierField';
 import { allowsUpsShipping, normalizeShippingCarrier } from '@shared/shippingCarrier';
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -89,6 +90,7 @@ type UpsCustomerCharge = { orderId: string; orderNumber: string | null; shipping
 type UpsLabelHistory = Omit<HistoricalUpsPurchase, 'labels'> & { packageIds?: string[] | null; environment: 'unknown' | 'test' | 'live'; serviceName: string; estimateCents: number;
   estimateCurrency: string; carrierCostCents: number | null; carrierCurrency: string | null; transportationPayer?: UpsPayerEvidence;
   providerShipmentId: string | null; purchasedAt: string | null; errorCode: string | null;
+  rejection?: UpsPurchaseRejection | null;
   voidProviderCode: string | null;
   canRecoverRecordedPurchase?: boolean; savedPurchaseResponseAvailable?: boolean;
   voidAcceptedAt: string | null; externalCanceledAt: string | null; externalCancelReason: string | null;
@@ -2243,7 +2245,31 @@ function ShipmentEditor({
               <h3 className="text-sm font-bold">UPS labels and carrier cost</h3>
               {upsActionError && <p role="alert" className="text-sm text-destructive">{upsActionError}</p>}
               {upsActionMessage && <p role="status" className="text-sm">{upsActionMessage}</p>}
-              {upsLabelHistory.map(purchase => <div key={purchase.id} className="rounded border p-3 text-sm space-y-2">
+              {upsLabelHistory.map(purchase => purchase.status === 'REJECTED'
+                ? <details key={purchase.id} className="rounded border border-border px-3 py-2 text-sm"
+                    open={purchase.id === upsLabelHistory.at(-1)?.id}>
+                    <summary className="cursor-pointer rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+                      <strong>UPS rejected this label request</strong>
+                      {' · '}{purchase.serviceName}
+                      {purchase.rejection && <> · <time dateTime={purchase.rejection.failedAt}>
+                        {new Date(purchase.rejection.failedAt).toLocaleString()}
+                      </time></>}
+                    </summary>
+                    <div className="mt-2 space-y-1 text-xs">
+                      <p className="break-words text-destructive">{purchase.rejection?.providerDescription ?? 'No provider explanation is available for this attempt.'}</p>
+                      {purchase.rejection?.affectedField && <p>Review {purchase.rejection.affectedField}.</p>}
+                      <p className="break-words text-muted-foreground">
+                        {purchase.rejection?.httpStatus ? "HTTP " + purchase.rejection.httpStatus : purchase.errorCode}
+                        {purchase.rejection?.providerCode && <> · UPS code {purchase.rejection.providerCode}</>}
+                        {purchase.rejection?.requestReference && <> · Request reference <span className="break-all">{purchase.rejection.requestReference}</span></>}
+                      </p>
+                      {purchase.transportationPayer?.mode && purchase.transportationPayer.mode !== 'company' && <p>
+                        UPS transportation payer · {upsPayerLabel(purchase.transportationPayer)}
+                      </p>}
+                      <p>Original UPS estimate: {purchase.estimateCurrency} {(purchase.estimateCents / 100).toFixed(2)} · Carrier cost not confirmed</p>
+                    </div>
+                  </details>
+                : <div key={purchase.id} className="rounded border p-3 text-sm space-y-2">
                 <p><strong>{purchase.serviceName}</strong> · {purchase.environment === 'test' && purchase.status === 'PURCHASED' ? 'TEST LABEL CREATED' : purchase.status.replaceAll('_', ' ')}
                   {purchase.environment === 'test' && purchase.status !== 'PURCHASED' && ' · Sandbox / Test'}
                   {purchase.environment === 'unknown' && ' · Environment unverified'}

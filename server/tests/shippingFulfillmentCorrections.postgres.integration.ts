@@ -3,7 +3,7 @@ import { randomUUID, createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import express from 'express';
 import request from 'supertest';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, inArray } from 'drizzle-orm';
 import { db, pool } from '../db';
 import { auditLogs, companySettings, orderStatusPills } from '@shared/schema';
 import { organizations, users, userOrganizations, customers, products, orders, orderLineItems, productionJobs, productionRuns, productionRunMembers, prepressSessions, pickupHandoffs, pickupHandoffItems, stations, productionStationSteps, shipments, shipmentItems, shipmentOrders, shipmentPackages, upsShipmentRateQuotes, upsLabelPurchases, upsPackageLabels, upsLabelPurchaseOrders, fulfillmentEvents, fulfillmentReadyQuantities, invoices, materials, inventoryAdjustments, inventoryReservations, orderMaterialUsage } from '@shared/schema';
@@ -1131,6 +1131,40 @@ test('mid-transaction persistence failure rolls back labels, links and audit; sa
  expect((await recover(f)).status).toBe(200);expect(await db.select().from(upsPackageLabels).where(eq(upsPackageLabels.purchaseId,f.attempt.id))).toHaveLength(1);
 });
 
+test('legacy UPS rejection history remains intact and an uncertain purchase still prevents a second provider call', async () => {
+  const { order, invoice } = await fixture();
+  const { shipmentId, quote } = await createRatedShipment(order.id);
+  const historicalAt = new Date('2026-12-01T08:00:00Z');
+  const [historical] = await db.insert(upsLabelPurchases).values({
+    organizationId: org, shipmentId, quoteId: quote.id, status: 'REJECTED', errorCode: 'UPS_HTTP_400',
+    environment: 'live', serviceCode: '03', serviceName: 'UPS Ground', estimateCents: 1399, estimateCurrency: 'USD',
+    providerTransactionId: randomUUID().replaceAll('-', ''), requestFingerprint: quote.requestFingerprint,
+    providerEvidence: { transportationPayer: { mode: 'company' } }, createdAt: historicalAt, updatedAt: historicalAt,
+  }).returning();
+  const carrier = jest.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({
+    response: { errors: [{ code: '120416', message: 'Service unavailable.' }] },
+  }, { status: 503 }));
+  try {
+    const uncertain = await buyLabel(shipmentId, quote.id);
+    expect(uncertain.body.code).toBe('UPS_PURCHASE_UNCERTAIN');
+    expect((await buyLabel(shipmentId, (await newQuote(quote)).id)).body.code).toBe('UPS_PURCHASE_EXISTS');
+    expect(carrier).toHaveBeenCalledTimes(1);
+    const history = await request(app).get("/api/fulfillment/shipments/" + shipmentId + "/ups-labels");
+    expect(history.body.data).toEqual([
+      expect.objectContaining({ id: historical.id, status: 'REJECTED', rejection: {
+        httpStatus: 400, providerCode: null, providerDescription: null, affectedField: null,
+        requestReference: historical.providerTransactionId, failedAt: historicalAt.toISOString(),
+      } }),
+      expect.objectContaining({ status: 'UNCERTAIN', errorCode: 'UPS_HTTP_503', rejection: null, labels: [] }),
+    ]);
+    expect(await db.select().from(upsLabelPurchases).where(eq(upsLabelPurchases.id, historical.id))).toEqual([historical]);
+    expect((await readDraft(shipmentId)).body.data.status).toBe('DRAFT');
+    expect(await db.select().from(invoices).where(eq(invoices.orderId, order.id))).toEqual([invoice]);
+  } finally {
+    carrier.mockRestore();
+  }
+});
+
 const externalPayer = { mode: "third_party", accountNumber: "T1A2B3", postalCode: "90210", country: "US" };
 const payerRoute = (shipmentId: string) => `/api/fulfillment/shipments/${shipmentId}/ups-payer`;
 const editOrderPayer = (orderId: string, upsPayer: object) => request(app).patch(`/api/orders/${orderId}`).send({ upsPayer });
@@ -1166,16 +1200,64 @@ test('customer UPS inheritance, stale quotes, and carrier rejection preserve the
     })).body.code).toBe('UPS_EXTERNAL_PAYER_CHARGE');
     const [before] = await db.select().from(orders).where(eq(orders.id, order.id));
     const tracking = '1ZQA' + randomUUID().replaceAll('-', '').slice(0, 14).toUpperCase();
-    fetchMock.mockResolvedValueOnce(Response.json({ response: { errors: [
-      { code: 'BAD', message: `Account ${externalPayer.accountNumber} rejected` },
-    ] } }, { status: 422 })).mockImplementation(async () => mockedUpsLabel(tracking));
+    const previouslyRated = await newQuote(fresh);
+    fetchMock
+      .mockResolvedValueOnce(Response.json({ response: { errors: [
+        { code: '120416', message: "Third-party account t1-a2 b3 pickup postal code 90210 is invalid. Shipper SYNTHETIC. Bearer synthetic-not-a-credential." },
+      ] } }, { status: 400 }))
+      .mockResolvedValueOnce(new Response('unstructured carrier response', { status: 400 }))
+      .mockResolvedValueOnce(Response.json({ response: { errors: [
+        { code: '120431', message: 'The customer account is not authorized for third-party billing.' },
+      ] } }, { status: 403 }))
+      .mockResolvedValueOnce(Response.json({ response: { errors: [
+        { code: '250002', message: 'Invalid authentication credentials.' },
+      ] } }, { status: 401 }))
+      .mockImplementation(async () => mockedUpsLabel(tracking));
     const rejected = await buyLabel(shipmentId, fresh.id);
-    expect(rejected.body.code).toBe('UPS_PURCHASE_REJECTED');
-    expect(rejected.body.message).not.toContain(externalPayer.accountNumber);
+    expect(rejected.status).toBe(422);
+    expect(rejected.body).toMatchObject({ code: 'UPS_PURCHASE_REJECTED', rejection: {
+      httpStatus: 400, providerCode: '120416', providerDescription: expect.stringContaining('pickup postal code [redacted] is invalid'),
+      affectedField: 'the registered UPS account pickup postal code and billing country',
+      requestReference: expect.stringMatching(/^[a-f0-9]{32}$/), failedAt: expect.any(String),
+    } });
+    expect(rejected.body.rejection.requestReference).toBe(new Headers(fetchMock.mock.calls[0][1]?.headers).get('transId'));
+    expect((await buyLabel(shipmentId, fresh.id)).body.code).toBe('UPS_RATE_STALE');
+    expect((await buyLabel(shipmentId, previouslyRated.id)).body.code).toBe('UPS_RATE_STALE');
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    const [a, b] = await Promise.all([buyLabel(shipmentId, fresh.id), buyLabel(shipmentId, fresh.id)]);
+
+    const incomplete = await buyLabel(shipmentId, (await newQuote(fresh)).id);
+    expect(incomplete.body).toMatchObject({ code: 'UPS_PURCHASE_REJECTED', rejection: {
+      httpStatus: 400, providerCode: null, providerDescription: null, affectedField: null,
+    } });
+    expect(incomplete.body.message).toContain('UPS did not provide a usable explanation');
+
+    const denied = await buyLabel(shipmentId, (await newQuote(fresh)).id);
+    expect(denied.status).toBe(409);
+    expect(denied.body.rejection).toMatchObject({ httpStatus: 403, providerCode: '120431',
+      affectedField: 'the customer UPS account, registered postal code, and permissions' });
+    const authentication = await buyLabel(shipmentId, (await newQuote(fresh)).id);
+    expect(authentication.status).toBe(409);
+    expect(authentication.body.rejection).toMatchObject({ httpStatus: 401, providerCode: '250002', affectedField: 'the UPS connection' });
+    expect(authentication.body.message).toContain('Shipping Settings');
+
+    const rejectedRecords = await db.select().from(upsLabelPurchases).where(eq(upsLabelPurchases.shipmentId, shipmentId));
+    expect(rejectedRecords).toHaveLength(4);
+    expect(rejectedRecords).toEqual(expect.arrayContaining([expect.objectContaining({ status: 'REJECTED',
+      providerEvidence: expect.objectContaining({ purchaseRejection: rejected.body.rejection }),
+    })]));
+    for (const row of rejectedRecords) {
+      expect(row).toMatchObject({ status: 'REJECTED', carrierCostCents: null, providerShipmentId: null, purchasedAt: null });
+      expect(row.providerEvidence).not.toHaveProperty('response');
+    }
+    expect(await db.select().from(upsPackageLabels).where(inArray(upsPackageLabels.purchaseId, rejectedRecords.map(row => row.id)))).toHaveLength(0);
+    expect(await db.select().from(upsLabelPurchaseOrders).where(inArray(upsLabelPurchaseOrders.purchaseId, rejectedRecords.map(row => row.id)))).toHaveLength(0);
+    expect((await readDraft(shipmentId)).body.data.status).toBe('DRAFT');
+    expect(await db.select().from(invoices).where(eq(invoices.orderId, order.id))).toEqual([invoice]);
+
+    const retryQuote = await newQuote(fresh);
+    const [a, b] = await Promise.all([buyLabel(shipmentId, retryQuote.id), buyLabel(shipmentId, retryQuote.id)]);
     expect([a.status, b.status].sort()).toEqual([201, 409]);
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledTimes(5);
     for (const [, init] of fetchMock.mock.calls) {
       const body = JSON.parse(String(init?.body)).ShipmentRequest.Shipment;
       expect(body.PaymentInformation.ShipmentCharge).toEqual({ Type: '01', BillThirdParty: {
@@ -1188,11 +1270,18 @@ test('customer UPS inheritance, stale quotes, and carrier rejection preserve the
       carrierCostCents: 0, transportationPayer: { mode: 'third_party', accountLast4: 'A2B3' },
     });
     const history = await request(app).get(`/api/fulfillment/shipments/${shipmentId}/ups-labels`);
-    expect(history.body.data).toHaveLength(2);
+    expect(history.body.data).toHaveLength(5);
     expect(history.body.data).toEqual(expect.arrayContaining([expect.objectContaining({
       carrierCostCents: 0, transportationPayer: { mode: 'third_party', accountLast4: 'A2B3' },
-    })]));
-    expect(JSON.stringify(history.body)).not.toContain(externalPayer.accountNumber);
+    }), ...[rejected, incomplete, denied, authentication].map(result => expect.objectContaining({
+      status: 'REJECTED', rejection: result.body.rejection,
+    }))]));
+    expect(new Set(rejectedRecords.map(row => row.providerTransactionId)).size).toBe(4);
+    expect((await request(app).get("/api/fulfillment/shipments/" + shipmentId + "/ups-labels").set('x-tenant', otherOrg)).body.data).toEqual([]);
+    const diagnosticViews = JSON.stringify([rejectedRecords, history.body, rejected.body]);
+    for (const secret of [externalPayer.accountNumber, 't1-a2 b3', '90210', 'SYNTHETIC', 'synthetic-not-a-credential', 'unstructured carrier response']) {
+      expect(diagnosticViews).not.toContain(secret);
+    }
     expect((await request(app).patch(payerRoute(shipmentId)).send({ mode: 'company' })).body.code).toBe('UPS_PURCHASE_EXISTS');
     expect((await editOrderPayer(order.id, { mode: 'company' })).body.code).toBe('UPS_PURCHASE_EXISTS');
     expect(await db.select().from(orders).where(eq(orders.id, order.id))).toEqual([before]);

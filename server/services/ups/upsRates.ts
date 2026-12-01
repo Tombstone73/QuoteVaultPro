@@ -54,31 +54,59 @@ function providerDate(value: unknown): string | null {
   return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === iso ? iso : null;
 }
 
-function safeProviderText(value: unknown): string | null {
-  const raw = text(value);
-  if (!raw) return null;
-  return raw.slice(0, 240).replace(/[\r\n\x00-\x1f]/g, ' ').replace(/https?:\/\/\S+/gi, '[link]')
+function safeProviderText(value: string): string | null {
+  // A provider error is plain text. Discard embedded request dumps and oversized messages.
+  if (!value || value.length > 1024 || /[{}]|<\/?[a-z]|%[0-9a-f]{2}/i.test(value)) return null;
+  const safe = value.replace(/[\r\n\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2060-\u206f]/g, ' ')
+    .replace(/https?:\/\/\S+/gi, '[link]')
     .replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, '[email]')
     .replace(/\b\d{1,5}\s+(?:[A-Za-z]+\s+){0,4}(?:Street|St|Avenue|Ave|Road|Rd|Drive|Dr|Lane|Ln|Boulevard|Blvd)\b\.?/gi, '[address]')
-    .replace(/\b\d{6,}\b/g, '[number]').replace(/\b(?:bearer|token|secret|password)\s*[:=]?\s*\S+/gi, '[credential]').trim() || null;
+    .replace(/\b(?:bearer|basic)\s+[A-Za-z0-9_.+/=-]+/gi, '[credential]')
+    .replace(/\b(?:authorization|(?:access[_ -]?|refresh[_ -]?)?token|(?:client[_ -]?)?secret|password)\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, '[credential]')
+    .replace(/\b\d{6,}\b/g, '[number]')
+    .replace(/\b(?:[a-z0-9_-]{20,}|[a-z0-9_-]{8,}\.[a-z0-9._-]{8,})\b/gi, '[identifier]')
+    .replace(/\b(?=[a-z0-9]{6}\b)(?=[a-z0-9]*\d)[a-z0-9]{6}\b/gi, '[account]')
+    .replace(/\s+/g, ' ').trim().slice(0, 240);
+  return /[a-z]/i.test(safe.replace(/\[[a-z ]+\]/gi, '')) ? safe : null;
 }
 
-export function upsProviderRateError(payload: unknown, packages: UpsRatePackage[], payer?: UpsTransportationPayer) {
+export function upsProviderRateError(payload: unknown, packages: UpsRatePackage[], payer?: UpsTransportationPayer,
+  protectedValues: string[] = []) {
   const external = payer && payer.mode !== 'company';
-  const response = object(object(payload).response);
-  const first = object(list(response.errors)[0]);
-  const rawCode = text(first.code);
-  const redactAccount = (value: unknown) => external
-    ? text(value).replace(new RegExp(payer.accountNumber.split('').join('[\\s-]*'), 'gi'), '[account]')
-    : value;
-  const code = /^[A-Za-z0-9_-]{1,24}$/.test(rawCode) && redactAccount(rawCode) === rawCode ? rawCode : null;
-  const description = safeProviderText(redactAccount(first.message || first.description));
+  const protectedText = [external ? payer.accountNumber : '', external ? payer.postalCode : '', ...protectedValues];
+  const redactions = protectedText.map(value => value.trim()).filter(value => value.length >= 3).map(value => {
+    const escaped = value.replace(/[.*+?^$()|[\]\\]/g, '\\$&');
+    const pattern = /^[a-z0-9 -]+$/i.test(value)
+      ? value.replace(/[\s-]/g, '').split('').join('[\\s\\u200b-\\u200f-]*') : escaped;
+    return new RegExp(pattern, 'gi');
+  });
+  const redact = (value: string) => redactions.reduce((result, pattern, index) =>
+    result.replace(pattern, index === 0 && external ? '[account]' : '[redacted]'), value);
+  const root = object(payload);
+  const errors = object(root.response).errors ?? root.errors;
+  const issues = list(errors).slice(0, 10).map(value => {
+    const item = object(value);
+    const rawCode = text(item.code);
+    const code = /^[A-Za-z0-9_-]{1,24}$/.test(rawCode) && redact(rawCode) === rawCode ? rawCode : null;
+    return { code, description: safeProviderText(redact(text(item.message) || text(item.description))) };
+  });
+  const { code, description } = issues.find(issue => issue.description) ?? issues.find(issue => issue.code)
+    ?? { code: null, description: null };
   const lower = (description ?? '').toLowerCase();
-  const index = /\b(?:package|box)\s*(?:number|#|no\.?|:)??\s*(\d{1,2})\b/i.exec(description ?? '');
-  const affectedBox = index && Number(index[1]) > 0 && Number(index[1]) <= packages.length ? `Box ${index[1]}` : null;
-  const affectedField = affectedBox ?? (/\bship\s*to|destination|recipient\b/.test(lower) ? 'Ship To'
-    : /\bship\s*from|origin|shipper\b/.test(lower) ? 'Shop origin / sender'
-    : /\baccount|entitlement\b/.test(lower) ? (external ? 'the customer UPS account, registered postal code, and permissions' : 'UPS account') : null);
+  const index = /\b(?:package|box)\s*(?:number|#|no\.?|:)?\s*(\d{1,2})\b/i.exec(description ?? '');
+  const affectedBox = index && Number(index[1]) > 0 && Number(index[1]) <= packages.length ? "Box " + index[1] : null;
+  const destination = /\bship\s*to|destination|recipient\b/.test(lower);
+  const origin = /\bship\s*from|origin\b/.test(lower);
+  const postal = /\b(?:postal\s*code|zip\s*(?:code)?|postcode)\b/.test(lower);
+  const payerIssue = /\b(?:bill\s*third\s*party|bill\s*receiver|third[- ]party|bill(?:ing|ed)|payer|freight collect|account|entitlement)\b/.test(lower);
+  const affectedField = affectedBox ?? (external && postal && payerIssue
+    ? 'the registered UPS account pickup postal code and billing country'
+    : destination ? 'Ship To' : origin ? 'Shop origin / sender'
+    : payerIssue ? (external ? 'the customer UPS account, registered postal code, and permissions' : 'UPS account')
+    : /\bshipper\b/.test(lower) ? 'Shop origin / sender'
+    : postal ? 'the postal codes on the shipment and UPS billing account'
+    : /\b(?:package|packaging|weight|dimensions?)\b/.test(lower) ? 'package details'
+    : /\bservice\b/.test(lower) ? 'the selected UPS service' : null);
   return { code, description, affectedField };
 }
 
@@ -208,7 +236,7 @@ export async function getUpsRates(orgId: string, shipmentId: string, packages: U
     throw new FulfillmentHttpError(409, 'UPS authorization or Rating API access failed. Reconnect in Shipping Settings or check account entitlement.', 'UPS_AUTH_FAILED');
   }
   if (!response.ok) {
-    const provider = upsProviderRateError(body, packages, payer);
+    const provider = upsProviderRateError(body, packages, payer, [credentials.accountNumber, credentials.token]);
     console.warn('[UPS RATE] Provider rejection', { status: response.status, requestReference,
       providerCode: provider.code, providerDescription: payer.mode === 'company' ? provider.description : undefined, affectedField: provider.affectedField, boxCount: packages.length });
     const reason = provider.description ? `${provider.description}${provider.code ? ` (UPS ${provider.code})` : ''}` : 'UPS did not return a specific reason.';
