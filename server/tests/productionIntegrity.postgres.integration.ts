@@ -8,7 +8,7 @@ import { db, pool } from '../db';
 import { organizations, users, customers, products, orders, orderLineItems, productionJobs, productionRuns, productionRunMembers, productionEvents, auditLogs, stations, productionStationSteps, prepressSessions, lineItemFiles } from '@shared/schema';
 import { canonicalProductionOperations } from '../services/canonicalProductionOperations';
 import { recordProductionRunOutcome, transitionProductionRun } from '../services/productionRunService';
-import { completeProductionJobWorkflow } from '../routes/productionJobs.routes';
+import { completeProductionJobWorkflow, updateProductionJobStatusWorkflow } from '../routes/productionJobs.routes';
 
 const org=randomUUID(), otherOrg=randomUUID(), actor=randomUUID();
 let customer:string, product:string, runNumber=0;
@@ -177,7 +177,14 @@ test('ordinary roll jobs pause and resume with exactly one timer event per concu
   expect(history.filter(event => event.type === 'timer_started')).toHaveLength(2);
   expect(history.filter(event => event.type === 'timer_stopped')).toEqual([expect.objectContaining({ actorUserId: actor })]);
   expect(history.filter(event => event.type === 'status_changed')).toHaveLength(2);
-  expect(await canonicalProductionOperations.stopJobTimer(action)).toMatchObject({ status: 'paused' });
+  const pauseThroughStatus = () => db.transaction(tx => updateProductionJobStatusWorkflow(tx, {
+    organizationId: org, jobId: f.job.id, userId: actor, status: 'paused',
+  }));
+  expect(await pauseThroughStatus()).toMatchObject({ status: 'paused' });
+  expect(await pauseThroughStatus()).toMatchObject({ status: 'paused' });
+  expect(await getTimerStateForJob(org, f.job.id)).toMatchObject({ isRunning: false });
+  const pausedHistory = await db.select().from(productionEvents).where(eq(productionEvents.productionJobId, f.job.id));
+  expect(pausedHistory.filter(event => event.type === 'timer_stopped')).toHaveLength(2);
   const completed = await db.transaction(tx => completeProductionJobWorkflow(tx, {
     organizationId: org, jobId: f.job.id, userId: actor, skipProduction: false,
   }));

@@ -718,6 +718,10 @@ export async function updateProductionJobStatusWorkflow(
     throw Object.assign(new Error("Cannot advance a terminal production job."), { statusCode: 409 });
   }
 
+  if (args.status === "paused" && job.status !== "paused") {
+    if (job.status !== "in_progress") throw Object.assign(new Error("Start the production job before pausing it."), { statusCode: 409 });
+    await canonicalProductionOperations.assertStandaloneJob(tx, args.organizationId, job.id);
+  }
   if (args.status === "in_progress" && job.lineItemId) await assertPhysicalProductionProofGate(tx, {
     organizationId: args.organizationId, lineItemId: job.lineItemId, stationKey: job.stationKey, stepKey: args.stepKey ?? job.stepKey,
   });
@@ -762,7 +766,7 @@ export async function updateProductionJobStatusWorkflow(
   if (args.status === "in_progress" || (args.status === "done" && !job.startedAt)) {
     await assertProductionCredit(tx, { organizationId: args.organizationId, orderId: job.orderId, stationKey: job.stationKey, stepKey: args.stepKey ?? job.stepKey });
   }
-  if (args.status === "canceled") {
+  if (args.status === "canceled" || args.status === "paused") {
     await stopRunningProductionTimerInTransaction(tx, { organizationId: args.organizationId, job, actorUserId: args.userId ?? null, now });
   }
   const updateData: any = { status: args.status, updatedAt: now };
