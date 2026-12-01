@@ -10,7 +10,7 @@ export function upsPayerDraft(saved?: UpsPayerView): UpsTransportationPayerInput
 export function upsPayerLabel(payer: Pick<UpsPayerView, "mode"> & { accountLast4?: string }) {
   switch (payer.mode) {
     case "company": return "Our UPS Account (default)";
-    case "conflict": return "Linked Orders have different UPS payers.";
+    case "conflict": return "Choose the UPS payer for this combined shipment.";
     case "receiver":
     case "third_party": return `Customer UPS Account · ${payer.mode === "receiver" ? "Receiver" : "Third party"}${payer.accountLast4 ? ` · ••••${payer.accountLast4}` : ""}`;
   }
