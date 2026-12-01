@@ -364,6 +364,7 @@ export const storage = {
     deletePurchaseOrder,
     sendPurchaseOrder,
     receivePurchaseOrderLines,
+    getCurrentPurchaseOrderPdf: accountingRepo.getCurrentPurchaseOrderPdf.bind(accountingRepo),
     getPurchaseOrderRevision: accountingRepo.getPurchaseOrderRevision.bind(accountingRepo),
     archiveCurrentPurchaseOrder: accountingRepo.archiveCurrentPurchaseOrder.bind(accountingRepo),
     recordPurchaseOrderActivity: accountingRepo.recordPurchaseOrderActivity.bind(accountingRepo),

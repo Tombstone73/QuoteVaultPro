@@ -425,17 +425,14 @@ export class AccountingRepository {
         }
     }
 
-    private async saveSnapshot(
-        tx: PurchaseOrderTransaction, po: PurchaseOrder, lines: PurchaseOrderLineItem[], revision: number,
-        source: 'issued' | 'revision' | 'legacy_capture', actor: PurchaseOrderActor, reason?: string,
-    ) {
+    private async buildPurchaseOrderSnapshot(tx: PurchaseOrderTransaction, po: PurchaseOrder, lines: PurchaseOrderLineItem[]): Promise<PurchaseOrderSnapshot> {
         const { vendor, relatedOrder } = await this.hydratePurchaseOrder(tx, po, lines);
         const [settings] = await tx.select({
             name: companySettings.companyName, address: companySettings.address, physicalAddress: companySettings.physicalAddress,
         }).from(companySettings).where(eq(companySettings.organizationId, po.organizationId));
         const physical = settings?.physicalAddress;
         const address = physical ? [physical.line1, physical.line2, physical.city, physical.state, physical.postalCode, physical.country].filter(Boolean).join(', ') : settings?.address;
-        const snapshot: PurchaseOrderSnapshot = {
+        return {
             poNumber: po.poNumber, issueDate: po.issueDate.toISOString(), expectedDate: po.expectedDate?.toISOString() ?? null,
             vendor: vendor ? { name: vendor.name, email: vendor.email, phone: vendor.phone } : null,
             orderNumber: relatedOrder?.displayNumber ?? relatedOrder?.orderNumber ?? null,
@@ -447,6 +444,13 @@ export class AccountingRepository {
             lines: lines.map(({ id, description, vendorSku, quantityOrdered, unitCost, lineTotal }) =>
                 ({ id, description, vendorSku, quantityOrdered, unitCost, lineTotal })),
         };
+    }
+
+    private async saveSnapshot(
+        tx: PurchaseOrderTransaction, po: PurchaseOrder, lines: PurchaseOrderLineItem[], revision: number,
+        source: 'issued' | 'revision' | 'legacy_capture', actor: PurchaseOrderActor, reason?: string,
+    ) {
+        const snapshot = await this.buildPurchaseOrderSnapshot(tx, po, lines);
         await this.archiveSnapshot(tx, po, actor, snapshot, revision, source, reason);
     }
 
@@ -669,8 +673,28 @@ export class AccountingRepository {
         });
     }
 
-    async getPurchaseOrderRevision(organizationId: string, id: string, revision: number, currentOnly = false) {
-        const [row] = await this.dbInstance.select({ revision: purchaseOrderRevisions, po: purchaseOrders })
+    async getCurrentPurchaseOrderPdf(organizationId: string, id: string) {
+        const saved = await this.dbInstance.transaction(async tx => {
+            // PO writes lock this row first. Read the saved header and lines from
+            // one version, then release the lock before rendering a draft.
+            const [po] = await tx.select().from(purchaseOrders).where(this.poScope(organizationId, id)).for('share');
+            if (!po) throw poError('Purchase order not found.', 404);
+            if (po.status === 'draft') {
+                const lines = await this.readLines(tx, po.id);
+                return { poNumber: po.poNumber, revision: null, snapshot: await this.buildPurchaseOrderSnapshot(tx, po, lines),
+                    at: po.updatedAt, lineNotes: new Map(lines.map(line => [line.id, line.notes])) };
+            }
+            if (po.revision === null) throw poError('No saved agreement PDF is available for this purchase order.', 409);
+            const { revision } = await this.getPurchaseOrderRevision(organizationId, id, po.revision, false, tx);
+            return { poNumber: revision.snapshot.poNumber, revision: revision.revision, pdfBytes: revision.pdfBytes };
+        });
+        if (saved.revision !== null) return saved;
+        const pdfBytes = await generatePurchaseOrderPdf(saved.snapshot, null, saved.at, saved.lineNotes);
+        return { poNumber: saved.poNumber, revision: null, pdfBytes };
+    }
+
+    async getPurchaseOrderRevision(organizationId: string, id: string, revision: number, currentOnly = false, executor: PurchaseOrderExecutor = this.dbInstance) {
+        const [row] = await executor.select({ revision: purchaseOrderRevisions, po: purchaseOrders })
             .from(purchaseOrderRevisions).innerJoin(purchaseOrders, eq(purchaseOrderRevisions.purchaseOrderId, purchaseOrders.id))
             .where(and(this.poScope(organizationId, id), eq(purchaseOrderRevisions.revision, revision),
                 currentOnly ? eq(purchaseOrders.revision, revision) : undefined));

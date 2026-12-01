@@ -27,3 +27,27 @@ test("prints each frozen acquisition charge once alongside freight, tax, and the
     await document.destroy();
   }
 });
+
+test("marks every page of a saved draft, including continuation pages", async () => {
+  const lines = Array.from({ length: 40 }, (_, index) => ({
+    id: String(index), description: "Stock " + index, vendorSku: null, quantityOrdered: "1", unitCost: "20.0000", lineTotal: "20.0000",
+  }));
+  const snapshot: PurchaseOrderSnapshot = {
+    poNumber: "PO-200", issueDate: "2026-11-18", expectedDate: null, vendor: null,
+    orderNumber: null, shipTo: null, notes: null, paymentTerms: null, paymentMethod: null, paymentInstructions: null,
+    subtotal: "800.00", shippingTotal: "0.00", taxTotal: "0.00", grandTotal: "800.00", lines,
+  };
+  const document = await getDocument({
+    data: new Uint8Array(await generatePurchaseOrderPdf(snapshot, null, new Date("2026-11-18T12:00:00Z"))),
+    useSystemFonts: true,
+  }).promise;
+  try {
+    expect(document.numPages).toBeGreaterThan(1);
+    for (let page = 1; page <= document.numPages; page++) {
+      const { items } = await (await document.getPage(page)).getTextContent();
+      expect(items.map(item => "str" in item ? item.str : "").join(" ")).toContain("DRAFT");
+    }
+  } finally {
+    await document.destroy();
+  }
+});

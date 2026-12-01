@@ -4,6 +4,7 @@ import { useWorkspaceNavigate, useWorkspaceParams } from "@/contexts/WorkspaceCo
 import { useWorkspaceTitle } from "@/features/workspaces/WorkspaceTitle";
 import { useActiveOrganizationRole } from "@/hooks/useActiveOrganizationRole";
 import { purchaseOrderRequest, useDeletePurchaseOrder, usePurchaseOrder, useSendPurchaseOrder, useUpdatePurchaseOrder, type PurchaseOrder } from "@/hooks/usePurchaseOrders";
+import { getApiUrl } from "@/lib/apiConfig";
 import { PurchaseOrderForm } from "@/components/PurchaseOrderForm";
 import { ReceivePurchaseOrderItemsForm } from "@/components/ReceivePurchaseOrderItemsForm";
 import { PurchaseOrderActualCostDialog } from "@/components/PurchaseOrderActualCostDialog";
@@ -14,7 +15,7 @@ import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Page, PageHeader, ContentLayout, DataCard } from "@/components/titan";
 import { editablePurchaseOrderStatuses, receivablePurchaseOrderStatuses } from "@shared/purchaseOrderWorkflow";
-import { ArrowLeft, Mail, PackageCheck, Send, Trash2 } from "lucide-react";
+import { ArrowLeft, Download, Mail, PackageCheck, Printer, Send, Trash2 } from "lucide-react";
 
 function activityValues(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -121,6 +122,9 @@ export default function PurchaseOrderDetailPage() {
   const canClose = isAdminOrOwner && po.status === "received";
   const actionPending = issueMutation.isPending || updateMutation.isPending || deleteMutation.isPending || archiving;
 
+  const hasSavedPdf = po.status === "draft" || po.revision !== null;
+  const pdfUrl = getApiUrl("/api/purchase-orders/" + encodeURIComponent(po.id) + "/pdf");
+
   async function runAction(action: () => Promise<unknown>) {
     setActionError("");
     try { await action(); }
@@ -128,9 +132,16 @@ export default function PurchaseOrderDetailPage() {
   }
 
   return <Page>
-    <PageHeader title={"Purchase Order " + po.poNumber} actions={<div className="flex flex-wrap items-center gap-2">
+    <PageHeader title={"Purchase Order " + po.poNumber} className="flex-wrap gap-3" actions={<div className="flex flex-wrap items-center gap-2">
       <Button variant="outline" onClick={() => navigate("/purchase-orders")}><ArrowLeft className="mr-2 h-4 w-4" />Back</Button>
       <Badge variant="outline" className="capitalize">{po.status.replace(/_/g, " ")}</Badge>
+      {dirty || actionPending || !hasSavedPdf ? <>
+        <Button type="button" variant="outline" disabled><Download className="mr-2 h-4 w-4" />Download PDF</Button>
+        <Button type="button" variant="outline" disabled><Printer className="mr-2 h-4 w-4" />Print PO</Button>
+      </> : <>
+        <Button asChild variant="outline"><a href={pdfUrl + "?download=1"} download><Download className="mr-2 h-4 w-4" />Download PDF</a></Button>
+        <Button asChild variant="outline"><a href={pdfUrl} target="_blank" rel="noreferrer"><Printer className="mr-2 h-4 w-4" />Print PO</a></Button>
+      </>}
       {canIssue && <Button disabled={dirty || actionPending} onClick={() => void runAction(() => issueMutation.mutateAsync(po.version))}>
         <Send className="mr-2 h-4 w-4" />{issueMutation.isPending ? "Issuing…" : "Issue PO"}
       </Button>}
@@ -161,6 +172,7 @@ export default function PurchaseOrderDetailPage() {
     </div>} />
     <ContentLayout>
       {dirty && <p className="text-sm text-muted-foreground">Save your changes before opening a PDF, sending, receiving, or recording actual costs.</p>}
+      {!dirty && !hasSavedPdf && <p className="text-sm text-muted-foreground">No saved agreement PDF is available for this purchase order.</p>}
       {actionError && <p role="alert" className="text-sm text-destructive">{actionError}</p>}
       <DataCard title="Purchase and actual costs"><PurchaseOrderSummary po={po} /></DataCard>
       <PurchaseOrderForm key={po.id} purchaseOrder={po} readOnly={!canEdit} onDirtyChange={setDirty}
