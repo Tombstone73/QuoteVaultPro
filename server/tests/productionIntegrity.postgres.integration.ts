@@ -8,7 +8,7 @@ import { db, pool } from '../db';
 import { organizations, users, customers, products, orders, orderLineItems, productionJobs, productionRuns, productionRunMembers, productionEvents, auditLogs, stations, productionStationSteps, prepressSessions, lineItemFiles } from '@shared/schema';
 import { canonicalProductionOperations } from '../services/canonicalProductionOperations';
 import { recordProductionRunOutcome, transitionProductionRun } from '../services/productionRunService';
-import { completeProductionJobWorkflow, updateProductionJobStatusWorkflow } from '../routes/productionJobs.routes';
+import { completeProductionJobWorkflow, registerProductionJobsRoutes, updateProductionJobStatusWorkflow } from '../routes/productionJobs.routes';
 
 const org=randomUUID(), otherOrg=randomUUID(), actor=randomUUID();
 let customer:string, product:string, runNumber=0;
@@ -23,6 +23,7 @@ beforeAll(async()=>{
   const auth=(req:any,_res:any,next:any)=>{req.organizationId=org;req.orgRole='admin';req.user={id:actor,role:'admin'};next();};
   const {registerPrepressQueueRoutes}=await import('../routes/prepress.routes');
   registerPrepressQueueRoutes(app,{isAuthenticated:auth,tenantContext:auth,isAdminOrOwner:auth,assertInternalUser:()=>true});
+  registerProductionJobsRoutes(app,{isAuthenticated:auth,tenantContext:auth,isAdminOrOwner:auth,assertInternalUser:()=>true});
 },120000);
 afterAll(async()=>{await pool.end();});
 
@@ -190,4 +191,33 @@ test('ordinary roll jobs pause and resume with exactly one timer event per concu
   }));
   expect(completed).toMatchObject({ status: 'done' });
   expect(await db.select().from(productionJobs).where(and(eq(productionJobs.lineItemId, f.line.id), eq(productionJobs.stationKey, 'fulfillment')))).toHaveLength(1);
+});
+
+test('the native Complete endpoint waits for the workflow line before locking the job', async () => {
+  const f = await fixture();
+  await db.delete(productionRunMembers).where(eq(productionRunMembers.id, f.member.id));
+  await db.delete(productionRuns).where(eq(productionRuns.id, f.run.id));
+  const gate = await pool.connect();
+  let completion: Promise<{ status: number }> | undefined;
+  try {
+    await gate.query('begin');
+    await gate.query('select id from order_line_items where id = $1 for update', [f.line.id]);
+    completion = request(app).post('/api/production/jobs/' + f.job.id + '/complete').send({}).then(response => response);
+    let waiting = false;
+    for (const deadline = Date.now() + 2500; Date.now() < deadline && !waiting;) {
+      const result = await pool.query(
+        "select exists(select 1 from pg_stat_activity where datname = current_database() and pid <> pg_backend_pid() and wait_event_type = 'Lock' and query like '%order_line_items%') as waiting",
+      );
+      waiting = result.rows[0].waiting;
+      if (!waiting) await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    expect(waiting).toBe(true);
+    await gate.query('select id from production_jobs where id = $1 for update nowait', [f.job.id]);
+  } finally {
+    await gate.query('rollback');
+    gate.release();
+    if (completion) expect((await completion).status).toBe(200);
+  }
+  expect(await db.select().from(productionJobs).where(and(eq(productionJobs.lineItemId, f.line.id),
+    eq(productionJobs.stationKey, 'fulfillment')))).toHaveLength(1);
 });

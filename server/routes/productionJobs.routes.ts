@@ -3910,15 +3910,18 @@ export function registerProductionJobsRoutes(
       const jobId = req.params.jobId;
       const skipProduction = req.body?.skipProduction === true;
 
-      const completedJob = await db.transaction((tx) => completeProductionJobWorkflow(tx, {
-        organizationId,
-        userId,
-        jobId,
-        skipProduction,
-        auditUserName: req.user?.email || req.user?.name || null,
-        ipAddress: req.ip || null,
-        userAgent: req.headers["user-agent"] || null,
-      }));
+      const completedJob = await db.transaction(async tx => {
+        // Match Start/Resume and legacy completion's line-before-job lock order.
+        const [reference] = await tx.select({ lineItemId: productionJobs.lineItemId }).from(productionJobs)
+          .where(and(eq(productionJobs.organizationId, organizationId), eq(productionJobs.id, jobId))).limit(1);
+        if (reference?.lineItemId) await lockWorkflowLines(tx, organizationId, [reference.lineItemId]);
+        return completeProductionJobWorkflow(tx, {
+          organizationId, userId, jobId, skipProduction,
+          auditUserName: req.user?.email || req.user?.name || null,
+          ipAddress: req.ip || null,
+          userAgent: req.headers["user-agent"] || null,
+        });
+      });
 
       if (completedJob?.orderId && completedJob?.nextStationKey === FULFILLMENT_STATION_KEY) {
         const { applyWorkflowStatusPillFailSoft } = await import("../services/workflowStatusPillService");
