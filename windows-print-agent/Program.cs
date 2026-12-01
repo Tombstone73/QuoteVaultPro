@@ -18,7 +18,7 @@ record HeartbeatResponse(bool hasPendingDirectPrintJobs);
 record Claim(string id, string? orderId, string? documentType, JsonElement? printContext, int copies, string? printNote, decimal trailingFeedMm, string? travelerUrl, string? queueName);
 sealed class QueueChangedBroadcast : BaseBroadcast { }
 static class Program {
-  const string AgentVersion = "1.0.32";
+  const string AgentVersion = "1.0.33";
   const decimal BaseTravelerTrailingFeedMm = 38.1m;
   const decimal MaxAdditionalTrailingFeedMm = 100m;
   static readonly string BaseUrl = (Environment.GetEnvironmentVariable("PRINTERSHERO_API_BASE_URL") ?? "").TrimEnd('/');
@@ -264,6 +264,7 @@ static class Program {
         case "shipment_manifest":
         case "package_ticket":
         case "ups_label":
+        case "production_ticket":
         case "production_item_label":
         case "profile_test": await RunOnTravelerStaAsync(() => PrintTraveler(claim)); break;
         case "quick_note": await RunOnTravelerStaAsync(() => PrintQuickNote(claim)); break;
@@ -307,7 +308,7 @@ static class Program {
     return travelerUri;
   }
   static bool IsShippingDocument(string? type) => type is "packing_slip" or "shipment_manifest" or "package_ticket" or "ups_label" or "profile_test";
-  static bool UsesClaimedDocument(string? type) => IsShippingDocument(type) || type == "production_item_label";
+  static bool UsesClaimedDocument(string? type) => IsShippingDocument(type) || type is "production_item_label" or "production_ticket";
   static Uri GetShippingNavigationUri(Claim job) {
     if (!UsesClaimedDocument(job.documentType) || string.IsNullOrWhiteSpace(job.travelerUrl) || !Uri.TryCreate(job.travelerUrl, UriKind.Absolute, out var uri)) throw new InvalidOperationException("Claimed document print URL unavailable.");
     if (uri.Scheme != Uri.UriSchemeHttps || !CanonicalTravelerWebHosts.Contains(uri.Host) || !uri.IsDefaultPort || !string.IsNullOrEmpty(uri.UserInfo)
