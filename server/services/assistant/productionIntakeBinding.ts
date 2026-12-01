@@ -1,13 +1,12 @@
 import type { AssistantOperatorSemanticTool } from "./operatorToolExecutor";
 import type { AssistantOperatorTrustedContext } from "./operatorRuntime";
 import { readInputJsonSchema } from "./readToolDescriptor";
-import { productionOperationsService, productionIntakeRequestSchema } from "./productionOperationsService";
+import { productionOperationsService, productionIntakeRequestSchema, productionIntakeReceiptSchema } from "./productionOperationsService";
 import { reviewedProductionIntakePreviewSchema } from "../productionScheduling";
-import { z } from "zod";
 
 const operation = "production.intake_line_items";
 const requiredPermissions = ["assistant.internal_staff", "assistant.production.intake_line_items"];
-const evidence = reviewedProductionIntakePreviewSchema.omit({ input: true, fingerprint: true }).extend({ executable: z.literal(false) });
+const evidence = reviewedProductionIntakePreviewSchema.omit({ input: true, fingerprint: true });
 
 function knownOrders(ctx: AssistantOperatorTrustedContext) {
   const records = [...(ctx.task?.displayedOrderGroup?.records ?? [])];
@@ -24,12 +23,12 @@ function knownOrders(ctx: AssistantOperatorTrustedContext) {
 export function productionIntakeBinding(prepare = productionOperationsService.prepareIntake.bind(productionOperationsService)): AssistantOperatorSemanticTool {
   return {
     name: operation,
-    description: "Inspect native scheduling candidates for explicit lines of ONE resolved order. This is inspection only: report candidate routes, native blockers and unknown effects; direct the operator to the staff scheduling screen. No GO or job creation. Use scoped order lookup and line details first. Do not guess selections or supply a station or override.",
+    description: "Review native production intake for explicit lines of one resolved order. Resolve the order and line selection first. Report each reviewed destination or blocker; only human GO schedules. A review is not a job. Do not guess lines, routes or overrides.",
     inputSchema: readInputJsonSchema(productionIntakeRequestSchema),
-    action: { operation, inspectionOnly: true, nativeService: "previewReviewedProductionIntake", input: productionIntakeRequestSchema,
-      preview: evidence, result: evidence, entityType: "order", requiredPermissions,
-      sideEffects: ["Read only. No proposal, job, event or confirmation is created."],
-      overrides: null, validation: "PH inspects one order and the selected lines. Candidate routes and gate evidence do not certify effects. GO is unavailable.",
+    action: { operation, nativeService: "scheduleOrderLineItemsForProduction", input: productionIntakeRequestSchema,
+      preview: evidence, result: productionIntakeReceiptSchema, entityType: "order", requiredPermissions,
+      sideEffects: ["GO schedules selected lines through PH, creating or reusing jobs and recording native workflow and timeline changes. Lines can succeed or fail independently. Configured order status effects may follow."],
+      overrides: null, validation: "PH rechecks the reviewed targets, ownership, destinations, proof and applicable credit gates. Held lines require explicit native resume. No route or hold override is supported here.",
       contextAvailable: ctx => ctx.context.entityType === "order" || ctx.context.route === "/orders" || knownOrders(ctx).length > 0 },
     async execute({ arguments: raw, context }) {
       const reject = (warning: string) => ({ status: "rejected" as const, failureCategory: "business_validation" as const, warning });
@@ -55,8 +54,12 @@ export function productionIntakeBinding(prepare = productionOperationsService.pr
       const currentOnly = onOrder && /\b(?:this|current|open) order\b/i.test(orderText) && !/\b(?:other|first|second|third|last|previous|next|orders)\b|\d/i.test(orderText);
       if (mentions.length ? mentions.length !== 1 || new Set(records.filter(r => matches(r.orderNumber)).map(r => r.orderId)).size !== 1 || !records.some(r => r.orderId === orderId && matches(r.orderNumber)) : !currentOnly) return reject("Look up the requested order number and select one unambiguous order before inspecting intake.");
       try {
-        const { input: _scope, fingerprint: _fingerprint, ...facts } = await prepare({ ...parsed.data, organizationId: context.scope.organizationId, userId: context.scope.userId, conversationId: context.conversationId });
-        return { status: "succeeded", result: { status: "succeeded", data: evidence.parse({ ...facts, executable: false }), warning: "Inspection only. No jobs were scheduled. Use the order's Send Selected to Production action to schedule through PrintersHero." } };
+        const instruction = context.goal.trim().replace(/[’]/g, "'");
+        const requested = /^(?:(?:please|can you|could you|would you)\s+)*(?:get|put|send|schedule|route|start|move)\b/i.test(instruction) && /\bproduction\b/i.test(instruction) && !/\b(?:not|don't|never|if|unless|after|before|then|override|skip|orders|ship|box|complete)\b/i.test(instruction);
+        const { input: _scope, fingerprint: _fingerprint, proposal, ...facts } = await prepare({ ...parsed.data, organizationId: context.scope.organizationId, userId: context.scope.userId, conversationId: context.conversationId, reviewOnly: !requested });
+        const data = evidence.parse(facts);
+        if (!proposal || !requested) return { status: "succeeded", result: { status: "succeeded", data, warning: "No executable review was issued. No jobs were scheduled." } };
+        return { status: "succeeded", result: { status: "succeeded", data: { ...data, response: proposal.summary } }, presentation: { cards: [{ kind: "action_proposal", title: "Review production intake", summary: proposal.summary, details: { parameters: proposal.reviewedLines.map((value, index) => ({ label: `Selection ${index + 1}`, value })) }, sourceLinks: proposal.sourceLinks, plan: { action: operation, productionIntakeSessionId: proposal.productionIntakeSessionId, proposalFingerprint: proposal.proposalFingerprint } }] } };
       } catch {
         return reject("PrintersHero could not inspect the selected order lines. Verify the order and line selection. Nothing was submitted.");
       }

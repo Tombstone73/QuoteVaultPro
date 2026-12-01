@@ -1,6 +1,7 @@
 import { beforeAll, beforeEach, describe, expect, jest, test } from "@jest/globals";
 import express from "express";
 import request from "supertest";
+import { assistantExecutionPlanSchema } from "@shared/assistantContracts";
 
 // Route composition imports storage adapters, but registration itself must not
 // connect to a database. A syntactically valid inert URL keeps this test local.
@@ -38,7 +39,7 @@ function service(overrides: Record<string, unknown> = {}) {
   };
 }
 
-function app(executionService: any, options: { isEnabled?: (id: string) => Promise<boolean>; authenticated?: boolean; tenant?: boolean; orgId?: string; userId?: string; conversationRepository?: any; readReadinessResults?: any } = {}) {
+function app(executionService: any, options: { isEnabled?: (id: string) => Promise<boolean>; authenticated?: boolean; tenant?: boolean; orgId?: string; userId?: string; conversationRepository?: any; readReadinessResults?: any; readExecutingIntakeReceipt?: any } = {}) {
   const instance = express(); instance.use(express.json());
   const isAuthenticated = (req: any, res: any, next: any) => {
     if (options.authenticated === false) return res.sendStatus(401);
@@ -54,7 +55,7 @@ function app(executionService: any, options: { isEnabled?: (id: string) => Promi
     getPlan: jest.fn(async () => { throw new ExecutionPlanError("PLAN_NOT_FOUND", "hidden"); }),
     confirmAndExecute: jest.fn(async () => { throw new ExecutionPlanError("PLAN_NOT_FOUND", "hidden"); }),
   };
-  registerAssistantExecutionRoutes(instance, { isAuthenticated, tenantContext }, { enablement: { isEnabled: options.isEnabled ?? (async () => true) }, service: executionService, compositeService: compositeService as any, readReadinessResults: options.readReadinessResults, ...(options.conversationRepository ? { conversationRepository: options.conversationRepository } : {}) });
+  registerAssistantExecutionRoutes(instance, { isAuthenticated, tenantContext }, { enablement: { isEnabled: options.isEnabled ?? (async () => true) }, service: executionService, compositeService: compositeService as any, readReadinessResults: options.readReadinessResults, readExecutingIntakeReceipt: options.readExecutingIntakeReceipt, ...(options.conversationRepository ? { conversationRepository: options.conversationRepository } : {}) });
   return instance;
 }
 
@@ -70,10 +71,13 @@ describe("assistant execution-plan routes", () => {
   });
   beforeEach(() => jest.clearAllMocks());
 
-  test("restores the stored readiness result only for plans readable by the current actor", async () => {
-    const commandName = "fulfillment.adjust_physical_readiness";
-    const terminal = { ...plan, commandName, normalizedAction: commandName, status: "failed" };
-    const result = { status: "failed", summary: "Adjustment outcome unknown.", steps: [{ commandName, status: "failed", summary: "Check fulfillment history." }] };
+  test.each([
+    ["fulfillment.adjust_physical_readiness", "failed"],
+    ["production.intake_line_items", "partially_failed"],
+  ])("restores the stored %s %s result only for plans readable by the current actor", async (commandName, status) => {
+    const terminal = { ...plan, commandName, normalizedAction: commandName, status };
+    const result = status === "failed" ? { status, summary: "Adjustment outcome unknown.", steps: [{ commandName, status, summary: "Check fulfillment history." }] }
+      : { status, summary: "One line scheduled; one failed.", steps: [{ commandName, status: "succeeded", summary: "Line A scheduled." }, { commandName, status: "failed", summary: "Line B failed." }] };
     const readReadinessResults = jest.fn(async () => new Map([[plan.id, result]]));
     const listConversationPlans = jest.fn(async () => [terminal]);
     const fake = service({ getPlan: jest.fn(async () => terminal), listConversationPlans });
@@ -89,6 +93,41 @@ describe("assistant execution-plan routes", () => {
     expect((await request(instance).get(list).expect(200)).body.data).toEqual([]);
     await request(instance).get("/api/assistant/plans/plan_1").expect(404);
     expect(readReadinessResults).not.toHaveBeenCalled();
+    expect(fake.confirmAndExecute).not.toHaveBeenCalled();
+  });
+
+  test.each(["executing", "failed", "partially_failed", "succeeded"])("reads native receipts for a %s intake without a planner receipt or new GO", async (status) => {
+    const commandName = "production.intake_line_items";
+    const args = { productionIntakeSessionId: "session_1", proposalFingerprint: "a".repeat(64) };
+    const executing = { ...plan, status, normalizedAction: commandName, commandName, sanitizedArguments: args };
+    const steps = [{ commandName, status: "succeeded", summary: "Line A: created job A." }, { commandName, status: "unknown", summary: "Line B: no verified outcome." }];
+    const progress = { summary: "1 confirmed line.", steps };
+    const readExecutingIntakeReceipt = jest.fn(async (): Promise<typeof progress | null> => progress);
+    const listConversationPlans = jest.fn(async () => [executing]);
+    const issueConfirmation = jest.fn(), readReadinessResults = jest.fn(async () => new Map());
+    const fake = service({ getPlan: async () => executing, listConversationPlans, issueConfirmation });
+    const instance = app(fake, { readExecutingIntakeReceipt, readReadinessResults, conversationRepository: { getConversation: async () => ({}) } });
+    const list = "/api/assistant/conversations/conversation_1/plans";
+    const paths = [list, "/api/assistant/plans/plan_1", "/api/assistant/plans/plan_1/status"];
+    for (const path of paths) {
+      const { body } = await request(instance).get(path).expect(200);
+      const dto = path === list ? body.data[0] : body.data;
+      expect(dto).toMatchObject({ status, confirmationAvailable: false, cancellationAvailable: false, executionResult: { status: status === "executing" ? "executing" : "observed", summary: status === "executing" ? progress.summary : `Final execution receipt unavailable. Native line receipts: ${progress.summary}`, steps } });
+      expect(assistantExecutionPlanSchema.parse(dto)).toEqual(dto);
+      expect(assistantExecutionPlanSchema.safeParse({ ...dto, executionResult: { ...dto.executionResult, status: "succeeded" } }).success).toBe(false);
+      expect(dto).not.toHaveProperty("confirmationToken");
+      expect(readExecutingIntakeReceipt).toHaveBeenCalledWith({ organizationId: "org_1", actorUserId: "user_1", planId: executing.id, ...args });
+    }
+    readExecutingIntakeReceipt.mockResolvedValueOnce(null);
+    expect((await request(instance).get(list).expect(200)).body.data[0]).not.toHaveProperty("executionResult");
+    listConversationPlans.mockResolvedValue([]);
+    readExecutingIntakeReceipt.mockClear();
+    expect((await request(instance).get(list).expect(200)).body.data).toEqual([]);
+    await request(instance).get(paths[1]).expect(404);
+    await request(instance).get(paths[2]).expect(404);
+    expect(readExecutingIntakeReceipt).not.toHaveBeenCalled();
+    if (status === "executing") expect(readReadinessResults).not.toHaveBeenCalled();
+    expect(issueConfirmation).not.toHaveBeenCalled();
     expect(fake.confirmAndExecute).not.toHaveBeenCalled();
   });
 
@@ -118,6 +157,22 @@ describe("assistant execution-plan routes", () => {
   test("normal runtime requires a server-created assistant turn rather than a browser command", async () => {
     const response = await request(app(service())).post("/api/assistant/conversations/conversation_1/plans").send({ context }).expect(409);
     expect(response.body.error.message).toMatch(/proposed assistant turn/i);
+  });
+
+  test("uses the existing generic GO plan for the exact stored intake proposal", async () => {
+    const action = "production.intake_line_items";
+    const args = { productionIntakeSessionId: "session_1", proposalFingerprint: "a".repeat(64) };
+    const intake = { ...plan, commandName: action, normalizedAction: action };
+    const createPlan = jest.fn(async () => intake);
+    const fake = service({ createPlan, issueConfirmation: jest.fn(async () => ({ plan: intake, token: "token" })) });
+    const conversationRepository = { getConversation: async () => ({ messages: [
+      { turnId: "turn_1", role: "user", content: "Schedule reviewed lines" },
+      { turnId: "turn_1", role: "assistant", structuredCards: [{ kind: "action_proposal", plan: { action, ...args } }] },
+    ] }) };
+    const response = await request(app(fake, { conversationRepository })).post("/api/assistant/conversations/conversation_1/plans").send({ turnId: "turn_1", context }).expect(201);
+    expect(response.body.data.plan.action).toBe(action);
+    expect(createPlan).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ commandName: action, arguments: args, reuseAwaitingPlan: true }));
+    expect(fake.confirmAndExecute).not.toHaveBeenCalled();
   });
 
   test("rehydrates an existing-Product lifecycle proposal into one reusable protected plan", async () => {

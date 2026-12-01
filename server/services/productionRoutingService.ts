@@ -43,6 +43,9 @@ export interface RouteLineItemArgs {
   trigger: RouteLineItemTrigger;
   actorUserId?: string | null;
   traceId?: string;
+  /** Reviewed/native intake must roll back if its ordinary intake audit cannot
+   * be written; retain legacy fail-soft behavior for other routing families. */
+  requireAudit?: boolean;
   /** Extra key/value pairs merged into the audit event payload (e.g. fromStatus, toStatus). */
   extraEventPayload?: Record<string, any>;
 }
@@ -547,6 +550,7 @@ export async function routeLineItemToProduction(args: RouteLineItemArgs): Promis
         },
       });
     } catch (e) {
+      if (args.requireAudit) throw e;
       if (process.env.NODE_ENV !== "production") {
         console.warn("[productionRoutingService] appendEvent failed for new job", e);
       }

@@ -39,11 +39,11 @@ function proposalDetails(command: string, cards: unknown[]) {
   })[0] ?? null;
 }
 
-function parameters(value: UnknownRecord | null) {
+function parameters(value: UnknownRecord | null, command: string) {
   if (!value) return [];
   const changes = Array.isArray(value.changes) ? value.changes.flatMap((entry) => { const change = record(entry); const label = text(change?.label) ?? text(change?.field) ?? text(change?.name); const after = displayValue(change?.after) ?? displayValue(change?.value) ?? displayValue(change?.next); return label && after ? [{ label, value: after }] : []; }) : [];
   const supplied = Array.isArray(value.parameters) ? value.parameters.flatMap((entry) => { const parameter = record(entry); const label = text(parameter?.label) ?? text(parameter?.name) ?? text(parameter?.field); const parameterValue = displayValue(parameter?.value); return label && parameterValue ? [{ label, value: parameterValue }] : []; }) : [];
-  return [...changes, ...supplied].slice(0, 12);
+  return [...changes, ...supplied].slice(0, command === "production.intake_line_items" ? 25 : 12);
 }
 
 function affected(value: UnknownRecord | null, sourceLinks: SourceLink[]) {
@@ -61,7 +61,7 @@ export function toGenericActionProposal(card: unknown, supportingCards: unknown[
   if ((!['fulfillment.adjust_physical_readiness', 'production.complete_job'].includes(command) && !text(proposal[sessionKey])) || !fingerprint || !/^[a-f0-9]{64}$/i.test(fingerprint)) return null;
   const related = proposalDetails(command, supportingCards); const details = record(cardRecord.details) ?? related?.details ?? null;
   const directLinks = links(cardRecord.sourceLinks); const sourceLinks = directLinks.length ? directLinks : links(related?.card.sourceLinks ?? details?.sourceLinks);
-  return { turnId, command, humanAction: actionLabel(command), title: text(cardRecord.title) ?? actionLabel(command), summary: text(cardRecord.summary) ?? text(details?.summary), sourceLinks, affectedEntities: affected(details, sourceLinks), parameters: parameters(details), riskLevel: text(cardRecord.riskLevel) ?? text(proposal.riskLevel) ?? text(details?.riskLevel), warnings: Array.from(new Set([...strings(cardRecord.warnings), ...strings(details?.warnings)])) };
+  return { turnId, command, humanAction: actionLabel(command), title: text(cardRecord.title) ?? actionLabel(command), summary: text(cardRecord.summary) ?? text(details?.summary), sourceLinks, affectedEntities: affected(details, sourceLinks), parameters: parameters(details, command), riskLevel: text(cardRecord.riskLevel) ?? text(proposal.riskLevel) ?? text(details?.riskLevel), warnings: Array.from(new Set([...strings(cardRecord.warnings), ...strings(details?.warnings)])) };
 }
 
 export function AssistantGenericActionProposalCard({ proposal, onCreatePlan, creating, error }: { proposal: GenericActionProposal; onCreatePlan: (turnId: string) => Promise<unknown> | void; creating?: boolean; error?: string | null }) {

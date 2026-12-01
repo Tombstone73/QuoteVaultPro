@@ -9,6 +9,8 @@ import { isUnprintedCoroplastOrderSnapshot } from "@shared/blankCoroplast";
 import { db } from "../db";
 import { getRequestOrganizationId } from "../tenantContext";
 import { ensureProductionMapForOrg } from "../services/productionMapService";
+import { canonicalProductionOperations } from "../services/canonicalProductionOperations";
+import { applyProductionIntakePostCommit, assertProductionIntakeNotHeld, reviewedProductionIntakeInputSchema, reviewedProductionIntakePreviewSchema } from "../services/productionScheduling";
 import { getInitialWorkflowState, transitionLineItemWorkflowState } from "../services/lineItemWorkflowService";
 import { resolveInitialProductionRoute } from "../services/productionRoutingResolver";
 import {
@@ -348,53 +350,23 @@ export function registerProductionConfigRoutes(
 
         if (!lineItem) return res.status(404).json({ error: "Order line item not found" });
 
-        const resolvedRoute = await resolveInitialProductionRoute({
-          organizationId,
-          productTypeId: lineItem.productTypeId,
-          lineItemRequiresDesignSnapshot:
-            typeof lineItem.requiresDesign === "boolean" ? lineItem.requiresDesign : undefined,
-          lineItemRequiresPrepressSnapshot:
-            typeof lineItem.requiresPrepress === "boolean" ? lineItem.requiresPrepress : undefined,
-          lineItemIsUnprintedCoroplast: isUnprintedCoroplastOrderSnapshot(lineItem.pbv2SnapshotJson),
-        });
-
+        const resolvedRoute = await resolveInitialProductionRoute({ organizationId, productTypeId: lineItem.productTypeId,
+          lineItemRequiresDesignSnapshot: typeof lineItem.requiresDesign === "boolean" ? lineItem.requiresDesign : undefined,
+          lineItemRequiresPrepressSnapshot: typeof lineItem.requiresPrepress === "boolean" ? lineItem.requiresPrepress : undefined,
+          lineItemIsUnprintedCoroplast: isUnprintedCoroplastOrderSnapshot(lineItem.pbv2SnapshotJson) });
         const stationKey = String(resolvedRoute.stationKey ?? "").trim();
         const stepKey = String(resolvedRoute.stepKey ?? "").trim();
-        if (!stationKey || !stepKey) {
-          console.warn(
-            `[ProductionIntake] Resolver returned missing station/step; skipping job creation for lineItemId=${lineItem.id} status=${lineItem.status}`,
-          );
-          return res.json({
-            success: true,
-            data: null,
-            warnings: ["Routing resolver missing station/step; no job created."],
-          });
-        }
-
-        const job = await db.transaction(async (tx) => {
-          const targetState = getInitialWorkflowState({
-            requiresDesign: Boolean(lineItem.requiresDesign),
-            requiresPrepress: Boolean(lineItem.requiresPrepress),
-            requiresProofApproval: Boolean(lineItem.requiresProofApproval),
-          });
-
-          const transition = await transitionLineItemWorkflowState(tx, {
-            organizationId,
-            lineItemId: lineItem.id,
-            toState: targetState,
-            actorUserId: getUserId(req.user) ?? null,
-            metadata: {
-              source: "production_intake",
-              routingReason: resolvedRoute.reason,
-              resolvedStationKey: stationKey,
-              resolvedStepKey: stepKey,
-            },
-          });
-
-          if (!transition.activeOwnerJobId) {
-            return null;
-          }
-
+        if (!stationKey || !stepKey) return res.json({ success: true, data: null,
+          warnings: ["Routing resolver missing station/step; no job created."] });
+        const actorUserId = getUserId(req.user) ?? null;
+        const job = await db.transaction(async tx => {
+          await assertProductionIntakeNotHeld(tx, organizationId, lineItem.id);
+          const targetState = getInitialWorkflowState({ requiresDesign: Boolean(lineItem.requiresDesign),
+            requiresPrepress: Boolean(lineItem.requiresPrepress), requiresProofApproval: Boolean(lineItem.requiresProofApproval) });
+          const transition = await transitionLineItemWorkflowState(tx, { organizationId, lineItemId: lineItem.id, toState: targetState,
+            actorUserId, metadata: { source: "production_intake", routingReason: resolvedRoute.reason,
+              resolvedStationKey: stationKey, resolvedStepKey: stepKey } });
+          if (!transition.activeOwnerJobId) return null;
           const [out] = await tx
             .select({
               id: productionJobs.id,
@@ -411,12 +383,40 @@ export function registerProductionConfigRoutes(
         });
 
         res.json({ success: true, data: job });
-      } catch (error) {
+      } catch (error: any) {
         console.error("Error ingesting production job from line item:", error);
-        res.status(500).json({ error: "Failed to intake production job" });
+        res.status(error.code === "LINE_ITEM_ON_HOLD" ? 409 : 500).json({ error: "Failed to intake production job", code: error.code });
       }
     },
   );
+
+  app.post("/api/orders/:orderId/production/intake/preview", isAuthenticated, tenantContext, async (req: any, res) => {
+    try {
+      if (!assertInternalUser(req, res)) return;
+      const input = reviewedProductionIntakeInputSchema.parse({ organizationId: getRequestOrganizationId(req),
+        actorUserId: getUserId(req.user), orderId: req.params.orderId,
+        ...z.object({ lineItemIds: z.array(z.string()) }).strict().parse(req.body) });
+      const data = await canonicalProductionOperations.previewIntakeLineItems(input);
+      res.json({ success: true, data });
+    } catch (error: any) {
+      res.status(error instanceof z.ZodError ? 400 : error.statusCode ?? 500).json({ success: false,
+        error: error instanceof z.ZodError ? "Invalid explicit intake selection" : "Unable to preview production intake", code: error.code });
+    }
+  });
+
+  app.post("/api/orders/:orderId/production/intake/execute", isAuthenticated, tenantContext, async (req: any, res) => {
+    try {
+      if (!assertInternalUser(req, res)) return;
+      const { reviewed } = z.object({ reviewed: reviewedProductionIntakePreviewSchema }).strict().parse(req.body);
+      const input = reviewedProductionIntakeInputSchema.parse({ ...reviewed.input, organizationId: getRequestOrganizationId(req),
+        actorUserId: getUserId(req.user), orderId: req.params.orderId });
+      const result = await canonicalProductionOperations.intakeReviewedLineItems({ input, reviewed, traceId: randomUUID() });
+      res.json(result);
+    } catch (error: any) {
+      res.status(error instanceof z.ZodError ? 400 : error.statusCode ?? 500).json({ success: false,
+        error: error instanceof z.ZodError ? "Invalid reviewed intake" : "Unable to execute production intake", code: error.code });
+    }
+  });
 
   app.post(
     "/api/orders/:orderId/production/schedule",
@@ -444,9 +444,7 @@ export function registerProductionConfigRoutes(
           });
         }
 
-        const { scheduleOrderLineItemsForProduction } = await import("../services/productionScheduling");
-
-        const result = await scheduleOrderLineItemsForProduction({
+        const result = await canonicalProductionOperations.intakeLineItems({
           organizationId,
           orderId,
           lineItemIds,
@@ -456,26 +454,9 @@ export function registerProductionConfigRoutes(
           traceId,
         });
 
-        if (result.data.createdJobCount + result.data.existingJobCount > 0) {
-          const { applyWorkflowStatusPillFailSoft } = await import("../services/workflowStatusPillService");
-          await applyWorkflowStatusPillFailSoft({
-            organizationId,
-            orderId,
-            triggerKey: "sent_to_production",
-            actorUserId,
-            source: "system",
-            reason: "Order line items were sent to production",
-            metadata: {
-              workflowEvent: "sent_to_production",
-              traceId,
-              lineItemIds: result.data.affectedLineItemIds,
-              createdJobCount: result.data.createdJobCount,
-              existingJobCount: result.data.existingJobCount,
-            },
-          });
-        }
-
-        res.json(result);
+        const postcommit = await applyProductionIntakePostCommit({ organizationId, actorUserId, orderId,
+          lineItemIds: result.data.affectedLineItemIds }, result.data.scheduled, traceId);
+        res.json({ ...result, postcommit });
       } catch (error: any) {
         const formatError = (input: any) => {
           if (!input || typeof input !== "object") return null;

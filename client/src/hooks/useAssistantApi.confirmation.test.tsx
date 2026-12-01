@@ -16,6 +16,9 @@ it.each([
   ["fulfillment.add_note", "succeeded", false],
   ["production.complete_job", "succeeded", true],
   ["production.complete_job", "failed", true],
+  ["production.intake_line_items", "succeeded", true],
+  ["production.intake_line_items", "partially_failed", true],
+  ["production.intake_line_items", "failed", true],
 ] as const)("invalidates native order queries for %s / %s: %s", async (action, status, expected) => {
   const queries = new QueryClient();
   const root = createRoot(document.createElement("div"));

@@ -152,6 +152,30 @@ describe("AssistantPlanCard", () => {
     expect(container.querySelector("button")).toBeNull();
   });
 
+  it("shows every restored production intake step, including failures after the twentieth line", () => {
+    const action = "production.intake_line_items", status = "partially_failed";
+    const steps = Array.from({ length: 21 }, (_, i) => ({ commandName: action, status: i < 20 ? "succeeded" : "failed", summary: `Line ${i + 1}: ${i < 20 ? "scheduled" : "not scheduled"}.` }));
+    const summary = "20 lines scheduled; 1 line failed.";
+    const card = { ...planCard, plan: { ...planCard.plan, action, status, executionResult: { status, summary, steps } } };
+    act(() => root.render(<AssistantPlanCard card={card} context={buildSafeAssistantContext("/orders/order-1", "Order")} allowGenericConfirmation onConfirm={() => undefined} confirmationError="Try again" />));
+    expect(container.textContent).toContain(summary);
+    for (const step of steps) expect(container.textContent).toContain(`${step.status} — ${step.summary}`);
+    expect(container.textContent).not.toMatch(/Update the requested customer record|Action completed successfully|retry|try again/i);
+    expect(container.querySelector("button")).toBeNull();
+  });
+
+  it.each([true, false])("shows an executing intake as unfinalized without action controls (receipts: %s)", (hasReceipt) => {
+    const action = "production.intake_line_items";
+    const steps = [{ commandName: action, status: "succeeded", summary: "Line A: job A at print/queue." }, { commandName: action, status: "unknown", summary: "Line B: no verified outcome." }];
+    const card = { ...planCard, plan: { ...planCard.plan, action, status: "executing", steps: [], executionResult: hasReceipt ? { steps, summary: "1 of 2 lines verified." } : undefined } };
+    act(() => root.render(<AssistantPlanCard card={card} context={buildSafeAssistantContext("/orders/order-1", "Order")} allowGenericConfirmation onConfirm={() => undefined} onCancel={() => undefined} confirmationError="Try again" />));
+    expect(container.textContent).toContain("The final outcome is unknown.");
+    if (hasReceipt) for (const step of steps) expect(container.textContent).toContain(step.summary);
+    else expect(container.textContent).toContain("No verified line receipts are available.");
+    expect(container.textContent).not.toMatch(/Update the requested customer record|Action completed successfully|retry|try again/i);
+    expect(container.querySelector("button")).toBeNull();
+  });
+
   it("renders authoritative configured-order details without exposing the intake session", () => {
     const confirmed = jest.fn();
     const onConfirm: NonNullable<React.ComponentProps<typeof AssistantPlanCard>["onConfirm"]> = (input) => { confirmed(input); };

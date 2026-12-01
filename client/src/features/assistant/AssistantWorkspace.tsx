@@ -848,7 +848,7 @@ function ConversationContent() {
     for (const [turnId, entry] of Object.entries(executionPlans)) {
       const current = restored[turnId]?.plan as { id?: unknown; status?: unknown } | undefined;
       const local = entry.plan as { id?: unknown; status?: unknown } | undefined;
-      if (current?.id === local?.id && ["succeeded", "failed", "cancelled", "expired", "invalidated"].includes(String(current?.status))) continue;
+      if (current?.id === local?.id && (["succeeded", "partially_failed", "failed", "cancelled", "expired", "invalidated"].includes(String(current?.status)) || (current?.status === "executing" && local?.status === "awaiting_confirmation"))) continue;
       restored[turnId] = entry;
     }
     return restored;

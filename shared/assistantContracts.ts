@@ -1382,10 +1382,13 @@ export const assistantExecutionPlanSchema = z.object({
   staleReason: z.string().trim().min(1).max(500).nullable(),
   failureSummary: z.string().trim().min(1).max(1_000).nullable(),
   steps: z.array(assistantExecutionStepResultSchema).max(20),
-  executionResult: z.object({
+  executionResult: z.discriminatedUnion("status", [z.object({
     status: z.enum(["succeeded", "partially_failed", "failed"]), summary: z.string().max(1_000),
-    steps: z.array(z.object({ commandName: z.string().max(120), status: z.enum(assistantExecutionStepStatusValues), summary: z.string().max(1_000) }).strict()).max(20),
-  }).strict().optional(),
+    steps: z.array(z.object({ commandName: z.string().max(120), status: z.enum(assistantExecutionStepStatusValues), summary: z.string().max(1_000) }).strict()).max(25),
+  }).strict(), z.object({
+    status: z.enum(["executing", "observed"]), summary: z.string().max(1_000),
+    steps: z.array(z.object({ commandName: z.literal("production.intake_line_items"), status: z.enum(["succeeded", "failed", "skipped", "unknown"]), summary: z.string().max(1_000) }).strict()).max(25),
+  }).strict()]).optional(),
   correlationId: assistantSafeIdentifierSchema,
   createdAt: assistantIsoDateTimeSchema,
   updatedAt: assistantIsoDateTimeSchema,

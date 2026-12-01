@@ -19,6 +19,13 @@ describe("generic assistant action proposal adapter", () => {
     expect(parsed).toMatchObject({ turnId: "turn_1", command: action, summary: "Only server-supplied preview text." });
   });
 
+  test("preserves all 25 reviewed selections for intake before GO", () => {
+    const parameters = Array.from({ length: 25 }, (_, index) => ({ label: `Selection ${index + 1}`, value: `Line ${index + 1}: ${index === 24 ? "blocked" : "reuse job"}` }));
+    const card = { ...proposal("production.intake_line_items"), details: { parameters } };
+    expect(toGenericActionProposal(card)?.parameters).toEqual(parameters);
+    expect(toGenericActionProposal({ ...proposal("customers.update_profile"), details: { parameters } })?.parameters).toHaveLength(12);
+  });
+
   test("rejects unknown, malformed, and dedicated-card proposals", () => {
     expect(toGenericActionProposal({ kind: "action_proposal", proposal: { action: "production.complete_job", proposalFingerprint: fingerprint, turnId: "turn_1" } })).toMatchObject({ command: "production.complete_job", turnId: "turn_1" });
     expect(toGenericActionProposal(proposal("orders.cancel_everything"))).toBeNull();

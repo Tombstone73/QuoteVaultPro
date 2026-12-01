@@ -57,7 +57,7 @@ import { orderIntakeService } from "../services/assistant/orderIntakeService";
 import { assistantOrderCreateCommandName, assistantOrderUpdateEditableCommandName, assistantQuoteConvertOrderCommandName, createDeferredOrderCommandDefinition, createDeferredOrderExecutionCommand, createEditableOrderUpdateCommandDefinition, createQuoteConvertOrderCommandDefinition } from "../services/assistant/execution/deferredOrderCommands";
 import { createCrmManagementCommandDefinition, createCrmManagementExecutionCommand } from "../services/assistant/execution/crmManagementCommands";
 import { crmCommandNames, crmManagementService } from "../services/assistant/crmManagementService";
-import { createProductionOperationCommandDefinition, createProductionOperationExecutionCommand } from "../services/assistant/execution/productionOperationsCommands";
+import { createProductionOperationCommandDefinition, createProductionOperationExecutionCommand, productionOperationInputSchema } from "../services/assistant/execution/productionOperationsCommands";
 import { productionOperationCommandNames, productionOperationsService } from "../services/assistant/productionOperationsService";
 import { createFulfillmentOperationCommandDefinition, createFulfillmentOperationExecutionCommand } from "../services/assistant/execution/fulfillmentOperationsCommands";
 import { fulfillmentOperationCommandNames, fulfillmentOperationsService } from "../services/assistant/fulfillmentOperationsService";
@@ -144,14 +144,18 @@ function planDto(plan: ExecutionPlanRecord, executionStarted = false): Assistant
   };
 }
 
+const productionIntakeCommandName = "production.intake_line_items";
+const nativeOutcomeCommands = [physicalReadinessCommandName, productionCompletionCommandName, productionIntakeCommandName] as const;
+const hasNativeOutcomeCommand = (plan: ExecutionPlanRecord) => nativeOutcomeCommands.some(name => name === plan.commandName);
+
 // GET is read-only: acquiring an idempotency key here could create or change a lock.
 async function readReadinessResults(actor: ExecutionActorScope, planIds: string[]) {
   const rows = await db.select({ id: aiIdempotencyRecords.planId, result: aiIdempotencyRecords.resultSummary })
     .from(aiIdempotencyRecords).where(and(eq(aiIdempotencyRecords.orgId, actor.organizationId),
-      eq(aiIdempotencyRecords.actorUserId, actor.userId), inArray(aiIdempotencyRecords.commandName, [physicalReadinessCommandName, productionCompletionCommandName]),
+      eq(aiIdempotencyRecords.actorUserId, actor.userId), inArray(aiIdempotencyRecords.commandName, [...nativeOutcomeCommands]),
       eq(aiIdempotencyRecords.status, "completed"), inArray(aiIdempotencyRecords.planId, planIds)));
   const displayResult = z.object({ status: z.enum(["succeeded", "failed", "partially_failed"]), summary: z.string(),
-    steps: z.array(z.object({ commandName: z.enum([physicalReadinessCommandName, productionCompletionCommandName]), status: z.enum(["succeeded", "failed", "skipped"]), summary: z.string() })) });
+    steps: z.array(z.object({ commandName: z.enum([...nativeOutcomeCommands, "production.intake_line_items@v1"]), status: z.enum(["succeeded", "failed", "skipped"]), summary: z.string() })) });
   return new Map(rows.flatMap(({ id, result }) => {
     const parsed = displayResult.safeParse(result);
     return id && parsed.success ? [[id, parsed.data] as const] : [];
@@ -177,6 +181,7 @@ function safeError(res: Response, error: unknown) {
 export interface AssistantExecutionRouteDependencies {
   enablement?: Parameters<typeof requireAssistantEnabled>[0];
   readReadinessResults?: typeof readReadinessResults;
+  readExecutingIntakeReceipt?: typeof productionOperationsService.readExecutingIntakeReceipt;
   service?: ExecutionPlanningService;
   compositeService?: CompositeExecutionPlanningService;
   conversationRepository?: Pick<DrizzleAssistantRepository, "getConversation">;
@@ -388,7 +393,7 @@ export function registerAssistantExecutionRoutes(app: Express, middleware: { isA
       if (billingProposal) { const plan = await service.createPlan(actor, { conversationId: req.params.conversationId, turnId: input.turnId, commandName: billingProposal.action, arguments: { billingIntakeSessionId: billingProposal.billingIntakeSessionId, proposalFingerprint: billingProposal.proposalFingerprint }, context: input.context }); const confirmation = await service.issueConfirmation(actor, plan.id, plan.version); return res.status(201).json({ success: true, data: { plan: planDto(confirmation.plan), confirmationToken: confirmation.token } }); }
       if (fulfillmentProposal) { const plan = await service.createPlan(actor, { conversationId: req.params.conversationId, turnId: input.turnId, commandName: fulfillmentProposal.action, arguments: { fulfillmentIntakeSessionId: fulfillmentProposal.fulfillmentIntakeSessionId, proposalFingerprint: fulfillmentProposal.proposalFingerprint }, context: input.context }); const confirmation = await service.issueConfirmation(actor, plan.id, plan.version); return res.status(201).json({ success: true, data: { plan: planDto(confirmation.plan), confirmationToken: confirmation.token } }); }
       if (productionProposal) {
-        const plan = await service.createPlan(actor, { conversationId: req.params.conversationId, turnId: input.turnId, commandName: productionProposal.action, arguments: { productionIntakeSessionId: productionProposal.productionIntakeSessionId, proposalFingerprint: productionProposal.proposalFingerprint }, context: input.context });
+        const plan = await service.createPlan(actor, { conversationId: req.params.conversationId, turnId: input.turnId, commandName: productionProposal.action, arguments: { productionIntakeSessionId: productionProposal.productionIntakeSessionId, proposalFingerprint: productionProposal.proposalFingerprint }, context: input.context, reuseAwaitingPlan: productionProposal.action === productionIntakeCommandName });
         const confirmation = await service.issueConfirmation(actor, plan.id, plan.version);
         return res.status(201).json({ success: true, data: { plan: planDto(confirmation.plan), confirmationToken: confirmation.token } });
       }
@@ -510,19 +515,31 @@ export function registerAssistantExecutionRoutes(app: Express, middleware: { isA
     } catch (error) { return safeError(res, error); }
   });
 
-  const hasReadinessOutcome = (plan: ExecutionPlanRecord) => [physicalReadinessCommandName, productionCompletionCommandName].includes(plan.commandName) && ["failed", "succeeded", "partially_failed"].includes(plan.status);
+  const hasReadinessOutcome = (plan: ExecutionPlanRecord) => hasNativeOutcomeCommand(plan) && ["failed", "succeeded", "partially_failed"].includes(plan.status);
+  const isExecutingIntake = (plan: ExecutionPlanRecord) => plan.commandName === productionIntakeCommandName && plan.status === "executing";
   async function restoredDtos(actor: ExecutionActorScope, plans: ExecutionPlanRecord[]) {
     const ids = plans.filter(hasReadinessOutcome).map(plan => plan.id);
     const results = ids.length ? await (dependencies.readReadinessResults ?? readReadinessResults)(actor, ids) : null;
-    return plans.map(plan => {
+    return Promise.all(plans.map(async plan => {
       const result = results?.get(plan.id);
-      return result ? { ...planDto(plan), executionResult: result } : planDto(plan);
-    });
+      if (result) return { ...planDto(plan), executionResult: result };
+      if (isExecutingIntake(plan) || (plan.commandName === productionIntakeCommandName && hasReadinessOutcome(plan))) {
+        const args = productionOperationInputSchema.safeParse(plan.sanitizedArguments);
+        if (!args.success) return planDto(plan);
+        const read = dependencies.readExecutingIntakeReceipt ?? productionOperationsService.readExecutingIntakeReceipt.bind(productionOperationsService);
+        const progress = await read({ organizationId: actor.organizationId, actorUserId: actor.userId, planId: plan.id, ...args.data });
+        // These are observed line receipts, not a completed planner result.
+        if (progress) return { ...planDto(plan), executionResult: plan.status === "executing"
+          ? { status: "executing", ...progress }
+          : { status: "observed", summary: `Final execution receipt unavailable. Native line receipts: ${progress.summary}`, steps: progress.steps } };
+      }
+      return planDto(plan);
+    }));
   }
   async function restoredPlan(req: Request) {
     const actor = scope(req);
     const plan = await service.getPlan(actor, req.params.planId);
-    if (![physicalReadinessCommandName, productionCompletionCommandName].includes(plan.commandName)) return planDto(plan);
+    if (!hasNativeOutcomeCommand(plan)) return planDto(plan);
     // The individual lookup checks ownership; the conversation lookup also checks current command authority.
     const authorized = await service.listConversationPlans(actor, plan.conversationId);
     const current = authorized.find(candidate => candidate.id === plan.id);
@@ -535,7 +552,7 @@ export function registerAssistantExecutionRoutes(app: Express, middleware: { isA
       const conversation = await conversationRepository.getConversation({ organizationId: actor.organizationId, userId: actor.userId, conversationId: req.params.conversationId });
       if (!conversation) throw new ExecutionPlanError("PLAN_NOT_FOUND", "Conversation plans are not available.");
       const plans = await service.listConversationPlans(actor, req.params.conversationId);
-      return res.json({ success: true, data: await restoredDtos(actor, plans.filter(plan => hasReadinessOutcome(plan) || plan.commandName === quoteDraftCreateCommandName || plan.commandName === quoteDraftUpdateCommandName)) });
+      return res.json({ success: true, data: await restoredDtos(actor, plans.filter(plan => hasReadinessOutcome(plan) || isExecutingIntake(plan) || plan.commandName === quoteDraftCreateCommandName || plan.commandName === quoteDraftUpdateCommandName)) });
     } catch (error) { return safeError(res, error); }
   });
   app.get("/api/assistant/plans/:planId", ...guarded, async (req, res) => {

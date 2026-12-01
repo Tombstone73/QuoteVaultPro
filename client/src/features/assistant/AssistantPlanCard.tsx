@@ -169,9 +169,11 @@ function toAffectedEntities(value: unknown): AssistantPlanCardModel["affectedEnt
   });
 }
 
-function toSteps(value: unknown): AssistantPlanCardModel["steps"] {
+const nativeOutcomeActions = new Set(["fulfillment.adjust_physical_readiness", "production.complete_job", "production.intake_line_items"]);
+
+function toSteps(value: unknown, limit = 20): AssistantPlanCardModel["steps"] {
   if (!Array.isArray(value)) return [];
-  return value.slice(0, 20).flatMap((item, index) => {
+  return value.slice(0, limit).flatMap((item, index) => {
     const step = asRecord(item);
     const label = step ? asText(step.label) ?? asText(step.name) ?? asText(step.commandName) : null;
     if (!label) return [];
@@ -500,7 +502,7 @@ export function toAssistantPlanCardModel(card: unknown): AssistantPlanCardModel 
   const undo = asRecord(previewRecord?.undo);
   const action = asText(plan.action) ?? asText(plan.normalizedAction) ?? asText(cardRecord.action);
   const confirmation = asRecord(plan.confirmation) ?? asRecord(cardRecord.confirmation);
-  const readinessResult = action === "fulfillment.adjust_physical_readiness" || action === "production.complete_job" ? asRecord(plan.executionResult) : null;
+  const readinessResult = nativeOutcomeActions.has(action ?? "") ? asRecord(plan.executionResult) : null;
   const productDraft = asRecord(asRecord(plan.executionResult)?.details)?.productDraft;
   const productDraftRecord = asRecord(productDraft);
   const executionDetails = asRecord(asRecord(plan.executionResult)?.details);
@@ -541,7 +543,7 @@ export function toAssistantPlanCardModel(card: unknown): AssistantPlanCardModel 
     // This is intentionally server-provided. The UI never infers that a plan
     // can be cancelled or, critically, that it can execute.
     canCancel: plan.canCancel === true || plan.cancellationAvailable === true || cardRecord.cancellationAvailable === true,
-    steps: toSteps(readinessResult?.steps ?? plan.steps ?? cardRecord.steps ?? cardRecord.executionSteps),
+    steps: readinessResult ? toSteps(readinessResult.steps, Infinity) : toSteps(plan.steps ?? cardRecord.steps ?? cardRecord.executionSteps),
     partialFailureSummary: asText(plan.partialFailureSummary) ?? asText(plan.failureSummary) ?? asText(cardRecord.partialFailureSummary) ?? asText(cardRecord.failureSummary),
     productDraftResult: productDraftRecord ? { name: asText(productDraftRecord.name) ?? "Inactive product draft", href: (() => { const href = asText(productDraftRecord.sourceLink) ?? asText(productDraftRecord.editorPath) ?? asText(productDraftRecord.reviewUrl); return href?.startsWith("/") ? href : null; })() } : null,
     orderResult: completedOrderPath && /^\/orders\/[^/\s]+$/.test(completedOrderPath) ? { displayNumber: asText(completedOrder?.displayNumber) ?? "Order", href: completedOrderPath } : null,
@@ -773,8 +775,9 @@ export function AssistantPlanCard({
   const plan = toAssistantPlanCardModel(card);
   if (!plan) return null;
   const staleForContext = isPlanStaleForContext(plan, context);
-  const readinessCompleted = ["fulfillment.adjust_physical_readiness", "production.complete_job"].includes(plan.action ?? "") && ["succeeded", "failed", "partially_failed"].includes(plan.status);
-  const canCancel = Boolean(onCancel && plan.planVersion && plan.canCancel && !TERMINAL_STATUSES.has(plan.status));
+  const readinessCompleted = nativeOutcomeActions.has(plan.action ?? "") && ["succeeded", "failed", "partially_failed"].includes(plan.status);
+  const intakeExecuting = plan.action === "production.intake_line_items" && plan.status === "executing";
+  const canCancel = Boolean(onCancel && plan.planVersion && plan.canCancel && !intakeExecuting && !TERMINAL_STATUSES.has(plan.status));
   const isCanonicalProductDraft = plan.action === "products.create_from_canonical_intent";
   const isProductDraft = isCanonicalProductDraft || plan.action === "products.create_inactive_draft" || plan.action === "products.update_inactive_draft";
   const isProductDraftUpdate = plan.action === "products.update_inactive_draft";
@@ -815,7 +818,7 @@ export function AssistantPlanCard({
       <RiskIndicator level={plan.riskLevel} />
     </div>
     <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-muted-foreground"><span>Status: {plan.status}</span><PlanExpiration expiresAt={plan.expiresAt} /></div>
-    {readinessCompleted ? <p role="status" className="mt-2">{plan.executionSummary ?? (plan.action === "production.complete_job" ? "Execution details unavailable. Check production job history before another action." : "Execution details unavailable. Check fulfillment history before making another adjustment.")}</p> : plan.preview ? <p className="mt-2">{plan.preview}</p> : null}
+    {intakeExecuting ? <p role="status" className="mt-2">Production intake started. The final outcome is unknown. {plan.executionSummary ?? "No verified line receipts are available."}</p> : readinessCompleted ? <p role="status" className="mt-2">{plan.executionSummary ?? (plan.action?.startsWith("production.") ? "Execution details unavailable. Check production job history before another action." : "Execution details unavailable. Check fulfillment history before making another adjustment.")}</p> : plan.preview ? <p className="mt-2">{plan.preview}</p> : null}
     {plan.quoteInternalNote ? <QuoteInternalNotePreview note={plan.quoteInternalNote} /> : null}
     {plan.orderCreate ? <OrderCreatePreview order={plan.orderCreate} /> : null}
     {plan.productDraftCreate ? <ProductDraftCreatePreview draft={plan.productDraftCreate} /> : null}
@@ -844,7 +847,7 @@ export function AssistantPlanCard({
     {isProductDraftUpdate && plan.productDraftUpdate?.validationErrors.length ? <p className="mt-2 rounded border border-destructive/30 bg-destructive/5 p-2" role="status">Resolve validation errors before this draft update can be confirmed.</p> : null}
     {canConfirm ? <div className="mt-2"><Button type="button" size="sm" disabled={confirming} onClick={confirm} aria-label={isPbv2PricingEdit ? (plan.pbv2PricingEdit?.kind === "matrix" ? "GO: replace inactive matrix" : "GO: replace inactive quantity tiers") : isCloneInactiveDraft ? "GO: clone to inactive product draft" : isConfigurableProduct ? "GO: create configurable inactive product draft" : isProductPricingRollback ? "GO: roll back product pricing" : isProductPricingChangeSet ? "GO: adjust product pricing" : isQuoteDraftUpdate ? "GO: update draft quote" : isQuoteDraft ? "GO: create draft quote" : isProductDraftUpdate ? "GO: update inactive product draft" : isProductDraft ? "GO: create inactive product draft" : "GO: add internal quote note"}>{confirming ? "Confirming…" : goLabel}</Button></div> : null}
     {isQuoteDraft && plan.status === "awaiting_confirmation" && !plan.confirmationToken && onResume ? <div className="mt-2"><Button type="button" size="sm" disabled={resuming} onClick={() => void onResume()}>{resuming ? "Restoring GO review…" : "Resume GO review"}</Button></div> : null}
-    {confirmationError && !readinessCompleted ? <p className="mt-2 rounded border border-destructive/30 bg-destructive/5 p-2" role="alert">Plan review or confirmation did not complete: {confirmationError}</p> : null}
+    {confirmationError && !readinessCompleted && !intakeExecuting ? <p className="mt-2 rounded border border-destructive/30 bg-destructive/5 p-2" role="alert">Plan review or confirmation did not complete: {confirmationError}</p> : null}
     {canConfirmGeneric ? <div className="mt-2"><Button type="button" size="sm" disabled={confirming} onClick={confirm} aria-label={`GO: ${actionLabel}`}>{confirming ? "Confirming…" : `GO — ${actionLabel}`}</Button></div> : null}
     {plan.quoteInternalNote && plan.confirmationAvailable && !plan.confirmationToken && plan.status === "awaiting_confirmation" ? <p className="mt-2 text-muted-foreground" role="status">Confirmation is not ready. Reload this plan before continuing.</p> : null}
     {canCancel ? <div className="mt-2"><Button type="button" size="sm" variant="outline" disabled={cancelling} onClick={cancel}>{cancelling ? "Cancelling plan…" : "Cancel plan"}</Button></div> : null}
