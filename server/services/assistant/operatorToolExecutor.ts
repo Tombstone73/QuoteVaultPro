@@ -13,9 +13,11 @@ export type AssistantOperatorSemanticTool = {
    * business operation contract without internal persistence fields. */
   inputSchema?: Record<string, unknown>;
   entityType?: string;
+  verifiedTargetArguments?(context: AssistantOperatorTrustedContext, args: Record<string, unknown>): Record<string, unknown> | null;
   /** The same preparation binding supplies discovery and invocation; not another command registry. */
   action?: Readonly<{
     inspectionOnly?: boolean;
+    targetBinding?: import("./gatewayTargetBinding").GatewayTargetBinding;
     operation: string; nativeService: string; input: ZodTypeAny; preview: ZodTypeAny; result: ZodTypeAny;
     requiredPermissions: readonly string[]; entityType: "order"; sideEffects: readonly string[];
     overrides: string | null; validation: string; contextAvailable(context: AssistantOperatorTrustedContext): boolean;
@@ -37,6 +39,7 @@ export function createAssistantOperatorToolExecutor(
     ...orchestration.catalog(context), ...semanticTools.map((tool) => ({ name: tool.name, description: tool.description, ...(tool.inputSchema ? { inputSchema: tool.inputSchema } : {}) })),
   ];
   return {
+    verifiedTargetArguments: ({ toolName, arguments: args, context }) => semantic.get(toolName)?.verifiedTargetArguments?.(context, args) ?? null,
     catalog: (context) => [...available(context), discoveryTool],
     async execute({ toolName, arguments: args, context }) {
       if (toolName === discoveryTool.name) {

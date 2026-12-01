@@ -82,7 +82,8 @@ export function createAssistantOrderSearchTool(repository?: OrderSearchRepositor
       const hasSavedValue = typeof order.statusPillValue === "string" && order.statusPillValue.trim().length > 0;
       const summary = nativeSummary(item, order);
       return {
-        orderId: order.id, orderNumber: order.displayNumber || order.orderNumber,
+         orderId: order.id, orderNumber: order.displayNumber || order.orderNumber,
+         canonicalOrderNumber: order.orderNumber, displayNumber: order.displayNumber ?? undefined,
         customer: { ...(item.customer?.id ? { id: item.customer.id, sourceLink: { label: name, href: `/customers/${item.customer.id}`, entityType: "customer" as const, entityId: item.customer.id, capturedAt } } : {}), name },
         status: hasSavedValue ? order.statusPillValue : order.status,
         statusSource: hasSavedValue ? "saved_pill_value" : "legacy_status",

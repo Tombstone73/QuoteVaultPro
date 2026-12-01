@@ -85,6 +85,8 @@ export const orderSummaryToolResultSchema = toolEnvelopeSchema(z.object({
   order: z.object({
     id: identifierSchema,
     number: z.string().min(1),
+    canonicalOrderNumber: z.string().min(1),
+    displayNumber: z.string().min(1).optional(),
     customerId: identifierSchema,
     customer: z.string().min(1),
     status: z.string().min(1),
@@ -763,6 +765,7 @@ export function createOrderProductOperationalTools(deps: AssistantOrderProductTo
         data: {
           order: {
             id: record.order.id, number, customerId: record.order.customerId, customer: record.order.customerName,
+            canonicalOrderNumber: record.order.orderNumber, displayNumber: record.order.displayNumber ?? undefined,
             status: record.order.status,
             state: safeOptionalStatus(record.order.state ?? record.order.status),
             statusPill: trimmed(record.order.statusPillValue) ?? null,
@@ -1016,6 +1019,7 @@ export function createStage2OrderProductToolAdapters(
         const invoice = result.data.invoices?.[0];
         const data = assistantOrderSummaryResultSchema.parse({
           order: entitySummary("order", order.id, `Order ${order.number}`, order.state === "closed" || order.status === "operationally_complete" ? order.status : order.statusPill ?? order.status, sourceLink, freshness, order.state),
+          canonicalOrderNumber: order.canonicalOrderNumber, displayNumber: order.displayNumber,
           customer: entitySummary("customer", order.customerId, order.customer, undefined, {
             label: order.customer, href: `/customers/${order.customerId}`, entityType: "customer", entityId: order.customerId, capturedAt: freshness,
           }, freshness),
@@ -1036,6 +1040,7 @@ export function createStage2OrderProductToolAdapters(
             jobLabel: order.jobLabel,
             lineItems: result.data.lineItems.map((line) => ({
               sequence: line.lineItemSequence,
+              lineItemId: line.id,
               label: line.description,
               productName: line.productName,
               materialName: line.materialName,

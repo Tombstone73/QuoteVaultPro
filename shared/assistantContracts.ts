@@ -484,6 +484,8 @@ export const assistantOrderSearchResultSchema = z.object({
   orders: z.array(z.object({
     orderId: assistantSafeIdentifierSchema,
     orderNumber: z.string().trim().min(1).max(80),
+    canonicalOrderNumber: z.string().trim().min(1).max(80).optional(),
+    displayNumber: z.string().trim().min(1).max(80).optional(),
     customer: z.object({ id: assistantSafeIdentifierSchema.optional(), name: z.string().trim().min(1).max(240), sourceLink: assistantSourceLinkSchema.optional() }).strict(),
     status: z.string().trim().min(1).max(120),
     statusSource: assistantOrderSearchSavedStatusSchema.shape.statusSource,
@@ -556,6 +558,7 @@ export const assistantSuggestedPromptSchema = z.object({
 export type AssistantSuggestedPrompt = z.infer<typeof assistantSuggestedPromptSchema>;
 
 export const assistantOperationalOrderLineSchema = z.object({
+  lineItemId: assistantSafeIdentifierSchema.optional(),
   sequence: z.number().int().positive(),
   label: z.string().trim().min(1).max(500),
   productName: z.string().trim().min(1).max(255).nullable(),
@@ -592,6 +595,8 @@ export const assistantOperationalOrderSummarySchema = z.object({
 
 export const assistantOrderSummaryResultSchema = z.object({
   order: assistantEntitySummarySchema,
+  canonicalOrderNumber: z.string().trim().min(1).max(80).optional(),
+  displayNumber: z.string().trim().min(1).max(80).optional(),
   customer: assistantEntitySummarySchema.optional(),
   dueDate: assistantIsoDateTimeSchema.optional(),
   lineItemSummary: z.string().trim().min(1).max(1_000).optional(),

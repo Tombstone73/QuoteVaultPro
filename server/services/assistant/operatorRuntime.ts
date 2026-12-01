@@ -3,8 +3,9 @@ import { measureOperatorTool, recordResponseParseFailure, recordFinalDecisionDur
 import type { AiConversationMessage } from "../ai/providers/AiProviderAdapter";
 import { ASSISTANT_MESSAGE_MAX_CONTENT_CHARS, type AssistantContextEnvelope, type AssistantStructuredCard, type AssistantToolResultEnvelope } from "@shared/assistantContracts";
 import type { ActiveSemanticProductDraftContext } from "./productManagementSkill";
-import { currentTurnProductResolution, isProductResolutionObservation, taskForCurrentProductEvidence } from "./trustedProductState";
+import { currentTurnProductResolution, taskForCurrentProductEvidence } from "./trustedProductState";
 import { existingProductEditOperationsSchema } from "./existingProductEditContract";
+import { TARGET_BINDING_REJECTED } from "./gatewayTargetBinding";
 import type { OperatorConversationResourceContext, PendingOperatorActionContext } from "./operatorConversationContext";
 import { materialPartialCandidateSchema, validateMaterialPartialCandidate, type MaterialPartialCandidate } from "./materialPendingReview";
 
@@ -137,6 +138,7 @@ export type AssistantOperatorBusinessContext = {
 };
 
 export interface AssistantOperatorToolExecutor {
+  verifiedTargetArguments?(input: { toolName: string; arguments: Record<string, unknown>; context: AssistantOperatorTrustedContext }): Record<string, unknown> | null;
   catalog(context?: AssistantOperatorTrustedContext): ReadonlyArray<{ name: string; description: string; inputSchema?: Record<string, unknown> }>;
   execute(input: { toolName: string; arguments: Record<string, unknown>; context: AssistantOperatorTrustedContext }): Promise<Omit<AssistantOperatorObservation, "step">>;
 }
@@ -269,7 +271,7 @@ function answersOutstandingChoice(goal: string, task: AssistantOperatorTrustedCo
  * persisted, and normalizes object key order so semantically identical model
  * calls cannot consume the full investigation budget after one deterministic
  * failure. */
-function equivalentToolCallKey(toolName: string, argumentsValue: Record<string, unknown>, productResolutionEpoch = 0): string {
+function equivalentToolCallKey(toolName: string, argumentsValue: Record<string, unknown>): string {
   const normalize = (value: unknown): unknown => {
     if (Array.isArray(value)) return value.map(normalize);
     if (!value || typeof value !== "object") return value;
@@ -282,15 +284,34 @@ function equivalentToolCallKey(toolName: string, argumentsValue: Record<string, 
     ? argumentsValue.arguments as Record<string, unknown> : argumentsValue;
   const canonicalArguments = existingProductCall
     ? (() => {
-      const parsed = existingProductEditOperationsSchema.safeParse({ operations: businessArguments.operations });
-      return parsed.success ? parsed.data : businessArguments;
+      const parsed = existingProductEditOperationsSchema.safeParse(businessArguments);
+      const normalized = parsed.success ? parsed.data : businessArguments;
+      return businessArguments === argumentsValue ? normalized : { ...argumentsValue, arguments: normalized };
     })()
     : businessArguments;
-  return `${productResolutionEpoch}:${toolName}:${JSON.stringify(normalize(canonicalArguments))}`;
+  return `${toolName}:${JSON.stringify(normalize(canonicalArguments))}`;
+}
+
+// A read can change a binding, not the validity of arguments, native business
+// rules, permissions or GO. Evidence is never used to initiate an operation.
+function targetRetryEvidence(call: z.infer<typeof operatorToolCallSchema>, failure: Omit<AssistantOperatorObservation, "step">, context: AssistantOperatorTrustedContext, observations: readonly AssistantOperatorObservation[], tools: AssistantOperatorToolExecutor): string | null {
+  if (failure.status !== "rejected") return null;
+  if (failure.failureCode === TARGET_BINDING_REJECTED) {
+    const bound = tools.verifiedTargetArguments?.({ toolName: call.toolName, arguments: call.arguments, context: { ...context, analysisObservations: observations } });
+    return bound ? equivalentToolCallKey(call.toolName, bound) : null;
+  }
+  const operation = call.toolName === "application.prepare_change" ? call.arguments.operation : call.toolName;
+  if (operation === "products.apply_existing_operations" && failure.failureCode === "existing_product_target_unresolved") {
+    return currentTurnProductResolution(observations).productId;
+  }
+  return null;
 }
 
 function isDeterministicToolFailure(observation: Pick<AssistantOperatorObservation, "status" | "failureCode">): boolean {
   return observation.status === "rejected"
+    || observation.status === "permission_denied"
+    || observation.failureCode === "PLAN_STALE"
+    || observation.failureCode === "COMPOSITE_PLAN_STALE"
     || observation.failureCode === "draft_already_active"
     || observation.failureCode === "initial_operations_required"
     || observation.failureCode === "invalid_arguments"
@@ -337,9 +358,8 @@ export class AssistantOperatorRuntime {
     let providerDecisionCount = 0;
     let printersHeroToolDecisionCount = 0;
     let continuationCount = 0;
-    const deterministicFailureKeys = new Set<string>();
+    const deterministicFailures = new Map<string, { prior: Omit<AssistantOperatorObservation, "step">; attemptedEvidence: Set<string> }>();
     const executedKeys = new Set<string>();
-    let productResolutionEpoch = 0;
     // A rejected semantic product operation is often a correct canonical
     // safety result, not a terminal workflow failure.  Require one explicit
     // reconsideration per rejected observation before accepting a terminal
@@ -482,10 +502,12 @@ export class AssistantOperatorRuntime {
       printersHeroToolDecisionCount += 1;
       for (const call of decision.calls) {
         input.signal?.throwIfAborted();
-        const callKey = equivalentToolCallKey(call.toolName, call.arguments, productResolutionEpoch);
-        if (deterministicFailureKeys.has(callKey)) {
-          const prior = [...observations].reverse().find((observation) => observation.toolName === call.toolName && isDeterministicToolFailure(observation));
-          observations.push({ step, toolName: call.toolName, status: "rejected", warning: "This equivalent operation already failed deterministically; it was not attempted again.", failureCategory: prior?.failureCategory ?? "deterministic_rejection", failureCode: prior?.failureCode ?? "equivalent_operation_rejected", failingStep: prior?.failingStep });
+        const callKey = equivalentToolCallKey(call.toolName, call.arguments);
+        const failure = deterministicFailures.get(callKey);
+        const retryEvidence = failure && targetRetryEvidence(call, failure.prior, input.trustedContext, observations, this.tools);
+        if (failure && (!retryEvidence || failure.attemptedEvidence.has(retryEvidence))) {
+          const prior = failure.prior;
+          observations.push({ step, toolName: call.toolName, status: prior.status === "permission_denied" ? "permission_denied" : "rejected", warning: "This equivalent operation already failed deterministically; it was not attempted again.", failureCategory: prior.failureCategory ?? "deterministic_rejection", failureCode: prior.failureCode ?? "equivalent_operation_rejected", failingStep: prior.failingStep });
           console.warn("[AI_OPERATOR_TRACE]", { stage: "duplicate_deterministic_tool_failure_blocked", taskId: input.taskId, step, toolName: call.toolName });
           if (call.toolName !== "products.apply_existing_operations"
             && !(call.toolName === "application.prepare_change" && call.arguments.operation === "products.apply_existing_operations")) continue;
@@ -498,15 +520,20 @@ export class AssistantOperatorRuntime {
             diagnostics: runtimeDiagnostics({ configuredMaxSteps: boundedSteps, stepsConsumed: step, providerDecisionCount, printersHeroToolDecisionCount, continuationCount, finalSynthesisUsed: false }),
           };
         }
+        if (failure && retryEvidence) failure.attemptedEvidence.add(retryEvidence);
         try {
           console.info("[AI_OPERATOR_TRACE]", { stage: "handler_entered", taskId: input.taskId, step, toolName: call.toolName });
           const execution = await measureOperatorTool(() => this.tools.execute({ toolName: call.toolName, arguments: call.arguments, context: { ...input.trustedContext, analysisObservations: observations } }));
           recordToolEvidence(execution.result?.data, executedKeys.has(callKey));
           executedKeys.add(callKey);
           input.signal?.throwIfAborted();
+          if (isDeterministicToolFailure(execution)) {
+            const attemptedEvidence = failure?.attemptedEvidence ?? new Set<string>();
+            const evidence = targetRetryEvidence(call, execution, input.trustedContext, observations, this.tools);
+            if (evidence) attemptedEvidence.add(evidence);
+            deterministicFailures.set(callKey, { prior: execution, attemptedEvidence });
+          }
           observations.push({ step, ...execution });
-          if (isProductResolutionObservation(execution as AssistantOperatorObservation) && execution.status === "succeeded") productResolutionEpoch += 1;
-          if (isDeterministicToolFailure(execution)) deterministicFailureKeys.add(callKey);
           console.info("[AI_OPERATOR_TRACE]", { stage: "observation_returned", taskId: input.taskId, step, toolName: call.toolName, status: execution.status });
         } catch {
           input.signal?.throwIfAborted();

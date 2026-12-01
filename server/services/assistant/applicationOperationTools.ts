@@ -2,6 +2,7 @@ import type { AssistantOperatorSemanticTool } from "./operatorToolExecutor";
 import { canonicalCapabilityRegistry } from "./canonicalCapabilityRegistry";
 import { readInputJsonSchema } from "./readToolDescriptor";
 import type { AssistantOperatorTrustedContext } from "./operatorRuntime";
+import { TARGET_BINDING_REJECTED } from "./gatewayTargetBinding";
 
 /** A small, permission-filtered bridge to existing canonical preparation
  * adapters. The adapters prepare server-owned proposals; the execution-plan
@@ -43,6 +44,12 @@ export function createApplicationOperationTools(adapters: readonly AssistantOper
   };
   const prepare: AssistantOperatorSemanticTool = {
     name: "application.prepare_change",
+    verifiedTargetArguments(context, args) {
+      const adapter = typeof args.operation === "string" ? operations.get(args.operation) : undefined;
+      if (!adapter?.action?.targetBinding || !available(adapter, context) || !args.arguments || typeof args.arguments !== "object" || Array.isArray(args.arguments)) return null;
+      const bound = adapter.action.targetBinding(context, args.arguments as Record<string, unknown>);
+      return bound.ok ? bound.arguments : null;
+    },
     description: "Prepare a concrete application change using an operation returned by application.operations. Pass its business arguments under arguments. This returns a reviewed proposal only; the user must say GO before the server executes it.",
     inputSchema: { type: "object", additionalProperties: false, required: ["operation", "arguments"], properties: {
       operation: { type: "string", minLength: 1 }, arguments: { type: "object" },
@@ -52,15 +59,24 @@ export function createApplicationOperationTools(adapters: readonly AssistantOper
         || !args.arguments || typeof args.arguments !== "object" || Array.isArray(args.arguments))
         return { status: "rejected", warning: "Supply a discovered operation and its business arguments." };
       const adapter = operations.get(args.operation);
+      if (adapter?.action?.targetBinding && adapter.action.requiredPermissions.every(p => context.permissions.includes(p)) && !adapter.action.contextAvailable(context)) {
+        return { status: "rejected", failureCategory: "business_validation", failureCode: TARGET_BINDING_REJECTED, warning: "Resolve the intended target in the current context before preparing this operation. Nothing was submitted." };
+      }
       if (!adapter || !available(adapter, context)) return { status: "rejected", warning: "That application change operation is unavailable for this signed-in user or session." };
+      let businessArgs = args.arguments as Record<string, unknown>;
       if (adapter.action) {
-        const checked = adapter.action.input.safeParse(args.arguments);
+        if (adapter.action.targetBinding) {
+          const bound = adapter.action.targetBinding(context, businessArgs);
+          if (!bound.ok) return { status: "rejected", failureCategory: "business_validation", failureCode: TARGET_BINDING_REJECTED, warning: bound.warning };
+          businessArgs = bound.arguments;
+        }
+        const checked = adapter.action.input.safeParse(businessArgs);
         if (!checked.success) {
           const fields = checked.error.issues.flatMap(issue => issue.code === "invalid_type" && issue.received === "undefined" && typeof issue.path[0] === "string" ? [issue.path[0]] : []);
           return { status: "rejected", failureCategory: "business_validation", warning: fields.length ? `Missing required inputs: ${Array.from(new Set(fields)).join(", ")}. Nothing was submitted.` : "The supplied inputs do not match the selected operation. Inspect its contract and clarify the intended target or change. Nothing was submitted." };
         }
       }
-      return adapter.execute({ arguments: args.arguments as Record<string, unknown>, context });
+      return adapter.execute({ arguments: businessArgs, context });
     },
   };
   return [describe, prepare];

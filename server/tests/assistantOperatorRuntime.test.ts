@@ -2,6 +2,7 @@ import { describe, expect, jest, test } from "@jest/globals";
 import { AssistantOperatorRuntime, ASSISTANT_OPERATOR_MAX_STEPS, parseAssistantOperatorDecisionText, resolveAiOperatorMaxSteps, type AssistantOperatorDecisionProvider, type AssistantOperatorToolExecutor } from "../services/assistant/operatorRuntime";
 import { assistantContextEnvelopeSchema } from "@shared/assistantContracts";
 import { currentTurnProductResolution, existingProductIdForMutation } from "../services/assistant/trustedProductState";
+import { bindOrderLineTarget, TARGET_BINDING_REJECTED } from "../services/assistant/gatewayTargetBinding";
 
 const context = assistantContextEnvelopeSchema.parse({ contextVersion: "v1", route: "/orders", pageTitle: "Orders", selectedRecordIds: [], activeFilters: [], capturedAt: "2026-08-07T12:00:00.000Z", unsavedChanges: false });
 const trustedContext = { scope: { organizationId: "org_1", userId: "user_1" }, actor: { userId: "user_1", email: "user@example.test" }, permissions: ["assistant.internal_staff"], context, correlationId: "correlation_1", goal: "test goal" };
@@ -336,6 +337,80 @@ describe("AssistantOperatorRuntime", () => {
     expect(result.status).toBe("completed");
     expect(execute).toHaveBeenCalledTimes(2);
     expect(result.response).toContain("GO is required");
+  });
+
+  describe("evidence-scoped suppression", () => {
+    const prepare = { toolName: "application.prepare_change", arguments: { operation: "products.apply_existing_operations", arguments: { operations: [{ op: "update_product_lifecycle", isActive: false }] } } };
+    const product = { toolName: "products.get_summary", arguments: {} };
+    const order = { toolName: "orders.get_summary", arguments: {} };
+    const unresolved = { status: "rejected", failureCode: "existing_product_target_unresolved" } as const;
+    type Call = { toolName: string; arguments: Record<string, unknown> };
+    type Failure = Pick<Awaited<ReturnType<AssistantOperatorToolExecutor["execute"]>>, "status" | "failureCode">;
+    async function scripted(calls: Call[], failure: Failure, maxSteps = calls.length + 1) {
+      const execute = jest.fn<AssistantOperatorToolExecutor["execute"]>(async ({ toolName }) => toolName === prepare.toolName
+        ? { toolName, ...failure }
+        : { toolName, status: "succeeded", result: { status: "succeeded", data: toolName === product.toolName ? { product: { id: "product_banner" } } : { order: { id: "order_banner" } } } as any });
+      const decide: AssistantOperatorDecisionProvider["decide"] = async ({ step }) => calls[step - 1]
+        ? { kind: "call_tools", calls: [calls[step - 1]] } : { kind: "complete", response: "No change made." };
+      const result = await new AssistantOperatorRuntime({ decide }, { execute, catalog: () => [] }, maxSteps).run({ goal: "Prepare a review", taskId: "scoped", trustedContext: { ...trustedContext, conversationId: "scoped" } });
+      return { result, attempts: execute.mock.calls.map(([call]) => call.toolName) };
+    }
+
+    test("only a newly bound product permits an explicit retry; a repeat read does not", async () => {
+      const { attempts, result } = await scripted([prepare, product, prepare, product, prepare], unresolved);
+      expect(attempts).toEqual([prepare.toolName, product.toolName, prepare.toolName, product.toolName]);
+      expect(result.observations.at(-1)?.warning).toContain("not attempted again");
+    });
+
+    test("an order read does not resolve a product rejection", async () => {
+      const { attempts } = await scripted([prepare, order, prepare], unresolved);
+      expect(attempts).toEqual([prepare.toolName, order.toolName]);
+    });
+
+    test("only the matching order and complete line evidence reopen intake, once", async () => {
+      const intake = { toolName: "application.prepare_change", arguments: { operation: "production.intake_line_items", arguments: {} } };
+      const calls = [intake, product, intake, order, intake, order, intake];
+      const goal = "Put order 20704 into production.";
+      const execute = jest.fn<AssistantOperatorToolExecutor["execute"]>(async ({ toolName }) => {
+        if (toolName === intake.toolName) return { toolName, status: "rejected", failureCode: TARGET_BINDING_REJECTED };
+        const ref = { entityId: "order_a", entityType: "order", label: "Order 20704", href: "/orders/order_a" };
+        const data = toolName === order.toolName ? {
+          order: { entityType: "order", recordId: "order_a", label: "Order 20704", sourceLink: ref, freshness: "2026-08-10T00:00:00.000Z" }, canonicalOrderNumber: "20704",
+          operational: { priority: "normal", statusPill: null, poNumber: null, jobLabel: null, production: null, fulfillmentStatus: "pending", billingStatus: "pending",
+            lineItems: [{ lineItemId: "line_a", sequence: 1, label: "Banner", productName: null, materialName: null, orderedPieces: 1, dimensions: null, finishedSquareFeet: null, sidedness: "unavailable", status: "new", workflowState: "new", stations: [] }],
+            coverage: { lineItems: "complete", production: "unavailable", invoices: "unavailable", artwork: "unavailable", proof: "unavailable", prepress: "unavailable" } },
+        } : { product: { id: "product_a" } };
+        return { toolName, status: "succeeded", result: { status: "succeeded", data, provenance: { sourceLinks: [ref], freshness: { capturedAt: new Date().toISOString() } } } as any };
+      });
+      const decide: AssistantOperatorDecisionProvider["decide"] = async ({ step }) => calls[step - 1] ? { kind: "call_tools", calls: [calls[step - 1]] } : { kind: "complete", response: "No change made." };
+      const result = await new AssistantOperatorRuntime({ decide }, { execute, catalog: () => [], verifiedTargetArguments: ({ context }) => {
+        const bound = bindOrderLineTarget(context, {}); return bound.ok ? bound.arguments : null;
+      } }).run({ goal, taskId: "intake", trustedContext: { ...trustedContext, goal, conversationId: "scoped" } });
+      expect(execute.mock.calls.map(([call]) => call.toolName)).toEqual([intake.toolName, product.toolName, order.toolName, intake.toolName, order.toolName]);
+      expect(result.observations[2]?.warning).toContain("not attempted again");
+      expect(result.observations[6]?.warning).toContain("not attempted again");
+    });
+
+    test.each<Failure>([
+      { status: "permission_denied", failureCode: "existing_product_target_unresolved" },
+      { status: "rejected", failureCode: "invalid_arguments" },
+      { status: "failed", failureCode: "PLAN_STALE" },
+    ])("fresh product evidence cannot clear $status/$failureCode", async failure => {
+      const { attempts } = await scripted([prepare, product, prepare], failure);
+      expect(attempts).toEqual([prepare.toolName, product.toolName]);
+    });
+
+    test("removing invalid wrapper fields is a corrected request", async () => {
+      const malformed = { ...prepare, arguments: { ...prepare.arguments, unexpected: true } };
+      const { attempts } = await scripted([malformed, prepare], { status: "rejected", failureCode: "invalid_arguments" });
+      expect(attempts).toEqual([prepare.toolName, prepare.toolName]);
+    });
+
+    test("evidence at the budget boundary neither replays preparation nor grants a tool step", async () => {
+      const { result, attempts } = await scripted([prepare, product, prepare], unresolved, 2);
+      expect(attempts).toEqual([prepare.toolName, product.toolName]);
+      expect(result).toMatchObject({ status: "step_limit", diagnostics: { stepsConsumed: 2, providerDecisionCount: 3, finalSynthesisUsed: true } });
+    });
   });
 
   test("uses pricing directly for a trusted current product without rediscovery", async () => {

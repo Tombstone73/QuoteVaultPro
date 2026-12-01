@@ -28,6 +28,8 @@ export const investigationResourceReferenceSchema = z.object({
   type: z.enum(investigationResourceTypeValues),
   id: identifier,
   label: shortText,
+  canonicalOrderNumber: shortText.optional(),
+  displayNumber: shortText.optional(),
   href: z.string().startsWith("/").max(300),
 }).strict();
 export type InvestigationResourceReference = z.infer<typeof investigationResourceReferenceSchema>;

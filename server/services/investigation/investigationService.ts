@@ -80,7 +80,11 @@ const iso = (value: Date | string | null | undefined): string | undefined => {
 };
 const number = (value: string | number | null | undefined) => Number(value ?? 0);
 const ref = (type: InvestigationResourceType, id: string, label: string, href: string): InvestigationResourceReference => ({ type, id, label, href });
-const orderRef = (id: string, displayNumber: string | number | null, orderNumber?: string | number | null) => ref("order", id, String(displayNumber ?? orderNumber ?? id), `/orders/${id}`);
+const orderRef = (id: string, displayNumber: string | number | null, orderNumber?: string | number | null): InvestigationResourceReference => ({
+  ...ref("order", id, String(displayNumber ?? orderNumber ?? id), `/orders/${id}`),
+  ...(displayNumber != null && { displayNumber: String(displayNumber) }),
+  ...(orderNumber != null && { canonicalOrderNumber: String(orderNumber) }),
+});
 const customerRef = (id: string, name: string) => ref("customer", id, name, `/customers/${id}`);
 const lineRef = (id: string, description: string, orderId: string) => ref("order_line", id, description, `/orders/${orderId}`);
 const jobRef = (id: string, orderId: string) => ref("production_job", id, `Production job ${id.slice(0, 8)}`, `/production?jobId=${id}`);
