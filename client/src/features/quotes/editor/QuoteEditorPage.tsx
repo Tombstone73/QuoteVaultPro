@@ -1,3 +1,5 @@
+import { ShippingCarrierField } from '@/components/orders/ShippingCarrierField';
+import { normalizeShippingCarrier } from '@shared/shippingCarrier';
 import { UpsPayerFields } from '@/components/orders/UpsPayerFields';
 import { upsTransportationPayerInputSchema, type UpsTransportationPayerInput } from '@shared/upsTransportationPayer';
 import { editorSemanticEqual, remainingEditorPatch } from '@/lib/editorSemanticState';
@@ -100,6 +102,8 @@ export function QuoteEditorPage({ mode = "edit", createTarget = "quote" }: Quote
     const { user, isAuthenticated } = useAuth();
     const { preferences: orgPreferences } = useOrgPreferences();
     const { toast } = useToast();
+    const [shippingCarrier, setShippingCarrier] = useState("");
+    const preferredCarrier = normalizeShippingCarrier(shippingCarrier);
     const [upsPayer, setUpsPayer] = useState<UpsTransportationPayerInput>({ mode: "company" });
     const state = useQuoteEditorState({ contactOnlyOrder: createTarget === "order" });
     const workspaceQuote = state.quote as { displayNumber?: string | null; numberCore?: number | null; quoteNumber?: string | number } | undefined;
@@ -112,7 +116,7 @@ export function QuoteEditorPage({ mode = "edit", createTarget = "quote" }: Quote
     const [detailActionTarget, setDetailActionTarget] = useState<HTMLDivElement | null>(null);
     const [draftShipToData, setDraftShipToData] = useState<Record<string, string | null>>({});
     const draftShipToDataRef = useRef<Record<string, string | null>>({});
-    const hasUnsavedQuoteChanges = (createTarget === "order" && state.deliveryMethod === "ship" && upsPayer.mode !== "company") || state.hasUnsavedChanges || Object.entries(mapShipToPayloadToQuotePatch(draftShipToData)).some(([field,value])=>!editorSemanticEqual(value,(state.quote as unknown as Record<string,unknown> | undefined)?.[field]));
+    const hasUnsavedQuoteChanges = (createTarget === "order" && state.deliveryMethod === "ship" && preferredCarrier !== null) || state.hasUnsavedChanges || Object.entries(mapShipToPayloadToQuotePatch(draftShipToData)).some(([field,value])=>!editorSemanticEqual(value,(state.quote as unknown as Record<string,unknown> | undefined)?.[field]));
     const unsavedQuoteRef=useRef(hasUnsavedQuoteChanges);unsavedQuoteRef.current=hasUnsavedQuoteChanges;
     const clearDraftShipToData = (submitted?:Record<string,string|null>) => {
         const remaining=submitted ? remainingEditorPatch(draftShipToDataRef.current,submitted) : {};
@@ -336,6 +340,7 @@ export function QuoteEditorPage({ mode = "edit", createTarget = "quote" }: Quote
         onSuccess: ({ order, warning, recovered }) => {
             markCreateOrderSubmitSucceeded(createOrderSubmitGuardRef.current);
             setUpsPayer({ mode: "company" });
+            setShippingCarrier("");
             queryClient.invalidateQueries({ queryKey: ["orders", "list"] });
             queryClient.invalidateQueries({ queryKey: ["/api/orders", order.id] });
             queryClient.invalidateQueries({ queryKey: ["/api/operational-summary"] });
@@ -974,7 +979,12 @@ export function QuoteEditorPage({ mode = "edit", createTarget = "quote" }: Quote
     const handleCreateOrder = async () => {
         const guard = createOrderSubmitGuardRef.current;
         const recovering = !!guard.submission;
-        const externalPayer = state.deliveryMethod === "ship" && upsPayer.mode !== "company" ? upsPayer : undefined;
+        const carrier = state.deliveryMethod === "ship" ? preferredCarrier : null;
+        if (!recovering && carrier === "Other") {
+            toast({ title: "Enter the carrier name", variant: "destructive" });
+            return;
+        }
+        const externalPayer = carrier === "UPS" && upsPayer.mode !== "company" ? upsPayer : undefined;
         if (!recovering && externalPayer && (!externalPayer.accountNumber || !upsTransportationPayerInputSchema.safeParse(externalPayer).success)) {
             toast({ title: "Check the UPS payer details", description: "Enter the six-character account number and its registered billing postal code and country.", variant: "destructive" });
             return;
@@ -999,6 +1009,7 @@ export function QuoteEditorPage({ mode = "edit", createTarget = "quote" }: Quote
                 return {
                     ...state.handlers.buildDirectOrderPayload(idempotencyKey),
                     ...mapShipToPayloadToQuotePatch(draftShipToData),
+                    ...(carrier ? { carrier } : {}),
                     ...(externalPayer ? { upsPayer: externalPayer } : {}),
                     routeAfterSave: orderRouteAfterSave ?? "save_only",
                 };
@@ -1334,10 +1345,14 @@ export function QuoteEditorPage({ mode = "edit", createTarget = "quote" }: Quote
             shipToData={fulfillmentShipToData}
             shippingInstructions={state.quoteNotes}
             shippingCents={state.shippingCents}
-            upsBillingFields={createTarget === "order" && state.deliveryMethod === "ship" ? (
+            shippingCarrierFields={createTarget === "order" && state.deliveryMethod === "ship" ? (
+                <ShippingCarrierField label="Preferred Shipping Carrier" value={shippingCarrier} onChange={setShippingCarrier}
+                    disabled={readOnly || createOrderSubmitting || recoveringOrderCreate} />
+            ) : undefined}
+            upsBillingFields={createTarget === "order" && state.deliveryMethod === "ship" && preferredCarrier === "UPS" ? (
                 <UpsPayerFields value={upsPayer} onChange={setUpsPayer} disabled={readOnly || createOrderSubmitting || recoveringOrderCreate} />
             ) : undefined}
-            shippingPriceLabel={createTarget === "order" && state.deliveryMethod === "ship" && upsPayer.mode !== "company" ? "Separate handling charge" : undefined}
+            shippingPriceLabel={createTarget === "order" && state.deliveryMethod === "ship" && preferredCarrier === "UPS" && upsPayer.mode !== "company" ? "Separate handling charge" : undefined}
             canEditOrder={!readOnly}
             isEditingFulfillment={!readOnly}
             onFulfillmentMethodChange={!readOnly ? saveFulfillmentMethod : undefined}

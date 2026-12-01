@@ -1308,3 +1308,62 @@ test('receiver billing accepts separately entered handling without recording UPS
     else process.env.AI_SETTINGS_ENCRYPTION_KEY = previousKey;
   }
 });
+
+test('Order carrier edits preserve shipping details and a draft carrier change expires UPS quotes without touching packing', async () => {
+  const f = await fixture();
+  const orderPath = `/api/orders/${f.order.id}`;
+  const blindSender = { ...party, name: 'QA return', company: 'QA blind sender', address1: '2 Sender Road' };
+  await db.update(orders).set({ poNumber: 'QA-Carrier', blindShipping: true, blindShippingAddressSource: 'custom',
+    blindShippingAddress: blindSender }).where(eq(orders.id, f.order.id));
+  const updated = await request(app).patch(orderPath).send({ carrier: 'United Parcel Service' });
+  expect(updated.status).toBe(200);
+  const orderReadback = await request(app).get(orderPath);
+  expect(orderReadback.body).toMatchObject({ carrier: 'UPS', poNumber: 'QA-Carrier',
+    shipToAddress1: f.order.shipToAddress1, blindShipping: true, blindShippingAddress: blindSender });
+  const { shipmentId, quote } = await createRatedShipment(f.order.id);
+  const before = (await readDraft(shipmentId)).body.data;
+  expect(before).toMatchObject({ carrier: 'UPS', shippingContext: { blindShipping: true,
+    blindSender: { company: 'QA blind sender' } } });
+  const swap = await saveDraft(before, { carrier: 'FedEx' });
+  expect(swap.status).toBe(200);
+  const after = (await readDraft(shipmentId)).body.data;
+  expect(after).toMatchObject({ carrier: 'FedEx', packages: before.packages, items: before.items, shippingContext: before.shippingContext });
+  expect((await request(app).get(orderPath)).body.carrier).toBe('UPS');
+
+  const carrierCall = jest.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Carrier calls are forbidden here'));
+  try {
+    const rate = await request(app).post(`/api/fulfillment/shipments/${shipmentId}/ups-rates`).send({
+      packages: [{ id: before.packages[0].id, packagingType: '02', weightLbs: 1, lengthIn: 6, widthIn: 4, heightIn: 2 }],
+    });
+    expect(rate).toMatchObject({ status: 409, body: { code: 'UPS_CARRIER_MISMATCH' } });
+    expect((await buyLabel(shipmentId, quote.id)).body.code).toBe('UPS_CARRIER_MISMATCH');
+    const [expired] = await db.select().from(upsShipmentRateQuotes).where(eq(upsShipmentRateQuotes.id, quote.id));
+    expect(expired.expiresAt.getTime()).toBeLessThanOrEqual(Date.now());
+    expect((await saveDraft(after, { carrier: 'UPS' })).status).toBe(200);
+    expect((await buyLabel(shipmentId, quote.id)).body.code).toBe('UPS_RATE_STALE');
+    expect(carrierCall).not.toHaveBeenCalled();
+  } finally { carrierCall.mockRestore(); }
+});
+
+test('combined drafts with conflicting carrier preferences require an explicit carrier before either UPS or dispatch', async () => {
+  const f = await fixture();
+  const g = await fixture();
+  const [orderId, otherId] = [f.order.id, g.order.id];
+  await db.update(orders).set({ carrier: 'UPS' }).where(eq(orders.id, orderId));
+  await db.update(orders).set({ carrier: 'USPS' }).where(eq(orders.id, otherId));
+  const created = await request(app).post('/api/fulfillment/shipments').send({ scope: 'MULTI_ORDER', orderIds: [orderId, otherId] });
+  expect(created.status).toBe(200);
+  const shipmentId = created.body.data.shipment.id;
+  const draft = (await readDraft(shipmentId)).body.data;
+  expect(draft).toMatchObject({ carrier: null, carrierSelectionRequired: true });
+  await expect(new FulfillmentService().markShipmentShipped(org, shipmentId, actor, { suppressBillingAutomation: true }))
+    .rejects.toMatchObject({ code: 'SHIPMENT_CARRIER_REQUIRED' });
+  const rates = await request(app).post(`/api/fulfillment/shipments/${shipmentId}/ups-rates`).send({
+    packages: [{ id: draft.packages[0].id, packagingType: '02', weightLbs: 1, lengthIn: 6, widthIn: 4, heightIn: 2 }],
+  });
+  expect(rates.body.code).toBe('SHIPMENT_CARRIER_REQUIRED');
+  expect((await saveDraft(draft, { carrier: 'Regional Freight' })).status).toBe(200);
+  expect((await readDraft(shipmentId)).body.data).toMatchObject({
+    carrier: 'Regional Freight', carrierSelectionRequired: false, items: draft.items, packages: draft.packages,
+  });
+});

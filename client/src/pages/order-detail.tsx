@@ -1,3 +1,5 @@
+import { ShippingCarrierField } from '@/components/orders/ShippingCarrierField';
+import { normalizeShippingCarrier } from '@shared/shippingCarrier';
 import { UpsPayerFields, upsPayerDraft, upsPayerLabel } from '@/components/orders/UpsPayerFields';
 import { upsTransportationPayerInputSchema, type UpsPayerView, type UpsTransportationPayerInput } from '@shared/upsTransportationPayer';
 import { editorSemanticEqual } from '@/lib/editorSemanticState';
@@ -644,9 +646,11 @@ export default function OrderDetail() {
     },
   });
   const cancellationEligibilityQuery = useOrderCancellationEligibility(orderId);
+  const preferredCarrier = normalizeShippingCarrier(order?.carrier);
   const upsPayerQuery = useQuery({
     queryKey: ["/api/orders", orderId, "ups-payer"],
-    enabled: !!orderId && (isFulfillmentExpanded || isEditingFulfillment) && order?.shippingMethod !== "pickup",
+    enabled: !!orderId && (isFulfillmentExpanded || isEditingFulfillment) &&
+      effectiveOrderFulfillmentMethod(order?.shippingMethod) === "ship" && preferredCarrier === "UPS",
     queryFn: async ({ signal }) => {
       const response = await apiFetch(`/api/orders/${encodeURIComponent(orderId!)}/ups-payer`, { signal });
       const body = await response.json() as { data?: UpsPayerView; message?: string };
@@ -655,6 +659,8 @@ export default function OrderDetail() {
     },
   });
   const upsPayerDraftValue = pendingUpsPayer ?? upsPayerDraft(upsPayerQuery.data);
+  const upsPayerIsValid = !pendingUpsPayer || (upsTransportationPayerInputSchema.safeParse(pendingUpsPayer).success &&
+    (pendingUpsPayer.mode === "company" || !!pendingUpsPayer.accountNumber || upsPayerQuery.data?.mode !== "company"));
   const updateOrder = useUpdateOrder(orderId!, { suppressSuccessToast: true, suppressErrorToast: true });
   const transitionStatus = useTransitionOrderStatus(orderId!);
   const workflowQuery = useOrderWorkflow();
@@ -959,6 +965,8 @@ export default function OrderDetail() {
   // item. This same value drives the Save Order button.
   const hasStagedOrderChanges = Boolean(pendingUpsPayer) || Object.entries(pendingOrderPatch).some(([field,value])=>!editorSemanticEqual(value,(orderRaw as unknown as Record<string,unknown> | undefined)?.[field]));
   const hasStagedShipToChanges = ORDER_SHIP_TO_FIELDS.some(field => Object.hasOwn(pendingOrderPatch, field));
+  const hasStagedCarrier = Object.hasOwn(pendingOrderPatch, "carrier");
+  const hasStagedShippingDetails = hasStagedShipToChanges || hasStagedCarrier || !!pendingUpsPayer;
   const isDirty = hasStagedOrderChanges || hasDirtyLineItem;
   // Synchronized guard mirror of the same canonical dirty value. Save Order
   // releases this before navigating so a stale registered callback cannot keep
@@ -1022,7 +1030,19 @@ export default function OrderDetail() {
     setShippingSaveStatus("unsaved");
   };
 
-  const readPersistedOrder = async (): Promise<OrderDetailOrder> => {
+  const stagePreferredCarrier = (value: string) => {
+    if (savingOrderRef.current || savingShippingRef.current) return;
+    if (normalizeShippingCarrier(value) !== "UPS") setUpsPayerEdit(null);
+    setPendingOrderPatch(previous => {
+      const next = { ...previous };
+      if (normalizeShippingCarrier(value) === normalizeShippingCarrier(persistedOrder?.carrier)) delete next.carrier;
+      else next.carrier = value;
+      return next;
+    });
+    setShippingSaveStatus("unsaved");
+  };
+
+  const readPersistedOrder = async (intendedCarrier?: string | null): Promise<OrderDetailOrder> => {
     const response = await apiFetch('/api/orders/' + encodeURIComponent(orderId ?? ''), {
       credentials: 'include', cache: 'no-store',
     });
@@ -1030,6 +1050,9 @@ export default function OrderDetail() {
     const persisted = await response.json() as OrderDetailOrder;
     if (!persisted || persisted.id !== orderId) throw new Error('Order readback did not match the saved Order. Your shipping details remain available for retry.');
     queryClient.setQueryData(["orders", "detail", orderId], persisted);
+    if (intendedCarrier !== undefined && normalizeShippingCarrier(persisted.carrier) !== intendedCarrier) {
+      throw new Error("The preferred shipping carrier did not match the saved Order. Review and retry.");
+    }
     return persisted;
   };
 
@@ -1154,6 +1177,7 @@ export default function OrderDetail() {
   const handleFulfillmentMethodChange = (value: string) => {
     if (!canEditOrder) return;
     if (!isFulfillmentMethod(value)) return;
+    if (value !== "ship") setUpsPayerEdit(null);
     // A controlled Select can receive a legacy persisted spelling.  Compare
     // against the persisted operational meaning, not the raw string, so
     // selecting the value already shown to staff never creates a phantom
@@ -1629,8 +1653,14 @@ export default function OrderDetail() {
     try {
       logOrderDirtyAudit("before-save");
       const nextPatch: Record<string, any> = { ...pendingOrderPatch };
-      if (pendingUpsPayer && (!upsTransportationPayerInputSchema.safeParse(pendingUpsPayer).success ||
-        (upsPayerDraftValue.mode !== "company" && !upsPayerDraftValue.accountNumber && upsPayerQuery.data?.mode === "company"))) {
+      if (hasStagedCarrier) {
+        if (preferredCarrier === "Other") {
+          toast({ title: "Enter the carrier name", variant: "destructive" });
+          return;
+        }
+        nextPatch.carrier = preferredCarrier;
+      }
+      if (!upsPayerIsValid) {
         toast({ title: "Check the UPS payer details", description: "Enter the six-character account number and its registered billing postal code and country.", variant: "destructive" });
         return;
       }
@@ -1693,10 +1723,11 @@ export default function OrderDetail() {
               nextPatch.discount = discountCents / 100;
             }
             if (intendedShipTo) {
-              await saveAndVerifyOrderShipTo(intendedShipTo, () => updateOrder.mutateAsync({ ...nextPatch }), readPersistedOrder);
+              await saveAndVerifyOrderShipTo(intendedShipTo, () => updateOrder.mutateAsync({ ...nextPatch }),
+                () => readPersistedOrder(nextPatch.carrier));
             } else {
               await updateOrder.mutateAsync({ ...nextPatch });
-              await readPersistedOrder();
+              await readPersistedOrder(nextPatch.carrier);
             }
             if (nextPatch.upsPayer) await queryClient.invalidateQueries({ queryKey: ["/api/orders", orderId, "ups-payer"] });
             await queryClient.invalidateQueries({ queryKey: ["orders", "detail", orderId] });
@@ -1879,22 +1910,39 @@ export default function OrderDetail() {
   };
 
   const saveShippingDetails = async () => {
-    if (!orderId || !order || !hasStagedShipToChanges || savingOrderRef.current || savingShippingRef.current || updateOrder.isPending) return;
-    const intended = normalizedOrderShipTo(order);
+    if (!orderId || !order || !hasStagedShippingDetails || savingOrderRef.current || savingShippingRef.current || updateOrder.isPending) return;
+    if ((hasStagedCarrier && preferredCarrier === "Other") || !upsPayerIsValid) {
+      toast({ title: !upsPayerIsValid ? "Check the UPS payer details" : "Enter the carrier name", variant: "destructive" });
+      return;
+    }
+    const intended = hasStagedShipToChanges ? normalizedOrderShipTo(order) : null;
+    const carrier = hasStagedCarrier ? preferredCarrier : undefined;
+    const save = () => updateOrder.mutateAsync({
+      ...intended, ...(carrier !== undefined ? { carrier } : {}), ...(pendingUpsPayer ? { upsPayer: pendingUpsPayer } : {}),
+    });
     savingShippingRef.current = true;
     setShippingSaveStatus("saving");
     try {
-      await saveAndVerifyOrderShipTo(intended, () => updateOrder.mutateAsync(intended), readPersistedOrder);
+      if (intended) await saveAndVerifyOrderShipTo(intended, save, () => readPersistedOrder(carrier));
+      else {
+        await save();
+        await readPersistedOrder(carrier);
+      }
+      if (pendingUpsPayer) {
+        await queryClient.invalidateQueries({ queryKey: ["/api/orders", orderId, "ups-payer"] });
+        setUpsPayerEdit(null);
+      }
       setPendingOrderPatch(previous => {
         const remaining = { ...previous };
-        for (const field of ORDER_SHIP_TO_FIELDS) delete remaining[field];
+        if (hasStagedShipToChanges) for (const field of ORDER_SHIP_TO_FIELDS) delete remaining[field];
+        if (hasStagedCarrier) delete remaining.carrier;
         return remaining;
       });
       setShippingSaveStatus("saved");
       toast({ title: "Shipping details saved" });
     } catch (error: any) {
       setShippingSaveStatus("failed");
-      toast({ title: "Shipping details not saved", description: error?.message || "Could not verify the saved address.", variant: "destructive" });
+      toast({ title: "Shipping details not saved", description: error?.message || "Could not verify the saved shipping details.", variant: "destructive" });
     } finally {
       savingShippingRef.current = false;
     }
@@ -3495,26 +3543,36 @@ export default function OrderDetail() {
                             </div>
                             <div className="flex flex-wrap items-center gap-3 md:col-span-2">
                               <Button type="button" onClick={() => void saveShippingDetails()}
-                                disabled={!hasStagedShipToChanges || isSavingOrder || shippingSaveStatus === "saving" || updateOrder.isPending}>
+                                disabled={!hasStagedShippingDetails || isSavingOrder || shippingSaveStatus === "saving" || updateOrder.isPending}>
                                 {shippingSaveStatus === "saving" ? "Saving shipping details..." : "Save Shipping Details"}
                               </Button>
                               <span role="status" className="text-xs text-muted-foreground">
-                                {shippingSaveStatus === "saving" ? "Saving" : shippingSaveStatus === "failed" ? "Save failed — address kept for retry" : hasStagedShipToChanges ? "Unsaved changes" : shippingSaveStatus === "saved" ? "Saved and verified" : ""}
+                                {shippingSaveStatus === "saving" ? "Saving" : shippingSaveStatus === "failed" ? "Save failed — edits kept for retry" : hasStagedShippingDetails ? "Unsaved changes" : shippingSaveStatus === "saved" ? "Saved and verified" : ""}
                               </span>
                             </div>
                           </div>
                         )}
                       </div>
 
-                      {currentFulfillmentMethod === "ship" && <div className="space-y-2 xl:col-span-full">
+                      {currentFulfillmentMethod === "ship" && <div className="space-y-3 xl:col-span-full">
+                        {canEditOrder && isEditingFulfillment ? (
+                          <ShippingCarrierField label="Preferred Shipping Carrier" value={order.carrier} onChange={stagePreferredCarrier}
+                            disabled={isSavingOrder || shippingSaveStatus === "saving"} />
+                        ) : <p className="text-sm">Preferred Shipping Carrier · {preferredCarrier ?? "Not Specified"}</p>}
+                        {preferredCarrier === "UPS" && <div className="space-y-2">
                         {upsPayerQuery.data && (canEditOrder && isEditingFulfillment ? (
-                          <UpsPayerFields value={upsPayerDraftValue} saved={upsPayerQuery.data} disabled={isSavingOrder}
-                            onChange={payer => orderId && setUpsPayerEdit({ orderId, payer })} />
+                          <UpsPayerFields value={upsPayerDraftValue} saved={upsPayerQuery.data} disabled={isSavingOrder || shippingSaveStatus === "saving"}
+                            onChange={payer => {
+                              if (!orderId || savingOrderRef.current || savingShippingRef.current) return;
+                              setUpsPayerEdit({ orderId, payer });
+                              setShippingSaveStatus("unsaved");
+                            }} />
                         ) : <p className="text-sm">UPS transportation payer · {upsPayerLabel(upsPayerQuery.data)}</p>)}
                         {upsPayerQuery.isPending && <p className="text-xs text-muted-foreground">Loading UPS payer…</p>}
                         {upsPayerQuery.isError && <div className="flex items-center gap-2 text-sm">
                           <p role="alert">{upsPayerQuery.error.message}</p>
                           <Button type="button" size="sm" variant="outline" onClick={() => void upsPayerQuery.refetch()}>Retry</Button>
+                        </div>}
                         </div>}
                       </div>}
 
@@ -3608,7 +3666,7 @@ export default function OrderDetail() {
                       {(currentFulfillmentMethod === "ship" || currentFulfillmentMethod === "deliver") && (
                         <div className="space-y-2 xl:col-span-full">
                           <label className="text-sm font-medium">
-                            {currentFulfillmentMethod === "deliver" ? "Delivery Fee" : upsPayerDraftValue.mode !== "company" ? "Separate handling charge" : "Shipping Price"}
+                            {currentFulfillmentMethod === "deliver" ? "Delivery Fee" : preferredCarrier === "UPS" && upsPayerDraftValue.mode !== "company" ? "Separate handling charge" : "Shipping Price"}
                           </label>
                           <div className="relative">
                             <span className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground">$</span>

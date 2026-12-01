@@ -598,6 +598,17 @@ describe("quote routing persistence and conversion contract", () => {
     expect(Number(createdOrder.lineItems[0].totalPrice)).toBe(21);
   });
 
+  test.each(["USPS", null])("quote conversion preserves explicit carrier preference %s", async carrier => {
+    const quote = await quotesRepo.createQuote(organizationId, {
+      ...buildPrepressOnlyQuoteInput(`Carrier conversion ${suffix} ${carrier ?? "unspecified"}`),
+      shippingMethod: "ship", carrier, shipToName: "Workflow Shipping Contact",
+    } as Parameters<typeof quotesRepo.createQuote>[1]);
+    const createdOrder = await ordersRepo.convertQuoteToOrder(organizationId, quote.id, userId, { productionIntakePolicy: "deferred" });
+    const [saved] = await db.select({ carrier: orders.carrier }).from(orders)
+      .where(and(eq(orders.id, createdOrder.id), eq(orders.organizationId, organizationId)));
+    expect(saved.carrier).toBe(carrier);
+  });
+
   test("quote to order conversion carries permanent billing and pickup snapshots", async () => {
     const quote = await quotesRepo.createQuote(organizationId, {
       ...buildPrepressOnlyQuoteInput(`Pickup snapshot ${suffix}`),

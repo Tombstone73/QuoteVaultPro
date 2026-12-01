@@ -118,17 +118,17 @@ async function fixture(originalQuantity = 10) {
   const [invoice] = await db.insert(invoices).values({ organizationId: org, orderId: order.id, customerId, invoiceNumber: nextTracking,
     createdByUserId: actor, status: 'paid', totalCents: 5000, total: '50.00', amountPaid: '50.00', balanceDue: '0.00' }).returning();
   const [payment] = await db.insert(payments).values({ organizationId: org, invoiceId: invoice.id, amount: '50.00', amountCents: 5000 }).returning();
-  const draft = await makeDraft(order.id, line.id, originalQuantity);
+  const draft = await makeDraft(order.id, line.id, originalQuantity, 'UPS');
   const bought = await purchase(draft.id);
   await fulfillment.markShipmentShipped(org, draft.id, actor);
   return { order, line, job, invoice, payment, shipmentId: draft.id, purchaseId: bought.attemptId, tracking: bought.labels[0].trackingNumber };
 }
 
-async function makeDraft(orderId: string, lineId: string, quantity: number) {
+async function makeDraft(orderId: string, lineId: string, quantity: number, carrier = 'Freight') {
   const created = await fulfillment.createShipment(org, { scope: 'SINGLE_ORDER', orderIds: [orderId], actorUserId: actor });
   const draft = (await fulfillment.getShipment(org, created!.id))!;
   const box = draft.packages[0] ?? await fulfillment.createShipmentPackage(org, draft.id, { ...measurements, actorUserId: actor });
-  await fulfillment.patchShipment(org, draft.id, { carrier: 'Freight', packages: [{ id: box.id, ...measurements }],
+  await fulfillment.patchShipment(org, draft.id, { carrier, packages: [{ id: box.id, ...measurements }],
     shipmentItems: [{ orderId, orderLineItemId: lineId, quantity, packageId: box.id }], actorUserId: actor });
   return draft;
 }
@@ -148,7 +148,7 @@ test('carrier-verified stock repacking restores the original deduction once and 
     shipToState: 'IN', shipToPostalCode: '46032', shipToCountry: 'US' }).returning();
   const [line] = await db.insert(orderLineItems).values({ orderId: order.id, productId: stockProduct.id, quantity: 10,
     description: 'Synthetic stakes', unitPrice: '5', totalPrice: '50' }).returning();
-  const draft = await makeDraft(order.id, line.id, 10);
+  const draft = await makeDraft(order.id, line.id, 10, 'UPS');
   const original = await purchase(draft.id);
   await fulfillment.markShipmentShipped(org, draft.id, actor);
   const onHand = async () => (await db.select().from(materials).where(eq(materials.id, material.id)))[0].stockQuantity;
@@ -158,7 +158,9 @@ test('carrier-verified stock repacking restores the original deduction once and 
   expect(restored.status).toBe(200);
   expect(await onHand()).toBe('10.000000');
   const replacementId = restored.body.data.replacementShipmentId;
-  expect((await savedShipment(replacementId))?.items).toEqual([expect.objectContaining({ orderLineItemId: line.id, quantity: 10 })]);
+  expect(await savedShipment(replacementId)).toMatchObject({
+    carrier: 'UPS', items: [expect.objectContaining({ orderLineItemId: line.id, quantity: 10 })],
+  });
   expect((await postReopen(draft.id)).body.data).toMatchObject({ replacementShipmentId: replacementId, replayed: true });
   await purchase(replacementId);
   await fulfillment.markShipmentShipped(org, replacementId, actor);

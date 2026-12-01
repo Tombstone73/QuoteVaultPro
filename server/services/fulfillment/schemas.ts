@@ -1,3 +1,4 @@
+import { shippingCarrierSchema } from '@shared/shippingCarrier';
 import { z } from 'zod';
 import { effectivePickupDateSchema } from '@shared/pickupEffectiveDate';
 import { shipmentShippingContextSchema } from '@shared/shippingDocuments';
@@ -59,7 +60,7 @@ export const patchShipmentSchema = z.object({
   expectedUpdatedAt: z.string().datetime({ offset: true }).optional(),
   clientRequestId: z.string().uuid().optional(),
   initializeAllocations: z.literal(true).optional(),
-  carrier: z.string().trim().max(100).optional().nullable(),
+  carrier: shippingCarrierSchema.optional(),
   serviceLevel: z.string().trim().optional().nullable(),
   trackingNumber: z.string().trim().max(255).optional().nullable(),
   shippingContext: shipmentShippingContextSchema.optional(),

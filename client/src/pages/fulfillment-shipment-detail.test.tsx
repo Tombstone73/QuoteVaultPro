@@ -841,6 +841,45 @@ test('Reopen for Shipping requires confirmation, retains a carrier error, and op
   } finally { act(() => root.unmount()); container.remove(); shipment.items = originalItems; shipment.packages = originalPackages; shipment.status = originalStatus; repackAvailability = undefined; }
 });
 
+test('a saved FedEx carrier opens manual tracking without launching UPS', async () => {
+  shipment.carrier = 'FedEx';
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  try {
+    await act(async () => root.render(<FulfillmentShipmentEditor />));
+    expect(container.querySelector<HTMLSelectElement>('section[aria-label="Shipment carrier"] select')?.value).toBe('FedEx');
+    expect(container.textContent).toContain('Carrier & Tracking');
+    expect(button(container, 'Get UPS Rates')).toBeUndefined();
+    expect(button(container, 'Buy UPS Label')).toBeUndefined();
+    expect(upsRateCall).not.toHaveBeenCalled();
+  } finally { act(() => root.unmount()); }
+});
+
+test('changing the shipment carrier hides UPS and clears the old quote while retaining packed items', async () => {
+  jest.useFakeTimers();
+  shipment.carrier = 'UPS';
+  Object.assign(shipment.packages[0], { weightLbs: '2', dimLengthIn: '10', dimWidthIn: '8', dimHeightIn: '4' });
+  upsRateCall.mockResolvedValueOnce({ rates: [quotedGround()], quoteId: 'prior-ups-quote',
+    environment: 'live', expiresAt: '2099-01-01T00:00:00Z' });
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  try {
+    await act(async () => root.render(<FulfillmentShipmentEditor />));
+    await selectGroundRate(container);
+    const selector = container.querySelector<HTMLSelectElement>('section[aria-label="Shipment carrier"] select')!;
+    act(() => Simulate.change(selector, { target: { value: 'USPS' } } as any));
+    expect(button(container, 'Buy UPS Label')).toBeUndefined();
+    await act(async () => { jest.advanceTimersByTime(500); await Promise.resolve(); });
+    expect(save).toHaveBeenCalledWith(expect.objectContaining({ carrier: 'USPS' }));
+    expect(shipment.items).toEqual(initialShipment.items);
+    expect(shipment.shippingContext).toEqual(initialShipment.shippingContext);
+    act(() => Simulate.change(selector, { target: { value: 'UPS' } } as any));
+    expect(button(container, 'Buy UPS Label').disabled).toBe(true);
+    expect(upsRateCall).toHaveBeenCalledTimes(1);
+    expect(upsPurchaseCall).not.toHaveBeenCalled();
+  } finally { act(() => root.unmount()); jest.useRealTimers(); }
+});
+
 test('package inputs are visible immediately and Get UPS Rates saves the current values first', async () => {
   const container = document.createElement('div'); const root = createRoot(container);
   try {

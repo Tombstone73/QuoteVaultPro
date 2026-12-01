@@ -468,16 +468,17 @@ test("creates shipping Orders with an optional encrypted UPS payer and safe idem
     const companyInput = { ...fixture("UPS standard"), shippingMethod: "ship" };
     const standard = await post(companyInput);
     expect(standard.status).toBe(200);
+    expect((await byLabel(companyInput.label))[0].carrier).toBeNull();
     const payerPath = (id: string) => `/api/orders/${id}/ups-payer`;
     expect((await request(app).get(payerPath(standard.body.id))).body.data).toEqual({ mode: "company" });
     const upsPayer = { mode: "third_party", accountNumber: "T1A2B3", country: "US", postalCode: "90210" };
-    const input = { ...companyInput, label: "UPS external", shippingCents: null, upsPayer };
+    const input = { ...companyInput, label: "UPS external", shippingCents: null, carrier: "ups", upsPayer };
     const key = randomUUID();
     const created = await keyed(input, key);
     expect(created.status).toBe(200);
     const replay = await keyed(input, key);
     expect(replay.body.id).toBe(created.body.id);
-    expect((await byLabel(input.label)).length).toBe(1);
+    expect((await byLabel(input.label)).map(order => order.carrier)).toEqual(["UPS"]);
     expect(JSON.stringify([created.body, replay.body])).not.toContain(upsPayer.accountNumber);
     const readback = await request(app).get(payerPath(created.body.id));
     expect(readback.body.data).toEqual({ mode: "third_party", accountLast4: "A2B3", country: "US", postalCode: "90210" });
@@ -491,4 +492,12 @@ test("creates shipping Orders with an optional encrypted UPS payer and safe idem
     if (previousKey === undefined) delete process.env.AI_SETTINGS_ENCRYPTION_KEY;
     else process.env.AI_SETTINGS_ENCRYPTION_KEY = previousKey;
   }
+});
+
+test.each(["FedEx", "USPS", "Regional Freight"])("creates a shipping Order with carrier %s without requiring an account", async carrier => {
+  const input = { ...fixture(`Direct carrier ${carrier}`), shippingMethod: "ship", carrier, poNumber: "QA-Carrier" };
+  const created = await post(input);
+  expect(created.status).toBe(200);
+  const read = await request(app).get(`/api/orders/${created.body.id}`);
+  expect(read.body).toMatchObject({ id: created.body.id, carrier, poNumber: "QA-Carrier" });
 });
