@@ -40,7 +40,10 @@ function storage() {
   return { conversation, repo, tasks };
 }
 
-test("displayed order references survive follow-ups and bind a new customer's production request to review only", async () => {
+test.each([
+  { name: "five turns retain the displayed order through summary, audit and attention; a new customer replaces it", intakeCase: false },
+  { name: "two turns bind T3 Signs' displayed order 20704 to a production review without GO", intakeCase: true },
+])("$name", async ({ intakeCase }) => {
   process.env.DATABASE_URL ??= "postgresql://unused:unused@127.0.0.1:1/unused_test";
   const { AssistantService } = await import("../services/assistant/assistantService");
   const { createAssistantCustomerResolutionTool } = await import("../services/assistant/analyticsReportingTools");
@@ -98,7 +101,8 @@ test("displayed order references survive follow-ups and bind a new customer's pr
     throw new Error(`Unexpected tool ${input.toolName}`);
   });
   const resolver = { resolveProvider: async () => ({ enabled: true, provider: "openai", endpoint: "https://api.openai.com/v1/chat/completions", model: "gpt-4o-mini", apiKey: "synthetic" }) };
-  const sequence = [...prompts, "Show me Quartz Studio's active orders.", prompts[4], "Show me T3 Signs' active orders.", "Put order 20704 into production."];
+  const sequence = intakeCase ? ["Show me T3 Signs' active orders.", "Put order 20704 into production."] : [...prompts, "Show me Quartz Studio's active orders.", prompts[4]];
+  const scenarioCustomers = intakeCase ? [customers[2]] : customers.slice(0, 2);
   let turn = 0;
   let scriptError: unknown;
   const wire = jest.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
@@ -112,8 +116,8 @@ test("displayed order references survive follow-ups and bind a new customer's pr
       const call = (name: string, args: object, index = 0) => ({ id: `c-${turn}-${observed.length}-${index}`, type: "function", function: { name: tools.find((t: any) => t.function.description.startsWith(`${name}:`)).function.name, arguments: JSON.stringify(args) } });
       let calls: ReturnType<typeof call>[] = [];
       let content: string | null = null;
-      const customer = customers[turn < 5 ? 0 : turn < 7 ? 1 : 2];
-      if (turn === 0 || turn === 5 || turn === 7) {
+      const customer = scenarioCustomers[turn < 5 ? 0 : 1];
+      if (turn === 0 || turn === 5) {
         if (!observed.length) calls = [call("analytics.resolve_customer", { query: customer.companyName })];
         else if (observed.length === 1) calls = [call("orders.search", { customerId: observed[0].customer.id, state: "open" })];
         else {
@@ -125,12 +129,13 @@ test("displayed order references survive follow-ups and bind a new customer's pr
         const records = current.activeTask.displayedOrderGroup?.records;
         const expected = rows.filter(r => r.customer === customer).reverse();
         expect(records).toEqual(expected.map(r => expect.objectContaining({ orderId: r.id, orderNumber: r.orderNumber })));
-        if (turn === 8) {
+        if (intakeCase) {
           expect(current.activeTask.displayedOrderGroup.source).toBe("orders.search");
           const ref = records.find((r: any) => r.orderNumber === "20704");
           if (!observed.length) calls = [call("orders.get_summary", { orderId: ref.orderId }), call("application.operations", { operation: intake }, 1)];
           else if (observed.length === 2) {
-            expect(observed[0]).toMatchObject({ order: { recordId: ref.orderId }, operational: { coverage: { lineItems: "complete" } } });
+            expect(observed[0]).toMatchObject({ canonicalOrderNumber: "20704", order: { recordId: ref.orderId },
+              operational: { coverage: { lineItems: "complete" }, lineItems: [{ lineItemId: targetLine.id, sequence: 1 }] } });
             expect(observed[1]).toMatchObject({ name: intake, confirmation: "GO after review" });
             // The server must supply the IDs from verified evidence. The model supplies neither.
             calls = [call("application.prepare_change", { operation: observed[1].name, arguments: {} })];
@@ -172,23 +177,23 @@ test("displayed order references survive follow-ups and bind a new customer's pr
           return { ...native, execute: input => execute(input, native) };
         }, resolver as any);
       const start = performance.now(), wires = wire.mock.calls.length, reads = execute.mock.calls.length;
-      const result = await service.createTurn(scope, conversation.id, { ...actor, permissions: [...actor.permissions, "assistant.production.intake_line_items"] }, { message: sequence[turn], context, attachmentIds: [] });
+      const result = await service.createTurn(scope, conversation.id, intakeCase ? { ...actor, permissions: [...actor.permissions, "assistant.production.intake_line_items"] } : actor, { message: sequence[turn], context, attachmentIds: [] });
       if (scriptError) throw scriptError;
       const calls = execute.mock.calls.slice(reads).map(([input]) => [input.toolName, input.arguments]);
       metrics.push({ turn: turn + 1, ms: +(performance.now() - start).toFixed(1), providerCalls: wire.mock.calls.length - wires, toolCalls: calls.length });
       expect(result.status).toBe("responded");
-      if (turn !== 8) expect(result.assistantMessage.structuredCards).not.toEqual(expect.arrayContaining([expect.objectContaining({ kind: "action_proposal" })]));
-      const [second, first] = rows.filter(r => r.customer === customers[turn < 5 ? 0 : turn < 7 ? 1 : 2]);
+      if (!intakeCase || turn === 0) expect(result.assistantMessage.structuredCards).not.toEqual(expect.arrayContaining([expect.objectContaining({ kind: "action_proposal" })]));
+      const [second, first] = rows.filter(r => r.customer === scenarioCustomers[turn < 5 ? 0 : 1]);
       const answer = result.assistantMessage.content;
-      if (turn === 0 || turn === 5 || turn === 7) {
+      if (turn === 0 || turn === 5) {
         expect(calls.map(([name]) => name)).toEqual(["analytics.resolve_customer", "orders.search"]);
         expect(answer).toBe(`Design: 1; Waiting proof: 1\n- ${first.orderNumber}: Design\n- ${second.orderNumber}: Waiting proof`);
-      } else if (turn === 8) {
+      } else if (intakeCase) {
         expect(calls).toEqual([["orders.get_summary", { orderId: target.id }], ["application.operations", { operation: intake }], ["application.prepare_change", { operation: intake, arguments: {} }]]);
         expect(prepare).toHaveBeenCalledTimes(1);
         expect(prepare).toHaveBeenCalledWith({ ...scope, conversationId: conversation.id, orderId: target.id, lineItemIds: [targetLine.id], reviewOnly: false });
         expect(answer).toBe(summary);
-        expect(result.assistantMessage.structuredCards?.filter(card => card.kind === "action_proposal")).toEqual([expect.objectContaining({ summary,
+        expect(result.assistantMessage.structuredCards?.filter(card => card && typeof card === "object" && "kind" in card && card.kind === "action_proposal")).toEqual([expect.objectContaining({ summary,
           sourceLinks: [{ label: "Open order", href: `/orders/${target.id}` }], plan: { action: intake, productionIntakeSessionId: sessionId, proposalFingerprint: fingerprint } })]);
       } else {
         const selected = turn === 4 || turn === 6 ? [second] : [first, second];
@@ -205,12 +210,12 @@ test("displayed order references survive follow-ups and bind a new customer's pr
       }
       if (turn >= 5) expect(answer).not.toMatch(/P0(?:15|40)|Brainstorm/);
     }
-    expect(conversation.messages).toHaveLength(18);
+    expect(conversation.messages).toHaveLength(sequence.length * 2);
     expect(confirmed).not.toHaveBeenCalled();
-    expect(resolveCustomer.mock.calls).toEqual(customers.map(c => [scope.organizationId, c.companyName]));
-    expect(getAllOrdersPaginated.mock.calls).toEqual(customers.map(c => [scope.organizationId, expect.objectContaining({ customerId: c.id, state: "open" })]));
+    expect(resolveCustomer.mock.calls).toEqual(scenarioCustomers.map(c => [scope.organizationId, c.companyName]));
+    expect(getAllOrdersPaginated.mock.calls).toEqual(scenarioCustomers.map(c => [scope.organizationId, expect.objectContaining({ customerId: c.id, state: "open" })]));
     const detailLookups = getOrder.mock.calls.map(([org, { orderId }]) => [org, orderId]);
-    expect(detailLookups).toHaveLength(7);
+    expect(detailLookups).toHaveLength(intakeCase ? 1 : 6);
     for (const read of [getOrderLineItems, getOrderProduction, getOrderInvoices]) expect(read.mock.calls).toEqual(detailLookups);
     console.log("Synthetic createTurn observations (scripted HTTP transport, in-memory storage; NOT live model or database latency):", metrics);
   } finally { wire.mockRestore(); traces.mockRestore(); prepare.mockRestore(); confirmed.mockRestore(); }
