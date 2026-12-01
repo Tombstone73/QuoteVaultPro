@@ -1,3 +1,6 @@
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { UpsPayerFields, upsPayerDraft, upsPayerLabel } from "@/components/orders/UpsPayerFields";
+import { upsTransportationPayerInputSchema, type UpsPayerEvidence, type UpsPayerView, type UpsTransportationPayerInput } from "@shared/upsTransportationPayer";
 import { UpsPurchaseRecovery } from "@/components/fulfillment/UpsPurchaseRecovery";
 import { FulfillmentProductionOverride } from "@/components/fulfillment/FulfillmentProductionOverride";
 import { Button } from "@/components/ui/button";
@@ -82,7 +85,7 @@ type UpsCustomerCharge = { orderId: string; orderNumber: string | null; shipping
   billingStatus: 'pending' | 'invoiced' | 'no_charge' | 'review';
   billedInvoice: { id: string; displayNumber: string | null; invoiceNumber: number } | null };
 type UpsLabelHistory = Omit<HistoricalUpsPurchase, 'labels'> & { packageIds?: string[] | null; environment: 'unknown' | 'test' | 'live'; serviceName: string; estimateCents: number;
-  estimateCurrency: string; carrierCostCents: number | null; carrierCurrency: string | null;
+  estimateCurrency: string; carrierCostCents: number | null; carrierCurrency: string | null; transportationPayer?: UpsPayerEvidence;
   providerShipmentId: string | null; purchasedAt: string | null; errorCode: string | null;
   voidProviderCode: string | null;
   canRecoverRecordedPurchase?: boolean; savedPurchaseResponseAvailable?: boolean;
@@ -300,6 +303,13 @@ function ShipmentEditor({
   const repackInFlight = useRef(false);
   const [shippingContext, setShippingContext] = useState<ShipmentShippingContext | null>(null);
   const [upsPackageTypes, setUpsPackageTypes] = useState<Record<string, '02' | '21'>>({});
+  const [payerEdit, setPayerEdit] = useState<{ shipmentId: string; draft: UpsTransportationPayerInput | "choose" } | null>(null);
+  const payerDraft = payerEdit?.shipmentId === shipmentId ? payerEdit?.draft ?? null : null;
+  const setPayerDraft = (draft: UpsTransportationPayerInput | "choose" | null) =>
+    setPayerEdit(draft && shipmentId ? { shipmentId, draft } : null);
+  const [payerSaving, setPayerSaving] = useState(false);
+  const payerSaveInFlight = useRef(false);
+  const [payerError, setPayerError] = useState<string | null>(null);
   const [upsRates, setUpsRates] = useState<UpsRateView[] | null>(null);
   const [upsQuoteId, setUpsQuoteId] = useState<string | null>(null);
   const [upsQuoteExpiresAt, setUpsQuoteExpiresAt] = useState<string | null>(null);
@@ -384,6 +394,19 @@ function ShipmentEditor({
   const createPackage = useCreateShipmentPackageMutation(shipmentId || "");
 
   const shipment = shipmentQuery.data;
+  const queryClient = useQueryClient();
+  const upsPayerPath = `/api/fulfillment/shipments/${shipmentId}/ups-payer`;
+  const upsPayerQueryKey = ["shipment-ups-payer", shipmentId];
+  const upsPayerQuery = useQuery({
+    queryKey: upsPayerQueryKey,
+    queryFn: ({ signal }) => apiCall<UpsPayerView>(upsPayerPath, { signal }),
+    enabled: !!shipmentId && shipment?.status === 'DRAFT',
+  });
+  const upsPayer = upsPayerQuery.data;
+  const pinnedPayer = upsLabelHistory.find(row => row.status === 'PURCHASED')?.transportationPayer;
+  const visiblePayer = shipment?.status === 'DRAFT' ? upsPayer : pinnedPayer;
+  const externalPayer = visiblePayer?.mode === 'third_party' || visiblePayer?.mode === 'receiver';
+  const payerBlocksUps = !upsPayer || upsPayer.mode === 'conflict' || upsPayerQuery.isError || payerDraft !== null || payerSaving;
   useWorkspaceTitle(embedded ? undefined : shipment
     ? shipment.shipmentReference || shipmentTitle(shipment.scope, null, shipment.orders.map(order => order.orderNumber))
     : shipmentQuery.isLoading ? "Loading Shipment" : "Shipment unavailable");
@@ -400,13 +423,13 @@ function ShipmentEditor({
   const hasManualTracking = Boolean(shipment?.packages.some(pkg => pkg.manualTrackingNumber));
   const editableCustomerCharge = !isReplacement && singleCustomerCharge &&
     ['pending', 'no_charge'].includes(singleCustomerCharge.billingStatus) ? singleCustomerCharge : null;
-  const eligibleRateChargeCents = shipment?.status === 'DRAFT' && upsEnvironment === 'live' && !hasManualTracking &&
+  const eligibleRateChargeCents = upsPayer?.mode === 'company' && shipment?.status === 'DRAFT' && upsEnvironment === 'live' && !hasManualTracking &&
     editableCustomerCharge && selectedUpsRate && upsQuoteId && !upsRatesStale
     ? upsCustomerChargeCents(selectedUpsRate, customerShippingHandlingFeeCents) : null;
   const selectedRateChargeCents = editableCustomerCharge?.shippingChargeDecision === 'unset' ? eligibleRateChargeCents : null;
   const savedChargeCents = singleCustomerCharge && singleCustomerCharge.shippingChargeDecision !== 'unset'
     ? singleCustomerCharge.shippingCents : null;
-  const shownChargeCents = selectedRateChargeCents ?? savedChargeCents;
+  const shownChargeCents = selectedRateChargeCents ?? savedChargeCents ?? (externalPayer ? 0 : null);
   const chargeInput = customerChargeInput ?? (shownChargeCents !== null ? (shownChargeCents / 100).toFixed(2) : '');
   const chargeCents = parseCustomerShippingChargeCents(chargeInput.trim());
   const editedCharge = Boolean(editableCustomerCharge && customerChargeInput !== null &&
@@ -828,7 +851,7 @@ function ShipmentEditor({
     }
   }, [draftKey]);
   const documentActionsDisabled = trackingDirty || trackingBusy || !!hasUnsavedChanges || validationErrors.size > 0 || draftSaveState === 'saving' || draftSaveState === 'failed' || loadingOrders || updateShipment.isPending;
-  const upsRateKey = JSON.stringify({ shipmentId: shipment?.id,
+  const upsRateKey = JSON.stringify({ shipmentId: shipment?.id, payer: upsPayer,
     destination: addressKey(shippingContext?.destination),
     sender: shippingContext?.blindShipping ? addressKey(shippingContext.blindSender) : null,
     packages: shipment?.packages.map((pkg, index) => [pkg.id, pkg.manualTrackingNumber ?? null, upsPackageTypes[pkg.id] ?? pkg.upsPackagingType,
@@ -844,7 +867,7 @@ function ShipmentEditor({
   }, [upsRateKey]);
 
   const requestUpsRates = async (): Promise<UpsQuoteResponse | null> => {
-    if (!shipment || shipment.status !== 'DRAFT' || upsRequestInFlight.current || trackingDirty || trackingBusy) return null;
+    if (!shipment || shipment.status !== 'DRAFT' || payerBlocksUps || upsRequestInFlight.current || trackingDirty || trackingBusy) return null;
     upsRequestInFlight.current = true;
     setUpsRatesLoading(true);
     setUpsRateError(null);
@@ -912,6 +935,11 @@ function ShipmentEditor({
   const purchaseBlockers: UpsPurchaseBlocker[] = [];
   if (upsActionPending) purchaseBlockers.push({ key: 'purchase-running', text: 'A carrier action is in progress. Wait for it to finish.' });
   if (dispatchPending || markShipped.isPending) purchaseBlockers.push({ key: 'dispatch-running', text: 'Shipment dispatch is in progress.' });
+  if (payerBlocksUps) purchaseBlockers.push({
+    key: 'ups-payer',
+    text: upsPayerQuery.isError ? upsPayerQuery.error.message : payerDraft && payerDraft !== 'choose' ? 'Save or cancel the UPS payer change.'
+      : upsPayer?.mode === 'conflict' ? 'Choose a UPS payer for the linked Orders before getting rates.' : 'Checking the saved UPS payer.',
+  });
   if (upsChargePending) purchaseBlockers.push({ key: 'charge-saving', text: 'The customer shipping charge is saving.' });
   if (!upsStateLoaded) purchaseBlockers.push({
     key: 'ups-state',
@@ -981,7 +1009,7 @@ function ShipmentEditor({
       text: 'Enter a valid USD customer shipping charge.',
       action: { label: 'Review customer shipping charge', run: () => customerChargeField.current?.focus() },
     });
-    if (!isReplacement && !useAutomaticCharge && !editedCharge) for (const order of upsCustomerCharges) if (order.shippingChargeDecision === 'unset') {
+    if (upsPayer?.mode === "company" && !isReplacement && !useAutomaticCharge && !editedCharge) for (const order of upsCustomerCharges) if (order.shippingChargeDecision === 'unset') {
       if (editableCustomerCharge && (!selectedUpsRate || upsRatesStale || !upsQuoteId)) continue;
       purchaseBlockers.push({ key: `charge-${order.orderId}`,
         text: `Customer shipping charge has not been set for Order #${order.orderNumber ?? shipment?.orders.find(link => link.orderId === order.orderId)?.orderNumber ?? order.orderId}. Select an eligible live USD rate, enter the customer amount, or confirm free shipping.`,
@@ -997,6 +1025,39 @@ function ShipmentEditor({
       text: upsRateError || (upsRatesStale ? 'Previous UPS rates are for different shipping details. Get fresh rates before buying.' : 'Get UPS rates before buying a label.') });
     else if (!selectedUpsRate) purchaseBlockers.push({ key: 'rate-selection', text: 'Select a UPS service from the available rates.' });
   }
+
+  const saveUpsPayer = async () => {
+    if (!shipmentId || !payerDraft || payerDraft === "choose" || upsDraftLocked || payerSaveInFlight.current || upsPurchaseInFlight.current) return;
+    const parsed = upsTransportationPayerInputSchema.safeParse(payerDraft);
+    if (!parsed.success || (payerDraft.mode !== 'company' && !payerDraft.accountNumber && !externalPayer)) {
+      setPayerError('Enter the six-character account number and its registered postal code and country.');
+      return;
+    }
+    payerSaveInFlight.current = true;
+    setPayerSaving(true);
+    setPayerError(null);
+    try {
+      if (!await flushDraft()) throw new Error('Save the current shipment draft before changing the UPS payer.');
+      if (!mounted.current || latestDraft.current.shipment?.id !== shipmentId) return;
+      const next = await apiCall<UpsPayerView>(upsPayerPath, { method: 'PATCH', body: JSON.stringify(parsed.data) });
+      queryClient.setQueryData(upsPayerQueryKey, next);
+      if (!mounted.current || latestDraft.current.shipment?.id !== shipmentId) return;
+      // Different accounts can share the same visible last four characters.
+      upsRateEpoch.current += 1;
+      setUpsRates(null); setUpsQuoteId(null); setUpsQuoteExpiresAt(null); setSelectedUpsOptionId(null);
+      setUpsRatesStale(false); setUpsRateError(null); setCustomerChargeInput(null);
+      const refreshed = await shipmentQuery.refetch();
+      if (mounted.current && latestDraft.current.shipment?.id === shipmentId) {
+        if (refreshed.data && !refreshed.isError) savedShipmentRevision.current = new Date(refreshed.data.updatedAt).toISOString();
+        setPayerDraft(null);
+      }
+    } catch (error) {
+      setPayerError(toFulfillmentError(error).message);
+    } finally {
+      payerSaveInFlight.current = false;
+      setPayerSaving(false);
+    }
+  };
 
   const buySelectedUpsLabel = async () => {
     if (!shipmentId || !upsQuoteId || !selectedUpsOptionId || purchaseBlockers.length || upsPurchaseInFlight.current || billingInFlight.current) return;
@@ -1052,7 +1113,7 @@ function ShipmentEditor({
       if (!mounted.current || latestDraft.current.shipment?.id !== shipmentId) return;
       setUpsActionPending(true); setUpsActionError(null); setUpsActionMessage(null);
       try {
-        const purchased = await apiCall<{ environment: 'test' | 'live'; carrierCostCents: number;
+        const purchased = await apiCall<{ environment: 'test' | 'live'; carrierCostCents: number; transportationPayer?: UpsPayerEvidence;
           carrierCurrency: string; mappingRequired: boolean; labels: Array<{ trackingNumber: string }> }>(
           `/api/fulfillment/shipments/${shipmentId}/ups-labels/purchase`,
           { method: 'POST', body: JSON.stringify({ quoteId: purchaseQuoteId, optionId: purchaseOptionId, customerCharge }) });
@@ -1060,11 +1121,14 @@ function ShipmentEditor({
         acceptCarrierReadback(refreshed.data);
         await reloadUpsState(shipmentId);
         setCustomerChargeInput(null);
+        const paidByCustomer = purchased.transportationPayer && purchased.transportationPayer.mode !== 'company';
+        const billing = paidByCustomer ? 'UPS transportation billed to the customer account'
+          : `${purchased.carrierCurrency} ${(purchased.carrierCostCents / 100).toFixed(2)} carrier cost`;
         setUpsActionMessage(purchased.mappingRequired
-          ? `UPS recorded ${purchased.labels.length} package labels and ${purchased.carrierCurrency} ${(purchased.carrierCostCents / 100).toFixed(2)} carrier cost. Match each label to its physical box before printing or dispatch. Do not buy again.`
+          ? `UPS recorded ${purchased.labels.length} package labels. ${billing}. Match each label to its physical box before printing or dispatch. Do not buy again.`
           : purchased.environment === 'test'
-          ? `Test label created. This sample label and tracking cannot be used for shipping. UPS sandbox amount: ${purchased.carrierCurrency} ${(purchased.carrierCostCents / 100).toFixed(2)}.`
-          : `UPS live label purchased. Actual UPS carrier cost: ${purchased.carrierCurrency} ${(purchased.carrierCostCents / 100).toFixed(2)}. Shipment remains DRAFT until marked shipped.`);
+          ? `Test label created. This sample label and tracking cannot be used for shipping. ${paidByCustomer ? "Customer account billing was simulated." : `UPS sandbox amount: ${purchased.carrierCurrency} ${(purchased.carrierCostCents / 100).toFixed(2)}.`}`
+          : `UPS live label purchased. ${billing}. Shipment remains DRAFT until marked shipped.`);
       } catch (error) {
         const failure = toFulfillmentError(error);
         if (failure.code === 'UPS_RATE_STALE' || failure.code === 'UPS_PURCHASE_REJECTED' || failure.code === 'UPS_CUSTOMER_CHARGE_STALE') {
@@ -1528,16 +1592,16 @@ function ShipmentEditor({
           : savedChargeDecision === 'manual' ? 'Manual' : null;
   const customerChargeControls = editableCustomerCharge && <div className="flex flex-wrap items-end gap-2">
     <label className="space-y-1 text-xs font-medium">
-      Customer charge (USD)
-      <input ref={customerChargeField} aria-label="Customer charge (USD)" type="text" inputMode="decimal"
+      {externalPayer ? "Separate handling charge (USD)" : "Customer charge (USD)"}
+      <input ref={customerChargeField} aria-label={externalPayer ? "Separate handling charge (USD)" : "Customer charge (USD)"} type="text" inputMode="decimal"
         className="block h-9 w-32 rounded-md border border-input bg-background px-2 text-sm"
         value={chargeInput} disabled={upsChargePending || upsActionPending} onChange={event => setCustomerChargeInput(event.target.value)} />
     </label>
     {!useAutomaticCharge && <Button type="button" variant="outline" size="sm"
-      disabled={upsChargePending || upsActionPending || chargeCents === null}
+      disabled={upsChargePending || upsActionPending || chargeCents === null || (externalPayer && !editedCharge)}
       onClick={() => chargeCents !== null && void saveCustomerShippingCharge({
         intent: 'bill_manual', shippingCents: chargeCents, expectedOrderUpdatedAt: new Date(editableCustomerCharge.updatedAt).toISOString(),
-      })}>{upsChargePending ? 'Saving…' : chargeCents === 0 ? 'Confirm Free Shipping' : 'Bill Customer Shipping'}</Button>}
+      })}>{upsChargePending ? 'Saving…' : externalPayer ? 'Save Handling Charge' : chargeCents === 0 ? 'Confirm Free Shipping' : 'Bill Customer Shipping'}</Button>}
     {editedCharge && selectedRateChargeCents !== null && <Button type="button" variant="outline" size="sm"
       disabled={upsChargePending || upsActionPending} onClick={() => setCustomerChargeInput(null)}>Use selected rate</Button>}
     {selectedRateChargeCents === null && eligibleRateChargeCents !== null && selectedUpsRate && upsQuoteId && <Button type="button" variant="outline" size="sm"
@@ -2027,8 +2091,32 @@ function ShipmentEditor({
                 </label>
                 {!form.shipDate && <p className="mt-1 text-xs text-muted-foreground">Set a planned Ship Date to ask UPS for delivery estimates.</p>}
               </div>
+              <div className="space-y-2 rounded-md border border-border p-3 text-sm">
+                <p className="font-medium">UPS transportation payer</p>
+                {upsPayer && <p>{upsPayerLabel(upsPayer)}</p>}
+                {upsPayerQuery.isPending && <p className="text-muted-foreground">Loading UPS payer…</p>}
+                {upsPayerQuery.isError && <div className="flex flex-wrap items-center gap-2">
+                  <p role="alert">{upsPayerQuery.error.message}</p>
+                  <Button type="button" size="sm" variant="outline" onClick={() => void upsPayerQuery.refetch()}>Retry</Button>
+                </div>}
+                {externalPayer && <p className="text-xs text-muted-foreground">UPS bills transportation to this account. PrintersHero can bill a separate handling charge.</p>}
+                {payerDraft ? <>
+                  <UpsPayerFields value={payerDraft === "choose" ? null : payerDraft} saved={upsPayer} onChange={setPayerDraft} disabled={payerSaving || upsDraftLocked} />
+                  <div className="flex flex-wrap gap-2">
+                    <Button type="button" size="sm" onClick={() => void saveUpsPayer()} disabled={payerDraft === "choose" || payerSaving || upsDraftLocked}>Save UPS payer</Button>
+                    <Button type="button" size="sm" variant="outline" disabled={payerSaving}
+                      onClick={() => { setPayerDraft(null); setPayerError(null); }}>Cancel</Button>
+                  </div>
+                </> : upsPayer && !upsDraftLocked && upsStateLoaded && !upsPayerQuery.isError && (
+                  <Button type="button" size="sm" variant="outline" disabled={upsRatesLoading || upsChargePending || dispatchPending || upsPurchaseInFlight.current}
+                    onClick={() => { setPayerError(null); setPayerDraft(upsPayer.mode === "conflict" ? "choose" : upsPayerDraft(upsPayer)); }}>
+                    {upsPayer.mode === 'conflict' ? "Choose UPS payer" : "Change UPS payer"}
+                  </Button>
+                )}
+                {payerError && <p role="alert" className="text-destructive">{payerError}</p>}
+              </div>
               <Button type="button" size="sm" variant={selectedUpsRate && upsQuoteId && !upsRatesStale ? 'secondary' : 'default'}
-                aria-busy={upsRatesLoading} disabled={upsDraftLocked || !upsPackages.length || upsRatesLoading || trackingDirty || trackingBusy || addingPackage || initializingAllocations}
+                aria-busy={upsRatesLoading} disabled={payerBlocksUps || upsDraftLocked || !upsPackages.length || upsRatesLoading || trackingDirty || trackingBusy || addingPackage || initializingAllocations}
                 onClick={() => void requestUpsRates()}>{upsRatesLoading ? 'Getting UPS rates…' : 'Get UPS Rates'}</Button>
               {upsRateError && upsQuoteId && !upsRatesStale && <p role="alert" className="text-sm text-destructive">{upsRateError}</p>}
               {!upsDraftLocked && !upsRatesStale && upsQuoteId && <p role="status" className="text-xs text-muted-foreground">{quoteExpired
@@ -2052,7 +2140,7 @@ function ShipmentEditor({
                 <span><strong>UPS TEST MODE.</strong> Label purchases here are simulated. Test labels and tracking cannot be used for real shipping.</span>
               </p>}
               <div className="space-y-2 rounded border p-3 text-sm">
-                {selectedUpsRate && upsQuoteId && <p>Selected service: <strong>{selectedUpsRate.serviceName}</strong> · Estimated UPS carrier cost: <strong>{selectedUpsRate.currency} {selectedUpsRate.total}</strong>{selectedUpsRate.estimatedArrival && <> · Arrival {selectedUpsRate.estimatedArrival}</>}</p>}
+                {selectedUpsRate && upsQuoteId && <p>Selected service: <strong>{selectedUpsRate.serviceName}</strong> · {externalPayer ? 'UPS transportation estimate for customer account' : 'Estimated UPS carrier cost'}: <strong>{selectedUpsRate.currency} {selectedUpsRate.total}</strong>{selectedUpsRate.estimatedArrival && <> · Arrival {selectedUpsRate.estimatedArrival}</>}</p>}
                 {singleCustomerCharge && selectedUpsRate && upsQuoteId && displayedCustomerCharge !== null && <p>
                   Customer charge: <strong>${(displayedCustomerCharge / 100).toFixed(2)}</strong>{customerChargeMode && <> ({customerChargeMode})</>}
                   {useAutomaticCharge && customerShippingHandlingFeeCents > 0 &&
@@ -2081,7 +2169,7 @@ function ShipmentEditor({
                 const automaticPreview = useAutomaticCharge && row === editableCustomerCharge;
                 const editedPreview = editedChargeReady && row === editableCustomerCharge;
                 const displayCents = automaticPreview ? selectedRateChargeCents : editedPreview ? chargeCents
-                  : row.shippingChargeDecision === 'unset' ? null : row.shippingCents;
+                  : row.shippingChargeDecision === 'unset' ? (externalPayer ? 0 : null) : row.shippingCents;
                 return (
                   <div key={row.orderId} className="space-y-1 text-sm">
                     {automaticPreview && selectedUpsRate && <p>{selectedUpsRate.serviceName} · Estimated carrier cost: {selectedUpsRate.currency} {selectedUpsRate.total}</p>}
@@ -2090,8 +2178,9 @@ function ShipmentEditor({
                     {editedPreview && <p className="text-xs text-muted-foreground">{isDraft ? 'Manual amount. Buying the label saves this amount.' : 'Manual amount. Save it to update the customer shipping charge.'}</p>}
                     {!automaticPreview && !editedPreview && row.shippingChargeDecision === 'ups_rate' &&
                       <p className="text-xs text-muted-foreground">Saved from a UPS rate.</p>}
-                    <p>Billing status: {row.billingStatus === 'invoiced' ? 'Invoiced' : row.billingStatus === 'no_charge'
-                      ? 'Free shipping' : row.billingStatus === 'review' ? 'Review in Invoices' : 'Not yet invoiced'}</p>
+                    <p>Billing status: {row.billingStatus === 'invoiced' ? 'Invoiced' : row.billingStatus === 'review'
+                      ? 'Review in Invoices' : externalPayer && displayCents === 0 ? 'Transportation billed by UPS'
+                        : row.billingStatus === 'no_charge' ? 'Free shipping' : 'Not yet invoiced'}</p>
                     {row.billedInvoice && <Button type="button" variant="outline" size="sm"
                       onClick={() => navigate(ROUTES.invoices.detail(row.billedInvoice!.id))}>
                       Open Invoice {row.billedInvoice.displayNumber ?? row.billedInvoice.invoiceNumber}
@@ -2116,7 +2205,10 @@ function ShipmentEditor({
                 {(purchase.environment !== 'live' || purchase.labels.some(label => label.trackingNumber.toUpperCase() === '1ZXXXXXXXXXXXXXXXX')) &&
                   <p role="alert" className="text-xs font-semibold text-amber-700">This label is not verified for real shipping. Do not dispatch or print it as a shipping label. Historical environment is unverified unless explicitly recorded.</p>}
                 <p>Original UPS estimate: {purchase.estimateCurrency} {(purchase.estimateCents / 100).toFixed(2)} · Recorded UPS carrier cost: {purchase.carrierCostCents == null ? 'Not confirmed' : `${purchase.carrierCurrency} ${(purchase.carrierCostCents / 100).toFixed(2)}`}</p>
-                {purchase.carrierCostCents != null && <p className="text-xs text-muted-foreground">
+                                {purchase.transportationPayer && purchase.transportationPayer.mode !== 'company' && <p>
+                  UPS transportation payer · {upsPayerLabel(purchase.transportationPayer)}
+                </p>}
+                {purchase.carrierCostCents != null && (!purchase.transportationPayer || purchase.transportationPayer.mode === 'company') && <p className="text-xs text-muted-foreground">
                   {purchase.carrierCurrency === purchase.estimateCurrency
                     ? `Difference from estimate: ${purchase.carrierCurrency} ${((purchase.carrierCostCents - purchase.estimateCents) / 100).toFixed(2)}.`
                     : 'Estimate and purchased cost use different currencies; conversion is needed to compare them.'}

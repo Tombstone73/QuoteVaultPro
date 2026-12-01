@@ -1,3 +1,5 @@
+import { UpsPayerFields, upsPayerDraft, upsPayerLabel } from '@/components/orders/UpsPayerFields';
+import { upsTransportationPayerInputSchema, type UpsPayerView, type UpsTransportationPayerInput } from '@shared/upsTransportationPayer';
 import { editorSemanticEqual } from '@/lib/editorSemanticState';
 import { useWorkspaceTitle } from "@/features/workspaces/WorkspaceTitle";
 import { workspaceNumberTitle } from "@/features/workspaces/workspaceTitles";
@@ -337,6 +339,8 @@ export default function OrderDetail() {
   const [shippingSaveStatus, setShippingSaveStatus] = useState<"idle" | "unsaved" | "saving" | "saved" | "failed">("idle");
   useEffect(() => { setShippingSaveStatus("idle"); }, [orderId]);
   const [pendingOrderPatch, setPendingOrderPatch] = useState<Record<string, any>>({});
+  const [upsPayerEdit, setUpsPayerEdit] = useState<{ orderId: string; payer: UpsTransportationPayerInput } | null>(null);
+  const pendingUpsPayer = upsPayerEdit?.orderId === orderId ? upsPayerEdit?.payer : undefined;
   const [orderDiscountMode, setOrderDiscountMode] = useState<"amount" | "percent">("amount");
   const [orderDiscountPercent, setOrderDiscountPercent] = useState(0);
   useEffect(() => {
@@ -640,6 +644,17 @@ export default function OrderDetail() {
     },
   });
   const cancellationEligibilityQuery = useOrderCancellationEligibility(orderId);
+  const upsPayerQuery = useQuery({
+    queryKey: ["/api/orders", orderId, "ups-payer"],
+    enabled: !!orderId && (isFulfillmentExpanded || isEditingFulfillment) && order?.shippingMethod !== "pickup",
+    queryFn: async ({ signal }) => {
+      const response = await apiFetch(`/api/orders/${encodeURIComponent(orderId!)}/ups-payer`, { signal });
+      const body = await response.json() as { data?: UpsPayerView; message?: string };
+      if (!response.ok || !body.data) throw new Error(body.message || "Could not load the Order UPS payer.");
+      return body.data;
+    },
+  });
+  const upsPayerDraftValue = pendingUpsPayer ?? upsPayerDraft(upsPayerQuery.data);
   const updateOrder = useUpdateOrder(orderId!, { suppressSuccessToast: true, suppressErrorToast: true });
   const transitionStatus = useTransitionOrderStatus(orderId!);
   const workflowQuery = useOrderWorkflow();
@@ -942,7 +957,7 @@ export default function OrderDetail() {
         : null;
   // Single canonical dirty value: staged order-level edits OR an unsaved line
   // item. This same value drives the Save Order button.
-  const hasStagedOrderChanges = Object.entries(pendingOrderPatch).some(([field,value])=>!editorSemanticEqual(value,(orderRaw as unknown as Record<string,unknown> | undefined)?.[field]));
+  const hasStagedOrderChanges = Boolean(pendingUpsPayer) || Object.entries(pendingOrderPatch).some(([field,value])=>!editorSemanticEqual(value,(orderRaw as unknown as Record<string,unknown> | undefined)?.[field]));
   const hasStagedShipToChanges = ORDER_SHIP_TO_FIELDS.some(field => Object.hasOwn(pendingOrderPatch, field));
   const isDirty = hasStagedOrderChanges || hasDirtyLineItem;
   // Synchronized guard mirror of the same canonical dirty value. Save Order
@@ -1614,6 +1629,12 @@ export default function OrderDetail() {
     try {
       logOrderDirtyAudit("before-save");
       const nextPatch: Record<string, any> = { ...pendingOrderPatch };
+      if (pendingUpsPayer && (!upsTransportationPayerInputSchema.safeParse(pendingUpsPayer).success ||
+        (upsPayerDraftValue.mode !== "company" && !upsPayerDraftValue.accountNumber && upsPayerQuery.data?.mode === "company"))) {
+        toast({ title: "Check the UPS payer details", description: "Enter the six-character account number and its registered billing postal code and country.", variant: "destructive" });
+        return;
+      }
+      if (pendingUpsPayer) nextPatch.upsPayer = pendingUpsPayer;
       const normalizedLabel = normalizeNullableString(jobLabelDraft);
       const normalizedPoNumber = normalizeNullableString(poNumberDraft);
       if ((persistedOrder?.label ?? null) !== normalizedLabel) {
@@ -1677,6 +1698,7 @@ export default function OrderDetail() {
               await updateOrder.mutateAsync({ ...nextPatch });
               await readPersistedOrder();
             }
+            if (nextPatch.upsPayer) await queryClient.invalidateQueries({ queryKey: ["/api/orders", orderId, "ups-payer"] });
             await queryClient.invalidateQueries({ queryKey: ["orders", "detail", orderId] });
             await queryClient.invalidateQueries({ queryKey: ["invoices"] });
             await queryClient.refetchQueries({ queryKey: ["invoices"], type: "active" });
@@ -1769,6 +1791,7 @@ export default function OrderDetail() {
       setHasDirtyLineItem(false);
       setDraftLineItemTotalsCents({});
       setPendingOrderPatch({});
+      setUpsPayerEdit(null);
       setOrderDiscountMode("amount");
       setOrderDiscountPercent(0);
       logOrderDirtyAudit("after-clear-before-navigate");
@@ -1819,6 +1842,7 @@ export default function OrderDetail() {
   const handleCancelOrderEdits = async () => {
     setOwnershipOverrideContext(null);
     setPendingOrderPatch({});
+    setUpsPayerEdit(null);
     setOrderDiscountMode("amount");
     setOrderDiscountPercent(0);
     setDraftLineItemTotalsCents({});
@@ -2470,7 +2494,7 @@ export default function OrderDetail() {
         {transferDialog && <OrderCustomerTransferDialog key={order.id} orderId={order.id}
           currentCustomer={orderRaw?.customer?.companyName || "Contact-only Order"}
           initialCustomerId={transferDialog.customerId}
-          hasOtherOrderEdits={hasDirtyLineItem || Object.keys(withoutOrderOwnershipDraft(pendingOrderPatch)).length > 0 ||
+          hasOtherOrderEdits={hasDirtyLineItem || Boolean(pendingUpsPayer) || Object.keys(withoutOrderOwnershipDraft(pendingOrderPatch)).length > 0 ||
             jobLabelDraft !== savedJobLabel || poNumberDraft !== savedPoNumber}
           lineItemAlreadySaved={transferDialog.lineItemAlreadySaved}
           onClose={() => setTransferDialog(null)}
@@ -3482,6 +3506,18 @@ export default function OrderDetail() {
                         )}
                       </div>
 
+                      {currentFulfillmentMethod === "ship" && <div className="space-y-2 xl:col-span-full">
+                        {upsPayerQuery.data && (canEditOrder && isEditingFulfillment ? (
+                          <UpsPayerFields value={upsPayerDraftValue} saved={upsPayerQuery.data} disabled={isSavingOrder}
+                            onChange={payer => orderId && setUpsPayerEdit({ orderId, payer })} />
+                        ) : <p className="text-sm">UPS transportation payer · {upsPayerLabel(upsPayerQuery.data)}</p>)}
+                        {upsPayerQuery.isPending && <p className="text-xs text-muted-foreground">Loading UPS payer…</p>}
+                        {upsPayerQuery.isError && <div className="flex items-center gap-2 text-sm">
+                          <p role="alert">{upsPayerQuery.error.message}</p>
+                          <Button type="button" size="sm" variant="outline" onClick={() => void upsPayerQuery.refetch()}>Retry</Button>
+                        </div>}
+                      </div>}
+
                       {(isEditingFulfillment || order.shippingInstructions) ? <div className="space-y-2 xl:col-span-full">
                         <label className="text-sm font-medium">Shipping instructions</label>
                         <Textarea
@@ -3572,7 +3608,7 @@ export default function OrderDetail() {
                       {(currentFulfillmentMethod === "ship" || currentFulfillmentMethod === "deliver") && (
                         <div className="space-y-2 xl:col-span-full">
                           <label className="text-sm font-medium">
-                            {currentFulfillmentMethod === "deliver" ? "Delivery Fee" : "Shipping Price"}
+                            {currentFulfillmentMethod === "deliver" ? "Delivery Fee" : upsPayerDraftValue.mode !== "company" ? "Separate handling charge" : "Shipping Price"}
                           </label>
                           <div className="relative">
                             <span className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground">$</span>

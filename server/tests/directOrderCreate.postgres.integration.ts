@@ -460,3 +460,35 @@ test("independent API processes serialize concurrent creates and a fresh process
     workers.forEach(worker => worker.stop());
   }
 }, 180_000);
+
+test("creates shipping Orders with an optional encrypted UPS payer and safe idempotent readback", async () => {
+  const previousKey = process.env.AI_SETTINGS_ENCRYPTION_KEY;
+  process.env.AI_SETTINGS_ENCRYPTION_KEY = "disposable-order-ups-encryption";
+  try {
+    const companyInput = { ...fixture("UPS standard"), shippingMethod: "ship" };
+    const standard = await post(companyInput);
+    expect(standard.status).toBe(200);
+    const payerPath = (id: string) => `/api/orders/${id}/ups-payer`;
+    expect((await request(app).get(payerPath(standard.body.id))).body.data).toEqual({ mode: "company" });
+    const upsPayer = { mode: "third_party", accountNumber: "T1A2B3", country: "US", postalCode: "90210" };
+    const input = { ...companyInput, label: "UPS external", shippingCents: null, upsPayer };
+    const key = randomUUID();
+    const created = await keyed(input, key);
+    expect(created.status).toBe(200);
+    const replay = await keyed(input, key);
+    expect(replay.body.id).toBe(created.body.id);
+    expect((await byLabel(input.label)).length).toBe(1);
+    expect(JSON.stringify([created.body, replay.body])).not.toContain(upsPayer.accountNumber);
+    const readback = await request(app).get(payerPath(created.body.id));
+    expect(readback.body.data).toEqual({ mode: "third_party", accountLast4: "A2B3", country: "US", postalCode: "90210" });
+    expect(readback.headers["cache-control"]).toContain("no-store");
+    const [stored] = await db.select().from(schema.upsTransportationPayers).where(eq(schema.upsTransportationPayers.orderId, created.body.id));
+    expect(stored.encryptedPayer).toMatch(/^v1:/);
+    expect(stored.encryptedPayer).not.toContain(upsPayer.accountNumber);
+    const [invoice] = await db.select().from(schema.invoices).where(eq(schema.invoices.orderId, created.body.id));
+    expect(invoice.shippingCents).toBe(0);
+  } finally {
+    if (previousKey === undefined) delete process.env.AI_SETTINGS_ENCRYPTION_KEY;
+    else process.env.AI_SETTINGS_ENCRYPTION_KEY = previousKey;
+  }
+});

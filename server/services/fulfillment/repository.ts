@@ -892,7 +892,8 @@ export class ShipmentRepo {
       if (links.some(link => isCanceledOrder(link))) throw new FulfillmentHttpError(409, 'Cancelled Orders cannot be marked shipped.', 'ORDER_CANCELLED');
       if (links.some(link => link.shippingMethod === 'pickup')) throw new FulfillmentHttpError(409, 'An Order is currently Pickup. Correct its fulfillment method before shipping.', 'FULFILLMENT_METHOD_MISMATCH');
       if (draftItems.some(item => !linkedOrderIds.includes(item.orderId))) throw new FulfillmentHttpError(409, 'A shipment allocation is not linked to this shipment.', 'INVALID_SHIPMENT_ITEM');
-      if (!shipment.repackSourceId) await assertChangedOrderShippingBilled(tx, orgId, linkedOrderIds);
+      if (!shipment.repackSourceId) await assertChangedOrderShippingBilled(tx, orgId, linkedOrderIds,
+        activeUpsLabel && manual.length === 0 ? activeUpsLabel.id : undefined);
 
       const draftByLineItem = new Map<string, number>();
       for (const item of draftItems) {

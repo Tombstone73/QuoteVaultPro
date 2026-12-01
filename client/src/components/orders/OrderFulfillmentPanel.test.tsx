@@ -2,6 +2,7 @@ import React, { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { Simulate } from "react-dom/test-utils";
 import { afterEach, beforeEach, describe, expect, it, jest } from "@jest/globals";
+import { UpsPayerFields, upsPayerDraft } from "./UpsPayerFields";
 import { OrderFulfillmentPanel } from "./OrderFulfillmentPanel";
 
 describe("OrderFulfillmentPanel customer address copy", () => {
@@ -59,7 +60,31 @@ describe("OrderFulfillmentPanel customer address copy", () => {
   it("keeps default Quote fulfillment presentation unchanged", () => {
     act(() => root.render(<OrderFulfillmentPanel mode="quote" parentType="quote" fulfillmentMethod="ship" canEditOrder isEditingFulfillment />));
     expect(container.querySelector("textarea")).toBeNull();
+    expect(container.textContent).not.toContain("Bill UPS Transportation To");
     expect(container.textContent).toContain("Ship To");
+  });
+
+  it("defaults to our account, revealing separate account details only when selected", () => {
+    const onChange = jest.fn();
+    act(() => root.render(
+      <OrderFulfillmentPanel presentation="order-entry" mode="quote" fulfillmentMethod="ship" isEditingFulfillment
+        upsBillingFields={<UpsPayerFields value={{ mode: "company" }} onChange={onChange} />} />,
+    ));
+    const payer = container.querySelector("fieldset select") as HTMLSelectElement;
+    expect(payer.value).toBe("company");
+    expect(container.querySelector("input[type=password]")).toBeNull();
+    act(() => { payer.value = "customer"; Simulate.change(payer); });
+    expect(onChange).toHaveBeenCalledWith({ mode: "third_party", postalCode: "", country: "US" });
+  });
+
+  it("reopens the saved customer billing fields without exposing the full account", () => {
+    const saved = { mode: "receiver" as const, accountLast4: "A2B3", country: "US", postalCode: "90210" };
+    act(() => root.render(<UpsPayerFields value={upsPayerDraft(saved)} saved={saved} onChange={jest.fn()} />));
+    const account = container.querySelector("input[type=password]") as HTMLInputElement;
+    expect(account.value).toBe("");
+    expect(account.placeholder).toContain("A2B3");
+    expect(container.textContent).toContain("Leave the account number blank");
+    expect(Array.from(container.querySelectorAll("input")).map(input => input.value)).toEqual(["", "90210", "US"]);
   });
 
   it("stages Quote Ship To fields on input without waiting for blur", () => {

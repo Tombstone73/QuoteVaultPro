@@ -1,3 +1,4 @@
+import { getShipmentUpsPayerView, parseUpsPayerInput, saveShipmentUpsPayer } from '../services/ups/upsPayers';
 import { hasAdminOrOwnerOperationalRole } from "@shared/roleAccess";
 import { renderUpsLabelImage, renderUpsLabelPdf } from "../services/ups/upsLabelRendering";
 import { loadOrderTrackingSummaries } from "../services/shipmentTrackingService";
@@ -223,6 +224,19 @@ export function registerFulfillmentRoutes(
     console.error('[ups-label] unexpected operation failure', error instanceof Error ? error.name : 'unknown');
     return res.status(500).json({ success: false, code: 'UPS_OPERATION_FAILED', message: fallback });
   };
+  app.get('/api/fulfillment/shipments/:shipmentId/ups-payer', isAuthenticated, tenantContext, async (req: any, res) => {
+    res.set('Cache-Control', 'private, no-store');
+    try { return res.json({ success: true, data: await getShipmentUpsPayerView(getRequestOrganizationId(req), req.params.shipmentId) }); }
+    catch (error) { return upsFailure(res, error, 'Could not load the shipment UPS payer.'); }
+  });
+  app.patch('/api/fulfillment/shipments/:shipmentId/ups-payer', isAuthenticated, tenantContext, async (req: any, res) => {
+    const actor = getUserId(req.user);
+    if (!actor) return res.status(401).json({ success: false, message: 'User not authenticated.' });
+    try {
+      const input = parseUpsPayerInput(req.body);
+      return res.json({ success: true, data: await saveShipmentUpsPayer(getRequestOrganizationId(req), req.params.shipmentId, actor, input) });
+    } catch (error) { return upsFailure(res, error, 'Could not save the shipment UPS payer.'); }
+  });
   app.get('/api/fulfillment/shipments/:shipmentId/ups-labels', isAuthenticated, tenantContext, async (req: any, res) => {
     try {
       const history = await getUpsLabelHistory(getRequestOrganizationId(req), req.params.shipmentId);
