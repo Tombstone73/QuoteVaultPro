@@ -927,6 +927,10 @@ export class AssistantService {
     if (!mayReadOrderEvidence(actor.permissions ?? []) && containsOrderReadEvidence(conversation)) {
       throw new AssistantServiceError("ASSISTANT_ORDER_HISTORY_FORBIDDEN", "Your current permissions do not allow continuing this order conversation.", 403);
     }
+    if (!hasPermission(actor, "assistant.internal_staff") && conversation.messages.some(message => message.role === "assistant" && message.structuredCards?.some(card =>
+      (card as { details?: { sourceTool?: unknown } } | null)?.details?.sourceTool === "attachments.inspect"))) {
+      throw new AssistantServiceError("ASSISTANT_DOCUMENT_HISTORY_FORBIDDEN", "Your current permissions do not allow continuing this attachment conversation.", 403);
+    }
     const attachmentContext = activeDocumentContext(operatorConversationHistory(conversation.messages), request.attachmentIds);
     const conversationMessages = attachmentContext.history;
     const scopeForImages = { ...scope, conversationId };
@@ -959,6 +963,9 @@ export class AssistantService {
     }
     const activeDocumentSource = [...attachmentContext.activeAttachmentIds].sort().join(",");
     const storedDocumentSource = typeof task.semanticChanges.activeDocumentSource === "string" ? task.semanticChanges.activeDocumentSource : null;
+    if (storedDocumentSource && !request.attachmentIds.length && storedDocumentSource !== activeDocumentSource) {
+      throw new AssistantServiceError("ASSISTANT_DOCUMENT_SOURCE_UNAVAILABLE", "The previous attachment can no longer be verified. Attach the current source before continuing.", 409);
+    }
     const sourceReplaced = attachmentContext.replacesPrior
       || Boolean(activeDocumentSource && storedDocumentSource && storedDocumentSource !== activeDocumentSource)
       || (attachmentContext.priorSourceChanged && storedDocumentSource !== activeDocumentSource);
@@ -1349,14 +1356,7 @@ export class AssistantService {
     // capabilities for a staff-role request; absent adapters cannot execute.
     const turnSemanticTools = semanticTools;
     const runtime = new AssistantOperatorRuntime(decisionProvider, this.createOperatorToolExecutor((audit) => { audits.push(audit); }, turnSemanticTools));
-    const run = await runtime.run({
-      signal: input.signal,
-      goal: [request.message || "Please describe or analyze the attached file.", ...currentAttachments.documents].join("\n\n"),
-      conversationMessages,
-      currentImages,
-      taskId: task.id,
-      initialWorkingSummary: staffRoleDiscussion || existingProduct ? null : task.workingSummary,
-      trustedContext: { scope, conversationId: conversation.id, actor: { userId: actor.userId, email: actor.email, organizationRole: actor.organizationRole }, permissions: actor.permissions ?? [], context: request.context, correlationId, goal: request.message, task: {
+    const trustedContext = { scope, conversationId: conversation.id, actor: { userId: actor.userId, email: actor.email, organizationRole: actor.organizationRole }, permissions: actor.permissions ?? [], context: request.context, correlationId, goal: request.message, task: {
         id: task.id, domain: staffRoleDiscussion ? "staff_roles" : materialCreationRequest ? "materials" : task.domain,
         canonicalProductIntentProposalId: staffRoleDiscussion ? null : task.canonicalProductIntentProposalId,
         activeSemanticProductDraft: staffRoleDiscussion ? null : activeSemanticProductDraft,
@@ -1366,7 +1366,40 @@ export class AssistantService {
         displayedOrderGroup: staffRoleDiscussion || sourceReplaced ? undefined : displayedOrderGroup(conversation, scope, actor.permissions ?? []),
         pendingAction, trustedObservations: staffRoleDiscussion ? [] : persistedTrustedObservations(task.semanticChanges),
         missingInformation: staffRoleDiscussion ? [] : task.missingInformation,
-      } },
+      } };
+    // Names are continuity hints, not grants. Describe only through this turn's
+    // discovery adapter; never invoke preparation or replay a stored schema.
+    const retained = task.semanticChanges.inspectedOperationNames;
+    const recoveredOperationContracts = [];
+    const describe = applicationOperations.find(tool => tool.name === "application.operations");
+    if (!staffRoleDiscussion && describe && Array.isArray(retained)) {
+      for (const operation of retained.slice(-2)) {
+        if (typeof operation !== "string" || !/^[a-z][a-z0-9_.]{0,119}$/.test(operation)) continue;
+        const result = await describe.execute({ arguments: { operation }, context: trustedContext });
+        const data = result.result?.data as Record<string, unknown> | undefined;
+        if (result.status === "succeeded" && data?.name === operation && data.inputSchema) {
+          const contract = { name: operation, inputSchema: data.inputSchema, availability: data.availability, missingInput: data.missingInput, confirmation: data.confirmation };
+          if (Buffer.byteLength(JSON.stringify([...recoveredOperationContracts, contract])) <= 16_000) recoveredOperationContracts.push(contract);
+        }
+      }
+    }
+    const previousUser = conversation.messages.at(-2), previousAnswer = conversation.messages.at(-1);
+    const failedCorrelation = task.semanticChanges.recoveryCorrelationId;
+    const recoveredStaffInstruction = /^(?:please\s+)?(?:continue|resume|retry|try again)[.!]?$/i.test(request.message.trim())
+      && hasPermission(actor, "assistant.internal_staff") && attachmentContext.activeAttachmentIds.length === 1 && activeDocumentSource === storedDocumentSource && !sourceReplaced
+      && Array.isArray(retained) && retained.length === 1 && recoveredOperationContracts.length === 1 && recoveredOperationContracts[0]!.availability === "ready"
+      && previousUser?.role === "user" && previousAnswer?.role === "assistant" && previousAnswer.provider === "operator_runtime"
+      && previousUser.conversationId === conversation.id && previousAnswer.conversationId === conversation.id
+      && previousUser.turnId && previousUser.turnId === previousAnswer.turnId && typeof failedCorrelation === "string" && failedCorrelation.length > 0
+      && previousUser.correlationId === failedCorrelation && previousAnswer.correlationId === failedCorrelation
+      && previousUser.content.trim() && Buffer.byteLength(previousUser.content) <= 4_000
+      ? { operation: recoveredOperationContracts[0]!.name, attachmentId: attachmentContext.activeAttachmentIds[0]!, message: previousUser.content } : undefined;
+    const run = await runtime.run({
+      signal: input.signal,
+      goal: [request.message || "Please describe or analyze the attached file.", ...currentAttachments.documents].join("\n\n"),
+      conversationMessages, currentImages, taskId: task.id,
+      initialWorkingSummary: staffRoleDiscussion || existingProduct ? null : task.workingSummary,
+      trustedContext: { ...trustedContext, ...(recoveredStaffInstruction && { recoveredStaffInstruction }), task: { ...trustedContext.task, businessContext: { ...trustedContext.task.businessContext, ...(recoveredOperationContracts.length ? { recoveredOperationContracts } : {}) } } },
     });
     recordOperatorCompletion(run.status === "completed");
     input.signal?.throwIfAborted();
@@ -1403,7 +1436,19 @@ export class AssistantService {
     const preparedTaskDomain = [...run.observations].reverse().map((observation) => (observation.result?.data as { taskDomain?: unknown } | undefined)?.taskDomain)
       .find((domain): domain is string => domain === "products" || domain === "materials" || domain === "fulfillment" || domain === "purchase_orders" || domain === "orders") ?? null;
     const recentCompletedTurn = run.status === "completed" && !hasPendingProtectedProductProposal ? completedOperatorTurn({ goal: request.message, response, workingSummary: run.safeWorkingSummary }) : null;
-    const activeStatus = newMaterialReview || run.status === "awaiting_input" || proposalId || task.canonicalProductIntentProposalId || poReview || Boolean(recentCompletedTurn) || (continuesQuoteInvestigation && entityReferences.length > 0) || continuesTrustedEntityInvestigation
+    const inspectedOperationNames = run.status === "failed" && run.diagnostics.terminalFailure ? Array.from(new Set([
+      ...recoveredOperationContracts.map(contract => contract.name),
+      ...run.observations.flatMap(observation => {
+        const data = observation.result?.data as Record<string, unknown> | undefined;
+        if (observation.toolName !== "application.operations" || observation.status !== "succeeded" || !data) return [];
+        const match = Array.isArray(data.operations) && data.operations.length === 1 ? data.operations[0] : null;
+        const name = data.inputSchema ? data.name : match?.preparation?.operation === match?.name && match?.preparation?.inputSchema ? match.name : null;
+        return typeof name === "string" && /^[a-z][a-z0-9_.]{0,119}$/.test(name) ? [name] : [];
+      }),
+    ])).slice(-2) : [];
+    const recoverableDocument = activeDocumentSource && run.status === "failed" && run.diagnostics.terminalFailure
+      && run.observations.some(observation => observation.toolName === "attachments.inspect" && observation.status === "succeeded");
+    const activeStatus = inspectedOperationNames.length || recoverableDocument || newMaterialReview || run.status === "awaiting_input" || proposalId || task.canonicalProductIntentProposalId || poReview || Boolean(recentCompletedTurn) || (continuesQuoteInvestigation && entityReferences.length > 0) || continuesTrustedEntityInvestigation
       ? "active"
       : run.status === "completed" ? "completed" : "blocked";
     const taskPatch: MaterialTaskTransition["patch"] = {
@@ -1418,6 +1463,8 @@ export class AssistantService {
       semanticChanges: {
         ...mergeTrustedOperatorObservations(task.semanticChanges, run.observations, recentCompletedTurn, hasPendingProtectedProductProposal),
         activeDocumentSource,
+        inspectedOperationNames,
+        recoveryCorrelationId: inspectedOperationNames.length ? correlationId : null,
         [activeResourceContextStorageKey]: updatedResourceContext,
         [pendingActionContextStorageKey]: newMaterialReview ? null : updatedPendingAction,
         [MATERIAL_REVIEW_KEY]: newMaterialReview ? { ...newMaterialReview, question: response } : materialReply?.kind === "ready" ? null : pendingMaterialReview,
@@ -1779,7 +1826,12 @@ export class AssistantService {
 function renderToolResults(executions: Array<{ toolName: string; status: string; result?: any; warning?: string; failureCategory?: string; failureCode?: string; failingStep?: string; coreResultSucceeded?: boolean }>) {
   const cards: AssistantResultCard[] = [];
   for (const execution of executions) {
-    // Capability metadata is useful to the model, not a historical business-record result.
+    // Capability metadata and raw document excerpts are model inputs, not
+    // historical business-record cards. Reload current source on a new turn.
+    if (execution.status === "succeeded" && execution.toolName === "attachments.inspect") {
+      cards.push({ kind: "partial_result", title: "Private attachment inspected", summary: "The requested part of the attachment was inspected.", sourceLinks: [], details: { sourceTool: "attachments.inspect" } });
+      continue;
+    }
     if (execution.status === "succeeded" && ["application.operations", "application.capabilities"].includes(execution.toolName)) continue;
     if (!execution.result || (execution.toolName === "orders.current_readiness" && ["failed", "permission_denied"].includes(execution.status))) {
       const permissionDenied = execution.status === "permission_denied";

@@ -15,7 +15,7 @@ const correction = z.object({ header: z.object(fields).strict().partial().option
     materialChoice: nullable.optional() }).strict()).max(100).optional(),
   kind: z.enum(["estimate", "final"]).optional(), vendorChoice: value.optional(), target: z.enum(["draft", "existing"]).optional() }).strict();
 export const vendorPurchasingRequestSchema = z.discriminatedUnion("mode", [
-  z.object({ mode: z.literal("extract"), attachmentId: z.string().uuid(), evidence: vendorPurchasingEvidenceSchema }).strict(),
+  z.object({ mode: z.literal("extract"), attachmentId: z.string().uuid(), evidence: vendorPurchasingEvidenceSchema, target: correction.shape.target }).strict(),
   z.object({ mode: z.literal("inspect") }).strict(),
   z.object({ mode: z.literal("correct"), expectedVersion: z.number().int().positive(), changes: correction }).strict(),
 ]);
@@ -39,7 +39,7 @@ export function purchasingCorrectionSupported(patch: Correction, message: string
     return parts.some(c=>positive.test(c) || (v !== null && /^0(?:\.0+)?$/.test(v) && new RegExp(`\\b(?:no|free|zero)\\s+${label}\\b`,"i").test(c)));
   };
   if (patch.target) {
-    const draft = /^(?:(?:please|use|create|prepare|make|start|choose|select|a|an|the|separate|for this document)\s+)*new\s+(?:draft|purchase order|po)\b/i;
+    const draft = /^(?:i\s+(?:need|want)\s+)?(?:(?:please|use|create|prepare|make|start|choose|select|a|an|the|separate|for this document)\s+)*new\s+(?:draft|purchase order|po)\b/i;
     const existing = /^(?:(?:please|use|choose|select|the|an)\s+)*(?:existing\s+(?:purchase order|po)|(?:attach|associate|link)\b)/i;
     const wantsDraft=clauses.some(c=>draft.test(c)), wantsExisting=clauses.some(c=>existing.test(c));
     if (wantsDraft === wantsExisting || (patch.target === "draft") !== wantsDraft) return false;

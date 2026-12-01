@@ -1,5 +1,7 @@
 import { beforeEach, expect, jest, test } from "@jest/globals";
 import { assistantContextEnvelopeSchema } from "@shared/assistantContracts";
+import { PDFDocument } from "pdf-lib";
+import { assistantFileModelContext, extractAssistantAttachment } from "../services/assistantAttachmentExtraction";
 import type { AssistantOperatorDecisionProvider, AssistantOperatorObservation } from "../services/assistant/operatorRuntime";
 
 const scope = { organizationId: "fixture-shop", userId: "fixture-staff" };
@@ -12,18 +14,28 @@ const evidence = { documentTitle: "Invoice", vendorName: "Fixture Mill", invoice
   poNumber: null, currency: "USD", subtotal: "3.00", tax: null, freight: null, total: "3.00", otherCharges: [],
   lines: [{ description: "Film", vendorSku: null, quantity: "1", unit: "roll", unitCost: "3.00", lineTotal: "3.00", excerpt: "1 roll Film 3.00" }] };
 const text = "Fixture Mill Invoice F42 USD\n1 roll Film 3.00\nSubtotal 3.00 Total 3.00";
-const original = jest.fn(async () => ({ buffer: Buffer.from(text), fileRecordId: "fixture-original", fileName: "invoice.txt", mimeType: "text/plain" }));
+const txt = { buffer: Buffer.from(text), fileRecordId: "fixture-original", fileName: "invoice.txt", mimeType: "text/plain" };
+let file = txt;
+const original = jest.fn(async () => file);
+const extractedFile = jest.fn(async () => ({ attachment: { id: attachmentId, fileName: file.fileName, mimeType: file.mimeType }, extracted: await extractAssistantAttachment(file.buffer, file.fileName) }));
+const applyVendorDocument = jest.fn(async () => { throw new Error("A review must not apply a purchasing change"); });
 const readState = jest.fn(async () => null), saveState = jest.fn(async () => "fixture-review");
+const vendor = { id: "fixture-mill", name: "Fixture Mill" };
+const material = { id: "fixture-film", name: "Film", purchaseUnit: "roll", sku: "FILM", vendorSku: "FM-7" };
 jest.unstable_mockModule("../db", () => ({ db: {}, pool: {}, hasQuoteAttachmentPagesTable: () => false, hasPageCountStatusColumn: () => false }));
-jest.unstable_mockModule("../services/assistantImageAttachments", () => ({ assistantImageDto: jest.fn(), readAssistantOriginal: original,
-  getAssistantImageRows: async () => [{ id: attachmentId }], loadAssistantProviderAttachmentContext: async () => ({ images: [], documents: [text] }) }));
+jest.unstable_mockModule("../services/assistantImageAttachments", () => ({ assistantImageDto: jest.fn(), readAssistantOriginal: original, readAssistantExtractedFile: extractedFile,
+  getAssistantImageRows: async () => [{ id: attachmentId }], loadAssistantProviderAttachmentContext: async (_scope: unknown, ids: string[]) => ({ images: [],
+    documents: await Promise.all(ids.map(async id => assistantFileModelContext(id, file.fileName, await extractAssistantAttachment(file.buffer, file.fileName), 16000))) }) }));
+jest.unstable_mockModule("../services/purchasing/vendorDocumentService", () => ({ applyVendorDocument, readVendorDocumentIdentity: async () => ({ status: "new" }) }));
 jest.unstable_mockModule("../services/assistant/vendorPurchasingStore", () => ({ readPurchasingState: readState, savePurchasingState: saveState,
-  purchasingCatalog: { vendors: async () => [], materials: async () => [], orders: async () => [] } }));
-beforeEach(() => { jest.clearAllMocks(); });
+  purchasingCatalog: { vendors: async (org: string, name: string) => org === scope.organizationId && name === vendor.name ? [vendor] : [],
+    materials: async (org: string, vendorId: string, sku: string) => org === scope.organizationId && vendorId === vendor.id && sku === material.vendorSku ? [material] : [], orders: async () => [] } }));
+beforeEach(() => { jest.clearAllMocks(); file = txt; });
 
 const list = { toolName: "application.operations", arguments: {} };
 const prepare = { toolName: "application.prepare_change", arguments: { operation: purchasing, arguments: { mode: "extract", attachmentId, evidence } } };
 const context = assistantContextEnvelopeSchema.parse({ contextVersion: "v1", route: "/", pageTitle: "Home", capturedAt: "2026-12-01T00:00:00Z", unsavedChanges: false });
+const resolver = { resolveProvider: async () => ({ enabled: true, provider: "openai", model: "fixture", apiKey: "fixture", endpoint: "https://fixture.invalid" }) };
 
 async function conversation(permissions: string[]) {
   const { AssistantService } = await import("../services/assistant/assistantService");
@@ -32,26 +44,32 @@ async function conversation(permissions: string[]) {
   let task: any;
   const repo = { getConversation: async () => structuredClone(row), getLatestAssistantMessage: async () => messages.at(-1) ?? null,
     createFoundationTurn: async (input: any) => {
+      if (input.materialTaskTransition) {
+        expect(input.materialTaskTransition.taskId).toBe(task.id);
+        expect(input.materialTaskTransition.expectedQuestion).toBeNull();
+        Object.assign(task, structuredClone(input.materialTaskTransition.patch));
+      }
       const turnId = `turn-${messages.length / 2 + 1}`;
       const common = { turnId, conversationId, correlationId: input.correlationId, createdAt: new Date() };
-      const userMessage = { ...common, id: `${turnId}-u`, role: "user", content: input.message };
+      const userMessage = { ...common, id: `${turnId}-u`, role: "user", content: input.message, attachments: input.attachmentIds.map((id: string) => ({ id, fileName: file.fileName, mimeType: file.mimeType })) };
       const assistantMessage = { ...common, id: `${turnId}-a`, role: "assistant", content: input.response, provider: input.provider, structuredCards: input.structuredCards };
       messages.push(userMessage, assistantMessage);
       return { ...common, status: input.status, conversation: row, userMessage, assistantMessage };
     } };
-  const tasks = { getActive: async () => task ?? null, create: async (input: any) => task = { ...input, id: "fixture-task", status: "active", entityReferences: [], semanticChanges: {}, missingInformation: [] },
+  const tasks = { getActive: async () => structuredClone(task?.status === "active" ? task : null), create: async (input: any) => task = { ...input, id: "fixture-task", status: "active", entityReferences: [], semanticChanges: {}, missingInformation: [] },
     update: async ({ patch }: any) => Object.assign(task, patch) };
-  const resolver = { resolveProvider: async () => ({ enabled: true, provider: "openai", model: "fixture", apiKey: "fixture", endpoint: "https://fixture.invalid" }) };
-  return async (message: string, attachmentIds: string[], calls: { toolName: string; arguments: Record<string, unknown> }[]) => {
+  return async (message: string, attachmentIds: string[], calls: { toolName: string; arguments: Record<string, unknown> }[] | AssistantOperatorDecisionProvider) => {
     const observed: AssistantOperatorObservation[] = [];
-    const provider: AssistantOperatorDecisionProvider = { decide: async ({ step, observations }) => {
+    const provider: AssistantOperatorDecisionProvider = { decide: async input => {
+      const { step, observations } = input;
       observed.splice(0, observed.length, ...observations);
+      if (!Array.isArray(calls)) return calls.decide(input);
       return step <= calls.length ? { kind: "call_tools", calls: [calls[step - 1]!] } : { kind: "complete", response: "Discovery checked." };
     } };
     const service = new AssistantService(repo as any, { getCapabilities: async () => ({ enabled: true, toolsEnabled: true, providerConfigured: true }) },
       undefined, undefined, undefined, undefined, undefined, () => provider, tasks, undefined, undefined, resolver as any);
-    await service.createTurn(scope, conversationId, { userId: scope.userId, email: null, ipAddress: null, userAgent: null, permissions }, { message, context, attachmentIds });
-    return observed;
+    const result = await service.createTurn(scope, conversationId, { userId: scope.userId, email: null, ipAddress: null, userAgent: null, permissions }, { message, context, attachmentIds });
+    return Object.assign(observed, { turnResult: result });
   };
 }
 
@@ -81,6 +99,91 @@ test("requesting preparation with an unuploaded ID cannot enter the purchasing b
   expect(readState).not.toHaveBeenCalled();
   expect(original).not.toHaveBeenCalled();
   expect(saveState).not.toHaveBeenCalled();
+});
+
+test("the model cannot choose a new draft merely because staff uploaded an invoice", async () => {
+  const turn = await conversation([staff, purchasingGrant, "assistant.purchasing.create_draft_from_vendor_document"]);
+  const [rejected] = await turn("Inspect this invoice.", [attachmentId], [{ ...prepare, arguments: { operation: purchasing,
+    arguments: { ...prepare.arguments.arguments, target: "draft" } } }]);
+  expect(rejected).toMatchObject({ status: "rejected", warning: expect.stringMatching(/explicit choice/i) });
+  expect(saveState).not.toHaveBeenCalled();
+  expect(applyVendorDocument).not.toHaveBeenCalled();
+});
+
+const call = (toolName: string, args: Record<string, unknown>) => ({ kind: "call_tools", calls: [{ toolName, arguments: args }] });
+
+// Only the model is scripted. Use the configured provider's serialized context, not
+// the task store or a previous decision's in-memory transcript, to choose the retry.
+async function fromPrompt(script: (prompt: any, messages: { role: string; content: string }[]) => unknown) {
+  const { ConfiguredAssistantOperatorDecisionProvider } = await import("../services/assistant/operatorDecisionProvider");
+  return new ConfiguredAssistantOperatorDecisionProvider(scope.organizationId, { generateJson: async (request: any) => ({
+    rawText: JSON.stringify(script(JSON.parse(request.user), request.conversationMessages)),
+  }) } as any, resolver as any);
+}
+
+test("after a PDF inspection and provider outage, retry uses the original and the stated NEW draft choice", async () => {
+  const line = { ...evidence.lines[0], vendorSku: material.vendorSku, unitCost: "6.5000", quantity: "1", lineTotal: "6.50", excerpt: "FM-7 Film 1 roll @ 6.5000 = 6.50" };
+  const invoice = { ...evidence, documentDate: "2026-11-30", subtotal: "6.50", tax: "0.50", freight: "1.25", total: "8.25", lines: [line] };
+  const pdf = await PDFDocument.create();
+  pdf.addPage().drawText(`Fixture Mill Invoice F42 USD 2026-11-30\n${line.excerpt}\nSubtotal 6.50\nTax 0.50\nFreight 1.25\nTotal 8.25`, { x: 30, y: 600, size: 12 });
+  file = { ...txt, fileName: "fixture-invoice.pdf", mimeType: "application/pdf", buffer: Buffer.from(await pdf.save()) };
+  const turn = await conversation([staff, purchasingGrant, "assistant.purchasing.create_draft_from_vendor_document"]);
+  const choice = "I need a new purchase order created to track this material purchase.";
+  const failed = await turn(choice, [attachmentId], { decide: async ({ step, goal }) => {
+    if (step === 1) return call("attachments.inspect", { attachmentId: /attachmentId ([\w-]+)/.exec(goal)?.[1] });
+    if (step === 2) return call("application.operations", { entityType: "purchase_order", query: "vendor invoice" });
+    throw new Error("Synthetic decision provider unavailable");
+  } });
+  expect(failed.turnResult.status).toBe("failed");
+  expect(failed.map(o => [o.toolName, o.status])).toEqual([["attachments.inspect", "succeeded"], ["application.operations", "succeeded"]]);
+  expect(failed[0].result?.data).toMatchObject({ fileName: file.fileName, mimeType: "application/pdf", pageCount: 1, text: expect.stringContaining("Fixture Mill") });
+  expect(failed[1].result?.data).toMatchObject({ operations: [expect.objectContaining({ name: purchasing, availability: "ready" })], adapterGaps: [] });
+  expect(saveState).not.toHaveBeenCalled();
+
+  const inputs: { prompt: any; history: { role: string; content: string }[] }[] = [];
+  const retried = await turn("Please continue.", [], await fromPrompt((prompt, history) => {
+    inputs.push({ prompt, history });
+    if (prompt.observations.length) return { kind: "complete", response: "Review prepared; no PO was created." };
+    const source = history.find(m => m.role === "user" && m.content.includes(choice));
+    const id = /attachmentId ([\w-]+)/.exec(source?.content ?? "")?.[1];
+    const contract = prompt.activeTask.businessContext?.recoveredOperationContracts?.find((item: { name: string }) => item.name === purchasing);
+    if (contract?.availability !== "ready" || !contract.inputSchema || !id || !source?.content.includes(line.excerpt)) return { kind: "complete", response: "The prior preparation is missing." };
+    return call("application.prepare_change", { operation: contract.name, arguments: { mode: "extract", target: "draft", attachmentId: id, evidence: invoice } });
+  }));
+  expect(inputs[0].history).toContainEqual(expect.objectContaining({ role: "user", content: expect.stringContaining(choice) }));
+  expect(inputs[0].history).toContainEqual(expect.objectContaining({ role: "user", content: expect.stringContaining(line.excerpt) }));
+  expect(inputs[0].prompt).toMatchObject({ goal: "Please continue.", activeTask: { businessContext: { recoveredOperationContracts: [expect.objectContaining({ name: purchasing, availability: "ready", inputSchema: expect.any(Object) })] } } });
+  expect(retried.map(o => [o.toolName, o.status])).toEqual([["application.prepare_change", "succeeded"]]);
+  expect(original).toHaveBeenCalledWith({ ...scope, conversationId }, attachmentId);
+  expect(applyVendorDocument).not.toHaveBeenCalled();
+  expect(retried[0].result?.data).toMatchObject({ source: invoice, requiresGo: true, blockers: [] });
+  expect(retried.turnResult.assistantMessage.structuredCards).toContainEqual(expect.objectContaining({ kind: "action_proposal", plan: expect.objectContaining({ action: "purchasing.create_draft_from_vendor_document", vendorId: vendor.id, proposalId: "fixture-review" }) }));
+  expect(saveState).toHaveBeenCalledWith({ ...scope, conversationId }, 0, expect.objectContaining({
+    original: expect.objectContaining({ attachmentId, mimeType: "application/pdf" }), selections: expect.objectContaining({ target: "draft" }),
+    blockers: [], review: expect.objectContaining({ vendorId: vendor.id, separateDraftConfirmed: true, target: { kind: "draft", data: expect.objectContaining({ vendorId: vendor.id,
+      taxTotal: "0.50", shippingTotal: "1.25", otherCharges: [], lineItems: [expect.objectContaining({ materialId: material.id, quantityOrdered: "1", unitCost: "6.5000" })] }) },
+      parameters: expect.arrayContaining([expect.objectContaining({ label: "Native draft defaults", value: expect.stringMatching(/unissued; no receipts/i) })]) }),
+  }));
+});
+
+test("an interrupted production-completion inspection recovers its own operation, not purchasing", async () => {
+  const turn = await conversation([staff, purchasingGrant, "assistant.production.update_job_status"]);
+  const failed = await turn("What do you need to complete a production job?", [], { decide: async ({ step }) => {
+    if (step === 1) return call("application.operations", { operation: completion });
+    throw new Error("Synthetic decision provider unavailable");
+  } });
+  expect(failed.turnResult.status).toBe("failed");
+  expect(failed[0]?.result?.data).toMatchObject({ name: completion, availability: "needs_input" });
+  const retried = await turn("Continue that lookup.", [], await fromPrompt(prompt => {
+    if (prompt.observations.length) return { kind: "complete", response: "Open the order to review completion." };
+    const contracts = prompt.activeTask.businessContext?.recoveredOperationContracts;
+    return contracts?.length === 1 && contracts[0].name === completion && contracts[0].availability === "needs_input"
+      ? call("application.operations", { operation: contracts[0].name }) : { kind: "complete", response: "No previous lookup found." };
+  }));
+  expect(retried.map(o => [o.toolName, o.status])).toEqual([["application.operations", "succeeded"]]);
+  expect(retried[0].result?.data).toMatchObject({ name: completion, availability: "needs_input" });
+  expect(saveState).not.toHaveBeenCalled();
+  expect(applyVendorDocument).not.toHaveBeenCalled();
 });
 
 test.each([[staff], [purchasingGrant]].map(permissions => ({ permissions })))("denied discovery and preparation with only $permissions", async ({ permissions }) => {

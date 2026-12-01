@@ -62,7 +62,10 @@ export function createVendorPurchasingBinding(options: {attachmentIds: readonly 
         if (req.mode === "extract" && sameSource && digest(prior!.state.source) !== digest(req.evidence)) return reject("This source already has a review. Inspect it and patch only explicit corrections.");
         const source = req.mode === "extract" ? req.evidence : prior!.state.source;
         const base: {effective:Evidence;selections:Selections} = sameSource ? prior!.state : {effective:source,selections:{materials:{}}};
-        const {effective,selections} = req.mode === "correct" ? correctPurchasingReview(base.effective,base.selections,req.changes) : base;
+        const initialChoice = req.mode === "extract" && !sameSource && req.target ? { target: req.target } : null;
+        const priorInstruction = context.recoveredStaffInstruction;
+        if (initialChoice && ![context.goal, priorInstruction?.operation === "purchasing.prepare_vendor_document" && priorInstruction.attachmentId === id ? priorInstruction.message : ""].some(message => purchasingCorrectionSupported(initialChoice, message))) return reject("The purchasing target must match your explicit choice of a new draft or an existing PO.");
+        const {effective,selections} = req.mode === "correct" ? correctPurchasingReview(base.effective,base.selections,req.changes) : initialChoice ? correctPurchasingReview(base.effective,base.selections,initialChoice) : base;
         const facts = await resolvePurchasingReview(scope.organizationId,effective,selections,deps.catalog ?? (await store()).purchasingCatalog);
         if (facts.target?.kind === "draft" && !context.permissions.includes("assistant.purchasing.create_draft_from_vendor_document")) return {status:"permission_denied"};
         const visualDigest = digest({original:file.original,source,effective});

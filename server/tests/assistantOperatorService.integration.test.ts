@@ -71,6 +71,64 @@ function digitechCandidate(details: string) {
 }
 
 describe("AssistantService Operator Runtime integration", () => {
+  test.each(["retry", "unique list match", "multiple sources", "unrelated request", "stale turn", "grant revoked", "staff revoked", "replacement", "source removed"])("rebuilds only currently authorized preparation context: %s", scenario => jest.isolateModulesAsync(async () => {
+    const source = "01000000-0000-4000-8000-000000000001";
+    const replacement = "01000000-0000-4000-8000-000000000002";
+    const load = jest.fn(async (_scope: unknown, ids: string[]) => ({ documents: [`current excerpt ${ids.join()}`], images: [] }));
+    jest.doMock("../services/assistantImageAttachments", () => ({ getAssistantImageRows: async () => [], loadAssistantProviderAttachmentContext: load }));
+    jest.doMock("../services/assistantAttachmentExtraction", () => ({}));
+    jest.doMock("../services/assistant/fulfillmentOperationsService", () => ({}));
+    const { AssistantService } = await import("../services/assistant/assistantService");
+    const diagnostics = await import("../services/aiDiagnosticsService");
+    const diagnostic = jest.spyOn(diagnostics, "persistAiDiagnostic").mockResolvedValue(null);
+    try {
+      const repo = repository(), tasks = continuingTaskStore(), chat = await repo.getConversation();
+      const decisions: any[] = [];
+      const operation = "orders.prepare_create";
+      const provider = { decide: async (input: any) => {
+        decisions.push(input);
+        if (decisions.length === 1) return { kind: "call_tools", calls: [{ toolName: "application.operations", arguments: scenario === "unique list match" ? { query: operation } : { operation } }, { toolName: "attachments.inspect", arguments: { attachmentId: source } }] };
+        if (decisions.length === 2) throw new Error("Provider unavailable");
+        return { kind: "complete", response: "No changes made." };
+      } };
+      const instructions: unknown[] = [];
+      const execute = (audit: unknown, tools: readonly any[]) => {
+        const executor = semanticOnlyExecutor(audit, tools.map(tool => tool.name !== "attachments.inspect" ? tool : { ...tool, execute: async () => ({ status: "succeeded", result: { status: "succeeded", data: { text: "private extracted content" } } }) }));
+        return { ...executor, catalog: (trusted: any) => { instructions.push(trusted.recoveredStaffInstruction); return executor.catalog(); } };
+      };
+      const service = new AssistantService(repo as any, { getCapabilities: async () => ({ enabled: true, toolsEnabled: true, providerConfigured: true }) }, undefined, undefined, undefined, undefined, undefined, () => provider, tasks, undefined, execute as any, operatorProviderResolver as any);
+      const staff = { ...actor, permissions: ["assistant.internal_staff", "assistant.orders.create"] };
+      const ids = scenario === "multiple sources" ? [source, replacement] : [source];
+      const first = await service.createTurn(scope, chat.id, staff, { message: "Use option two and its listed price.", context, attachmentIds: ids });
+      expect(first.status).toBe("failed");
+      expect(tasks.task.status).toBe("active");
+      expect(tasks.task.semanticChanges.inspectedOperationNames).toEqual([operation]);
+      expect(JSON.stringify([tasks.task.semanticChanges, first.assistantMessage.structuredCards])).not.toMatch(/inputSchema|private extracted content/);
+      chat.messages.push({ ...first.userMessage, correlationId: first.correlationId, attachments: scenario === "source removed" ? [] : ids.map(id => ({ id })) }, { ...first.assistantMessage, correlationId: scenario === "stale turn" ? "other-turn" : first.correlationId, provider: "operator_runtime" });
+      const next = service.createTurn(scope, chat.id, scenario === "grant revoked" ? { ...staff, permissions: ["assistant.internal_staff"] } : scenario === "staff revoked" ? actor : staff, { message: scenario === "unrelated request" ? "Continue with a different operation" : "Please continue.", context, attachmentIds: scenario === "replacement" ? [replacement] : [] });
+      if (scenario === "source removed" || scenario === "staff revoked") {
+        await expect(next).rejects.toMatchObject({ code: scenario === "source removed" ? "ASSISTANT_DOCUMENT_SOURCE_UNAVAILABLE" : "ASSISTANT_DOCUMENT_HISTORY_FORBIDDEN" });
+        expect(decisions).toHaveLength(2);
+      } else {
+        await next;
+        expect(decisions).toHaveLength(3);
+        const input = decisions[2];
+        const contracts = input.task.businessContext.recoveredOperationContracts;
+        if (!["grant revoked", "replacement"].includes(scenario)) expect(contracts).toEqual([expect.objectContaining({ name: operation, inputSchema: expect.any(Object) })]);
+        else expect(contracts).toBeUndefined();
+        expect(instructions.at(-1)).toEqual(["retry", "unique list match"].includes(scenario) ? { operation, attachmentId: source, message: "Use option two and its listed price." } : undefined);
+        if (scenario === "replacement") expect(JSON.stringify(input.conversationMessages)).not.toMatch(/option two|000000000001/);
+        else expect(input.conversationMessages[0].content).toContain(`Use option two and its listed price.\n\ncurrent excerpt ${source}`);
+        expect(load).toHaveBeenLastCalledWith({ ...scope, conversationId: chat.id }, scenario === "replacement" ? [replacement] : ids);
+        expect(tasks.task.semanticChanges.inspectedOperationNames).toEqual([]);
+      }
+    } finally {
+      diagnostic.mockRestore();
+      jest.dontMock("../services/assistantImageAttachments");
+      jest.dontMock("../services/assistantAttachmentExtraction");
+      jest.dontMock("../services/assistant/fulfillmentOperationsService");
+    }
+  }));
   test("a failed continuation records the terminal decision separately from earlier authorized results", () => jest.isolateModulesAsync(async () => {
     jest.doMock("../services/assistantAttachmentExtraction", () => ({})); // No documents in this turn.
     jest.doMock("../services/assistant/fulfillmentOperationsService", () => ({}));

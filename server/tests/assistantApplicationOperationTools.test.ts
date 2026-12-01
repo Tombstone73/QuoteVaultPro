@@ -55,7 +55,7 @@ describe("shared application change operations", () => {
     const listing = await discover!.execute({ arguments: { query: "product", entityType: "product" }, context });
     expect(listing.status).toBe("succeeded");
     expect(listing.result?.data).toMatchObject({ operations: [{ name: adapter.name, confirmation: "GO after review" }] });
-    expect(JSON.stringify(listing.result?.data)).not.toContain('inputSchema');
+    expect(listing.result?.data).toMatchObject({ operations: [{ preparation: { nextTool: "application.prepare_change", operation: adapter.name, inputSchema: adapter.inputSchema } }] });
     expect((await discover.execute({ arguments: { operation: adapter.name }, context })).result?.data).toMatchObject({ inputSchema: adapter.inputSchema });
     expect(calls).toBe(0);
     expect((await prepare!.execute({ arguments: { operation: "orders.create", arguments: {} }, context })).status).toBe("rejected");

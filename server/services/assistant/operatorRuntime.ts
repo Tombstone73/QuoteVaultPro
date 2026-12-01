@@ -144,6 +144,8 @@ export interface AssistantOperatorToolExecutor {
 }
 
 export interface AssistantOperatorTrustedContext {
+  /** Scoped staff text from the interrupted request, for preparing (never executing) the same operation. */
+  recoveredStaffInstruction?: { operation: string; attachmentId: string; message: string };
   scope: { organizationId: string; userId: string };
   conversationId: string;
   actor: { userId: string; email: string | null; organizationRole?: string | null };

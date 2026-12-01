@@ -23,6 +23,11 @@ export function createApplicationOperationTools(adapters: readonly AssistantOper
     const missingInput = tool.conditionalPreparation?.missingInput(ctx);
     return missingInput ? { availability: "needs_input", missingInput } : { availability: "ready" };
   };
+  // This is a call description, never a dispatch or authorization to execute.
+  const preparationContract = (tool: AssistantOperatorSemanticTool) => ({
+    nextTool: "application.prepare_change", operation: tool.action?.operation ?? tool.name,
+    inputSchema: tool.action ? readInputJsonSchema(tool.action.input) : tool.inputSchema,
+  });
   const describe: AssistantOperatorSemanticTool = {
     name: "application.operations",
     description: "List available change operations for this user and context; optionally filter by entityType or query. Pass an exact returned name as operation to inspect its required arguments, effects and GO contract. Listing is not proof a particular record is eligible.",
@@ -34,7 +39,7 @@ export function createApplicationOperationTools(adapters: readonly AssistantOper
         const tool = operations.get(args.operation);
         if (!tool || !discoverable(tool, context) || (args.entityType && args.entityType !== (tool.action?.entityType ?? tool.entityType))) return { status: "rejected", warning: "That operation is unavailable in the current context." };
         const a = tool.action;
-        return { status: "succeeded", result: { status: "succeeded", data: { name: a?.operation ?? tool.name, description: tool.description, ...readiness(tool, context), inputSchema: a ? readInputJsonSchema(a.input) : tool.inputSchema, confirmation: a?.inspectionOnly ? "unavailable" : "GO after review", ...(a && { classification: a.inspectionOnly ? "inspection_only" : "protected_change", nativeService: a.nativeService, requiredPermissions: a.requiredPermissions, entityType: a.entityType, sideEffects: a.sideEffects, overrides: a.overrides, validation: a.validation, previewSchema: readInputJsonSchema(a.preview), resultSchema: readInputJsonSchema(a.result) }) } } };
+        return { status: "succeeded", result: { status: "succeeded", data: { name: a?.operation ?? tool.name, description: tool.description, ...readiness(tool, context), ...preparationContract(tool), confirmation: a?.inspectionOnly ? "unavailable" : "GO after review", ...(a && { classification: a.inspectionOnly ? "inspection_only" : "protected_change", nativeService: a.nativeService, requiredPermissions: a.requiredPermissions, entityType: a.entityType, sideEffects: a.sideEffects, overrides: a.overrides, validation: a.validation, previewSchema: readInputJsonSchema(a.preview), resultSchema: readInputJsonSchema(a.result) }) } } };
       }
       const query = typeof args.query === "string" ? args.query.trim().toLowerCase() : "";
       const matches = adapters.filter(tool => discoverable(tool, context) && (!args.entityType || args.entityType === (tool.action?.entityType ?? tool.entityType)) && query.split(/\s+/).every(term => `${tool.action?.operation ?? tool.name} ${tool.entityType ?? ""} ${tool.description} ${tool.conditionalPreparation?.missingInput(context) ?? ""}`.toLowerCase().includes(term)));
@@ -43,8 +48,11 @@ export function createApplicationOperationTools(adapters: readonly AssistantOper
         && (!query || `${capability.sourceId} ${capability.purpose}`.toLowerCase().includes(query)))
         .map((capability) => ({ operation: capability.sourceId, classification: "application_operation_missing_assistant_adapter",
           description: capability.purpose, permissionRequired: capability.requiredGrant }));
+      const single = (query || args.entityType) && matches.length === 1 && readiness(matches[0], context).availability === "ready" ? preparationContract(matches[0]) : null;
+      const inline = single?.inputSchema && JSON.stringify(single).length <= 16_000 ? { preparation: single } : {};
       return { status: "succeeded", result: { status: "succeeded", data: { operations: matches.map((adapter) => ({
         name: adapter.action?.operation ?? adapter.name, description: adapter.description, ...readiness(adapter, context), confirmation: adapter.action?.inspectionOnly ? "unavailable" : "GO after review",
+        ...inline,
       })), adapterGaps, notice: "The server checks current permissions, target identity, and canonical validation again when preparing and executing a change. An adapter gap means the staff application has an operation that this assistant cannot prepare yet; an absent entry alone does not prove the application lacks an operation." } } };
     },
   };
