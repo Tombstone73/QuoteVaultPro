@@ -65,7 +65,7 @@ import { organizationBusinessToday } from '../lib/orderDueDate';
 import archiver from 'archiver';
 import { trackingCarriers } from '@shared/shipmentTracking';
 import { buyUpsLabel, getUpsLabelHistory, readUpsLabelArchive, readUpsLabelEvidence, readUpsPackageLabel,
-  recoverRecordedUpsPurchase, retireUpsSampleLabel, verifyUpsPackageLabelMapping, voidUpsLabel } from '../services/ups/upsLabels';
+  recoverRecordedUpsPurchase, retireUpsSampleLabel, UpsPurchaseRejectedError, verifyUpsPackageLabelMapping, voidUpsLabel } from '../services/ups/upsLabels';
 import { reportExternalUpsCancellation } from '../services/ups/upsLabels';
 import { applyUpsRateToCustomerCharge, billShipmentCustomerCharge, getUpsCustomerCharges, manualCustomerShippingCharge } from '../services/ups/upsCharges';
 import { getUpsProfitabilityReport, recordUpsCarrierAdjustment, upsProfitabilityCsv } from '../services/ups/upsProfitability';
@@ -211,6 +211,9 @@ export function registerFulfillmentRoutes(
     ]).optional(),
   }).strict();
   const upsFailure = (res: any, error: unknown, fallback: string) => {
+    if (error instanceof UpsPurchaseRejectedError) return res.status(error.status).json({
+      success: false, code: error.code, message: error.message, rejection: error.rejection,
+    });
     if (error instanceof z.ZodError) return res.status(400).json({ success: false, code: 'UPS_INVALID_REQUEST', message: 'Select a current UPS rate.' });
     if (error instanceof FulfillmentHttpError) return res.status(error.status).json({ success: false, code: error.code, message: error.message });
     const known = error as { statusCode?: number; code?: string; message?: string } | null;

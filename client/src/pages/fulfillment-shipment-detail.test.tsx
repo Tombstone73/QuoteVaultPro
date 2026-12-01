@@ -1112,6 +1112,42 @@ test('a known UPS rejection explains the correction, preserves the saved default
   } finally { act(() => root.unmount()); shippingCharges = []; }
 });
 
+test('keeps repeated UPS rejections compact and displays persisted diagnostics after reopening', async () => {
+  const failedAt = '2026-12-01T14:00:00Z';
+  const attempt = { status: 'REJECTED', environment: 'live', serviceName: 'UPS Ground',
+    errorCode: 'UPS_HTTP_400', estimateCurrency: 'USD', estimateCents: 0, labels: [],
+    transportationPayer: { mode: 'third_party', accountLast4: 'A2B3' },
+    rejection: { httpStatus: 400, requestReference: 'a'.repeat(32), failedAt, providerCode: null,
+      providerDescription: null, affectedField: null } };
+  upsHistory = [{ ...attempt, id: 'historical-rejection' }, { ...attempt, id: 'latest-rejection',
+    rejection: { ...attempt.rejection, requestReference: 'b'.repeat(32), providerCode: '120416',
+      providerDescription: 'Third-party account pickup postal code is invalid.',
+      affectedField: 'the registered UPS account pickup postal code and billing country' },
+  }];
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  try {
+    await act(async () => root.render(<FulfillmentShipmentEditor />));
+    const history = container.querySelector('section[aria-label="UPS label history"]')!;
+    const attempts = Array.from(history.querySelectorAll('details'));
+    expect(attempts).toHaveLength(2);
+    expect(attempts[0].open).toBe(false);
+    expect(attempts[1].open).toBe(true);
+    expect(attempts[1].textContent).toContain('Third-party account pickup postal code is invalid.');
+    expect(attempts[1].textContent).toContain('Review the registered UPS account pickup postal code and billing country.');
+    expect(attempts[1].textContent).toContain('HTTP 400 · UPS code 120416 · Request reference ' + 'b'.repeat(32));
+    expect(attempts[1].querySelector('time')?.dateTime).toBe(failedAt);
+    expect(attempts[0].textContent).toContain('No provider explanation is available for this attempt.');
+    expect(attempts[0].textContent).toContain('Request reference ' + 'a'.repeat(32));
+    expect(history.textContent).not.toContain('Carrier action needs review');
+    expect(upsPurchaseCall).not.toHaveBeenCalled();
+    expect(mark).not.toHaveBeenCalled();
+  } finally {
+    act(() => root.unmount());
+    upsHistory = [];
+  }
+});
+
 test('a typed override survives draft autosave and a rate refresh and is saved with purchase', async () => {
   shippingCharges = [exampleCustomerCharge];
   shipment.packages[0] = { ...shipment.packages[0], weightLbs: '2', dimLengthIn: '10', dimWidthIn: '8', dimHeightIn: '4' };

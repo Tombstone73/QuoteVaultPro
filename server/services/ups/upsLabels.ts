@@ -1,6 +1,6 @@
 import { assertUpsShipmentCarrier, carrierSelectionRequiredSql } from '../fulfillment/shipmentCarrier';
 import { createHash, randomUUID } from 'node:crypto';
-import { and, eq, getTableColumns, inArray, ne, sql } from 'drizzle-orm';
+import { and, eq, getTableColumns, gt, inArray, ne, sql } from 'drizzle-orm';
 import { companySettings, fulfillmentEvents, invoices, orderLineItems, orders, shipmentItems, shipmentOrders, shipmentPackages, shipments,
   upsCarrierAdjustments, upsLabelPurchases, upsLabelPurchaseOrders, upsPackageLabels, upsShipmentRateQuotes } from '@shared/schema';
 import type { ShippingParty } from '@shared/shippingDocuments';
@@ -19,6 +19,7 @@ import { methodChangeAccountingBlock } from '../fulfillment/methodChangePolicy';
 
 import { readShipmentUpsPayer, sameUpsPayer, upsPayerEvidence, upsTransportationCharge } from './upsPayers';
 import type { UpsPayerEvidence, UpsTransportationPayer } from '@shared/upsTransportationPayer';
+import { upsPurchaseRejectionSchema, type UpsPurchaseRejection } from '@shared/upsPurchaseRejection';
 
 type UpsPurchaseResult = { providerShipmentId: string; carrierCostCents: number; carrierCurrency: string;
   labels: Array<{ trackingNumber: string; format: 'GIF'; base64: string; sha256: string }> };
@@ -152,6 +153,24 @@ export function classifyUpsVoidResponse(httpStatus: number, payload: unknown,
   return evidence.responseCode === '1' && evidence.summaryCode === '1' ? 'ACCEPTED' : 'UNCERTAIN';
 }
 
+export class UpsPurchaseRejectedError extends FulfillmentHttpError {
+  constructor(public readonly rejection: UpsPurchaseRejection) {
+    const { httpStatus, providerCode, providerDescription, affectedField, requestReference } = rejection;
+    const reason = providerDescription ? providerDescription.replace(/[.!?]$/, '')
+      : 'UPS did not provide a usable explanation';
+    const code = providerCode ? " (UPS " + providerCode + ")" : '';
+    const action = affectedField === 'the UPS connection'
+      ? 'Ask an administrator to check the UPS connection and account permissions in Shipping Settings.'
+      : affectedField
+        ? "Review " + affectedField + "."
+        : 'Review the saved addresses, packages, and UPS billing details.';
+    const reference = requestReference ? " Request reference " + requestReference + "." : '';
+    super(httpStatus === 401 || httpStatus === 403 ? 409 : 422,
+      "UPS rejected this label request. " + reason + code + ". " + action + " Get fresh UPS rates before trying again." + reference,
+      'UPS_PURCHASE_REJECTED');
+  }
+}
+
 async function purchaseHistory(orgId: string, shipmentId: string) {
   const rows = await db.select().from(upsLabelPurchases).where(and(eq(upsLabelPurchases.organizationId, orgId),
     eq(upsLabelPurchases.shipmentId, shipmentId))).orderBy(upsLabelPurchases.createdAt);
@@ -165,15 +184,25 @@ async function purchaseHistory(orgId: string, shipmentId: string) {
     currency: upsCarrierAdjustments.currency, providerReference: upsCarrierAdjustments.providerReference,
     createdAt: upsCarrierAdjustments.createdAt }).from(upsCarrierAdjustments).where(and(
       eq(upsCarrierAdjustments.organizationId, orgId), inArray(upsCarrierAdjustments.purchaseId, rows.map(row => row.id)))) : [];
-  return rows.map(({ providerEvidence, providerTransactionId, requestFingerprint, ...row }) => ({ ...row,
-    transportationPayer: purchasePayerEvidence(providerEvidence),
-    packageIds: purchasedBoxIds(providerEvidence),
-    savedPurchaseResponseAvailable: Boolean(object(providerEvidence).response),
-    voidProviderCode: str(object(providerEvidence).voidProviderCode) || null,
-    voidResult: object(providerEvidence).voidResult ?? null,
-    labels: labels.filter(label => label.purchaseId === row.id)
-      .sort((a, b) => (a.providerResultOrdinal ?? 0) - (b.providerResultOrdinal ?? 0)),
-    adjustments: adjustments.filter(adjustment => adjustment.purchaseId === row.id) }));
+  return rows.map(({ providerEvidence, providerTransactionId, requestFingerprint, ...row }) => {
+    const stored = upsPurchaseRejectionSchema.safeParse(object(providerEvidence).purchaseRejection);
+    const legacyHttpStatus = /^UPS_HTTP_(4\d{2})$/.exec(row.errorCode ?? '');
+    const rejection: UpsPurchaseRejection | null = row.status !== 'REJECTED' ? null : stored.success ? stored.data : {
+      httpStatus: legacyHttpStatus ? Number(legacyHttpStatus[1]) : null,
+      providerCode: null, providerDescription: null, affectedField: null,
+      requestReference: /^[a-f0-9]{32}$/i.test(providerTransactionId) ? providerTransactionId : null,
+      failedAt: row.updatedAt.toISOString(),
+    };
+    return { ...row, rejection,
+      transportationPayer: purchasePayerEvidence(providerEvidence),
+      packageIds: purchasedBoxIds(providerEvidence),
+      savedPurchaseResponseAvailable: Boolean(object(providerEvidence).response),
+      voidProviderCode: str(object(providerEvidence).voidProviderCode) || null,
+      voidResult: object(providerEvidence).voidResult ?? null,
+      labels: labels.filter(label => label.purchaseId === row.id)
+        .sort((a, b) => (a.providerResultOrdinal ?? 0) - (b.providerResultOrdinal ?? 0)),
+      adjustments: adjustments.filter(adjustment => adjustment.purchaseId === row.id) };
+  });
 }
 export { purchaseHistory as getUpsLabelHistory };
 
@@ -453,17 +482,35 @@ export async function buyUpsLabel(orgId: string, shipmentId: string, input: {
   }
   const body = await response.json().catch(() => null);
   if (!response.ok) {
-    // Even a provider error is retained; only explicit validation/auth rejection is safe to retry after a fresh quote.
+    // These HTTP responses are explicit rejections. Everything else keeps the uncertainty lock.
     if ([400, 401, 403, 422].includes(response.status)) {
-      await db.update(upsLabelPurchases).set({ status: 'REJECTED', errorCode: `UPS_HTTP_${response.status}`, updatedAt: new Date() })
-        .where(and(eq(upsLabelPurchases.organizationId, orgId), eq(upsLabelPurchases.id, attempt.id)));
-      if (response.status === 401 || response.status === 403) throw new FulfillmentHttpError(409,
-        'UPS authorization failed. Reconnect in Shipping Settings before requesting fresh rates.', 'UPS_PURCHASE_REJECTED');
-      const { description, code, affectedField } = upsProviderRateError(body, details.packages, details.payer);
-      const reason = description ? `: ${description}${code ? ` (UPS ${code})` : ''}` : '';
-      throw new FulfillmentHttpError(422,
-        `UPS rejected the label request${reason}. Check ${affectedField ?? 'the addresses, package details, and account permissions'}, then request fresh rates.`,
-        'UPS_PURCHASE_REJECTED');
+      const { code, description, affectedField } = upsProviderRateError(body, details.packages, details.payer, [
+        credentials.accountNumber, credentials.token,
+        ...[details.origin, details.sender, details.destination].flatMap(party =>
+          [party.address1, party.address2, party.phone, party.email].filter((value): value is string => Boolean(value))),
+      ]);
+      const failedAt = new Date();
+      const rejection: UpsPurchaseRejection = {
+        httpStatus: response.status, providerCode: code, providerDescription: description,
+        affectedField: response.status === 401 || (response.status === 403 && !affectedField) ? 'the UPS connection' : affectedField,
+        requestReference: attempt.providerTransactionId, failedAt: failedAt.toISOString(),
+      };
+      const recorded = await db.transaction(async tx => {
+        const [rejected] = await tx.update(upsLabelPurchases).set({
+          status: 'REJECTED', errorCode: "UPS_HTTP_" + response.status, updatedAt: failedAt,
+          providerEvidence: { ...object(attempt.providerEvidence), purchaseRejection: rejection },
+        }).where(and(eq(upsLabelPurchases.organizationId, orgId), eq(upsLabelPurchases.id, attempt.id),
+          eq(upsLabelPurchases.status, 'REQUESTING'))).returning({ id: upsLabelPurchases.id });
+        if (!rejected) return false;
+        await tx.update(upsShipmentRateQuotes).set({ expiresAt: failedAt }).where(and(
+          eq(upsShipmentRateQuotes.organizationId, orgId), eq(upsShipmentRateQuotes.shipmentId, shipmentId),
+          gt(upsShipmentRateQuotes.expiresAt, failedAt)));
+        return true;
+      });
+      if (!recorded) throw new FulfillmentHttpError(409,
+        'The UPS attempt changed before the rejection could be recorded. Review purchase history before trying again.',
+        'UPS_PURCHASE_UNCERTAIN');
+      throw new UpsPurchaseRejectedError(rejection);
     }
     await markUncertain(orgId, attempt.id, `UPS_HTTP_${response.status}`).catch(() => undefined);
     throw new FulfillmentHttpError(409, 'UPS purchase response is uncertain. Do not buy again; inspect the UPS account.', 'UPS_PURCHASE_UNCERTAIN');

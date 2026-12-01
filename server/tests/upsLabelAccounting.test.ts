@@ -22,6 +22,8 @@ describe('UPS purchase and profitability contracts', () => {
       ] });
     const shipment = request.ShipmentRequest.Shipment;
     expect(shipment.Shipper.ShipperNumber).toBe('QA1234');
+    expect(shipment.PaymentInformation.ShipmentCharge).toEqual({ Type: '01', BillShipper: { AccountNumber: 'QA1234' } });
+    expect(shipment.ShipmentRatingOptions).toEqual({ NegotiatedRatesIndicator: 'Y' });
     expect(shipment.ShipFrom.Address.AddressLine).toEqual(['2 Sender St']);
     expect(shipment.ShipTo.Address.AddressLine).toEqual(['3 Custom Ship To St']);
     expect(shipment.Package).toHaveLength(2);
@@ -29,6 +31,28 @@ describe('UPS purchase and profitability contracts', () => {
     expect(shipment.Package.map(pkg => pkg.ReferenceNumber?.[0]?.Value)).toEqual(['BOX-1', 'BOX-2']);
     expect(request.ShipmentRequest.LabelSpecification).toMatchObject({ LabelImageFormat: { Code: 'GIF' },
       LabelStockSize: { Height: '6', Width: '4' } });
+  });
+
+  test.each([
+    ['third_party', { BillThirdParty: { AccountNumber: 'T1A2B3', Address: { PostalCode: '90210', CountryCode: 'US' } } }],
+    ['receiver', { BillReceiver: { AccountNumber: 'T1A2B3', Address: { PostalCode: '90210' } } }],
+  ] as const)('uses the documented transportation charge for %s with a separate blind sender and two boxes', (mode, payerFields) => {
+    const request = buildUpsLabelRequest({
+      origin: party('Shop', '1 Origin St'),
+      sender: party('Blind Sender', '2 Sender St'), destination: party('Recipient', '3 Custom Ship To St'),
+      accountNumber: 'QA1234', serviceCode: '03',
+      payer: { mode, accountNumber: 'T1A2B3', postalCode: '90210', country: 'US' },
+      packages: ['box-1', 'box-2'].map(id => ({ id, packageReference: id, packagingType: '02',
+        weightLbs: 2, lengthIn: 10, widthIn: 8, heightIn: 4 })),
+    });
+    const shipment = request.ShipmentRequest.Shipment;
+    expect(shipment.PaymentInformation.ShipmentCharge).toEqual({ Type: '01', ...payerFields });
+    expect(shipment.Shipper.ShipperNumber).toBe('QA1234');
+    expect(shipment.ShipFrom.Name).toBe('Blind Sender');
+    expect(shipment.ShipTo.Name).toBe('Recipient');
+    expect(shipment.Service.Code).toBe('03');
+    expect(shipment.Package).toHaveLength(2);
+    expect(shipment.ShipmentRatingOptions).toBeUndefined();
   });
 
   test('multi-box purchase requires a provider-supported route for printed box references', () => {

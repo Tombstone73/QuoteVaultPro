@@ -170,8 +170,10 @@ describe('UPS rating boundary', () => {
     expect(upsProviderRateError({ response: { errors: [{ code: '111590',
       message: 'Package 1 length is invalid for this service.' }] } }, packages))
       .toMatchObject({ code: '111590', description: 'Package 1 length is invalid for this service.', affectedField: 'Box 1' });
-    expect(upsProviderRateError({ response: { errors: [{ code: 'BAD!', message: 'token: secretvalue test@example.com 12345678' }] } }, packages))
-      .toMatchObject({ code: null, description: '[credential] [email] [number]' });
+    expect(upsProviderRateError({ response: { errors: [{ code: 'BAD!', message: 'Invalid credentials: token: secretvalue test@example.com 12345678' }] } }, packages))
+      .toMatchObject({ code: null, description: 'Invalid credentials: [credential] [email] [number]' });
+    expect(upsProviderRateError({ response: { errors: [{ code: '110001', message: 'token: secretvalue' }] } }, packages))
+      .toMatchObject({ code: '110001', description: null });
     expect(upsProviderRateError({ response: { errors: [{ code: '110001', message: 'Unable to rate 123 Main Street for package 1.' }] } }, packages))
       .toMatchObject({ description: 'Unable to rate [address] for package 1.', affectedField: 'Box 1' });
   });
