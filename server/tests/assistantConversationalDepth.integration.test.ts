@@ -11,11 +11,11 @@ const prompts = ["Show me Brainstorm Print's active orders.", "Summarize.", "Aud
 const scope = { organizationId: "synthetic-shop", userId: "synthetic-staff" };
 const actor = { userId: scope.userId, email: null, ipAddress: null, userAgent: null, permissions: ["assistant.internal_staff", "finance:read"] };
 const context = assistantContextEnvelopeSchema.parse({ contextVersion: "v1", route: "/orders", pageTitle: "Orders", capturedAt: new Date().toISOString(), unsavedChanges: false });
-const customers = [{ id: "acct-p", companyName: "Brainstorm Print" }, { id: "acct-q", companyName: "Quartz Studio" }];
+const customers = [{ id: "acct-p", companyName: "Brainstorm Print" }, { id: "acct-q", companyName: "Quartz Studio" }, { id: "acct-t", companyName: "T3 Signs" }];
 const rows = customers.flatMap((customer, i) => [
   { id: `opaque-${i}-w`, orderNumber: `P${i}40`, statusPillValue: "Waiting proof", line: "Window graphics", product: "Clear vinyl", qty: 8 + i, dueDate: `2026-12-0${3 + i}`, total: i ? "115.25" : "98.50", billingStatus: "not_ready", blocker: "Billing is not ready for this order." },
   { id: `opaque-${i}-k`, orderNumber: `P${i}15`, statusPillValue: "Design", line: "Counter cards", product: "Tent card", qty: 125 + i, dueDate: `2026-12-0${6 + i}`, total: i ? "213.00" : "162.75", billingStatus: "ready", blocker: "Review 1 queued production job." },
-].map(row => ({ ...row, customer, state: "open", status: "new", priority: "normal", createdAt: new Date() })));
+].map((row, index) => ({ ...row, orderNumber: i === 2 ? ["20704", "20705"][index] : row.orderNumber, customer, state: "open", status: "new", priority: "normal", createdAt: new Date() })));
 
 // Store only what AssistantService actually saved. Reopening the service on each turn
 // prevents a script-local transcript or provider continuation from carrying the subject.
@@ -40,13 +40,15 @@ function storage() {
   return { conversation, repo, tasks };
 }
 
-test("five turns retain the displayed order through summary, audit and attention; a new customer replaces it", async () => {
+test("displayed order references survive follow-ups and bind a new customer's production request to review only", async () => {
   process.env.DATABASE_URL ??= "postgresql://unused:unused@127.0.0.1:1/unused_test";
   const { AssistantService } = await import("../services/assistant/assistantService");
   const { createAssistantCustomerResolutionTool } = await import("../services/assistant/analyticsReportingTools");
   const { createStage2OrderProductToolAdapters } = await import("../services/assistant/orderProductOperationalTools");
   const { ConfiguredAssistantOperatorDecisionProvider } = await import("../services/assistant/operatorDecisionProvider");
   const { OpenAiCompatibleBugReviewProvider } = await import("../services/ai/providers/configuredProvider");
+  const { createAssistantOperatorToolExecutor } = await import("../services/assistant/operatorToolExecutor");
+  const { productionOperationsService } = await import("../services/assistant/productionOperationsService");
   const { conversation, repo, tasks } = storage();
   const resolveCustomer = jest.fn(async (org: string, name: string) => {
     const c = customers.find(customer => customer.companyName === name && org === scope.organizationId)!;
@@ -74,9 +76,29 @@ test("five turns retain the displayed order through summary, audit and attention
     "orders.get_summary": createStage2OrderProductToolAdapters({ repository: { getOrder, getOrderLineItems, getOrderProduction, getOrderInvoices } as any, logOrderSummaryStep: () => {} })["orders.get_summary"]!,
   };
   const gateway = new AssistantOrchestrationService(adapters);
-  const execute = jest.fn(async ({ toolName, arguments: args, context: trusted }: any) => gateway.executeTool(toolName, args, trusted));
+  const intake = "production.intake_line_items";
+  const target = rows.find(r => r.orderNumber === "20704")!;
+  const [targetLine] = lines.filter(l => l.orderId === target.id);
+  const summary = `Review production intake for order ${target.orderNumber}. GO is required; nothing has been scheduled.`;
+  const fingerprint = "c".repeat(64), sessionId = "synthetic-intake-review";
+  const prepare = jest.spyOn(productionOperationsService, "prepareIntake").mockImplementation(async input => ({
+    version: "v1", status: "reviewed", readOnly: true, executionAvailable: true, fingerprint,
+    input: { organizationId: input.organizationId, actorUserId: input.userId, orderId: input.orderId, lineItemIds: input.lineItemIds },
+    limitations: ["Review only"], lines: [{ lineItemId: targetLine.id, currentStatus: "new", currentWorkflowState: "new", productionEligible: true,
+      fingerprint, activeOwnerJobIds: [], historicalJobCount: 0, initialRoute: { stationKey: "print", stepKey: "queue", reason: "configured" },
+      targetWorkflowState: "ready_for_production", routingMode: "initial_route", proofRelease: null, credit: null, blockers: [],
+      expectedEffects: { action: "create_owner", stationKey: "print", stepKey: "queue", workflowState: "ready_for_production" } }],
+    proposal: { commandName: intake, summary, reviewedLines: [`${targetLine.id}: would create job at print/queue`],
+      sourceLinks: [{ label: "Open order", href: `/orders/${target.id}` }], productionIntakeSessionId: sessionId, proposalFingerprint: fingerprint },
+  }));
+  const confirmed = jest.spyOn(productionOperationsService, "executeConfirmed").mockImplementation(async () => { throw new Error("Unexpected GO"); });
+  const execute = jest.fn(async (input: any, native: ReturnType<typeof createAssistantOperatorToolExecutor>) => {
+    if (input.toolName in adapters) return gateway.executeTool(input.toolName, input.arguments, input.context);
+    if (["application.operations", "application.prepare_change"].includes(input.toolName)) return native.execute(input);
+    throw new Error(`Unexpected tool ${input.toolName}`);
+  });
   const resolver = { resolveProvider: async () => ({ enabled: true, provider: "openai", endpoint: "https://api.openai.com/v1/chat/completions", model: "gpt-4o-mini", apiKey: "synthetic" }) };
-  const sequence = [...prompts, "Show me Quartz Studio's active orders.", prompts[4]];
+  const sequence = [...prompts, "Show me Quartz Studio's active orders.", prompts[4], "Show me T3 Signs' active orders.", "Put order 20704 into production."];
   let turn = 0;
   let scriptError: unknown;
   const wire = jest.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
@@ -90,8 +112,9 @@ test("five turns retain the displayed order through summary, audit and attention
       const call = (name: string, args: object, index = 0) => ({ id: `c-${turn}-${observed.length}-${index}`, type: "function", function: { name: tools.find((t: any) => t.function.description.startsWith(`${name}:`)).function.name, arguments: JSON.stringify(args) } });
       let calls: ReturnType<typeof call>[] = [];
       let content: string | null = null;
-      if (turn === 0 || turn === 5) {
-        if (!observed.length) calls = [call("analytics.resolve_customer", { query: customers[turn === 0 ? 0 : 1].companyName })];
+      const customer = customers[turn < 5 ? 0 : turn < 7 ? 1 : 2];
+      if (turn === 0 || turn === 5 || turn === 7) {
+        if (!observed.length) calls = [call("analytics.resolve_customer", { query: customer.companyName })];
         else if (observed.length === 1) calls = [call("orders.search", { customerId: observed[0].customer.id, state: "open" })];
         else {
           const orders = [...observed[1].orders].sort((a, b) => a.status.localeCompare(b.status));
@@ -100,9 +123,19 @@ test("five turns retain the displayed order through summary, audit and attention
         }
       } else {
         const records = current.activeTask.displayedOrderGroup?.records;
-        const expected = rows.filter(r => r.customer === customers[turn < 5 ? 0 : 1]).reverse();
-        expect(records).toEqual(expected.map(r => ({ orderId: r.id, orderNumber: r.orderNumber })));
-        if (turn === 3) {
+        const expected = rows.filter(r => r.customer === customer).reverse();
+        expect(records).toEqual(expected.map(r => expect.objectContaining({ orderId: r.id, orderNumber: r.orderNumber })));
+        if (turn === 8) {
+          expect(current.activeTask.displayedOrderGroup.source).toBe("orders.search");
+          const ref = records.find((r: any) => r.orderNumber === "20704");
+          if (!observed.length) calls = [call("orders.get_summary", { orderId: ref.orderId }), call("application.operations", { operation: intake }, 1)];
+          else if (observed.length === 2) {
+            expect(observed[0]).toMatchObject({ order: { recordId: ref.orderId }, operational: { coverage: { lineItems: "complete" } } });
+            expect(observed[1]).toMatchObject({ name: intake, confirmation: "GO after review" });
+            // The server must supply the IDs from verified evidence. The model supplies neither.
+            calls = [call("application.prepare_change", { operation: observed[1].name, arguments: {} })];
+          } else { expect(observed[2]).toMatchObject({ status: "reviewed", readOnly: true }); content = observed[2].response; }
+        } else if (turn === 3) {
           // This is a synthesis of the immediately preceding audit, not a new read.
           content = history.at(-1)!.content.split("\n").map((line: string) => {
             return `${line.slice(0, line.indexOf(": "))}: ${line.split(" | Attention: ")[1]}`;
@@ -134,19 +167,29 @@ test("five turns retain the displayed order through summary, audit and attention
     for (; turn < sequence.length; turn++) {
       const service = new AssistantService(repo as any, { getCapabilities: async () => ({ enabled: true, toolsEnabled: true, providerConfigured: true }) }, undefined, undefined, undefined, undefined, undefined,
         () => new ConfiguredAssistantOperatorDecisionProvider(scope.organizationId, new OpenAiCompatibleBugReviewProvider(), resolver as any), tasks as any, undefined,
-        () => ({ catalog: trusted => gateway.catalog(trusted).filter(t => t.name in adapters), execute }), resolver as any);
+        (audit, semanticTools) => {
+          const native = createAssistantOperatorToolExecutor(audit, semanticTools);
+          return { ...native, execute: input => execute(input, native) };
+        }, resolver as any);
       const start = performance.now(), wires = wire.mock.calls.length, reads = execute.mock.calls.length;
-      const result = await service.createTurn(scope, conversation.id, actor, { message: sequence[turn], context, attachmentIds: [] });
+      const result = await service.createTurn(scope, conversation.id, { ...actor, permissions: [...actor.permissions, "assistant.production.intake_line_items"] }, { message: sequence[turn], context, attachmentIds: [] });
       if (scriptError) throw scriptError;
       const calls = execute.mock.calls.slice(reads).map(([input]) => [input.toolName, input.arguments]);
       metrics.push({ turn: turn + 1, ms: +(performance.now() - start).toFixed(1), providerCalls: wire.mock.calls.length - wires, toolCalls: calls.length });
       expect(result.status).toBe("responded");
-      expect(result.assistantMessage.structuredCards).not.toEqual(expect.arrayContaining([expect.objectContaining({ kind: "action_proposal" })]));
-      const [second, first] = rows.filter(r => r.customer === customers[turn < 5 ? 0 : 1]);
+      if (turn !== 8) expect(result.assistantMessage.structuredCards).not.toEqual(expect.arrayContaining([expect.objectContaining({ kind: "action_proposal" })]));
+      const [second, first] = rows.filter(r => r.customer === customers[turn < 5 ? 0 : turn < 7 ? 1 : 2]);
       const answer = result.assistantMessage.content;
-      if (turn === 0 || turn === 5) {
+      if (turn === 0 || turn === 5 || turn === 7) {
         expect(calls.map(([name]) => name)).toEqual(["analytics.resolve_customer", "orders.search"]);
         expect(answer).toBe(`Design: 1; Waiting proof: 1\n- ${first.orderNumber}: Design\n- ${second.orderNumber}: Waiting proof`);
+      } else if (turn === 8) {
+        expect(calls).toEqual([["orders.get_summary", { orderId: target.id }], ["application.operations", { operation: intake }], ["application.prepare_change", { operation: intake, arguments: {} }]]);
+        expect(prepare).toHaveBeenCalledTimes(1);
+        expect(prepare).toHaveBeenCalledWith({ ...scope, conversationId: conversation.id, orderId: target.id, lineItemIds: [targetLine.id], reviewOnly: false });
+        expect(answer).toBe(summary);
+        expect(result.assistantMessage.structuredCards?.filter(card => card.kind === "action_proposal")).toEqual([expect.objectContaining({ summary,
+          sourceLinks: [{ label: "Open order", href: `/orders/${target.id}` }], plan: { action: intake, productionIntakeSessionId: sessionId, proposalFingerprint: fingerprint } })]);
       } else {
         const selected = turn === 4 || turn === 6 ? [second] : [first, second];
         expect(calls).toEqual(turn === 3 ? [] : selected.map(row => ["orders.get_summary", { orderId: row.id }]));
@@ -162,12 +205,13 @@ test("five turns retain the displayed order through summary, audit and attention
       }
       if (turn >= 5) expect(answer).not.toMatch(/P0(?:15|40)|Brainstorm/);
     }
-    expect(conversation.messages).toHaveLength(14);
+    expect(conversation.messages).toHaveLength(18);
+    expect(confirmed).not.toHaveBeenCalled();
     expect(resolveCustomer.mock.calls).toEqual(customers.map(c => [scope.organizationId, c.companyName]));
     expect(getAllOrdersPaginated.mock.calls).toEqual(customers.map(c => [scope.organizationId, expect.objectContaining({ customerId: c.id, state: "open" })]));
     const detailLookups = getOrder.mock.calls.map(([org, { orderId }]) => [org, orderId]);
-    expect(detailLookups).toHaveLength(6);
+    expect(detailLookups).toHaveLength(7);
     for (const read of [getOrderLineItems, getOrderProduction, getOrderInvoices]) expect(read.mock.calls).toEqual(detailLookups);
     console.log("Synthetic createTurn observations (scripted HTTP transport, in-memory storage; NOT live model or database latency):", metrics);
-  } finally { wire.mockRestore(); traces.mockRestore(); }
+  } finally { wire.mockRestore(); traces.mockRestore(); prepare.mockRestore(); confirmed.mockRestore(); }
 });

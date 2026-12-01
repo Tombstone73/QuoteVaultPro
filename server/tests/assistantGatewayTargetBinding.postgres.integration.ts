@@ -116,7 +116,7 @@ function app(t: Tenant, userId = actor) {
   return application;
 }
 
-async function prepare(t: Tenant, mode: "list" | "decoy", options: { retry?: boolean; expectProposal?: boolean; readId?: string; afterSummary?: () => Promise<void> } = {}) {
+async function prepare(t: Tenant, mode: "list" | "decoy", options: { retry?: boolean; expectProposal?: boolean; readId?: string; afterSummary?: () => Promise<void>; refreshSearchAfterSummary?: boolean } = {}) {
   const context = page(t, mode), scope = { organizationId: t.org, userId: actor }, repository = new DrizzleAssistantRepository();
   const conversation = await repository.createConversation({ ...scope, title: "Synthetic off-page 20704 target binding" });
   const goal = "Put order 20704 into production.";
@@ -128,6 +128,7 @@ async function prepare(t: Tenant, mode: "list" | "decoy", options: { retry?: boo
     ...(options.retry ? [prepareCall] : []),
     { toolName: "orders.search", arguments: { query: "20704" } },
     { toolName: "orders.get_summary", arguments: { orderId: options.readId ?? t.target.orderId } },
+    ...(options.refreshSearchAfterSummary ? [{ toolName: "orders.search", arguments: { query: "20704" } }] : []),
     { toolName: "application.operations", arguments: { entityType: "order" } },
     { toolName: "application.operations", arguments: { operation } },
     prepareCall,
@@ -160,6 +161,7 @@ async function prepare(t: Tenant, mode: "list" | "decoy", options: { retry?: boo
     undefined, undefined, undefined, undefined, undefined, () => provider, undefined, undefined,
     (audit, semanticTools) => {
       const actual = createAssistantOperatorToolExecutor(audit, semanticTools);
+      expect(typeof actual.verifiedTargetArguments).toBe("function");
       return { ...actual, execute: async input => {
         calls.push({ toolName: input.toolName, arguments: input.arguments } as typeof expected[number]);
         expect(input.context.scope).toEqual(scope);
@@ -267,15 +269,38 @@ test("native line changes after off-page GO review stale the intake without sche
   onlyChanged(before, await snapshot(), executionTables.filter(table => !["orders", "order_line_items", "production_jobs", "production_events", "audit_logs", "order_audit_log", "production_station_steps"].includes(table)));
 });
 
-test("fresh native hold after a successful off-page summary cannot be replaced with stale read eligibility", async () => {
+test("fresh native hold and newer canonical count mismatch invalidate old off-page eligibility and membership", async () => {
   const t = await tenant(), before = await saved(t, t.decoy);
   let heldBeforePreparation: Awaited<ReturnType<typeof saved>> | undefined;
+  let heldSnapshot: Awaited<ReturnType<typeof snapshot>> | undefined;
   await prepare(t, "list", { expectProposal: false, afterSummary: async () => {
     await db.update(schema.orderLineItems).set({ workflowState: "on_hold" }).where(eq(schema.orderLineItems.id, t.target.lineIds[0]));
     heldBeforePreparation = await saved(t);
+    heldSnapshot = await snapshot();
   } });
   const current = await saved(t);
   expect(current).toEqual(heldBeforePreparation);
   expect(current.lines[0].workflowState).toBe("on_hold"); expect(current.jobs).toEqual([]); expect(current.events).toEqual([]);
   expect(await saved(t, t.decoy)).toEqual(before);
+  onlyChanged(heldSnapshot!, await snapshot(), aiTables);
+
+  const changed = await tenant(), changedDecoy = await saved(changed, changed.decoy);
+  let changedNative: Awaited<ReturnType<typeof saved>> | undefined;
+  let changedSnapshot: Awaited<ReturnType<typeof snapshot>> | undefined;
+  const attempt = await prepare(changed, "list", { expectProposal: false, refreshSearchAfterSummary: true, afterSummary: async () => {
+    // A real newly persisted canonical line changes the subsequent native list
+    // count. Do not fabricate a read DTO or merge old IDs with this new count.
+    await db.insert(schema.orderLineItems).values({ id: randomUUID(), orderId: changed.target.orderId, productId: changed.product, sortOrder: 1,
+      description: "Synthetic concurrently added eligible line", quantity: 1, unitPrice: "0.00", totalPrice: "0.00", workflowState: "new", status: "new",
+      requiresPrepress: false, requiresDesign: false, requiresProofApproval: false });
+    changedNative = await saved(changed); changedSnapshot = await snapshot();
+  } });
+  const oldSummary = attempt.observed.find(item => item.toolName === "orders.get_summary");
+  expect(oldSummary.result.data.operational).toMatchObject({ coverage: { lineItems: "complete" }, lineItems: [{ lineItemId: changed.target.lineIds[0] }] });
+  const searches = attempt.observed.filter(item => item.toolName === "orders.search");
+  expect(searches).toHaveLength(2);
+  expect(searches[1].result.data.orders).toEqual(expect.arrayContaining([expect.objectContaining({ orderId: changed.target.orderId, summary: expect.objectContaining({ lineItemsCount: 2 }) })]));
+  expect(attempt.observed.at(-1)).toMatchObject({ toolName: "application.prepare_change", status: "rejected", failureCode: "target_binding_rejected" });
+  expect(await saved(changed)).toEqual(changedNative); expect((await saved(changed)).jobs).toEqual([]);
+  expect(await saved(changed, changed.decoy)).toEqual(changedDecoy); onlyChanged(changedSnapshot!, await snapshot(), aiTables);
 });
