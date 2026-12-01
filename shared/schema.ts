@@ -24,6 +24,7 @@ import {
   text,
   timestamp,
   varchar,
+  uuid,
 } from "drizzle-orm/pg-core";
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod";
@@ -7518,6 +7519,33 @@ export const purchaseOrders = pgTable('purchase_orders', {
   index('purchase_orders_issue_date_idx').on(table.issueDate),
   uniqueIndex('purchase_orders_org_po_number_unique').on(table.organizationId, table.poNumber),
   uniqueIndex('purchase_orders_org_vendor_id_unique').on(table.organizationId, table.vendorId, table.id),
+]);
+
+export const purchaseOrderPayments = pgTable('purchase_order_payments', {
+  id: varchar('id').primaryKey().default(sql`gen_random_uuid()`),
+  organizationId: varchar('organization_id').notNull(),
+  purchaseOrderId: varchar('purchase_order_id').notNull(),
+  vendorId: varchar('vendor_id').notNull(),
+  requestId: uuid('request_id').notNull(),
+  amount: decimal('amount', { precision: 10, scale: 2 }).notNull(),
+  currency: varchar('currency', { length: 3 }).$type<'USD'>().notNull().default('USD'),
+  method: varchar('method', { length: 50 }).$type<import('./paymentMethodCatalog').StaffPaymentMethod>().notNull(),
+  paymentDate: date('payment_date').notNull(),
+  reference: varchar('reference', { length: 150 }),
+  notes: text('notes'),
+  recordedByUserId: varchar('recorded_by_user_id').notNull().references(() => users.id, { onDelete: 'restrict' }),
+  recordedByName: text('recorded_by_name'),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  voidedAt: timestamp('voided_at', { withTimezone: true }),
+  voidedByUserId: varchar('voided_by_user_id').references(() => users.id, { onDelete: 'restrict' }),
+  voidedByName: text('voided_by_name'),
+  voidReason: text('void_reason'),
+}, table => [
+  foreignKey({ name: 'po_payment_identity_fk', columns: [table.organizationId, table.vendorId, table.purchaseOrderId],
+    foreignColumns: [purchaseOrders.organizationId, purchaseOrders.vendorId, purchaseOrders.id] }).onDelete('restrict'),
+  uniqueIndex('po_payment_request_unique').on(table.organizationId, table.purchaseOrderId, table.requestId),
+  index('po_payment_recorded_by_idx').on(table.recordedByUserId),
+  index('po_payment_voided_by_idx').on(table.voidedByUserId).where(sql`voided_by_user_id IS NOT NULL`),
 ]);
 
 // Native evidence survives deletion of the originating upload or chat. Never

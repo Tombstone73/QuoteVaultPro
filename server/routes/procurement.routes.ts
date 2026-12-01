@@ -26,6 +26,7 @@ import type { Express, Request, Response } from "express";
 import { createHash } from "node:crypto";
 import { documentEmailRecipientInputSchema, parseDocumentEmailRecipients } from "@shared/documentEmailRecipients";
 import { actualPurchaseCostSchema, purchaseQuantity } from "@shared/purchaseOrderWorkflow";
+import { recordPurchaseOrderPaymentSchema, voidPurchaseOrderPaymentSchema } from "@shared/purchaseOrderPayments";
 import { buildOrderCreationFingerprint } from "./helpers/orderCreationIdempotency.helpers";
 import { getInvoiceEmailDeliveryFailureKind } from "../services/invoiceEmailDeliveryFailure";
 import { purchaseOrderPdfFilename } from "../lib/purchaseOrderPdf";
@@ -336,6 +337,36 @@ export function registerProcurementRoutes(
       })).min(1).max(500) }).parse(req.body);
       const updated = await storage.receivePurchaseOrderLines(getRequestOrganizationId(req)!, req.params.id, items, purchaseOrderActor(req), expectedVersion);
       res.json({ success: true, data: updated });
+    } catch (error) {
+      purchaseOrderFailure(res, error);
+    }
+  });
+
+  app.get('/api/purchase-orders/:id/payments', isAuthenticated, tenantContext, async (req, res) => {
+    res.set('Cache-Control', 'private, no-store');
+    try {
+      const data = await storage.getPurchaseOrderPayments(getRequestOrganizationId(req)!, req.params.id);
+      res.json({ success: true, data });
+    } catch (error) {
+      purchaseOrderFailure(res, error);
+    }
+  });
+
+  app.post('/api/purchase-orders/:id/payments', isAuthenticated, tenantContext, isAdminOrOwner, async (req, res) => {
+    try {
+      const input = recordPurchaseOrderPaymentSchema.parse(req.body);
+      const data = await storage.recordPurchaseOrderPayment(getRequestOrganizationId(req)!, req.params.id, input, purchaseOrderActor(req));
+      res.json({ success: true, data });
+    } catch (error) {
+      purchaseOrderFailure(res, error);
+    }
+  });
+
+  app.post('/api/purchase-orders/:id/payments/:paymentId/void', isAuthenticated, tenantContext, isAdminOrOwner, async (req, res) => {
+    try {
+      const { reason } = voidPurchaseOrderPaymentSchema.parse(req.body);
+      const data = await storage.voidPurchaseOrderPayment(getRequestOrganizationId(req)!, req.params.id, req.params.paymentId, reason, purchaseOrderActor(req));
+      res.json({ success: true, data });
     } catch (error) {
       purchaseOrderFailure(res, error);
     }

@@ -4,6 +4,7 @@ import {
     auditLogs, companySettings, orders, vendors, purchaseOrderRevisions, type PurchaseOrderSnapshot,
     purchaseOrders,
     purchaseOrderLineItems,
+    purchaseOrderPayments,
     materials,
     type Vendor,
     type InsertVendor,
@@ -18,6 +19,8 @@ import {
     scaledDecimal, formatScaledDecimal, roundPurchaseDecimal, type ActualPurchaseCost, type ActualPurchaseCostInput,
 } from "@shared/purchaseOrderWorkflow";
 import { actualPurchaseLandedCosts, expectedPurchaseLandedCosts } from "@shared/purchaseLandedCosts";
+import { canRecordPurchaseOrderPayment, type PurchaseOrderPaymentEntry, type PurchaseOrderPaymentHistory,
+    type RecordPurchaseOrderPayment } from "@shared/purchaseOrderPayments";
 import type { InventoryRepository } from "./inventory.repo";
 import { generatePurchaseOrderPdf } from "../lib/purchaseOrderPdf";
 import { recoverPurchaseOrderIssuance } from "../lib/purchaseOrderLegacyBaseline";
@@ -35,6 +38,15 @@ type PurchaseOrderExecutor = typeof db | PurchaseOrderTransaction;
 export type PurchaseOrderActor = { userId: string; userName?: string | null; ipAddress?: string; userAgent?: string };
 function poError(message: string, statusCode = 400) {
     return Object.assign(new Error(message), { statusCode });
+}
+
+function purchaseOrderPaymentEntry(payment: typeof purchaseOrderPayments.$inferSelect): PurchaseOrderPaymentEntry {
+    return {
+        id: payment.id, amount: payment.amount, currency: payment.currency, method: payment.method,
+        paymentDate: payment.paymentDate, reference: payment.reference, notes: payment.notes,
+        recordedBy: payment.recordedByName, createdAt: payment.createdAt.toISOString(),
+        voidedAt: payment.voidedAt?.toISOString() ?? null, voidedBy: payment.voidedByName, voidReason: payment.voidReason,
+    };
 }
 
 type PurchaseOrderRelatedOrderSummary = {
@@ -499,6 +511,10 @@ export class AccountingRepository {
             if (isRevision && !revisionReason) throw poError('Enter a reason for revising this issued purchase order.');
             if (input.vendorId && input.vendorId !== po.vendorId) {
                 if (existing.some(line => scaledDecimal(line.quantityReceived, 2) > BigInt(0))) throw poError('The vendor cannot change after receipt.');
+                const [payment] = await tx.select({ id: purchaseOrderPayments.id }).from(purchaseOrderPayments).where(and(
+                    eq(purchaseOrderPayments.organizationId, organizationId), eq(purchaseOrderPayments.purchaseOrderId, id),
+                )).limit(1);
+                if (payment) throw poError('The vendor cannot change after vendor payment history has been recorded.', 409);
                 await this.requireVendor(tx, organizationId, input.vendorId);
             }
             const charges = {
@@ -617,6 +633,76 @@ export class AccountingRepository {
             }).where(this.poScope(organizationId, id)).returning();
             await this.auditPurchaseOrder(tx, updated, actor, 'ARCHIVE_AGREEMENT', 'Archived the current saved agreement', null, { revision });
             return updated;
+        });
+    }
+
+    async getPurchaseOrderPayments(organizationId: string, id: string): Promise<PurchaseOrderPaymentHistory> {
+        // One statement keeps the payable amount and payment history on the same read snapshot.
+        const rows = await this.dbInstance.select({
+            actualTotal: purchaseOrders.actualTotal, actualProvisional: purchaseOrders.actualProvisional,
+            status: purchaseOrders.status, payment: getTableColumns(purchaseOrderPayments),
+        }).from(purchaseOrders).leftJoin(purchaseOrderPayments, and(
+            eq(purchaseOrderPayments.organizationId, purchaseOrders.organizationId),
+            eq(purchaseOrderPayments.purchaseOrderId, purchaseOrders.id),
+        )).where(this.poScope(organizationId, id))
+            .orderBy(desc(purchaseOrderPayments.paymentDate), desc(purchaseOrderPayments.createdAt), desc(purchaseOrderPayments.id));
+        const po = rows[0];
+        if (!po) throw poError('Purchase order not found.', 404);
+        const entries = rows.flatMap(row => row.payment ? [purchaseOrderPaymentEntry(row.payment)] : []);
+        const paid = entries.reduce((sum, row) => row.voidedAt ? sum : sum + scaledDecimal(row.amount, 2), BigInt(0));
+        const totalPayable = po.actualProvisional || po.status === 'partially_received' || !canRecordPurchaseOrderPayment(po.status)
+            ? null : po.actualTotal;
+        const balance = totalPayable === null ? null : scaledDecimal(totalPayable, 2) - paid;
+        return {
+            currency: "USD", entries, totalPayable, totalPaid: formatScaledDecimal(paid, 2),
+            balance: balance === null ? null : formatScaledDecimal(balance, 2),
+            status: balance === null ? null : balance <= BigInt(0) ? "paid" : paid > BigInt(0) ? "partially_paid" : "unpaid",
+        };
+    }
+
+    async recordPurchaseOrderPayment(organizationId: string, id: string, data: RecordPurchaseOrderPayment, actor: PurchaseOrderActor) {
+        return this.dbInstance.transaction(async tx => {
+            // Use the same lock as PO edits so vendor ownership and eligibility cannot change mid-recording.
+            const po = await this.lockPurchaseOrder(tx, organizationId, id);
+            const scope = and(eq(purchaseOrderPayments.organizationId, organizationId), eq(purchaseOrderPayments.purchaseOrderId, id));
+            const [previous] = await tx.select().from(purchaseOrderPayments).where(and(scope, eq(purchaseOrderPayments.requestId, data.requestId)));
+            if (previous) {
+                if (previous.recordedByUserId !== actor.userId || previous.amount !== data.amount || previous.method !== data.method
+                    || previous.paymentDate !== data.paymentDate || previous.reference !== data.reference || previous.notes !== data.notes) {
+                    throw poError('This request already recorded a different payment. Review Payment History.', 409);
+                }
+                return purchaseOrderPaymentEntry(previous);
+            }
+            if (!canRecordPurchaseOrderPayment(po.status)) throw poError('Record payments on an issued purchase order.', 409);
+            const [record] = await tx.insert(purchaseOrderPayments).values({
+                ...data, organizationId, purchaseOrderId: id, vendorId: po.vendorId,
+                recordedByUserId: actor.userId, recordedByName: actor.userName,
+            }).returning();
+            const entry = purchaseOrderPaymentEntry(record);
+            await this.auditPurchaseOrder(tx, po, actor, 'PAYMENT_RECORDED', 'Recorded a vendor payment', null,
+                { paymentId: entry.id, amount: entry.amount, currency: entry.currency, method: entry.method, paymentDate: entry.paymentDate });
+            return entry;
+        });
+    }
+
+    async voidPurchaseOrderPayment(organizationId: string, id: string, paymentId: string, reason: string, actor: PurchaseOrderActor) {
+        return this.dbInstance.transaction(async tx => {
+            const po = await this.lockPurchaseOrder(tx, organizationId, id);
+            const scope = and(eq(purchaseOrderPayments.organizationId, organizationId), eq(purchaseOrderPayments.purchaseOrderId, id),
+                eq(purchaseOrderPayments.id, paymentId));
+            const [record] = await tx.select().from(purchaseOrderPayments).where(scope);
+            if (!record) throw poError('Vendor payment not found.', 404);
+            if (record.voidedAt) {
+                if (record.voidedByUserId === actor.userId && record.voidReason === reason) return purchaseOrderPaymentEntry(record);
+                throw poError('This vendor payment is already voided. Review Payment History.', 409);
+            }
+            const [corrected] = await tx.update(purchaseOrderPayments).set({
+                voidedAt: new Date(), voidedByUserId: actor.userId, voidedByName: actor.userName, voidReason: reason,
+            }).where(scope).returning();
+            const entry = purchaseOrderPaymentEntry(corrected);
+            await this.auditPurchaseOrder(tx, po, actor, 'PAYMENT_VOIDED', 'Voided a vendor payment entry',
+                { paymentId, amount: entry.amount, currency: entry.currency }, { paymentId, voidedAt: entry.voidedAt, reason });
+            return entry;
         });
     }
 

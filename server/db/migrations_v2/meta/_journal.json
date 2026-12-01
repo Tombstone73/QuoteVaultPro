@@ -1814,6 +1814,13 @@
       "when": 1796256000000,
       "tag": "0265_purchase_order_vendor_documents",
       "breakpoints": true
+    },
+    {
+      "idx": 265,
+      "version": "7",
+      "when": 1796342400000,
+      "tag": "0266_purchase_order_payments",
+      "breakpoints": true
     }
   ]
 }

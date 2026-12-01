@@ -4,7 +4,7 @@ import express from "express";
 import request from "supertest";
 import { and, eq } from "drizzle-orm";
 import { db } from "../db";
-import { auditLogs, customers, inventoryAdjustments, materialProductLinks, materials, orders, organizations, payments, products, purchaseOrderLineItems, purchaseOrderRevisions, purchaseOrders, users, vendors } from "@shared/schema";
+import { accountingSyncJobs, auditLogs, customers, inventoryAdjustments, materialProductLinks, materials, orders, organizations, payments, products, purchaseOrderLineItems, purchaseOrderPayments, purchaseOrderRevisions, purchaseOrders, users, vendors } from "@shared/schema";
 import { registerProcurementRoutes } from "../routes/procurement.routes";
 import { registerOrderRoutes } from "../routes/orders.routes";
 import { safeTestDatabaseUrl } from "./helpers/safeTestDatabase";
@@ -338,6 +338,118 @@ test("tenant scope and staff permissions protect vendor, purchase orders, revisi
   expect((await app(org, false).patch(path + "/workflow").send({ expectedVersion: issued.version })).status).toBe(403);
   expect((await app(org, false).post(path + "/actual-costs").send({})).status).toBe(403);
   expect((await app(org, false).post(path + "/email").send({})).status).toBe(403);
+});
+
+test("vendor payments persist before receipt and after close, reconcile finalized PO costs, and preserve financial and inventory boundaries", async () => {
+  const [material] = await db.insert(materials).values({
+    organizationId: org, name: "Payment stock fixture", sku: randomUUID(), type: "sheet", costPerUnit: "5",
+    materialForm: "sheet", inventoryUnit: "each", consumptionUnit: "each",
+  }).returning();
+  const po = await create(draft([{ ...line("Stock", "2", "500"), materialId: material.id }]));
+  const issued = await issue(po);
+  const poPath = endpoint + "/" + po.id;
+  const path = poPath + "/payments";
+  const check = { requestId: randomUUID(), amount: "600", method: "check", paymentDate: "2026-12-01", reference: "1524", notes: "Prepayment" };
+  const [stockBefore] = await db.select().from(materials).where(eq(materials.id, material.id));
+  const receivingBefore = await db.select().from(purchaseOrderLineItems).where(eq(purchaseOrderLineItems.purchaseOrderId, po.id));
+  const customerPayments = await db.select({ id: payments.id }).from(payments);
+  const qbJobs = await db.select({ id: accountingSyncJobs.id }).from(accountingSyncJobs);
+  const fetchSpy = jest.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Vendor payment recording unexpectedly called an external service"));
+  try {
+    const [recorded, retry] = await Promise.all([app().post(path).send(check), app().post(path).send({ ...check, amount: "600.00" })]);
+    expect([recorded.status, retry.status]).toEqual([200, 200]);
+    expect(recorded.body.data).toEqual(retry.body.data);
+    expect(recorded.body.data).toMatchObject({ method: "check", amount: "600.00", currency: "USD", reference: "1524", recordedBy: "Synthetic Buyer" });
+    expect((await app().post(path).send({ ...check, amount: "601" })).status).toBe(409);
+    expect((await app().get(path)).body.data).toMatchObject({ totalPaid: "600.00", totalPayable: null, balance: null, status: null });
+    expect((await app().get(poPath)).body.data).toMatchObject({ status: "issued", version: issued.version, actualTotal: null });
+    expect(await db.select().from(materials).where(eq(materials.id, material.id))).toEqual([stockBefore]);
+    expect(await db.select().from(purchaseOrderLineItems).where(eq(purchaseOrderLineItems.purchaseOrderId, po.id))).toEqual(receivingBefore);
+    expect((await app().patch(poPath + "/workflow").send({
+      expectedVersion: issued.version, revisionReason: "Vendor correction", vendorId: alternateVendor,
+    })).status).toBe(409);
+
+    const receipt = await app().post(poPath + "/receipts").send({ expectedVersion: issued.version,
+      items: [{ lineItemId: po.lineItems[0].id, quantityToReceive: "2" }] });
+    expect(receipt.status).toBe(200);
+    const recordCost = (version: number, final: boolean) => app().post(poPath + "/actual-costs").send({
+      expectedVersion: version, lineId: po.lineItems[0].id, quantity: "2", unitCost: "500", final,
+      reason: "Vendor invoice verified", date: "2026-12-01",
+    });
+    const provisional = await recordCost(receipt.body.data.version, false);
+    expect(provisional.status).toBe(200);
+    expect((await app().get(path)).body.data).toMatchObject({ totalPaid: "600.00", totalPayable: null, balance: null, status: null });
+    const final = await recordCost(provisional.body.data.version, true);
+    expect(final.status).toBe(200);
+    expect((await app().get(path)).body.data).toMatchObject({
+      totalPayable: "1000.00", totalPaid: "600.00", balance: "400.00", status: "partially_paid",
+    });
+    const closed = await app().patch(poPath + "/workflow").send({ expectedVersion: final.body.data.version, status: "closed" });
+    expect(closed.status).toBe(200);
+    const [poBefore] = await db.select().from(purchaseOrders).where(eq(purchaseOrders.id, po.id));
+    const [receivedStock] = await db.select().from(materials).where(eq(materials.id, material.id));
+    const receivedLines = await db.select().from(purchaseOrderLineItems).where(eq(purchaseOrderLineItems.purchaseOrderId, po.id));
+
+    for (const payment of [{ method: "ach", amount: "250.00", reference: "ACH-1" }, { method: "credit_card", amount: "150.00", reference: "CARD-1" }]) {
+      const response = await app().post(path).send({ ...payment, requestId: randomUUID(), paymentDate: "2026-12-02" });
+      expect(response.status).toBe(200);
+      expect(response.body.data).toMatchObject(payment);
+    }
+    const history = (await app().get(path)).body.data;
+    expect(history).toMatchObject({ totalPayable: "1000.00", totalPaid: "1000.00", balance: "0.00", status: "paid" });
+    expect(history.entries).toHaveLength(3);
+    expect(await db.select().from(purchaseOrderPayments).where(eq(purchaseOrderPayments.purchaseOrderId, po.id))).toEqual(
+      expect.arrayContaining([expect.objectContaining({ organizationId: org, vendorId, recordedByUserId: actor, requestId: check.requestId })]));
+    expect(await db.select().from(purchaseOrders).where(eq(purchaseOrders.id, po.id))).toEqual([poBefore]);
+    expect(await db.select().from(materials).where(eq(materials.id, material.id))).toEqual([receivedStock]);
+    expect(await db.select().from(purchaseOrderLineItems).where(eq(purchaseOrderLineItems.purchaseOrderId, po.id))).toEqual(receivedLines);
+    expect(await db.select({ id: payments.id }).from(payments)).toEqual(customerPayments);
+    expect(await db.select({ id: accountingSyncJobs.id }).from(accountingSyncJobs)).toEqual(qbJobs);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  } finally { fetchSpy.mockRestore(); }
+});
+
+test("vendor payment permissions and an audited one-time void protect original payment evidence", async () => {
+  const po = await create();
+  const path = endpoint + "/" + po.id + "/payments";
+  const body = { requestId: randomUUID(), amount: "100", method: "check", paymentDate: "2026-12-01", reference: "000219" };
+  expect((await app().post(path).send(body)).status).toBe(409);
+  await issue(po);
+  expect((await app().post(path).send({ ...body, reference: " " })).status).toBe(400);
+  expect((await app(org, false).post(path).send(body)).status).toBe(403);
+  expect((await app(org, true, "anonymous").get(path)).status).toBe(401);
+  expect((await app(org, true, "portal").get(path)).status).toBe(403);
+  expect((await app(otherOrg).get(path)).status).toBe(404);
+  expect((await app(otherOrg).post(path).send(body)).status).toBe(404);
+  const recorded = await app().post(path).send(body);
+  expect(recorded.status).toBe(200);
+  const id = recorded.body.data.id;
+  const voidPath = path + "/" + id + "/void";
+  const reason = { reason: "Entered the wrong check amount" };
+  expect((await app(org, false).post(voidPath).send(reason)).status).toBe(403);
+  expect((await app(otherOrg).post(voidPath).send(reason)).status).toBe(404);
+  expect((await app().post(voidPath).send({ reason: " " })).status).toBe(400);
+  const [first, retry] = await Promise.all([app().post(voidPath).send(reason), app().post(voidPath).send(reason)]);
+  expect([first.status, retry.status]).toEqual([200, 200]);
+  expect(first.body.data).toEqual(retry.body.data);
+  expect((await app().post(voidPath).send({ reason: "Different correction" })).status).toBe(409);
+  const history = (await app().get(path)).body.data;
+  expect(history).toMatchObject({ totalPaid: "0.00", entries: [{ id, amount: "100.00", reference: "000219",
+    voidedBy: "Synthetic Buyer", voidReason: reason.reason, voidedAt: expect.any(String) }] });
+  const events = await db.select().from(auditLogs).where(and(eq(auditLogs.organizationId, org), eq(auditLogs.entityId, po.id)));
+  expect(events.filter(event => event.actionType === "PAYMENT_RECORDED")).toHaveLength(1);
+  expect(events.filter(event => event.actionType === "PAYMENT_VOIDED")).toEqual([expect.objectContaining({
+    userId: actor, oldValues: { paymentId: id, amount: "100.00", currency: "USD" },
+    newValues: { paymentId: id, reason: reason.reason, voidedAt: expect.any(String) },
+  })]);
+  await expect(db.update(purchaseOrderPayments).set({ amount: "1.00" }).where(eq(purchaseOrderPayments.id, id))).rejects.toThrow();
+  await expect(db.delete(purchaseOrderPayments).where(eq(purchaseOrderPayments.id, id))).rejects.toThrow();
+  const replay = await app().post(path).send(body);
+  expect(replay.body.data).toMatchObject({ id, voidedAt: first.body.data.voidedAt });
+  const corrected = await app().post(path).send({ ...body, requestId: randomUUID(), amount: "90" });
+  expect(corrected.status).toBe(200);
+  expect(corrected.body.data.id).not.toBe(id);
+  expect((await app().get(path)).body.data).toMatchObject({ totalPaid: "90.00" });
 });
 
 test("email submits one exact saved PDF with To, CC and BCC and records Gmail acceptance once", async () => {
