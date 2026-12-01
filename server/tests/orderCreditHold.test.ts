@@ -24,9 +24,9 @@ const runner: any = {
 };
 jest.unstable_mockModule('../db', () => ({ db: runner }));
 jest.unstable_mockModule('../services/canonicalPrepressOperations', () => ({ canonicalPrepressOperations: {} }));
-jest.unstable_mockModule('../services/productionScheduling', () => ({ scheduleOrderLineItemsForProduction: jest.fn() }));
+jest.unstable_mockModule('../services/productionScheduling', () => ({ scheduleOrderLineItemsForProduction: jest.fn(), previewReviewedProductionIntake: jest.fn(), executeReviewedProductionIntake: jest.fn() }));
 jest.unstable_mockModule('../services/orderProductionGate', () => ({ assertParentOrderInProductionForJob: jest.fn() }));
-jest.unstable_mockModule('../routes/production.shared', () => ({ appendEvent: jest.fn(), getTimerStateForJob: async () => ({ isRunning: false }) }));
+jest.unstable_mockModule('../routes/production.shared', () => ({ appendEvent: jest.fn(), getTimerStateForJob: async () => ({ isRunning: false }), toSeconds: (ms: number) => Math.max(0, Math.floor(ms / 1000)) }));
 let policy: typeof import('../services/orderCreditHoldService');
 let route: typeof import('../services/productionRoutingService').routeLineItemToProduction;
 let transition: typeof import('../services/productionOwnership').transitionToStation;

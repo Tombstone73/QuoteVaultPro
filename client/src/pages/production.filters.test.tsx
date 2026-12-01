@@ -10,6 +10,7 @@ import type { ProductionRunListItem } from '@/hooks/useProduction';
 import ProductionBoard from './production';
 
 jest.mock('@/components/titan', () => ({ Page: ({ children }: any) => <main>{children}</main>, PageHeader: ({title}: any) => <h1>{title}</h1>, ContentLayout: ({children}: any) => <div>{children}</div> }));
+jest.mock('@/features/production/ProductionInkDialog', () => ({ProductionInkDialog: () => null}));
 jest.mock('@/components/production/ProductionItemFocus', () => ({ProductionItemFocus: () => null}));
 jest.mock('@/features/production/views/ProductionOverviewPage', () => ({__esModule: true, default: () => null}));
 let jobs: Array<any> = [], runs: Array<any> = [];
@@ -51,9 +52,9 @@ const lastProps=()=>renderer.mock.calls.at(-1)![0] as any;
 test('reproduces persisted 20720 hiding all standalone active work; totals stay 120 and Clear Filters restores all work', async()=>{
   localStorage.setItem('productionQueueControls.roll',JSON.stringify({search:'20720'}));
   localStorage.setItem('productionTab.roll','in_progress');
-  await render();expect(host.textContent).toContain('120 total active work units');expect(queue().textContent).toBe('');
-  expect(host.textContent).toContain('Search hides all work in this status');
-  expect(host.querySelector('[role=tab][data-state=active]')?.textContent).toContain('In Progress40');
+  await render();expect(host.textContent).toContain('All120');expect(host.textContent).not.toContain('total active work units');expect(queue().textContent).toBe('run-1');
+  expect(host.querySelector('button[aria-label="About production counts"]')).not.toBeNull();
+  expect(host.querySelector('[role=tab][data-state=active]')?.textContent).toContain('In Progress60');
   await act(async()=>clear().click());expect(queue().querySelectorAll('p')).toHaveLength(120);
   expect((host.querySelector('input') as HTMLInputElement).value).toBe('');expect(lastProps().filterResetVersion).toBe(1);
   expect(JSON.parse(localStorage.getItem('productionQueueControls.roll')!).search).toBe('');
@@ -62,7 +63,7 @@ test('reproduces persisted 20720 hiding all standalone active work; totals stay 
 test('all status tabs count the same work units; a paused Combined Run appears once',async()=>{
   await render(); await tab('All'); expect(queue().querySelectorAll('p')).toHaveLength(120);
   await tab('Queued');expect(queue().querySelectorAll('p')).toHaveLength(60);
-  await tab('In Progress');expect(queue().querySelectorAll('p')).toHaveLength(40);
+  await tab('In Progress');expect(queue().querySelectorAll('p')).toHaveLength(60);expect(queue().textContent).toContain('job-118');
   await tab('Paused');expect(queue().querySelectorAll('p')).toHaveLength(20);expect(queue().textContent).toContain('run-1');
   await tab('Completed');expect(queue().textContent).toContain('History search:');expect(host.textContent).toContain('Completed12');
 });
@@ -70,13 +71,13 @@ test('matching Order 20720 finds a Combined Run member and standalone work beyon
   jobs.push({...fixtureJob(500), id:'last-job', order:{orderNumber:'20720'}});
   await render();await tab('All');await search('20720');
   expect(queue().textContent).toContain('last-job');expect(queue().textContent).toContain('run-1');expect(queue().querySelectorAll('p')).toHaveLength(2);
-  expect(host.textContent).toContain('121 total active work units');
-  await search('nothing-matches');expect(queue().textContent).toBe('');expect(host.textContent).toContain('Search hides all work');
+  expect(host.textContent).toContain('All121');
+  await search('nothing-matches');expect(queue().textContent).toBe('');
 });
 test('React Query refresh updates counts while preserving the active search and status',async()=>{
   await render();await tab('All');await search('20720');expect(queue().querySelectorAll('p')).toHaveLength(1);
   await act(async()=>{qc.setQueryData(['roll-fixture-jobs'],[...jobs,{...fixtureJob(600),id:'refetched-job',order:{orderNumber:'20720'}}]);jest.advanceTimersByTime(1);});
-  expect(queue().querySelectorAll('p')).toHaveLength(2);expect(host.textContent).toContain('121 total active work units');
+  expect(queue().querySelectorAll('p')).toHaveLength(2);expect(host.textContent).toContain('All121');
   expect((host.querySelector('input') as HTMLInputElement).value).toBe('20720');
 });
 
@@ -85,7 +86,7 @@ test('Refresh work rereads the queue and refreshes the sidebar without clearing 
   await render();await tab('All');await search('20720');
   const invalidate = jest.spyOn(qc,'invalidateQueries');
   jobs=[...jobs,{...fixtureJob(700),id:'fresh-from-query',order:{orderNumber:'20720'}}];
-  await act(async()=>{Array.from(host.querySelectorAll('button')).find(button=>button.textContent==='Refresh work')!.click();});
+  await act(async()=>{host.querySelector<HTMLButtonElement>('button[aria-label="Refresh work"]')!.click();});
   await act(async()=>{jest.advanceTimersByTime(5);});
   expect(queue().textContent).toContain('fresh-from-query');expect(queue().querySelectorAll('p')).toHaveLength(2);
   expect(invalidate).toHaveBeenCalledWith({queryKey:['/api/operational-summary']});

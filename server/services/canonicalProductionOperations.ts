@@ -1,12 +1,13 @@
 import { assertPhysicalProductionProofGate } from "./proofGateService";
 import { completeActiveJob, findActiveJobForLineItem } from "./productionOwnership";
 import { assertProductionCredit } from "./orderCreditHoldService";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 
-import { orderLineItems, productionJobs } from "@shared/schema";
+import { orderLineItems, productionJobs, productionRunMembers, productionRuns } from "@shared/schema";
 import { db } from "../db";
-import { appendEvent, getTimerStateForJob } from "../routes/production.shared";
+import { appendEvent, getTimerStateForJob, toSeconds } from "../routes/production.shared";
 import { isTerminalProductionStatus } from "@shared/operationalState";
+import { ACTIVE_PRODUCTION_RUN_STATUSES } from "@shared/productionRunLifecycle";
 import { assertParentOrderInProductionForJob } from "./orderProductionGate";
 import { canonicalPrepressOperations } from "./canonicalPrepressOperations";
 import { scheduleOrderLineItemsForProduction } from "./productionScheduling";
@@ -30,8 +31,48 @@ export class CanonicalProductionOperations {
     return db.transaction((tx) => this.startJobInTransaction(tx, input));
   }
 
-  async startJobInTransaction(tx: any, input: { organizationId: string; actorUserId?: string | null; jobId: string }) {
-    const [job] = await tx.select().from(productionJobs).where(and(
+  async assertStandaloneJob(tx: ProductionTransaction, organizationId: string, jobId: string) {
+    const [member] = await tx.select({ id: productionRunMembers.id }).from(productionRunMembers)
+      .innerJoin(productionRuns, eq(productionRuns.id, productionRunMembers.productionRunId))
+      .where(and(eq(productionRunMembers.organizationId, organizationId), eq(productionRunMembers.productionJobId, jobId),
+        inArray(productionRuns.status, [...ACTIVE_PRODUCTION_RUN_STATUSES]))).limit(1);
+    if (member) throw new CanonicalProductionOperationError("Use the Combined Run controls for this job.", 409, "PRODUCTION_ACTIVE_RUN");
+  }
+
+  async stopJobTimer(input: { organizationId: string; actorUserId?: string | null; jobId: string }) {
+    const { organizationId, jobId, actorUserId } = input;
+    return db.transaction(async tx => {
+      const scope = and(eq(productionJobs.organizationId, organizationId), eq(productionJobs.id, jobId));
+      const [job] = await tx.select().from(productionJobs).where(scope).for("update").limit(1);
+      if (!job) throw new CanonicalProductionOperationError("Production job not found.", 404, "PRODUCTION_JOB_NOT_FOUND");
+      if (isTerminalProductionStatus(job.status)) return job;
+      const station = job.stationKey.trim().toLowerCase();
+      const pause = ["flatbed", "roll", "wide_roll"].includes(station) && job.status === "in_progress";
+      if (pause || job.status === "paused") await this.assertStandaloneJob(tx, organizationId, jobId);
+      const timer = await getTimerStateForJob(organizationId, jobId, tx);
+      if (!timer.isRunning && !pause) return job;
+
+      const now = new Date();
+      const seconds = timer.isRunning ? toSeconds(now.getTime() - new Date(timer.runningSince).getTime()) : 0;
+      if (timer.isRunning) {
+        await appendEvent({ tx, organizationId, productionJobId: jobId, type: "timer_stopped", actorUserId: actorUserId ?? null,
+          payload: { seconds } });
+      }
+      if (pause) {
+        await appendEvent({ tx, organizationId, productionJobId: jobId, type: "status_changed", actorUserId: actorUserId ?? null,
+          payload: { previousStatus: job.status, newStatus: "paused" } });
+      }
+      const [updated] = await tx.update(productionJobs).set({
+        ...(pause ? { status: "paused" as const } : {}),
+        totalSeconds: Number(job.totalSeconds || 0) + seconds,
+        updatedAt: now,
+      }).where(scope).returning();
+      return updated;
+    });
+  }
+
+  async startJobInTransaction(tx: ProductionTransaction, input: { organizationId: string; actorUserId?: string | null; jobId: string }) {
+    let [job] = await tx.select().from(productionJobs).where(and(
       eq(productionJobs.organizationId, input.organizationId),
       eq(productionJobs.id, input.jobId),
     )).limit(1);
@@ -44,17 +85,30 @@ export class CanonicalProductionOperations {
     if (line.productionBypassed) throw new CanonicalProductionOperationError(
       "Production was bypassed for this line. Restore or reconcile the bypass before starting work.", 409, "PRODUCTION_BYPASSED",
     );
+    [job] = await tx.select().from(productionJobs).where(and(
+      eq(productionJobs.organizationId, input.organizationId), eq(productionJobs.id, input.jobId),
+    )).for("update").limit(1);
+    if (!job || !job.orderId || !job.lineItemId || isTerminalProductionStatus(job.status)) {
+      throw new CanonicalProductionOperationError("Production ownership changed. Refresh before starting work.");
+    }
+    await this.assertStandaloneJob(tx, input.organizationId, job.id);
     await assertParentOrderInProductionForJob(tx, { organizationId: input.organizationId, job, action: "start production job" });
     const currentOwner = await findActiveJobForLineItem(tx, { organizationId: input.organizationId, lineItemId: job.lineItemId });
     if (currentOwner?.id !== job.id) throw new CanonicalProductionOperationError("Production ownership changed. Refresh before starting work.");
     await assertPhysicalProductionProofGate(tx, { organizationId: input.organizationId, lineItemId: job.lineItemId, stationKey: job.stationKey, stepKey: job.stepKey });
     const timerState = await getTimerStateForJob(input.organizationId, input.jobId, tx);
-    if (timerState.isRunning) return job;
+    if (timerState.isRunning && job.status !== "paused") return job;
     await assertProductionCredit(tx, { organizationId: input.organizationId, orderId: job.orderId, stationKey: job.stationKey, stepKey: job.stepKey });
     const now = new Date();
-    await appendEvent({ tx, organizationId: input.organizationId, productionJobId: job.id, type: "timer_started", actorUserId: input.actorUserId ?? null });
+    if (!timerState.isRunning) {
+      await appendEvent({ tx, organizationId: input.organizationId, productionJobId: job.id, type: "timer_started", actorUserId: input.actorUserId ?? null });
+    }
+    if (job.status === "paused") {
+      await appendEvent({ tx, organizationId: input.organizationId, productionJobId: job.id, type: "status_changed", actorUserId: input.actorUserId ?? null,
+        payload: { previousStatus: "paused", newStatus: "in_progress" } });
+    }
     await tx.update(productionJobs).set({
-      status: job.status === "queued" ? "in_progress" : job.status,
+      status: job.status === "queued" || job.status === "paused" ? "in_progress" : job.status,
       startedAt: job.startedAt ?? now,
       updatedAt: now,
     }).where(and(eq(productionJobs.organizationId, input.organizationId), eq(productionJobs.id, job.id)));

@@ -1,3 +1,5 @@
+import { inkIssueStationSchema, productionInkIssueSchema } from "@shared/productionInkIssue";
+import { listProductionInkOptions, ProductionInkIssueError, recordProductionInkIssue } from "../services/productionInkIssue";
 import { resolveProductionItemLocation } from "../services/productionItemLocation";
 import { assertPhysicalProductionProofGate } from "../services/proofGateService";
 import { lockWorkflowLines } from "../services/workflowMutationLock";
@@ -408,6 +410,8 @@ export async function completeProductionJobWorkflow(
       statusCode: 409, code: "PRODUCTION_BYPASSED",
     });
   }
+
+  if (!args.historicalTerminalRepair) await canonicalProductionOperations.assertStandaloneJob(tx, args.organizationId, job.id);
 
   if (!args.historicalTerminalRepair && !job.startedAt) {
     await assertProductionCredit(tx, { organizationId: args.organizationId, orderId: job.orderId, stationKey: job.stationKey, stepKey: job.stepKey });
@@ -3816,6 +3820,36 @@ export function registerProductionJobsRoutes(
     }
   });
 
+  app.get("/api/production/ink-issue-options", isAuthenticated, tenantContext, async (req, res) => {
+    if (!assertInternalUser(req, res)) return;
+    const station = inkIssueStationSchema.safeParse(req.query.station);
+    if (!station.success) return res.status(400).json({ error: "Choose a production station." });
+    try {
+      res.setHeader("Cache-Control", "private, no-store");
+      return res.json({ success: true, data: await listProductionInkOptions(getRequestOrganizationId(req), station.data) });
+    } catch (error) {
+      console.error("[PRODUCTION INK] Options unavailable", error);
+      return res.status(503).json({ error: "Ink and machine options could not be loaded. Try again." });
+    }
+  });
+
+  app.post("/api/production/ink-issues", isAuthenticated, tenantContext, async (req, res) => {
+    if (!assertInternalUser(req, res)) return;
+    const userId = getUserId(req.user);
+    const input = productionInkIssueSchema.safeParse(req.body);
+    if (!userId) return res.status(401).json({ error: "Sign in as staff before issuing ink." });
+    if (!input.success || input.data.requestId !== req.header("Idempotency-Key"))
+      return res.status(400).json({ error: "Check the machine, ink, color, and quantity before submitting." });
+    try {
+      const result = await recordProductionInkIssue(getRequestOrganizationId(req), userId, input.data);
+      return res.status(result.duplicate ? 200 : 201).json({ success: true, data: result });
+    } catch (error) {
+      if (error instanceof ProductionInkIssueError) return res.status(error.status).json({ error: error.message });
+      console.error("[PRODUCTION INK] Issue could not be confirmed", error);
+      return res.status(503).json({ error: "Could not confirm the inventory movement. Retry this same request." });
+    }
+  });
+
   // 3) POST /api/production/jobs/:jobId/start
   app.post("/api/production/jobs/:jobId/start", isAuthenticated, tenantContext, async (req: any, res) => {
     try {
@@ -3848,61 +3882,8 @@ export function registerProductionJobsRoutes(
       const userId = getUserId(req.user);
 
       const jobId = req.params.jobId;
-      const now = new Date();
-
-      const result = await db.transaction(async (tx) => {
-        const jobRows = await tx
-          .select()
-          .from(productionJobs)
-          .where(and(eq(productionJobs.organizationId, organizationId), eq(productionJobs.id, jobId)))
-          .limit(1);
-        const job = jobRows[0];
-        if (!job) throw Object.assign(new Error("Production job not found"), { statusCode: 404 });
-
-        const lastStartRows = await tx
-          .select({ createdAt: productionEvents.createdAt, type: productionEvents.type })
-          .from(productionEvents)
-          .where(
-            and(
-              eq(productionEvents.organizationId, organizationId),
-              eq(productionEvents.productionJobId, jobId),
-              inArray(productionEvents.type, ["timer_started", "timer_stopped"]),
-            ),
-          )
-          .orderBy(desc(productionEvents.createdAt))
-          .limit(1);
-
-        const last = lastStartRows[0];
-        if (!last || last.type !== "timer_started") {
-          return job;
-        }
-
-        const startedAtMs = new Date(last.createdAt as any).getTime();
-        const deltaSeconds = toSeconds(now.getTime() - startedAtMs);
-
-        await appendEvent({
-          tx,
-          organizationId,
-          productionJobId: jobId,
-          type: "timer_stopped",
-          actorUserId: userId ?? null,
-          payload: { seconds: deltaSeconds },
-        });
-
-        await tx
-          .update(productionJobs)
-          .set({
-            totalSeconds: (Number(job.totalSeconds) || 0) + deltaSeconds,
-            updatedAt: now,
-          })
-          .where(and(eq(productionJobs.organizationId, organizationId), eq(productionJobs.id, jobId)));
-
-        const updatedRows = await tx
-          .select()
-          .from(productionJobs)
-          .where(and(eq(productionJobs.organizationId, organizationId), eq(productionJobs.id, jobId)))
-          .limit(1);
-        return updatedRows[0];
+      const result = await canonicalProductionOperations.stopJobTimer({
+        organizationId, jobId, actorUserId: userId ?? null,
       });
 
       res.json({ success: true, data: result });
@@ -4538,15 +4519,17 @@ export function registerProductionJobsRoutes(
 
       if (newStatus === "done") {
         if (!userId) return res.status(401).json({ error: "User ID not found" });
-        const completedJob = await db.transaction((tx) => completeProductionJobWorkflow(tx, {
-          organizationId,
-          userId,
-          jobId,
-          skipProduction: "auto",
-          auditUserName: req.user?.email || req.user?.name || null,
-          ipAddress: req.ip || null,
-          userAgent: req.headers["user-agent"] || null,
-        }));
+        const completedJob = await db.transaction(async tx => {
+          const [reference] = await tx.select({ lineItemId: productionJobs.lineItemId }).from(productionJobs)
+            .where(and(eq(productionJobs.organizationId, organizationId), eq(productionJobs.id, jobId))).limit(1);
+          if (reference?.lineItemId) await lockWorkflowLines(tx, organizationId, [reference.lineItemId]);
+          return completeProductionJobWorkflow(tx, {
+            organizationId, userId, jobId, skipProduction: "auto",
+            auditUserName: req.user?.email || req.user?.name || null,
+            ipAddress: req.ip || null,
+            userAgent: req.headers["user-agent"] || null,
+          });
+        });
         return res.json({ success: true, data: completedJob, message: "Production job completed" });
       }
 

@@ -1,9 +1,12 @@
+import { ProductionInkDialog } from "@/features/production/ProductionInkDialog";
 import { useQueryClient } from '@tanstack/react-query';
 import { productionJobMatchesSearch } from '@shared/productionQueueSearch';
 import { Button } from '@/components/ui/button';
 import { ProductionItemFocus } from "@/components/production/ProductionItemFocus";
 import { useEffect, useMemo, useState } from "react";
-import { Link, useNavigate, useLocation } from "react-router-dom";
+import { Link, useLocation } from "react-router-dom";
+import { Info, RefreshCw } from "lucide-react";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Page, PageHeader, ContentLayout } from "@/components/titan";
 import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -79,7 +82,6 @@ export default function ProductionBoard() {
 function ProductionBoardHome() {
   const queryClient = useQueryClient();
   const { data: config, isLoading, error } = useProductionConfig();
-  const navigate = useNavigate();
   const location = useLocation();
   
   // Determine active module from URL (default to overview)
@@ -95,17 +97,7 @@ function ProductionBoardHome() {
   const [rollStatus, setRollStatus] = usePersistedProductionTab("roll");
   const [flatbedControls, setFlatbedControls] = useState<ProductionQueueControls>(() => readPersistedProductionQueueControls("flatbed"));
   const [rollControls, setRollControls] = useState<ProductionQueueControls>(() => readPersistedProductionQueueControls("roll"));
-  const [viewKey, setViewKey] = useState<string>("flatbed");
-
-  useEffect(() => {
-    if (!config) return;
-    const enabled = config.enabledViews || [];
-    const next = enabled.includes(config.defaultView) ? config.defaultView : enabled[0];
-    if (next) setViewKey(next);
-  }, [config]);
-
-  const enabledViews = useMemo(() => config?.enabledViews ?? ["flatbed"], [config]);
-  const showViewSelector = enabledViews.length > 1;
+  const enabledViews = config?.enabledViews ?? ["flatbed"];
 
   const activeStation = activeModule === "flatbed" || activeModule === "roll" ? activeModule : null;
   const status: ProductionStatus = activeModule === "roll" ? rollStatus : flatbedStatus;
@@ -173,36 +165,30 @@ function ProductionBoardHome() {
     setStatus('all'); setControls(current => updateControls(current, { search: '' }));
     setFilterResetVersion(value => value + 1);
   };
-  const filterSummary = <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-titan-border-subtle bg-titan-bg-card p-3 text-sm" role="status">
-    <div>
-      <p><strong>{jobsLoading || runsLoading ? 'Loading' : tabCounts.all} total active work units</strong> · Same unfiltered population as the sidebar. Each Combined Run counts once.</p>
-      <p>Tab badges show totals before search and printer filters. Completed is separate history (last 7 days).</p>
-      <p>Active status: <strong>{status === 'all' ? 'All active work' : status.replace('_', ' ')}</strong>.
-        {debouncedSearch ? <> Search: <strong>“{debouncedSearch}”</strong>. {status !== 'done' && <>{matchingStatusCount} matching work units in this status. {matchingStatusCount === 0 ? 'Search hides all work in this status.' : 'Search hides nonmatching work.'}</>}</> : ' No search filter.'}
-      </p>
-      {jobsError || runsError ? <p>Counts may be incomplete until all station data loads successfully.</p> : null}
-    </div>
-    <div className="flex gap-2"><Button type="button" variant="outline" onClick={clearFilters}>Clear Filters</Button>
-      <Button type="button" variant="outline" disabled={jobsFetching || runsFetching} onClick={() => {
-        void Promise.all([refetchJobs(), refetchRuns(), queryClient.invalidateQueries({queryKey:['/api/production/jobs/recently-completed']})]).then(() => queryClient.invalidateQueries({queryKey:['/api/operational-summary']}));
-      }}>Refresh work</Button></div>
-  </div>;
-
   const stationToolbar = activeStation ? (
-    <div className="flex flex-col gap-2 lg:flex-row lg:items-center lg:justify-between">
-      <div className="grid gap-2 sm:grid-cols-[minmax(220px,1fr)_180px_120px] lg:max-w-[720px] lg:flex-1">
+    <div className="flex flex-wrap items-center gap-2" aria-label="Production queue controls">
+      <Tabs value={status} onValueChange={(value) => setStatus(value as ProductionBoardTab)}>
+        <TabsList className="h-auto flex-wrap justify-start">
+          <TabsTrigger value="all"><StatusTabLabel label="All" count={tabCounts.all} /></TabsTrigger>
+          <TabsTrigger value="queued"><StatusTabLabel label="Queued" count={tabCounts.queued} /></TabsTrigger>
+          <TabsTrigger value="in_progress"><StatusTabLabel label="In Progress" count={tabCounts.in_progress} /></TabsTrigger>
+          <TabsTrigger value="paused"><StatusTabLabel label="Paused" count={tabCounts.paused} /></TabsTrigger>
+          <TabsTrigger value="done"><StatusTabLabel label="Completed" count={tabCounts.done} /></TabsTrigger>
+        </TabsList>
+      </Tabs>
+      <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
         <Input
           value={controls.search}
           onChange={(event) => setControls((current) => updateControls(current, { search: event.target.value }))}
           placeholder="Search order, customer, product, media"
-          className="h-9 bg-titan-bg-card border-titan-border-subtle"
+          className="h-9 min-w-40 flex-1 bg-titan-bg-card border-titan-border-subtle"
           aria-label="Search production queue"
         />
         <Select
           value={controls.sortBy}
           onValueChange={(value) => setControls((current) => updateControls(current, { sortBy: value as ProductionQueueSortBy }))}
         >
-          <SelectTrigger className="h-9 bg-titan-bg-card border-titan-border-subtle">
+          <SelectTrigger className="h-9 w-auto bg-titan-bg-card border-titan-border-subtle">
             <SelectValue placeholder="Sort by" />
           </SelectTrigger>
           <SelectContent>
@@ -218,7 +204,7 @@ function ProductionBoardHome() {
           value={controls.sortDirection}
           onValueChange={(value) => setControls((current) => updateControls(current, { sortDirection: value as ProductionQueueSortDirection }))}
         >
-          <SelectTrigger className="h-9 bg-titan-bg-card border-titan-border-subtle">
+          <SelectTrigger className="h-9 w-auto bg-titan-bg-card border-titan-border-subtle">
             <SelectValue placeholder="Direction" />
           </SelectTrigger>
           <SelectContent>
@@ -228,15 +214,32 @@ function ProductionBoardHome() {
         </Select>
       </div>
 
-      {debouncedSearch ? (
-        <button
-          type="button"
-          className="text-xs font-medium text-titan-text-muted hover:text-titan-text-primary"
-          onClick={() => setControls((current) => updateControls(current, { search: "" }))}
-        >
-          Clear search
-        </button>
-      ) : null}
+      <Button type="button" size="sm" variant={controls.search || status !== "all" ? "outline" : "ghost"} onClick={clearFilters}>
+        Clear Filters
+      </Button>
+      <Button type="button" size="icon" variant="outline" aria-label="Refresh work" title="Refresh work"
+        disabled={jobsFetching || runsFetching} onClick={() => {
+          void Promise.all([refetchJobs(), refetchRuns(),
+            queryClient.invalidateQueries({ queryKey: ["/api/production/jobs/recently-completed"] }),
+            queryClient.invalidateQueries({ queryKey: ["/api/operational-summary"] }),
+          ]);
+        }}>
+        <RefreshCw aria-hidden="true" />
+      </Button>
+      <ProductionInkDialog station={activeStation} />
+      <Popover>
+        <PopoverTrigger asChild>
+          <Button type="button" size="icon" variant="ghost" aria-label="About production counts" title="About production counts">
+            <Info aria-hidden="true" />
+          </Button>
+        </PopoverTrigger>
+        <PopoverContent className="space-y-2 text-sm" align="end">
+          <p>Counts cover the same unfiltered work as the sidebar. A Combined Run counts once.</p>
+          <p>Badges count jobs before search or printer filters. Completed shows the last 7 days.</p>
+          {debouncedSearch && status !== "done" && <p>{matchingStatusCount} work units match the current search and status.</p>}
+          {(jobsError || runsError) && <p>Counts may be incomplete until station data loads.</p>}
+        </PopoverContent>
+      </Popover>
     </div>
   ) : null;
 
@@ -248,210 +251,41 @@ function ProductionBoardHome() {
   // OTHER MODULES - Render with Page/PageHeader wrapper
   return (
     <Page maxWidth="full">
-      <PageHeader 
-        title={
-          activeModule === "flatbed"
-            ? "Flatbed Production"
-            : activeModule === "roll"
-            ? "Roll Production"
-            : activeModule === "apparel"
-            ? "Apparel Production"
-            : "Production"
-        }
-        subtitle={
-          activeModule === "flatbed"
-            ? "Flatbed production workflow"
-            : activeModule === "roll"
-            ? "Roll production workflow"
-            : activeModule === "apparel"
-            ? "Apparel production workflow"
-            : "Production workflow"
-        }
+      <PageHeader
+        title={activeModule === "flatbed" ? "Flatbed Production" : activeModule === "roll" ? "Roll Production" : "Apparel Production"}
+        className="mb-3"
       />
 
       <ContentLayout>
-        {/* Flatbed module */}
-        {activeModule === "flatbed" && (
-          <>
-            {isLoading && (
-              <Card className="bg-titan-bg-card border-titan-border-subtle">
-                <CardContent className="p-4 text-sm text-titan-text-muted">Loading production…</CardContent>
-              </Card>
+        {activeStation && (
+          <div className="min-w-0 space-y-3">
+            {hasImplementedEnabledView && !isLoading && !error && stationToolbar}
+            {runsError && (
+              <p role="alert" className="text-sm text-destructive">Unable to load Combined Runs. The displayed queue may be incomplete; refresh to retry.</p>
             )}
-
-            {!isLoading && error && (
-              <Card className="bg-titan-bg-card border-titan-border-subtle">
-                <CardContent className="p-4 text-sm text-titan-text-muted">Failed to load production config.</CardContent>
-              </Card>
-            )}
-
-            {!isLoading && !error && !hasImplementedEnabledView && (
-              <Card className="bg-titan-bg-card border-titan-border-subtle">
-                <CardContent className="p-4">
-                  <div className="text-sm font-medium text-titan-text-primary">No production views enabled</div>
-                  <div className="text-sm text-titan-text-muted mt-1">
-                    Enable the Flatbed module (or another implemented view) in settings.
-                  </div>
-                  <div className="mt-3">
-                    <Link className="text-sm underline" to={ROUTES.settings.production}>
-                      Go to Production Settings
-                    </Link>
-                  </div>
-                </CardContent>
-              </Card>
-            )}
-
-            {!isLoading && !error && hasImplementedEnabledView && (
-              <div className="space-y-4">
-                {/* Header row with status tabs and view selector */}
-                <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
-                  {/* Status tabs */}
-                  <Tabs value={status} onValueChange={(v) => setStatus(v as ProductionBoardTab)}>
-                    <TabsList>
-                      <TabsTrigger value="all"><StatusTabLabel label="All" count={tabCounts.all} /></TabsTrigger>
-                      <TabsTrigger value="queued"><StatusTabLabel label="Queued" count={tabCounts.queued} /></TabsTrigger>
-                      <TabsTrigger value="in_progress"><StatusTabLabel label="In Progress" count={tabCounts.in_progress} /></TabsTrigger>
-                      <TabsTrigger value="paused"><StatusTabLabel label="Paused" count={tabCounts.paused} /></TabsTrigger>
-                      <TabsTrigger value="done"><StatusTabLabel label="Completed" count={tabCounts.done} /></TabsTrigger>
-                    </TabsList>
-                  </Tabs>
-
-                  {/* View selector (if multiple views enabled) */}
-                  {showViewSelector && (
-                    <div className="w-full md:w-[240px]">
-                      <Select value={viewKey} onValueChange={setViewKey}>
-                        <SelectTrigger className="bg-titan-bg-card border-titan-border-subtle">
-                          <SelectValue placeholder="Select view" />
-                        </SelectTrigger>
-                        <SelectContent>
-                          {enabledViews.map((v) => (
-                            <SelectItem key={v} value={v}>
-                              {v}
-                            </SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                    </div>
-                  )}
-                </div>
-                {stationToolbar}
-                {filterSummary}
-                {runsError ? <p role="alert" className="text-sm text-destructive">Unable to load Combined Runs. The displayed queue may be incomplete; reload to retry.</p> : null}
-                {stationIssues?.length ? (
-                  <div role="alert" className="rounded-md border border-destructive p-3 text-sm">
-                    Production ownership needs attention. These records cannot be counted as actionable:
-                    <ul>{stationIssues.map(issue => <li key={issue.jobId}>Job {issue.jobId}: {issue.reason}</li>)}</ul>
-                  </div>
-                ) : null}
-
-                {/* Production view content */}
-                {jobsLoading || runsLoading ? (
-                  <Card className="bg-titan-bg-card border-titan-border-subtle">
-                    <CardContent className="p-4 text-sm text-titan-text-muted">Loading production jobs…</CardContent>
-                  </Card>
-                ) : jobsError ? (
-                  <Card className="bg-titan-bg-card border-titan-border-subtle">
-                    <CardContent className="p-4 text-sm text-titan-text-muted">Failed to load production jobs.</CardContent>
-                  </Card>
-                ) : (
-                  <ProductionViewRenderer viewKey="flatbed" status={status} jobs={visibleJobs} runs={visibleRuns} runsError={runsError} queueSearch={debouncedSearch} filterResetVersion={filterResetVersion} />
-                )}
+            {stationIssues?.length ? (
+              <div role="alert" className="rounded-md border border-destructive p-3 text-sm">
+                Production ownership needs attention. These records cannot be counted as actionable:
+                <ul>{stationIssues.map(issue => <li key={issue.jobId}>Job {issue.jobId}: {issue.reason}</li>)}</ul>
               </div>
+            ) : null}
+            {isLoading || jobsLoading || runsLoading ? (
+              <Card><CardContent className="p-4 text-sm text-muted-foreground">Loading production…</CardContent></Card>
+            ) : error || jobsError ? (
+              <Card><CardContent className="p-4 text-sm text-destructive">
+                {error ? "Failed to load production config." : "Failed to load production jobs."}
+              </CardContent></Card>
+            ) : !hasImplementedEnabledView ? (
+              <Card><CardContent className="space-y-2 p-4 text-sm">
+                <p>{activeStation === "flatbed" ? "Flatbed" : "Roll"} production is disabled.</p>
+                <Link className="underline" to={ROUTES.settings.production}>Go to Production Settings</Link>
+              </CardContent></Card>
+            ) : (
+              <ProductionViewRenderer viewKey={activeStation} status={status} jobs={visibleJobs} runs={visibleRuns}
+                runsError={runsError} queueSearch={debouncedSearch} filterResetVersion={filterResetVersion} />
             )}
-          </>
+          </div>
         )}
-
-        {/* Roll module */}
-        {activeModule === "roll" && (
-          <>
-            {isLoading && (
-              <Card className="bg-titan-bg-card border-titan-border-subtle">
-                <CardContent className="p-4 text-sm text-titan-text-muted">Loading production…</CardContent>
-              </Card>
-            )}
-
-            {!isLoading && error && (
-              <Card className="bg-titan-bg-card border-titan-border-subtle">
-                <CardContent className="p-4 text-sm text-titan-text-muted">Failed to load production config.</CardContent>
-              </Card>
-            )}
-
-            {!isLoading && !error && !hasImplementedEnabledView && (
-              <Card className="bg-titan-bg-card border-titan-border-subtle">
-                <CardContent className="p-4">
-                  <div className="text-sm font-medium text-titan-text-primary">No production views enabled</div>
-                  <div className="text-sm text-titan-text-muted mt-1">
-                    Enable the Roll module (or another implemented view) in settings.
-                  </div>
-                  <div className="mt-3">
-                    <Link className="text-sm underline" to={ROUTES.settings.production}>
-                      Go to Production Settings
-                    </Link>
-                  </div>
-                </CardContent>
-              </Card>
-            )}
-
-            {!isLoading && !error && hasImplementedEnabledView && (
-              <div className="space-y-4">
-                {/* Header row with status tabs and view selector */}
-                <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
-                  {/* Status tabs */}
-                  <Tabs value={status} onValueChange={(v) => setStatus(v as ProductionBoardTab)}>
-                    <TabsList>
-                      <TabsTrigger value="all"><StatusTabLabel label="All" count={tabCounts.all} /></TabsTrigger>
-                      <TabsTrigger value="queued"><StatusTabLabel label="Queued" count={tabCounts.queued} /></TabsTrigger>
-                      <TabsTrigger value="in_progress"><StatusTabLabel label="In Progress" count={tabCounts.in_progress} /></TabsTrigger>
-                      <TabsTrigger value="paused"><StatusTabLabel label="Paused" count={tabCounts.paused} /></TabsTrigger>
-                      <TabsTrigger value="done"><StatusTabLabel label="Completed" count={tabCounts.done} /></TabsTrigger>
-                    </TabsList>
-                  </Tabs>
-
-                  {/* View selector (if multiple views enabled) */}
-                  {showViewSelector && (
-                    <div className="w-full md:w-[240px]">
-                      <Select value={viewKey} onValueChange={setViewKey}>
-                        <SelectTrigger className="bg-titan-bg-card border-titan-border-subtle">
-                          <SelectValue placeholder="Select view" />
-                        </SelectTrigger>
-                        <SelectContent>
-                          {enabledViews.map((v) => (
-                            <SelectItem key={v} value={v}>
-                              {v}
-                            </SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                    </div>
-                  )}
-                </div>
-                {stationToolbar}
-                {filterSummary}
-                {runsError ? <p role="alert" className="text-sm text-destructive">Unable to load Combined Runs. The displayed queue may be incomplete; reload to retry.</p> : null}
-                {stationIssues?.length ? (
-                  <div role="alert" className="rounded-md border border-destructive p-3 text-sm">
-                    Production ownership needs attention. These records cannot be counted as actionable:
-                    <ul>{stationIssues.map(issue => <li key={issue.jobId}>Job {issue.jobId}: {issue.reason}</li>)}</ul>
-                  </div>
-                ) : null}
-
-                {/* Production view content */}
-                {jobsLoading || runsLoading ? (
-                  <Card className="bg-titan-bg-card border-titan-border-subtle">
-                    <CardContent className="p-4 text-sm text-titan-text-muted">Loading production jobs…</CardContent>
-                  </Card>
-                ) : jobsError ? (
-                  <Card className="bg-titan-bg-card border-titan-border-subtle">
-                    <CardContent className="p-4 text-sm text-titan-text-muted">Failed to load production jobs.</CardContent>
-                  </Card>
-                ) : (
-                  <ProductionViewRenderer viewKey="roll" status={status} jobs={visibleJobs} runs={visibleRuns} runsError={runsError} queueSearch={debouncedSearch} filterResetVersion={filterResetVersion} />
-                )}
-              </div>
-            )}
-          </>
-        )}
-
         {/* Apparel module (placeholder) */}
         {activeModule === "apparel" && (
           <Card>

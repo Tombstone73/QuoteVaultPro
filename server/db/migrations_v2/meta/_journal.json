@@ -1793,6 +1793,13 @@
       "when": 1795564800000,
       "tag": "0262_ups_shipping_handling_fee",
       "breakpoints": true
+    },
+    {
+      "idx": 262,
+      "version": "7",
+      "when": 1796083200000,
+      "tag": "0263_production_pause",
+      "breakpoints": true
     }
   ]
 }
