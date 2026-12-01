@@ -46,7 +46,7 @@ describe('UPS rating boundary', () => {
     expect(request.RateRequest.Shipment.Package).toHaveLength(1);
   });
 
-  test('rates customer UPS accounts without company discounts, keeping blind sender and destination', async () => {
+  test.each([false, true])('rates customer UPS accounts with negotiated rates returned: %s', async negotiated => {
     process.env.AI_SETTINGS_ENCRYPTION_KEY = 'synthetic-credential-encryption';
     const payer = { mode: 'third_party' as const, accountNumber: 'T1A2B3', country: 'US', postalCode: '90210' };
     const sender = { ...party, company: 'Trade customer', address1: '30 Synthetic Way' };
@@ -58,7 +58,7 @@ describe('UPS rating boundary', () => {
     });
     const fetchMock = jest.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ RateResponse: {
       RatedShipment: { Service: { Code: '03' }, TotalCharges: { CurrencyCode: 'USD', MonetaryValue: '21.00' },
-        NegotiatedRateCharges: { TotalCharge: { CurrencyCode: 'USD', MonetaryValue: '9.00' } } },
+        ...(negotiated ? { NegotiatedRateCharges: { TotalCharge: { CurrencyCode: 'USD', MonetaryValue: '9.00' } } } : {}) },
     } }));
     const quote = await getUpsRates('qa-org', 'draft-1', packages);
     const call = fetchMock.mock.calls.find(([url]) => String(url).includes('/api/rating/'));
@@ -66,12 +66,20 @@ describe('UPS rating boundary', () => {
     expect(rated.PaymentDetails.ShipmentCharge).toEqual([{ Type: '01', BillThirdParty: {
       AccountNumber: 'T1A2B3', Address: { PostalCode: '90210', CountryCode: 'US' },
     } }]);
-    expect(rated.ShipmentRatingOptions).toBeUndefined();
+    expect(rated.ShipmentRatingOptions).toEqual({ TPFCNegotiatedRatesIndicator: 'Y' });
     expect(rated.Shipper.ShipperNumber).toBe('QA1234');
     expect(rated.ShipFrom.Name).toBe('Trade customer');
     expect(rated.ShipTo.Name).toBe('Custom Destination');
-    expect(quote).toMatchObject({ customerShippingHandlingFeeCents: 0, rates: [{ total: '21.00', negotiated: false }] });
+    expect(quote).toMatchObject({ customerShippingHandlingFeeCents: 0, rates: [{ total: negotiated ? '9.00' : '21.00', negotiated }] });
     expect(JSON.stringify(quote)).not.toContain('T1A2B3');
+  });
+
+  test('returns the UPS payer rejection reason without disclosing the supplied account', () => {
+    const payer = { mode: 'third_party' as const, accountNumber: 'T1A2B3', country: 'US', postalCode: '90210' };
+    const rejection = upsProviderRateError({ response: { errors: [{ code: 'T1A2B3',
+      message: 'The account t1-a2 b3 is not authorized for third-party billing.' }] } }, packages, payer);
+    expect(rejection).toEqual({ code: null, description: 'The account [account] is not authorized for third-party billing.',
+      affectedField: 'the customer UPS account, registered postal code, and permissions' });
   });
 
   test('rejects incompatible receiver country before submitting a rate request', () => {
