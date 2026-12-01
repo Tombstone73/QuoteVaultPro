@@ -1,3 +1,4 @@
+import { readProductionTicketPrintContext } from "../services/productionTicketDirectPrint";
 import crypto from "crypto";
 import { bridgeConnectionSchema } from "@shared/printBridgeConnection";
 import { FulfillmentHttpError } from "../services/fulfillment/types";
@@ -259,7 +260,7 @@ export function registerLocalBridgeRoutes(app: Express, deps: { isAuthenticated:
   });
   // A print host only sees jobs assigned to its paired identity. Claiming is a
   // single conditional update so two agents cannot submit the same Traveler.
-  app.get("/api/local-bridge/direct-print/jobs", bridgeAuth, async (req: any, res) => { const agent = req.bridgeAgent; await recordBridgeActivity(agent.id); const rows = await db.select({ id: directPrintJobs.id, orderId: directPrintJobs.orderId, documentType: directPrintJobs.documentType, printContext: directPrintJobs.printContext, copies: directPrintJobs.copies, printNote: directPrintJobs.printNote, trailingFeedMm: directPrintJobs.trailingFeedMm, queueName: printerProfiles.windowsQueueName, destinationName: printerProfiles.displayName, location: printerProfiles.location }).from(directPrintJobs).innerJoin(printerProfiles, eq(directPrintJobs.destinationId, printerProfiles.id)).where(and(eq(directPrintJobs.organizationId, agent.organizationId), eq(directPrintJobs.agentId, agent.id), eq(directPrintJobs.status, "queued"), inArray(directPrintJobs.documentType, supportedBridgeJobTypes(agent.agentVersion)))).limit(10); res.json({ success: true, data: rows }); });
+  app.get("/api/local-bridge/direct-print/jobs", bridgeAuth, async (req: any, res) => { const agent = req.bridgeAgent; await recordBridgeActivity(agent.id); const rows = await db.select({ id: directPrintJobs.id, orderId: directPrintJobs.orderId, documentType: directPrintJobs.documentType, printContext: sql`case when ${directPrintJobs.documentType} = 'production_ticket' then null else ${directPrintJobs.printContext} end`, copies: directPrintJobs.copies, printNote: directPrintJobs.printNote, trailingFeedMm: directPrintJobs.trailingFeedMm, queueName: printerProfiles.windowsQueueName, destinationName: printerProfiles.displayName, location: printerProfiles.location }).from(directPrintJobs).innerJoin(printerProfiles, eq(directPrintJobs.destinationId, printerProfiles.id)).where(and(eq(directPrintJobs.organizationId, agent.organizationId), eq(directPrintJobs.agentId, agent.id), eq(directPrintJobs.status, "queued"), inArray(directPrintJobs.documentType, supportedBridgeJobTypes(agent.agentVersion)))).limit(10); res.json({ success: true, data: rows }); });
   app.post("/api/local-bridge/direct-print/jobs/:id/claim", bridgeAuth, async (req: any, res) => {
     let canonicalWebOrigin: string; try { canonicalWebOrigin = getCanonicalTravelerWebOrigin(getPublicWebOrigin()); } catch (error: any) { return res.status(503).json({ error: error?.message || "Print web application origin is unavailable." }); }
 
@@ -279,6 +280,18 @@ export function registerLocalBridgeRoutes(app: Express, deps: { isAuthenticated:
       }
       const url = buildClaimedTravelerWebUrl(canonicalWebOrigin, job.orderId, job.id);
       return res.json({ success: true, data: { ...job, documentType: "traveler", queueName: context.data.queueName, travelerUrl: url + "&itemTag=1" } });
+    }
+    if (job.documentType === "production_ticket") {
+      const context = await readProductionTicketPrintContext(job);
+      if (!context) {
+        const error = "The production ticket destination changed. Check the printer configuration and try again.";
+        await db.update(directPrintJobs).set({ status: "failed", failedAt: new Date(), lastError: error, updatedAt: new Date() })
+          .where(and(eq(directPrintJobs.id, job.id), eq(directPrintJobs.organizationId, agent.organizationId),
+            eq(directPrintJobs.agentId, agent.id), eq(directPrintJobs.status, "claimed")));
+        return res.status(409).json({ error });
+      }
+      return res.json({ success: true, data: { ...job, printContext: null, queueName: context.queueName,
+        travelerUrl: `${canonicalWebOrigin}/print-agent/documents/${encodeURIComponent(job.id)}` } });
     }
     if (job.documentType === "production_item_label") {
       const context = productionLabelPrintContextSchema.safeParse(job.printContext);
@@ -370,6 +383,16 @@ export function registerLocalBridgeRoutes(app: Express, deps: { isAuthenticated:
   });
   app.get("/api/local-bridge/direct-print/jobs/:jobId/document", bridgeAuth, async (req: any, res) => {
     const agentForLabels = req.bridgeAgent;
+    const [ticketJob] = await db.select().from(directPrintJobs).where(and(eq(directPrintJobs.id, req.params.jobId),
+      eq(directPrintJobs.agentId, agentForLabels.id), eq(directPrintJobs.organizationId, agentForLabels.organizationId),
+      eq(directPrintJobs.status, "claimed"), eq(directPrintJobs.documentType, "production_ticket"))).limit(1);
+    if (ticketJob) {
+      const context = await readProductionTicketPrintContext(ticketJob);
+      if (!context) return res.status(409).json({ error: "The production ticket or its printer configuration is unavailable." });
+      res.setHeader("Cache-Control", "private, no-store");
+      return res.json({ success: true, data: { jobId: ticketJob.id, documentType: ticketJob.documentType,
+        productionJobId: context.productionJobId, createdAt: ticketJob.createdAt.toISOString(), ticket: context.ticket } });
+    }
     const [labelJob] = await db.select().from(directPrintJobs).where(and(eq(directPrintJobs.id, req.params.jobId),
       eq(directPrintJobs.agentId, agentForLabels.id), eq(directPrintJobs.organizationId, agentForLabels.organizationId),
       eq(directPrintJobs.status, "claimed"), eq(directPrintJobs.documentType, "production_item_label"))).limit(1);

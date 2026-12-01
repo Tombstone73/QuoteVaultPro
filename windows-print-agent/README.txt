@@ -1,4 +1,4 @@
-PrintersHero Print Agent 1.0.32
+PrintersHero Print Agent 1.0.33
 
 1. Extract this complete folder to a stable local location.
 2. Create a Local Bridge / Print Agent pairing token in PrintersHero Settings.

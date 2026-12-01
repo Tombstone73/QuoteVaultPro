@@ -1,8 +1,7 @@
 /**
  * PrinterPicker — shared printer profile selector used by ticket/traveler print pages.
  *
- * Profiles guide the operator to the right destination in the browser print
- * dialog. They do not bypass the browser dialog or map to physical devices yet.
+ * Paired production ticket printers can be selected here for Direct Print.
  */
 
 import { useState } from "react";
@@ -26,7 +25,7 @@ import type { StationPrinterController } from "@/hooks/useStationPrinter";
 import { PrinterProfileForm } from "@/components/production/PrinterProfileForm";
 import { Settings } from "lucide-react";
 
-export function PrinterPicker({ printer }: { printer: StationPrinterController }) {
+export function PrinterPicker({ printer, directPrintAvailable = false }: { printer: StationPrinterController; directPrintAvailable?: boolean }) {
   const [showAdd, setShowAdd] = useState(false);
   const { profiles, isLoading, selectedProfile, selectedProfileId, selectPrinterProfile } = printer;
 
@@ -87,7 +86,8 @@ export function PrinterPicker({ printer }: { printer: StationPrinterController }
       </div>
       <div className="text-xs text-muted-foreground">
         {selectedProfile
-          ? <>The browser print dialog will still open. Select <strong>{selectedProfile.displayName}</strong> there.</>
+          ? directPrintAvailable ? <>Direct Print uses <strong>{selectedProfile.displayName}</strong>.</>
+            : <>For Browser Print, select <strong>{selectedProfile.displayName}</strong> in the browser dialog.</>
           : "Select a printer profile before printing when multiple profiles are available."}
       </div>
       <Dialog open={showAdd} onOpenChange={setShowAdd}>

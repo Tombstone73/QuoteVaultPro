@@ -24,6 +24,9 @@ import { canAgentServeQueue } from "../services/printAgentQueueMapping";
 import { itemTagDirectPrintRequestSchema } from "@shared/itemTagDirectPrint";
 import { ItemTagPrintError, listItemTagDestinations, queueItemTagPrint } from "../services/itemTagDirectPrint";
 
+import { productionTicketPrintRequestSchema } from "@shared/productionTicketDirectPrint";
+import { listProductionTicketPrinters, ProductionTicketPrintError, queueProductionTicket } from "../services/productionTicketDirectPrint";
+
 const pickupTravelerPrintSchema = z.union([
   z.object({ destinationId: z.string().min(1), reprintJobId: z.string().min(1), requestKey: z.string().min(1).max(160).optional() }).strict(),
   z.object({
@@ -126,15 +129,43 @@ export function registerPrinterProfileRoutes(
 ): void {
   const { isAuthenticated, tenantContext, isAdminOrOwner } = middleware;
 
-  const assertItemTagStaff = (req: any, res: any) => {
+  const assertDirectPrintStaff = (req: any, res: any) => {
     if (middleware.assertInternalUser) return middleware.assertInternalUser(req, res);
     if (req.user?.role !== "customer" && req.user?.accountType !== "PORTAL_CUSTOMER") return true;
     res.status(403).json({ success: false, error: "Staff access required." });
     return false;
   };
 
+  app.get("/api/direct-print/production-ticket-destinations", isAuthenticated, tenantContext, async (req, res) => {
+    if (!assertDirectPrintStaff(req, res)) return;
+    try {
+      res.setHeader("Cache-Control", "private, no-store");
+      return res.json({ success: true, data: await listProductionTicketPrinters(getRequestOrganizationId(req)) });
+    } catch (error) {
+      console.error("[PRODUCTION TICKET] Printer discovery failed", error);
+      return res.status(503).json({ error: "Could not load production ticket printers. Refresh printers or use Browser Print." });
+    }
+  });
+
+  app.post("/api/production/jobs/:jobId/direct-print/ticket", isAuthenticated, tenantContext, async (req, res) => {
+    if (!assertDirectPrintStaff(req, res)) return;
+    const userId = getUserId(req.user);
+    if (!userId) return res.status(401).json({ error: "Sign in as staff before printing." });
+    const parsed = productionTicketPrintRequestSchema.safeParse(req.body);
+    if (!parsed.success || req.header("Idempotency-Key") !== parsed.data.requestKey)
+      return res.status(400).json({ error: "The ticket could not be prepared for direct printing. Use Browser Print for this ticket." });
+    try {
+      const job = await queueProductionTicket(getRequestOrganizationId(req), req.params.jobId, userId, parsed.data);
+      return res.status(job.duplicate ? 200 : 202).json({ success: true, data: job });
+    } catch (error) {
+      if (error instanceof ProductionTicketPrintError) return res.status(error.status).json({ error: error.message });
+      console.error("[PRODUCTION TICKET] Queue request failed", error);
+      return res.status(503).json({ error: "Could not confirm the print request. Retry the same request." });
+    }
+  });
+
   app.get("/api/direct-print/item-tag-destinations", isAuthenticated, tenantContext, async (req, res) => {
-    if (!assertItemTagStaff(req, res)) return;
+    if (!assertDirectPrintStaff(req, res)) return;
     try {
       res.setHeader("Cache-Control", "private, no-store");
       return res.json({ success: true, data: await listItemTagDestinations(getRequestOrganizationId(req)) });
@@ -145,7 +176,7 @@ export function registerPrinterProfileRoutes(
   });
 
   app.post("/api/orders/:orderId/direct-print/item-tag", isAuthenticated, tenantContext, async (req, res) => {
-    if (!assertItemTagStaff(req, res)) return;
+    if (!assertDirectPrintStaff(req, res)) return;
     const parsed = itemTagDirectPrintRequestSchema.safeParse(req.body);
     const userId = getUserId(req.user);
     if (!userId) return res.status(401).json({ success: false, error: "Sign in as staff before printing." });

@@ -26,6 +26,7 @@ export default {
     '**/tests/orderCustomerTransfer.postgres.integration.ts',
     '**/tests/fulfillmentMethodAccounting.postgres.integration.ts',
     '**/tests/productionIntegrity.postgres.integration.ts',
+    '**/tests/productionOperatorTools.postgres.integration.ts',
     '**/tests/upsLabelVoid.postgres.integration.ts',
     '**/tests/portalStorefrontCheckout.postgres.test.ts',
     '**/tests/printBridgeConnection.postgres.integration.ts',

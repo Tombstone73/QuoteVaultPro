@@ -1,6 +1,6 @@
 # PrintersHero Windows Print Agent
 
-Version 1.0.32
+Version 1.0.33
 
 Setup reports five explicit stages and bounded server confirmation waits. The
 executable and tray reuse the existing PrintersHero icon. No service architecture
@@ -57,7 +57,7 @@ the intended printer profile and enter the width and height of the portrait
 media form configured in the Windows driver. The agent checks the reported
 paper sizes before submitting the saved label pages to that queue.
 
-Verify the rebuilt executable reports 1.0.32 before distributing the package.
+Verify the rebuilt executable reports 1.0.33 before distributing the package.
 
 ## Shop workstation setup
 
@@ -180,3 +180,8 @@ identity and a Code 128 TEST barcode. It does not purchase or reprint a UPS labe
 The 1.0.30 server renderer also recognizes legacy 7x4 UPS GIF canvases, removing
 only verified white trailing padding. Nonwhite content is never cropped to force
 4x6; unsupported geometry still fails clearly. Original carrier bytes stay intact.
+
+Production Tickets (standard, partial completion, and reprint) require agent 1.0.33 or newer.
+Pair the Production Ticket profile with a Windows thermal-printer queue. The
+agent submits to Windows using that queue's printer media. Browser Print is
+available if the paired agent or queue is unavailable.

@@ -2,8 +2,7 @@
  * Production Ticket — print-friendly thermal ticket page (MVP).
  *
  * Renders a narrow (~72mm) ticket suitable for an Epson TM-L90 ticket printer
- * using the standard browser/Windows print flow (window.print()). It does NOT
- * do direct ESC/POS socket printing — that is intentionally out of scope.
+ * using the existing Windows Print Agent or the browser print dialog.
  *
  * The ticket layout is driven by a `TicketTemplate` (see shared/productionTicket)
  * so field visibility, order, labels and emphasis can later be controlled by a
@@ -27,23 +26,17 @@ import {
 import { buildTicketData, type TicketSourceData } from "@shared/productionTicket";
 import { buildArtworkOutputSets } from "@shared/artworkAllocation";
 import { loadTicketTemplate } from "@/lib/ticketSettings";
-import { buildJobTicketQrUrl, ticketRowStyle, THERMAL_PRINT_STYLES } from "@/lib/ticketRender";
+import { buildJobTicketQrUrl, THERMAL_PRINT_STYLES } from "@/lib/ticketRender";
 import {
   parseTicketOverrides,
   resolveQuantityDisplay,
-  ticketReasonBanner,
 } from "@/lib/ticketPrintOverrides";
 import { useStationPrinter } from "@/hooks/useStationPrinter";
 import { markPrinterProfileUsed } from "@/hooks/usePrinterProfiles";
 import { PrinterPicker } from "@/components/production/PrinterPicker";
-import {
-  CenteredMessage,
-  ThermalDivider,
-  ThermalLabel,
-  ThermalPrintPage,
-  ThermalQrBlock,
-  ThermalSection,
-} from "@/components/production/ticketPrintPrimitives";
+import { CenteredMessage } from "@/components/production/ticketPrintPrimitives";
+import { ProductionTicketPrintContent } from "@/components/production/ProductionTicketPrintContent";
+import { useProductionTicketDirectPrint } from "@/hooks/useProductionTicketDirectPrint";
 import { Printer, RotateCcw, ArrowLeft } from "lucide-react";
 import { useOrgPreferences } from "@/hooks/useOrgPreferences";
 import { getProductionOrderNumber } from "@/lib/productionDocumentNumbers";
@@ -53,11 +46,6 @@ import { useTicketArtworkThumbnails } from "@/hooks/useTicketArtworkThumbnails";
 function titleCase(value: string | null | undefined): string {
   const s = String(value || "").trim();
   return s ? s.charAt(0).toUpperCase() + s.slice(1) : "";
-}
-
-function artworkQuantityLabel(value: unknown) {
-  const quantity = Number(value);
-  return value != null && Number.isInteger(quantity) && quantity > 0 ? `QTY ${quantity}` : "Allocation not specified";
 }
 
 /**
@@ -91,7 +79,6 @@ export default function ProductionTicketPage() {
   const isSample = jobId === "sample";
 
   const overrides = useMemo(() => parseTicketOverrides(searchParams), [searchParams]);
-  const reasonBanner = ticketReasonBanner(overrides.reason);
 
   const { data, isLoading, error } = useProductionJob(isSample ? undefined : jobId);
   const { preferences } = useOrgPreferences();
@@ -100,6 +87,7 @@ export default function ProductionTicketPage() {
 
   const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
   const printer = useStationPrinter();
+  const direct = useProductionTicketDirectPrint(isSample ? undefined : jobId, printer);
   const template = useMemo(() => loadTicketTemplate(), []);
   const [withoutThumbnails, setWithoutThumbnails] = useState(false);
   const [printError, setPrintError] = useState<string | null>(null);
@@ -211,10 +199,9 @@ export default function ProductionTicketPage() {
   }
 
   async function handlePrint() {
-    if (printer.profiles.length > 0 && !printer.selectedProfile) {
-      window.alert("Select a printer profile before printing.");
-      return;
-    }
+    if (direct.busy) return;
+
+    if ((direct.uncertain || direct.receipt) && !window.confirm("Check the Print Agent and Windows queue before printing a second copy. Continue with Browser Print?")) return;
     if (!await printReady()) return;
     if (printer.selectedProfile) void markPrinterProfileUsed(printer.selectedProfile.id);
     window.print();
@@ -227,7 +214,8 @@ export default function ProductionTicketPage() {
   }
 
   async function handleReprint() {
-    if (reprint.isPending || thumbnails.loading || thumbnails.unavailable) return;
+    if (direct.busy || reprint.isPending || thumbnails.loading || thumbnails.unavailable) return;
+    if ((direct.uncertain || direct.receipt) && !window.confirm("Check the Print Agent and Windows queue before printing a second copy. Continue with the reprint?")) return;
     if (printer.profiles.length > 0 && !printer.selectedProfile) {
       window.alert("Select a printer profile before reprinting.");
       return;
@@ -257,8 +245,16 @@ export default function ProductionTicketPage() {
     productionGroupId: art.productionGroupId,
   }))).map((set) => ({
     ...set,
-    artwork: set.memberIds.map((id) => ticketArtwork.find((art) => art.id === id)).filter(Boolean),
+    artwork: set.memberIds.flatMap(id => {
+      const art = ticketArtwork.find(item => item.id === id);
+      if (!art) return [];
+      const image = includeThumbnails ? thumbnails.images[id] : undefined;
+      return [{ id, fileName: art.fileName, side: art.side ?? null,
+        thumbnail: image?.status === "ready" ? image.src : undefined,
+        thumbnailUnavailable: image?.status === "unavailable" }];
+    }),
   }));
+  const snapshot = { reason: overrides.reason, rows: ticket.rows, reprintCount: ticket.reprintCount, artworkSets: ticketArtworkSets };
 
   return (
     <div className="min-h-screen bg-muted/40 print:bg-white">
@@ -288,15 +284,20 @@ export default function ProductionTicketPage() {
           )}
 
           <div className="ml-auto flex flex-wrap items-center gap-2">
-            <Button onClick={() => void handlePrint()} size="sm" className="gap-1.5" disabled={thumbnails.loading || thumbnails.unavailable || (printer.profiles.length > 0 && !printer.selectedProfile)}>
-              <Printer className="h-4 w-4" /> Print Ticket
+            {(direct.destination || direct.uncertain) && <Button onClick={() => void direct.submit(snapshot)} size="sm" className="gap-1.5"
+              disabled={direct.busy || Boolean(direct.receipt) || thumbnails.loading || thumbnails.unavailable || !qrDataUrl}>
+              <Printer className="h-4 w-4" /> {direct.busy ? "Submitting…" : direct.uncertain ? "Retry Submission" : "Direct Print"}
+            </Button>}
+            <Button onClick={() => void handlePrint()} size="sm" variant={direct.destination ? "outline" : "default"}
+              className="gap-1.5" disabled={direct.busy || thumbnails.loading || thumbnails.unavailable}>
+              <Printer className="h-4 w-4" /> Browser Print
             </Button>
             {!isSample && (
               <Button
                 onClick={() => void handleReprint()}
                 size="sm"
                 variant="secondary"
-                disabled={reprint.isPending || thumbnails.loading || thumbnails.unavailable || (printer.profiles.length > 0 && !printer.selectedProfile)}
+                disabled={direct.busy || reprint.isPending || thumbnails.loading || thumbnails.unavailable || (printer.profiles.length > 0 && !printer.selectedProfile)}
                 className="gap-1.5"
               >
                 <RotateCcw className="h-4 w-4" /> Reprint
@@ -305,10 +306,18 @@ export default function ProductionTicketPage() {
           </div>
         </div>
 
-        {/* Printer selection — guides the operator to the right printer in the
-            browser print dialog (MVP does not print silently). */}
+        {/* Use the existing printer profiles for the agent and browser destination. */}
         <div className="mx-auto max-w-3xl px-4 pb-3">
-          <PrinterPicker printer={printer} />
+          <PrinterPicker printer={printer} directPrintAvailable={Boolean(direct.destination)} />
+          {!isSample && <div className="mt-2 flex flex-wrap items-center gap-2 text-sm" aria-live="polite">
+            <span>{direct.printerMessage}</span>
+            <Button type="button" variant="ghost" size="sm" onClick={() => void direct.refreshPrinters()}>Refresh printers</Button>
+          </div>}
+          {direct.feedback && <p className="mt-1 text-sm" role={direct.hasError ? "alert" : "status"}>{direct.feedback}</p>}
+          {direct.canPrepareAnother && <Button type="button" size="sm" variant="outline" className="mt-2"
+            onClick={() => { if (window.confirm("Check the printer and Windows queue first. Prepare another physical print request?")) direct.prepareAnother(); }}>
+            Prepare another print
+          </Button>}
           {overrides.destination && (
             <div className="mt-1 text-xs text-muted-foreground">
               Print Options destination: <strong>{overrides.destination}</strong>
@@ -321,90 +330,7 @@ export default function ProductionTicketPage() {
 
       {/* TICKET — the only printable area */}
       <div className="mx-auto max-w-md px-4 py-6">
-        <ThermalPrintPage>
-          {reasonBanner && (
-            <div
-              style={{
-                border: "2px solid #000",
-                textAlign: "center",
-                fontWeight: 900,
-                fontSize: "18px",
-                lineHeight: 1.05,
-                padding: "1.5mm",
-                marginBottom: "1mm",
-              }}
-            >
-              {reasonBanner}
-            </div>
-          )}
-          {ticket.rows.map((row) => (
-            <div key={row.key}>
-              {row.format.dividerBefore && <ThermalDivider />}
-              <ThermalSection compact>
-                {row.key !== "rush" && (
-                  <ThermalLabel align={row.format.align}>{row.label}</ThermalLabel>
-                )}
-                <div style={ticketRowStyle(row.format)}>
-                  {row.key === "rush" ? `★ ${row.value} ★` : row.value}
-                </div>
-              </ThermalSection>
-              {row.format.dividerAfter && <ThermalDivider />}
-            </div>
-          ))}
-
-          {ticketArtworkSets.length > 0 && <><ThermalDivider />
-          <ThermalSection compact>
-            <ThermalLabel>Artwork</ThermalLabel>
-            {ticketArtworkSets.map((set, setIndex) => (
-                <div key={set.id} style={{ marginTop: "1.5mm" }}>
-                  <div style={{ display: "flex", justifyContent: "space-between", gap: "2mm", fontSize: "13px", fontWeight: 900, lineHeight: 1.1 }}>
-                    <span>Artwork Set {setIndex + 1}{set.artwork.length > 1 ? ` · ${set.artwork.length} required layers` : ""}</span>
-                    <span>{artworkQuantityLabel(set.quantity)}</span>
-                  </div>
-                  {set.artwork.map((art: any) => (
-                    <div key={art.id} style={{ marginTop: "1mm" }}>
-                      <div style={{ fontSize: "11px", fontWeight: 700, lineHeight: 1.1 }}>{art.fileName}</div>
-                      {art.side ? (
-                        <div style={{ fontSize: "10px", fontWeight: 700, lineHeight: 1.1 }}>
-                          {String(art.side).toUpperCase()}
-                        </div>
-                      ) : null}
-                      {includeThumbnails && thumbnails.images[art.id]?.status === "ready" ? (
-                        <img
-                          src={thumbnails.images[art.id].src}
-                          alt="Artwork preview"
-                          style={{
-                            width: "100%",
-                            maxHeight: "40mm",
-                            objectFit: "contain",
-                            filter: "grayscale(1) contrast(1.15)",
-                            border: "1.5px solid #000",
-                            marginTop: "1mm",
-                          }}
-                        />
-                      ) : null}
-                      {includeThumbnails && thumbnails.images[art.id]?.status === "unavailable" ? <div style={{ fontSize: "11px" }}>Thumbnail unavailable</div> : null}
-                    </div>
-                  ))}
-                </div>
-              ))}
-          </ThermalSection></>}
-
-          {/* QR CODE — links back to the job in TitanOS */}
-          <ThermalDivider />
-          <ThermalQrBlock
-            qrDataUrl={qrDataUrl}
-            alt="Job QR code"
-            instruction="Scan to open job in Printers Hero"
-            timestamp={`Printed ${new Date().toLocaleString()}`}
-          >
-            {ticket.reprintCount > 0 && (
-              <div style={{ fontSize: "13px", fontWeight: 900, lineHeight: 1.1, marginTop: "1.5mm" }}>
-                Reprints: {ticket.reprintCount}
-              </div>
-            )}
-          </ThermalQrBlock>
-        </ThermalPrintPage>
+        <ProductionTicketPrintContent {...snapshot} qrDataUrl={qrDataUrl} printedAt={new Date()} />
       </div>
     </div>
   );
