@@ -12,6 +12,13 @@ function proposal(action: string) {
 }
 
 describe("generic assistant action proposal adapter", () => {
+  test.each(["purchasing.attach_vendor_document", "purchasing.create_draft_from_vendor_document"])('retains the reviewed target and all purchasing fields for %s', action => {
+    const proposal = { action, proposalId:'task', vendorId:'vendor', ...(action === 'purchasing.attach_vendor_document' ? {purchaseOrderId:'po'} : {}), proposalFingerprint:fingerprint, turnId:'turn' };
+    const parameters = Array.from({length:103}, (_,i) => ({label:`Row ${i}`,value:`${i}.00` }));
+    expect(toGenericActionProposal({kind:'action_proposal',proposal,details:{parameters}})?.parameters).toEqual(parameters);
+    expect(toGenericActionProposal({kind:'action_proposal',proposal:{...proposal,proposalId:null}})).toBeNull();
+    expect(toGenericActionProposal({kind:'action_proposal',proposal:{...proposal,action:'purchasing.receive'}})).toBeNull();
+  });
   test.each([
     "customers.create", "contacts.update", "quotes.convert_to_order", "production.update_job_status", "fulfillment.mark_shipped", "billing.send_invoice", "payments.record_manual_payment",
   ])("accepts the registered %s proposal shape", (action) => {

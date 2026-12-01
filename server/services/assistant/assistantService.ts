@@ -24,6 +24,7 @@ import { runOperatorAnalysis } from "./operatorAnalysisWorkspace";
 import { createAssistantAttachmentAnalysisTools } from "./attachmentAnalysisTools";
 import { activeDocumentContext } from "./activeDocumentContext";
 import { createPurchaseOrderAttachmentTool } from "./purchaseOrderAttachmentTool";
+import { createVendorPurchasingBinding } from "./vendorPurchasingBinding";
 import { createAssistantOperatorToolExecutor, type AssistantOperatorSemanticTool } from "./operatorToolExecutor";
 import { createProductCloneApplicationTool } from "./productCloneApplicationTool";
 import { createApplicationOperationTools } from "./applicationOperationTools";
@@ -1281,6 +1282,7 @@ export class AssistantService {
     const productionCompletionTools = !staffRoleDiscussion && request.context.entityType === "order" && hasPermission(actor, "assistant.production.update_job_status") && hasPermission(actor, "assistant.internal_staff") ? [createProductionCompletionTool()] : [];
     const forEntity = (entityType: string, tools: AssistantOperatorSemanticTool[]) => tools.map(tool => ({ ...tool, entityType }));
     const applicationOperations = createApplicationOperationTools([
+      ...(!staffRoleDiscussion && activeDocumentSource && hasPermission(actor, "assistant.purchasing.attach_vendor_document") ? [createVendorPurchasingBinding({ attachmentIds: attachmentContext.activeAttachmentIds })] : []),
       ...(!staffRoleDiscussion && hasPermission(actor, "assistant.production.intake_line_items") && hasPermission(actor, "assistant.internal_staff") ? [productionIntakeBinding()] : []),
       ...productionCompletionTools,
       ...physicalReadinessTools,
@@ -1377,7 +1379,7 @@ export class AssistantService {
     const compositeResponse = [...run.observations].reverse().map((observation) => observation.result?.data).find((data): data is { response?: unknown } => Boolean(data && typeof data === "object" && typeof (data as any).response === "string"));
     const newMaterialReview = run.materialCandidate && !pendingMaterialReview
       ? startMaterialPendingReview({ candidate: run.materialCandidate, sourceMessage: request.message, question: run.response, conversationId: conversation.id, taskId: task.id, correlationId }) : null;
-    const readinessReview = run.observations.flatMap(observation => observation.presentation?.cards ?? []).find(card => card.kind === "action_proposal" && ["fulfillment.adjust_physical_readiness", "production.complete_job", "production.intake_line_items"].includes(String(card.plan?.action)));
+    const readinessReview = run.observations.flatMap(observation => observation.presentation?.cards ?? []).find(card => card.kind === "action_proposal" && ["fulfillment.adjust_physical_readiness", "production.complete_job", "production.intake_line_items", "purchasing.attach_vendor_document", "purchasing.create_draft_from_vendor_document"].includes(String(card.plan?.action)));
     const response = readinessReview?.kind === "action_proposal" ? readinessReview.summary : (newMaterialReview ? materialConfirmationQuestion(newMaterialReview) : typeof productData?.response === "string" ? productData.response : typeof compositeResponse?.response === "string" ? compositeResponse.response : run.response);
     const status = run.status === "failed" ? "failed" : "responded" as const;
     const proposalId = typeof productData?.proposalId === "string" ? productData.proposalId : null;

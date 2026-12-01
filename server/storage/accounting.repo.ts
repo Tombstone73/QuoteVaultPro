@@ -336,7 +336,9 @@ export class AccountingRepository {
     }
 
     private async requireVendor(tx: PurchaseOrderTransaction, organizationId: string, vendorId: string) {
-        const [vendor] = await tx.select().from(vendors).where(and(eq(vendors.id, vendorId), eq(vendors.organizationId, organizationId)));
+        // Take the FK lock before allocating a number, in the same order as
+        // the reviewed-document path which first checks for candidate POs.
+        const [vendor] = await tx.select().from(vendors).where(and(eq(vendors.id, vendorId), eq(vendors.organizationId, organizationId))).for('key share');
         if (!vendor) throw poError('Select a vendor from this organization.');
         return vendor;
     }
@@ -394,35 +396,38 @@ export class AccountingRepository {
 
     async createPurchaseOrder(organizationId: string, data: InsertPurchaseOrder & { createdByUserId: string }, actor: PurchaseOrderActor = { userId: data.createdByUserId }) {
         try {
-            return await this.dbInstance.transaction(async (tx) => {
-                const vendor = await this.requireVendor(tx, organizationId, data.vendorId);
-                const relatedOrderId = await this.assertRelatedOrderIsLinkable(organizationId, data.relatedOrderId, tx);
-                const poNumber = await this.generateNextPoNumber(organizationId, tx);
-                const lineValues = [];
-                for (const [position, input] of data.lineItems.entries()) {
-                    if (input.id) throw poError('New purchase order lines cannot use an existing line ID.');
-                    lineValues.push(await this.prepareLine(tx, organizationId, input, position));
-                }
-                const charges = {
-                    shippingTotal: data.shippingTotal ?? '0', taxTotal: data.taxTotal ?? '0',
-                    otherCharges: this.prepareOtherCharges(data.otherCharges ?? []),
-                    landedCostAllocation: data.landedCostAllocation ?? defaultPurchaseAllocation,
-                };
-                const [created] = await tx.insert(purchaseOrders).values({
-                    organizationId, poNumber, relatedOrderId, vendorId: data.vendorId, issueDate: data.issueDate,
-                    expectedDate: data.expectedDate, notes: data.notes, createdByUserId: data.createdByUserId,
-                    paymentTerms: data.paymentTerms === undefined ? vendor.paymentTerms : data.paymentTerms,
-                    paymentMethod: data.paymentMethod, paymentInstructions: data.paymentInstructions,
-                    ...charges, ...this.checkedTotals(lineValues, charges),
-                }).returning();
-                const lines = await tx.insert(purchaseOrderLineItems).values(lineValues.map(line => ({ ...line, purchaseOrderId: created.id }))).returning();
-                await this.auditPurchaseOrder(tx, created, actor, 'CREATE', 'Created purchase order', null, { ...charges, lineCount: lines.length, total: created.grandTotal });
-                return this.hydratePurchaseOrder(tx, created, lines);
-            });
+            return await this.dbInstance.transaction(async (tx) => this.createPurchaseOrderInTransaction(tx, organizationId, data, actor));
         } catch (error) {
             if (isDocumentNumberUniqueViolation(error)) throw toDocumentNumberConflictError(error);
             throw error;
         }
+    }
+
+    async createPurchaseOrderInTransaction(tx: PurchaseOrderTransaction, organizationId: string, data: InsertPurchaseOrder & { createdByUserId: string }, actor: PurchaseOrderActor) {
+        const vendor = await this.requireVendor(tx, organizationId, data.vendorId);
+        const relatedOrderId = await this.assertRelatedOrderIsLinkable(organizationId, data.relatedOrderId, tx);
+        const poNumber = await this.generateNextPoNumber(organizationId, tx);
+        const lineValues = [];
+        for (let position = 0; position < data.lineItems.length; position++) {
+            const input = data.lineItems[position];
+            if (input.id) throw poError('New purchase order lines cannot use an existing line ID.');
+            lineValues.push(await this.prepareLine(tx, organizationId, input, position));
+        }
+        const charges = {
+            shippingTotal: data.shippingTotal ?? '0', taxTotal: data.taxTotal ?? '0',
+            otherCharges: this.prepareOtherCharges(data.otherCharges ?? []),
+            landedCostAllocation: data.landedCostAllocation ?? defaultPurchaseAllocation,
+        };
+        const [created] = await tx.insert(purchaseOrders).values({
+            organizationId, poNumber, relatedOrderId, vendorId: data.vendorId, issueDate: data.issueDate,
+            expectedDate: data.expectedDate, notes: data.notes, createdByUserId: data.createdByUserId,
+            paymentTerms: data.paymentTerms === undefined ? vendor.paymentTerms : data.paymentTerms,
+            paymentMethod: data.paymentMethod, paymentInstructions: data.paymentInstructions,
+            ...charges, ...this.checkedTotals(lineValues, charges),
+        }).returning();
+        const lines = await tx.insert(purchaseOrderLineItems).values(lineValues.map(line => ({ ...line, purchaseOrderId: created.id }))).returning();
+        await this.auditPurchaseOrder(tx, created, actor, 'CREATE', 'Created purchase order', null, { ...charges, lineCount: lines.length, total: created.grandTotal });
+        return this.hydratePurchaseOrder(tx, created, lines);
     }
 
     private async buildPurchaseOrderSnapshot(tx: PurchaseOrderTransaction, po: PurchaseOrder, lines: PurchaseOrderLineItem[]): Promise<PurchaseOrderSnapshot> {

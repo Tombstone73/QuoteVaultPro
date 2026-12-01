@@ -42,6 +42,40 @@ test("a plain yes binds only one awaiting governed pickup plan", () => {
 describe("Assistant workspace presentation", () => {
   afterEach(() => document.body.innerHTML = "");
 
+  test("shows every purchasing transcription row before requesting verification, without GO", () => {
+    const summary = "Compare against the entire original, then reply: I verified the complete vendor document transcription.";
+    const parameters = [
+      { label: "Original", value: "invoice-scan.png" }, { label: "Date / currency", value: "not supplied / USD" },
+      ...Array.from({ length: 32 }, (_, i) => ({ label: `Line ${i+1}`, value: `SKU-${i+1} | Paper | 4 packs @ 1.2345; extended 4.9380. No match` })),
+      { label: "Totals", value: "Subtotal 158.0160; tax not supplied; freight 9.00; other none listed; total 165.0160" },
+      { label: "Additional source value: credit", value: "-2.00" },
+    ];
+    const { container, root } = render([{ kind: "missing_information", title: "Vendor document review", summary, sourceLinks: [],
+      details: { reviewKind: "vendor_purchasing", parameters, vendorId: "internal-vendor-id", debug: { attachmentId: "private-upload-key" } } }]);
+    expect(Array.from(container.querySelectorAll("dt"), row => row.textContent)).toEqual(parameters.map(row => row.label));
+    expect(Array.from(container.querySelectorAll("dd"), row => row.textContent)).toEqual(parameters.map(row => row.value));
+    const content = container.textContent!;
+    expect(content.indexOf(summary)).toBeGreaterThan(content.indexOf("-2.00"));
+    expect(content).toContain("Checking the transcription is not GO");
+    expect(content).not.toMatch(/internal-vendor-id|private-upload-key/);
+    expect(container.querySelector("button")).toBeNull();
+    act(() => root.unmount());
+  });
+
+  test("incomplete purchasing fields do not prompt verification or expose nested data; unrelated clarifications stay unchanged", () => {
+    const { container, root } = render([
+      { kind: "missing_information", title: "Vendor document review", summary: "Attest now", sourceLinks: [], details: {
+        reviewKind: "vendor_purchasing", parameters: [{ label: "Original", value: "scan.png" }, { label: "Internal", value: { id: "PRIVATE" } }] } },
+      { kind: "missing_information", title: "Select a customer", summary: "Which customer?", sourceLinks: [], details: {
+        parameters: [{ label: "Unrelated", value: "PRIVATE" }] } },
+    ]);
+    expect(container.textContent).toContain("scan.png");
+    expect(container.textContent).toContain("The full transcription is unavailable");
+    expect(container.textContent).toContain("Which customer?");
+    expect(container.textContent).not.toMatch(/Attest now|PRIVATE|\[object Object\]/);
+    act(() => root.unmount());
+  });
+
   test("shows human-readable Quote options and total-price comparison without duplicating PO", () => {
     const { container, root } = render([{ kind: "quote_intake_summary", title: "New Quote preview", summary: "Review", sourceLinks: [], details: {
       customerName: "Brainstorm Print", poReference: "PO #152858", requestedDueDate: "2026-10-26T00:00:00.000Z",

@@ -76,12 +76,17 @@ export async function uploadAssistantImage(scope: AssistantImageScope, source: {
 }
 
 export async function readAssistantImage(scope: AssistantImageScope, id: string) {
+  const { buffer, mimeType, fileName } = await readAssistantOriginal(scope,id);
+  return {buffer,mimeType,fileName};
+}
+
+export async function readAssistantOriginal(scope: AssistantImageScope, id: string) {
   const [row] = await getAssistantImageRows(scope, [id]);
   const file = await readArtworkFileForOrganization({
     organizationId: scope.organizationId, fileRecordId: row!.fileRecordId, variant: "original",
   });
   if (!file) throw new AssistantImageError(404, "File is unavailable.");
-  return { buffer: file.buffer, mimeType: row!.mimeType, fileName: row!.originalFilename };
+  return { buffer: file.buffer, mimeType: row!.mimeType, fileName: row!.originalFilename, fileRecordId:row!.fileRecordId };
 }
 
 export async function removeAssistantImage(scope: AssistantImageScope, id: string) {

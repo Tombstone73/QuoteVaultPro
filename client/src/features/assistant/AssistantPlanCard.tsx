@@ -1,4 +1,5 @@
 import * as React from "react";
+import { isPurchasingCommand, purchasingCommandNames, purchasingReviewSchema } from "@shared/purchasingAssistantCommands";
 import { getProductAllowRotation } from "@shared/pbv2/productPricingRotation";
 import { AlertTriangle, CheckCircle2, CircleAlert, Clock3, ListChecks, ShieldAlert, XCircle } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -76,6 +77,7 @@ export type AssistantPlanCardModel = {
   } | null;
   affectedEntities: Array<{ id: string; type: string; label: string; href: string | null }>;
   sideEffects: string[];
+  purchasingReview?: Array<{label:string; value:string}>;
   missingInformation: string[];
   undo: { available: boolean; label: string | null; expiresAt: string | null } | null;
   expiresAt: string | null;
@@ -169,7 +171,7 @@ function toAffectedEntities(value: unknown): AssistantPlanCardModel["affectedEnt
   });
 }
 
-const nativeOutcomeActions = new Set(["fulfillment.adjust_physical_readiness", "production.complete_job", "production.intake_line_items"]);
+const nativeOutcomeActions = new Set(["fulfillment.adjust_physical_readiness", "production.complete_job", "production.intake_line_items", ...purchasingCommandNames]);
 
 function toSteps(value: unknown, limit = 20): AssistantPlanCardModel["steps"] {
   if (!Array.isArray(value)) return [];
@@ -531,6 +533,7 @@ export function toAssistantPlanCardModel(card: unknown): AssistantPlanCardModel 
     productPricingRollback: toProductPricingRollback(action, previewRecord),
     affectedEntities: toAffectedEntities(plan.affectedEntities ?? plan.affectedRecords ?? previewRecord?.affectedEntities ?? cardRecord.affectedEntities),
     sideEffects: toSideEffects(plan.sideEffects ?? previewRecord?.sideEffects ?? cardRecord.sideEffects),
+    purchasingReview: isPurchasingCommand(action) ? purchasingReviewSchema.safeParse(previewRecord?.purchasingReview).data : undefined,
     missingInformation: missing,
     undo: undo ? { available: undo.available === true, label: asText(undo.label), expiresAt: asText(undo.expiresAt) } : null,
     expiresAt: asText(plan.expiresAt) ?? asText(cardRecord.expiresAt),
@@ -777,6 +780,7 @@ export function AssistantPlanCard({
   const staleForContext = isPlanStaleForContext(plan, context);
   const readinessCompleted = nativeOutcomeActions.has(plan.action ?? "") && ["succeeded", "failed", "partially_failed"].includes(plan.status);
   const intakeExecuting = plan.action === "production.intake_line_items" && plan.status === "executing";
+  const missingOutcome = plan.action?.startsWith("purchasing.") ? "Execution details unavailable. Check the purchase order and its documents before retrying." : plan.action?.startsWith("production.") ? "Execution details unavailable. Check production job history before another action." : "Execution details unavailable. Check fulfillment history before making another adjustment.";
   const canCancel = Boolean(onCancel && plan.planVersion && plan.canCancel && !intakeExecuting && !TERMINAL_STATUSES.has(plan.status));
   const isCanonicalProductDraft = plan.action === "products.create_from_canonical_intent";
   const isProductDraft = isCanonicalProductDraft || plan.action === "products.create_inactive_draft" || plan.action === "products.update_inactive_draft";
@@ -811,14 +815,14 @@ export function AssistantPlanCard({
   };
   const actionLabel = plan.quoteInternalNote ? "Add internal quote note" : isPbv2PricingEdit ? (plan.pbv2PricingEdit?.kind === "matrix" ? "Replace inactive pricing matrix" : "Replace inactive quantity tiers") : isCloneInactiveDraft ? "Clone to inactive product draft" : isConfigurableProduct ? "Create configurable inactive product draft" : isProductPricingRollback ? "Roll back product pricing" : isProductPricingChangeSet ? "Adjust product pricing" : isQuoteDraftUpdate ? "Update draft quote" : isQuoteDraft ? "Create draft quote" : isProductDraftUpdate ? "Update inactive product draft" : isCanonicalProductDraft ? "Create canonical inactive product draft" : isProductDraft ? "Create inactive product draft" : genericActionLabel ?? "Proposed action";
   const goLabel = isPbv2PricingEdit ? (plan.pbv2PricingEdit?.kind === "matrix" ? "GO replace inactive matrix" : "GO replace inactive quantity tiers") : isCloneInactiveDraft ? "GO clone inactive draft" : isConfigurableProduct ? "GO create configurable inactive draft" : isProductPricingRollback ? "GO roll back product pricing" : isProductPricingChangeSet ? "GO adjust product pricing" : isQuoteDraftUpdate ? "GO update draft quote" : isQuoteDraft ? "GO create draft quote" : isProductDraftUpdate ? "GO update inactive draft" : isCanonicalProductDraft ? "GO create canonical inactive draft" : isProductDraft ? "GO create inactive draft" : "GO add internal note";
-  const canConfirmGeneric = Boolean(onConfirm && genericPlan && plan.planVersion && plan.confirmationAvailable && plan.confirmationToken && plan.status === "awaiting_confirmation" && !staleForContext && !plan.staleReason);
+  const canConfirmGeneric = Boolean(onConfirm && genericPlan && (!isPurchasingCommand(plan.action) || plan.purchasingReview?.length) && plan.planVersion && plan.confirmationAvailable && plan.confirmationToken && plan.status === "awaiting_confirmation" && !staleForContext && !plan.staleReason);
   return <section className="mt-2 rounded-md border border-primary/25 bg-background/80 p-3 text-xs" aria-label={`Execution plan: ${plan.title}`}>
     <div className="flex items-start justify-between gap-3">
       <div><p className="font-semibold">{plan.title}</p>{plan.action ? <p className="mt-0.5 text-muted-foreground">Action: {actionLabel}</p> : null}</div>
       <RiskIndicator level={plan.riskLevel} />
     </div>
     <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-muted-foreground"><span>Status: {plan.status}</span><PlanExpiration expiresAt={plan.expiresAt} /></div>
-    {intakeExecuting ? <p role="status" className="mt-2">Production intake started. The final outcome is unknown. {plan.executionSummary ?? "No verified line receipts are available."}</p> : readinessCompleted ? <p role="status" className="mt-2">{plan.executionSummary ?? (plan.action?.startsWith("production.") ? "Execution details unavailable. Check production job history before another action." : "Execution details unavailable. Check fulfillment history before making another adjustment.")}</p> : plan.preview ? <p className="mt-2">{plan.preview}</p> : null}
+    {intakeExecuting ? <p role="status" className="mt-2">Production intake started. The final outcome is unknown. {plan.executionSummary ?? "No verified line receipts are available."}</p> : readinessCompleted ? <p role="status" className="mt-2">{plan.executionSummary ?? missingOutcome}</p> : plan.preview ? <p className="mt-2">{plan.preview}</p> : null}
     {plan.quoteInternalNote ? <QuoteInternalNotePreview note={plan.quoteInternalNote} /> : null}
     {plan.orderCreate ? <OrderCreatePreview order={plan.orderCreate} /> : null}
     {plan.productDraftCreate ? <ProductDraftCreatePreview draft={plan.productDraftCreate} /> : null}
@@ -839,6 +843,7 @@ export function AssistantPlanCard({
     {staleForContext || plan.staleReason ? <p className="mt-2 flex items-center gap-1 rounded border border-amber-500/30 bg-amber-500/10 p-2 text-foreground"><CircleAlert className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />{plan.staleReason || "This preview is stale for the page you are viewing. The server must revalidate it before any future action."}</p> : null}
     {plan.missingInformation.length ? <div className="mt-2"><p className="font-medium">Information still needed</p><ul className="mt-1 list-disc space-y-0.5 pl-4">{plan.missingInformation.map((item) => <li key={item}>{item}</li>)}</ul></div> : null}
     {plan.affectedEntities.length ? <div className="mt-2"><p className="font-medium">Affected records</p><ul className="mt-1 space-y-1">{plan.affectedEntities.map((entity) => <li key={`${entity.type}-${entity.id}`}>{entity.href ? <a className="text-primary underline-offset-2 hover:underline" href={entity.href}>{entity.label}</a> : entity.label} <span className="text-muted-foreground">({entity.type})</span></li>)}</ul></div> : null}
+    {plan.purchasingReview?.length ? <dl className="mt-2 space-y-1">{plan.purchasingReview.map((row,i) => <div key={i}><dt className="inline font-medium">{row.label}: </dt><dd className="inline">{row.value}</dd></div>)}</dl> : isPurchasingCommand(plan.action) && plan.status === "awaiting_confirmation" ? <p role="alert">The complete purchasing review is unavailable. Prepare a fresh review before GO.</p> : null}
     {plan.sideEffects.length ? <div className="mt-2"><p className="font-medium">Expected effects</p><ul className="mt-1 list-disc space-y-0.5 pl-4">{plan.sideEffects.map((item) => <li key={item}>{item}</li>)}</ul></div> : null}
     {plan.undo ? <p className="mt-2 text-muted-foreground">Undo: {plan.undo.available ? (plan.undo.label || "May be available after execution") : "Not available for this plan"}{plan.undo.expiresAt ? ` (until ${new Date(plan.undo.expiresAt).toLocaleString()})` : ""}</p> : null}
     {plan.steps.length ? <div className="mt-2"><p className="flex items-center gap-1 font-medium"><ListChecks className="h-3.5 w-3.5" aria-hidden="true" />Execution status</p><ul className="mt-1 space-y-1">{plan.steps.map((step) => <li key={step.id}><span className="font-medium">{step.label}</span>: {step.status}{step.detail ? ` — ${step.detail}` : ""}</li>)}</ul></div> : null}

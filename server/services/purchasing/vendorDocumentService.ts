@@ -1,0 +1,145 @@
+import { createHash } from 'node:crypto';
+import { and, asc, desc, eq, inArray, or, sql } from 'drizzle-orm';
+import { z } from 'zod';
+import { insertPurchaseOrderSchema, materials, purchaseOrders, purchaseOrderVendorDocuments as docs, userOrganizations, users, vendors, type InsertPurchaseOrder } from '@shared/schema';
+import { hasAdminOrOwnerOperationalRole } from '@shared/roleAccess';
+import { reviewedPurchaseMaterialSchema } from '@shared/vendorDocumentReview';
+import { isPortalCustomerIdentity } from '../customerPortalAccessService';
+import { db } from '../../db';
+import { AccountingRepository } from '../../storage/accounting.repo';
+
+const id = z.string().trim().min(1).max(200);
+const identitySchema = z.object({
+  organizationId: id, vendorId: id, invoiceRef: id.nullable(), attachmentId: id,
+  sha256: z.string().regex(/^[a-f0-9]{64}$/),
+});
+type Identity = z.infer<typeof identitySchema>;
+type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
+export type VendorDocumentTransaction = Tx;
+type Link = { purchaseOrderId: string; poNumber: string; documentId: string };
+type IdentityResult = {status: 'new' | 'conflict'} | ({status: 'duplicate'} & Link);
+export type VendorDocumentTarget = {kind: 'existing'; purchaseOrderId: string; expectedVersion: number} | {kind: 'draft'; data: InsertPurchaseOrder};
+export type VendorDocumentInput = Pick<Identity, 'organizationId'|'vendorId'|'invoiceRef'> & {
+  documentType?: 'estimate'|'final'; documentDate?: string|null;
+  reviewedMaterials?: z.infer<typeof reviewedPurchaseMaterialSchema>[];
+  separateDraftConfirmed?: boolean;
+  userId: string; original: {attachmentId: string; sha256: string; fileName: string; mimeType: string; bytes: Buffer}; target: VendorDocumentTarget;
+};
+
+function conflict(message: string) {
+  return Object.assign(new Error(message), {statusCode: 409, code: 'VENDOR_DOCUMENT_CONFLICT'});
+}
+
+function normalizedInvoiceKey(ref: string|null) {
+  // Case and surrounding whitespace are not identity; preserve punctuation,
+  // interior whitespace and leading zeroes (they may distinguish invoices).
+  return ref === null ? null : id.parse(ref.trim().toUpperCase());
+}
+
+async function lookup(executor: Tx | typeof db, i: Identity, invoiceKey: string|null): Promise<IdentityResult> {
+  const rows = await executor.select({documentId: docs.id, purchaseOrderId: docs.purchaseOrderId, poNumber: purchaseOrders.poNumber,
+    vendorId: docs.vendorId, invoiceKey: docs.invoiceKey, sha256: docs.sha256}).from(docs)
+    .innerJoin(purchaseOrders, and(eq(purchaseOrders.id, docs.purchaseOrderId), eq(purchaseOrders.organizationId, docs.organizationId), eq(purchaseOrders.vendorId, docs.vendorId)))
+    .where(and(eq(docs.organizationId, i.organizationId), or(eq(docs.sha256, i.sha256), eq(docs.attachmentId, i.attachmentId),
+      invoiceKey === null ? undefined : and(eq(docs.vendorId, i.vendorId), eq(docs.invoiceKey, invoiceKey)))));
+  if (!rows.length) return {status: 'new'};
+  const [row] = rows;
+  if (rows.length !== 1 || row.vendorId !== i.vendorId || row.invoiceKey !== invoiceKey || row.sha256 !== i.sha256) return {status: 'conflict'};
+  return {status: 'duplicate', documentId: row.documentId, purchaseOrderId: row.purchaseOrderId, poNumber: row.poNumber};
+}
+
+export function readVendorDocumentIdentity(input: Identity) {
+  const i = identitySchema.parse(input);
+  return lookup(db, i, normalizedInvoiceKey(i.invoiceRef));
+}
+
+export function listVendorDocuments(organizationId: string, purchaseOrderId: string) {
+  return db.select({documentId: docs.id, invoiceRef: docs.invoiceRef, fileName: docs.fileName, mimeType: docs.mimeType,
+    createdAt: docs.createdAt}).from(docs).where(and(eq(docs.organizationId, organizationId), eq(docs.purchaseOrderId, purchaseOrderId))).orderBy(desc(docs.createdAt));
+}
+
+export async function readVendorDocumentOriginal(organizationId: string, purchaseOrderId: string, documentId: string) {
+  const [row] = await db.select({fileName: docs.fileName, originalBytes: docs.originalBytes}).from(docs)
+    .where(and(eq(docs.organizationId, organizationId), eq(docs.purchaseOrderId, purchaseOrderId), eq(docs.id, documentId)));
+  return row;
+}
+
+// Internal native operation. The caller must authenticate the actor and supply
+// an authorized original, not a model-supplied locator, preview or OCR text.
+export async function applyVendorDocument(input: VendorDocumentInput, precondition?: (tx: VendorDocumentTransaction) => Promise<void>): Promise<Link & {outcome: 'duplicate'|'created'|'associated'}> {
+  const {target, original} = input;
+  const i = identitySchema.parse({...input, attachmentId: original.attachmentId, sha256: original.sha256});
+  const userId = id.parse(input.userId);
+  const fileName = z.string().trim().min(1).max(255).parse(original.fileName);
+  const mimeType = z.string().trim().min(1).max(128).parse(original.mimeType);
+  const documentType = z.enum(['estimate','final']).optional().parse(input.documentType);
+  const documentDate = z.string().date().nullish().parse(input.documentDate);
+  const invoiceKey = normalizedInvoiceKey(i.invoiceRef);
+  if (invoiceKey === null && documentType !== 'estimate') throw conflict('A final vendor document requires a vendor reference.');
+  const reviewed = z.array(reviewedPurchaseMaterialSchema).max(500).optional().parse(input.reviewedMaterials);
+  const separateDraft = z.boolean().optional().parse(input.separateDraftConfirmed) === true;
+  if (!Buffer.isBuffer(original.bytes) || !original.bytes.length || original.bytes.length > 10 * 1024 * 1024) throw conflict('Original document is unavailable or too large.');
+  const bytes = Buffer.from(original.bytes);
+  if (createHash('sha256').update(bytes).digest('hex') !== i.sha256) throw conflict('Original document no longer matches the reviewed hash.');
+  const draft = target.kind === 'draft' ? insertPurchaseOrderSchema.parse(target.data) : null;
+  if (draft && draft.vendorId !== i.vendorId) throw conflict('Draft and document vendors differ.');
+  const existing = target.kind === 'existing' ? z.object({purchaseOrderId: id, expectedVersion: z.number().int().nonnegative()}).parse(target) : null;
+  if (!existing && !draft) throw conflict('An explicit purchasing target is required.');
+  return db.transaction(async tx => {
+    // Re-check and hold the current staff identity and native tenant role until
+    // commit, including duplicate returns. A past review is not authority.
+    const [actor] = await tx.select({orgRole: userOrganizations.role, role: users.role, accountType: users.accountType})
+      .from(userOrganizations).innerJoin(users, eq(users.id, userOrganizations.userId))
+      .where(and(eq(userOrganizations.organizationId, i.organizationId), eq(userOrganizations.userId, userId))).for('share');
+    if (!actor || isPortalCustomerIdentity(actor) || !hasAdminOrOwnerOperationalRole(actor.orgRole)) {
+      throw Object.assign(new Error('Only organization owners and admins can manage purchasing documents.'), {statusCode: 403});
+    }
+    // Serialize all three independent uniqueness keys, including uploads with
+    // different source IDs but the same bytes. Sorted acquisition avoids cycles.
+    const keys = [...(invoiceKey === null ? [] : [['invoice', i.vendorId, invoiceKey]]), ['source', i.attachmentId], ['hash', i.sha256]]
+      .map(parts => JSON.stringify(['po-vendor-document', i.organizationId, ...parts])).sort();
+    for (const key of keys) await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${key}, 0))`);
+    // FOR UPDATE also conflicts with the FK key-share lock of ordinary staff
+    // PO inserts for this vendor. A newly committed candidate is thus visible.
+    const [vendor] = await tx.select({active: vendors.isActive}).from(vendors)
+      .where(and(eq(vendors.organizationId, i.organizationId), eq(vendors.id, i.vendorId))).for('update');
+    if (!vendor?.active) throw conflict('The reviewed vendor is unavailable or inactive.');
+    const materialIds = Array.from(new Set(draft?.lineItems.flatMap(line => line.materialId ? [line.materialId] : []) ?? []));
+    const selected = reviewed ?? [];
+    const lockIds = Array.from(new Set([...materialIds, ...selected.map(m => m.id)]));
+    const rows = lockIds.length ? await tx.select({id: materials.id, active: materials.isActive, conversion: materials.inventoryUnitsPerPurchaseUnit,
+      minimum: materials.minimumPurchaseQuantity, purchaseUnit: materials.vendorCostUnit, preferredVendorId: materials.preferredVendorId}).from(materials)
+      .where(and(eq(materials.organizationId, i.organizationId), inArray(materials.id, lockIds))).orderBy(asc(materials.id)).for('update') : [];
+    if (rows.length !== lockIds.length || rows.some(m => !m.active)) throw conflict('A reviewed material is unavailable or inactive.');
+    const terms = new Map(selected.map(m => [m.id, m]));
+    if ((precondition || reviewed) && materialIds.some(id => !terms.has(id))) throw conflict('Missing reviewed material purchasing terms.');
+    if (terms.size !== selected.length || rows.some(row => {
+      const term = terms.get(row.id);
+      return term && (row.conversion !== term.conversion || row.minimum !== term.minimum || row.purchaseUnit !== term.purchaseUnit || (term.preferredVendorId !== undefined && row.preferredVendorId !== term.preferredVendorId));
+    })) throw conflict('Material purchasing terms no longer match the review.');
+    if (precondition) await precondition(tx);
+    const prior = await lookup(tx, i, invoiceKey);
+    if (prior.status === 'conflict') throw conflict('Vendor invoice and original document identities conflict.');
+    if (prior.status === 'duplicate') {
+      if (existing && prior.purchaseOrderId !== existing.purchaseOrderId) throw conflict('Document already belongs to another purchase order.');
+      return {outcome: 'duplicate', purchaseOrderId: prior.purchaseOrderId, poNumber: prior.poNumber, documentId: prior.documentId};
+    }
+    let po: {id: string; poNumber: string};
+    if (existing) {
+      const [row] = await tx.select({id: purchaseOrders.id, poNumber: purchaseOrders.poNumber, version: purchaseOrders.version}).from(purchaseOrders)
+        .where(and(eq(purchaseOrders.id, existing.purchaseOrderId), eq(purchaseOrders.organizationId, i.organizationId), eq(purchaseOrders.vendorId, i.vendorId))).for('update');
+      if (!row || row.version !== existing.expectedVersion) throw conflict('Reviewed purchase order is unavailable or has changed.');
+      po = row;
+    } else {
+      if (!separateDraft) {
+        const [candidate] = await tx.select({id: purchaseOrders.id}).from(purchaseOrders)
+          .where(and(eq(purchaseOrders.organizationId, i.organizationId), eq(purchaseOrders.vendorId, i.vendorId))).limit(1);
+        if (candidate) throw conflict('An existing vendor PO may represent this purchase. Choose the PO or confirm a separate new draft.');
+      }
+      po = await new AccountingRepository().createPurchaseOrderInTransaction(tx, i.organizationId, {...draft!, createdByUserId: userId}, {userId});
+    }
+    const [record] = await tx.insert(docs).values({...i, invoiceKey, purchaseOrderId: po.id, createdByUserId: userId,
+      documentType, documentDate, fileName, mimeType, originalBytes: bytes}).returning({documentId: docs.id});
+    return {outcome: existing ? 'associated' : 'created', purchaseOrderId: po.id, poNumber: po.poNumber, documentId: record.documentId};
+  });
+}

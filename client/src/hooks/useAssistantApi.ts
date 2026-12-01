@@ -1,4 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { isPurchasingCommand } from "@shared/purchasingAssistantCommands";
 import { apiRequest, ApiRequestError } from "@/lib/queryClient";
 import { invalidateFulfillment } from "./useFulfillment";
 import { ASSISTANT_MESSAGE_MAX_CONTENT_CHARS, ASSISTANT_MESSAGE_TOO_LONG_MESSAGE } from "@shared/assistantContracts";
@@ -342,7 +343,9 @@ export function useConfirmAssistantQuoteInternalNote() {
       return unwrap<{ plan?: unknown; result?: unknown }>(await response.json());
     },
     onSuccess: ({ plan, result }, { context }) => {
-      if (result && plan && typeof plan === "object" && "action" in plan && (plan.action === "fulfillment.adjust_physical_readiness" || plan.action === "production.complete_job" || plan.action === "production.intake_line_items")) {
+      if (result && plan && typeof plan === "object" && "action" in plan && isPurchasingCommand(plan.action)) {
+        void queryClient.invalidateQueries({queryKey:["/api/purchase-orders"]});
+      } else if (result && plan && typeof plan === "object" && "action" in plan && (plan.action === "fulfillment.adjust_physical_readiness" || plan.action === "production.complete_job" || plan.action === "production.intake_line_items")) {
         invalidateFulfillment(queryClient, context.entityType === "order" ? context.entityId ?? undefined : undefined);
       }
       queryClient.invalidateQueries({ queryKey: conversationsKey });

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { purchasingReviewSchema } from "./purchasingAssistantCommands";
 export { productionJobListInputSchema, productionJobListResultSchema } from "./productionJobList";
 export {
   analyticsCustomerBalanceInputSchema,
@@ -213,6 +214,8 @@ export const assistantPresentationStateSchema = z.object({
 export type AssistantPresentationState = z.infer<typeof assistantPresentationStateSchema>;
 
 export const assistantEntityTypeValues = [
+  "purchase_order",
+  "vendor",
   "customer",
   "contact",
   "order",
@@ -1294,6 +1297,7 @@ export const assistantUndoAvailabilitySchema = z.object({
   expiresAt: assistantIsoDateTimeSchema.nullable(),
 }).strict();
 export const assistantExecutionPreviewSchema = z.object({
+  purchasingReview: purchasingReviewSchema.optional(),
   title: z.string().trim().min(1).max(240),
   summary: z.string().trim().min(1).max(2_000),
   affectedEntities: z.array(assistantAffectedEntityReferenceSchema).max(100),

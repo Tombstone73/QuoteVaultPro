@@ -14,6 +14,8 @@ it.each([
   ["fulfillment.adjust_physical_readiness", "succeeded", true],
   ["fulfillment.adjust_physical_readiness", "failed", true],
   ["fulfillment.add_note", "succeeded", false],
+  ["purchasing.attach_vendor_document", "succeeded", false],
+  ["purchasing.create_draft_from_vendor_document", "succeeded", false],
   ["production.complete_job", "succeeded", true],
   ["production.complete_job", "failed", true],
   ["production.intake_line_items", "succeeded", true],
@@ -25,7 +27,8 @@ it.each([
   const keys = [["fulfillment", "order", "order-1"], ["orders", "detail", "order-1"], ["orders", "timeline", "order-1"], ["fulfillment", "queue"], ["orders", "list"]];
   const other = ["orders", "detail", "order-2"];
   const production = ["/api/production/jobs", "job-1"];
-  for (const key of [...keys, other, production]) queries.setQueryData(key, {});
+  const purchasing = ["/api/purchase-orders", "po", "vendor-documents"];
+  for (const key of [...keys, other, production, purchasing]) queries.setQueryData(key, {});
   let confirm!: ReturnType<typeof useConfirmAssistantQuoteInternalNote>["mutateAsync"];
   function Probe() { confirm = useConfirmAssistantQuoteInternalNote().mutateAsync; return null; }
   jest.mocked(apiRequest).mockResolvedValueOnce({ json: async () => ({ data: { plan: { action, status }, result: { status, summary: status === "failed" ? "Adjustment outcome unknown." : "Recorded." } } }) } as Response);
@@ -35,5 +38,6 @@ it.each([
     for (const key of keys) expect(queries.getQueryState(key)?.isInvalidated).toBe(expected);
     expect(queries.getQueryState(other)?.isInvalidated).toBe(false);
     expect(queries.getQueryState(production)?.isInvalidated).toBe(expected);
+    expect(queries.getQueryState(purchasing)?.isInvalidated).toBe(action.startsWith("purchasing."));
   } finally { act(() => root.unmount()); queries.clear(); }
 });

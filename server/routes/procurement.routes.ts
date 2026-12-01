@@ -29,6 +29,8 @@ import { actualPurchaseCostSchema, purchaseQuantity } from "@shared/purchaseOrde
 import { buildOrderCreationFingerprint } from "./helpers/orderCreationIdempotency.helpers";
 import { getInvoiceEmailDeliveryFailureKind } from "../services/invoiceEmailDeliveryFailure";
 import { purchaseOrderPdfFilename } from "../lib/purchaseOrderPdf";
+import { applyVendorDocument, listVendorDocuments, readVendorDocumentOriginal } from '../services/purchasing/vendorDocumentService';
+import { parseVendorDocumentUpload } from '../services/purchasing/vendorDocumentUpload';
 import { emailService } from "../emailService";
 import { z } from "zod";
 import { storage } from "../storage";
@@ -270,6 +272,29 @@ export function registerProcurementRoutes(
     } catch (error) {
       purchaseOrderFailure(res, error);
     }
+  });
+
+  app.post('/api/purchase-orders/vendor-documents', isAuthenticated, tenantContext, isAdminOrOwner, async (req, res) => {
+    try {
+      const organizationId = getRequestOrganizationId(req)!;
+      const {userId} = purchaseOrderActor(req);
+      const upload = await parseVendorDocumentUpload(req);
+      res.json({success: true, data: await applyVendorDocument({...upload, organizationId, userId})});
+    } catch (error) { purchaseOrderFailure(res, error); }
+  });
+
+  app.get('/api/purchase-orders/:id/vendor-documents', isAuthenticated, tenantContext, isAdminOrOwner, async (req, res) => {
+    try {
+      res.json({success: true, data: await listVendorDocuments(getRequestOrganizationId(req)!, req.params.id)});
+    } catch (error) { purchaseOrderFailure(res, error); }
+  });
+
+  app.get('/api/purchase-orders/:id/vendor-documents/:documentId/original', isAuthenticated, tenantContext, isAdminOrOwner, async (req, res) => {
+    try {
+      const row = await readVendorDocumentOriginal(getRequestOrganizationId(req)!, req.params.id, req.params.documentId);
+      if (!row) { res.sendStatus(404); return; }
+      res.set({'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff'}).attachment(row.fileName).type('application/octet-stream').send(row.originalBytes);
+    } catch (error) { purchaseOrderFailure(res, error); }
   });
 
   app.patch(['/api/purchase-orders/:id', '/api/purchase-orders/:id/workflow'], isAuthenticated, tenantContext, isAdminOrOwner, async (req, res) => {

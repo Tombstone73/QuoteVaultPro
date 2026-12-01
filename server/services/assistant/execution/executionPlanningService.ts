@@ -1,4 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { isPurchasingCommand } from "@shared/purchasingAssistantCommands";
 import type { AssistantContextEnvelope } from "@shared/assistantContracts";
 import { getCanonicalCapabilityForCommand, isAiExecutableCanonicalCapability } from "../canonicalCapabilityRegistry";
 import { assertTransition, isExpired } from "./stateMachine";
@@ -147,6 +148,11 @@ export class ExecutionPlanningService {
     // Return its durable original result rather than re-running the domain
     // mutation (or appending a second note).
     if (plan.status === "succeeded") {
+      if (isPurchasingCommand(plan.commandName)) {
+        const command = this.registry.get(plan.commandName);
+        if (!command) throw new ExecutionPlanError("COMMAND_NOT_REGISTERED", "This action is not available.");
+        this.assertCommandAuthorized(scope, command, "You are not allowed to read this execution result.");
+      }
       const replay = await this.repository.acquireIdempotency({ plan, requestHash: sha256(`${plan.id}:${plan.contextHash}`), now: this.now() });
       if (replay.kind === "completed") return { plan, result: replay.result };
     }

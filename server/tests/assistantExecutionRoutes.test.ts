@@ -73,6 +73,7 @@ describe("assistant execution-plan routes", () => {
 
   test.each([
     ["fulfillment.adjust_physical_readiness", "failed"],
+    ["purchasing.attach_vendor_document", "failed"],
     ["production.intake_line_items", "partially_failed"],
   ])("restores the stored %s %s result only for plans readable by the current actor", async (commandName, status) => {
     const terminal = { ...plan, commandName, normalizedAction: commandName, status };
@@ -172,6 +173,19 @@ describe("assistant execution-plan routes", () => {
     const response = await request(app(fake, { conversationRepository })).post("/api/assistant/conversations/conversation_1/plans").send({ turnId: "turn_1", context }).expect(201);
     expect(response.body.data.plan.action).toBe(action);
     expect(createPlan).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ commandName: action, arguments: args, reuseAwaitingPlan: true }));
+    expect(fake.confirmAndExecute).not.toHaveBeenCalled();
+  });
+
+  test.each(["purchasing.attach_vendor_document","purchasing.create_draft_from_vendor_document"])("prepares %s from the owned turn, never from browser arguments", async action => {
+    const args = {vendorId:"v",proposalId:"t",proposalFingerprint:"a".repeat(64),...(action === "purchasing.attach_vendor_document" ? {purchaseOrderId:"po"} : {})};
+    const createPlan = jest.fn(async () => plan);
+    const fake = service({createPlan,issueConfirmation:async()=>({plan,token:"test-token"})});
+    const conversationRepository = {getConversation:jest.fn(async()=>({messages:[{turnId:"turn",role:"user",content:"Review document"},{turnId:"turn",role:"assistant",structuredCards:[{kind:"action_proposal",plan:{action,...args}}]}]}))};
+    const instance=app(fake,{conversationRepository}); const path="/api/assistant/conversations/conversation_1/plans";
+    await request(instance).post(path).send({turnId:"turn",context,vendorId:"forged"}).expect(400);
+    await request(instance).post(path).send({turnId:"turn",context}).expect(201);
+    expect(conversationRepository.getConversation).toHaveBeenCalledWith({organizationId:"org_1",userId:"user_1",conversationId:"conversation_1"});
+    expect(createPlan).toHaveBeenCalledWith(expect.anything(),expect.objectContaining({commandName:action,arguments:{conversationId:"conversation_1",...args},reuseAwaitingPlan:true}));
     expect(fake.confirmAndExecute).not.toHaveBeenCalled();
   });
 

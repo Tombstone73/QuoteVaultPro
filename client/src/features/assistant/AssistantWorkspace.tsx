@@ -37,6 +37,10 @@ function text(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
+function isPurchasingClarification(card: AssistantStructuredCard) {
+  return card.kind === "missing_information" && card.details?.reviewKind === "vendor_purchasing" && !card.plan;
+}
+
 function diagnosticLabel(card: AssistantStructuredCard): string {
   if ("title" in card) return card.title;
   return "toolName" in card ? card.toolName : "Assistant diagnostic";
@@ -544,6 +548,22 @@ export function ResultCards({
     return confirmation;
   };
   const renderCard = (card: AssistantStructuredCard, index: number) => {
+    if (isPurchasingClarification(card) && card.kind === "missing_information") {
+      const parameters = card.details?.parameters;
+      const rows = Array.isArray(parameters) ? parameters.flatMap(row => {
+        if (!isRecord(row)) return [];
+        const label = text(row.label), value = text(row.value);
+        return label && value ? [{ label, value }] : [];
+      }) : [];
+      return <section key={index} className="space-y-2 rounded-xl border border-border/70 bg-card px-3 py-3 text-sm">
+        <h3 className="font-semibold">{card.title}</h3>
+        <p className="text-muted-foreground">Checking the transcription is not GO. It does not create or change a purchase order.</p>
+        <dl className="divide-y">{rows.map(({ label, value }, i) => <div key={i} className="py-1">
+          <dt className="break-words font-medium">{label}</dt><dd className="whitespace-pre-wrap break-words">{value}</dd>
+        </div>)}</dl>
+        <p>{Array.isArray(parameters) && rows.length > 0 && rows.length === parameters.length ? card.summary : "The full transcription is unavailable. Request a fresh review before verifying it."}</p>
+      </section>;
+    }
     const configurableProposal = toConfigurableProductProposal(card);
     if (configurableProposal) {
       const created = executionPlans[configurableProposal.turnId];
@@ -1001,7 +1021,9 @@ function ConversationContent() {
               ) : messages.map((message, index) => {
                 const previousUserMessage = [...messages.slice(0, index)].reverse().find((candidate) => candidate.role === "user")?.content;
                 if (message.role === "user") return <article key={message.id} className="ml-auto max-w-[85%]"><div className="break-words rounded-2xl rounded-br-md bg-primary px-4 py-2.5 text-[15px] leading-6 text-primary-foreground shadow-sm">{message.content || "File attached"}{activeConversationId && message.attachments?.length ? <AssistantImagePreviews conversationId={activeConversationId} attachments={message.attachments} /> : null}</div><time className="mt-1 block text-right text-[11px] text-muted-foreground">{new Date(message.createdAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</time></article>;
-                return <article key={message.id} className="max-w-3xl"><AssistantMessageContent content={message.content} /><ResultCards cards={message.structuredCards ?? []} presentation={message.presentation} responseState={message.responseState} context={context} conversationId={activeConversationId} onCancelPlan={(planId, expectedPlanVersion) => cancelPlan.mutateAsync({ planId, expectedPlanVersion })} onConfirmPlan={confirmQuoteNotePlan} onCreatePlan={createPlanFromProposal} onCanonicalInteraction={applyCanonicalInteraction} executionPlans={restoredExecutionPlans} cancellingPlanId={cancelPlan.isPending ? cancelPlan.variables.planId : undefined} confirmingPlanId={confirmPlan.isPending ? confirmPlan.variables.planId : undefined} diagnosticsEnabled={Boolean(capabilities?.diagnosticsEnabled)} correlationId={message.correlationId} onRetry={previousUserMessage ? () => void retry(previousUserMessage) : undefined} onSubmitSuggestion={(prompt) => void submitSuggestedPrompt(prompt)} /><time className="mt-2 block text-[11px] text-muted-foreground">{new Date(message.createdAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</time><TurnElapsed timing={turnTimings?.[`${activeConversationId}:${message.id}`]} /></article>;
+                const reviewFirst = message.structuredCards?.some(isPurchasingClarification);
+                const content = <AssistantMessageContent content={message.content} />;
+                return <article key={message.id} className="max-w-3xl">{!reviewFirst && content}<ResultCards cards={message.structuredCards ?? []} presentation={message.presentation} responseState={message.responseState} context={context} conversationId={activeConversationId} onCancelPlan={(planId, expectedPlanVersion) => cancelPlan.mutateAsync({ planId, expectedPlanVersion })} onConfirmPlan={confirmQuoteNotePlan} onCreatePlan={createPlanFromProposal} onCanonicalInteraction={applyCanonicalInteraction} executionPlans={restoredExecutionPlans} cancellingPlanId={cancelPlan.isPending ? cancelPlan.variables.planId : undefined} confirmingPlanId={confirmPlan.isPending ? confirmPlan.variables.planId : undefined} diagnosticsEnabled={Boolean(capabilities?.diagnosticsEnabled)} correlationId={message.correlationId} onRetry={previousUserMessage ? () => void retry(previousUserMessage) : undefined} onSubmitSuggestion={(prompt) => void submitSuggestedPrompt(prompt)} />{reviewFirst && content}<time className="mt-2 block text-[11px] text-muted-foreground">{new Date(message.createdAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</time><TurnElapsed timing={turnTimings?.[`${activeConversationId}:${message.id}`]} /></article>;
               })}
               <AssistantWorkingIndicator active={assistantWorking.active} label={assistantWorking.label} startedAt={visibleTurn?.startedAt} />
               {visibleTurnNotice ? <p role="status" className="rounded-md border border-destructive/30 bg-destructive/5 p-3 text-sm text-destructive">{visibleTurnNotice}<TurnElapsed timing={turnNotice?.timing} /></p> : null}

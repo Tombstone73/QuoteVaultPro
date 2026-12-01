@@ -41,6 +41,7 @@ const productMutationGrants = [
   "assistant.products.replace_inactive_quantity_tiers",
   // Material mutations match the existing Material HTTP routes: owner/admin only.
   "assistant.materials.create", "assistant.materials.create_family", "assistant.materials.create_variant", "assistant.materials.assign_family",
+  "assistant.purchasing.attach_vendor_document", "assistant.purchasing.create_draft_from_vendor_document",
 ] as const;
 
 function normalizedGrants(grants: readonly string[]): readonly string[] {

@@ -1,4 +1,5 @@
 import type { OrganizationRole } from "@shared/organizationRoleAuthority";
+import { isPurchasingCommand, purchasingCommandNames } from "@shared/purchasingAssistantCommands";
 import { assistantProductionCommandAllowlist } from "./execution/commandRegistry";
 import { operatorIndex, type OperatorDomain } from "./operatorIndex";
 import { operatorSkillManifests, validateOperatorSkillManifests } from "./operatorSkillManifests";
@@ -61,6 +62,7 @@ const sharedPricingCommands = new Set([
   "products.replace_inactive_quantity_tiers",
 ]);
 const sharedOperationalCommands = new Set([
+  ...purchasingCommandNames,
   "production.complete_job",
   "fulfillment.adjust_physical_readiness",
   "quotes.create_draft",
@@ -71,6 +73,7 @@ const sharedOperationalCommands = new Set([
   "payments.record_manual_payment", "payments.add_payment_note",
 ]);
 function sharedOperationalReference(command: string): string | null {
+  if (isPurchasingCommand(command)) return "Vendor document service / AccountingRepository.createPurchaseOrderInTransaction";
   if (command === "quotes.create_draft") return "CanonicalQuoteOperations / QuotesRepository";
   if (command.startsWith("production.")) return "CanonicalProductionOperations / CanonicalPrepressOperations";
   if (command.startsWith("fulfillment.")) return "CanonicalFulfillmentOperations / FulfillmentService";
@@ -81,6 +84,7 @@ function sharedOperationalReference(command: string): string | null {
 }
 
 function sharedOperationalUiSurface(command: string): string {
+  if (isPurchasingCommand(command)) return "Procurement POST /api/purchase-orders/vendor-documents";
   if (command === "quotes.create_draft") return "Quote editor POST /api/quotes";
   if (command.startsWith("production.")) return "Production board routes";
   if (command.startsWith("fulfillment.")) return "Fulfillment routes";
@@ -92,6 +96,7 @@ function sharedOperationalUiSurface(command: string): string {
 }
 
 function sharedOperationalCanonicalName(command: string): string {
+  if (isPurchasingCommand(command)) return "applyVendorDocument";
   if (command === "production.complete_job") return "completeOrdinaryProductionJob";
   if (command === "fulfillment.adjust_physical_readiness") return "canonicalFulfillmentOperations.adjustReadyQuantities";
   if (command === "quotes.create_draft") return "quotes.create_draft.v1";
@@ -114,6 +119,7 @@ function sharedOperationalCanonicalName(command: string): string {
 }
 
 function domainForCommand(command: string): OperatorDomain {
+  if (isPurchasingCommand(command)) return "materials";
   if (command.startsWith("products.")) return command.includes("pricing") || command.includes("matrix") || command.includes("quantity_tiers") ? "pricing" : "products";
   if (command.startsWith("quotes.")) return "quotes";
   if (command.startsWith("orders.")) return "orders";
@@ -171,7 +177,7 @@ const commandCapabilities: readonly CanonicalCapabilityDescriptor[] = assistantP
     id: `capability.command.${command}`, domain, version: "v1", purpose: `Reviewed confirmation-bound ${command} command.`, mode: "mutation",
     source: "command", sourceId: command, inputSchemaReference: "server/services/assistant/execution/*Command.ts",
     outputSchemaReference: "server/services/assistant/execution/*Command.ts", requiredGrant,
-    allowedOrganizationRoles: command.startsWith("products.") || command.startsWith("materials.") ? adminRoles : operationalRoles,
+    allowedOrganizationRoles: command.startsWith("products.") || command.startsWith("materials.") || isPurchasingCommand(command) ? adminRoles : operationalRoles,
     tenantScope: "organization", confirmation: "go_required", idempotency: "server_generated_with_request_hash", risk: "high",
     lifecycleValidationReference: command === "products.update_existing_product" ? "CanonicalProductConfigurationOperations + CanonicalPbv2OptionConfigurationOperations + CanonicalProductMaterialOperations + CanonicalProductLifecycleOperations + CanonicalProductPublishOperations + CanonicalProductPricingEngineConfigurationOperations" : sharedPricingCommands.has(command) ? "CanonicalProductPricingOperations" : sharedOperationalReference(command) ?? "server/services/assistant/execution/*ExecutionCommand.ts", handlerReference: command === "products.update_existing_product" ? "CanonicalProductConfigurationOperations; CanonicalPbv2OptionConfigurationOperations; CanonicalProductMaterialOperations; CanonicalProductLifecycleOperations; CanonicalProductPublishOperations; CanonicalProductPricingEngineConfigurationOperations" : sharedPricingCommands.has(command) ? "CanonicalProductPricingOperations with compatibility command adapter" : sharedOperationalReference(command) ?? "AssistantCommandDefinition.adapter",
     auditReference: "ExecutionPlanningService + canonical domain audit", uiSurfaceReference: command === "products.update_existing_product" ? "Product Editor PATCH /api/products/:id; PUT /api/products/:productId/pbv2/draft; POST /api/pbv2/tree-versions/:id/publish" : sharedPricingCommands.has(command) ? "Product Editor PATCH /api/products/:id; PUT /api/products/:productId/pbv2/draft" : sharedOperationalUiSurface(command), aiExposure: "existing",

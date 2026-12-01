@@ -164,6 +164,22 @@ describe("AssistantPlanCard", () => {
     expect(container.querySelector("button")).toBeNull();
   });
 
+  it.each(["purchasing.attach_vendor_document", "purchasing.create_draft_from_vendor_document"])("renders the full reviewed %s fields and sends only the server confirmation", action => {
+    const context = buildSafeAssistantContext("/assistant", "Assistant");
+    const onConfirm = jest.fn(() => undefined);
+    const review = Array.from({length:803}, (_,i)=>({label:`Field ${i}`,value:i===802?"Source: not supplied; reviewed: 0.00":"0.0000"}));
+    const card = {kind:"action_plan",plan:{id:"po-plan", action, title:"Purchasing review", status:"awaiting_confirmation",planVersion:2,confirmationAvailable:true,confirmationToken:"opaque-token",preview:{summary:"Review vendor original",purchasingReview:review}}};
+    act(()=>root.render(<AssistantPlanCard card={card} context={context} allowGenericConfirmation genericActionLabel="Review vendor original" onConfirm={onConfirm}/>));
+    expect(container.textContent).toContain("Field 802: Source: not supplied; reviewed: 0.00");
+    const button=Array.from(container.querySelectorAll("button")).find(b=>b.textContent?.includes("GO"));
+    expect(button).toBeDefined();act(()=>button!.click());
+    expect(onConfirm).toHaveBeenCalledWith({planId:"po-plan",expectedPlanVersion:2,confirmationToken:"opaque-token",context});
+    const partial = {...card,plan:{...card.plan,preview:{...card.plan.preview,purchasingReview:[...review,{label:"Broken row"}]}}};
+    act(()=>root.render(<AssistantPlanCard card={partial} context={context} allowGenericConfirmation onConfirm={onConfirm}/>));
+    expect(container.textContent).toContain("complete purchasing review is unavailable");
+    expect(Array.from(container.querySelectorAll("button")).some(b=>b.textContent?.includes("GO"))).toBe(false);
+  });
+
   it.each([true, false])("shows an executing intake as unfinalized without action controls (receipts: %s)", (hasReceipt) => {
     const action = "production.intake_line_items";
     const steps = [{ commandName: action, status: "succeeded", summary: "Line A: job A at print/queue." }, { commandName: action, status: "unknown", summary: "Line B: no verified outcome." }];

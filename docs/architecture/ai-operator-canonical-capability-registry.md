@@ -4,10 +4,10 @@
 
 ## Counts
 
-- Registered: 84
+- Registered: 86
 - Read: 27
-- Mutation: 46
-- Eligible: 72
+- Mutation: 48
+- Eligible: 74
 - Ineligible: 8
 - Hard denied: 4
 
@@ -42,6 +42,8 @@
 | capability.read.analytics.invoice_activity | customers_contacts | read | read_tool | analytics.invoice_activity | finance.read | eligible | — | customers.contacts | wrapped_existing |
 | capability.read.analytics.invoice_filter_total | customers_contacts | read | read_tool | analytics.invoice_filter_total | finance.read | eligible | — | customers.contacts | wrapped_existing |
 | capability.read.analytics.customer_balance | customers_contacts | read | read_tool | analytics.customer_balance | finance.read | eligible | — | customers.contacts | wrapped_existing |
+| capability.command.purchasing.attach_vendor_document | materials | mutation | command | purchasing.attach_vendor_document | assistant.purchasing.attach_vendor_document | eligible | — | materials.operations | shared_canonical |
+| capability.command.purchasing.create_draft_from_vendor_document | materials | mutation | command | purchasing.create_draft_from_vendor_document | assistant.purchasing.create_draft_from_vendor_document | eligible | — | materials.operations | shared_canonical |
 | capability.command.quotes.add_internal_note | quotes | mutation | command | quotes.add_internal_note | assistant.quotes.add_internal_note | eligible | — | quotes.operations | wrapped_existing |
 | capability.command.products.create_inactive_draft | products | mutation | command | products.create_inactive_draft | assistant.products.create_inactive_draft | eligible | — | products.pbv2 | wrapped_existing |
 | capability.command.products.create_inactive_draft_batch | products | mutation | command | products.create_inactive_draft_batch | assistant.products.create_inactive_draft_batch | eligible | — | products.pbv2 | wrapped_existing |

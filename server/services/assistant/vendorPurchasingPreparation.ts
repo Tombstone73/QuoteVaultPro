@@ -1,0 +1,168 @@
+import { z } from "zod";
+import { purchaseChargeAmount, purchaseDate, purchaseLineTotal, purchaseQuantity, purchaseTotals, purchaseUnitCost, scaledDecimal } from "@shared/purchaseOrderWorkflow";
+import type { InsertPurchaseOrder } from "@shared/schema";
+
+const value = z.string().min(1).max(255);
+const nullable = value.nullable();
+const fields = { vendorName: nullable, invoiceRef: nullable, documentDate: nullable, poNumber: nullable, currency: nullable,
+  subtotal: nullable, tax: nullable, freight: nullable, total: nullable };
+const lineFields = { description: nullable, vendorSku: nullable, quantity: nullable, unit: nullable, unitCost: nullable, lineTotal: nullable };
+const line = z.object({ ...lineFields, excerpt: z.string().min(1).max(1600) }).strict();
+const charge = z.object({ description: value, amount: nullable }).strict();
+export const vendorPurchasingEvidenceSchema = z.object({ ...fields, documentTitle: nullable, otherCharges: z.array(charge).max(50), otherSourceValues:z.array(charge).max(50).optional(), lines: z.array(line).min(1).max(100) }).strict();
+const correction = z.object({ header: z.object(fields).strict().partial().optional(), otherCharges: z.array(charge).max(50).optional(),
+  lines: z.array(z.object({ index: z.number().int().min(0), changes: z.object(lineFields).strict().partial(),
+    materialChoice: nullable.optional() }).strict()).max(100).optional(),
+  kind: z.enum(["estimate", "final"]).optional(), vendorChoice: value.optional(), target: z.enum(["draft", "existing"]).optional() }).strict();
+export const vendorPurchasingRequestSchema = z.discriminatedUnion("mode", [
+  z.object({ mode: z.literal("extract"), attachmentId: z.string().uuid(), evidence: vendorPurchasingEvidenceSchema }).strict(),
+  z.object({ mode: z.literal("inspect") }).strict(),
+  z.object({ mode: z.literal("correct"), expectedVersion: z.number().int().positive(), changes: correction }).strict(),
+]);
+export type Evidence = z.infer<typeof vendorPurchasingEvidenceSchema>;
+export type Correction = z.infer<typeof correction>;
+export type Selections = { kind?: "estimate" | "final"; vendorChoice?: string; target?: "draft" | "existing"; materials: Record<string, string> };
+const norm = (s: string) => s.trim().replace(/\s+/g, " ").toLowerCase();
+function contains(haystack: string, needle: string) {
+  const escaped = norm(needle).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?<![\\p{L}\\p{N}])${escaped}(?![\\p{L}\\p{N}])`, "u").test(norm(haystack));
+}
+/** The provider may interpret a correction, but its invented values are not staff input. */
+export function purchasingCorrectionSupported(patch: Correction, message: string): boolean {
+  const clauses = message.split(/[;\n]|,(?!\d)|\b(?:and|but)\b/i).map(c=>c.trim()).filter(c=>!/[?]|\b(?:not|never|if|unless|instead of|without|avoid|rather than|don't|do not)\b/i.test(c.replace(/[’]/g,"'")));
+  const aliases:Record<string,string> = {vendorName:"vendor(?: name)?", invoiceRef:"(?:invoice|document)(?: ref(?:erence)?| number)?", documentDate:"(?:document |issue )?date", poNumber:"(?:po|purchase order)(?: number)?", currency:"currency", subtotal:"subtotal",tax:"(?:sales )?tax",freight:"(?:freight|shipping)", total:"(?:grand )?total",description:"description",vendorSku:"(?:vendor )?sku",quantity:"(?:quantity|qty)",unit:"(?:purchase )?unit",unitCost:"(?:unit cost|unit price)",lineTotal:"(?:line total|extended cost)",material:"material",vendorChoice:"vendor"};
+  const escaped=(s:string)=>s.replace(/[.*+?^${}()|[\]\\]/g,"\\$&");
+  const field = (key:string,v:string|null,parts=clauses) => {
+    const label = aliases[key]; if (!label) return false;
+    const token = v === null ? "(?:unknown|missing|unspecified)" : escaped(v.trim());
+    const positive = new RegExp(`\\b${label}\\s*(?:(?:is|to|as|of|at)\\s+)?[:=$]?\\s*${token}(?![\\w.]\\d|[\\w])`,"i");
+    return parts.some(c=>positive.test(c) || (v !== null && /^0(?:\.0+)?$/.test(v) && new RegExp(`\\b(?:no|free|zero)\\s+${label}\\b`,"i").test(c)));
+  };
+  if (patch.target) {
+    const draft = /^(?:(?:please|use|create|prepare|make|start|choose|select|a|an|the|separate|for this document)\s+)*new\s+(?:draft|purchase order|po)\b/i;
+    const existing = /^(?:(?:please|use|choose|select|the|an)\s+)*(?:existing\s+(?:purchase order|po)|(?:attach|associate|link)\b)/i;
+    const wantsDraft=clauses.some(c=>draft.test(c)), wantsExisting=clauses.some(c=>existing.test(c));
+    if (wantsDraft === wantsExisting || (patch.target === "draft") !== wantsDraft) return false;
+  }
+  if (patch.otherCharges) {
+    if (!patch.otherCharges.length) { if(!clauses.some(c=>/^(?:please\s+)?(?:remove|clear)\s+all\s+other\s+charges[.!]?$/i.test(c))) return false; }
+    else if (!clauses.some(c=>/^(?:please\s+)?replace\s+all\s+other\s+charges\b/i.test(c)) || !patch.otherCharges.every(c=>c.amount!==null && clauses.some(p=>contains(p,c.description)&&contains(p,c.amount!)))) return false;
+  }
+  return Object.entries(patch.header ?? {}).every(([k,v])=>field(k,v)) && (patch.lines ?? []).every(l=>{
+    const lineClauses=clauses.filter(c=>{const refs=Array.from(c.matchAll(/\bline\s+#?(\d+)\b/ig));return refs.length===1 && Number(refs[0]![1])===l.index+1;});
+    return lineClauses.length>0 && Object.entries(l.changes).every(([k,v])=>field(k,v,lineClauses)) && (l.materialChoice===undefined || field("material",l.materialChoice,lineClauses));
+  }) && (!patch.vendorChoice || field("vendorChoice",patch.vendorChoice)) && (!patch.kind || clauses.some(c=>contains(c,patch.kind!)));
+}
+export function verifyPurchasingEvidence(e: Evidence, text: string) {
+  if (!text.trim()) return false;
+  const { lines, otherCharges, otherSourceValues=[], ...header } = e;
+  return Object.values(header).every(v => v === null || contains(text, v)) && [...otherCharges,...otherSourceValues].every(c => Object.values(c).every(v => v === null || contains(text, v))) &&
+    lines.every(({ excerpt, ...rest }) => norm(text).includes(norm(excerpt)) && Object.values(rest).every(v => v === null || contains(excerpt, v)));
+}
+/** A zero elsewhere on the page is not evidence of zero tax or freight. If
+ * source structure or numeric coverage is uncertain, require staff verification. */
+export function needsPurchasingAttestation(e:Evidence,text:string) {
+  const numbers=(value:string)=>value.match(/\b\d+(?:[.,]\d+)*\b/g) ?? [];
+  const captured=new Set(numbers(JSON.stringify({...e,lines:e.lines.map(({excerpt:_excerpt,...line})=>line)})));
+  if(numbers(text).some(token=>!captured.has(token))) return true;
+  for(const [label,printed] of [[/\b(?:sales tax|tax|vat|gst)\b/ig,e.tax],[/\b(?:freight|shipping|delivery)\b/ig,e.freight]] as const) {
+    if(printed===null) continue;
+    const raw=printed.replace(/^\s*\$\s*/,"").trim();
+    if(!Array.from(text.matchAll(label)).some(match=>{
+      const after=text.slice(match.index!+match[0].length).match(/^[\s"':=$|]*(?:USD\s*)?([\d.,]+)/i);
+      return after?.[1]===raw;
+    })) return true;
+  }
+  return new Set(e.lines.map(l=>norm(l.excerpt))).size!==e.lines.length;
+}
+export function classifyVendorDocument(title: string | null): "estimate" | "final" | "unknown" {
+  const estimate = /\b(?:estimated?|quotation|quote|checkout|shopping cart|pro[- ]?forma)\b/i.test(title ?? "");
+  if (estimate) return "estimate";
+  return /\b(?:invoice|(?:purchase|order) confirmation|sales receipt)\b/i.test(title ?? "") ? "final" : "unknown";
+}
+export function correctPurchasingReview(e: Evidence, prior: Selections, patch: Correction) {
+  const effective = { ...e, ...patch.header, otherCharges: patch.otherCharges ?? e.otherCharges, lines: [...e.lines] };
+  const selections: Selections = { ...prior, materials: { ...prior.materials } };
+  if (patch.vendorChoice || patch.header?.vendorName !== undefined) { selections.materials = {}; delete selections.vendorChoice; }
+  for (const key of ["kind", "vendorChoice", "target"] as const) if (patch[key] !== undefined) Object.assign(selections, { [key]: patch[key] });
+  const touched = new Set<number>();
+  for (const {index, changes, materialChoice} of patch.lines ?? []) {
+    if (!effective.lines[index] || touched.has(index)) throw new Error("Select each existing line index at most once.");
+    touched.add(index); effective.lines[index] = { ...effective.lines[index]!, ...changes };
+    if (materialChoice === null || changes.vendorSku !== undefined || changes.description !== undefined) delete selections.materials[index];
+    if (materialChoice) selections.materials[index] = materialChoice;
+  }
+  return { effective, selections };
+}
+export type Catalog = {
+  vendors(organizationId: string, name: string): Promise<{id:string; name:string}[]>;
+  materials(organizationId:string,vendorId:string,sku:string|null,description:string|null,choice:string|null):Promise<{id:string;name:string;vendorSku:string|null;purchaseUnit:string|null;sku:string|null;conversion?:string|null;minimum?:string|null;preferredVendorId?:string|null}[]>;
+  orders(organizationId:string,vendorId:string,poNumber:string):Promise<{id:string;poNumber:string;version:number}[]>;
+  similarOrders?(organizationId:string,vendorId:string,materialIds:string[],grandTotal:string):Promise<{poNumber:string}[]>;
+};
+export type PurchasingTarget = {kind:"existing";purchaseOrderId:string;expectedVersion:number} | {kind:"draft";data:InsertPurchaseOrder};
+export type ReviewedMaterial = {id:string;purchaseUnit:string|null;conversion:string|null;minimum:string|null;preferredVendorId:string|null};
+export async function resolvePurchasingReview(org: string,e: Evidence,s: Selections,catalog: Catalog) {
+  const blockers: string[] = [], matches: string[] = [];
+  const kind = s.kind ?? classifyVendorDocument(e.documentTitle);
+  const reviewedMaterials:ReviewedMaterial[]=[];
+  if(kind==="final"&&!e.invoiceRef) blockers.push("Confirm the final vendor document reference.");
+  if (kind === "unknown") blockers.push("Is this an estimate or a final vendor invoice or purchase confirmation?");
+  const vendors = await catalog.vendors(org,s.vendorChoice ?? e.vendorName ?? "");
+  const vendor = vendors.length === 1 ? vendors[0] : null;
+  if (!vendor) blockers.push("Identify one active native vendor" + (vendors.length ? `: ${vendors.map(v => `${v.name} (${v.id})`).join(", ")}` : "."));
+  const lines: InsertPurchaseOrder["lineItems"] = [];
+  const numeric = (s: string | null) => s?.trim().replace(/^\$\s*/, "").replace(/^(\d{1,3}(?:,\d{3})+)(\.\d+)?$/, (_,whole,frac) => whole.replace(/,/g,"")+(frac ?? ""));
+  const destination = s.target ?? (e.poNumber ? "existing" : "draft");
+  if (!s.target && !e.poNumber && kind === "final") blockers.push("Does this document belong to an existing PO or should a new draft PO be prepared?");
+  let target: PurchasingTarget | null = null;
+  if (destination === "existing") {
+    const orders = vendor && e.poNumber ? await catalog.orders(org,vendor.id,e.poNumber) : [];
+    if (orders.length === 1) target = {kind:"existing",purchaseOrderId:orders[0]!.id,expectedVersion:orders[0]!.version};
+    else blockers.push("Identify the exact PO number for this vendor or explicitly choose a new draft.");
+  }
+  for (let i=0;i<e.lines.length;i++) {
+    const l=e.lines[i]!;
+    const prefix = `Line ${i+1}`;
+    const candidates = vendor ? await catalog.materials(org,vendor.id,l.vendorSku,l.description,s.materials[i] ?? null) : [];
+    const m = candidates.length === 1 ? candidates[0] : null;
+    if (!m && destination === "existing") { matches.push(`${prefix}: no unique material match (original evidence only)`); continue; }
+    if (!m) blockers.push(`${prefix}: identify one existing material${candidates.length ? `: ${candidates.map(c=>c.sku ? `${c.name} (${c.sku})` : c.name).join(", ")}` : "; no unique vendor match"}.`);
+    else {
+      matches.push(`${prefix}: ${m.name}${m.sku ? ` (${m.sku})` : ""}; purchase unit ${m.purchaseUnit ?? "not configured"}; inventory units per purchase unit ${m.conversion ?? "1"}${s.materials[i] ? "; selected by staff" : ""}`);
+      if(!reviewedMaterials.some(r=>r.id===m.id)) reviewedMaterials.push({id:m.id,purchaseUnit:m.purchaseUnit,conversion:m.conversion ?? null,minimum:m.minimum ?? null,preferredVendorId:m.preferredVendorId ?? null});
+    }
+    if (destination === "existing") continue; // Evidence only; never rewrite existing PO values.
+    if (!l.unit || !m?.purchaseUnit || norm(l.unit) !== norm(m.purchaseUnit)) blockers.push(`${prefix}: confirm the native purchase unit; no inferred conversion.`);
+    const qty = purchaseQuantity.safeParse(numeric(l.quantity)), cost = purchaseUnitCost.safeParse(numeric(l.unitCost));
+    if (!qty.success || !cost.success || !l.description) blockers.push(`${prefix}: supply description, purchase quantity and unit cost.`);
+    else if (m) {
+      const total = purchaseLineTotal(qty.data,cost.data);
+      if (scaledDecimal(qty.data,6)<scaledDecimal(m.minimum ?? "1",6) || scaledDecimal(m.conversion ?? "1",6)<=BigInt(0) || scaledDecimal(total,4)>BigInt("9999999999")) blockers.push(`${prefix}: native purchase minimum, conversion or line limit is not satisfied.`);
+      if (l.lineTotal !== null && (!/^\d{1,8}(\.\d{1,4})?$/.test(numeric(l.lineTotal) ?? "") || scaledDecimal(numeric(l.lineTotal)!,4) !== scaledDecimal(total,4))) blockers.push(`${prefix}: extended cost differs from quantity times unit cost.`);
+      lines.push({materialId:m.id,description:l.description,quantityOrdered:qty.data,unitCost:cost.data,vendorSku:l.vendorSku});
+    }
+  }
+  if (destination === "draft") {
+    if(e.otherSourceValues?.length || e.otherCharges.some(c=>/\b(?:discount|coupon|credit|rebate)\b/i.test(c.description))) blockers.push("Source discounts or other values cannot be mapped to a native draft without changing their meaning. Use an existing PO association or review these values natively.");
+    const date = purchaseDate.safeParse(e.documentDate);
+    if (!date.success) blockers.push("Supply the PO issue date as YYYY-MM-DD.");
+    if (!/^(?:USD|US\$)$/i.test(e.currency ?? "")) blockers.push("Confirm USD purchasing currency; foreign amounts cannot be converted implicitly.");
+    const tax = purchaseChargeAmount.safeParse(numeric(e.tax)), freight = purchaseChargeAmount.safeParse(numeric(e.freight));
+    if (!tax.success || !freight.success) blockers.push("Confirm missing tax or freight, including explicit zero when none. Missing is not zero.");
+    const charges: NonNullable<InsertPurchaseOrder["otherCharges"]> = [];
+    for (const c of e.otherCharges) { const amount = purchaseChargeAmount.safeParse(numeric(c.amount));
+      if (!amount.success || c.description.length > 150) blockers.push(`Review other charge: ${c.description}.`);
+      else charges.push({description:c.description,amount:amount.data,allocatable:true}); }
+    if (date.success && tax.success && freight.success && vendor && lines.length === e.lines.length) {
+      const totals = purchaseTotals(lines.map(l=>({lineTotal:purchaseLineTotal(l.quantityOrdered,l.unitCost)})),tax.data,freight.data,charges);
+      if (!s.target && catalog.similarOrders) {
+        const candidates=await catalog.similarOrders(org,vendor.id,lines.flatMap(l=>l.materialId ? [l.materialId] : []),totals.grandTotal);
+        if(candidates.length) blockers.push(`A native PO may already represent this purchase: ${candidates.map(c=>c.poNumber).join(", ")}. Select its PO number or explicitly choose a separate new draft.`);
+      }
+      for (const [source,total] of [[e.subtotal,totals.subtotal],[e.total,totals.grandTotal]]) if (source !== null && (!purchaseChargeAmount.safeParse(numeric(source)).success || scaledDecimal(numeric(source)!,2)!==scaledDecimal(total!,2))) blockers.push("Source totals do not reconcile with native PO totals.");
+      target = {kind:"draft",data:{vendorId:vendor.id,issueDate:date.data,lineItems:lines,taxTotal:tax.data,shippingTotal:freight.data,otherCharges:charges}};
+    }
+  }
+  return {kind, vendor, matches, reviewedMaterials, blockers, target:blockers.length ? null : target};
+}

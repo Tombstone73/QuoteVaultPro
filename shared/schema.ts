@@ -7517,6 +7517,35 @@ export const purchaseOrders = pgTable('purchase_orders', {
   index('purchase_orders_status_idx').on(table.status),
   index('purchase_orders_issue_date_idx').on(table.issueDate),
   uniqueIndex('purchase_orders_org_po_number_unique').on(table.organizationId, table.poNumber),
+  uniqueIndex('purchase_orders_org_vendor_id_unique').on(table.organizationId, table.vendorId, table.id),
+]);
+
+// Native evidence survives deletion of the originating upload or chat. Never
+// include originalBytes in a generic PO detail/list projection.
+export const purchaseOrderVendorDocuments = pgTable('purchase_order_vendor_documents', {
+  id: varchar('id').primaryKey().default(sql`gen_random_uuid()`),
+  organizationId: varchar('organization_id').notNull(),
+  vendorId: varchar('vendor_id').notNull(),
+  purchaseOrderId: varchar('purchase_order_id').notNull(),
+  invoiceRef: varchar('invoice_ref', { length: 200 }),
+  invoiceKey: varchar('invoice_key', { length: 200 }),
+  documentType: varchar('document_type', {length: 30}).notNull().default('vendor_document'),
+  documentDate: date('document_date'),
+  attachmentId: varchar('attachment_id', { length: 200 }).notNull(),
+  sha256: varchar('sha256', { length: 64 }).notNull(),
+  fileName: varchar('file_name', { length: 255 }).notNull(),
+  mimeType: varchar('mime_type', { length: 128 }).notNull(),
+  originalBytes: bytea('original_bytes').notNull(),
+  createdByUserId: varchar('created_by_user_id').notNull().references(() => users.id, { onDelete: 'restrict' }),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+}, t => [
+  foreignKey({name: 'po_vendor_doc_target_fk', columns: [t.organizationId,t.vendorId,t.purchaseOrderId], foreignColumns: [purchaseOrders.organizationId,purchaseOrders.vendorId,purchaseOrders.id]}).onDelete('restrict'),
+  uniqueIndex('po_vendor_doc_invoice_unique').on(t.organizationId,t.vendorId,t.invoiceKey),
+  uniqueIndex('po_vendor_doc_source_unique').on(t.organizationId,t.attachmentId),
+  uniqueIndex('po_vendor_doc_hash_unique').on(t.organizationId,t.sha256),
+  index('po_vendor_doc_target_idx').on(t.organizationId,t.purchaseOrderId),
+  check('po_vendor_doc_bytes_ck', sql`octet_length(${t.originalBytes}) between 1 and 10485760 and ${t.sha256} = encode(sha256(${t.originalBytes}), 'hex')`),
+  check('po_vendor_doc_ref_ck', sql`(${t.invoiceRef} is null) = (${t.invoiceKey} is null) and (${t.invoiceRef} is not null or ${t.documentType} = 'estimate')`),
 ]);
 
 export const purchaseOrderLineItems = pgTable('purchase_order_line_items', {

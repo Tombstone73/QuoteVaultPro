@@ -1,5 +1,7 @@
 import type { Express, Request, RequestHandler, Response } from "express";
 import { z } from "zod";
+import { isPurchasingCommand, purchasingCommandNames } from "@shared/purchasingAssistantCommands";
+import { createPurchasingCommandDefinition, createPurchasingExecutionCommand, purchasingPlanArguments } from "../services/assistant/execution/purchasingCommands";
 import { and, eq, inArray } from "drizzle-orm";
 import { aiIdempotencyRecords } from "@shared/schema";
 import { db } from "../db";
@@ -120,6 +122,7 @@ function planDto(plan: ExecutionPlanRecord, executionStarted = false): Assistant
     commandVersion: plan.commandVersion, status, riskLevel: plan.riskLevel as AssistantExecutionPlan["riskLevel"],
     planVersion: plan.version, contextVersion: "v1", preview: {
       title: plan.preview.title, summary: plan.preview.summary,
+      ...(plan.preview.purchasingReview ? { purchasingReview: plan.preview.purchasingReview } : {}),
       affectedEntities,
       sideEffects: plan.preview.sideEffects.map((description) => ({ label: "Planned side effect", description, affectedRecordCount: plan.affectedRecords.length, reversible: false })),
       undo: { available: false, label: null, expiresAt: null },
@@ -145,7 +148,7 @@ function planDto(plan: ExecutionPlanRecord, executionStarted = false): Assistant
 }
 
 const productionIntakeCommandName = "production.intake_line_items";
-const nativeOutcomeCommands = [physicalReadinessCommandName, productionCompletionCommandName, productionIntakeCommandName] as const;
+const nativeOutcomeCommands = [physicalReadinessCommandName, productionCompletionCommandName, productionIntakeCommandName, ...purchasingCommandNames] as const;
 const hasNativeOutcomeCommand = (plan: ExecutionPlanRecord) => nativeOutcomeCommands.some(name => name === plan.commandName);
 
 // GET is read-only: acquiring an idempotency key here could create or change a lock.
@@ -209,6 +212,7 @@ function createProductionExecutionService(): ExecutionPlanningService {
   const productBulkUpdateService = createProductInactiveDraftBulkUpdateCanonicalService(productUpdateService, productInactiveDraftBulkUpdateHistoryService);
   const canonicalProductIntentService = createCanonicalProductIntentDraftService();
   const metadataRegistry = createProductionAssistantCommandRegistry(
+    ...purchasingCommandNames.map(name => createPurchasingCommandDefinition(name)),
     createQuoteInternalNoteCommandDefinition(quoteInternalNotesService),
     createProductInactiveDraftCommandDefinition(productService),
     createProductInactiveDraftBatchCommandDefinition(productBatchService),
@@ -238,6 +242,7 @@ function createProductionExecutionService(): ExecutionPlanningService {
   );
   emitAssistantCommandRegistryShadowDiagnostic(metadataRegistry.list());
   const executionCommands = new Map<string, ExecutionCommandDefinition>([
+    ...purchasingCommandNames.map(name => [name, createPurchasingExecutionCommand(name)] as [string, ExecutionCommandDefinition]),
     [quoteInternalNoteCommandName, createQuoteInternalNoteExecutionCommand(quoteInternalNotesService)],
     [productInactiveDraftCommandName, createProductInactiveDraftExecutionCommand(productService)],
     [productInactiveDraftBatchCommandName, createProductInactiveDraftBatchExecutionCommand(productBatchService)],
@@ -306,6 +311,14 @@ export function registerAssistantExecutionRoutes(app: Express, middleware: { isA
       const userMessage = conversation?.messages.find((message) => message.turnId === input.turnId && message.role === "user");
       const assistantMessage = conversation?.messages.find((message) => message.turnId === input.turnId && message.role === "assistant");
       if (!userMessage || !assistantMessage) throw new ExecutionPlanError("PLAN_PROPOSAL_NOT_FOUND", "The proposed action is no longer available.");
+      const purchase = Array.isArray(assistantMessage.structuredCards) && assistantMessage.structuredCards.find((card: any) => card?.kind === "action_proposal" && isPurchasingCommand(card.plan?.action)) as any;
+      if (purchase) {
+        const { action, proposalId, proposalFingerprint, vendorId, purchaseOrderId } = purchase.plan;
+        const args = purchasingPlanArguments.parse({ conversationId: req.params.conversationId, proposalId, proposalFingerprint, vendorId, ...(purchaseOrderId ? { purchaseOrderId } : {}) });
+        const plan = await service.createPlan(actor, { conversationId: args.conversationId, turnId: input.turnId, commandName: action, arguments: args, context: input.context, reuseAwaitingPlan: true, supersedeAwaitingProposal: { proposalId, fingerprint: proposalFingerprint } });
+        const confirmation = await service.issueConfirmation(actor, plan.id, plan.version);
+        return res.status(201).json({ success: true, data: { plan: planDto(confirmation.plan), confirmationToken: confirmation.token } });
+      }
       const productProposal = Array.isArray(assistantMessage.structuredCards)
         ? (assistantMessage.structuredCards as any[]).find((card: any) => card?.kind === "action_proposal" && card?.plan?.action === productInactiveDraftCommandName)?.plan
         : null;

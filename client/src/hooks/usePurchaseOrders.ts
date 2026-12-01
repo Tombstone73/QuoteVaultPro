@@ -126,6 +126,32 @@ export function usePurchaseOrder(id: string | undefined) {
   });
 }
 
+export interface PurchaseOrderEvidence {
+  documentId: string;
+  fileName: string;
+  mimeType: string;
+  createdAt: string;
+  invoiceRef: string;
+}
+
+export function purchaseOrderEvidencePath(id: string) {
+  return `/api/purchase-orders/${encodeURIComponent(id)}/vendor-documents`;
+}
+
+export function usePurchaseOrderEvidence(id: string) {
+  return useQuery<PurchaseOrderEvidence[]>({
+    queryKey: ["/api/purchase-orders", id, "vendor-documents"],
+    staleTime: 0,
+    queryFn: async ({ signal }) => {
+      const res = await fetch(purchaseOrderEvidencePath(id), { credentials: "include", signal });
+      if (!res.ok) throw new Error("Could not load vendor originals.");
+      const json = await res.json();
+      if (!json?.success || !Array.isArray(json.data)) throw new Error("Could not load vendor originals.");
+      return json.data;
+    },
+  });
+}
+
 export interface CreatePurchaseOrderInput {
   vendorId: string;
   relatedOrderId?: string | null;
