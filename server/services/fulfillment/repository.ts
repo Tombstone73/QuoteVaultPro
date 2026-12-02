@@ -2707,17 +2707,104 @@ export class FulfillmentDashboardRepo {
     showArchived: boolean;
     overdueOnly: boolean;
   }>) {
-    const result = await this.listFulfillmentQueue(orgId, {
-      type: filters?.type ?? 'all',
-      status: filters?.status ?? 'all',
-      showArchived: filters?.showArchived ?? false,
-      overdueOnly: filters?.overdueOnly ?? false,
-      page: 1,
-      pageSize: 1,
-      sortBy: 'createdAt',
-      sortDirection: 'asc',
-    });
-    return result.total;
+    const type = filters?.type ?? 'all';
+    const statusFilter = (filters?.status ?? 'all').toLowerCase();
+    const showArchived = filters?.showArchived ?? false;
+    const overdueOnly = filters?.overdueOnly ?? false;
+    const orderRows = await this.dbInstance.select({
+      id: orders.id,
+      shippingMethod: orders.shippingMethod,
+      state: orders.state,
+      status: orders.status,
+      canceledAt: orders.canceledAt,
+      fulfillmentStatus: orders.fulfillmentStatus,
+      productionCompletedAt: orders.productionCompletedAt,
+      updatedAt: orders.updatedAt,
+    }).from(orders).where(and(
+      eq(orders.organizationId, orgId),
+      isNull(orders.canceledAt),
+      sql`lower(coalesce(${orders.status}, '')) not in ('canceled', 'cancelled')`,
+    ));
+    const orderIds = orderRows.map((order) => order.id);
+    if (!orderIds.length) return 0;
+
+    // Use the same canonical quantity projection and visibility predicate as
+    // the queue. A count does not need printer context, full records or JSON.
+    const eligibilityRows = await this.listLineEligibility(orgId, { orderIds });
+    const byOrder = new Map<string, FulfillmentLineQuantityProjection[]>();
+    for (const line of eligibilityRows) {
+      const lines = byOrder.get(line.orderId) ?? [];
+      lines.push(line.projection);
+      byOrder.set(line.orderId, lines);
+    }
+    const quantityByOrder = new Map(orderIds.map((orderId) => [
+      orderId,
+      summarizeFulfillmentOrderQuantities(byOrder.get(orderId) ?? []),
+    ]));
+    const retentionDays = await this.getPickupRetentionDays(orgId);
+    const [shippedRows, draftRows, ticketRows] = await Promise.all([
+      this.dbInstance.select({
+        orderId: shipmentItems.orderId,
+        shippedAt: sql<string | null>`MAX(${shipments.shippedAt})`,
+      }).from(shipmentItems).innerJoin(shipments, eq(shipments.id, shipmentItems.shipmentId))
+        .where(and(eq(shipments.organizationId, orgId), eq(shipments.status, 'SHIPPED'), inArray(shipmentItems.orderId, orderIds)))
+        .groupBy(shipmentItems.orderId),
+      this.dbInstance.select({
+        orderId: shipmentOrders.orderId,
+        repackSourceId: sql<string | null>`case when ${shipments.status} = 'DRAFT' then ${repackSourceSql} end`,
+      }).from(shipmentOrders).innerJoin(shipments, eq(shipments.id, shipmentOrders.shipmentId))
+        .where(and(eq(shipmentOrders.organizationId, orgId), eq(shipments.organizationId, orgId), inArray(shipmentOrders.orderId, orderIds)))
+        .orderBy(desc(shipments.updatedAt), desc(shipments.createdAt)),
+      this.dbInstance.select({
+        id: pickupTickets.id,
+        orderId: pickupTickets.orderId,
+        status: pickupTickets.status,
+        pickedUpAt: pickupTickets.pickedUpAt,
+      }).from(pickupTickets).where(and(eq(pickupTickets.organizationId, orgId), inArray(pickupTickets.orderId, orderIds))),
+    ]);
+    const shippedAtByOrder = new Map(shippedRows.map((row) => [row.orderId, row.shippedAt]));
+    const repackDrafts = new Set(draftRows.filter((row) => row.repackSourceId).map((row) => row.orderId));
+    const ticketByOrder = new Map(ticketRows.map((row) => [row.orderId, row]));
+    const delivery = await readFulfillmentDelivery(orgId, orderRows.filter((order) =>
+      order.shippingMethod !== 'pickup' && (quantityByOrder.get(order.id)?.shippedQuantity ?? 0) > 0,
+    ).map((order) => order.id), this.dbInstance);
+    const pendingDeliveryOrders = new Set(delivery.filter((item) => item.pendingDeliveryQuantity > 0).map((item) => item.orderId));
+    const nowMs = Date.now();
+    let total = 0;
+    for (const order of orderRows) {
+      const quantities = quantityByOrder.get(order.id)!;
+      const awaitingDelivery = order.fulfillmentStatus !== 'delivered' && pendingDeliveryOrders.has(order.id);
+      const visibility = repackDrafts.has(order.id) && quantities.remainingQuantity > 0
+        ? 'active' : fulfillmentQueueVisibility(order, quantities, showArchived, awaitingDelivery);
+      if (!visibility) continue;
+      const historical = visibility === 'historical';
+      const legacy = historical && quantities.administrativelyReconciledQuantity === 0 && quantities.remainingQuantity > 0;
+      if (historical && overdueOnly) continue;
+      const pickup = effectiveOrderFulfillmentMethod(order.shippingMethod) === 'pickup';
+      if (type === 'ship' && pickup || type === 'pickup' && !pickup) continue;
+      if (pickup) {
+        const state = legacy ? 'LEGACY_COMPLETION' : historical && quantities.administrativelyReconciledQuantity > 0
+          ? 'ADMINISTRATIVELY_RESOLVED' : quantities.remainingQuantity === 0
+            ? 'PICKED_UP' : quantities.pickedUpQuantity > 0 ? 'PARTIALLY_PICKED_UP' : quantities.status;
+        const ticket = ticketByOrder.get(order.id);
+        if (!showArchived && ticket && this.isPickedUpTicketArchived(ticket, retentionDays, nowMs)) continue;
+        if (statusFilter === 'all' || statusFilter === state.toLowerCase()) total++;
+        continue;
+      }
+      const state = legacy ? 'LEGACY_COMPLETION' : historical && quantities.administrativelyReconciledQuantity > 0
+        ? 'ADMINISTRATIVELY_RESOLVED' : historical && quantities.shippedQuantity > 0 && order.fulfillmentStatus === 'delivered'
+          ? 'DELIVERED' : quantities.status;
+      const shippedAtMs = Date.parse(String(shippedAtByOrder.get(order.id) || ''));
+      const archived = state === 'SHIPPED' && Number.isFinite(shippedAtMs)
+        && nowMs - shippedAtMs >= retentionDays * 24 * 60 * 60 * 1000;
+      if (!showArchived && archived && !awaitingDelivery) continue;
+      const readySinceMs = new Date((order.productionCompletedAt ?? order.updatedAt) as any).getTime();
+      const overdue = !historical && Number.isFinite(readySinceMs)
+        && nowMs - readySinceMs > SHIP_READY_OVERDUE_HOURS * 60 * 60 * 1000;
+      if (overdueOnly && !overdue) continue;
+      if (statusFilter === 'all' || statusFilter === state.toLowerCase()) total++;
+    }
+    return total;
   }
 
   /** Distinct Orders with physical work confirmed ready and still remaining.
