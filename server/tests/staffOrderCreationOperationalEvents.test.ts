@@ -1,6 +1,6 @@
 import { beforeAll, expect, jest, test } from '@jest/globals';
 import { subscribeToOperationalEvents, withOperationalEventScope, type OperationalDependencyEvent } from '../services/operationalDependencyEvents';
-import { stageCreatedOrderDependency } from '../services/orderOperationalDependencies';
+import { stageCreatedOrderDependency, stageDeletedOrderDependencies } from '../services/orderOperationalDependencies';
 
 const db: any = {};
 jest.unstable_mockModule('../db', () => ({ db }));
@@ -40,4 +40,29 @@ test('a newly committed staff Order publishes once; receipt replay publishes not
   }));
   expect(events).toHaveLength(1);
   unsubscribe();
+});
+
+test('creation and deletion stage only queue inputs present in saved state', async () => {
+  const events: OperationalDependencyEvent[] = [];
+  const unsubscribe = subscribeToOperationalEvents(event => { events.push(event); });
+  try {
+    await withOperationalEventScope(async () => {
+      stageCreatedOrderDependency({ organizationId: 'tenant-a', order: { id: 'order-design', state: 'open' },
+        lineItems: [{ workflowState: 'needs_design', requiresProofApproval: true, requiresPrepress: true }],
+        createdInvoice: { status: 'draft', isHistorical: false }, origin: 'staff' });
+    });
+    expect(events[0].dependencies).toEqual(['design.queue', 'invoices.pendingSend', 'orders.open', 'proofing.queue']);
+
+    await withOperationalEventScope(async () => {
+      stageDeletedOrderDependencies({ organizationId: 'tenant-a',
+        order: { id: 'order-complete-pill', state: 'open', statusPillKey: 'complete' }, origin: 'staff' });
+    });
+    expect(events[1].dependencies).toEqual(['design.queue', 'fulfillment.queue', 'prepress.queue', 'proofing.queue']);
+
+    await withOperationalEventScope(async () => {
+      stageDeletedOrderDependencies({ organizationId: 'tenant-a',
+        order: { id: 'order-closed', state: 'closed' }, origin: 'staff' });
+    });
+    expect(events).toHaveLength(2);
+  } finally { unsubscribe(); }
 });

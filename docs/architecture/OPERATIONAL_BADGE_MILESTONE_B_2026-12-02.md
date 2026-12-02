@@ -1,5 +1,29 @@
 # Operational sidebar badges: Milestone B coverage audit
 
+## B2.1 Order lifecycle producer coverage
+
+This table records implemented producer boundaries, not proof that every badge
+producer is complete. `orders.open` is a proven membership check for guarded
+deletion; other child dependencies below are eligibility-input changes because
+counting child rows inside an Order transaction would add unnecessary queries.
+
+| Saved input / entry point | Mutation owner and commit boundary | Staged dependencies | Verification / remaining limit |
+| --- | --- | --- | --- |
+| New Order state, line workflow, proof/prepress flags, linked draft Invoice; staff, storefront, quote, inbound, assistant | `OrdersRepository.createOrder`; caller's outer transaction or repository transaction | `orders.open`; `design.queue`, `proofing.queue`, `prepress.queue` when new lines carry relevant inputs; `invoices.pendingSend` only for newly created nonhistorical draft | Creation/replay scope test; line and Invoice dependency test. Real DB transaction fixture unavailable. |
+| Saved parent lifecycle state; staff completion and reopening | `orderStateService` state write; direct `/api/orders/:orderId/complete` autocommit update | `orders.open`, design/proofing/prepress when active parent eligibility crosses, `fulfillment.queue`, `invoices.ready` when relevant | State service tests; direct completion route uses returned write and stages after its own commit. Direct route integration test pending. |
+| Saved parent state, associated work; staff cancellation | `orderCancellationService.cancelOrder` outer transaction | Parent lifecycle dependencies above, consolidated with cancellation | Dependency and rollback policy tests. Invoice void and production-job side-effect keys still need B2.3/B2.4 integration. |
+| Existing Order state and current saved status pill; staff hard delete | `OrdersRepository.deleteOrder` guarded transaction, row lock | Proven `orders.open` removal; active child queues and fulfillment where parent state could affect them | Dependency selector tests; database-backed delete/rollback test pending. Protected production history still blocks deletion. |
+| Production-complete Order closure after fulfillment/payment; staff, worker, integration | `reconcileOrderAutoClose` transaction | `fulfillment.queue`, `invoices.ready` | Fixture verifies one post-commit event, no replay event, no event after audit rollback. |
+| `orders.status` new to in-production only; workflow reconciliation | `orderWorkflowSyncService.syncParentOrderForOperationalChildren` uses caller transaction | None for parent status alone: Open state, child eligibility and invoice-ready preset do not cross | Child workflow/production owners require B2.2/B2.3 coverage. |
+| Parent state constrained to `open`; production bootstrap | `server/routes/orders.routes.ts` production override transaction | None for parent state write itself; child line/job writes are B2.2/B2.3 inputs | No duplicate parent event. |
+| Proof approval policy, tax override, commercial header and legacy status edit | `server/routes/orders.routes.ts`, `OrdersRepository.updateOrder`, canonical header transaction | No Open event for tax, notes, contacts, or `new` to `in_production` status; proof-policy and fulfillment-method dependencies remain B2.2/B2.3 | Direct writers inspected; avoid generic mutation-triggered events. |
+
+`invoices.ready` is a potentially affected job-status preset on lifecycle
+changes, not a claim that every Order transition changes its count. The direct
+completion route's Order update is an independent autocommit operation; audit,
+billing, workflow pill and auto-close follow-ups occur after that commit.
+`GET /api/orders/:id` billing-status recomputation remains unchanged.
+
 ## B1 implementation status
 
 `server/services/operationalDependencyEvents.ts` now defines a typed, small

@@ -23,10 +23,12 @@ test('completion and reopening publish only after a successful state write', asy
   const unsubscribe = subscribeToOperationalEvents(event => { events.push(event); });
   mockState('open');
   await transition({ organizationId: 'tenant-a', orderId: 'order-1', nextState: 'production_complete', actorUserId: 'staff' });
-  expect(events[0]).toMatchObject({ organizationId: 'tenant-a', dependencies: ['fulfillment.queue', 'orders.open'] });
+  expect(events[0]).toMatchObject({ organizationId: 'tenant-a', dependencies:
+    ['design.queue', 'fulfillment.queue', 'invoices.ready', 'orders.open', 'prepress.queue', 'proofing.queue'] });
   mockState('closed', 'completed');
   await reopen({ organizationId: 'tenant-a', orderId: 'order-1', actorUserId: 'staff', reason: 'Correction', targetState: 'open' });
-  expect(events[1].dependencies).toEqual(['fulfillment.queue', 'orders.open']);
+  expect(events[1].dependencies).toEqual(
+    ['design.queue', 'fulfillment.queue', 'invoices.ready', 'orders.open', 'prepress.queue', 'proofing.queue']);
   unsubscribe();
 });
 

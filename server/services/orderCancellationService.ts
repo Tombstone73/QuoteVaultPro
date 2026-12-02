@@ -40,10 +40,11 @@ import {
   isUnfinishedProductionRunMember,
 } from "@shared/productionRunLifecycle";
 import { applyWorkflowStatusPillFailSoft } from "./workflowStatusPillService";
+import { orderLifecycleDependencies } from './orderOperationalDependencies';
 
 export function stageOrderCancellationDependencies(organizationId: string, orderId: string, previousState: string | null) {
   recordOperationalDependency({ organizationId,
-    dependencies: previousState === 'open' ? ['orders.open', 'fulfillment.queue'] : ['fulfillment.queue'],
+    dependencies: orderLifecycleDependencies(previousState, 'canceled'),
     entityId: orderId, origin: 'staff' });
 }
 

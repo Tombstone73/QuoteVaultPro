@@ -6,6 +6,8 @@ import { projectOrderShipmentTracking } from "../services/shipmentTrackingServic
 import { OrderDeadlineValidationError } from "../services/orderDeadlineService";
 import { orderDeadlineStateSchema } from "@shared/orderDeadline";
 import { canonicalPrepressOperations } from "../services/canonicalPrepressOperations";
+import { recordOperationalDependency, withOperationalEventScope } from "../services/operationalDependencyEvents";
+import { orderLifecycleDependencies } from "../services/orderOperationalDependencies";
 import { projectOrderCreditHolds, overrideOrderProductionCredit } from "../services/orderCreditHoldService";
 import { materialFamilyAssignmentService, MaterialFamilyAssignmentError } from "../services/materialFamilyAssignment.service";
 import { materialFamilyLifecycleService, MaterialFamilyLifecycleError } from "../services/materialFamilyLifecycle.service";
@@ -4135,14 +4137,21 @@ export async function registerOrderRoutes(
             }
 
             const now = new Date().toISOString();
-            await db.update(orders).set({
-                state: "production_complete",
-                status: "operationally_complete",
-                canonicalState: "completed",
-                ...(!assessment.serviceFeeOnly && !order.productionCompletedAt ? { productionCompletedAt: now } : {}),
-                routingTarget: assessment.needsInvoicing ? "invoicing" : null,
-                updatedAt: sql`now()` as any,
-            }).where(and(eq(orders.id, orderId), eq(orders.organizationId, organizationId)));
+            await withOperationalEventScope(async () => {
+                const [completedOrder] = await db.update(orders).set({
+                    state: "production_complete",
+                    status: "operationally_complete",
+                    canonicalState: "completed",
+                    ...(!assessment.serviceFeeOnly && !order.productionCompletedAt ? { productionCompletedAt: now } : {}),
+                    routingTarget: assessment.needsInvoicing ? "invoicing" : null,
+                    updatedAt: sql`now()` as any,
+                }).where(and(eq(orders.id, orderId), eq(orders.organizationId, organizationId)))
+                    .returning({ id: orders.id });
+                if (completedOrder && order.state !== 'production_complete') {
+                    recordOperationalDependency({ organizationId, entityId: orderId, origin: 'staff',
+                        dependencies: orderLifecycleDependencies(order.state, 'production_complete') });
+                }
+            });
 
             const userName = `${req.user.firstName || ""} ${req.user.lastName || ""}`.trim() || req.user.email;
             await storage.createOrderAuditLog({

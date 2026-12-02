@@ -5,6 +5,7 @@ import { mapStateToLegacyStatus } from "./orderStateService";
 import { assessOrderAutoClose, isApplicableOrderInvoice, type OrderAutoCloseDecision } from "./orderAutoClosePolicy";
 import { FulfillmentDashboardRepo } from './fulfillment/repository';
 import { loadOrderInvoicePaymentEvidence } from './orderPaymentSummary';
+import { recordOperationalDependency, withOperationalEventScope } from './operationalDependencyEvents';
 
 export type OrderAutoCloseResult = OrderAutoCloseDecision & { orderId: string };
 
@@ -21,7 +22,7 @@ export async function reconcileOrderAutoClose(input: {
   source: string;
   metadata?: Record<string, unknown>;
 }): Promise<OrderAutoCloseResult> {
-  const result = await db.transaction(async (tx) => {
+  const result = await withOperationalEventScope(() => db.transaction(async (tx) => {
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`order-auto-close:${input.organizationId}:${input.orderId}`}))`);
     const [order] = await tx.select({
       id: orders.id,
@@ -105,8 +106,10 @@ export async function reconcileOrderAutoClose(input: {
         ...input.metadata,
       },
     } as any);
+    recordOperationalDependency({ organizationId: input.organizationId,
+      dependencies: ['fulfillment.queue', 'invoices.ready'], entityId: input.orderId, origin: 'system' });
     return decision;
-  });
+  }));
 
   if (result.action === "closed") {
     const { applyWorkflowStatusPillFailSoft } = await import("./workflowStatusPillService");

@@ -4,7 +4,7 @@ import { InboundOrdersRepository } from "./inboundOrders.repo";
 import { getOrderCreditHold } from "../services/orderCreditHoldService";
 import { db } from "../db";
 import { hasOperationalEventScope, withOperationalEventScope } from '../services/operationalDependencyEvents';
-import { stageCreatedOrderDependency } from '../services/orderOperationalDependencies';
+import { stageCreatedOrderDependency, stageDeletedOrderDependencies } from '../services/orderOperationalDependencies';
 import {
     orders,
     orderLineItems,
@@ -2104,7 +2104,7 @@ export class OrdersRepository {
             }
         }));
 
-        await ensureOrderBackedInvoiceForOrderInTransaction(this.dbInstance, {
+        const linkedInvoice = await ensureOrderBackedInvoiceForOrderInTransaction(this.dbInstance, {
             organizationId,
             orderId: created.order.id,
             actorUserId: data.createdByUserId,
@@ -2131,7 +2131,8 @@ export class OrdersRepository {
             })
         );
         if (hasOperationalEventScope()) {
-            stageCreatedOrderDependency({ organizationId, order: created.order,
+            stageCreatedOrderDependency({ organizationId, order: created.order, lineItems: created.lineItems,
+                createdInvoice: linkedInvoice.created ? linkedInvoice.invoice : null,
                 origin: data.invoiceAuditSource === 'inbound_order' ? 'integration' : 'staff' });
         }
         return {
@@ -2250,11 +2251,14 @@ export class OrdersRepository {
         // a concurrent production insert from appearing between the history
         // check and the hard delete, which could otherwise reintroduce the
         // cascade-loss race this policy is meant to prevent.
-        await this.dbInstance.transaction(async (tx) => {
-            const [order] = await tx.select({ id: orders.id }).from(orders).where(and(
+        await withOperationalEventScope(() => this.dbInstance.transaction(async (tx) => {
+            const [order] = await tx.select({ id: orders.id, state: orders.state, statusPillValue: orders.statusPillValue,
+                statusPillKey: orderStatusPills.key }).from(orders)
+                .leftJoin(orderStatusPills, and(eq(orderStatusPills.id, orders.statusPillId), eq(orderStatusPills.organizationId, organizationId)))
+                .where(and(
                 eq(orders.id, id),
                 eq(orders.organizationId, organizationId),
-            )).for("update");
+            )).for("update", { of: orders });
             if (!order) return;
 
             // Keep this guard at the repository boundary so every current and
@@ -2292,7 +2296,8 @@ export class OrdersRepository {
             }
 
             await tx.delete(orders).where(and(eq(orders.id, id), eq(orders.organizationId, organizationId)));
-        });
+            stageDeletedOrderDependencies({ organizationId, order, origin: 'staff' });
+        }));
     }
 
     async convertQuoteToOrder(organizationId: string, quoteId: string, createdByUserId: string, options?: {

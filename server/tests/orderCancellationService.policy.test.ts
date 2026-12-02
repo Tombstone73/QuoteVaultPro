@@ -20,7 +20,8 @@ describe("order cancellation policy helpers", () => {
     const events: OperationalDependencyEvent[] = [];
     const unsubscribe = subscribeToOperationalEvents(event => { events.push(event); });
     await withOperationalEventScope(async () => stageOrderCancellationDependencies('tenant', 'order-1', 'open'));
-    expect(events[0]).toMatchObject({ organizationId: 'tenant', dependencies: ['fulfillment.queue', 'orders.open'], entityIds: ['order-1'] });
+    expect(events[0]).toMatchObject({ organizationId: 'tenant', dependencies:
+      ['design.queue', 'fulfillment.queue', 'invoices.ready', 'orders.open', 'prepress.queue', 'proofing.queue'], entityIds: ['order-1'] });
     await expect(withOperationalEventScope(async () => {
       stageOrderCancellationDependencies('tenant', 'order-2', 'open');
       throw new Error('rollback');

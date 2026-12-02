@@ -9,7 +9,8 @@ import { db } from '../db';
 import { orders, orderLineItems, orderAuditLog } from '@shared/schema';
 import { eq, and, sql } from 'drizzle-orm';
 import type { Order } from '@shared/schema';
-import { recordOperationalDependency, withOperationalEventScope, type OperationalDependency } from './operationalDependencyEvents';
+import { recordOperationalDependency, withOperationalEventScope } from './operationalDependencyEvents';
+import { orderLifecycleDependencies } from './orderOperationalDependencies';
 
 export type OrderState = 'open' | 'production_complete' | 'closed' | 'canceled';
 
@@ -231,9 +232,7 @@ export async function transitionOrderState(args: {
     .returning();
 
   if (currentState !== nextState && updatedOrder) {
-    const dependencies: OperationalDependency[] = [];
-    if (currentState === 'open' || nextState === 'open') dependencies.push('orders.open');
-    if (currentState === 'production_complete' || nextState === 'production_complete') dependencies.push('fulfillment.queue');
+    const dependencies = orderLifecycleDependencies(currentState, nextState);
     recordOperationalDependency({ organizationId, dependencies, entityId: orderId, origin: 'staff' });
   }
 
@@ -324,8 +323,8 @@ export async function reopenOrder(args: {
     .returning();
 
   if (updatedOrder) {
-    recordOperationalDependency({ organizationId, dependencies: targetState === 'open'
-      ? ['orders.open', 'fulfillment.queue'] : ['fulfillment.queue'], entityId: orderId, origin: 'staff' });
+    recordOperationalDependency({ organizationId, dependencies: orderLifecycleDependencies('closed', targetState),
+      entityId: orderId, origin: 'staff' });
   }
 
   // Create audit log entry with reopen context
