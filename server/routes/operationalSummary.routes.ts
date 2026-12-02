@@ -29,6 +29,10 @@ export function registerOperationalSummaryRoutes(
 ) {
   const connectionsByUser = new Map<string, number>();
   app.get("/api/operational-summary/events", isAuthenticated, tenantContext, async (req: any, res) => {
+    let connectionKey: string | undefined;
+    let closed = false;
+    let unsubscribe = () => {};
+    try {
     if (process.env.OPERATIONAL_BADGE_MODE !== "events" ||
         process.env.OPERATIONAL_BADGE_SINGLE_PROCESS !== "true" ||
         process.env.RAILWAY_REPLICA_COUNT !== "1") {
@@ -50,6 +54,7 @@ export function registerOperationalSummaryRoutes(
       return res.status(429).json({ code: "BADGE_EVENT_CONNECTION_LIMIT" });
     }
     connectionsByUser.set(key, (connectionsByUser.get(key) ?? 0) + 1);
+    connectionKey = key;
     const approvalsAllowed = ["owner", "admin", "manager", "employee"].includes(role) &&
       (org.settings as any)?.preferences?.quotes?.requireApproval === true;
     res.status(200).set({
@@ -66,7 +71,7 @@ export function registerOperationalSummaryRoutes(
       if (!approvalsAllowed) delete counts["quotes.approvals"];
       if (!res.write(`event: badge\ndata: ${JSON.stringify({ ...message, organizationId, counts })}\n\n`)) res.end();
     };
-    const unsubscribe = operationalCountCoordinator.subscribe(organizationId, send, approvalsAllowed);
+    unsubscribe = operationalCountCoordinator.subscribe(organizationId, send, approvalsAllowed);
     const heartbeat = setInterval(() => {
       if (!res.writableEnded && !res.write(": heartbeat\n\n")) res.end();
     }, 25_000);
@@ -74,7 +79,6 @@ export function registerOperationalSummaryRoutes(
     const sessionExpiry = req.session?.cookie?.expires ? new Date(req.session.cookie.expires).getTime() : Infinity;
     const lifetime = Math.max(1_000, Math.min(5 * 60_000, sessionExpiry - Date.now()));
     const reauth = setTimeout(() => res.end(), lifetime);
-    let closed = false;
     res.on("close", () => {
       if (closed) return;
       closed = true;
@@ -85,6 +89,19 @@ export function registerOperationalSummaryRoutes(
       if (remaining > 0) connectionsByUser.set(key, remaining);
       else connectionsByUser.delete(key);
     });
+    if (res.writableEnded) res.emit("close");
+    } catch (error) {
+      console.error("[OperationalSummary] Failed to establish badge event stream:", error);
+      unsubscribe();
+      if (connectionKey && !closed) {
+        closed = true;
+        const remaining = (connectionsByUser.get(connectionKey) ?? 1) - 1;
+        if (remaining > 0) connectionsByUser.set(connectionKey, remaining);
+        else connectionsByUser.delete(connectionKey);
+      }
+      if (!res.headersSent) return res.status(500).json({ code: "BADGE_EVENT_CONNECTION_FAILED" });
+      res.end();
+    }
   });
   /**
    * GET /api/operational-summary

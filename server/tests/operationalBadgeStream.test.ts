@@ -6,12 +6,16 @@ const subscribe = jest.fn((org: string, listener: (value: unknown) => void) => {
     counts: { 'orders.open': 2, 'quotes.approvals': 3 } });
   return () => {};
 });
+let orgReadFails = false;
 jest.unstable_mockModule('../tenantContext', () => ({
   getRequestOrganizationId: (req: { organizationId: string }) => req.organizationId,
 }));
 jest.unstable_mockModule('../db', () => ({
   db: { select: () => ({ from: () => ({ where: () => ({
-    limit: async () => [{ settings: { preferences: { quotes: { requireApproval: true } } } }],
+    limit: async () => {
+      if (orgReadFails) throw new Error('database unavailable');
+      return [{ settings: { preferences: { quotes: { requireApproval: true } } } }];
+    },
   }) }) }) },
 }));
 jest.unstable_mockModule('../services/operationalSummary', () => ({ computeOperationalSummary: async () => ({}) }));
@@ -45,6 +49,7 @@ beforeEach(() => {
   process.env.OPERATIONAL_BADGE_SINGLE_PROCESS = 'true';
   process.env.RAILWAY_REPLICA_COUNT = '1';
   subscribe.mockClear();
+  orgReadFails = false;
 });
 afterEach(() => {
   delete process.env.OPERATIONAL_BADGE_MODE;
@@ -79,5 +84,16 @@ describe('authenticated operational badge stream', () => {
     await (route()[2] as any)({ organizationId: 'org-a', user: { id: 'u1' }, orgRole: 'owner' }, res);
     expect(res.statusCode).toBe(503);
     expect(subscribe).not.toHaveBeenCalled();
+  });
+
+  test('returns a controlled error when connection authorization data cannot load', async () => {
+    orgReadFails = true;
+    const log = jest.spyOn(console, 'error').mockImplementation(() => {});
+    const res = new FakeResponse();
+    await (route()[2] as any)({ organizationId: 'org-a', user: { id: 'u1' }, orgRole: 'owner' }, res);
+    expect(res.statusCode).toBe(500);
+    expect(res.body).toEqual({ code: 'BADGE_EVENT_CONNECTION_FAILED' });
+    expect(subscribe).not.toHaveBeenCalled();
+    log.mockRestore();
   });
 });
