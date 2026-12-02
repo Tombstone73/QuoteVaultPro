@@ -16,6 +16,7 @@ import { registerBillingOwnershipRoutes } from './billingOwnership.routes';
 import { registerOrderStatusPillCatalogRoutes } from "./orderStatusPillCatalog.routes";
 import type { Express, Response } from "express";
 import { db } from "../db";
+import { canonicalOpenOrderBucketPredicate } from "../services/orderListBuckets";
 import { parseOrderStatusPillIdsQuery } from "./helpers/orderStatusPillFilter";
 import { DEFAULT_PRODUCTION_ROUTING_RULES } from "../services/productionMapService";
 import {
@@ -2158,6 +2159,20 @@ export async function registerOrderRoutes(
         } catch (error) {
             console.error("Error fetching orders:", error);
             res.status(500).json({ message: "Failed to fetch orders" });
+        }
+    });
+
+    // The Orders tab needs only this count, not every operational badge.
+    app.get('/api/orders/open-count', isAuthenticated, tenantContext, async (req: any, res) => {
+        try {
+            const organizationId = getRequestOrganizationId(req);
+            if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
+            const [result] = await db.select({ count: sql<number>`count(*)::int` }).from(orders)
+                .where(canonicalOpenOrderBucketPredicate(organizationId));
+            return res.json({ count: result?.count ?? 0 });
+        } catch (error) {
+            console.error("Error fetching Open order count:", error);
+            return res.status(500).json({ message: "Failed to fetch Open order count" });
         }
     });
 
@@ -4487,6 +4502,7 @@ export async function registerOrderRoutes(
                 data: updatedOrder,
                 statusPill: assignment.statusPill,
                 eventId: assignment.eventId,
+                openCountChanged: assignment.openCountChanged,
                 message: label ? `Status pill set to "${label}"` : 'Status pill cleared',
             });
         } catch (error: any) {

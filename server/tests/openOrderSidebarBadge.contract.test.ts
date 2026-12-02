@@ -25,7 +25,7 @@ test('one tenant-scoped Order row contributes one badge count through the shared
   expect(route).toContain('computeOperationalSummary(organizationId)');
 });
 
-test('Orders uses the existing badge and refreshes after create, cancel, and status transition', () => {
+test('Orders uses the canonical Open count and refreshes after lifecycle changes', () => {
   const nav = read('client/src/lib/titanNavigation.ts');
   const sidebar = read('client/src/components/layout/TitanSidebarNav.tsx');
   const hooks = read('client/src/hooks/useOrders.ts');
@@ -33,8 +33,11 @@ test('Orders uses the existing badge and refreshes after create, cancel, and sta
   expect(sidebar).toContain('buildBadgeCounts(');
   expect(read('client/src/lib/navBadgeCounts.ts')).toContain('add("orders", summary.orders)');
   const ordersPage = read('client/src/pages/orders.tsx');
-  expect(ordersPage).toContain('queryKey: ["/api/operational-summary"]');
-  expect(ordersPage).toContain('apiFetch("/api/operational-summary"');
+  expect(ordersPage).toContain('queryKey: openOrderCountQueryKey(activeOrgId)');
+  expect(ordersPage).toContain('apiFetch("/api/orders/open-count"');
+  const ordersRoute = read('server/routes/orders.routes.ts');
+  expect(ordersRoute).toContain('canonicalOpenOrderBucketPredicate(organizationId)');
+  expect(ordersRoute).toContain("app.get('/api/orders/open-count', isAuthenticated, tenantContext");
   expect(ordersPage).toContain('{canonicalOpenCount}');
   expect(sidebar).toContain('variant={badgeCount > 0 ? "default" : "secondary"}');
   expect(sidebar).toContain('queryKey: ["/api/operational-summary", activeOrgId]');
@@ -49,7 +52,7 @@ test('Open tab count is independent from temporary list filters and pagination',
   const queryStart = ordersPage.indexOf('const canonicalOpenCountQuery = useQuery(');
   const queryEnd = ordersPage.indexOf('// Pagination + performance controls', queryStart);
   const countQuery = ordersPage.slice(queryStart, queryEnd);
-  expect(countQuery).toContain('queryKey: ["/api/operational-summary"]');
+  expect(countQuery).toContain('queryKey: openOrderCountQueryKey(activeOrgId)');
   for (const temporaryListInput of ['debouncedSearch', 'priorityFilter', 'page', 'pageSize', 'sortKey', 'sortDirection']) {
     expect(countQuery).not.toContain(temporaryListInput);
   }

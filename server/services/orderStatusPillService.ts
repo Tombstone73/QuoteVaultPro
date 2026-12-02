@@ -11,6 +11,7 @@ import { eq, and, sql, or } from 'drizzle-orm';
 import type { OrderStatusPill, InsertOrderStatusPill } from '@shared/schema';
 import type { OrderState } from './orderStateService';
 import { scheduleOrderStatusNotifications } from './orderStatusNotifications';
+import { isCanonicalOpenOrder } from '@shared/openOrderBadgePolicy';
 
 type DbExecutor = any;
 export type StatusChangeSource = 'user' | 'system' | 'automation';
@@ -399,7 +400,7 @@ export async function assignOrderStatusPill(args: {
   reason?: string | null;
   metadata?: Record<string, unknown>;
   scheduleProductionJobs?: boolean;
-}): Promise<{ eventId: string | null; statusPill: OrderStatusPill | null }> {
+}): Promise<{ eventId: string | null; statusPill: OrderStatusPill | null; openCountChanged: boolean }> {
   const {
     organizationId, orderId, statusPillId, statusPillKey, statusPillValue, actorUserId, actorUserName,
     source = 'user', reason = null, metadata = {}, scheduleProductionJobs = true,
@@ -495,7 +496,11 @@ export async function assignOrderStatusPill(args: {
   });
 
   const { previousPill, targetPill, currentState, previousPillValue, nextPillValue, shouldScheduleProductionJobs } = change;
-  if (change.blocked) return { eventId: null, statusPill: previousPill ?? null };
+  if (change.blocked) return { eventId: null, statusPill: previousPill ?? null, openCountChanged: false };
+
+  const openCountChanged = Boolean(change.eventId) &&
+    isCanonicalOpenOrder({ state: currentState, statusPillKey: previousPill?.key, statusPillValue: previousPillValue }) !==
+    isCanonicalOpenOrder({ state: currentState, statusPillKey: targetPill?.key, statusPillValue: nextPillValue });
 
   if (shouldScheduleProductionJobs) {
     const [{ scheduleOrderLineItemsForProduction }, { loadProductionLineItemStatusRulesForOrganization, appendEvent }] =
@@ -542,7 +547,7 @@ export async function assignOrderStatusPill(args: {
     }
   }
 
-  return { eventId: change.eventId, statusPill: targetPill };
+  return { eventId: change.eventId, statusPill: targetPill, openCountChanged };
 }
 
 /**

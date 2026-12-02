@@ -7,7 +7,7 @@ jest.mock("react-router-dom", () => ({
   useNavigate: () => jest.fn(),
 }));
 
-import { orderDetailQueryKey, ordersListQueryKey } from "./useOrders";
+import { isNonWorkflowOrderHeaderPatch, orderDetailQueryKey, ordersListQueryKey } from "./useOrders";
 import { getOrdersListStatusSelectorProps } from "@/components/orders/OrdersListStatusCell";
 import {
   applyOrderStatusPillMutationSuccess,
@@ -24,6 +24,12 @@ const originalOrder = {
 };
 
 describe("status-pill assignment cache synchronization", () => {
+  test('notes, purchase references, and unchanged header saves have no operational dependencies', () => {
+    expect(isNonWorkflowOrderHeaderPatch({ notesInternal: 'Reviewed', poNumber: 'PO-17' })).toBe(true);
+    expect(isNonWorkflowOrderHeaderPatch({})).toBe(true);
+    expect(isNonWorkflowOrderHeaderPatch({ shippingMethod: 'pickup' })).toBe(false);
+    expect(isNonWorkflowOrderHeaderPatch({ notesInternal: 'Reviewed', billingReadyPolicy: 'manual' })).toBe(false);
+  });
   test("keeps server-side search and lifecycle filters in the Orders list query key", () => {
     expect(ordersListQueryKey({
       page: 1,
@@ -60,12 +66,14 @@ describe("status-pill assignment cache synchronization", () => {
     queryClient.setQueryData(firstPageKey, { items: [originalOrder], page: 1, pageSize: 25, totalCount: 1, totalPages: 1, hasNext: false, hasPrev: false });
     queryClient.setQueryData(filteredKey, [originalOrder]);
     queryClient.setQueryData(orderDetailQueryKey("order-1"), originalOrder);
+    queryClient.setQueryData(["/api/orders/open-count"], { count: 1 });
 
     applyOrderStatusPillMutationSuccess({
       queryClient,
       orderId: "order-1",
       selectedStatusPillId: "pill-approved",
       data: {
+        openCountChanged: false,
         data: {
           id: "order-1",
           statusPillId: "pill-approved",
@@ -96,6 +104,7 @@ describe("status-pill assignment cache synchronization", () => {
     });
     expect(queryClient.getQueryState(firstPageKey)?.isInvalidated).toBe(true);
     expect(queryClient.getQueryState(filteredKey)?.isInvalidated).toBe(true);
+    expect(queryClient.getQueryState(["/api/orders/open-count"])?.isInvalidated).toBe(false);
   });
 
   test("failed assignment rejects without changing the existing row cache", async () => {
@@ -119,14 +128,17 @@ describe("status-pill assignment cache synchronization", () => {
     const filtered=ordersListQueryKey({statusPillIds:['pill-waiting'],page:1,pageSize:25});
     const page={items:[originalOrder],page:2,pageSize:25,totalCount:26,totalPages:2,hasNext:false,hasPrev:true};
     client.setQueryData(open,page);client.setQueryData(all,page);client.setQueryData(filtered,page);
+    client.setQueryData(orderDetailQueryKey('order-1'),originalOrder);
     client.setQueryData(complete,{...page,items:[],page:1,totalCount:0,totalPages:1});
     client.setQueryData(['/api/operational-summary'],{orders:26});
-    applyOrderStatusPillMutationSuccess({queryClient:client,orderId:'order-1',selectedStatusPillId:'pill-complete',data:{data:{state:'open',status:'in_production'},statusPill:{id:'pill-complete',key:'complete',name:'Complete'}}});
+    client.setQueryData(['/api/orders/open-count'],{count:26});
+    applyOrderStatusPillMutationSuccess({queryClient:client,orderId:'order-1',selectedStatusPillId:'pill-complete',data:{openCountChanged:true,data:{state:'open',status:'in_production'},statusPill:{id:'pill-complete',key:'complete',name:'Complete'}}});
     expect(client.getQueryData(open)).toMatchObject({items:[],page:2,pageSize:25,totalCount:25,totalPages:1});
     expect((client.getQueryData(all) as any).items[0]).toMatchObject({state:'open',status:'in_production',statusPillValue:'Complete'});
     expect((client.getQueryData(filtered) as any).items).toEqual([]);
     expect(client.getQueryState(complete)?.isInvalidated).toBe(true);
     expect(client.getQueryState(['/api/operational-summary'])?.isInvalidated).toBe(true);
+    expect(client.getQueryState(['/api/orders/open-count'])?.isInvalidated).toBe(true);
     expect(client.getQueryCache().find({queryKey:open})?.queryKey).toEqual(open);
   });
 

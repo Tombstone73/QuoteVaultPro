@@ -1313,7 +1313,6 @@ export default function StaffProofingPage() {
     await queryClient.invalidateQueries({ queryKey: ["/api/proofing/versions/file"] });
     await queryClient.invalidateQueries({ queryKey: ["/api/proofing/queue"] });
     await queryClient.invalidateQueries({ queryKey: ["/api/operational-summary"] });
-    await queryClient.refetchQueries({ queryKey: ["/api/operational-summary"], type: "active" });
     if (lineItemId) {
       await queryClient.invalidateQueries({ queryKey: ["/api/proofing/line-item", lineItemId] });
       await queryClient.invalidateQueries({ queryKey: ["/api/proofing/line-item", lineItemId, "eligible-artwork"] });
