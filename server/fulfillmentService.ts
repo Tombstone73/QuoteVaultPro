@@ -1,9 +1,11 @@
 import { db } from './db';
 import { orders, orderLineItems, shipmentItems, shipmentOrders, customers } from '../shared/schema';
-import { and, eq, sum } from 'drizzle-orm';
+import { and, eq, sum, sql } from 'drizzle-orm';
 import { emailService } from './emailService';
 import { FulfillmentHttpError } from './services/fulfillment/types';
 import { loadShipmentTrackingSources } from './services/shipmentTrackingService';
+import { withOperationalEventScope } from './services/operationalDependencyEvents';
+import { stageFulfillmentQueue } from './services/fulfillment/repository';
 
 export async function generatePackingSlipHTML(orderId: string): Promise<string> {
   const [order] = await db.select().from(orders).where(eq(orders.id, orderId));
@@ -226,8 +228,12 @@ export async function sendShipmentEmail(
 }
 
 export async function updateOrderFulfillmentStatus(organizationId: string, orderId: string, status: 'pending' | 'packed' | 'shipped' | 'delivered'): Promise<void> {
-  await db.update(orders).set({ fulfillmentStatus: status, updatedAt: new Date().toISOString() }).where(and(
-    eq(orders.id, orderId),
-    eq(orders.organizationId, organizationId),
-  ));
+  await withOperationalEventScope(async () => {
+    const [updated] = await db.update(orders).set({ fulfillmentStatus: status, updatedAt: new Date().toISOString() }).where(and(
+      eq(orders.id, orderId),
+      eq(orders.organizationId, organizationId),
+      sql`${orders.fulfillmentStatus} is distinct from ${status}`,
+    )).returning({ id: orders.id });
+    if (updated) stageFulfillmentQueue(organizationId, orderId);
+  }, { origin: 'staff' });
 }

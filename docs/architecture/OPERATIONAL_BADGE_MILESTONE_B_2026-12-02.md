@@ -44,9 +44,45 @@ bucket; a flatbed to roll ownership move names both boards and Overview.
 
 The canonical line and proofing services accept an executor supplied by their
 caller. They stage only when an event scope is active; they cannot infer commit
-from a borrowed executor. The remaining production-run/scheduling and inbound
-callers therefore remain **uncovered** until their transaction owners are
-wrapped in B2.3/B2.4. The existing 120-second sidebar poll remains required.
+from a borrowed executor. Production-run/scheduling transaction owners are
+covered in B2.3 below; inbound callers belong to B2.4. The existing
+120-second sidebar poll remains required.
+
+## B2.3 Production and fulfillment producer coverage
+
+`productionJobOperationalDependencies` compares saved active status and station
+before and after a job write. It stages Overview and only the previous/resulting
+Flatbed or Roll board keys whose populations could change. Queued to in-progress,
+pausing, timers, printer assignments and job notes stage no count key. Run
+reservation changes use already loaded station and member state. These are
+eligibility-input events, not a database count or proof of a final count delta.
+
+| State input and entry points | Canonical mutation / commit owner | Dependency keys and verification |
+| --- | --- | --- |
+| New, retired and moved job owner; staff Order, Prepress, Design and scheduling | `productionRoutingService`, `productionOwnership`; caller's wrapped Order/Prepress/Jobs transaction or independent per-line `productionScheduling` transaction | `production.overview`, `production.flatbed`, `production.roll` from prior/resulting station. Reviewed intake retries have a separate event scope per committed line. Selector and rollback tests. |
+| Job completion, cancellation, undo and recovery; staff Production board and Order shortcut | `productionJobs.routes.ts` transaction, `orderCancellationService` transaction, `orders.routes.ts` bypass transaction, `canonicalProductionOperations` | Production keys selected from saved job status; `fulfillment.queue` on physical completion handoff or undo. No event for unchanged job status or note. Production workflow contract tests; database fixture pending. |
+| Combined run creation, member outcomes, completion, cancellation, return and recovery | `productionRunService` outer transaction; nested outcome work merges with it | Production board keys for changed reservation or member quantities; `fulfillment.queue` when successful quantity or handoff changes. Replayed outcome returns before staging. Run contract tests; database fixture pending. |
+| Physical completion from Fulfillment | `fulfillment/productionCompletion.ts` outer transaction; canonical job and administrative completion methods share it | Production keys for retired owner and `fulfillment.queue` for saved completion quantity. No new count query. |
+| Shipment dispatch, repack and terminal reversal | `fulfillment/repository.ts` owning transaction, one post-commit scope per deadlock retry | `fulfillment.queue` on saved shipment/reversal; replay and failed validation stage none. Repack clears prior shipped retention anchor. Fulfillment badge and workflow tests. |
+| Pickup handoff, pickup completion, delivery confirmation and administrative reopen | `fulfillment/repository.ts`, `fulfillment/completion.ts`, `fulfillment/service.ts` outer transactions | `fulfillment.queue` on quantity, terminal or parent eligibility changes. Draft ticket creation, pickup-ready contact/notification edits, checklist and notes do not alter the all-status badge count. |
+| Fulfillment method and legacy direct status | `fulfillment/service.ts` transaction; `server/fulfillmentService.ts` changed-only autocommit update | `fulfillment.queue` on relevant saved input changes; unchanged direct status writes stage none. |
+
+`OperationalDependencyEvent.retentionChanges` carries pickup-ticket and shipped
+Order clock anchors as timestamps, or `null` when a reversal/repack clears an
+anchor. Nested scopes keep the latest anchor per entity. The future scheduler
+must combine these with the existing organization retention setting, including
+restart recovery. B2 does not schedule a timer or remove the 120-second poll.
+
+Static writer review found `server/fulfillmentService.ts` packing-slip HTML
+updates and `productionJobs.routes.ts` printer, media, reprint and note writes;
+none change an all-status badge count. Station configuration in
+`productionMapService.ts` affects future routing, while the current station
+badge query in `productionStationPopulation.ts` uses saved job/run assignments
+and does not read station active flags. No station-configuration count event is
+needed for existing work. `GET /api/orders/:id` billing recomputation remains
+outside this milestone. Integration tests against an isolated PostgreSQL
+transaction fixture remain pending; selector and contract tests do not prove
+remote transaction behavior.
 
 ## B1 implementation status
 

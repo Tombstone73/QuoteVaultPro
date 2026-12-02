@@ -15,7 +15,7 @@ describe("prepress production run creation contract", () => {
 
   test("prepress creation routes selected line items and creates run membership transactionally", () => {
     expect(service).toContain("export async function createPrepressProductionRun");
-    expect(service).toContain("return db.transaction(async (tx)");
+    expect(service).toContain("return withOperationalEventScope(() => db.transaction(async (tx)");
     expect(service).toContain("transitionLineItemWorkflowState(tx");
     expect(service).toContain("toState: \"ready_for_production\"");
     expect(service).toContain("createProductionRunInTransaction(tx");

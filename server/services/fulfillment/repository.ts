@@ -1,3 +1,4 @@
+import { withOperationalEventScope } from '../operationalDependencyEvents';
 import { createHash } from 'node:crypto';
 import { shipmentDateValue } from '@shared/fulfillmentVerification';
 import type { ShipmentShippingContext } from '@shared/shippingDocuments';
@@ -66,10 +67,16 @@ import { ACTIVE_PRODUCTION_RUN_STATUSES } from '@shared/productionRunLifecycle';
 import { operationalCompletionOrderPatch } from '@shared/orderOperationalStatus';
 import { synchronizeCompletedProductionBulletInTransaction } from '../productionBulletReconciliationService';
 import { configuredStockMaterial, moveFulfillmentStock, readStockAvailability, stockAllocationFits, type StockAvailability } from './stockAvailability';
+import { hasOperationalEventScope, recordOperationalDependency, type OperationalRetentionChange } from '../operationalDependencyEvents';
 
 const SHIP_READY_OVERDUE_HOURS = 48;
 const DEFAULT_PICKUP_RETENTION_DAYS_AFTER_PICKED_UP = 7;
 const PRINT_CONTEXT_EXCLUDED_STATIONS = new Set(['fulfillment', 'prepress', 'design']);
+
+export function stageFulfillmentQueue(orgId: string, orderId: string, retentionChange?: OperationalRetentionChange): void {
+  if (hasOperationalEventScope()) recordOperationalDependency({ organizationId: orgId,
+    dependencies: ['fulfillment.queue'], entityId: orderId, origin: 'staff', retentionChange });
+}
 
 type FulfillmentArtworkDto = FulfillmentDetailDto['lineItems'][number]['artwork'][number];
 
@@ -813,7 +820,7 @@ export class ShipmentRepo {
   }
 
   async markShipped(orgId: string, shipmentId: string, actorUserId?: string | null, options: { clientRequestId?: string; requireProductionComplete?: boolean; expectedUpdatedAt?: string } = {}) {
-    const ship = () => this.dbInstance.transaction(async (tx) => {
+    const ship = () => withOperationalEventScope(() => this.dbInstance.transaction(async (tx) => {
       await tx.execute(sql`
         SELECT ${shipments.id}
         FROM ${shipments}
@@ -1010,10 +1017,12 @@ export class ShipmentRepo {
       for (const orderId of affectedOrderIds) {
         await this.syncShipOrderFulfillmentStatus(tx, orgId, orderId);
         await new FulfillmentDashboardRepo(tx as any).reconcileOperationalCompletion(orgId, orderId, tx as any, actorUserId);
+        stageFulfillmentQueue(orgId, orderId, { kind: 'shipped', entityId: orderId,
+          effectiveAt: updated.shippedAt ? new Date(updated.shippedAt).toISOString() : null });
       }
 
       return { ok: true as const, shipment: updated, repackSourceId: shipment.repackSourceId };
-    });
+    }), { origin: 'staff' });
     // PostgreSQL rolls back a deadlock victim's entire transaction. Retry only
     // that confirmed failure, never validation or an ambiguous commit error.
     for (let attempt = 1; ; attempt += 1) {
@@ -1074,7 +1083,7 @@ export class ShipmentRepo {
    * quantities in a new canonical draft in the same database transaction. */
   async reopenShipmentForShipping(orgId: string, shipmentId: string, actorUserId: string, reason: string,
     verification: Awaited<ReturnType<typeof verifyRepackCarrier>>) {
-    return this.dbInstance.transaction(async tx => {
+    return withOperationalEventScope(() => this.dbInstance.transaction(async tx => {
       const runner = tx as unknown as DbExecutor;
       const [source] = await tx.select().from(shipments).where(and(eq(shipments.organizationId, orgId), eq(shipments.id, shipmentId))).for('update');
       if (!source) throw new FulfillmentHttpError(404, 'Shipment not found.', 'NOT_FOUND');
@@ -1171,9 +1180,10 @@ export class ShipmentRepo {
         await tx.insert(fulfillmentEvents).values({ organizationId: orgId, actorUserId, entityType: 'ORDER', entityId: order.id,
           eventType: 'FULFILLMENT_TERMINAL_REOPENED', payloadJson: { reason, sourceId: shipmentId, replacementShipmentId: replacement.id,
             remainingQuantity: projection.remainingQuantity, financialClosurePreserved: order.state === 'closed' } });
+        stageFulfillmentQueue(orgId, order.id, { kind: 'shipped', entityId: order.id, effectiveAt: null });
       }
       return { replacementShipmentId: replacement.id, replayed: false };
-    });
+    }), { origin: 'staff' });
   }
 
   /**
@@ -1189,7 +1199,7 @@ export class ShipmentRepo {
     actorUserId?: string | null;
     clientRequestId?: string | null;
   }) {
-    return this.dbInstance.transaction(async (tx) => {
+    return withOperationalEventScope(() => this.dbInstance.transaction(async (tx) => {
       const requestId = cleanText(input.clientRequestId);
 
       const requested = new Map<string, number>();
@@ -1291,8 +1301,10 @@ export class ShipmentRepo {
           readinessAfterReversal: 'requires_new_confirmation', readinessBeforeReversal: readinessBeforeReversal.map(line => ({
             orderLineItemId: line.id, readyWaitingQuantity: line.projection.readyWaitingQuantity })) },
       });
+      stageFulfillmentQueue(orgId, orderId, { kind: input.sourceType === 'SHIPMENT' ? 'shipped' : 'pickup',
+        entityId: input.sourceType === 'SHIPMENT' ? orderId : pickupTicketId ?? input.sourceId, effectiveAt: null });
       return { ok: true as const, replayed: false, orderId, pickupTicketId };
-    });
+    }), { origin: 'staff' });
   }
 
   async getShipmentById(orgId: string, shipmentId: string) {
@@ -1462,7 +1474,7 @@ export class PickupRepo {
     },
     actorUserId?: string | null,
   ) {
-    return this.dbInstance.transaction(async (tx) => {
+    return withOperationalEventScope(() => this.dbInstance.transaction(async (tx) => {
       const [ticket] = await tx
         .select()
         .from(pickupTickets)
@@ -1525,7 +1537,7 @@ export class PickupRepo {
         .returning();
 
       return { ok: true as const, ticket: updated, notification };
-    });
+    }), { origin: 'staff' });
   }
 
   async updateNotificationSent(orgId: string, notificationId: string, providerMessageId?: string | null) {
@@ -1573,7 +1585,7 @@ export class PickupRepo {
     requireProductionComplete?: boolean;
     expectedReadyByLine?: Record<string, number>;
   }, actorUserId?: string | null) {
-    return this.dbInstance.transaction(async (tx) => {
+    return withOperationalEventScope(() => this.dbInstance.transaction(async (tx) => {
       const [ticket] = await tx.select().from(pickupTickets).where(and(
         eq(pickupTickets.id, ticketId), eq(pickupTickets.organizationId, orgId),
       )).limit(1);
@@ -1700,12 +1712,15 @@ export class PickupRepo {
         eventType: 'PICKUP_HANDOFF_RECORDED', payloadJson: { handoffId: handoff.id, itemCount: requested.size, terminal: allFulfilled, ...(travelerContext ? { travelerContext: { ...travelerContext, pickupHandoffId: handoff.id } } : {}) } });
       await consumePhysicalReadyQuantities(tx, orgId, requested);
       await new FulfillmentDashboardRepo(tx as any).reconcileOperationalCompletion(orgId, ticket.orderId, tx as any, actorUserId);
+      stageFulfillmentQueue(orgId, ticket.orderId, allFulfilled
+        ? { kind: 'pickup', entityId: ticket.id, effectiveAt: updatedTicket.pickedUpAt ? new Date(updatedTicket.pickedUpAt).toISOString() : null }
+        : undefined);
       return { ok: true as const, ticket: updatedTicket, handoff, terminal: allFulfilled };
-    });
+    }), { origin: 'staff' });
   }
 
   async markPickedUp(orgId: string, ticketId: string, actorUserId?: string | null) {
-    return this.dbInstance.transaction(async (tx) => {
+    return withOperationalEventScope(() => this.dbInstance.transaction(async (tx) => {
       const [ticket] = await tx
         .select()
         .from(pickupTickets)
@@ -1749,8 +1764,11 @@ export class PickupRepo {
         })
         .where(and(eq(orders.id, ticket.orderId), eq(orders.organizationId, orgId)));
 
+      stageFulfillmentQueue(orgId, ticket.orderId, { kind: 'pickup', entityId: ticket.id,
+        effectiveAt: updated?.pickedUpAt ? new Date(updated.pickedUpAt).toISOString() : null });
+
       return { ok: true as const, ticket: updated };
-    });
+    }), { origin: 'staff' });
   }
 
   async getTicketByOrder(orgId: string, orderId: string) {
@@ -2048,6 +2066,7 @@ export class FulfillmentDashboardRepo {
         payloadJson: { previousState: order.state, previousStatus: order.status, fulfillmentStatus,
           source: 'canonical_fulfillment_quantities', financialStateChanged: false },
       });
+      stageFulfillmentQueue(orgId, orderId);
     }
     await synchronizeCompletedProductionBulletInTransaction(executor, {
       organizationId: orgId, orderId, actorUserId, reason: 'Canonical fulfillment completed the Order', source: 'fulfillment_completion',
@@ -3131,6 +3150,7 @@ export class FulfillmentDashboardRepo {
         canceledAt: orders.canceledAt,
         routingTarget: orders.routingTarget,
         shippingMethod: orders.shippingMethod,
+        fulfillmentStatus: orders.fulfillmentStatus,
       })
       .from(orders)
       .where(and(eq(orders.organizationId, orgId), eq(orders.id, orderId)))
@@ -3141,7 +3161,7 @@ export class FulfillmentDashboardRepo {
       return { ok: false as const, code: 'INVALID_STATE', message: 'Order is not ready for fulfillment' };
     }
 
-    await this.dbInstance.transaction(async (tx) => {
+    await withOperationalEventScope(() => this.dbInstance.transaction(async (tx) => {
       const safeActorUserId = await resolveExistingActorUserId(tx, actorUserId);
       await tx
         .update(orders)
@@ -3156,7 +3176,7 @@ export class FulfillmentDashboardRepo {
         eventType: 'FULFILLMENT_READY',
         payloadJson: { fulfillmentStatus: 'packed' },
       });
-    });
+    }), { origin: 'staff' });
 
     return { ok: true as const };
   }
@@ -3167,7 +3187,7 @@ export class FulfillmentDashboardRepo {
       return { ok: false as const, code: 'REASON_REQUIRED', message: 'Reason is required to revert fulfillment status' };
     }
 
-    return this.dbInstance.transaction(async (tx) => {
+    return withOperationalEventScope(() => this.dbInstance.transaction(async (tx) => {
       const [order] = await tx
         .select({
           id: orders.id,
@@ -3263,7 +3283,7 @@ export class FulfillmentDashboardRepo {
       });
 
       return { ok: true as const, previousStatus: transition.previousStatus, newStatus: transition.newStatus };
-    });
+    }), { origin: 'staff' });
   }
 
   async updatePickupHistoryNote(orgId: string, orderId: string, handoffId: string, note: string, actorUserId?: string | null) {

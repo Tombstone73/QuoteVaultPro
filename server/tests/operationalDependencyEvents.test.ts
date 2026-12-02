@@ -93,4 +93,25 @@ describe('post-commit operational dependencies', () => {
     expect(events[0].origin).toBe('portal');
     unsubscribe();
   });
+
+  test('retention clock changes consolidate by ticket and survive only a committed scope', async () => {
+    const events: OperationalDependencyEvent[] = [];
+    const unsubscribe = subscribeToOperationalEvents(event => { events.push(event); });
+    await withOperationalEventScope(async () => {
+      recordOperationalDependency({ organizationId: 'tenant-a', dependencies: ['fulfillment.queue'], entityId: 'order-1', origin: 'staff',
+        retentionChange: { kind: 'pickup', entityId: 'ticket-1', effectiveAt: '2026-12-02T10:00:00.000Z' } });
+      await withOperationalEventScope(async () => {
+        recordOperationalDependency({ organizationId: 'tenant-a', dependencies: ['fulfillment.queue'], entityId: 'order-1', origin: 'staff',
+          retentionChange: { kind: 'pickup', entityId: 'ticket-1', effectiveAt: null } });
+      });
+    });
+    expect(events[0].retentionChanges).toEqual([{ kind: 'pickup', entityId: 'ticket-1', effectiveAt: null }]);
+    await expect(withOperationalEventScope(async () => {
+      recordOperationalDependency({ organizationId: 'tenant-a', dependencies: ['fulfillment.queue'], origin: 'staff',
+        retentionChange: { kind: 'shipped', entityId: 'order-2', effectiveAt: '2026-12-02T11:00:00.000Z' } });
+      throw new Error('rollback');
+    })).rejects.toThrow('rollback');
+    expect(events).toHaveLength(1);
+    unsubscribe();
+  });
 });

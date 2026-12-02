@@ -25,6 +25,7 @@ import {
 } from "@shared/operationalState";
 import { appendEvent } from "../productionHelpers";
 import { getTimerStateForJob, toSeconds } from "../routes/production.shared";
+import { stageProductionJobOperationalDependencies } from './productionOperationalDependencies';
 
 // ────────────────────────────────────────────────────────────
 // Constants
@@ -458,6 +459,10 @@ export async function transitionToStation(
   }
 
   newJob = insertedRow;
+  stageProductionJobOperationalDependencies({ organizationId: args.organizationId, jobId: activeJob.id,
+    previous: activeJob, next: { stationKey: activeJob.stationKey, status: args.previousJobOutcome ?? 'done' }, origin: 'staff' });
+  stageProductionJobOperationalDependencies({ organizationId: args.organizationId, jobId: newJob.id,
+    previous: null, next: newJob, origin: 'staff' });
 
   // 8. Emit intake event on the new job
   await appendEvent({
@@ -545,6 +550,9 @@ export async function completeActiveJob(
         eq(productionJobs.id, activeJob.id),
       ),
     );
+
+  stageProductionJobOperationalDependencies({ organizationId: args.organizationId, jobId: activeJob.id,
+    previous: activeJob, next: { stationKey: activeJob.stationKey, status: args.outcome ?? 'done' }, origin: 'staff' });
 
   return activeJob;
 }

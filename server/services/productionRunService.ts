@@ -1,3 +1,4 @@
+import { withOperationalEventScope } from './operationalDependencyEvents';
 import { markOrderReadyForFulfillmentIfProductionComplete } from "../routes/productionJobs.routes";
 import { assertPhysicalProductionProofGate } from "./proofGateService";
 import { lockWorkflowLines } from "./workflowMutationLock";
@@ -29,6 +30,8 @@ import {
   type ProductionRunSheetProgressSnapshot,
 } from "@shared/productionRunSheetProgress";
 import type { Response } from "express";
+import { recordOperationalDependency } from './operationalDependencyEvents';
+import { stageProductionJobOperationalDependencies, stageProductionRunReservation } from './productionOperationalDependencies';
 
 type MemberInput = { productionJobId: string; allocatedQuantity?: number };
 type PrepressMemberInput = { lineItemId: string; allocatedQuantity?: number };
@@ -480,7 +483,7 @@ export async function createProductionRun(input: {
   compatibilityOverrideReason?: string | null;
   productionFileStrategy?: "rip_managed" | "staff_prepared";
 }) {
-  return db.transaction(async (tx) => createProductionRunInTransaction(tx, input));
+  return withOperationalEventScope(() => db.transaction(async (tx) => createProductionRunInTransaction(tx, input)), { origin: 'staff' });
 }
 
 async function createProductionRunInTransaction(tx: any, input: {
@@ -566,6 +569,8 @@ async function createProductionRunInTransaction(tx: any, input: {
     description: "Combined production run created",
     newValues: { orderId: runOrderId, orderIds, stationKey: input.stationKey, productionFileStrategy: input.productionFileStrategy ?? "staff_prepared", members: allocations },
   } as any);
+  stageProductionRunReservation({ organizationId: input.organizationId, runId: run.id,
+    stationKey: run.stationKey, changed: true, origin: 'staff' });
   return { run, members };
 }
 
@@ -581,7 +586,7 @@ export async function createPrepressProductionRun(input: {
   const uniqueLineItemIds = Array.from(new Set(input.members.map((member) => member.lineItemId).filter(Boolean)));
   if (uniqueLineItemIds.length !== input.members.length) throw new ProductionRunError("PRODUCTION_RUN_DUPLICATE_MEMBER", "A line item may only appear once in a run.");
 
-  return db.transaction(async (tx) => {
+  return withOperationalEventScope(() => db.transaction(async (tx) => {
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`production-run:${input.organizationId}:${uniqueLineItemIds.slice().sort().join(",")}`}))`);
 
     await lockWorkflowLines(tx, input.organizationId, uniqueLineItemIds);
@@ -692,7 +697,7 @@ export async function createPrepressProductionRun(input: {
     }
 
     return createProductionRunInTransaction(tx, { ...input, members: downstreamMembers, sheetPlanPersistence });
-  });
+  }), { origin: 'staff' });
 }
 
 export async function listProductionRuns(input: {
@@ -1082,7 +1087,7 @@ async function ensureRunFileSafety(input: {
   reason?: string | null;
   action: "replace" | "retire";
 }) {
-  return db.transaction(async (tx) => {
+  return withOperationalEventScope(() => db.transaction(async (tx) => {
     const run = await getScopedProductionRun(input, tx);
     const [file] = await tx.select().from(lineItemFiles).where(and(
       eq(lineItemFiles.id, input.fileId),
@@ -1108,7 +1113,7 @@ async function ensureRunFileSafety(input: {
       }).where(and(eq(localFileCopyJobs.organizationId, input.organizationId), eq(localFileCopyJobs.sourceFileId, file.id), eq(localFileCopyJobs.status, "pending")));
     }
     return { run, file, pendingIds };
-  });
+  }), { origin: 'staff' });
 }
 
 export async function replaceProductionRunFile(input: {
@@ -1415,6 +1420,12 @@ async function recordProductionRunOutcomeInTransaction(tx: any, input: {
     }
     const recoveryDisposition = outcome.recoveryDisposition ?? null;
     const outcomeStatus = deriveMemberOutcomeStatus({ allocatedQuantity, successfulQuantity, damagedQuantity, remainingQuantity, outcomeStatus: outcome.outcomeStatus, recoveryDisposition });
+    if (successfulQuantity !== Number(member.successfulQuantity ?? 0) || remainingQuantity !== Number(member.remainingQuantity ?? 0)) {
+      recordOperationalDependency({ organizationId: input.organizationId,
+        dependencies: ['fulfillment.queue'], entityId: line.orderId, origin: 'staff' });
+      stageProductionRunReservation({ organizationId: input.organizationId, runId: run.id,
+        stationKey: run.stationKey, changed: true, origin: 'staff' });
+    }
     const outcomeSegments = Array.isArray(outcome.segments) ? outcome.segments : [];
     await tx.update(productionRunMembers).set({
       successfulQuantity,
@@ -1458,6 +1469,8 @@ async function recordProductionRunOutcomeInTransaction(tx: any, input: {
         restoreReason: null,
         updatedAt: now,
       }).where(and(eq(productionJobs.id, member.productionJobId), eq(productionJobs.organizationId, input.organizationId)));
+      stageProductionJobOperationalDependencies({ organizationId: input.organizationId, jobId: member.productionJobId,
+        previous: memberJob, next: { stationKey: memberJob.stationKey, status: 'done' }, origin: 'staff' });
       await routeCompletedRunMember(tx, {
         organizationId: input.organizationId,
         actorUserId: input.actorUserId,
@@ -1510,6 +1523,8 @@ async function recordProductionRunOutcomeInTransaction(tx: any, input: {
     completedAt: nextStatus === "completed" || nextStatus === "completed_with_exceptions" ? now : run.completedAt,
     updatedAt: now,
   }).where(and(eq(productionRuns.id, run.id), eq(productionRuns.organizationId, input.organizationId))).returning();
+  stageProductionRunReservation({ organizationId: input.organizationId, runId: run.id,
+    stationKey: run.stationKey, changed: run.status !== nextStatus, origin: 'staff' });
   await tx.insert(auditLogs).values({
     organizationId: input.organizationId,
     userId: input.actorUserId,
@@ -1531,7 +1546,7 @@ export async function recordProductionRunOutcome(input: {
   idempotencyKey?: string | null;
   members: MemberOutcomeInput[];
 }) {
-  return db.transaction(async (tx) => recordProductionRunOutcomeInTransaction(tx, input));
+  return withOperationalEventScope(() => db.transaction(async (tx) => recordProductionRunOutcomeInTransaction(tx, input)), { origin: 'staff' });
 }
 
 export async function recordProductionRunSheetProgress(input: {
@@ -1541,7 +1556,7 @@ export async function recordProductionRunSheetProgress(input: {
   idempotencyKey?: string | null;
   sheetProgressSnapshot: ProductionRunSheetProgressSnapshot;
 }) {
-  return db.transaction(async (tx) => {
+  return withOperationalEventScope(() => db.transaction(async (tx) => {
     const [run] = await tx.select().from(productionRuns).where(and(eq(productionRuns.id, input.runId), eq(productionRuns.organizationId, input.organizationId))).for("update").limit(1);
     if (!run) throw new ProductionRunError("PRODUCTION_RUN_NOT_FOUND", "Production run was not found.", 404);
     if (run.status === "draft") throw new ProductionRunError("PRODUCTION_RUN_NOT_STARTED", "Release and start the production run before recording sheet progress.", 409);
@@ -1613,7 +1628,7 @@ export async function recordProductionRunSheetProgress(input: {
         };
       }),
     });
-  });
+  }), { origin: 'staff' });
 }
 
 /**
@@ -1629,7 +1644,7 @@ export async function reopenCompletedProductionRun(input: {
 }) {
   const reason = input.reason.trim();
   if (!reason) throw new ProductionRunError("PRODUCTION_RUN_REOPEN_REASON_REQUIRED", "A recovery reason is required to reopen a completed production run.", 400);
-  return db.transaction(async (tx) => {
+  return withOperationalEventScope(() => db.transaction(async (tx) => {
     const [run] = await tx.select().from(productionRuns).where(and(
       eq(productionRuns.id, input.runId),
       eq(productionRuns.organizationId, input.organizationId),
@@ -1764,8 +1779,12 @@ export async function reopenCompletedProductionRun(input: {
       oldValues: { status: run.status, completedAt: run.completedAt },
       newValues: { status: canonicalReopenState.status, startedAt: canonicalReopenState.startedAt, reason, legacyRecovery, canceledFulfillmentJobIds: Array.from(fulfillmentIdsToCancel), restoredMemberJobIds: memberJobIds },
     } as any);
+    stageProductionRunReservation({ organizationId: input.organizationId, runId: run.id,
+      stationKey: run.stationKey, changed: true, origin: 'staff' });
+    recordOperationalDependency({ organizationId: input.organizationId,
+      dependencies: ['fulfillment.queue'], entityId: run.id, origin: 'staff' });
     return { ...updatedRun, legacyRecovery, restoredMemberJobIds: memberJobIds, canceledFulfillmentJobIds: Array.from(fulfillmentIdsToCancel), duplicateSessionCheck: "no_active_member_owner_before_restore" };
-  });
+  }), { origin: 'staff' });
 }
 
 /** Repair only the selected completed run.  This is deliberately not a tenant
@@ -1776,7 +1795,7 @@ export async function repairCompletedProductionRunFulfillmentHandoff(input: {
   actorUserId: string;
   runId: string;
 }) {
-  return db.transaction(async (tx) => {
+  return withOperationalEventScope(() => db.transaction(async (tx) => {
     const [run] = await tx.select().from(productionRuns).where(and(
       eq(productionRuns.organizationId, input.organizationId),
       eq(productionRuns.id, input.runId),
@@ -1819,8 +1838,10 @@ export async function repairCompletedProductionRunFulfillmentHandoff(input: {
       description: "Completed production run fulfillment handoff repaired",
       newValues: { repairedLineIds, skippedLineIds },
     } as any);
+    if (repairedLineIds.length) recordOperationalDependency({ organizationId: input.organizationId,
+      dependencies: ['fulfillment.queue'], entityId: run.id, origin: 'staff' });
     return { runId: run.id, repairedLineIds, skippedLineIds };
-  });
+  }), { origin: 'staff' });
 }
 
 type CanceledRunReconciliation = {
@@ -2094,7 +2115,7 @@ async function restoreCanceledPrepressRunMembersInTransaction(tx: any, input: {
 
 /** Narrow, idempotent repair path for legacy runs canceled before cancellation recovery existed. */
 export async function reconcileCanceledProductionRun(input: { organizationId: string; runId: string; actorUserId: string }) {
-  return db.transaction(async (tx) => {
+  return withOperationalEventScope(() => db.transaction(async (tx) => {
     const [run] = await tx.select().from(productionRuns).where(and(
       eq(productionRuns.id, input.runId),
       eq(productionRuns.organizationId, input.organizationId),
@@ -2102,7 +2123,7 @@ export async function reconcileCanceledProductionRun(input: { organizationId: st
     if (!run) throw new ProductionRunError("PRODUCTION_RUN_NOT_FOUND", "Production run was not found.", 404);
     const reconciliation = await restoreCanceledPrepressRunMembersInTransaction(tx, { ...input, run });
     return { ...run, ...reconciliation };
-  });
+  }), { origin: 'staff' });
 }
 
 async function returnProductionRunMembersToPrepressInTransaction(tx: any, input: {
@@ -2193,11 +2214,11 @@ async function returnProductionRunMembersToPrepressInTransaction(tx: any, input:
 export async function returnProductionRunMembersToPrepress(input: { organizationId: string; runId: string; actorUserId: string; memberIds: string[]; reason: string }) {
   const reason = input.reason.trim();
   if (!reason) throw new ProductionRunError("PRODUCTION_RUN_RETURN_REASON_REQUIRED", "Choose or enter a reason before returning members to Prepress.", 400);
-  return db.transaction(async (tx) => {
+  return withOperationalEventScope(() => db.transaction(async (tx) => {
     const [run] = await tx.select().from(productionRuns).where(and(eq(productionRuns.organizationId, input.organizationId), eq(productionRuns.id, input.runId))).limit(1);
     if (!run) throw new ProductionRunError("PRODUCTION_RUN_NOT_FOUND", "Production run was not found.", 404);
     return returnProductionRunMembersToPrepressInTransaction(tx, { ...input, run, reason });
-  });
+  }), { origin: 'staff' });
 }
 
 /** Return an entirely unproduced combined run to Prepress without deleting its
@@ -2212,7 +2233,7 @@ export async function returnProductionRunToPrepress(input: {
 }) {
   const reason = input.reason.trim();
   if (!reason) throw new ProductionRunError("PRODUCTION_RUN_RETURN_REASON_REQUIRED", "Choose or enter a reason before returning the run to Prepress.", 400);
-  return db.transaction(async (tx) => {
+  return withOperationalEventScope(() => db.transaction(async (tx) => {
     const [run] = await tx.select().from(productionRuns).where(and(
       eq(productionRuns.organizationId, input.organizationId), eq(productionRuns.id, input.runId),
     )).limit(1);
@@ -2328,8 +2349,10 @@ export async function returnProductionRunToPrepress(input: {
       eq(productionRuns.organizationId, input.organizationId), eq(productionRuns.id, run.id),
     )).returning();
     await tx.insert(auditLogs).values({ organizationId: input.organizationId, userId: input.actorUserId, actionType: "UPDATE", entityType: "production_run", entityId: run.id, entityName: `PR-${String(run.runNumber).padStart(4, "0")}`, description: repairingCanceledRun ? "Canceled production run return to Prepress completed" : "Entire unproduced production run returned to Prepress", oldValues: { status: run.status, startedAt: run.startedAt }, newValues: { status: updated.status, reason, restoredMemberJobIds, finalOwners, preservedProductionDestination: run.stationKey } } as any);
+    stageProductionRunReservation({ organizationId: input.organizationId, runId: run.id,
+      stationKey: run.stationKey, changed: restoredMemberJobIds.length > 0, origin: 'staff' });
     return { runId: run.id, alreadyReturned: repairingCanceledRun && restoredMemberJobIds.length === 0, restoredMemberJobIds, skippedMemberJobIds: [], finalOwners, preservedProductionDestination: run.stationKey, duplicateActivePrepressSessions: false, finalRunState: updated.status, canceledAt: updated.canceledAt };
-  });
+  }), { origin: 'staff' });
 }
 
 export async function completeCanceledProductionRunReturnToPrepress(input: { organizationId: string; runId: string; actorUserId: string; reason: string }) {
@@ -2337,7 +2360,7 @@ export async function completeCanceledProductionRunReturnToPrepress(input: { org
 }
 
 export async function transitionProductionRun(input: { organizationId: string; runId: string; actorUserId: string; action: "release" | "start" | "pause" | "complete" | "cancel"; reason?: string | null }) {
-  return db.transaction(async (tx) => {
+  return withOperationalEventScope(() => db.transaction(async (tx) => {
     const [run] = await tx.select().from(productionRuns).where(and(eq(productionRuns.id, input.runId), eq(productionRuns.organizationId, input.organizationId))).for("update").limit(1);
     if (!run) throw new ProductionRunError("PRODUCTION_RUN_NOT_FOUND", "Production run was not found.", 404);
     if (input.action === "cancel" && run.status === "canceled") {
@@ -2441,6 +2464,10 @@ export async function transitionProductionRun(input: { organizationId: string; r
       oldValues: { status: run.status },
       newValues: { status: updated.status, reason: input.reason ?? null, ...(reconciliation ?? {}) },
     } as any);
+    stageProductionRunReservation({ organizationId: input.organizationId, runId: run.id,
+      stationKey: run.stationKey,
+      changed: ACTIVE_PRODUCTION_RUN_STATUSES.includes(run.status as any) !== ACTIVE_PRODUCTION_RUN_STATUSES.includes(updated.status as any),
+      origin: 'staff' });
     return reconciliation ? { ...updated, ...reconciliation } : updated;
-  });
+  }), { origin: 'staff' });
 }

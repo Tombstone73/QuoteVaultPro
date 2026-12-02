@@ -114,6 +114,7 @@ import {
 import { getLineItemDesignBriefDetail, upsertLineItemDesignBrief } from "../services/lineItemDesignBriefService";
 import { addLineItemNote, addOrderInternalNote, deleteOrderInternalNote, listLineItemNotes, listOrderInternalNotes } from "../services/structuredOrderNotesService";
 import { findActiveJobForLineItem } from "../services/productionOwnership";
+import { stageProductionJobOperationalDependencies } from '../services/productionOperationalDependencies';
 import { listProductionExecutionConflicts } from "../services/productionBypassConflictService";
 import { reconcileProductionBypassConflict } from "../services/productionBypassReconciliationService";
 import { autoSyncCanonicalProofForLineItem, reconcileLineItemProofGateRelease } from "../services/proofingService";
@@ -450,6 +451,8 @@ export async function bypassOrderProductionPrerequisites(tx: any, args: {
                 updatedAt: now,
             })
             .where(and(eq(productionJobs.organizationId, args.organizationId), eq(productionJobs.id, activeJob.id)));
+        stageProductionJobOperationalDependencies({ organizationId: args.organizationId, jobId: activeJob.id,
+            previous: activeJob, next: { stationKey: activeJob.stationKey, status: 'void' }, origin: 'staff' });
 
         await appendEvent({
             tx,

@@ -12,6 +12,7 @@ import { transitionLineItemWorkflowState } from "./lineItemWorkflowService";
 import { isUnprintedCoroplastOrderSnapshot } from "@shared/blankCoroplast";
 import { getOrderCreditHold, isPhysicalProductionDestination } from "./orderCreditHoldService";
 import { lockWorkflowLines } from "./workflowMutationLock";
+import { withOperationalEventScope } from './operationalDependencyEvents';
 
 export type SchedulingCandidateLineItem = {
   lineItemId: string;
@@ -270,7 +271,7 @@ async function executeReviewedProductionIntakeCore(args: ExecuteReviewedProducti
 async function runReviewedIntakeTransaction<T>(callback: Parameters<typeof db.transaction<T>>[0]): Promise<T> {
   for (let attempt = 0; ; attempt++) {
     try {
-      return await db.transaction(callback, { isolationLevel: "serializable" });
+      return await withOperationalEventScope(() => db.transaction(callback, { isolationLevel: "serializable" }), { origin: 'staff' });
     } catch (error: any) {
       // PostgreSQL aborted the ENTIRE line transaction, including its receipt.
       // A fresh tx can honestly reread a concurrent receipt or reject a stale
@@ -699,7 +700,7 @@ export async function scheduleOrderLineItemsForProduction(args: {
       // Design remains the first gate. Otherwise a required proof is itself the
       // first production stage, rather than a reason to reject production intake.
       if (candidate.proofFirst) {
-        const scheduledItem = await txRunner.transaction(async (tx) => {
+        const scheduledItem = await withOperationalEventScope(() => txRunner.transaction(async (tx) => {
           if (await completedWhileScheduling(tx, item.lineItemId)) return null;
           step = "route_line_item_to_proofing";
           const transition = await transitionWorkflow(tx, {
@@ -735,7 +736,7 @@ export async function scheduleOrderLineItemsForProduction(args: {
             reused: transition.ownershipAction !== "created",
             idempotencyReason: transition.ownershipAction === "none" ? "Existing proofing owner reused" : undefined,
           };
-        });
+        }), { origin: 'staff' });
 
         if (!scheduledItem) {
           skippedCompletedCount++;
@@ -789,7 +790,7 @@ export async function scheduleOrderLineItemsForProduction(args: {
         }
       }
 
-      const scheduledItem = await txRunner.transaction(async (tx) => {
+      const scheduledItem = await withOperationalEventScope(() => txRunner.transaction(async (tx) => {
         if (await completedWhileScheduling(tx, item.lineItemId)) return null;
         step = "route_line_item_to_production";
         const routingResult = await routeToProduction({
@@ -844,7 +845,7 @@ export async function scheduleOrderLineItemsForProduction(args: {
           reused: routingResult.outcome === "existing",
           idempotencyReason: routingResult.reason,
         };
-      });
+      }), { origin: 'staff' });
 
       if (!scheduledItem) {
         skippedCompletedCount++;
