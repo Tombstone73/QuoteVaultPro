@@ -84,6 +84,49 @@ outside this milestone. Integration tests against an isolated PostgreSQL
 transaction fixture remain pending; selector and contract tests do not prove
 remote transaction behavior.
 
+## B2.4 Invoice, approvals and inbound producer inventory
+
+The invoice selectors deliberately distinguish proven status membership from
+changed eligibility inputs. `invoices.unpaid` compares membership in the
+existing active status set. `invoices.pendingSend` depends on status,
+`isHistorical`, original-send email logs, `lastSentAt`, and `updatedAt` for
+active invoices. Thus an internal note, accounting approval, customer release,
+or QuickBooks metadata write that advances `updatedAt` can affect the current
+pending-send predicate even though it is not a workflow edit. A draft note
+does not stage a count: drafts remain pending regardless of `updatedAt`.
+`invoices.ready` depends on invoice status/history, Order linkage, original
+send evidence, Order state, fulfillment status, and displayed status pill.
+No mutation runs a count query for event selection.
+
+| Dependency / persisted input | Mutating owner and transaction boundary | Entry points and event coverage | Verification / remaining path |
+| --- | --- | --- | --- |
+| `invoices.unpaid`, `invoices.pendingSend`, `invoices.ready`: create and Order-backed sync | `invoicesService` low-level creator/synchronizer; outer canonical Invoice, billing automation, UPS or Order transaction owns commit | Staff, assistant, fulfillment automation, UPS; before/after invoice row staged inside owner scope | Selector tests and focused Invoice contracts. Borrowed executor without an owner scope cannot publish; callers must supply scope. |
+| Invoice status, send checkpoint, email history | `invoicesService` manual/bulk send and log autocommits; `invoiceSendLifecycleAutomation` own transaction; `mvpInvoicing.routes.ts` patch transaction | Staff and email worker. Original send success stages ready and pending-send candidates; failed send stages pending-send only; reminders stage neither. Identical PATCH skips its write. | Producer selector/rollback tests. Email log and later lifecycle are independent commits and may yield separate events. |
+| Payment rollup and financial status | `invoicesService` manual/void/refresh, `stripePaymentReconciliationService`, EPS provider, grouped customer payment, customer-credit application and reversal transactions | Staff, portal, integration; unpaid membership and pending-send timestamp selected from saved rows. Unchanged refresh rollup avoids a write/event. | Focused payment and Invoice service regressions; isolated PostgreSQL fixture not available in this worktree. |
+| Invoice cancellation, approval, release and customer owner | `orderCancellationService`, `invoiceAccountingApproval.service`, `invoiceCustomerRelease.service`, `canonicalOrderOperations`, `orderCustomerTransfer`, `customerCanonicalIdentityService`, `billingOwnershipReview.service` owning transactions | Staff and automation; status transition selects all affected keys; `updatedAt`-only actions select pending-send on potentially counted invoices | Approval and cancellation regressions; database-backed event assertion pending. |
+| QuickBooks import, pull and sync metadata | `quickbooksService`, `quickbooksSyncQueueWorker`, `mvpInvoicing.routes.ts` independent per-write commits | Integration, scheduled worker, staff queue/retry; imported status/history uses before/after; confirmed metadata writes stage pending-send only for potentially counted invoices. Idle dequeues and stale conditional updates stage none. | Static path audit and scoped TypeScript. See remaining direct writers below. |
+| `invoices.ready`: displayed Order job status | `orderStatusPillService` assignment and catalog rename transaction; Order lifecycle, fulfillment service and direct status autocommits | Staff, automation, payment follow-up; actual complete-bucket crossing or changed terminal fulfillment input stages ready only | Selector tests. Some Order/job status sources still need a cross-domain integration fixture. |
+| `quotes.approvals`: `quotes.status = pending_approval` | `QuotesRepository` header create/status update/delete own transaction or caller executor; `portal.service.ts` independent status autocommit | Staff status transition and customer portal approval/decline; pending membership comparison only. Workflow audit metadata does not stage approval. | Selector and portal source review; actual portal/database transaction assertion pending. |
+| `inbound.queue`: `received`, `processing`, `needs_review` | `InboundOrdersRepository` staff/worker transactions and `InboundEmailIngestionService` candidate insert transactions | Manual/email intake, review, evidence reopen, combine, conversion, linked Quote, retry. Membership crossing only; worker progress within the same bucket and duplicate intake stage none. `InboundArchiveResolutionService` updates metadata only. | Selector/rollback and inbound accountability tests. Modeled transactions do not prove PostgreSQL commit behavior. |
+
+`server/services/operationalSummary.ts` also returns financial aggregates used by
+other consumers. They retain their existing retrieval and invalidation paths;
+the keys above describe operational sidebar counts only. `GET /api/orders/:id`
+still performs its existing billing-status recomputation. If that write changes
+an invoice-linked count input, a future owner-level event is required; a read
+request must not be treated as a generic mutation event.
+
+### Remaining direct writers and release gate
+
+Static direct-write search still finds exceptional reset and legacy repair
+flows outside the covered owners, notably invoice deletion during
+`server/services/orgResetService.ts`. An organization reset can change invoice
+counts but is not an ordinary workflow mutation and requires a dedicated
+reset/recovery event contract. These gaps mean producer coverage is **not yet
+a B3 poll-removal gate**. The 120-second sidebar poll remains necessary. A separate
+isolated PostgreSQL fixture is needed to prove nested commit/rollback behavior
+for the cross-domain paths; publisher mock tests only prove in-process staging.
+
 ## B1 implementation status
 
 `server/services/operationalDependencyEvents.ts` now defines a typed, small

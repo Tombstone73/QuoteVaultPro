@@ -252,7 +252,7 @@ export async function updateStatusPill(
   }
   const safeData = buildStatusPillUpdateData(data);
 
-  return db.transaction(async (tx) => {
+  return withOperationalEventScope(() => db.transaction(async (tx) => {
     if (data.isDefault === true) {
       await tx
         .update(orderStatusPills)
@@ -274,13 +274,17 @@ export async function updateStatusPill(
 
     if (!updated) throw new Error('Status pill not found');
     if (data.name && data.name !== existing.name) {
-      await tx
+      const affectedOrders = await tx
         .update(orders)
         .set({ statusPillValue: data.name, updatedAt: sql`now()` })
-        .where(and(eq(orders.organizationId, organizationId), eq(orders.statusPillId, pillId)));
+        .where(and(eq(orders.organizationId, organizationId), eq(orders.statusPillId, pillId)))
+        .returning({ id: orders.id });
+      if (affectedOrders.length && ['complete', 'fulfillment complete'].includes(existing.name.toLowerCase()) !==
+          ['complete', 'fulfillment complete'].includes(data.name.toLowerCase()))
+        recordOperationalDependency({ organizationId, dependencies: ['invoices.ready'], origin: 'staff' });
     }
     return updated;
-  });
+  }), { origin: 'staff' });
 }
 
 /**
@@ -498,6 +502,15 @@ export async function assignOrderStatusPill(args: {
     await scheduleOrderStatusNotifications(tx, organizationId, orderId, event.id);
     if (openCountChanged) recordOperationalDependency({ organizationId, dependencies: ['orders.open'], entityId: orderId,
       origin: source === 'user' ? 'staff' : source === 'automation' ? 'worker' : 'system', correlationId: event.id });
+    const readyPill = (value: string | null) => {
+      if (['canceled', 'closed', 'production_complete'].includes(String(currentState)) ||
+          ['shipped', 'delivered'].includes(String(order.fulfillmentStatus ?? '').toLowerCase())) return false;
+      return ['complete', 'fulfillment complete'].includes(String(value ?? order.status ?? currentState).toLowerCase());
+    };
+    if (readyPill(previousPillValue) !== readyPill(nextPillValue)) recordOperationalDependency({
+      organizationId, dependencies: ['invoices.ready'], entityId: orderId,
+      origin: source === 'user' ? 'staff' : source === 'automation' ? 'worker' : 'system', correlationId: event.id,
+    });
     return { ...context, eventId: event.id, blocked: false };
   }));
 

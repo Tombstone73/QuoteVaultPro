@@ -30,6 +30,8 @@ import { canonicalInvoiceCustomerId, getCanonicalInvoiceCustomerContext } from '
 import { deriveInvoiceCustomerSendStatus, type InvoiceCustomerSendStatus } from '../shared/invoiceCustomerSendStatus';
 import { hasAppliedInvoicePayment } from './lib/invoicePaymentEvidence';
 import { orderDiscountInvoiceBlocker } from './services/orders/orderDiscountInvoicePolicy';
+import { withOperationalEventScope } from './services/operationalDependencyEvents';
+import { stageInvoiceEmailLog, stageInvoiceTransition } from './services/invoiceOperationalDependencies';
 
 // Map payment terms to days offset
 const TERM_OFFSETS: Record<string, number> = {
@@ -56,7 +58,11 @@ export const deriveInvoiceSendStatus = deriveInvoiceCustomerSendStatus;
 export const deriveInvoiceEmailStatus = deriveInvoiceSendStatus;
 
 export async function createInvoiceEmailLog(input: InsertInvoiceEmailLog): Promise<void> {
-  await db.insert(invoiceEmailLogs).values(input as any);
+  await withOperationalEventScope(async () => {
+    await db.insert(invoiceEmailLogs).values(input as any);
+    stageInvoiceEmailLog({ organizationId: input.organizationId, invoiceId: input.invoiceId,
+      type: String(input.type), status: String(input.status), origin: 'system' });
+  }, { origin: 'system' });
 }
 
 export async function getInvoiceEmailStatus(invoiceId: string): Promise<{
@@ -1205,6 +1211,7 @@ export async function createInvoiceFromOrderInTransaction(
     } as any; // cast due to extended schema types differences
 
     const [invoice] = await tx.insert(invoices).values(invoiceInsert as any).returning();
+    stageInvoiceTransition({ organizationId, invoiceId: invoice.id, previous: null, next: invoice, origin: 'staff' });
 
     // The Order is the commercial authority and its linked Invoice is live
     // immediately.  This is an availability marker, not a payment or
@@ -1477,6 +1484,7 @@ export async function synchronizeOrderBackedInvoiceFromOrderInTransaction(
     ...(hasQuickBooksLink ? { qbSyncStatus: "needs_resync", qbLastError: null, modifiedAfterBilling: true } : {}),
     updatedAt: new Date(),
   } as any).where(and(eq(invoices.id, invoice.id), eq(invoices.organizationId, input.organizationId))).returning();
+  stageInvoiceTransition({ organizationId: input.organizationId, invoiceId: invoice.id, previous: invoice, next: updated, origin: 'system' });
   await tx.insert(auditLogs).values({
     organizationId: input.organizationId,
     userId: input.actorUserId ?? null,
@@ -1495,7 +1503,7 @@ export async function synchronizeOrderBackedInvoiceFromOrderInTransaction(
 }
 
 export async function synchronizeOrderBackedInvoiceFromOrder(input: { organizationId: string; orderId: string; actorUserId?: string | null }) {
-  return db.transaction((tx) => synchronizeOrderBackedInvoiceFromOrderInTransaction(tx, input));
+  return withOperationalEventScope(() => db.transaction((tx) => synchronizeOrderBackedInvoiceFromOrderInTransaction(tx, input)), { origin: 'system' });
 }
 
 async function createInvoiceFromOrderImpl(
@@ -1504,9 +1512,9 @@ async function createInvoiceFromOrderImpl(
   userId: string,
   opts: { terms: string; customDueDate?: Date | null }
 ) {
-  return db.transaction(async (tx) => {
+  return withOperationalEventScope(() => db.transaction(async (tx) => {
     return createInvoiceFromOrderInTransaction(tx, organizationId, orderId, userId, opts);
-  }).catch((error) => {
+  }), { origin: 'staff' }).catch((error) => {
     if (isDocumentNumberUniqueViolation(error)) throw toDocumentNumberConflictError(error);
     throw error;
   });
@@ -1612,13 +1620,14 @@ async function markInvoiceSentCanonicalInTransaction(tx: any, input: CanonicalIn
   const nextStatus = ["void", "paid", "partially_paid", "credit"].includes(status) ? status : "sent";
   const invoiceVersion = Number((invoice as any).invoiceVersion || 1);
   const [updated] = await tx.update(invoices).set({ status: nextStatus as any, lastSentAt: now, lastSentVersion: invoiceVersion, lastSentVia: via, updatedAt: now } as any).where(and(eq(invoices.id, invoice.id), eq(invoices.organizationId, input.organizationId))).returning();
+  stageInvoiceTransition({ organizationId: input.organizationId, invoiceId: invoice.id, previous: invoice, next: updated, origin: 'staff' });
   await tx.insert(auditLogs).values({ organizationId: input.organizationId, userId: input.userId, actionType: "invoice_marked_sent", entityType: "invoice", entityId: invoice.id, entityName: String(invoice.invoiceNumber), description: "Marked invoice as sent through the canonical Invoice operation.", newValues: { via, invoiceVersion, source: input.bulk ? "bulk" : "single" } as any } as any);
   return updated;
 }
 
 /** Canonical status-only send marker; never changes payment or financial state. */
 export async function markInvoiceSentCanonical(input: CanonicalInvoiceSendMarkerInput) {
-  return db.transaction((tx) => markInvoiceSentCanonicalInTransaction(tx, input));
+  return withOperationalEventScope(() => db.transaction((tx) => markInvoiceSentCanonicalInTransaction(tx, input)), { origin: 'staff' });
 }
 
 /**
@@ -1635,7 +1644,7 @@ export async function markInvoicesSentCanonical(input: {
   const invoiceIds = Array.from(new Set(input.invoiceIds.map((id) => String(id || "").trim()).filter(Boolean))).sort();
   if (!invoiceIds.length) throw Object.assign(new Error("Select at least one invoice to mark as sent."), { code: "INVOICE_SELECTION_REQUIRED" });
 
-  return db.transaction(async (tx) => {
+  return withOperationalEventScope(() => db.transaction(async (tx) => {
     const skipped: MarkInvoicesSentCanonicalResult["skipped"] = [];
     let marked = 0;
     for (const invoiceId of invoiceIds) {
@@ -1651,12 +1660,12 @@ export async function markInvoicesSentCanonical(input: {
       }
     }
     return { selected: invoiceIds.length, marked, skipped };
-  });
+  }), { origin: 'staff' });
 }
 
 /** Appends an internal-only billing note without touching workflow or payment state. */
 export async function appendInvoiceInternalNoteCanonical(input: { organizationId: string; invoiceId: string; userId: string; note: string }) {
-  return db.transaction(async (tx) => {
+  return withOperationalEventScope(() => db.transaction(async (tx) => {
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`invoice:${input.organizationId}:${input.invoiceId}`}))`);
     const [invoice] = await tx.select().from(invoices).where(and(eq(invoices.id, input.invoiceId), eq(invoices.organizationId, input.organizationId))).limit(1);
     if (!invoice) throw Object.assign(new Error("Invoice not found"), { code: "INVOICE_NOT_FOUND" });
@@ -1666,9 +1675,10 @@ export async function appendInvoiceInternalNoteCanonical(input: { organizationId
     const previous = String(invoice.notesInternal || "").trim();
     const notesInternal = previous ? `${previous}\n${note}` : note;
     const [updated] = await tx.update(invoices).set({ notesInternal, updatedAt: new Date() } as any).where(and(eq(invoices.id, invoice.id), eq(invoices.organizationId, input.organizationId))).returning();
+    stageInvoiceTransition({ organizationId: input.organizationId, invoiceId: invoice.id, previous: invoice, next: updated, origin: 'staff' });
     await tx.insert(auditLogs).values({ organizationId: input.organizationId, userId: input.userId, actionType: "invoice_internal_note_added", entityType: "invoice", entityId: invoice.id, entityName: String(invoice.invoiceNumber), description: "Added an internal invoice note through the canonical Invoice operation.", newValues: { noteLength: note.length } as any } as any);
     return { previousNotesInternal: invoice.notesInternal ?? null, updated };
-  });
+  }), { origin: 'staff' });
 }
 
 export async function getInvoiceWithRelations(id: string) {
@@ -1714,7 +1724,7 @@ export async function getInvoiceWithRelations(id: string) {
 }
 
 export async function applyPayment(invoiceId: string, userId: string, data: { amount: number; method: string; notes?: string }) {
-  const result = await db.transaction(async (tx) => {
+  const result = await withOperationalEventScope(() => db.transaction(async (tx) => {
     const rel = await getInvoiceWithRelations(invoiceId);
     if (!rel) throw new Error('Invoice not found');
     const { invoice } = rel;
@@ -1755,12 +1765,13 @@ export async function applyPayment(invoiceId: string, userId: string, data: { am
     const balanceDue = centsToDecimalString(nextFinancialState.amountDueCents);
     const newStatus = nextFinancialState.status as any;
 
-    await tx.update(invoices).set({
+    const [updated] = await tx.update(invoices).set({
       amountPaid,
       balanceDue,
       status: newStatus,
       updatedAt: new Date(),
-    }).where(eq(invoices.id, invoiceId));
+    }).where(eq(invoices.id, invoiceId)).returning();
+    stageInvoiceTransition({ organizationId: String((invoice as any).organizationId), invoiceId, previous: invoice, next: updated, origin: 'staff' });
 
     return {
       payment,
@@ -1768,7 +1779,7 @@ export async function applyPayment(invoiceId: string, userId: string, data: { am
       orderId: (invoice as any).orderId ? String((invoice as any).orderId) : null,
       becamePaid: String(newStatus).toLowerCase() === 'paid',
     };
-  });
+  }), { origin: 'staff' });
 
   if (result.becamePaid && result.orderId) {
     const { applyWorkflowStatusPillFailSoft } = await import('./services/workflowStatusPillService');
@@ -1817,7 +1828,7 @@ export async function recordManualPaymentCanonical(input: {
     throw Object.assign(new Error("This payment method is not available for assistant payment recording."), { code: "PAYMENT_METHOD_NOT_ALLOWED" });
   }
 
-  const result = await db.transaction(async (tx) => {
+  const result = await withOperationalEventScope(() => db.transaction(async (tx) => {
     const [reviewedInvoice] = await tx.select({ invoiceVersion: invoices.invoiceVersion }).from(invoices)
       .where(and(eq(invoices.organizationId, input.organizationId), eq(invoices.id, input.invoiceId))).limit(1);
     await lockInvoicePaymentContext(tx, input.organizationId, [input.invoiceId]);
@@ -1887,12 +1898,13 @@ export async function recordManualPaymentCanonical(input: {
     } as any).returning();
     const nextRows = [...paymentRows, payment] as any;
     const nextState = computeInvoiceFinancialState(invoice as any, nextRows);
-    await tx.update(invoices).set({
+    const [updated] = await tx.update(invoices).set({
       amountPaid: centsToDecimalString(nextState.amountPaidCents),
       balanceDue: centsToDecimalString(nextState.amountDueCents),
       status: nextState.status as any,
       updatedAt: new Date(),
-    }).where(and(eq(invoices.id, invoice.id), eq(invoices.organizationId, input.organizationId)));
+    }).where(and(eq(invoices.id, invoice.id), eq(invoices.organizationId, input.organizationId))).returning();
+    stageInvoiceTransition({ organizationId: input.organizationId, invoiceId: invoice.id, previous: invoice, next: updated, origin: 'staff' });
     await tx.insert(auditLogs).values({
       organizationId: input.organizationId, userId: input.userId, actionType: "manual_payment_recorded",
       entityType: "payment", entityId: payment.id, entityName: String(invoice.invoiceNumber),
@@ -1900,7 +1912,7 @@ export async function recordManualPaymentCanonical(input: {
       newValues: { invoiceId: invoice.id, amountCents, method: input.method, source: input.source ?? "assistant", reference: input.reference ?? null } as any,
     } as any);
     return { payment, becamePaid: String(nextState.status).toLowerCase() === "paid", orderId: invoice.orderId ? String(invoice.orderId) : null, reused: false };
-  });
+  }), { origin: 'staff' });
 
   // An idempotency replay must not immediately undo a deliberate staff reopen.
   // Only the newly committed manual payment is a reconciliation trigger.
@@ -1940,11 +1952,14 @@ export async function appendPaymentNoteCanonical(input: { organizationId: string
 }
 
 export async function markInvoiceSent(id: string) {
-  const [inv] = await db.select().from(invoices).where(eq(invoices.id, id));
-  if (!inv) throw new Error('Invoice not found');
-  if (inv.status !== 'draft') return inv; // only transition from draft
-  const [updated] = await db.update(invoices).set({ status: 'sent', updatedAt: new Date() }).where(eq(invoices.id, id)).returning();
-  return updated;
+  return withOperationalEventScope(() => db.transaction(async (tx) => {
+    const [inv] = await tx.select().from(invoices).where(eq(invoices.id, id)).for('update');
+    if (!inv) throw new Error('Invoice not found');
+    if (inv.status !== 'draft') return inv;
+    const [updated] = await tx.update(invoices).set({ status: 'sent', updatedAt: new Date() }).where(eq(invoices.id, id)).returning();
+    stageInvoiceTransition({ organizationId: inv.organizationId, invoiceId: id, previous: inv, next: updated, origin: 'system' });
+    return updated;
+  }), { origin: 'system' });
 }
 
 /** Rebuild an invoice rollup inside the payment mutation's transaction. */
@@ -1966,12 +1981,17 @@ export async function reconcileInvoicePaymentStateInTransaction(input: {
   let status = financialState.status;
   const isImportedFromQuickBooks = String((invoice as any).importSource || '').trim().toLowerCase() === 'quickbooks';
   if (!isImportedFromQuickBooks && status !== 'paid' && invoice.dueDate && new Date(invoice.dueDate) < new Date()) status = 'overdue';
+  if (status === invoice.status && toCents(invoice.amountPaid ?? 0) === financialState.amountPaidCents &&
+      toCents(invoice.balanceDue ?? 0) === financialState.amountDueCents) {
+    return { updated: invoice, invoice, status };
+  }
   const [updated] = await input.tx.update(invoices).set({
     amountPaid: centsToDecimalString(financialState.amountPaidCents),
     balanceDue: centsToDecimalString(financialState.amountDueCents),
     status,
     updatedAt: new Date(),
   }).where(and(eq(invoices.id, input.invoiceId), eq(invoices.organizationId, input.organizationId))).returning();
+  stageInvoiceTransition({ organizationId: input.organizationId, invoiceId: input.invoiceId, previous: invoice, next: updated, origin: 'system' });
   return { updated, invoice, status };
 }
 
@@ -1982,7 +2002,7 @@ export async function voidManualPaymentCanonical(input: {
   paymentId: string;
   userId: string;
 }) {
-  return db.transaction(async (tx) => {
+  return withOperationalEventScope(() => db.transaction(async (tx) => {
     await lockInvoicePaymentContext(tx, input.organizationId, [input.invoiceId]);
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`invoice-rollup:${input.invoiceId}`}))`);
     const [invoice] = await tx.select({ id: invoices.id, invoiceNumber: invoices.invoiceNumber }).from(invoices).where(and(
@@ -2019,7 +2039,7 @@ export async function voidManualPaymentCanonical(input: {
       } as any);
     }
     return { payment: updatedPayment, invoice: reconciled?.updated ?? null };
-  });
+  }), { origin: 'staff' });
 }
 
 export async function refreshInvoiceStatus(id: string, options?: {
@@ -2028,12 +2048,12 @@ export async function refreshInvoiceStatus(id: string, options?: {
   actorUserName?: string | null;
   source?: string;
 }) {
-  const result = await db.transaction(async (tx) => {
+  const result = await withOperationalEventScope(() => db.transaction(async (tx) => {
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`invoice-rollup:${id}`}))`);
     const [invoice] = await tx.select({ organizationId: invoices.organizationId }).from(invoices).where(eq(invoices.id, id)).limit(1);
     if (!invoice) return null;
     return reconcileInvoicePaymentStateInTransaction({ tx, organizationId: invoice.organizationId, invoiceId: id });
-  });
+  }), { origin: 'system' });
   if (!result) return null;
   const { updated, invoice, status } = result;
   if (status === 'paid' && (invoice as any).orderId) {

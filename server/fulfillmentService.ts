@@ -4,7 +4,7 @@ import { and, eq, sum, sql } from 'drizzle-orm';
 import { emailService } from './emailService';
 import { FulfillmentHttpError } from './services/fulfillment/types';
 import { loadShipmentTrackingSources } from './services/shipmentTrackingService';
-import { withOperationalEventScope } from './services/operationalDependencyEvents';
+import { recordOperationalDependency, withOperationalEventScope } from './services/operationalDependencyEvents';
 import { stageFulfillmentQueue } from './services/fulfillment/repository';
 
 export async function generatePackingSlipHTML(orderId: string): Promise<string> {
@@ -235,5 +235,7 @@ export async function updateOrderFulfillmentStatus(organizationId: string, order
       sql`${orders.fulfillmentStatus} is distinct from ${status}`,
     )).returning({ id: orders.id });
     if (updated) stageFulfillmentQueue(organizationId, orderId);
+    if (updated) recordOperationalDependency({ organizationId, entityId: orderId,
+      dependencies: ['invoices.ready'], origin: 'staff' });
   }, { origin: 'staff' });
 }

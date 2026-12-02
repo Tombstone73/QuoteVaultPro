@@ -2,6 +2,8 @@ import { buildQuoteSearchCondition } from "./quoteSearch";
 import { normalizeDeadlineFields } from "../services/orderDeadlineService";
 import type { OrderDeadlineState } from "@shared/orderDeadline";
 import { db } from "../db";
+import { hasOperationalEventScope, withOperationalEventScope } from '../services/operationalDependencyEvents';
+import { stageQuoteApprovalTransition } from '../services/quoteApprovalOperationalDependencies';
 import { calculateQuoteAggregateTotals } from "../routes/helpers/quoteTotals.helpers";
 import {
     quotes,
@@ -664,7 +666,7 @@ export class QuotesRepository {
         });
 
         // Create quote in a transaction to handle quote numbering
-        const newQuote = await this.dbInstance.transaction(async (tx) => {
+        const createHeader = () => this.dbInstance.transaction(async (tx) => {
             const deadlineFields = await normalizeDeadlineFields(organizationId,data,null,tx,true);
             const jobNumber = await allocateJobNumber(organizationId, tx);
             const quoteNumber = jobNumber;
@@ -725,12 +727,16 @@ export class QuotesRepository {
             } as typeof quotes.$inferInsert;
 
             const [quote] = await tx.insert(quotes).values(quoteData).returning();
+            stageQuoteApprovalTransition({ organizationId, quoteId: quote.id,
+                previousStatus: null, nextStatus: quote.status, origin: 'staff' });
 
             return quote;
         }).catch((error) => {
             if (isDocumentNumberUniqueViolation(error)) throw toDocumentNumberConflictError(error);
             throw error;
         });
+        const newQuote = await (this.dbInstance === db || hasOperationalEventScope()
+            ? withOperationalEventScope(createHeader, { origin: 'staff' }) : createHeader());
 
         // Create line items
         // IMPORTANT: Only create NEW line items (those without an existing id).
@@ -1154,11 +1160,20 @@ export class QuotesRepository {
 
         console.log(`[updateQuote] ID: ${id}, updateData:`, updateData);
 
-        const [updated] = await this.dbInstance
-            .update(quotes)
-            .set(updateData)
-            .where(and(eq(quotes.id, id), eq(quotes.organizationId, organizationId)))
-            .returning();
+        const save = () => this.dbInstance.transaction(async tx => {
+            const [previous] = await tx.select({ status: quotes.status }).from(quotes)
+                .where(and(eq(quotes.id, id), eq(quotes.organizationId, organizationId))).for('update').limit(1);
+            const [updated] = await tx.update(quotes).set(updateData)
+                .where(and(eq(quotes.id, id), eq(quotes.organizationId, organizationId))).returning();
+            if (updated && previous) stageQuoteApprovalTransition({ organizationId, quoteId: id,
+                previousStatus: previous.status, nextStatus: updated.status, origin: 'staff' });
+            return updated;
+        });
+        const [updated] = data.status === undefined
+            ? await this.dbInstance.update(quotes).set(updateData)
+                .where(and(eq(quotes.id, id), eq(quotes.organizationId, organizationId))).returning()
+            : [await (this.dbInstance === db || hasOperationalEventScope()
+                ? withOperationalEventScope(save, { origin: 'staff' }) : save())];
 
         console.log(`[updateQuote] Updated row:`, updated);
 
@@ -1176,7 +1191,15 @@ export class QuotesRepository {
     }
 
     async deleteQuote(organizationId: string, id: string): Promise<void> {
-        await this.dbInstance.delete(quotes).where(and(eq(quotes.id, id), eq(quotes.organizationId, organizationId)));
+        const remove = async () => {
+            const [deleted] = await this.dbInstance.delete(quotes)
+                .where(and(eq(quotes.id, id), eq(quotes.organizationId, organizationId)))
+                .returning({ status: quotes.status });
+            if (deleted) stageQuoteApprovalTransition({ organizationId, quoteId: id,
+                previousStatus: deleted.status, nextStatus: null, origin: 'staff' });
+        };
+        if (this.dbInstance === db || hasOperationalEventScope()) await withOperationalEventScope(remove, { origin: 'staff' });
+        else await remove();
     }
 
     private async getQuoteLineOwner(quoteId: string) {

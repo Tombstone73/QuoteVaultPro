@@ -2,6 +2,8 @@ import { withBillingOwnershipSyncGuard, assertBillingOwnershipReconciled } from 
 import OAuthClient from 'intuit-oauth';
 import crypto from 'crypto';
 import { db } from './db';
+import { withOperationalEventScope } from './services/operationalDependencyEvents';
+import { stageInvoiceTimestampChange, stageInvoiceTransition } from './services/invoiceOperationalDependencies';
 import { oauthConnections, accountingSyncJobs, auditLogs, customers, customerContacts, customerContactLinks, customerPaymentBatches, invoices, orders, payments, invoiceLineItems, type OAuthConnection } from '../shared/schema';
 import { getBillableBundleRoots } from './services/lineItemBundles';
 import { eq, and, asc, desc, or, isNull, isNotNull, sql } from 'drizzle-orm';
@@ -2439,7 +2441,8 @@ export async function processPullInvoices(jobId: string, organizationId: string)
           .limit(1);
 
         if (existing) {
-          await db
+          await withOperationalEventScope(async () => {
+          const [updated] = await db
             .update(invoices)
             .set({
               invoiceNumber: localData.invoiceNumber,
@@ -2453,7 +2456,10 @@ export async function processPullInvoices(jobId: string, organizationId: string)
               balanceDue: localData.balanceDue,
               externalAccountingId: localData.externalAccountingId,
             })
-            .where(and(eq(invoices.id, existing.id), eq(invoices.organizationId, organizationId)));
+            .where(and(eq(invoices.id, existing.id), eq(invoices.organizationId, organizationId))).returning();
+          if (updated) stageInvoiceTransition({ organizationId, invoiceId: existing.id,
+            previous: existing, next: updated, origin: 'integration' });
+          }, { origin: 'integration' });
           // Reconsider lifecycle only after a new balance reduction, not an
           // unchanged sync replay that could undo an explicit Order reopen.
           if (existing.orderId && Number(localData.balanceDue) < Number(existing.balanceDue)) {
@@ -2539,7 +2545,8 @@ export async function processPushInvoices(jobId: string, organizationId: string)
 
         const { qbInvoiceId, invoiceVersion } = await syncSingleInvoiceToQuickBooksForOrganization(orgId, invoice.id);
 
-        await db
+        await withOperationalEventScope(async () => {
+        const [updated] = await db
           .update(invoices)
           .set({
             externalAccountingId: qbInvoiceId,
@@ -2549,15 +2556,22 @@ export async function processPushInvoices(jobId: string, organizationId: string)
             syncedAt: new Date(),
             updatedAt: new Date(),
           })
-          .where(and(eq(invoices.id, invoice.id), eq(invoices.organizationId, orgId), eq(invoices.invoiceVersion, invoiceVersion)));
+          .where(and(eq(invoices.id, invoice.id), eq(invoices.organizationId, orgId), eq(invoices.invoiceVersion, invoiceVersion))).returning({ id: invoices.id });
+        if (updated) stageInvoiceTimestampChange({ organizationId: orgId, invoiceId: updated.id,
+          status: invoice.status, isHistorical: invoice.isHistorical, origin: 'worker' });
+        }, { origin: 'worker' });
 
         syncedCount++;
       } catch (error: any) {
         console.error(`[QB Push Invoices] Error syncing invoice ${invoice.invoiceNumber}:`, error);
-        await db
+        await withOperationalEventScope(async () => {
+        const [updated] = await db
           .update(invoices)
           .set({ syncStatus: 'error', syncError: error.message, updatedAt: new Date() })
-          .where(and(eq(invoices.id, invoice.id), eq(invoices.organizationId, orgId)));
+          .where(and(eq(invoices.id, invoice.id), eq(invoices.organizationId, orgId))).returning({ id: invoices.id });
+        if (updated) stageInvoiceTimestampChange({ organizationId: orgId, invoiceId: updated.id,
+          status: invoice.status, isHistorical: invoice.isHistorical, origin: 'worker' });
+        }, { origin: 'worker' });
         errorCount++;
       }
     }
@@ -3767,7 +3781,8 @@ export async function importQBInvoicesByIds(
         const newPoNumber = shouldUpdatePo ? extractedPo : existing.customerPoNumber ?? null;
         const newPoSource = shouldUpdatePo ? extractedPoSource : null;
 
-        await db
+        await withOperationalEventScope(async () => {
+        const [updated] = await db
           .update(invoices)
           .set({
             customerId: localCustomerId,
@@ -3794,7 +3809,10 @@ export async function importQBInvoicesByIds(
             qbPoSource: newPoSource,
             updatedAt: new Date(),
           })
-          .where(and(eq(invoices.id, existing.id), eq(invoices.organizationId, organizationId)));
+          .where(and(eq(invoices.id, existing.id), eq(invoices.organizationId, organizationId))).returning();
+        if (updated) stageInvoiceTransition({ organizationId, invoiceId: existing.id,
+          previous: existing, next: updated, origin: 'integration' });
+        }, { origin: 'integration' });
 
         result.updated++;
         if (isHistorical) result.importedHistorical++; else result.stagedForReview++;
@@ -3827,7 +3845,8 @@ export async function importQBInvoicesByIds(
           ? historicalNumber.value
           : await buildDocumentNumberParts(organizationId, 'invoice', invoiceNumber);
 
-        await db.insert(invoices).values({
+        await withOperationalEventScope(async () => {
+        const [created] = await db.insert(invoices).values({
           organizationId,
           invoiceNumber,
           displayNumber,
@@ -3862,7 +3881,10 @@ export async function importQBInvoicesByIds(
           customerPoNumber: extractedPo,
           qbPoSource: extractedPoSource,
           createdByUserId,
-        });
+        }).returning();
+        if (created) stageInvoiceTransition({ organizationId, invoiceId: created.id,
+          previous: null, next: created, origin: 'integration' });
+        }, { origin: 'integration' });
         result.created++;
         if (isHistorical) result.importedHistorical++; else result.stagedForReview++;
       }

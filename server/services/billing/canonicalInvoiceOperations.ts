@@ -4,6 +4,7 @@ import { db } from "../../db";
 import { appendInvoiceInternalNoteCanonical, createInvoiceFromOrderInTransaction, markInvoiceSentCanonical, markInvoicesSentCanonical, updateInvoiceSafeDraftCanonical, type CanonicalSafeInvoiceDraftPatch } from "../../invoicesService";
 import { isCanceledOrder } from "../../../shared/operationalState";
 import { recomputeOrderBillingStatus, resolveInvoiceFinancialEligibility } from "../orderBillingService";
+import { withOperationalEventScope } from '../operationalDependencyEvents';
 
 export class CanonicalInvoiceOperationError extends Error {
   constructor(readonly code: string, message: string, readonly statusCode = 409) { super(message); }
@@ -22,7 +23,7 @@ export class CanonicalInvoiceOperations {
     const orderId = input.orderId.trim();
     if (!orderId) throw new CanonicalInvoiceOperationError("ORDER_REQUIRED", "An Order is required.", 400);
 
-    return db.transaction(async (tx) => {
+    return withOperationalEventScope(() => db.transaction(async (tx) => {
       await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`invoice:${input.organizationId}:${orderId}`}))`);
 
       const [order] = await tx
@@ -73,13 +74,13 @@ export class CanonicalInvoiceOperations {
         newValues: { orderId, source: "historical_order_cleanup" } as any,
       } as any);
       return { invoice, created: true };
-    });
+    }), { origin: 'staff' });
   }
 
   async createOrderBackedInvoicesFromOrders(input: { organizationId: string; actorUserId: string; orderIds: string[]; terms?: string; customDueDate?: Date | null; auditSource: "ui" | "assistant" | "automation" }) {
     const orderIds = Array.from(new Set(input.orderIds.map((id) => id.trim()).filter(Boolean))).sort();
     if (!orderIds.length) throw new CanonicalInvoiceOperationError("ORDER_REQUIRED", "At least one order is required.", 400);
-    return db.transaction(async (tx) => {
+    return withOperationalEventScope(() => db.transaction(async (tx) => {
       for (const orderId of orderIds) await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`invoice:${input.organizationId}:${orderId}`}))`);
       const existing = await tx.select({ id: invoices.id }).from(invoices).where(and(eq(invoices.organizationId, input.organizationId), inArray(invoices.orderId, orderIds), ne(invoices.status, "void")));
       if (existing.length) throw new CanonicalInvoiceOperationError("INVOICE_ALREADY_EXISTS", "One or more selected orders already has an active invoice.");
@@ -90,7 +91,7 @@ export class CanonicalInvoiceOperations {
         created.push(invoice);
       }
       return created;
-    });
+    }), { origin: input.auditSource === 'automation' ? 'system' : 'staff' });
   }
   updateSafeDraft(input: { organizationId: string; actorUserId: string; invoiceId: string; patch: CanonicalSafeInvoiceDraftPatch }) { return updateInvoiceSafeDraftCanonical({ organizationId: input.organizationId, invoiceId: input.invoiceId, userId: input.actorUserId, patch: input.patch }); }
   markSent(input: { organizationId: string; actorUserId: string; invoiceId: string; via?: "email" | "manual" | "portal" }) { return markInvoiceSentCanonical({ organizationId: input.organizationId, invoiceId: input.invoiceId, userId: input.actorUserId, via: input.via }); }

@@ -40,7 +40,7 @@ describe('Open badge membership after a committed pill assignment', () => {
     ['waiting_on_approval', 'complete', true],
     ['complete', 'approved', true],
     ['complete', 'complete', false],
-  ] as const)('%s to %s changes Open count: %s', async (previousKey, nextKey, expected) => {
+  ] as Array<[string, string, boolean]>)('%s to %s changes Open count: %s', async (previousKey, nextKey, expected) => {
     const events: OperationalDependencyEvent[] = [];
     const unsubscribe = subscribeToOperationalEvents(event => { events.push(event); });
     const previous = { id: `pill-${previousKey}`, key: previousKey, name: previousKey === 'complete' ? 'Complete' : 'Other' };
@@ -60,7 +60,7 @@ describe('Open badge membership after a committed pill assignment', () => {
     const result = await assign({ organizationId: 'tenant', orderId: 'order', statusPillId: target.id, actorUserId: 'staff', scheduleProductionJobs: false });
     expect(result.openCountChanged).toBe(expected);
     expect(result.eventId).toBe(previous.id === target.id ? null : 'event-1');
-    expect(events.map(event => event.dependencies)).toEqual(expected ? [['orders.open']] : []);
+    expect(events.map(event => event.dependencies)).toEqual(expected ? [['invoices.ready', 'orders.open']] : []);
     if (expected) expect(events[0]).toMatchObject({ organizationId: 'tenant', entityIds: ['order'] });
     unsubscribe();
   });

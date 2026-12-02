@@ -7,6 +7,7 @@ import { effectiveOrderFulfillmentMethod } from '@shared/orderFulfillmentMethod'
 import { isCanceledOrder } from '@shared/operationalState';
 import { upsCustomerChargeCents } from '@shared/upsCustomerCharge';
 import { db } from '../../db';
+import { withOperationalEventScope } from '../operationalDependencyEvents';
 import { createInvoiceFromOrderInTransaction, lockInvoiceOrderCreation } from '../../invoicesService';
 import { OrdersRepository } from '../../storage/orders.repo';
 import { recalculateEditableOrderFinancialsInTransaction } from '../orders/orderTaxCalculationService';
@@ -165,7 +166,7 @@ export async function billShipmentCustomerCharge(input: {
       : base ? 'Shipping added to the existing Invoice. Review accounting approval before sending the updated Invoice.'
       : 'Customer shipping charge saved. It will be included when the Order is invoiced.' };
   };
-  return transaction ? bill(transaction) : db.transaction(bill);
+  return transaction ? bill(transaction) : withOperationalEventScope(() => db.transaction(bill), { origin: 'staff' });
 }
 
 /** Changes only the single linked Order. Combined shipments require an explicit allocation policy. */
@@ -195,7 +196,7 @@ export async function applyUpsRateToCustomerCharge(input: { organizationId: stri
   const rate = quote ? selectedUpsQuoteRate(quote.rates, input.optionId) : null;
   if (!quote || quote.environment !== credentials.row.mode || !rate || quote.expiresAt.getTime() <= Date.now() || quote.requestFingerprint !== fingerprint)
     throw new FulfillmentHttpError(409, 'UPS rate is stale. Get fresh rates before changing the customer charge.', 'UPS_RATE_STALE');
-  return db.transaction(async tx => {
+  return withOperationalEventScope(() => db.transaction(async tx => {
     const handlingFeeCents = await readUpsShippingHandlingFeeCents(tx, input.organizationId);
     if (quote.expiresAt.getTime() <= Date.now()) throw new FulfillmentHttpError(409,
       'UPS rate expired. Get fresh rates before changing the customer charge.', 'UPS_RATE_STALE');
@@ -204,5 +205,5 @@ export async function applyUpsRateToCustomerCharge(input: { organizationId: stri
     return billShipmentCustomerCharge({ organizationId: input.organizationId, shipmentId: input.shipmentId,
       actorUserId: input.actorUserId, expectedOrderUpdatedAt: order.updatedAt, expectedShipmentUpdatedAt: details.shipment.updatedAt,
       charge }, tx);
-  });
+  }), { origin: 'staff' });
 }

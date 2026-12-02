@@ -13,6 +13,7 @@ import {
 import { normalizeInvoiceAccountingDisplay } from "../../../shared/invoiceAccountingDisplay";
 import { normalizePaymentProcessorDefault } from "../../../shared/paymentProcessorState";
 import { reconcileInvoicePaymentStateInTransaction, refreshInvoiceStatus } from "../../invoicesService";
+import { withOperationalEventScope } from '../operationalDependencyEvents';
 import { decryptAiSecret, encryptAiSecret } from "../ai/aiSecretsEncryption";
 import { resolveStripeReadiness } from "../stripeReadiness.service";
 import {
@@ -718,7 +719,7 @@ export async function recordHostedResult(input: RecordHostedResultInput): Promis
     throw new PaymentProviderError("EPS card last four digits are required for an approved hosted payment.", "EPS_LAST4_REQUIRED", 400);
   }
 
-  const resultRecord = await db.transaction(async (tx) => {
+  const resultRecord = await withOperationalEventScope(() => db.transaction(async (tx) => {
     const [pendingPayment] = await tx
       .select()
       .from(payments)
@@ -833,7 +834,7 @@ export async function recordHostedResult(input: RecordHostedResultInput): Promis
       invoiceId: String(updated.invoiceId),
     });
     return { payment: updated as any, pendingAmountCents, invoice: reconciled?.updated ?? null };
-  });
+  }), { origin: 'integration' });
 
   const updatedPayment = resultRecord.payment;
   // This repeat is now only the existing post-commit workflow-pillar hook; the

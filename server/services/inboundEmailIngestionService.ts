@@ -2,6 +2,8 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import { inboundGmailClient } from './inboundOrders/inboundGmailClient';
 
 import { db } from "../db";
+import { hasOperationalEventScope, withOperationalEventScope } from './operationalDependencyEvents';
+import { stageInboundQueueTransition } from './inboundQueueOperationalDependencies';
 import { fingerprintInboundEmailEvidence } from "./inboundOrders/inboundEmailEvidenceFingerprint";
 import { InboundEmailImportRepository, isInboundImportRecoveryEnabled, type InboundImportJob } from "../storage/inboundEmailImport.repo";
 import { inboundImportContext, assertInboundImportClaim, bindInboundImportRecord, unavailableInboundImportFiles } from "./inboundOrders/inboundEmailImportContext";
@@ -1616,6 +1618,11 @@ export class InboundEmailIngestionService {
     imports?: InboundEmailImportRepository,
   ) { this.imports = imports ?? new InboundEmailImportRepository(dbInstance); }
 
+  private badgeTransaction<T>(work: (tx: any) => Promise<T>): Promise<T> {
+    const run = () => (this.dbInstance.transaction as any)(work) as Promise<T>;
+    return this.dbInstance === db || hasOperationalEventScope() ? withOperationalEventScope(run, { origin: 'staff' }) : run();
+  }
+
   async scheduleAutomaticDiscovery(): Promise<number> {
     return this.imports.scheduleDiscoveries((mailbox, now) => {
       const options = inboundGmailDiscoveryOptions(mailbox, 100, now);
@@ -2975,7 +2982,7 @@ export class InboundEmailIngestionService {
       senderTrustReason: senderTrustDecision.reason,
     };
 
-    const [record] = await this.dbInstance.transaction(async (tx) => {
+    const [record] = await this.badgeTransaction(async (tx) => {
       await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`inbound-evidence:${organizationId}`}))`);
       await assertInboundImportClaim(tx, organizationId);
       const [created] = await tx
@@ -3047,6 +3054,8 @@ export class InboundEmailIngestionService {
         .returning();
 
       if (!created) return [null];
+      stageInboundQueueTransition({ organizationId, recordId: created.id,
+        previousStatus: null, nextStatus: created.status, origin: 'staff' });
 
       await bindInboundImportRecord(tx, created);
 
@@ -3292,7 +3301,7 @@ export class InboundEmailIngestionService {
       classification,
     });
 
-    const [createdRecord] = await this.dbInstance.transaction(async (tx) => {
+    const [createdRecord] = await this.badgeTransaction(async (tx) => {
       await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`inbound-evidence:${organizationId}`}))`);
       await assertInboundImportClaim(tx, organizationId);
       const [created] = await tx
@@ -3334,6 +3343,8 @@ export class InboundEmailIngestionService {
         .returning();
 
       if (!created) return [null];
+      stageInboundQueueTransition({ organizationId, recordId: created.id,
+        previousStatus: null, nextStatus: created.status, origin: 'staff' });
 
       await bindInboundImportRecord(tx, created);
 

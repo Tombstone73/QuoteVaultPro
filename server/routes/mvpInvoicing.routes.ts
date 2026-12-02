@@ -9,6 +9,9 @@ import type { Express } from "express";
 import { randomUUID } from "node:crypto";
 import { and, desc, eq, inArray, ne, sql } from "drizzle-orm";
 import { db } from "../db";
+import { withOperationalEventScope } from '../services/operationalDependencyEvents';
+import { stageInvoiceTimestampChange, stageInvoiceTransition } from '../services/invoiceOperationalDependencies';
+
 import { auditLogs, companySettings, customerContactLinks, customerContacts, customerPortalAccess, customers, invoiceLineItems, invoiceReminderLogs, invoices, orders, organizations, payments, paymentWebhookEvents, manualPaymentMethodSchema, stripeRefundRequests } from "../../shared/schema";
 import { stripeDiagnosticHandler, stripeDiagnosticLimiter } from "../services/stripePaymentDiagnostics";
 import { createInvoiceEmailLog, createInvoiceFromOrder, getInvoiceSendStatus, getInvoiceSendStatuses, getInvoiceWithRelations, listInvoicesPageForOrganization, refreshInvoiceStatus, voidManualPaymentCanonical } from "../invoicesService";
@@ -87,6 +90,17 @@ import {
 import { cancelEmailQueueJobs, inspectInvoiceQueueSupersession } from "../services/emailQueueLifecycle.service";
 
 // Minimal helper (matches server/routes.ts behavior)
+async function commitInvoiceSyncMetadataWrite(
+  organizationId: string, invoice: { id: string; status?: string | null; isHistorical?: boolean | null },
+  write: () => Promise<Array<{ id: string }>>,
+): Promise<void> {
+  await withOperationalEventScope(async () => {
+    const rows = await write();
+    if (rows.some(row => row.id === invoice.id)) stageInvoiceTimestampChange({ organizationId,
+      invoiceId: invoice.id, status: invoice.status, isHistorical: invoice.isHistorical, origin: 'staff' });
+  }, { origin: 'staff' });
+}
+
 function getUserId(user: any): string | undefined {
   return user?.claims?.sub || user?.id;
 }
@@ -2596,14 +2610,16 @@ export async function registerMvpInvoicingRoutes(
       const approvalEligibility = getInvoiceQuickBooksApprovalEligibility(inv);
       if (!approvalEligibility.eligible) return res.status(409).json({ error: approvalEligibility.reason, code: approvalEligibility.code });
 
-      await db.update(invoices).set({ qbSyncStatus: "pending", updatedAt: new Date() } as any).where(eq(invoices.id, inv.id));
+      await commitInvoiceSyncMetadataWrite(organizationId, inv, () => db.update(invoices)
+        .set({ qbSyncStatus: "pending", updatedAt: new Date() } as any)
+        .where(and(eq(invoices.id, inv.id), eq(invoices.organizationId, organizationId))).returning({ id: invoices.id }));
 
       try {
         const qb = await syncSingleInvoiceToQuickBooksForOrganization(organizationId, inv.id);
-        await db
+        await commitInvoiceSyncMetadataWrite(organizationId, inv, () => db
           .update(invoices)
           .set({ qbInvoiceId: qb.qbInvoiceId, externalAccountingId: qb.qbInvoiceId, qbSyncStatus: "synced", qbLastError: null, syncStatus: "synced", syncError: null, syncedAt: new Date(), lastQbSyncedVersion: qb.invoiceVersion, updatedAt: new Date() } as any)
-          .where(and(eq(invoices.id, inv.id), eq(invoices.organizationId, organizationId), eq(invoices.invoiceVersion, qb.invoiceVersion)));
+          .where(and(eq(invoices.id, inv.id), eq(invoices.organizationId, organizationId), eq(invoices.invoiceVersion, qb.invoiceVersion))).returning({ id: invoices.id }));
 
         try {
           await db.insert(auditLogs).values({
@@ -2619,10 +2635,10 @@ export async function registerMvpInvoicingRoutes(
           } as any);
         } catch {}
       } catch (e: any) {
-        await db
+        await commitInvoiceSyncMetadataWrite(organizationId, inv, () => db
           .update(invoices)
           .set({ qbSyncStatus: "failed", qbLastError: String(e?.message || e), syncStatus: "error", syncError: String(e?.message || e), updatedAt: new Date() } as any)
-          .where(eq(invoices.id, inv.id));
+          .where(and(eq(invoices.id, inv.id), eq(invoices.organizationId, organizationId))).returning({ id: invoices.id }));
 
         try {
           await db.insert(auditLogs).values({
@@ -2670,10 +2686,10 @@ export async function registerMvpInvoicingRoutes(
         return res.status(400).json({ success: false, error: "Void invoices cannot be queued for QuickBooks" });
       }
 
-      await db
+      await commitInvoiceSyncMetadataWrite(organizationId, inv, () => db
         .update(invoices)
         .set({ qbSyncStatus: "pending", qbLastError: null, updatedAt: new Date() } as any)
-        .where(and(eq(invoices.id, inv.id), eq(invoices.organizationId, organizationId)));
+        .where(and(eq(invoices.id, inv.id), eq(invoices.organizationId, organizationId))).returning({ id: invoices.id }));
 
       try {
         await db.insert(auditLogs).values({
@@ -2712,14 +2728,16 @@ export async function registerMvpInvoicingRoutes(
       const approvalEligibility = getInvoiceQuickBooksApprovalEligibility(inv);
       if (!approvalEligibility.eligible) return res.status(409).json({ success: false, error: approvalEligibility.reason, code: approvalEligibility.code });
 
-      await db.update(invoices).set({ qbSyncStatus: "pending", updatedAt: new Date() } as any).where(eq(invoices.id, inv.id));
+      await commitInvoiceSyncMetadataWrite(organizationId, inv, () => db.update(invoices)
+        .set({ qbSyncStatus: "pending", updatedAt: new Date() } as any)
+        .where(and(eq(invoices.id, inv.id), eq(invoices.organizationId, organizationId))).returning({ id: invoices.id }));
 
       try {
         const qb = await syncSingleInvoiceToQuickBooksForOrganization(organizationId, inv.id);
-        await db
+        await commitInvoiceSyncMetadataWrite(organizationId, inv, () => db
           .update(invoices)
           .set({ qbInvoiceId: qb.qbInvoiceId, externalAccountingId: qb.qbInvoiceId, qbSyncStatus: "synced", qbLastError: null, syncStatus: "synced", syncError: null, syncedAt: new Date(), lastQbSyncedVersion: qb.invoiceVersion, updatedAt: new Date() } as any)
-          .where(and(eq(invoices.id, inv.id), eq(invoices.organizationId, organizationId), eq(invoices.invoiceVersion, qb.invoiceVersion)));
+          .where(and(eq(invoices.id, inv.id), eq(invoices.organizationId, organizationId), eq(invoices.invoiceVersion, qb.invoiceVersion))).returning({ id: invoices.id }));
 
         try {
           await db.insert(auditLogs).values({
@@ -2742,10 +2760,10 @@ export async function registerMvpInvoicingRoutes(
         }
       } catch (e: any) {
         const extracted = extractQuickBooksErrorMessage(e);
-        await db
+        await commitInvoiceSyncMetadataWrite(organizationId, inv, () => db
           .update(invoices)
           .set({ qbSyncStatus: "failed", qbLastError: extracted.message, syncStatus: "error", syncError: extracted.message, updatedAt: new Date() } as any)
-          .where(eq(invoices.id, inv.id));
+          .where(and(eq(invoices.id, inv.id), eq(invoices.organizationId, organizationId))).returning({ id: invoices.id }));
 
         try {
           await db.insert(auditLogs).values({
@@ -3161,12 +3179,18 @@ export async function registerMvpInvoicingRoutes(
         } catch {}
       }
 
-      await db.transaction(async (tx) => {
+      const changedPatch = Object.entries({ ...updates, ...financialUpdates }).some(([key, value]) =>
+        value instanceof Date ? new Date(existing[key] ?? 0).getTime() !== value.getTime() : existing[key] !== value);
+      if (!changedPatch) return res.json({ success: true, data: existing });
+
+      await withOperationalEventScope(() => db.transaction(async (tx) => {
         if (financialOrCustomerVisibleChanged || updates.status === 'void') {
           await retireInvoicePaymentSessions(tx, { organizationId, invoiceId: id, expectedVersion: existingInvoiceVersion });
         }
-        await tx.update(invoices).set({ ...updates, ...financialUpdates, updatedAt: new Date() } as any).where(and(eq(invoices.id, id), eq(invoices.organizationId, organizationId)));
-      });
+        const [updated] = await tx.update(invoices).set({ ...updates, ...financialUpdates, updatedAt: new Date() } as any)
+          .where(and(eq(invoices.id, id), eq(invoices.organizationId, organizationId))).returning();
+        if (updated) stageInvoiceTransition({ organizationId, invoiceId: id, previous: existing, next: updated, origin: 'staff' });
+      }), { origin: 'staff' });
       if (financialOrCustomerVisibleChanged && getInvoiceAccountingApprovalState(existing) === 'approved') {
         await db.insert(auditLogs).values({ organizationId, userId: userId || null, userName, actionType: 'invoice_accounting_approval_revoked', entityType: 'invoice', entityId: id, entityName: String(existing.displayNumber || existing.invoiceNumber), description: 'Accounting approval was revoked because an accounting-relevant invoice field changed.', oldValues: { approvedAccountingVersion: existing.accountingApprovedVersion } as any, newValues: { currentAccountingVersion: nextInvoiceVersion, trigger: 'invoice_patch' } as any } as any);
       }

@@ -1,6 +1,8 @@
 import { retireInvoicePaymentSessions, lockInvoicePaymentContext } from './invoicePaymentSession.service';
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { db } from "../db";
+import { withOperationalEventScope } from './operationalDependencyEvents';
+import { stageInvoiceTimestampChange } from './invoiceOperationalDependencies';
 import {
   customerContactImportCompanyRecords,
   customerContactImportContactRecords,
@@ -389,7 +391,7 @@ export async function mergeDuplicateCustomers(input: {
     for (const invoice of movedInvoices) {
       await retireInvoicePaymentSessions(tx, { organizationId: input.organizationId, invoiceId: invoice.id, expectedVersion: Number(invoice.invoiceVersion || 1) });
     }
-    counts.invoicesMoved = Number((await tx.update(invoices).set({
+    const updatedInvoices = await tx.update(invoices).set({
       customerId: survivor.id,
       accountingUpdatedAt: sql`case when coalesce(${invoices.qbInvoiceId}, ${invoices.externalAccountingId}, '') = '' then now() else ${invoices.accountingUpdatedAt} end`,
       updatedAt: new Date(),
@@ -397,7 +399,15 @@ export async function mergeDuplicateCustomers(input: {
       accountingApprovedAt: sql`case when coalesce(${invoices.qbInvoiceId}, ${invoices.externalAccountingId}, '') = '' then null else ${invoices.accountingApprovedAt} end`,
       accountingApprovedByUserId: sql`case when coalesce(${invoices.qbInvoiceId}, ${invoices.externalAccountingId}, '') = '' then null else ${invoices.accountingApprovedByUserId} end`,
       accountingApprovalRevokedAt: sql`case when coalesce(${invoices.qbInvoiceId}, ${invoices.externalAccountingId}, '') = '' and ${invoices.accountingApprovedAt} is not null then now() else ${invoices.accountingApprovalRevokedAt} end`,
-    }).where(and(eq(invoices.organizationId, input.organizationId), eq(invoices.customerId, duplicate.id))).returning({ id: invoices.id })).length);
+    }).where(and(eq(invoices.organizationId, input.organizationId), eq(invoices.customerId, duplicate.id))).returning({ id: invoices.id });
+    counts.invoicesMoved = updatedInvoices.length;
+    const movedById = new Map<string, typeof invoices.$inferSelect>(
+      movedInvoices.map((invoice: typeof invoices.$inferSelect) => [invoice.id, invoice] as const));
+    updatedInvoices.forEach((invoice: { id: string }) => {
+      const previous = movedById.get(invoice.id);
+      if (previous) stageInvoiceTimestampChange({ organizationId: input.organizationId, invoiceId: invoice.id,
+        status: previous.status, isHistorical: previous.isHistorical, origin: 'staff' });
+    });
     counts.portalAccessMoved = Number((await tx.update(customerPortalAccess).set({ customerId: survivor.id, updatedAt: new Date() }).where(and(eq(customerPortalAccess.organizationId, input.organizationId), eq(customerPortalAccess.customerId, duplicate.id))).returning({ id: customerPortalAccess.id })).length);
     counts.portalBatchItemsMoved = Number((await tx.update(customerPortalOnboardingBatchItems).set({ customerId: survivor.id, updatedAt: new Date() }).where(and(eq(customerPortalOnboardingBatchItems.organizationId, input.organizationId), eq(customerPortalOnboardingBatchItems.customerId, duplicate.id))).returning({ id: customerPortalOnboardingBatchItems.id })).length);
     counts.productionFolderRefsMoved = Number((await tx.update(customerProductionFolderReferences).set({ customerId: survivor.id, updatedAt: new Date() }).where(and(eq(customerProductionFolderReferences.organizationId, input.organizationId), eq(customerProductionFolderReferences.customerId, duplicate.id))).returning({ id: customerProductionFolderReferences.id })).length);
@@ -648,7 +658,7 @@ export async function mergeCustomers(input: {
     throw new CustomerIdentityConflictError("PRIMARY_CONTACT_RESOLUTION_REQUIRED", "Choose the primary contact for the surviving customer.", { primaryContacts: preview.primaryContacts });
   }
 
-  return db.transaction(async (tx: any) => {
+  return withOperationalEventScope(() => db.transaction(async (tx: any) => {
     const selectedIds = [input.survivorCustomerId, ...sourceCustomerIds];
     const selected = await tx.select().from(customers).where(and(eq(customers.organizationId, input.organizationId), inArray(customers.id, selectedIds))).orderBy(asc(customers.id)).for("update");
     if (selected.length !== selectedIds.length) throw new CustomerIdentityConflictError("CUSTOMER_NOT_FOUND", "Every selected customer must belong to this organization.");
@@ -723,5 +733,5 @@ export async function mergeCustomers(input: {
       newValues: { mergeOperationId: operation.id, sourceCustomerIds, fieldChoices: input.fieldChoices, relationshipCounts, quickBooksResolutions } as any,
     } as any);
     return { success: true, mergeOperationId: operation.id, survivorCustomerId: survivor.id, sourceCustomerIds, fieldChoices: input.fieldChoices, relationshipCounts, quickBooksResolutions };
-  });
+  }), { origin: 'staff' });
 }

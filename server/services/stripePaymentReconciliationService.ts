@@ -4,6 +4,7 @@ import { integrationConnections, invoices, payments, paymentWebhookEvents, strip
 import { resolveStripePaymentLineage } from "./stripePaymentLineage.service";
 import { finalizeStripeCustomerPaymentBatch } from "./stripeCustomerPaymentBatchFinalization.service";
 import { reconcileInvoicePaymentStateInTransaction } from "../invoicesService";
+import { withOperationalEventScope } from './operationalDependencyEvents';
 
 /**
  * The route boundary must verify Stripe's signature before constructing this
@@ -216,7 +217,7 @@ export async function captureAndApply(input: StripePaymentObservationInput): Pro
 export async function retryByEvent(eventId: string): Promise<StripePaymentReconciliationResult> {
   const normalizedEventId = required(textOrNull(eventId), "STRIPE_EVENT_ID_REQUIRED", "Stripe event id is required.");
   try {
-    const result = await db.transaction(async (tx): Promise<StripePaymentReconciliationResult> => {
+    const result = await withOperationalEventScope(() => db.transaction(async (tx): Promise<StripePaymentReconciliationResult> => {
       await lock(tx, `stripe-webhook:${normalizedEventId}`);
       const [event] = await tx.select().from(paymentWebhookEvents).where(and(
         eq(paymentWebhookEvents.provider, "stripe"),
@@ -519,7 +520,7 @@ export async function retryByEvent(eventId: string): Promise<StripePaymentReconc
         paymentId: payment?.id ? String(payment.id) : null,
         invoiceId: reconciled?.updated?.id ? String(reconciled.updated.id) : invoiceId,
       };
-    });
+    }), { origin: 'integration' });
     // This is the shared durable Stripe-payment boundary. Skip duplicate
     // webhook deliveries so a later staff reopen is never immediately undone.
     if (!result.alreadyProcessed && result.effect === "succeeded" && result.invoiceId) {

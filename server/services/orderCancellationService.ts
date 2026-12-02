@@ -3,6 +3,7 @@ import { and, desc, eq, inArray, ne, or } from "drizzle-orm";
 
 import { db } from "../db";
 import { recordOperationalDependency, withOperationalEventScope } from './operationalDependencyEvents';
+import { stageInvoiceTransition } from './invoiceOperationalDependencies';
 import {
   auditLogs,
   fulfillmentEvents,
@@ -752,7 +753,7 @@ export async function cancelOrder(args: {
       await retireInvoicePaymentSessions(tx, { organizationId: args.organizationId, invoiceId: decision.invoiceId, expectedVersion: Number(invoice?.invoiceVersion || 1) });
       const voidNote = `Voided by order cancellation (${reasonLabel})${noteText ? `: ${noteText}` : ""}`;
       const existingNote = String(invoice?.notesInternal || "").trim();
-      await tx
+      const [voidedInvoice] = await tx
         .update(invoices)
         .set({
           status: "void",
@@ -760,7 +761,9 @@ export async function cancelOrder(args: {
           notesInternal: existingNote ? `${existingNote}\n${voidNote}` : voidNote,
           updatedAt: now,
         } as any)
-        .where(and(eq(invoices.organizationId, args.organizationId), eq(invoices.id, decision.invoiceId)));
+        .where(and(eq(invoices.organizationId, args.organizationId), eq(invoices.id, decision.invoiceId))).returning();
+      if (voidedInvoice) stageInvoiceTransition({ organizationId: args.organizationId, invoiceId: decision.invoiceId,
+        previous: invoice, next: voidedInvoice, origin: 'staff' });
       sideEffects.voidedInvoiceIds.push(decision.invoiceId);
     }
 

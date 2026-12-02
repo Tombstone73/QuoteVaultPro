@@ -1,6 +1,8 @@
 import { and, eq } from 'drizzle-orm';
 import { auditLogs, invoices } from '@shared/schema';
 import { db } from '../db';
+import { withOperationalEventScope } from './operationalDependencyEvents';
+import { stageInvoiceTransition } from './invoiceOperationalDependencies';
 import { getInvoiceCustomerReleaseEligibility } from '../lib/invoiceCustomerRelease';
 import { lockInvoicePaymentContext } from './invoicePaymentSession.service';
 import { getBillingOwnershipReview } from './billingOwnershipReview.service';
@@ -14,7 +16,7 @@ export async function releaseInvoiceToCustomer(input: {
   actorUserId: string;
   actorUserName?: string | null;
 }) {
-  return db.transaction(async (tx) => {
+  return withOperationalEventScope(() => db.transaction(async (tx) => {
     await lockInvoicePaymentContext(tx, input.organizationId, [input.invoiceId]);
     const [invoice] = await tx.select().from(invoices).where(and(
       eq(invoices.id, input.invoiceId), eq(invoices.organizationId, input.organizationId),
@@ -29,8 +31,10 @@ export async function releaseInvoiceToCustomer(input: {
     const now = new Date();
     // Deliberately leave status, commercial version, terms, approval and QB
     // checkpoints unchanged. No email or provider work occurs here.
-    await tx.update(invoices).set({ customerReleasedAt: now, customerReleasedByUserId: input.actorUserId, updatedAt: now })
-      .where(and(eq(invoices.id, invoice.id), eq(invoices.organizationId, input.organizationId)));
+    const [updated] = await tx.update(invoices).set({ customerReleasedAt: now, customerReleasedByUserId: input.actorUserId, updatedAt: now })
+      .where(and(eq(invoices.id, invoice.id), eq(invoices.organizationId, input.organizationId))).returning();
+    stageInvoiceTransition({ organizationId: input.organizationId, invoiceId: invoice.id,
+      previous: invoice, next: updated, origin: 'staff' });
     await tx.insert(auditLogs).values({
       organizationId: input.organizationId, userId: input.actorUserId, userName: input.actorUserName || null,
       actionType: 'invoice_customer_released', entityType: 'invoice', entityId: invoice.id,
@@ -39,5 +43,5 @@ export async function releaseInvoiceToCustomer(input: {
       newValues: { customerReleasedAt: now.toISOString(), source: 'staff_manual', invoiceVersion: invoice.invoiceVersion },
     });
     return { releasedAt: now, alreadyReleased: false };
-  });
+  }), { origin: 'staff' });
 }

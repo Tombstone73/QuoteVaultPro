@@ -3,6 +3,8 @@ import { BILLING_OWNERSHIP_REVIEW_MESSAGE } from '@shared/billingOwnershipReview
 import { and, eq, sql } from 'drizzle-orm';
 import { auditLogs, customers, invoices, organizations } from '@shared/schema';
 import { db } from '../db';
+import { withOperationalEventScope } from './operationalDependencyEvents';
+import { stageInvoiceTransition } from './invoiceOperationalDependencies';
 import { lockInvoicePaymentContext } from './invoicePaymentSession.service';
 export { accountingApprovalRevocationPatch, getInvoiceAccountingApprovalState, getInvoiceQuickBooksApprovalEligibility, isInvoiceApprovedForAccounting } from '../lib/invoiceAccountingApproval';
 import { getInvoiceAccountingApprovalState } from '../lib/invoiceAccountingApproval';
@@ -79,7 +81,7 @@ export async function approveInvoicesForAccounting(input: {
       const approvedVersion = Number(invoice.invoiceVersion || 1);
       const contactQuickBooksHold = Boolean(invoice.contactId && !invoice.customerId);
       const shouldQueueInitialSync = autoQueueApprovedInvoices && !hasProviderInvoiceLink && !contactQuickBooksHold;
-      await tx.update(invoices).set({
+      const [updated] = await tx.update(invoices).set({
         ...(establishesInvoiceDate ? { issueDate: invoiceDate, issuedAt: invoiceDate } : {}),
         accountingApprovedAt: now,
         accountingApprovedByUserId: input.actorUserId,
@@ -100,7 +102,9 @@ export async function approveInvoicesForAccounting(input: {
             ? { qbSyncStatus: 'not_synced', qbLastError: null, syncStatus: 'pending', syncError: null }
             : {}),
         updatedAt: now,
-      } as any).where(and(eq(invoices.id, invoice.id), eq(invoices.organizationId, input.organizationId)));
+      } as any).where(and(eq(invoices.id, invoice.id), eq(invoices.organizationId, input.organizationId))).returning();
+      stageInvoiceTransition({ organizationId: input.organizationId, invoiceId: invoice.id,
+        previous: invoice, next: updated, origin: input.source === 'invoice_delivery_automation' ? 'system' : 'staff' });
       await tx.insert(auditLogs).values({
         organizationId: input.organizationId,
         userId: input.actorUserId || null,
@@ -136,5 +140,5 @@ export async function approveInvoicesForAccounting(input: {
       results,
     };
   };
-  return options?.tx ? approve(options.tx) : db.transaction(approve);
+  return options?.tx ? approve(options.tx) : withOperationalEventScope(() => db.transaction(approve), { origin: 'staff' });
 }

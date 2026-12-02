@@ -22,6 +22,7 @@ import { z } from "zod";
 
 import { db } from "../db";
 import { recordOperationalDependency, withOperationalEventScope } from './operationalDependencyEvents';
+import { stageQuoteApprovalTransition } from './quoteApprovalOperationalDependencies';
 import {
   auditLogs,
   companySettings,
@@ -4852,10 +4853,13 @@ export async function approvePortalQuote(req: Request, quoteId: string): Promise
     }
 
     workflowState = await getPortalWorkflowState(quote.id);
-    await db
-      .update(quotes)
-      .set({ status: "active" })
-      .where(and(eq(quotes.id, quote.id), eq(quotes.organizationId, scope.organizationId), eq(quotes.customerId, scope.customerId)));
+    await withOperationalEventScope(async () => {
+      const [updated] = await db.update(quotes).set({ status: "active" })
+        .where(and(eq(quotes.id, quote.id), eq(quotes.organizationId, scope.organizationId), eq(quotes.customerId, scope.customerId)))
+        .returning({ status: quotes.status });
+      if (updated) stageQuoteApprovalTransition({ organizationId: scope.organizationId, quoteId: quote.id,
+        previousStatus: quote.status, nextStatus: updated.status, origin: 'portal' });
+    }, { origin: 'portal' });
     await upsertPortalQuoteWorkflowState(quote.id, {
       status: "customer_approved",
       approvedByCustomerUserId: scope.userId,
@@ -4909,10 +4913,13 @@ export async function declinePortalQuote(req: Request, quoteId: string): Promise
     const order = await getConvertedOrderSummary(scope, quote);
     if (order) throw new PortalAccessError(409, "This quote has already been converted to an order.");
 
-    await db
-      .update(quotes)
-      .set({ status: "canceled" })
-      .where(and(eq(quotes.id, quote.id), eq(quotes.organizationId, scope.organizationId), eq(quotes.customerId, scope.customerId)));
+    await withOperationalEventScope(async () => {
+      const [updated] = await db.update(quotes).set({ status: "canceled" })
+        .where(and(eq(quotes.id, quote.id), eq(quotes.organizationId, scope.organizationId), eq(quotes.customerId, scope.customerId)))
+        .returning({ status: quotes.status });
+      if (updated) stageQuoteApprovalTransition({ organizationId: scope.organizationId, quoteId: quote.id,
+        previousStatus: quote.status, nextStatus: updated.status, origin: 'portal' });
+    }, { origin: 'portal' });
     await upsertPortalQuoteWorkflowState(quote.id, {
       status: "rejected",
       rejectedByUserId: scope.userId,

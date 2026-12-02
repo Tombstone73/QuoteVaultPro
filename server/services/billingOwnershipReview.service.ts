@@ -3,6 +3,8 @@ import { auditLogs, invoices } from '@shared/schema';
 import { hasAdminOrOwnerOperationalRole } from '@shared/roleAccess';
 import { BILLING_OWNERSHIP_REVIEW_MESSAGE, type BillingOwnershipReview } from '@shared/billingOwnershipReview';
 import { db } from '../db';
+import { withOperationalEventScope } from './operationalDependencyEvents';
+import { stageInvoiceTransition } from './invoiceOperationalDependencies';
 import { lockInvoicePaymentContext } from './invoicePaymentSession.service';
 
 export class BillingOwnershipReviewError extends Error {
@@ -42,7 +44,7 @@ export function withBillingOwnershipSyncGuard<T>(organizationId: string, invoice
 export async function acknowledgeBillingOwnershipReview(input: { organizationId: string; invoiceId: string; overrideId: string; actorUserId: string; actorOrgRole: string; reason: string; confirmed: boolean }) {
   requireBillingOwnershipReviewer(input.actorOrgRole);
   if (input.confirmed !== true || !input.reason?.trim()) throw new BillingOwnershipReviewError('Confirm QuickBooks was manually corrected and provide a reconciliation note.', 400);
-  return db.transaction(async tx => {
+  return withOperationalEventScope(() => db.transaction(async tx => {
     await lockInvoicePaymentContext(tx, input.organizationId, [input.invoiceId]);
     const [invoice] = await tx.select().from(invoices).where(and(eq(invoices.organizationId, input.organizationId), eq(invoices.id, input.invoiceId))).for('update');
     if (!invoice) throw new BillingOwnershipReviewError('Invoice not found.', 404);
@@ -53,7 +55,9 @@ export async function acknowledgeBillingOwnershipReview(input: { organizationId:
       actionType: 'invoice_billing_ownership_reconciled', description: 'Staff acknowledged that QuickBooks billing ownership was manually corrected. Accounting approval is still required.',
       newValues: { overrideId: hold.id, reason: input.reason.trim(), customerId: invoice.customerId, contactId: invoice.contactId, acknowledgedAt: new Date().toISOString() } });
     // Keep approval revoked and provider evidence intact. This never queues a send.
-    await tx.update(invoices).set({ qbSyncStatus: 'needs_resync', qbLastError: null, syncError: null, updatedAt: new Date() })
-      .where(and(eq(invoices.organizationId, input.organizationId), eq(invoices.id, invoice.id)));
-  });
+    const [updated] = await tx.update(invoices).set({ qbSyncStatus: 'needs_resync', qbLastError: null, syncError: null, updatedAt: new Date() })
+      .where(and(eq(invoices.organizationId, input.organizationId), eq(invoices.id, invoice.id))).returning();
+    stageInvoiceTransition({ organizationId: input.organizationId, invoiceId: invoice.id,
+      previous: invoice, next: updated, origin: 'staff' });
+  }), { origin: 'staff' });
 }

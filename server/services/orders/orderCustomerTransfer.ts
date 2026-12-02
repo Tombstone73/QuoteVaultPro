@@ -9,6 +9,8 @@ import {
 import { ORDER_CUSTOMER_TRANSFER_STALE, type OrderCustomerTransferPreview, type OrderCustomerTransferResult } from "@shared/orderCustomerTransfer";
 import { BILLING_OWNERSHIP_REVIEW_MESSAGE } from "@shared/billingOwnershipReview";
 import { db } from "../../db";
+import { withOperationalEventScope } from '../operationalDependencyEvents';
+import { stageInvoiceTransition } from '../invoiceOperationalDependencies';
 import { lockInvoiceOrderCreation } from "../../invoicesService";
 import { accountingApprovalRevocationPatch } from "../../lib/invoiceAccountingApproval";
 import { hasAppliedInvoicePayment } from "../../lib/invoicePaymentEvidence";
@@ -239,7 +241,7 @@ export async function transferOrderCustomer(input: Confirmation): Promise<OrderC
   requireBillingOwnershipReviewer(input.actorOrgRole);
   if (!input.confirmed || !input.reason.trim()) throw new BillingOwnershipReviewError("Confirm the transfer and provide a reason.", 400);
   const { orderId, organizationId, actorUserId, requestId } = input;
-  const { result, campaignIds } = await db.transaction(async tx => {
+  const { result, campaignIds } = await withOperationalEventScope(() => db.transaction(async tx => {
     // The Order row serializes concurrent transfers and the audit-backed request key.
     const [locked] = await tx.select({ id: orders.id }).from(orders).where(and(
       eq(orders.organizationId, organizationId), eq(orders.id, orderId))).for("update");
@@ -275,7 +277,7 @@ export async function transferOrderCustomer(input: Confirmation): Promise<OrderC
       const invoiceScope = and(eq(invoices.organizationId, organizationId), eq(invoices.id, invoice.id));
       const nextVersion = invoice.invoiceVersion + 1;
       const previousEmail = sentLogs.filter(log => log.invoiceId === invoice.id).at(-1);
-      await tx.update(invoices).set({
+      const [updatedInvoice] = await tx.update(invoices).set({
         ...accountingApprovalRevocationPatch(invoice, now),
         ...ownership, invoiceVersion: nextVersion,
         modifiedAfterBilling: invoice.modifiedAfterBilling || invoice.status !== "draft",
@@ -287,7 +289,9 @@ export async function transferOrderCustomer(input: Confirmation): Promise<OrderC
         ...(qb ? { accountingApprovedAt: null, accountingApprovedByUserId: null, accountingApprovalRevokedAt: now,
           qbSyncStatus: "needs_resync", qbLastError: BILLING_OWNERSHIP_REVIEW_MESSAGE,
           syncStatus: "skipped", syncError: BILLING_OWNERSHIP_REVIEW_MESSAGE } : {}),
-      }).where(invoiceScope);
+      }).where(invoiceScope).returning();
+      stageInvoiceTransition({ organizationId, invoiceId: invoice.id, previous: invoice,
+        next: updatedInvoice, origin: 'staff' });
       await tx.insert(auditLogs).values({
         organizationId, userId: actorUserId, entityType: "invoice", entityId: invoice.id, entityName: invoiceNumber(invoice),
         actionType: qb ? "invoice_billing_ownership_override" : "invoice_customer_transferred",
@@ -341,7 +345,7 @@ export async function transferOrderCustomer(input: Confirmation): Promise<OrderC
         records: { quoteIds: transferredQuoteIds, invoiceIds, followUps, revokedGuestLinks, revokedProofLinks, canceledJobs, canceledCopies } },
     });
     return { result, campaignIds: [...new Set(canceledJobs.map(job => job.campaignId))] };
-  });
+  }), { origin: 'staff' });
   await Promise.allSettled(campaignIds.map(updateCampaignCompletion));
   return result;
 }

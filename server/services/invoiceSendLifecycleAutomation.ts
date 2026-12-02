@@ -8,6 +8,8 @@ import {
   shouldRecalculateInvoiceDueDateAfterSuccessfulSend,
 } from "@shared/invoiceSendAutomation";
 import { db } from "../db";
+import { withOperationalEventScope } from './operationalDependencyEvents';
+import { stageInvoiceTransition } from './invoiceOperationalDependencies';
 import { approveInvoicesForAccounting } from "./invoiceAccountingApproval.service";
 import { accountingApprovalRevocationPatch } from "../lib/invoiceAccountingApproval";
 import { hasInvoicePaymentTermsStartedOrApprovalHistory } from "@shared/invoicePaymentTerms";
@@ -31,7 +33,7 @@ export async function applyInvoiceSendSuccessLifecycle(input: {
   /** An explicit unapproved-send override must not silently approve accounting. */
   suppressAutomaticAccountingApproval?: boolean;
 }): Promise<InvoiceSendLifecycleResult> {
-  return db.transaction(async (tx) => {
+  return withOperationalEventScope(() => db.transaction(async (tx) => {
     // Acquire before any invoice UPDATE: automatic approval uses this same lock.
     await lockInvoicePaymentContext(tx, input.organizationId, [input.invoiceId]);
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`invoice-send-lifecycle:${input.organizationId}:${input.invoiceId}`}))`);
@@ -87,7 +89,10 @@ export async function applyInvoiceSendSuccessLifecycle(input: {
     }
     updates.lastSentVersion = Number(updates.invoiceVersion || invoice.invoiceVersion || 1);
 
-    await tx.update(invoices).set(updates as any).where(and(eq(invoices.id, invoice.id), eq(invoices.organizationId, input.organizationId)));
+    const [updated] = await tx.update(invoices).set(updates as any)
+      .where(and(eq(invoices.id, invoice.id), eq(invoices.organizationId, input.organizationId))).returning();
+    stageInvoiceTransition({ organizationId: input.organizationId, invoiceId: invoice.id,
+      previous: invoice, next: updated, origin: 'system' });
 
     if (dueDateUpdated) {
       await tx.insert(auditLogs).values({
@@ -117,5 +122,5 @@ export async function applyInvoiceSendSuccessLifecycle(input: {
     }
 
     return { status: nextStatus, isFirstSuccessfulCustomerDelivery, dueDateUpdated, accountingApproved };
-  });
+  }), { origin: 'system' });
 }

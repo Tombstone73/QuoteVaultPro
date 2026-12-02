@@ -1,4 +1,4 @@
-import { withOperationalEventScope } from '../operationalDependencyEvents';
+import { recordOperationalDependency, withOperationalEventScope } from '../operationalDependencyEvents';
 import { hasAdminOrOwnerOperationalRole } from "@shared/roleAccess";
 import { canEditFulfillmentHistoryNotes, fulfillmentHistoryNoteSchema } from "@shared/fulfillmentHistoryNote";
 import { administrativeCorrectionPreview, administrativeReopenSchema, validateAdministrativeReopen, ADMINISTRATIVE_FULFILLMENT_REOPENED } from '@shared/administrativeFulfillment';
@@ -422,6 +422,9 @@ export class FulfillmentService {
         actorUserName: input.actorUserName, reason: 'Close Job Override completed the Order', source: 'close_job_override',
       });
       stageFulfillmentQueue(orgId, input.orderId);
+      if (!['shipped', 'delivered'].includes(String(lockedOrder.fulfillmentStatus ?? '').toLowerCase()))
+        recordOperationalDependency({ organizationId: orgId, entityId: input.orderId,
+          dependencies: ['invoices.ready'], origin: 'staff' });
       return { ...result, alreadyCompleted: false };
     }), { origin: 'staff' });
 
@@ -965,6 +968,9 @@ export class FulfillmentService {
       } else if (pickupToShipping && ticket?.status === 'READY_FOR_PICKUP') {
         await tx.update(orders).set({ fulfillmentStatus: 'pending', updatedAt: new Date().toISOString() })
           .where(and(eq(orders.organizationId, orgId), eq(orders.id, orderId)));
+        if (['shipped', 'delivered'].includes(String(order.fulfillmentStatus ?? '').toLowerCase()))
+          recordOperationalDependency({ organizationId: orgId, entityId: orderId,
+            dependencies: ['invoices.ready'], origin: 'staff' });
       }
       stageFulfillmentQueue(orgId, orderId);
       return { orderId, fulfillmentMethod: effectiveOrderFulfillmentMethod(updated.shippingMethod),
@@ -1236,6 +1242,7 @@ export class FulfillmentService {
         id: orders.id,
         state: orders.state,
         status: orders.status,
+        fulfillmentStatus: orders.fulfillmentStatus,
         productionCompletedAt: orders.productionCompletedAt,
       }).from(orders).where(and(eq(orders.organizationId, orgId), eq(orders.id, orderId))).for('no key update').limit(1);
       if (!order) throw new FulfillmentHttpError(404, 'Order not found', 'NOT_FOUND');
@@ -1255,6 +1262,9 @@ export class FulfillmentService {
         ...(!terminal && order.status === OPERATIONALLY_COMPLETE_STATUS ? { status: 'ready_for_shipment', canonicalState: 'ready' } : {}),
         updatedAt: now.toISOString(),
       }).where(and(eq(orders.organizationId, orgId), eq(orders.id, orderId)));
+      if (['shipped', 'delivered'].includes(String(order.fulfillmentStatus ?? '').toLowerCase()) !== terminal)
+        recordOperationalDependency({ organizationId: orgId, entityId: orderId,
+          dependencies: ['invoices.ready'], origin: 'staff' });
       if (order.state !== (reopeningClosedOrder ? 'production_complete' : order.state)) stageFulfillmentQueue(orgId, orderId);
       if (sourceType === 'PICKUP_HANDOFF' && pickupTicketId) {
         await tx.update(pickupTickets).set({
