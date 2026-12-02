@@ -14,7 +14,7 @@ async function extract(pdf: Buffer) {
   try {
     const { items } = await (await document.getPage(1)).getTextContent();
     return items.flatMap(item => "str" in item && item.str.trim()
-      ? [{ text: item.str, x: item.transform[4], y: item.transform[5], width: item.width }] : []);
+      ? [{ text: item.str, x: item.transform[4], y: item.transform[5], width: item.width, height: item.height }] : []);
   } finally { await document.destroy(); }
 }
 
@@ -45,6 +45,33 @@ test("renders only the check fields and two detachable stubs on a Letter page at
   expect(middle).toEqual(expect.arrayContaining(["12/02/2026", "Synthetic Vendor", "$1,234.07", "PO-482", "Shop supplies"]));
   expect(bottom).toEqual(middle);
   expect(middle).toHaveLength(5);
+});
+
+test.each([
+  ["0.01", "0.01"],
+  ["800.00", "800.00"],
+  ["99999999.99", "99,999,999.99"],
+])("aligns the top numeric amount for %s within the shifted field", async (amount, formattedAmount) => {
+  const runs = await extract(await generateVendorCheckPdf("PO-482", { ...input, amount }));
+  const amountRun = runs.find(run => run.text === formattedAmount);
+  expect(amountRun?.y).toBe(684);
+  expect(amountRun?.x).toBeGreaterThanOrEqual(477 - 0.001);
+  if (amount === "800.00") expect(amountRun?.height).toBe(11);
+  expect(amountRun!.x + amountRun!.width).toBeCloseTo(535, 4);
+
+  const stubAmounts = runs.filter(run => run.text === "$" + formattedAmount);
+  expect(stubAmounts.map(run => run.y)).toEqual([450, 198]);
+  for (const stub of stubAmounts) expect(stub.x + stub.width).toBeCloseTo(558, 4);
+});
+
+test("keeps the widest supported check amount clear of a full-width payee", async () => {
+  const payee = "W".repeat(40);
+  const runs = await extract(await generateVendorCheckPdf("PO-482", { ...input, payee, amount: "99999999.99" }));
+  const top = runs.filter(run => run.y === 684);
+  const payeeRun = top.find(run => run.text === payee)!;
+  const amountRun = top.find(run => run.text === "99,999,999.99")!;
+  expect(amountRun.x - (payeeRun.x + payeeRun.width)).toBeGreaterThanOrEqual(2.999);
+  expect(amountRun.height).toBeGreaterThan(7);
 });
 
 test("moves every section in millimeters and marks the ordinary-paper test separately", async () => {
