@@ -34,7 +34,7 @@ export async function loadVendorPurchasingProposal(scope: Scope,proposalId:strin
   const {fingerprint,...snapshot}=state;
   if (fingerprint!==digest({scope,...snapshot})) throw new Error("Stored purchasing review no longer matches its fingerprint.");
   const current = await resolvePurchasingReview(scope.organizationId,state.effective,state.selections,deps.catalog ?? (await store()).purchasingCatalog);
-  if (digest(current.target) !== digest(review.target) || current.vendor?.id !== review.vendorId || digest(current.reviewedMaterials)!==digest(review.reviewedMaterials) || digest(current.matches) !== digest(state.matches)) throw new Error("Native purchasing facts changed. Review again.");
+  if (current.kind !== state.kind || digest(current.target) !== digest(review.target) || current.vendor?.id !== review.vendorId || digest(current.reviewedMaterials)!==digest(review.reviewedMaterials) || digest(current.matches) !== digest(state.matches)) throw new Error("Native purchasing facts changed. Review again.");
   // jsonb round-trips dates as strings; native resolution restores the validated draft Date.
   return {...review,target:current.target!,reviewedMaterials:review.reviewedMaterials.map(terms=>reviewedPurchaseMaterialSchema.parse(terms))};
 }
@@ -81,27 +81,34 @@ export function createVendorPurchasingBinding(options: {attachmentIds: readonly 
           if (identity.status === "conflict") facts.blockers.unshift("A different original or vendor identity conflicts with this document. Review the existing purchasing record.");
           if (identity.status === "duplicate") { duplicate=identity; facts.blockers.unshift(`Already associated with ${identity.poNumber}; no new PO or association is needed.`); }
         }
-        const summary = `${facts.kind === "estimate" ? "Estimate (not a final invoice)" : facts.kind === "final" ? "Final vendor document" : "Unclassified document"} ${effective.invoiceRef ?? "(reference missing)"} from ${facts.vendor?.name ?? effective.vendorName ?? "unknown vendor"}: ${facts.target?.kind === "existing" ? `associate original to ${effective.poNumber}` : "prepare a draft PO and associate original"}. No receiving or inventory changes.`;
+         const documentLabel = {estimate:"Estimate (not a final invoice)",order_confirmation:"Vendor order confirmation (not proof of payment or receipt of goods)",final:"Final vendor document",unknown:"Unclassified document"}[facts.kind];
+         const summary = `${documentLabel} ${effective.invoiceRef ?? "(reference missing)"} from ${facts.vendor?.name ?? effective.vendorName ?? "unknown vendor"}: ${facts.target?.kind === "existing" ? `associate original to ${effective.poNumber}` : "prepare a draft PO and associate original"}. No receiving or inventory changes.`;
         const fmt = (s: string|null) => s ?? "not supplied";
         const parameters = [{label:"Original",value:file.original.fileName},{label:"Printed document title / classification",value:`${fmt(source.documentTitle)} / ${facts.kind}`},{label:"Vendor",value:fmt(effective.vendorName)},{label:"Matched vendor",value:fmt(facts.vendor?.name ?? null)},{label:"Vendor reference / PO number",value:`${fmt(effective.invoiceRef)} / ${fmt(effective.poNumber)}`},{label:"Date / currency",value:`${fmt(effective.documentDate)} / ${fmt(effective.currency)}`},
           ...effective.lines.map((l,i)=>({label:`Line ${i+1}`,value:`${fmt(l.vendorSku)} | ${fmt(l.description)} | ${fmt(l.quantity)} ${fmt(l.unit)} @ ${fmt(l.unitCost)}; extended ${fmt(l.lineTotal)}. ${facts.matches.find(v=>v.startsWith(`Line ${i+1}:`)) ?? "No match"}`})),
           {label:"Totals",value:`Subtotal ${fmt(effective.subtotal)}; tax ${fmt(effective.tax)}; freight ${fmt(effective.freight)}; other ${effective.otherCharges.map(c=>`${c.description}: ${fmt(c.amount)}`).join(", ") || "none listed"}; total ${fmt(effective.total)}`}];
-        parameters.push(...(effective.otherSourceValues ?? []).map(c=>({label:`Additional source value: ${c.description}`,value:fmt(c.amount)})));
+         parameters.push(...(effective.otherSourceValues ?? []).map(c=>({label:`Additional source value: ${c.description}`,value:fmt(c.amount)})));
+         const materialHandoff = !duplicate && facts.missingMaterialLines.length && context.permissions.includes("assistant.materials.create")
+           ? `No material matched for ${facts.missingMaterialLines.length === 1 ? "line" : "lines"} ${facts.missingMaterialLines.map(i=>i+1).join(", ")}. You can identify an existing material, or ask to review available Material setup options separately. Nothing will be created from this document.` : null;
+         if (materialHandoff) parameters.push({label:"Material matching",value:materialHandoff});
         if (visualNeeded) parameters.unshift({label:"Transcription",value:visualVerification ? "Checked by staff against complete original; not machine-verified." : "Unverified transcription. Compare all fields against original."});
         const changes=(before:Record<string,unknown>,after:Record<string,unknown>,prefix:string) => Object.entries(before).filter(([k,v])=>!Array.isArray(v)&&digest(v)!==digest(after[k])).map(([k,v])=>({label:`Staff correction: ${prefix}${k}`,value:`Source: ${fmt(v as string|null)}; reviewed: ${fmt(after[k] as string|null)}`}));
         parameters.push(...changes(source,effective,""),...source.lines.flatMap((l,i)=>changes(l,effective.lines[i]!,`line ${i+1} `)));
         const formatCharges=(charges:Evidence["otherCharges"])=>charges.map(c=>`${c.description}: ${fmt(c.amount)}`).join("; ") || "none listed";
         if(digest(source.otherCharges)!==digest(effective.otherCharges)) parameters.push({label:"Other charges corrected",value:`Source: ${formatCharges(source.otherCharges)}; reviewed: ${formatCharges(effective.otherCharges)}`});
         if (facts.target?.kind === "draft") parameters.push({label:"Native draft defaults",value:"Unissued; no receipts. Header charges use native value allocation including freight; recorded as expected, not actual costs."});
-        const review = facts.target && facts.vendor && facts.kind !== "unknown" && !facts.blockers.length ? {vendorId:facts.vendor.id,invoiceRef:effective.invoiceRef,documentType:facts.kind,documentDate:/^\d{4}-\d{2}-\d{2}$/.test(effective.documentDate ?? "") ? effective.documentDate : null,original:file.original,target:facts.target,reviewedMaterials:facts.reviewedMaterials,separateDraftConfirmed:selections.target === "draft",summary,parameters} : null;
+         // Native documentType selects reference validation; the reviewed business kind remains in state and the preview.
+         const documentType: Review["documentType"] = facts.kind === "estimate" ? "estimate" : "final";
+         const review = facts.target && facts.vendor && facts.kind !== "unknown" && !facts.blockers.length ? {vendorId:facts.vendor.id,invoiceRef:effective.invoiceRef,documentType,documentDate:/^\d{4}-\d{2}-\d{2}$/.test(effective.documentDate ?? "") ? effective.documentDate : null,original:file.original,target:facts.target,reviewedMaterials:facts.reviewedMaterials,separateDraftConfirmed:selections.target === "draft",summary,parameters} : null;
         const version = (prior?.state.version ?? 0)+1;
         const next = {source,effective,selections,visualVerification,original:file.original,kind:facts.kind,matches:facts.matches,blockers:facts.blockers,review};
         const unchanged = prior && digest({...prior.state,version:0,fingerprint:""}) === digest({...next,version:0,fingerprint:""});
         const state:PurchasingState = unchanged ? prior.state : {...next,version,fingerprint:digest({scope,version,...next})};
         const proposalId = unchanged ? prior.id : await (deps.saveState ?? (await store()).savePurchasingState)(scope,prior?.state.version ?? 0,state);
-        const data = {version:state.version,kind:facts.kind,source,effective,matches:facts.matches,blockers:facts.blockers,duplicate,response:summary,requiresGo:!!review};
-        const result = {status:"succeeded" as const,data};
-        if (!review) return {status:"succeeded",result,presentation:{cards:[{kind:"missing_information",title:"Vendor document review",summary:facts.blockers.slice(0,3).join(" ").slice(0,2000) || summary,details:{reviewKind:"vendor_purchasing",parameters},sourceLinks:[]}]}};
+         const data = {version:state.version,kind:facts.kind,source,effective,matches:facts.matches,blockers:facts.blockers,duplicate,response:summary,...(materialHandoff && {materialHandoff}),requiresGo:!!review};
+         const result = {status:"succeeded" as const,data};
+         if (!review) parameters.push(...facts.blockers.map(value => ({label:"Still needed",value})));
+         if (!review) return {status:"succeeded",result,presentation:{cards:[{kind:"missing_information",title:"Vendor document review",summary:[...facts.blockers.slice(0,3),materialHandoff].filter(Boolean).join(" ").slice(0,2000) || summary,details:{reviewKind:"vendor_purchasing",parameters},sourceLinks:[]}]}};
         const existing = review.target.kind === "existing" ? {action:purchasingCommandNames[0],purchaseOrderId:review.target.purchaseOrderId} : {action:purchasingCommandNames[1]};
         return {status:"succeeded",result,presentation:{cards:[{kind:"action_proposal",title:"Review vendor purchasing document",summary,sourceLinks:[],details:{parameters},plan:{...existing,vendorId:review.vendorId,proposalId,proposalFingerprint:state.fingerprint}}]}};
       } catch { return reject("Vendor document review is unavailable or changed. Verify the original, review version and selected lines. No purchasing records were changed."); }

@@ -8,10 +8,19 @@ const same = (col: SQLWrapper, value: string) => sql`lower(trim(${col})) = lower
 type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 function catalogFor(reader: Tx|typeof db):Catalog {return {
   vendors(org, name) { return reader.select({id:v.id,name:v.name}).from(v).where(and(eq(v.organizationId,org),eq(v.isActive,true),or(same(v.name,name),eq(v.id,name)))).limit(12); },
-  materials(org,vendorId,sku,description,choice) {
-    const filter = choice ? or(eq(m.id,choice),same(m.sku,choice),same(m.name,choice)) : sku ? same(m.vendorSku,sku) : description ? same(m.name,description) : sql`false`;
+  async materials(org,vendorId,sku,description,choice) {
+    const vendor = eq(m.preferredVendorId, vendorId);
+    const selected = choice?.trim(), printedSku = sku?.trim(), printedName = description?.trim();
+    // A staff selection can identify any active tenant material by its native identity.
+    // Supplier identifiers, including a staff-supplied one, only mean something for that vendor.
+    const filter = selected ? or(eq(m.id,selected), same(m.sku,selected), same(m.name,selected), and(vendor,same(m.vendorSku,selected)))
+      : printedSku ? and(vendor,or(same(m.vendorSku,printedSku),and(or(isNull(m.vendorSku),same(m.vendorSku,"")),same(m.sku,printedSku))))
+      : printedName ? and(vendor,same(m.name,printedName)) : undefined;
+    // No silent name fallback after an unknown printed SKU. Parsing hints and vendor notes
+    // are prose (possibly exclusions), not alternate identifiers for a purchase.
+    if (!filter || (choice !== null && !selected)) return [];
     return reader.select({id:m.id,name:m.name,sku:m.sku,vendorSku:m.vendorSku,purchaseUnit:m.vendorCostUnit,conversion:m.inventoryUnitsPerPurchaseUnit,minimum:m.minimumPurchaseQuantity,preferredVendorId:m.preferredVendorId}).from(m)
-      .where(and(eq(m.organizationId,org),eq(m.isActive,true),choice ? undefined : eq(m.preferredVendorId,vendorId),filter)).limit(12);
+      .where(and(eq(m.organizationId,org),eq(m.isActive,true),filter)).orderBy(m.id).limit(12);
   },
   orders(org,vendorId,number) { return reader.select({id:po.id,version:po.version,poNumber:po.poNumber}).from(po).where(and(eq(po.organizationId,org),eq(po.vendorId,vendorId),eq(po.poNumber,number))).limit(2); },
   similarOrders(org,vendorId) { return reader.select({poNumber:po.poNumber}).from(po).where(and(eq(po.organizationId,org),eq(po.vendorId,vendorId))).orderBy(desc(po.createdAt)).limit(6); },

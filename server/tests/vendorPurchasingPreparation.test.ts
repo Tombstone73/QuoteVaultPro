@@ -1,6 +1,10 @@
 import { classifyVendorDocument, correctPurchasingReview, purchasingCorrectionSupported, resolvePurchasingReview, verifyPurchasingEvidence, vendorPurchasingRequestSchema, type Catalog, type Evidence } from "../services/assistant/vendorPurchasingPreparation";
 import { createVendorPurchasingBinding, loadVendorPurchasingProposal, type PurchasingState, type Scope } from "../services/assistant/vendorPurchasingBinding";
 import type { AssistantOperatorTrustedContext } from "../services/assistant/operatorRuntime";
+import { applyVendorDocument } from "../services/purchasing/vendorDocumentService";
+import { jest } from "@jest/globals";
+
+jest.mock("../services/purchasing/vendorDocumentService",()=>({applyVendorDocument:jest.fn()}));
 
 const attachmentId="29deb76b-89fe-43d1-9dec-7e22baf36db8";
 const scope={organizationId:"org",userId:"actor",conversationId:"chat"};
@@ -9,10 +13,10 @@ const source:Evidence={documentTitle:"Checkout",vendorName:"Acme",invoiceRef:nul
 const text="Acme Checkout 2026-11-30 USD 2.47 freight 0.00\n"+excerpt;
 const material={id:"m",name:"Film",sku:"internal",vendorSku:sku,purchaseUnit:"roll"};
 const catalog:Catalog={vendors:async()=>[{id:"v",name:"Acme"}],materials:async()=>[material],orders:async()=>[{id:"po",poNumber:"PO-1",version:7}]};
-function session() {
+function session(originalText=text, nativeCatalog=catalog) {
   let row:{id:string;state:PurchasingState}|null=null;
-  const readOriginal=jest.fn(async (_scope:Scope,id:string)=>({original:{attachmentId:id,fileRecordId:"original-record",fileName:"estimate.txt",mimeType:"text/plain",sha256:"1".repeat(64)},text,complete:true}));
-  const deps={readState:async(s:Scope)=>Object.keys(scope).every(k=>s[k as keyof Scope]===scope[k as keyof Scope]) ? row : null,readOriginal,catalog,
+  const readOriginal=jest.fn(async (_scope:Scope,id:string)=>({original:{attachmentId:id,fileRecordId:"original-record",fileName:"estimate.txt",mimeType:"text/plain",sha256:"1".repeat(64)},text:originalText,complete:true}));
+  const deps={readState:async(s:Scope)=>Object.keys(scope).every(k=>s[k as keyof Scope]===scope[k as keyof Scope]) ? row : null,readOriginal,catalog:nativeCatalog,
     identity:jest.fn(async()=>({status:"new" as const})),saveState:jest.fn(async(_scope:Scope,version:number,state:PurchasingState)=>{
       expect(version).toBe(row?.state.version ?? 0);row={id:"task",state};return row.id;
     })};
@@ -34,7 +38,7 @@ describe("vendor purchasing preparation",()=>{
     expect(purchasingCorrectionSupported({otherCharges:[]},"Change freight to 2")).toBe(false);
     expect(purchasingCorrectionSupported({otherCharges:[]},"Clear all other charges.")).toBe(true);
   });
-  it.each([["Shopping cart","estimate"],["Pro forma invoice","estimate"],["Purchase Confirmation","final"],["Invoice","final"],["Statement","unknown"]])("classifies %s",(title,kind)=>expect(classifyVendorDocument(title)).toBe(kind));
+  it.each([["Shopping cart","estimate"],["Pro forma invoice","estimate"],["Purchase Confirmation","order_confirmation"],["Invoice","final"],["Statement","unknown"]])("classifies %s",(title,kind)=>expect(classifyVendorDocument(title)).toBe(kind));
   it("verifies actual line excerpts and rejects invented costs",()=>{
     expect(verifyPurchasingEvidence(source,text)).toBe(true);
     expect(verifyPurchasingEvidence({...source,lines:[{...source.lines[0]!,unitCost:"5.00"}]},text)).toBe(false);
@@ -76,7 +80,8 @@ describe("vendor purchasing preparation",()=>{
   });
   it("retains a non-executable estimate, issues a versioned review after correction, and invalidates a superseded GO",async()=>{
     const h=session(); const initial=await h.call({mode:"extract",attachmentId,evidence:source});
-    expect(initial.presentation?.cards[0]?.kind).toBe("missing_information"); expect(h.state().source.tax).toBeNull();expect(h.state().blockers.join(" ")).toMatch(/tax or freight/);
+    expect(initial.presentation?.cards[0]?.kind).toBe("missing_information"); expect(h.state().source.tax).toBeNull();
+    expect(h.state().blockers).toEqual(["Confirm tax, including explicit zero when none. Missing is not zero."]);
     expect(h.deps.readOriginal).toHaveBeenCalledWith(expect.objectContaining(scope),attachmentId);
     const ready=await h.call({mode:"correct",expectedVersion:1,changes:{header:{tax:"0.00"}}},[]);
     expect(ready.presentation?.cards[0]).toMatchObject({kind:"action_proposal",plan:{action:"purchasing.create_draft_from_vendor_document",proposalId:"task",vendorId:"v"}});
@@ -88,4 +93,131 @@ describe("vendor purchasing preparation",()=>{
     expect(h.state().review).toBeNull(); await expect(loadVendorPurchasingProposal(scope,"task",state.fingerprint,h.deps)).rejects.toThrow();
   });
 });
-import { jest } from "@jest/globals";
+describe("purchasing confirmation reconciliation",()=>{
+  const merchandise={description:"Merchandise Subtotal",amount:"200.00"};
+  const beforeTax={description:"Total Before Tax",amount:"212.00"};
+  const fee={description:"Handling Fee",amount:"2.00"};
+  const confirmation:Evidence={...source,documentTitle:"Order Confirmation",vendorName:"GRIMCO",invoiceRef:"CONF-42",
+    subtotal:"200.00",freight:"10.00",tax:"17.00",total:"229.00",otherCharges:[fee],otherSourceValues:[merchandise,beforeTax],
+    lines:[{...source.lines[0]!,quantity:"2.00",unitCost:"100.0000",lineTotal:"200.0000",excerpt:"V-002 Film 2.00 roll 100.0000 200.0000"}]};
+  const original=`GRIMCO Order Confirmation CONF-42 2026-11-30 USD
+V-002 Film 2.00 roll 100.0000 200.0000
+Subtotal 200.00
+Merchandise Subtotal 200.00
+Freight 10.00
+Handling Fee 2.00
+Total Before Tax 212.00
+Sales Tax 17.00
+Total 229.00`;
+  const grimco:Catalog={...catalog,vendors:async()=>[{id:"v",name:"GRIMCO"}]};
+  const resolve=(patch:Partial<Evidence>,lookup=grimco)=>resolvePurchasingReview("org",{...confirmation,...patch},{target:"draft",materials:{}},lookup);
+
+  it("reconciles two roll lines to 967.94 without treating before-tax as zero tax",async()=>{
+    const rows = [["BL-PP541507030","2","238.00","476.00"],["IM2201-54","3","163.98","491.94"]].map(([vendorSku,quantity,unitCost,lineTotal])=>({...confirmation.lines[0]!,vendorSku,quantity,unitCost,lineTotal}));
+    const evidence = { lines:rows, subtotal:"967.94", freight:"0.00", total:null, otherCharges:[], otherSourceValues:[{description:"Merchandise Total",amount:"967.94"},{description:"Total before tax",amount:"967.94"}] };
+    const lookup = {...grimco, materials:async (_org:string,_vendor:string,sku:string|null)=>[{...material,id:`roll-${sku}`,vendorSku:sku,purchaseUnit:"roll"}]};
+    expect((await resolve({...evidence,tax:null},lookup)).blockers).toEqual([expect.stringMatching(/tax/i)]);
+    expect((await resolve({...evidence,tax:"0.00"},lookup)).target).toMatchObject({kind:"draft",data:{shippingTotal:"0.00",taxTotal:"0.00",otherCharges:[],lineItems:[{quantityOrdered:"2",unitCost:"238.00"},{quantityOrdered:"3",unitCost:"163.98"}]}});
+  });
+  it("cannot add a printed subtotal as an allocatable fee even without a grand total",async()=>{
+    const result=await resolve({otherCharges:[merchandise],otherSourceValues:[],total:null});
+    expect(result.target).toBeNull(); expect(result.blockers.join(" ")).toMatch(/cannot be added as a PO charge/i);
+  });
+
+  it("keeps both printed totals as evidence and prepares only the reconciled native draft proposal",async()=>{
+    const h=session(original,grimco);
+    const result=await h.call({mode:"extract",attachmentId,evidence:confirmation,target:"draft"},[attachmentId],undefined,"Prepare a separate new draft purchase order.");
+    expect(h.state().blockers).toEqual([]);
+    expect(result.presentation?.cards).toEqual([expect.objectContaining({kind:"action_proposal",plan:expect.objectContaining({action:"purchasing.create_draft_from_vendor_document",proposalId:"task",proposalFingerprint:h.state().fingerprint})})]);
+    expect(h.state().source).toEqual(confirmation);
+    expect(h.state().kind).toBe("order_confirmation");
+    const proposal=await loadVendorPurchasingProposal(scope,"task",h.state().fingerprint,h.deps);
+    expect(proposal.summary).toMatch(/^Vendor order confirmation\b/i);
+    expect(proposal.summary).not.toMatch(/\binvoice\b/i);
+    expect(proposal.parameters).toEqual(expect.arrayContaining(confirmation.otherSourceValues!.map(v=>({label:`Additional source value: ${v.description}`,value:v.amount}))));
+    expect(proposal.target).toEqual({kind:"draft",data:{vendorId:"v",issueDate:new Date("2026-11-30T00:00:00Z"),
+      lineItems:[{materialId:"m",description:"Film",vendorSku:sku,quantityOrdered:"2.00",unitCost:"100.0000"}],
+      shippingTotal:"10.00",taxTotal:"17.00",otherCharges:[{...fee,allocatable:true}]}});
+    expect(h.deps.saveState).toHaveBeenCalledTimes(1);
+    expect(applyVendorDocument).not.toHaveBeenCalled();
+  });
+  it("does not use the tax word in Total Before Tax as evidence of an actual tax charge",async()=>{
+    const h=session(original.replace("\nSales Tax 17.00\nTotal 229.00",""),grimco);
+    const result=await h.call({mode:"extract",attachmentId,evidence:{...confirmation,tax:"212.00",total:null},target:"draft"},[attachmentId],undefined,"Prepare a separate new draft purchase order.");
+    expect(result.presentation?.cards[0]?.kind).toBe("missing_information");
+    expect(h.state().review).toBeNull();
+  });
+  it("does not turn a staff pre-tax subtotal into a tax correction",async()=>{
+    const h=session(original,grimco);
+    await h.call({mode:"extract",attachmentId,evidence:{...confirmation,tax:null},target:"draft"},[attachmentId],undefined,"Prepare a separate new draft purchase order.");
+    const result=await h.call({mode:"correct",expectedVersion:h.state().version,changes:{header:{tax:"212.00"}}},[attachmentId],undefined,"Total before tax 212.00");
+    expect(result.status).toBe("rejected");expect(h.state().effective.tax).toBeNull();expect(h.state().review).toBeNull();
+  });
+
+  it.each([
+    ["merchandise subtotal off by a cent",{otherSourceValues:[{...merchandise,amount:"200.01"},beforeTax]}],
+    ["before-tax total omits the fee",{otherSourceValues:[merchandise,{...beforeTax,amount:"210.00"}]}],
+    ["before-tax total includes actual tax",{otherSourceValues:[merchandise,{...beforeTax,amount:"229.00"}]}],
+    ["conflicting copies of the merchandise subtotal",{otherSourceValues:[merchandise,{...merchandise,amount:"201.00"},beforeTax]}],
+    ["grand total omits tax",{total:"212.00"}],
+  ] satisfies [string,Partial<Evidence>][])('blocks %s',async(_case,patch)=>{
+    const facts=await resolve(patch);
+    expect(facts.target).toBeNull();
+    expect(facts.blockers.join(" ")).toMatch(/total|reconcil/i);
+  });
+
+  it.each(["Discount","Store Credit","Merchandise Subtotal Adjustment","Total Before Tax Estimate","Balance carried forward"])("does not discard or map the source value %s",async description=>{
+    const facts=await resolve({otherSourceValues:[merchandise,beforeTax,{description,amount:"200.00"}]});
+    expect(facts.target).toBeNull();
+    expect(facts.blockers.join(" ")).toContain(description);
+  });
+  it.each(["Discount","Credit"])("does not map %s to a positive charge even if the arithmetic reconciles",async description=>{
+    const facts=await resolve({otherCharges:[{...fee,description}]});
+    expect(facts.target).toBeNull();
+    expect(facts.blockers.join(" ")).toMatch(/discount|credit/i);
+  });
+  const zero={tax:"0.00",freight:"0.00",total:"202.00",otherSourceValues:[merchandise,{...beforeTax,amount:"202.00"}]};
+  it("preserves explicit zero tax and freight alongside a printed before-tax total",async()=>{
+    const facts=await resolve(zero);
+    expect(facts.blockers).toEqual([]);
+    expect(facts.target).toMatchObject({kind:"draft",data:{taxTotal:"0.00",shippingTotal:"0.00",otherCharges:[{...fee,allocatable:true}]}});
+  });
+  it.each(["tax","freight"] as const)("does not infer missing %s as zero from a matching before-tax and grand total",async field=>{
+    const facts=await resolve({...zero,[field]:null});
+    expect(facts.target).toBeNull();
+    expect(facts.blockers.join(" ")).toMatch(new RegExp(field,"i"));
+  });
+  it.each([["documentDate",/date/i],["currency",/currency|USD/i]] as const)("still requires %s",async(field,reason)=>{
+    const facts=await resolve({[field]:null});
+    expect(facts.target).toBeNull();expect(facts.blockers.join(" ")).toMatch(reason);
+  });
+  it("does not turn a roll into native items or create an unmatched material",async()=>{
+    const mismatch=await resolve({},{...grimco,materials:async()=>[{...material,purchaseUnit:"item",conversion:"50"}]});
+    expect(mismatch.target).toBeNull();expect(mismatch.blockers.join(" ")).toMatch(/line 1.*unit/i);
+    const unmatched=await resolve({},{...grimco,materials:async()=>[]});
+    expect(unmatched.target).toBeNull();expect(unmatched.blockers.join(" ")).toMatch(/line 1.*material/i);
+  });
+  it("reconciles the same printed amounts for an unrelated vendor",async()=>{
+    const facts=await resolve({vendorName:"Acme"},catalog);
+    expect(facts.blockers).toEqual([]);
+    expect(facts.target).toMatchObject({kind:"draft",data:{vendorId:"v",taxTotal:"17.00",shippingTotal:"10.00",otherCharges:[{...fee,allocatable:true}]}});
+  });
+  it.each([false,true])("withholds a proposal for unmatched material (material setup permission: %s)",async canCreate=>{
+    const h=session(original,{...grimco,materials:async()=>[]});
+    const permissions=["assistant.internal_staff","assistant.purchasing.attach_vendor_document","assistant.purchasing.create_draft_from_vendor_document"];
+    if(canCreate) permissions.push("assistant.materials.create");
+    const result=await h.call({mode:"extract",attachmentId,evidence:confirmation,target:"draft"},[attachmentId],permissions,"Prepare a separate new draft purchase order.");
+    expect(result.presentation?.cards).toEqual([expect.objectContaining({kind:"missing_information"})]);
+    expect(h.state().review).toBeNull();
+    expect(h.state().blockers.join(" ")).toMatch(/line 1.*material/i);
+    const summary=result.presentation!.cards[0]!.summary;
+    if(canCreate) expect(summary).toMatch(/material setup options separately/i);
+    else expect(summary).not.toMatch(/material setup/i);
+    expect(applyVendorDocument).not.toHaveBeenCalled();
+  });
+  it.each(["Merchandise Total","Items Subtotal","Subtotal"])("treats the exact label %s as a merchandise checkpoint, not a fee",async description=>{
+    const facts=await resolve({otherSourceValues:[{...merchandise,description},beforeTax]});
+    expect(facts.blockers).toEqual([]);
+    expect(facts.target).toMatchObject({kind:"draft",data:{otherCharges:[{...fee,allocatable:true}]}});
+  });
+});
