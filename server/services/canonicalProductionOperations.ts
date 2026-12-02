@@ -12,6 +12,7 @@ import { assertParentOrderInProductionForJob } from "./orderProductionGate";
 import { canonicalPrepressOperations } from "./canonicalPrepressOperations";
 import { executeReviewedProductionIntake, previewReviewedProductionIntake, scheduleOrderLineItemsForProduction, type ReviewedProductionIntakeInput, type ExecuteReviewedProductionIntakeInput } from "./productionScheduling";
 import { resolveProductionCompletionLineItemState } from "./productionCompletionLineItemState";
+import { hasOperationalEventScope, recordOperationalDependency, withOperationalEventScope } from './operationalDependencyEvents';
 
 type ProductionTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
@@ -37,7 +38,7 @@ export class CanonicalProductionOperations {
   }
 
   async startJob(input: { organizationId: string; actorUserId?: string | null; jobId: string }) {
-    return db.transaction((tx) => this.startJobInTransaction(tx, input));
+    return withOperationalEventScope(() => db.transaction((tx) => this.startJobInTransaction(tx, input)), { origin: 'staff' });
   }
 
   async assertStandaloneJob(tx: ProductionTransaction, organizationId: string, jobId: string) {
@@ -154,6 +155,8 @@ export class CanonicalProductionOperations {
     }).where(and(eq(orderLineItems.orderId, orderId), eq(orderLineItems.id, lineItemId)))
       .returning({ id: orderLineItems.id });
     if (!line) throw new CanonicalProductionOperationError('Order line not found.', 404, 'LINE_ITEM_NOT_FOUND');
+    if (hasOperationalEventScope()) recordOperationalDependency({ organizationId, entityId: orderId,
+      dependencies: ['fulfillment.queue'], origin: 'staff' });
     return { fullyCompleted };
   }
 

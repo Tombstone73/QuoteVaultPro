@@ -1,3 +1,4 @@
+import { withOperationalEventScope } from '../operationalDependencyEvents';
 import { createHash } from 'node:crypto';
 import { and, eq, inArray, isNull, notInArray, or, sql } from 'drizzle-orm';
 import { canEditFulfillmentHistoryNotes } from '@shared/fulfillmentHistoryNote';
@@ -215,7 +216,7 @@ export async function completeSelectedProductionFromFulfillment(input: OverrideA
   const { organizationId, orderId, actorUserId, clientRequestId } = input;
   const items = [...input.items].sort((a, b) => a.lineItemId.localeCompare(b.lineItemId));
   const requestHash = createHash('sha256').update(JSON.stringify(items)).digest('hex');
-  const result = await db.transaction(async tx => {
+  const result = await withOperationalEventScope(() => db.transaction(async tx => {
     const safeActorUserId = await resolveExistingActorUserId(tx, actorUserId);
     if (!safeActorUserId) throw new FulfillmentHttpError(401, 'Staff account not found.', 'FULFILLMENT_PRODUCTION_ACTOR_REQUIRED');
     // Ownership and combined-run allocation use the same sorted line locks.
@@ -304,7 +305,7 @@ export async function completeSelectedProductionFromFulfillment(input: OverrideA
       organizationId, orderId, actorUserId, productionJobId: pendingHandoff.jobId,
     });
     return { replayed: false, handedOff: handoff?.changed ? pendingHandoff : null };
-  }).catch((error: unknown) => {
+  }), { origin: 'staff' }).catch((error: unknown) => {
     const retry = productionOverrideRetryError(error);
     if (retry) throw new FulfillmentHttpError(retry.status, retry.message, retry.code);
     throw error;
@@ -322,7 +323,7 @@ export async function completeSelectedProductionFromFulfillment(input: OverrideA
 export async function completeProductionFromFulfillment(input: FulfillmentProductionCompletionInput) {
   assertFulfillmentOperator(input.actorOrgRole);
 
-  const result = await db.transaction(async (tx) => {
+  const result = await withOperationalEventScope(() => db.transaction(async (tx) => {
     await lockOrderProductionOverrideLines(tx, input.organizationId, input.orderId);
     // Production's normal completion path uses this same job lock. It serializes
     // repeated clicks and competing Production/Fulfillment completions.
@@ -454,7 +455,7 @@ export async function completeProductionFromFulfillment(input: FulfillmentProduc
           productionCompleteQuantity: after.productionCompleteQuantity,
           readyWaitingQuantity: after.readyWaitingQuantity }, completedAt: new Date().toISOString() } });
     return { replayed: false, productionJobId: job.id, orderId: input.orderId, lineItemId: input.lineItemId };
-  });
+  }), { origin: 'staff' });
 
   if (!result.replayed) {
     await applyWorkflowStatusPillFailSoft({ organizationId: input.organizationId, orderId: input.orderId,

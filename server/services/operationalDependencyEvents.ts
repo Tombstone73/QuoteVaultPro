@@ -19,7 +19,13 @@ export interface OperationalDependencyEvent {
   /** Monotonic only within this process. Not a durable database version. */
   sequence: number;
   occurredAt: string;
+  /** Changed pickup or shipped clock anchors for a future targeted retention scheduler. Null clears an anchor. */
+  retentionChanges?: readonly OperationalRetentionChange[];
 }
+
+export type OperationalRetentionChange = {
+  kind: 'pickup' | 'shipped'; entityId: string; effectiveAt: string | null;
+};
 
 export type OperationalEventSubscriber = (event: OperationalDependencyEvent) => void | Promise<void>;
 export interface OperationalEventPublisher {
@@ -50,7 +56,8 @@ export class InProcessOperationalEventPublisher implements OperationalEventPubli
 
 let publisher: OperationalEventPublisher = new InProcessOperationalEventPublisher();
 let sequence = 0;
-type Pending = { dependencies: Set<OperationalDependency>; entityIds: Set<string>; origin: OperationalEventOrigin; correlationId?: string };
+type Pending = { dependencies: Set<OperationalDependency>; entityIds: Set<string>; origin: OperationalEventOrigin;
+  correlationId?: string; retentionChanges: Map<string, OperationalRetentionChange> };
 type Scope = Map<string, Pending>;
 const scopes = new AsyncLocalStorage<Scope>();
 const scopeOrigins = new WeakMap<Scope, OperationalEventOrigin>();
@@ -59,6 +66,7 @@ const scopeOrigins = new WeakMap<Scope, OperationalEventOrigin>();
 export function recordOperationalDependency(input: {
   organizationId: string; dependencies: readonly OperationalDependency[];
   entityId?: string; origin: OperationalEventOrigin; correlationId?: string;
+  retentionChange?: OperationalRetentionChange;
 }): void {
   if (!input.dependencies.length) return;
   const scope = scopes.getStore();
@@ -66,9 +74,11 @@ export function recordOperationalDependency(input: {
   const pending = scope.get(input.organizationId) ?? {
     dependencies: new Set<OperationalDependency>(), entityIds: new Set<string>(),
     origin: scopeOrigins.get(scope) ?? input.origin, correlationId: input.correlationId,
+    retentionChanges: new Map<string, OperationalRetentionChange>(),
   };
   input.dependencies.forEach((dependency) => pending.dependencies.add(dependency));
   if (input.entityId) pending.entityIds.add(input.entityId);
+  if (input.retentionChange) pending.retentionChanges.set(`${input.retentionChange.kind}:${input.retentionChange.entityId}`, input.retentionChange);
   scope.set(input.organizationId, pending);
 }
 
@@ -79,9 +89,11 @@ function mergePending(from: Scope, into: Scope): void {
     const parent = into.get(organizationId) ?? {
       dependencies: new Set<OperationalDependency>(), entityIds: new Set<string>(),
       origin: entry.origin, correlationId: entry.correlationId,
+      retentionChanges: new Map<string, OperationalRetentionChange>(),
     };
     entry.dependencies.forEach((dependency) => parent.dependencies.add(dependency));
     entry.entityIds.forEach((entityId) => parent.entityIds.add(entityId));
+    entry.retentionChanges.forEach((change, key) => parent.retentionChanges.set(key, change));
     into.set(organizationId, parent);
   });
 }
@@ -103,6 +115,7 @@ export async function withOperationalEventScope<T>(work: () => Promise<T>, optio
         id: randomUUID(), organizationId, dependencies: Array.from(entry.dependencies).sort(),
         entityIds: Array.from(entry.entityIds).sort(), origin: entry.origin,
         correlationId: entry.correlationId, sequence: ++sequence, occurredAt: new Date().toISOString(),
+        ...(entry.retentionChanges.size ? { retentionChanges: Array.from(entry.retentionChanges.values()) } : {}),
       };
       try {
         void Promise.resolve(publisher.publish(event)).catch((error) => {

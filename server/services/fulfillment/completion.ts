@@ -7,6 +7,8 @@ import { isCanceledOrder } from '@shared/operationalState';
 import { FulfillmentDashboardRepo } from './repository';
 import { readFulfillmentDelivery } from './deliveryReadModel';
 import { FulfillmentHttpError } from './types';
+import { hasOperationalEventScope, withOperationalEventScope } from '../operationalDependencyEvents';
+import { stageFulfillmentQueue } from './repository';
 
 type CompletionInput = { organizationId: string; orderId: string; actorUserId: string; actorOrgRole: string;
   reason: string; clientRequestId: string; expectedDeliveredByLine?: Record<string, number>; items?: Array<{ orderLineItemId: string; quantity: number; shipmentId?: string }> };
@@ -16,7 +18,7 @@ type CompletionInput = { organizationId: string; orderId: string; actorUserId: s
 export async function recordFulfillmentCompletion(input: CompletionInput, action: 'delivered' | 'archive', database = db) {
   if (!canEditFulfillmentHistoryNotes(input.actorOrgRole)) throw new FulfillmentHttpError(403, 'Fulfillment operator access is required.', 'FULFILLMENT_FORBIDDEN');
   if (input.reason.trim().length < 10) throw new FulfillmentHttpError(400, 'Provide a reason for this confirmation.', 'REASON_REQUIRED');
-  return database.transaction(async tx => {
+  const commit = () => database.transaction(async tx => {
     const [order] = await tx.select().from(orders).where(and(eq(orders.organizationId, input.organizationId), eq(orders.id, input.orderId))).for('no key update');
     if (!order) throw new FulfillmentHttpError(404, 'Order not found.', 'NOT_FOUND');
     if (isCanceledOrder(order)) throw new FulfillmentHttpError(409, 'Canceled orders cannot advance fulfillment.', 'ORDER_CANCELLED');
@@ -70,6 +72,11 @@ export async function recordFulfillmentCompletion(input: CompletionInput, action
       .where(and(eq(orders.organizationId, input.organizationId), eq(orders.id, input.orderId)));
     await tx.insert(auditLogs).values({ organizationId: input.organizationId, userId: input.actorUserId, actionType: eventType.toLowerCase(),
       entityType: 'order', entityId: input.orderId, description: input.reason, newValues: { eventId: event.id, items: deliveries, complete, carrierObservation: false, financialStateChanged: false } });
+    stageFulfillmentQueue(input.organizationId, input.orderId);
     return { eventId: event.id, complete, replayed: false };
   });
+  // A borrowed executor may be inside a larger caller transaction. Only its
+  // owner can publish after that outer commit.
+  return database === db || hasOperationalEventScope()
+    ? withOperationalEventScope(commit, { origin: 'staff' }) : commit();
 }

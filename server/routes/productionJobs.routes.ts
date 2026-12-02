@@ -1,3 +1,4 @@
+import { withOperationalEventScope } from '../services/operationalDependencyEvents';
 import { inkIssueStationSchema, productionInkIssueSchema } from "@shared/productionInkIssue";
 import { listProductionInkOptions, ProductionInkIssueError, recordProductionInkIssue } from "../services/productionInkIssue";
 import { resolveProductionItemLocation } from "../services/productionItemLocation";
@@ -34,6 +35,8 @@ import { ACTIVE_PRODUCTION_RUN_STATUSES } from "@shared/productionRunLifecycle";
 import { getProductionMachineOptions } from "@shared/productionMachineOptions";
 
 import { db } from "../db";
+import { hasOperationalEventScope, recordOperationalDependency } from '../services/operationalDependencyEvents';
+import { stageProductionJobOperationalDependencies } from '../services/productionOperationalDependencies';
 import { getRequestOrganizationId } from "../tenantContext";
 import {
   appendEvent,
@@ -479,6 +482,8 @@ export async function completeProductionJobWorkflow(
         payload: { eventType: "partial_production_completed", source: "fulfillment", ...fulfillmentCompletion,
           standaloneProductionCompletedQuantity: updated.standaloneProductionCompletedQuantity },
       });
+      if (hasOperationalEventScope()) recordOperationalDependency({ organizationId: args.organizationId,
+        dependencies: ['fulfillment.queue'], entityId: job.orderId, origin: 'staff' });
       return job;
     }
   }
@@ -500,6 +505,12 @@ export async function completeProductionJobWorkflow(
       updatedAt: now,
     })
     .where(and(eq(productionJobs.organizationId, args.organizationId), eq(productionJobs.id, args.jobId)));
+  stageProductionJobOperationalDependencies({ organizationId: args.organizationId, jobId: job.id,
+    previous: job, next: { stationKey: job.stationKey, status: 'done' }, origin: 'staff' });
+  if (hasOperationalEventScope() && completionRoute.kind === 'route' && completionRoute.route.stationKey === FULFILLMENT_STATION_KEY) {
+    recordOperationalDependency({ organizationId: args.organizationId,
+      dependencies: ['fulfillment.queue'], entityId: job.orderId, origin: 'staff' });
+  }
 
   if (job.lineItemId && job.orderId) {
     if (!manualOverride) {
@@ -778,6 +789,8 @@ export async function updateProductionJobStatusWorkflow(
     .update(productionJobs)
     .set(updateData)
     .where(and(eq(productionJobs.organizationId, args.organizationId), eq(productionJobs.id, args.jobId)));
+  stageProductionJobOperationalDependencies({ organizationId: args.organizationId, jobId: job.id,
+    previous: job, next: { stationKey: job.stationKey, status: args.status }, origin: 'staff' });
 
   let replacementOwnerId: string | null = null;
   if (retainProductionOwner && job.lineItemId) {
@@ -3124,7 +3137,7 @@ export function registerProductionJobsRoutes(
         const nextStationKey = parsed.data.stationKey.trim();
         const nextStepKey = parsed.data.stepKey.trim();
 
-        const result = await db.transaction(async (tx) => {
+        const result = await withOperationalEventScope(() => db.transaction(async (tx) => {
           const rows = await tx
             .select({
               id: productionJobs.id,
@@ -3213,7 +3226,7 @@ export function registerProductionJobsRoutes(
             .limit(1);
 
           return updatedRows[0];
-        });
+        }), { origin: 'staff' });
 
         res.json({ success: true, data: result });
       } catch (error: any) {
@@ -3253,7 +3266,7 @@ export function registerProductionJobsRoutes(
       const jobId = String(req.params.jobId || "");
       const now = new Date();
 
-      const result = await db.transaction(async (tx) => {
+      const result = await withOperationalEventScope(() => db.transaction(async (tx) => {
         const rows = await tx
           .select({
             id: productionJobs.id,
@@ -3304,7 +3317,7 @@ export function registerProductionJobsRoutes(
           .where(and(eq(productionJobs.organizationId, organizationId), eq(productionJobs.id, jobId)))
           .limit(1);
         return updatedRows[0];
-      });
+      }), { origin: 'staff' });
 
       res.json({ success: true, data: result });
     } catch (error: any) {
@@ -3447,7 +3460,7 @@ export function registerProductionJobsRoutes(
       const jobIds = dedupeProductionJobIds(parsed.data.jobIds);
       if (jobIds.length > MAX_PRODUCTION_BULK_ITEMS) return res.status(400).json({ error: `A maximum of ${MAX_PRODUCTION_BULK_ITEMS} jobs can be started at once.` });
 
-      const updated = await db.transaction(async (tx) => {
+      const updated = await withOperationalEventScope(() => db.transaction(async (tx) => {
         await loadAndValidateBulkJobs(tx, {
           organizationId,
           jobIds,
@@ -3464,7 +3477,7 @@ export function registerProductionJobsRoutes(
           }));
         }
         return results;
-      });
+      }), { origin: 'staff' });
 
       return res.json({ success: true, data: {
         requestedItemCount: parsed.data.jobIds.length,
@@ -3494,7 +3507,7 @@ export function registerProductionJobsRoutes(
       const jobIds = dedupeProductionJobIds(parsed.data.jobIds);
       if (jobIds.length > MAX_PRODUCTION_BULK_ITEMS) return res.status(400).json({ error: `A maximum of ${MAX_PRODUCTION_BULK_ITEMS} jobs can be updated at once.` });
 
-      const updated = await db.transaction(async (tx) => {
+      const updated = await withOperationalEventScope(() => db.transaction(async (tx) => {
         await loadAndValidateBulkJobs(tx, {
           organizationId,
           jobIds,
@@ -3525,7 +3538,7 @@ export function registerProductionJobsRoutes(
             })));
         }
         return results;
-      });
+      }), { origin: 'staff' });
 
       return res.json({ success: true, data: {
         requestedItemCount: parsed.data.jobIds.length,
@@ -3563,7 +3576,7 @@ export function registerProductionJobsRoutes(
       const userId = getUserId(req.user) ?? null;
       const assignedPrinterName = printerName || printerId;
 
-      const updated = await db.transaction(async (tx) => {
+      const updated = await withOperationalEventScope(() => db.transaction(async (tx) => {
         const jobs = await loadAndValidateBulkJobs(tx, {
           organizationId,
           jobIds,
@@ -3599,7 +3612,7 @@ export function registerProductionJobsRoutes(
           });
         }
         return jobs;
-      });
+      }), { origin: 'staff' });
 
       return res.json({ success: true, data: {
         requestedItemCount: parsed.data.jobIds.length,
@@ -3736,7 +3749,7 @@ export function registerProductionJobsRoutes(
       }
 
       const now = new Date();
-      const result = await db.transaction(async (tx) => {
+      const result = await withOperationalEventScope(() => db.transaction(async (tx) => {
         const [job] = await tx
           .select()
           .from(productionJobs)
@@ -3794,6 +3807,8 @@ export function registerProductionJobsRoutes(
             .update(productionJobs)
             .set({ status: "canceled", updatedAt: now })
             .where(and(eq(productionJobs.organizationId, organizationId), inArray(productionJobs.id, ids)));
+          if (job.orderId) recordOperationalDependency({ organizationId,
+            dependencies: ['fulfillment.queue'], entityId: job.orderId, origin: 'staff' });
 
           for (const canceledJobId of ids) {
             await appendEvent({
@@ -3823,6 +3838,10 @@ export function registerProductionJobsRoutes(
             updatedAt: now,
           })
           .where(and(eq(productionJobs.organizationId, organizationId), eq(productionJobs.id, jobId)));
+        stageProductionJobOperationalDependencies({ organizationId, jobId,
+          previous: job, next: { stationKey: restoredStation, status: restoredStatus }, origin: 'staff' });
+        if (job.orderId) recordOperationalDependency({ organizationId,
+          dependencies: ['fulfillment.queue'], entityId: job.orderId, origin: 'staff' });
 
         if (job.orderId) {
           await restoreOrderProductionStateAfterUndo(tx, {
@@ -3873,7 +3892,7 @@ export function registerProductionJobsRoutes(
           job: updated,
           canceledFulfillmentJobIds: Array.from(fulfillmentJobsToCancel),
         };
-      });
+      }), { origin: 'staff' });
 
       return res.json({
         success: true,
@@ -3901,7 +3920,7 @@ export function registerProductionJobsRoutes(
       const parsed = z.object({ reason: z.string().trim().min(1).max(2000) }).safeParse(req.body ?? {});
       if (!parsed.success) return res.status(400).json({ success: false, message: fromZodError(parsed.error).message });
       const jobId = String(req.params.jobId || "");
-      const result = await db.transaction(async (tx) => {
+      const result = await withOperationalEventScope(() => db.transaction(async (tx) => {
         const [job] = await tx.select({ job: productionJobs, order: orders }).from(productionJobs)
           .innerJoin(orders, eq(orders.id, productionJobs.orderId))
           .where(and(eq(productionJobs.organizationId, organizationId), eq(productionJobs.id, jobId))).limit(1);
@@ -3922,11 +3941,14 @@ export function registerProductionJobsRoutes(
         const restoredStatus = String(job.job.previousStatus || "in_progress");
         const restoredStation = String(job.job.previousStation || job.job.stationKey);
         await tx.update(productionJobs).set({ status: restoredStatus, stationKey: restoredStation, completedAt: null, completedByUserId: null, restoreUntil: null, restoredAt: now, restoredByUserId: userId, restoreReason: parsed.data.reason, updatedAt: now }).where(and(eq(productionJobs.organizationId, organizationId), eq(productionJobs.id, jobId)));
+        stageProductionJobOperationalDependencies({ organizationId, jobId,
+          previous: job.job, next: { stationKey: restoredStation, status: restoredStatus }, origin: 'staff' });
+        recordOperationalDependency({ organizationId, dependencies: ['fulfillment.queue'], entityId: job.job.orderId, origin: 'staff' });
         await restoreOrderProductionStateAfterUndo(tx, { organizationId, orderId: job.job.orderId, actorUserId: userId, productionJobId: jobId });
         await appendEvent({ tx, organizationId, productionJobId: jobId, type: "note", actorUserId: userId, payload: { eventType: "legacy_production_completion_recovered", reason: parsed.data.reason, restoredStatus, restoredStation } });
         await tx.insert(auditLogs).values({ organizationId, userId, userName: req.user?.email || req.user?.name || null, actionType: "UPDATE", entityType: "production_job", entityId: jobId, entityName: jobId, description: "Legacy production completion recovered", oldValues: { status: job.job.status, completedAt: toIso(job.job.completedAt) }, newValues: { status: restoredStatus, stationKey: restoredStation, reason: parsed.data.reason }, ipAddress: req.ip || null, userAgent: req.headers["user-agent"] || null } as any);
         return { restoredJobId: jobId, restoredStatus, restoredStation, duplicateSessionCheck: "no_active_line_owner_before_restore" };
-      });
+      }), { origin: 'staff' });
       return res.json({ success: true, data: result });
     } catch (error: any) {
       return res.status(error?.statusCode || 500).json({ success: false, code: error?.code || "LEGACY_RECOVERY_FAILED", message: error?.message || "Unable to recover legacy production completion" });
@@ -3953,7 +3975,7 @@ export function registerProductionJobsRoutes(
       const userId = getUserId(req.user);
       const jobId = req.params.jobId;
 
-      await db.transaction(async (tx) => {
+      await withOperationalEventScope(() => db.transaction(async (tx) => {
         const jobRows = await tx
           .select({
             id: productionJobs.id,
@@ -3987,7 +4009,7 @@ export function registerProductionJobsRoutes(
           .update(productionJobs)
           .set({ updatedAt: new Date() })
           .where(and(eq(productionJobs.organizationId, organizationId), eq(productionJobs.id, jobId)));
-      });
+      }), { origin: 'staff' });
 
       res.json({ success: true, data: { success: true } });
     } catch (error: any) {
@@ -4026,7 +4048,7 @@ export function registerProductionJobsRoutes(
       const meta = metaSchema.success ? metaSchema.data : {};
       const reason = meta.reason ?? "print";
 
-      await db.transaction(async (tx) => {
+      await withOperationalEventScope(() => db.transaction(async (tx) => {
         const jobRows = await tx
           .select({ id: productionJobs.id })
           .from(productionJobs)
@@ -4049,7 +4071,7 @@ export function registerProductionJobsRoutes(
             printedAt: new Date().toISOString(),
           },
         });
-      });
+      }), { origin: 'staff' });
 
       res.json({ success: true, data: { success: true } });
     } catch (error: any) {
@@ -4150,7 +4172,7 @@ export function registerProductionJobsRoutes(
       const parsed = mediaSchema.safeParse(req.body || {});
       if (!parsed.success) return res.status(400).json({ error: fromZodError(parsed.error).message });
 
-      await db.transaction(async (tx) => {
+      await withOperationalEventScope(() => db.transaction(async (tx) => {
         const jobRows = await tx
           .select({ id: productionJobs.id })
           .from(productionJobs)
@@ -4169,7 +4191,7 @@ export function registerProductionJobsRoutes(
           .update(productionJobs)
           .set({ updatedAt: new Date() })
           .where(and(eq(productionJobs.organizationId, organizationId), eq(productionJobs.id, jobId)));
-      });
+      }), { origin: 'staff' });
 
       res.json({ success: true, data: { success: true } });
     } catch (error: any) {
@@ -4192,7 +4214,7 @@ export function registerProductionJobsRoutes(
       const parsed = noteSchema.safeParse(req.body || {});
       if (!parsed.success) return res.status(400).json({ error: fromZodError(parsed.error).message });
 
-      await db.transaction(async (tx) => {
+      await withOperationalEventScope(() => db.transaction(async (tx) => {
         const jobRows = await tx
           .select({ id: productionJobs.id })
           .from(productionJobs)
@@ -4211,7 +4233,7 @@ export function registerProductionJobsRoutes(
           .update(productionJobs)
           .set({ updatedAt: new Date() })
           .where(and(eq(productionJobs.organizationId, organizationId), eq(productionJobs.id, jobId)));
-      });
+      }), { origin: 'staff' });
 
       res.json({ success: true, data: { success: true } });
     } catch (error: any) {
@@ -4271,7 +4293,7 @@ export function registerProductionJobsRoutes(
 
       if (newStatus === "done") {
         if (!userId) return res.status(401).json({ error: "User ID not found" });
-        const completedJob = await db.transaction(async tx => {
+        const completedJob = await withOperationalEventScope(() => db.transaction(async tx => {
           const [reference] = await tx.select({ lineItemId: productionJobs.lineItemId }).from(productionJobs)
             .where(and(eq(productionJobs.organizationId, organizationId), eq(productionJobs.id, jobId))).limit(1);
           if (reference?.lineItemId) await lockWorkflowLines(tx, organizationId, [reference.lineItemId]);
@@ -4281,11 +4303,11 @@ export function registerProductionJobsRoutes(
             ipAddress: req.ip || null,
             userAgent: req.headers["user-agent"] || null,
           });
-        });
+        }), { origin: 'staff' });
         return res.json({ success: true, data: completedJob, message: "Production job completed" });
       }
 
-      const result = await db.transaction((tx) => updateProductionJobStatusWorkflow(tx, {
+      const result = await withOperationalEventScope(() => db.transaction((tx) => updateProductionJobStatusWorkflow(tx, {
         organizationId,
         userId: userId ?? null,
         jobId,
@@ -4295,7 +4317,7 @@ export function registerProductionJobsRoutes(
         auditUserName: req.user?.email || req.user?.name || null,
         ipAddress: req.ip || null,
         userAgent: req.headers["user-agent"] || null,
-      }));
+      })), { origin: 'staff' });
 
       res.json({ success: true, data: result });
     } catch (error: any) {

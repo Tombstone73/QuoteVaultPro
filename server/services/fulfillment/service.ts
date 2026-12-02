@@ -1,3 +1,4 @@
+import { withOperationalEventScope } from '../operationalDependencyEvents';
 import { hasAdminOrOwnerOperationalRole } from "@shared/roleAccess";
 import { canEditFulfillmentHistoryNotes, fulfillmentHistoryNoteSchema } from "@shared/fulfillmentHistoryNote";
 import { administrativeCorrectionPreview, administrativeReopenSchema, validateAdministrativeReopen, ADMINISTRATIVE_FULFILLMENT_REOPENED } from '@shared/administrativeFulfillment';
@@ -5,7 +6,7 @@ import { and, asc, eq, inArray, ne, or, sql } from 'drizzle-orm';
 import { db } from '../../db';
 import { emailService } from '../../emailService';
 import { auditLogs, customers, fulfillmentChecklistItems, fulfillmentEvents, orderLineItems, organizations, orders, pickupTickets, productionJobs, products, shipmentItems, shipmentOrders, shipments } from '@shared/schema';
-import { FulfillmentDashboardRepo, PickupRepo, ShipmentRepo, resolveExistingActorUserId } from './repository';
+import { FulfillmentDashboardRepo, PickupRepo, ShipmentRepo, resolveExistingActorUserId, stageFulfillmentQueue } from './repository';
 import { FulfillmentHttpError } from './types';
 import { isCanceledOrder } from '@shared/operationalState';
 import { isFulfillmentQueueEligibleOrder } from './eligibility';
@@ -311,7 +312,7 @@ export class FulfillmentService {
     ].filter(Boolean).join(' ');
 
     const now = new Date();
-    const reconciliation = await this.dbInstance.transaction(async (tx) => {
+    const reconciliation = await withOperationalEventScope(() => this.dbInstance.transaction(async (tx) => {
       await lockOrderProductionOverrideLines(tx, orgId, input.orderId);
       const [lockedOrder] = await tx
         .select({ state: orders.state, status: orders.status, canceledAt: orders.canceledAt, fulfillmentStatus: orders.fulfillmentStatus, routingTarget: orders.routingTarget })
@@ -420,8 +421,9 @@ export class FulfillmentService {
         organizationId: orgId, orderId: input.orderId, actorUserId: input.actorUserId,
         actorUserName: input.actorUserName, reason: 'Close Job Override completed the Order', source: 'close_job_override',
       });
+      stageFulfillmentQueue(orgId, input.orderId);
       return { ...result, alreadyCompleted: false };
-    });
+    }), { origin: 'staff' });
 
     await this.reconcileOrderAutoCloseAfterFulfillment(orgId, input.orderId, input.actorUserId, 'historical_fulfillment_reconciliation', {
       sourceInvoiceId: input.sourceInvoiceId ?? null,
@@ -582,7 +584,7 @@ export class FulfillmentService {
       throw new FulfillmentHttpError(403, 'Owner or Admin authority is required.', 'FULFILLMENT_TERMINAL_REVERSAL_FORBIDDEN');
     }
     const input = administrativeReopenSchema.parse(rawInput);
-    return this.dbInstance.transaction(async tx => {
+    return withOperationalEventScope(() => this.dbInstance.transaction(async tx => {
       const [order] = await tx.select().from(orders).where(and(eq(orders.organizationId, orgId), eq(orders.id, orderId))).for('update').limit(1);
       if (!order) throw new FulfillmentHttpError(404, 'Order not found', 'NOT_FOUND');
       await tx.execute(sql`SELECT ${orderLineItems.id} FROM ${orderLineItems} INNER JOIN ${orders} ON ${orders.id} = ${orderLineItems.orderId} WHERE ${orders.organizationId} = ${orgId} AND ${orderLineItems.orderId} = ${orderId} ORDER BY ${orderLineItems.id} FOR UPDATE OF ${orderLineItems}`);
@@ -610,8 +612,9 @@ export class FulfillmentService {
       const service = new FulfillmentService({ dbInstance: tx as any, dashboardRepo: repository });
       await service.reconcileOrderAfterTerminalReversal(orgId, orderId, safeActor, input.reason,
         preview.method === 'pickup' ? 'PICKUP_HANDOFF' : 'SHIPMENT', ticket?.id ?? null, true);
+      stageFulfillmentQueue(orgId, orderId);
       return { orderId, replayed: false };
-    });
+    }), { origin: 'staff' });
   }
 
   private async requireChecklistComplete(orgId: string, orderId: string, target: 'ready_for_pickup' | 'shipped') {
@@ -878,7 +881,7 @@ export class FulfillmentService {
 
   /** Void single-order drafts and update the Order in one committed transaction. */
   async changeFulfillmentMethod(orgId: string, orderId: string, targetMethod: CanonicalOrderFulfillmentMethod, actorUserId: string) {
-    return this.dbInstance.transaction(async (tx) => {
+    return withOperationalEventScope(() => this.dbInstance.transaction(async (tx) => {
       await tx.execute(sql`select id from ${orders} where ${orders.organizationId} = ${orgId} and ${orders.id} = ${orderId} for update`);
       const [order] = await tx.select().from(orders)
         .where(and(eq(orders.organizationId, orgId), eq(orders.id, orderId))).limit(1);
@@ -963,9 +966,10 @@ export class FulfillmentService {
         await tx.update(orders).set({ fulfillmentStatus: 'pending', updatedAt: new Date().toISOString() })
           .where(and(eq(orders.organizationId, orgId), eq(orders.id, orderId)));
       }
+      stageFulfillmentQueue(orgId, orderId);
       return { orderId, fulfillmentMethod: effectiveOrderFulfillmentMethod(updated.shippingMethod),
         voidedDraftIds: plan.draftIdsToVoid, shippingCents: updated.shippingCents };
-    });
+    }), { origin: 'staff' });
   }
   private async getVerificationPolicy(orgId: string): Promise<FulfillmentVerificationPolicy> {
     const [organization] = await this.dbInstance.select({ settings: organizations.settings })
@@ -1227,7 +1231,7 @@ export class FulfillmentService {
     pickupTicketId: string | null,
     recordAudit: boolean,
   ) {
-    return this.dbInstance.transaction(async (tx) => {
+    return withOperationalEventScope(() => this.dbInstance.transaction(async (tx) => {
       const [order] = await tx.select({
         id: orders.id,
         state: orders.state,
@@ -1251,6 +1255,7 @@ export class FulfillmentService {
         ...(!terminal && order.status === OPERATIONALLY_COMPLETE_STATUS ? { status: 'ready_for_shipment', canonicalState: 'ready' } : {}),
         updatedAt: now.toISOString(),
       }).where(and(eq(orders.organizationId, orgId), eq(orders.id, orderId)));
+      if (order.state !== (reopeningClosedOrder ? 'production_complete' : order.state)) stageFulfillmentQueue(orgId, orderId);
       if (sourceType === 'PICKUP_HANDOFF' && pickupTicketId) {
         await tx.update(pickupTickets).set({
           status: terminal ? 'PICKED_UP' : 'READY_FOR_PICKUP',
@@ -1269,7 +1274,7 @@ export class FulfillmentService {
           payloadJson: { reason: String(reason || '').trim(), remainingQuantity, fulfilledQuantity, productionComplete, reopenedFromClosed: reopeningClosedOrder },
         });
       }
-    });
+    }), { origin: 'staff' });
   }
 
   async createOrGetPickupTicket(orgId: string, orderId: string, actorUserId?: string | null) {

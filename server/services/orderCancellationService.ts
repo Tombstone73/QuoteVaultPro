@@ -41,6 +41,7 @@ import {
 } from "@shared/productionRunLifecycle";
 import { applyWorkflowStatusPillFailSoft } from "./workflowStatusPillService";
 import { orderLifecycleDependencies } from './orderOperationalDependencies';
+import { stageProductionJobOperationalDependencies } from './productionOperationalDependencies';
 
 export function stageOrderCancellationDependencies(organizationId: string, orderId: string, previousState: string | null) {
   recordOperationalDependency({ organizationId,
@@ -673,6 +674,8 @@ export async function cancelOrder(args: {
           updatedAt: now,
         })
         .where(and(eq(productionJobs.organizationId, args.organizationId), eq(productionJobs.id, job.id)));
+      stageProductionJobOperationalDependencies({ organizationId: args.organizationId, jobId: job.id,
+        previous: job, next: { stationKey: job.stationKey, status: 'canceled' }, origin: 'staff' });
 
       await tx.insert(productionEvents).values({
         organizationId: args.organizationId,
