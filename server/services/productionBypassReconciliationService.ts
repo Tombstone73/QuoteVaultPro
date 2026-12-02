@@ -5,6 +5,7 @@ import { db } from "../db";
 import { completeProductionJobWorkflow, updateProductionJobStatusWorkflow } from "../routes/productionJobs.routes";
 import { listProductionExecutionConflicts } from "./productionBypassConflictService";
 import { requiresCanonicalProductionCompletion } from "./orderProductionCompletionPolicy";
+import { recordOperationalRecovery, withOperationalEventScope } from "./operationalDependencyEvents";
 
 export type ProductionBypassResolution = "production_completed" | "production_not_required";
 
@@ -14,7 +15,7 @@ export async function reconcileProductionBypassConflict(input: {
   actorUserId: string; actorName?: string | null; resolution: ProductionBypassResolution;
   reason: string; note?: string | null; ipAddress?: string | null; userAgent?: string | null;
 }) {
-  return db.transaction(async (tx) => {
+  return withOperationalEventScope(() => db.transaction(async (tx) => {
     const [order] = await tx.select({ id: orders.id, orderNumber: orders.orderNumber }).from(orders)
       .where(and(eq(orders.organizationId, input.organizationId), eq(orders.id, input.orderId))).limit(1);
     if (!order) throw Object.assign(new Error("Order not found."), { statusCode: 404 });
@@ -91,6 +92,7 @@ export async function reconcileProductionBypassConflict(input: {
       },
       ipAddress: input.ipAddress || null, userAgent: input.userAgent || null,
     } as any).returning({ id: auditLogs.id });
+    recordOperationalRecovery(input.organizationId);
     return { orderId: order.id, lineItemId: line.id, jobId: job.id, resolution: input.resolution, auditId: audit.id, jobStatus: resolvedJob.status };
-  });
+  }), { origin: 'staff' });
 }

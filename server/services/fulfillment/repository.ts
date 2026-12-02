@@ -197,7 +197,7 @@ function toIso(value: unknown): string | null {
   return Number.isFinite(date.getTime()) ? date.toISOString() : null;
 }
 
-function getPickupRetentionDaysFromSettings(settings: unknown): number {
+export function getPickupRetentionDaysFromSettings(settings: unknown): number {
   const raw = (settings as any)?.preferences?.fulfillment?.pickupRetentionDaysAfterPickedUp;
   const days = Number(raw);
   if (!Number.isFinite(days) || days < 0) return DEFAULT_PICKUP_RETENTION_DAYS_AFTER_PICKED_UP;

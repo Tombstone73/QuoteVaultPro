@@ -54,6 +54,8 @@ import { resolveFileUploadNamingPolicyFromPreferences } from "../prepressFileSer
 import { withFilePrefixToolsSetting } from "@shared/filePrefixTools";
 import { hasOwnerOnlyAdminToolsRole } from "@shared/roleAccess";
 import { resolveInvoiceSendAutomationPreferences } from "@shared/invoiceSendAutomation";
+import { recordOperationalDependency, withOperationalEventScope } from "../services/operationalDependencyEvents";
+import { getPickupRetentionDaysFromSettings } from "../services/fulfillment/repository";
 
 const salesTaxSettingsSchema = z.object({
   taxEnabled: z.boolean(),
@@ -358,6 +360,7 @@ export function registerOrganizationRoutes(
       };
 
       // Update organization settings
+      await withOperationalEventScope(async () => {
       await db
         .update(organizations)
         .set({
@@ -366,6 +369,10 @@ export function registerOrganizationRoutes(
           updatedAt: new Date(),
         })
         .where(eq(organizations.id, organizationId));
+      if (getPickupRetentionDaysFromSettings(org.settings) !== getPickupRetentionDaysFromSettings(updatedSettings)) {
+        recordOperationalDependency({ organizationId, dependencies: ['fulfillment.queue'], origin: 'staff' });
+      }
+      });
 
       res.json({
         success: true,

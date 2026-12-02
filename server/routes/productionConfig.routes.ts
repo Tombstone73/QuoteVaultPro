@@ -7,7 +7,7 @@ import { orderLineItems, orders, products, productionJobs } from "@shared/schema
 import { isUnprintedCoroplastOrderSnapshot } from "@shared/blankCoroplast";
 
 import { db } from "../db";
-import { withOperationalEventScope } from '../services/operationalDependencyEvents';
+import { recordOperationalRecovery, withOperationalEventScope } from '../services/operationalDependencyEvents';
 import { getRequestOrganizationId } from "../tenantContext";
 import { ensureProductionMapForOrg } from "../services/productionMapService";
 import { canonicalProductionOperations } from "../services/canonicalProductionOperations";
@@ -83,14 +83,19 @@ export function registerProductionConfigRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
 
-      const report = await ensureProductionMapForOrg(organizationId);
-      if (report.failed.length > 0) {
-        return res.status(500).json({ error: "Production map repair failed", data: report });
-      }
+      const report = await withOperationalEventScope(() => db.transaction(async tx => {
+        const result = await ensureProductionMapForOrg(organizationId, tx);
+        if (result.failed.length) throw Object.assign(new Error("Production map repair failed"), { report: result });
+        if (result.createdStations.length || result.reactivatedStations.length ||
+            result.createdSteps.length || result.reactivatedSteps.length || result.createdRules.length) {
+          recordOperationalRecovery(organizationId);
+        }
+        return result;
+      }), { origin: 'staff' });
       return res.json({ success: true, data: report });
     } catch (error) {
       console.error("Error repairing production map:", error);
-      return res.status(500).json({ error: "Failed to repair production map" });
+      return res.status(500).json({ error: "Failed to repair production map", data: (error as any)?.report });
     }
   });
 

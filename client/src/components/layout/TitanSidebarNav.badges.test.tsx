@@ -21,6 +21,7 @@ const mockUseQuery = jest.fn((options: any) => {
 });
 
 jest.mock("@tanstack/react-query", () => ({ useQuery: (options: any) => mockUseQuery(options) }));
+jest.mock("@/lib/operationalBadgeEvents", () => ({ operationalBadgeEventMode: false }));
 jest.mock("@/lib/queryClient", () => ({ apiFetch: (...args: any[]) => mockApiFetch(...args) }));
 jest.mock("@/hooks/useAuth", () => ({ useAuth: () => ({ user: { id: "staff-1" } }) }));
 jest.mock("@/hooks/useActiveOrganizationRole", () => ({
@@ -30,7 +31,10 @@ jest.mock("@/hooks/useOrgPreferences", () => ({ useOrgPreferences: () => ({ pref
 jest.mock("@/hooks/useInboundEmailIntakeSettings", () => ({ useInboundEmailIntakeSettings: () => ({ data: undefined }) }));
 jest.mock("@/contexts/NavigationGuardContext", () => ({ useNavigationGuard: () => ({ guardedNavigate: jest.fn() }) }));
 jest.mock("@/components/ThemeToggle", () => ({ ThemeToggle: () => null }));
-jest.mock("react-router-dom", () => ({ useLocation: () => ({ pathname: "/orders", search: "", hash: "", state: null, key: "test" }) }));
+jest.mock("react-router-dom", () => ({
+  Link: ({ children, to, ...props }: any) => <a href={to} {...props}>{children}</a>,
+  useLocation: () => ({ pathname: "/orders", search: "", hash: "", state: null, key: "test" }),
+}));
 
 const summary = {
   orders: 34, inboundOrders: 3, overview: 22, design: 2, proofing: 5,
@@ -45,7 +49,7 @@ function renderSidebar() {
 }
 
 function navBadge(root: HTMLElement, label: string): string | null {
-  const button = Array.from(root.querySelectorAll('nav[aria-label="Application navigation"] button'))
+  const button = Array.from(root.querySelectorAll('nav[aria-label="Application navigation"] a'))
     .find((candidate) => candidate.querySelector("span")?.textContent === label);
   return button?.querySelector("div")?.textContent ?? null;
 }
@@ -111,5 +115,5 @@ test("the existing proofing queue excludes production bypass before strict proof
   expect(proofing.indexOf('ne(orderLineItems.workflowState, "no_production_required" as any)'))
     .toBeLessThan(proofing.indexOf("const truthMap = await resolveProofingTruthMap(tx, {"));
   expect(summaryService).toContain("listProofingQueue(db, {");
-  expect(summaryService).toContain("countAwaitingProofQueueRows(proofingQueue.rows)");
+  expect(summaryService).toContain("countAwaitingProofQueueRows((await listProofingQueue(db, {");
 });

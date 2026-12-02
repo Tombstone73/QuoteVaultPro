@@ -19,6 +19,7 @@ import {
   orderLineItems,
   orders,
   productionJobs,
+  quotes,
 } from "../../shared/schema";
 import { getProductionConfigForOrganization } from "../routes/production.shared";
 import { resolveProductionStationWork } from "./productionStationPopulation";
@@ -29,6 +30,7 @@ import { resolvePrepressQueueEligibility } from "./prepressQueueEligibility";
 import { countDistinctActiveProductionOverviewWork, filterActiveProductionOverviewRows } from "./productionOverviewPopulation";
 import { TERMINAL_PRODUCTION_STATUSES } from "@shared/operationalState";
 import { canonicalOpenOrderBucketPredicate } from "./orderListBuckets";
+import type { OperationalDependency } from "./operationalDependencyEvents";
 
 export interface OperationalSummary {
   orders: number;
@@ -89,33 +91,20 @@ async function countCanonicalProductionOverviewJobs(organizationId: string): Pro
   return countDistinctActiveProductionOverviewWork(active, true);
 }
 
-export async function computeOperationalSummary(organizationId: string): Promise<OperationalSummary> {
-  // Keep this dependency lazy so the lightweight badge mapping helpers remain
-  // usable in DB-free tests; the authoritative list query is needed only when
-  // a live operational summary is actually computed.
-  const { listInvoicesPageForOrganization } = await import("../invoicesService");
-  const [
-    openOrdersResult,
-    inboundResult,
-    designResult,
-    proofingQueue,
-    prepressEligibility,
-    overviewCount,
-    flatbedCount,
-    rollCount,
-    fulfillmentResult,
-    invoiceDraftResult,
-    invoiceUnpaidResult,
-    readyToFinalizeNeverSentPage,
-  ] = await Promise.all([
-    // Share the Orders page's unfiltered Open bucket.  The badge must not use
-    // a stale low-level status or a user's temporary table filters.
-    db.select({ count: sql<number>`count(*)::int` }).from(orders).where(and(
+export type OperationalCountValues = Partial<Record<OperationalDependency, number>>;
+export const OPERATIONAL_COUNT_DEPENDENCIES = ['orders.open','inbound.queue','design.queue','proofing.queue','prepress.queue','production.overview','production.flatbed','production.roll','fulfillment.queue','invoices.ready','invoices.pendingSend','invoices.unpaid'] as const;
+export const SIDEBAR_COUNT_DEPENDENCIES = OPERATIONAL_COUNT_DEPENDENCIES.filter(
+  dependency => dependency !== 'invoices.pendingSend' && dependency !== 'invoices.unpaid',
+);
+export async function computeOperationalCounts(organizationId: string, dependencies: readonly OperationalDependency[]): Promise<OperationalCountValues> {
+  const tasks: Partial<Record<OperationalDependency, () => Promise<number>>> = {
+    'quotes.approvals': async () => count(await db.select({ count: sql<number>`count(*)::int` }).from(quotes)
+      .where(and(eq(quotes.organizationId, organizationId), eq(quotes.status, 'pending_approval')))),
+    'orders.open': async () => count(await (db.select({ count: sql<number>`count(*)::int` }).from(orders).where(and(
       eq(orders.organizationId, organizationId),
       canonicalOpenOrderBucketPredicate(organizationId),
-    )),
-
-    db
+    )))),
+    'inbound.queue': async () => count(await (db
       .select({ count: sql<number>`count(*)::int` })
       .from(inboundOrderRecords)
       .where(
@@ -123,9 +112,8 @@ export async function computeOperationalSummary(organizationId: string): Promise
           eq(inboundOrderRecords.organizationId, organizationId),
           inArray(inboundOrderRecords.status as any, ["received", "processing", "needs_review"]),
         ),
-      ),
-
-    db
+      ))),
+    'design.queue': async () => count(await (db
       .select({ count: sql<number>`count(*)::int` })
       .from(orderLineItems)
       .innerJoin(orders, eq(orderLineItems.orderId, orders.id))
@@ -135,25 +123,20 @@ export async function computeOperationalSummary(organizationId: string): Promise
           inArray(orderLineItems.workflowState as any, ["needs_design", "in_design"]),
           notInArray(orders.state as any, CLOSED_ORDER_STATES),
         ),
-      ),
-
-    listProofingQueue(db, {
+      ))),
+    'proofing.queue': async () => countAwaitingProofQueueRows((await listProofingQueue(db, {
       organizationId,
       slice: "all",
-    }),
-
-    resolvePrepressQueueEligibility(db, {
+    })).rows),
+    'prepress.queue': async () => (await resolvePrepressQueueEligibility(db, {
       organizationId,
       debugLabel: "operational-summary-prepress",
-    }),
-
-    countCanonicalProductionOverviewJobs(organizationId),
-    countVisibleProductionJobs(organizationId, "flatbed"),
-    countVisibleProductionJobs(organizationId, "roll"),
-
-    new FulfillmentDashboardRepo(db).countFulfillmentQueue(organizationId),
-
-    db
+    })).lineItemIds.length,
+    'production.overview': async () => await countCanonicalProductionOverviewJobs(organizationId),
+    'production.flatbed': async () => await countVisibleProductionJobs(organizationId, "flatbed"),
+    'production.roll': async () => await countVisibleProductionJobs(organizationId, "roll"),
+    'fulfillment.queue': async () => await new FulfillmentDashboardRepo(db).countFulfillmentQueue(organizationId),
+    'invoices.pendingSend': async () => count(await (db
       .select({ count: sql<number>`count(*)::int` })
       .from(invoices)
       .where(
@@ -186,9 +169,8 @@ export async function computeOperationalSummary(organizationId: string): Promise
             )`,
           ),
         ),
-      ),
-
-    db
+      ))),
+    'invoices.unpaid': async () => count(await (db
       .select({ count: sql<number>`count(*)::int` })
       .from(invoices)
       .where(
@@ -196,12 +178,8 @@ export async function computeOperationalSummary(organizationId: string): Promise
           eq(invoices.organizationId, organizationId),
           inArray(invoices.status as any, ["finalized", "billed", "sent", "partially_paid", "overdue"]),
         ),
-      ),
-
-    // Reuse the exact canonical invoice-list query and count authority used by
-    // the staff working set. This deliberately does not infer readiness from
-    // a parent state or from a bounded browser page.
-    listInvoicesPageForOrganization({
+      ))),
+    'invoices.ready': async () => (await (await import('../invoicesService')).listInvoicesPageForOrganization({
       organizationId,
       limit: 1,
       offset: 0,
@@ -211,24 +189,13 @@ export async function computeOperationalSummary(organizationId: string): Promise
         jobStatus: [...READY_TO_FINALIZE_JOB_STATUSES],
         sendStatus: READY_TO_FINALIZE_SEND_STATUS,
       },
-    }),
-  ]);
-
-  return {
-    orders: count(openOrdersResult),
-    inboundOrders: count(inboundResult),
-    overview: overviewCount,
-    design: count(designResult),
-    proofing: countAwaitingProofQueueRows(proofingQueue.rows),
-    // Total eligible jobs in the default Prepress view; user filters do not affect the badge.
-    prepress: prepressEligibility.lineItemIds.length,
-    flatbed: flatbedCount,
-    roll: rollCount,
-    fulfillment: fulfillmentResult,
-    invoices: {
-      readyToFinalizeNeverSent: readyToFinalizeNeverSentPage.totalCount,
-      pendingSend: count(invoiceDraftResult),
-      unpaid: count(invoiceUnpaidResult),
-    },
+    })).totalCount,
   };
+  const selected = dependencies.filter(d => tasks[d]);
+  const values = await Promise.all(selected.map(d => tasks[d]!()));
+  return Object.fromEntries(selected.map((d,i)=>[d,values[i]])) as OperationalCountValues;
+}
+export async function computeOperationalSummary(organizationId: string): Promise<OperationalSummary> {
+  const v = await computeOperationalCounts(organizationId, OPERATIONAL_COUNT_DEPENDENCIES);
+  return { orders:v['orders.open']!, inboundOrders:v['inbound.queue']!, design:v['design.queue']!, proofing:v['proofing.queue']!, prepress:v['prepress.queue']!, overview:v['production.overview']!, flatbed:v['production.flatbed']!, roll:v['production.roll']!, fulfillment:v['fulfillment.queue']!, invoices:{readyToFinalizeNeverSent:v['invoices.ready']!,pendingSend:v['invoices.pendingSend']!,unpaid:v['invoices.unpaid']!} };
 }

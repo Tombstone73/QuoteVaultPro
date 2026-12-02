@@ -20,6 +20,7 @@
 
 import { and, eq, inArray, isNotNull } from 'drizzle-orm';
 import { db } from '../db';
+import { recordOperationalRecovery, withOperationalEventScope } from './operationalDependencyEvents';
 import {
   accountingSyncJobs,
   auditLogs,
@@ -144,6 +145,7 @@ export async function resetTransactionalData(
 
   const orgEq = (col: any) => eq(col, organizationId);
 
+  await withOperationalEventScope(async () => {
   await db.transaction(async (tx) => {
     // ── Step 1: Proof / line-item file chains ──────────────────────────────
     // lineItemProofVersions has organizationId; delete its children first.
@@ -349,6 +351,8 @@ export async function resetTransactionalData(
       newValues: { deletedCounts: counts },
     });
   });
+  recordOperationalRecovery(organizationId);
+  }, { origin: 'system' });
 
   return {
     success: true,
@@ -408,6 +412,7 @@ export async function resetQuickBooksImportData(
 
   const orgEq = (col: any) => eq(col, organizationId);
 
+  await withOperationalEventScope(async () => {
   await db.transaction(async (tx) => {
     // ── QB-imported invoices ───────────────────────────────────────────────
     const qbInvoiceIds = (
@@ -588,6 +593,8 @@ export async function resetQuickBooksImportData(
       },
     });
   });
+  recordOperationalRecovery(organizationId);
+  }, { origin: 'system' });
 
   const preserved = [
     'organization, users & memberships',

@@ -19,6 +19,8 @@ export interface OperationalDependencyEvent {
   /** Monotonic only within this process. Not a durable database version. */
   sequence: number;
   occurredAt: string;
+  /** Rare organization-wide committed reset. Consumers obtain one authoritative snapshot. */
+  kind?: 'dependencies' | 'recovery';
   /** Changed pickup or shipped clock anchors for a future targeted retention scheduler. Null clears an anchor. */
   retentionChanges?: readonly OperationalRetentionChange[];
 }
@@ -57,7 +59,7 @@ export class InProcessOperationalEventPublisher implements OperationalEventPubli
 let publisher: OperationalEventPublisher = new InProcessOperationalEventPublisher();
 let sequence = 0;
 type Pending = { dependencies: Set<OperationalDependency>; entityIds: Set<string>; origin: OperationalEventOrigin;
-  correlationId?: string; retentionChanges: Map<string, OperationalRetentionChange> };
+  correlationId?: string; retentionChanges: Map<string, OperationalRetentionChange>; recovery?: boolean };
 type Scope = Map<string, Pending>;
 const scopes = new AsyncLocalStorage<Scope>();
 const scopeOrigins = new WeakMap<Scope, OperationalEventOrigin>();
@@ -84,6 +86,18 @@ export function recordOperationalDependency(input: {
 
 export function hasOperationalEventScope(): boolean { return Boolean(scopes.getStore()); }
 
+export function recordOperationalRecovery(organizationId: string): void {
+  const scope = scopes.getStore();
+  if (!scope) throw new Error('Operational recovery recorded outside a commit scope');
+  const pending = scope.get(organizationId) ?? {
+    dependencies: new Set<OperationalDependency>(), entityIds: new Set<string>(),
+    origin: scopeOrigins.get(scope) ?? 'system',
+    retentionChanges: new Map<string, OperationalRetentionChange>(),
+  };
+  pending.recovery = true;
+  scope.set(organizationId, pending);
+}
+
 function mergePending(from: Scope, into: Scope): void {
   from.forEach((entry, organizationId) => {
     const parent = into.get(organizationId) ?? {
@@ -94,6 +108,7 @@ function mergePending(from: Scope, into: Scope): void {
     entry.dependencies.forEach((dependency) => parent.dependencies.add(dependency));
     entry.entityIds.forEach((entityId) => parent.entityIds.add(entityId));
     entry.retentionChanges.forEach((change, key) => parent.retentionChanges.set(key, change));
+    parent.recovery ||= entry.recovery;
     into.set(organizationId, parent);
   });
 }
@@ -115,6 +130,7 @@ export async function withOperationalEventScope<T>(work: () => Promise<T>, optio
         id: randomUUID(), organizationId, dependencies: Array.from(entry.dependencies).sort(),
         entityIds: Array.from(entry.entityIds).sort(), origin: entry.origin,
         correlationId: entry.correlationId, sequence: ++sequence, occurredAt: new Date().toISOString(),
+        kind: entry.recovery ? 'recovery' : 'dependencies',
         ...(entry.retentionChanges.size ? { retentionChanges: Array.from(entry.retentionChanges.values()) } : {}),
       };
       try {
