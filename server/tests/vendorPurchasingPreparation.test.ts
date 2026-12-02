@@ -16,7 +16,7 @@ const catalog:Catalog={vendors:async()=>[{id:"v",name:"Acme"}],materials:async()
 function session(originalText=text, nativeCatalog=catalog) {
   let row:{id:string;state:PurchasingState}|null=null;
   const readOriginal=jest.fn(async (_scope:Scope,id:string)=>({original:{attachmentId:id,fileRecordId:"original-record",fileName:"estimate.txt",mimeType:"text/plain",sha256:"1".repeat(64)},text:originalText,complete:true}));
-  const deps={readState:async(s:Scope)=>Object.keys(scope).every(k=>s[k as keyof Scope]===scope[k as keyof Scope]) ? row : null,readOriginal,catalog:nativeCatalog,
+  const deps={readState:async(s:Scope)=>Object.keys(scope).every(k=>s[k as keyof Scope]===scope[k as keyof Scope]) ? row : null,readOriginal,readIdentity:jest.fn(async()=>({original:row!.state.original})),catalog:nativeCatalog,
     identity:jest.fn(async()=>({status:"new" as const})),saveState:jest.fn(async(_scope:Scope,version:number,state:PurchasingState)=>{
       expect(version).toBe(row?.state.version ?? 0);row={id:"task",state};return row.id;
     })};
@@ -25,6 +25,46 @@ function session(originalText=text, nativeCatalog=catalog) {
   return {deps,call,state:()=>row!.state};
 }
 describe("vendor purchasing preparation",()=>{
+  it.each(["Create a new draft purchase order", "Enter this receipt as a purchase order", "Create a PO from this invoice", "I need a PO for these materials", "Add this purchase to purchasing as a PO", "Record this vendor purchase as a draft PO", "I need the following receipt entered into the system as a purchase order.", "I need a new purchase order created to track this material purchase."])("grounds the proposed draft in the requested destination: %s",async goal=>{
+    const h=session();await h.call({mode:"extract",attachmentId,evidence:source,target:"draft"},undefined,undefined,goal);
+    expect(h.state().selections.target).toBe("draft");expect(h.state().blockers).toEqual([expect.stringMatching(/confirm tax/i)]);
+  });
+  it.each(["Find the purchase order", "I need the PO for these materials", "I need this summarized as a PO", "Update this PO", "Attach this to an existing PO", "Does this already have a PO?", "Create a new PO or use the existing one", "Don't create a PO", "Create a new PO, but wait", "Show me how to enter this as a PO", "GO"])("retains the extraction but not a model-only draft: %s",async goal=>{
+    const h=session();await h.call({mode:"extract",attachmentId,evidence:source,target:"draft"},undefined,undefined,goal);
+    expect(h.state()).toMatchObject({source,effective:source,selections:{targetPending:true},review:null});expect(h.state().selections.target).toBeUndefined();
+  });
+  it("resumes an interrupted choice without re-extracting or losing earlier corrections",async()=>{
+    const h=session();await h.call({mode:"extract",attachmentId,evidence:source,target:"existing"},undefined,undefined,"Review my receipt");
+    await h.call({mode:"correct",expectedVersion:1,changes:{header:{tax:"0.00"}}},[],undefined,"Tax 0.00");
+    await h.call({mode:"inspect"},[],undefined,"What is the quantity?");
+    expect(h.state().review).toBeNull();
+    const choice={mode:"correct",expectedVersion:h.state().version,changes:{target:"draft"}};
+    expect((await h.call(choice,[],undefined,"Yes")).status).toBe("rejected");
+    await h.call(choice,[],undefined,"It's a new PO.");
+    expect(h.state()).toMatchObject({source:{tax:null},effective:{tax:"0.00"},selections:{target:"draft"},review:{separateDraftConfirmed:false}});
+    expect(h.deps.readOriginal).toHaveBeenCalledTimes(1);expect(applyVendorDocument).not.toHaveBeenCalled();
+  });
+  it("does not use a related vendor order reference as an existing native PO even on an identifier collision",async()=>{
+    const orders=jest.fn(catalog.orders), h=session(`${text}\nRelated vendor order number: 5544`,{...catalog,orders});
+    await h.call({mode:"extract",attachmentId,evidence:{...source,poNumber:"5544"},target:"existing"},undefined,undefined,"Attach this to an existing PO");
+    expect(h.state().source.poNumber).toBe("5544");expect(orders).not.toHaveBeenCalled();expect(h.state().review).toBeNull();
+  });
+  it("reconfirms the same draft without changing the review and refuses a replaced original",async()=>{
+    const h=session();await h.call({mode:"extract",attachmentId,evidence:source,target:"draft"},undefined,undefined,"Enter this receipt as a purchase order");
+    const previous=h.state();const response=await h.call({mode:"correct",expectedVersion:previous.version,changes:{target:"draft"}},[],undefined,"It's a new PO.");
+    expect(response.status).toBe("succeeded");expect(h.state()).toEqual(previous);expect(h.state().blockers).toEqual([expect.stringMatching(/tax/i)]);
+    h.deps.readIdentity.mockResolvedValueOnce({original:{...previous.original,sha256:"0".repeat(64)}});
+    expect((await h.call({mode:"inspect"},[])).status).toBe("rejected");expect(h.deps.readOriginal).toHaveBeenCalledTimes(1);
+  });
+  it("requires a separate choice for the displayed duplicate candidates and rechecks them at GO",async()=>{
+    const candidates=[{poNumber:"PO-7"}], h=session(text.replace("freight", "tax 0.00 freight"),{...catalog,similarOrders:async()=>candidates});
+    await h.call({mode:"extract",attachmentId,evidence:{...source,tax:"0.00"},target:"draft"},undefined,undefined,"Create a new draft purchase order");
+    expect(h.state().review).toBeNull();expect(h.state().candidateNumbers).toEqual(["PO-7"]);
+    const choice=()=>({mode:"correct",expectedVersion:h.state().version,changes:{target:"draft"}});
+    await h.call(choice(),[],undefined,"Create a new draft purchase order");expect(h.state().review).toBeNull();
+    await h.call(choice(),[],undefined,"Prepare a separate new draft purchase order.");expect(h.state().review?.separateDraftConfirmed).toBe(true);
+    candidates.push({poNumber:"PO-8"});await expect(loadVendorPurchasingProposal(scope,"task",h.state().fingerprint,h.deps)).rejects.toThrow();
+  });
   it("does not interpret negated or conflicting instructions as a separate draft",()=>{
     expect(purchasingCorrectionSupported({target:"draft"},"Do not create a new draft; attach to existing PO-42")).toBe(false);
     expect(purchasingCorrectionSupported({target:"draft"},"Prepare a separate new draft purchase order; do not attach it to any existing PO.")).toBe(true);
@@ -210,7 +250,9 @@ Total 229.00`;
     expect(result.presentation?.cards).toEqual([expect.objectContaining({kind:"missing_information"})]);
     expect(h.state().review).toBeNull();
     expect(h.state().blockers.join(" ")).toMatch(/line 1.*material/i);
-    const summary=result.presentation!.cards[0]!.summary;
+    const card=result.presentation!.cards[0]!;
+    if (card.kind !== "missing_information") throw new Error("Expected a blocked material review");
+    const summary=card.summary;
     if(canCreate) expect(summary).toMatch(/material setup options separately/i);
     else expect(summary).not.toMatch(/material setup/i);
     expect(applyVendorDocument).not.toHaveBeenCalled();

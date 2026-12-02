@@ -105,6 +105,8 @@ export type AssistantOperatorObservation = {
   validationIssuePaths?: string[];
   validationIssueCodes?: string[];
   operationType?: string;
+  /** Trusted handler determined that staff input, not another model step, is needed. */
+  pendingQuestion?: { subject: string; question: string };
   /** Server-to-browser presentation only. It is intentionally excluded from
    * subsequent provider decisions so the model never receives GO tokens,
    * plan identifiers, fingerprints, or command payloads. */
@@ -554,6 +556,10 @@ export class AssistantOperatorRuntime {
           }
           observations.push({ step, ...execution, diagnosticToolName });
           console.info("[AI_OPERATOR_TRACE]", { stage: "observation_returned", taskId: input.taskId, step, toolName: diagnosticToolName, status: execution.status });
+          if (execution.pendingQuestion && execution.status !== "permission_denied" && execution.status !== "failed") {
+            return { status: "awaiting_input", response: execution.pendingQuestion.question, missingInformation: [execution.pendingQuestion.subject], clarification: "single_field", observations, safeWorkingSummary,
+              diagnostics: runtimeDiagnostics({ configuredMaxSteps: boundedSteps, stepsConsumed: step, providerDecisionCount, printersHeroToolDecisionCount, continuationCount, finalSynthesisUsed: false }) };
+          }
         } catch {
           input.signal?.throwIfAborted();
           // Provider/model execution faults are still bounded observations.

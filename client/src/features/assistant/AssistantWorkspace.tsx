@@ -41,6 +41,27 @@ function isPurchasingClarification(card: AssistantStructuredCard) {
   return card.kind === "missing_information" && card.details?.reviewKind === "vendor_purchasing" && !card.plan;
 }
 
+function requestsTranscriptionAttestation(value: string) {
+  return /I verified the complete vendor document transcription/i.test(value);
+}
+
+function clarificationView(card: AssistantStructuredCard) {
+  if (card.kind !== "missing_information" || card.plan) return null;
+  const purchasing = isPurchasingClarification(card);
+  const missing = Array.isArray(card.details?.missing) ? card.details.missing.filter((item): item is string => !!text(item)) : [];
+  const parameters = card.details?.parameters;
+  const rows = (purchasing && Array.isArray(parameters) ? parameters : []).flatMap(row => {
+    if (!isRecord(row)) return [];
+    const label = text(row.label), value = text(row.value);
+    return label && value ? [{ label, value }] : [];
+  });
+  const question = purchasing ? rows.find(row => row.label === "Still needed")?.value : missing[0] && `Still needed: ${missing[0]}`;
+  const incomplete = purchasing && (!Array.isArray(parameters) || !rows.length || rows.length !== parameters.length);
+  const unverified = rows.some(row => row.label === "Transcription" && row.value.startsWith("Unverified"));
+  const fullReview = purchasing && (incomplete || !question || unverified || requestsTranscriptionAttestation(card.summary) || rows.some(row => row.label === "Still needed" && requestsTranscriptionAttestation(row.value)));
+  return purchasing || question ? { purchasing, question, incomplete, fullReview, rows, missing } : null;
+}
+
 function diagnosticLabel(card: AssistantStructuredCard): string {
   if ("title" in card) return card.title;
   return "toolName" in card ? card.toolName : "Assistant diagnostic";
@@ -548,20 +569,17 @@ export function ResultCards({
     return confirmation;
   };
   const renderCard = (card: AssistantStructuredCard, index: number) => {
-    if (isPurchasingClarification(card) && card.kind === "missing_information") {
-      const parameters = card.details?.parameters;
-      const rows = Array.isArray(parameters) ? parameters.flatMap(row => {
-        if (!isRecord(row)) return [];
-        const label = text(row.label), value = text(row.value);
-        return label && value ? [{ label, value }] : [];
-      }) : [];
+    const clarification = clarificationView(card);
+    if (clarification && card.kind === "missing_information" && clarification.purchasing) {
+      const { rows, incomplete, fullReview, question } = clarification;
+      const fields = <dl className="divide-y">{rows.filter(row => !incomplete || !(row.label === "Still needed" && requestsTranscriptionAttestation(row.value))).map(({ label, value }, i) => <div key={i} className="py-1">
+        <dt className="break-words font-medium">{label}</dt><dd className="whitespace-pre-wrap break-words">{value}</dd>
+      </div>)}</dl>;
       return <section key={index} className="space-y-2 rounded-xl border border-border/70 bg-card px-3 py-3 text-sm">
         <h3 className="font-semibold">{card.title}</h3>
-        <p className="text-muted-foreground">Checking the transcription is not GO. It does not create or change a purchase order.</p>
-        <dl className="divide-y">{rows.map(({ label, value }, i) => <div key={i} className="py-1">
-          <dt className="break-words font-medium">{label}</dt><dd className="whitespace-pre-wrap break-words">{value}</dd>
-        </div>)}</dl>
-        <p>{Array.isArray(parameters) && rows.length > 0 && rows.length === parameters.length ? card.summary : "The full transcription is unavailable. Request a fresh review before verifying it."}</p>
+        {fullReview ? <><p className="text-muted-foreground">Checking the transcription is not GO. It does not create or change a purchase order.</p>{fields}
+          <p>{incomplete ? "The full transcription is unavailable. Request a fresh review before verifying it." : card.summary}</p></> :
+          <><p>{question}</p><details><summary className="cursor-pointer font-medium">Review all document fields and remaining questions</summary>{fields}<p>{card.summary}</p></details></>}
       </section>;
     }
     const configurableProposal = toConfigurableProductProposal(card);
@@ -702,7 +720,7 @@ export function ResultCards({
     if (["conversational", "record_summary"].includes(presentation) && ["current_context", "customer_summary", "order_summary", "product_summary"].includes(card.kind)) return <SourceActions key={`${card.kind}-${index}`} sources={card.sourceLinks} />;
     return <section key={`${card.kind}-${index}`} className="rounded-xl border border-border/70 bg-card/45 px-3 py-3 text-sm shadow-sm">
       <p className="font-medium text-foreground">{card.title}</p>
-      {!isLookupCard(card) && <p>{card.summary}</p>}
+      {clarification?.question ? <><p>{clarification.question}</p><details><summary className="cursor-pointer font-medium">Review all requested information</summary><ul className="list-disc pl-5">{clarification.missing.map((item, i) => <li key={i}>{item}</li>)}</ul><p>{card.summary}</p></details></> : !isLookupCard(card) && <p>{card.summary}</p>}
       <SourceActions sources={card.sourceLinks} />
       <SuggestedPromptChips details={card.details} onSubmit={onSubmitSuggestion} />
       {card.freshness ? <p className="mt-2 text-xs text-muted-foreground">Updated {new Date(card.freshness).toLocaleString()}</p> : null}
@@ -1021,8 +1039,10 @@ function ConversationContent() {
               ) : messages.map((message, index) => {
                 const previousUserMessage = [...messages.slice(0, index)].reverse().find((candidate) => candidate.role === "user")?.content;
                 if (message.role === "user") return <article key={message.id} className="ml-auto max-w-[85%]"><div className="break-words rounded-2xl rounded-br-md bg-primary px-4 py-2.5 text-[15px] leading-6 text-primary-foreground shadow-sm">{message.content || "File attached"}{activeConversationId && message.attachments?.length ? <AssistantImagePreviews conversationId={activeConversationId} attachments={message.attachments} /> : null}</div><time className="mt-1 block text-right text-[11px] text-muted-foreground">{new Date(message.createdAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</time></article>;
-                const reviewFirst = message.structuredCards?.some(isPurchasingClarification);
-                const content = <AssistantMessageContent content={message.content} />;
+                const clarifications = message.structuredCards?.map(clarificationView).filter(view => view !== null) ?? [];
+                const reviewFirst = clarifications.length > 0;
+                const narrative = <AssistantMessageContent content={message.content} />;
+                const content = clarifications.some(view => view.incomplete) ? null : reviewFirst && !clarifications.some(view => view.fullReview) && message.content ? <details className="mt-2 text-sm"><summary className="cursor-pointer font-medium">Full assistant response</summary>{narrative}</details> : narrative;
                 return <article key={message.id} className="max-w-3xl">{!reviewFirst && content}<ResultCards cards={message.structuredCards ?? []} presentation={message.presentation} responseState={message.responseState} context={context} conversationId={activeConversationId} onCancelPlan={(planId, expectedPlanVersion) => cancelPlan.mutateAsync({ planId, expectedPlanVersion })} onConfirmPlan={confirmQuoteNotePlan} onCreatePlan={createPlanFromProposal} onCanonicalInteraction={applyCanonicalInteraction} executionPlans={restoredExecutionPlans} cancellingPlanId={cancelPlan.isPending ? cancelPlan.variables.planId : undefined} confirmingPlanId={confirmPlan.isPending ? confirmPlan.variables.planId : undefined} diagnosticsEnabled={Boolean(capabilities?.diagnosticsEnabled)} correlationId={message.correlationId} onRetry={previousUserMessage ? () => void retry(previousUserMessage) : undefined} onSubmitSuggestion={(prompt) => void submitSuggestedPrompt(prompt)} />{reviewFirst && content}<time className="mt-2 block text-[11px] text-muted-foreground">{new Date(message.createdAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</time><TurnElapsed timing={turnTimings?.[`${activeConversationId}:${message.id}`]} /></article>;
               })}
               <AssistantWorkingIndicator active={assistantWorking.active} label={assistantWorking.label} startedAt={visibleTurn?.startedAt} />

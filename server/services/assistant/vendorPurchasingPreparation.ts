@@ -21,7 +21,7 @@ export const vendorPurchasingRequestSchema = z.discriminatedUnion("mode", [
 ]);
 export type Evidence = z.infer<typeof vendorPurchasingEvidenceSchema>;
 export type Correction = z.infer<typeof correction>;
-export type Selections = { kind?: Correction["kind"]; vendorChoice?: string; target?: "draft" | "existing"; materials: Record<string, string> };
+export type Selections = { kind?: Correction["kind"]; vendorChoice?: string; target?: "draft" | "existing"; targetPending?: boolean; unconfirmedPoNumber?: boolean; separateFrom?: string[]; materials: Record<string, string> };
 const norm = (s: string) => s.trim().replace(/\s+/g, " ").toLowerCase();
 function checkpoint(label: string): "merchandise" | "beforeTax" | null {
   const key = norm(label).replace(/:$/, "").trim();
@@ -33,7 +33,7 @@ function contains(haystack: string, needle: string) {
   return new RegExp(`(?<![\\p{L}\\p{N}])${escaped}(?![\\p{L}\\p{N}])`, "u").test(norm(haystack));
 }
 /** The provider may interpret a correction, but its invented values are not staff input. */
-export function purchasingCorrectionSupported(patch: Correction, message: string): boolean {
+export function purchasingCorrectionSupported(patch: Correction, message: string, pendingTarget = false): boolean {
   const clauses = message.split(/[;\n]|,(?!\d)|\b(?:and|but)\b/i).map(c=>c.trim()).filter(c=>!/[?]|\b(?:not|never|if|unless|instead of|without|avoid|rather than|don't|do not)\b/i.test(c.replace(/[’]/g,"'")));
   const aliases:Record<string,string> = {vendorName:"vendor(?: name)?", invoiceRef:"(?:invoice|document|confirmation)(?: ref(?:erence)?| number)?", documentDate:"(?:document |issue )?date", poNumber:"(?:po|purchase order)(?: number)?", currency:"currency", subtotal:"subtotal",tax:"(?:sales )?tax",freight:"(?:freight|shipping)", total:"(?:grand )?total",description:"description",vendorSku:"(?:vendor )?sku",quantity:"(?:quantity|qty)",unit:"(?:purchase )?unit",unitCost:"(?:unit cost|unit price)",lineTotal:"(?:line total|extended cost)",material:"material",vendorChoice:"vendor"};
   const escaped=(s:string)=>s.replace(/[.*+?^${}()|[\]\\]/g,"\\$&");
@@ -48,10 +48,33 @@ export function purchasingCorrectionSupported(patch: Correction, message: string
     });
   };
   if (patch.target) {
-    const draft = /^(?:i\s+(?:need|want)\s+)?(?:(?:please|use|create|prepare|make|start|choose|select|a|an|the|separate|for this document)\s+)*new\s+(?:draft|purchase order|po)\b/i;
-    const existing = /^(?:(?:please|use|choose|select|the|an)\s+)*(?:existing\s+(?:purchase order|po)|(?:attach|associate|link)\b)/i;
-    const wantsDraft=clauses.some(c=>draft.test(c)), wantsExisting=clauses.some(c=>existing.test(c));
-    if (wantsDraft === wantsExisting || (patch.target === "draft") !== wantsDraft) return false;
+    // Validate the proposed destination, not the document's topic. The PO must
+    // be the requested object/result, or a choice in the current review.
+    const instruction = message.replace(/’/g,"'").trim();
+    // Do not cherry-pick a positive clause from an alternative or retraction.
+    // An explicit prohibition on the opposite destination is not a retraction.
+    const affirmative = patch.target === "draft" ? instruction.replace(/[;,]\s*do not (?:attach|link|associate)\b[^.;!?]*\bexisting (?:po|purchase order)[.!]?$/i,"") : instruction;
+    if (/[?]|\b(?:or|if|unless|maybe|whether|instead|rather than|not|never|don't|without|avoid|cancel|wait|already)\b/i.test(affirmative)) return false;
+    const statement = norm(affirmative).replace(/^please\s+/,"").replace(/[.!]$/,"");
+    if (/[.;!?]|\b(?:how|show|find|check|look up|whether|status|number of)\b/.test(statement)) return false;
+    let nouns = Array.from(statement.matchAll(/\b(?:purchase order|po)\b/g));
+    if (!nouns.length && pendingTarget) nouns = Array.from(statement.matchAll(/\bdraft\b/g));
+    if (nouns.length !== 1) return false;
+    const noun = nouns[0]!, before = statement.slice(0,noun.index).trim(), after = statement.slice(noun.index!+noun[0].length).trim();
+    const association = /\b(?:existing|attach|associate|link|update)\b/.test(statement);
+    if (patch.target === "existing") {
+      if (!association || /\b(?:new|draft)\s*$/.test(before) || !/^(?:attach|associate|link|use|select|choose|(?:an? |the )?existing)\b/.test(statement)) return false;
+    } else {
+      if (association || (after && !/^(?:for|from|created to|to track)\b/.test(after))) return false;
+      // Strip noun modifiers. What remains must request the PO itself, name
+      // it as the result of conversion, or answer the server's pending choice.
+      const head = before.replace(/(?:\b(?:a|an|the|separate|new|draft)\s*)+$/,"").trim();
+      const requested = /^i (?:need|want)\b/.test(head);
+      const direct = /^(?:create|prepare|make|start)$/.test(head) || (/^i (?:need|want)$/.test(head) && (/\b(?:new|draft)\b/.test(before) || (/\ba$/.test(before) && /^for\b/.test(after))));
+      const result = /\b(?:as|into)$/.test(head) && (/^(?:enter|record|turn|convert|put|make|add)\b/.test(head) || (requested && /\b(?:entered|recorded|converted)\b/.test(head)));
+      const choice = /\b(?:new|draft)\b/.test(before) && (!head || (pendingTarget && /^(?:this|it)(?: is|'s)$/.test(head)));
+      if (!direct && !result && !choice) return false;
+    }
   }
   if (patch.otherCharges) {
     if (!patch.otherCharges.length) { if(!clauses.some(c=>/^(?:please\s+)?(?:remove|clear)\s+all\s+other\s+charges[.!]?$/i.test(c))) return false; }
@@ -67,6 +90,12 @@ export function verifyPurchasingEvidence(e: Evidence, text: string) {
   const { lines, otherCharges, otherSourceValues=[], ...header } = e;
   return Object.values(header).every(v => v === null || contains(text, v)) && [...otherCharges,...otherSourceValues].every(c => Object.values(c).every(v => v === null || contains(text, v))) &&
     lines.every(({ excerpt, ...rest }) => norm(text).includes(norm(excerpt)) && Object.values(rest).every(v => v === null || contains(excerpt, v)));
+}
+/** A vendor's related order/reference is not evidence of a native PO number. */
+export function printedPoNumber(number:string,text:string) {
+  const value = number.trim().replace(/[.*+?^${}()|[\]\\]/g,"\\$&");
+  return new RegExp(`\\b(?:purchase order|p\\.?o\\.?)\\s*(?:(?:number|no\\.?|ref(?:erence)?)\\s*)?[:#=]?\\s*${value}(?![\\w-])`,"i").test(text) ||
+    (/^PO-\w/i.test(number) && new RegExp(`\\bfor\\s+${value}(?![\\w-])`,"i").test(text));
 }
 /** A zero elsewhere on the page is not evidence of zero tax or freight. If
  * source structure or numeric coverage is uncertain, require staff verification. */
@@ -94,6 +123,9 @@ export function classifyVendorDocument(title: string | null): NonNullable<Select
 export function correctPurchasingReview(e: Evidence, prior: Selections, patch: Correction) {
   const effective = { ...e, ...patch.header, otherCharges: patch.otherCharges ?? e.otherCharges, lines: [...e.lines] };
   const selections: Selections = { ...prior, materials: { ...prior.materials } };
+  delete selections.separateFrom;
+  if (patch.target) delete selections.targetPending;
+  if (patch.header?.poNumber !== undefined) delete selections.unconfirmedPoNumber;
   if (patch.vendorChoice || patch.header?.vendorName !== undefined) { selections.materials = {}; delete selections.vendorChoice; }
   for (const key of ["kind", "vendorChoice", "target"] as const) if (patch[key] !== undefined) Object.assign(selections, { [key]: patch[key] });
   const touched = new Set<number>();
@@ -127,11 +159,14 @@ export async function resolvePurchasingReview(org: string,e: Evidence,s: Selecti
   const lines: InsertPurchaseOrder["lineItems"] = [];
   const sourceLines: { lineTotal: string }[] = [];
   const numeric = (s: string | null) => s?.trim().replace(/^\$\s*/, "").replace(/^(\d{1,3}(?:,\d{3})+)(\.\d+)?$/, (_,whole,frac) => whole.replace(/,/g,"")+(frac ?? ""));
-  const destination = s.target ?? (e.poNumber ? "existing" : "draft");
-  if (!s.target && !e.poNumber && needsReference) blockers.push("Does this document belong to an existing PO or should a new draft PO be prepared?");
+  const poNumber = s.unconfirmedPoNumber ? null : e.poNumber;
+  const destination = s.target ?? (poNumber ? "existing" : "draft");
+  const targetPending = !s.target && (!!s.targetPending || (!poNumber && (needsReference || s.unconfirmedPoNumber === true)));
+  if (targetPending) blockers.push("Does this document belong to an existing PO or should a new draft PO be prepared?");
+  let candidateNumbers: string[] = [];
   let target: PurchasingTarget | null = null;
   if (destination === "existing") {
-    const orders = vendor && e.poNumber ? await catalog.orders(org,vendor.id,e.poNumber) : [];
+    const orders = vendor && poNumber ? await catalog.orders(org,vendor.id,poNumber) : [];
     if (orders.length === 1) target = {kind:"existing",purchaseOrderId:orders[0]!.id,expectedVersion:orders[0]!.version};
     else blockers.push("Identify the exact PO number for this vendor or explicitly choose a new draft.");
   }
@@ -197,12 +232,12 @@ export async function resolvePurchasingReview(org: string,e: Evidence,s: Selecti
       }
     }
     if (date.success && tax.success && freight.success && vendor && lines.length === e.lines.length) {
-      if (!s.target && catalog.similarOrders) {
-        const candidates=grand === null ? [] : await catalog.similarOrders(org,vendor.id,lines.flatMap(l=>l.materialId ? [l.materialId] : []),grand);
-        if(candidates.length) blockers.push(`A native PO may already represent this purchase: ${candidates.map(c=>c.poNumber).join(", ")}. Select its PO number or explicitly choose a separate new draft.`);
-      }
+      const candidates = grand !== null && catalog.similarOrders ? await catalog.similarOrders(org,vendor.id,lines.flatMap(l=>l.materialId ? [l.materialId] : []),grand) : [];
+      const exact = poNumber ? await catalog.orders(org,vendor.id,poNumber) : [];
+      candidateNumbers = Array.from(new Set([...exact,...candidates].map(c=>c.poNumber))).sort();
+      if(candidateNumbers.length && JSON.stringify(candidateNumbers)!==JSON.stringify(s.separateFrom)) blockers.push(`A native PO may already represent this purchase: ${candidateNumbers.join(", ")}. Select its PO number or explicitly choose a separate new draft.`);
       target = {kind:"draft",data:{vendorId:vendor.id,issueDate:date.data,lineItems:lines,taxTotal:tax.data,shippingTotal:freight.data,otherCharges:charges}};
     }
   }
-  return {kind, vendor, matches, missingMaterialLines, reviewedMaterials, blockers: Array.from(new Set(blockers)), target:blockers.length ? null : target};
+  return {kind, vendor, matches, missingMaterialLines, reviewedMaterials, candidateNumbers, targetPending, blockers: Array.from(new Set(blockers)), target:blockers.length ? null : target};
 }

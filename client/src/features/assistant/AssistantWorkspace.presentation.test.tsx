@@ -49,6 +49,7 @@ describe("Assistant workspace presentation", () => {
       ...Array.from({ length: 32 }, (_, i) => ({ label: `Line ${i+1}`, value: `SKU-${i+1} | Paper | 4 packs @ 1.2345; extended 4.9380. No match` })),
       { label: "Totals", value: "Subtotal 158.0160; tax not supplied; freight 9.00; other none listed; total 165.0160" },
       { label: "Additional source value: credit", value: "-2.00" },
+      { label: "Still needed", value: summary },
     ];
     const { container, root } = render([{ kind: "missing_information", title: "Vendor document review", summary, sourceLinks: [],
       details: { reviewKind: "vendor_purchasing", parameters, vendorId: "internal-vendor-id", debug: { attachmentId: "private-upload-key" } } }]);
@@ -59,6 +60,7 @@ describe("Assistant workspace presentation", () => {
     expect(content).toContain("Checking the transcription is not GO");
     expect(content).not.toMatch(/internal-vendor-id|private-upload-key/);
     expect(container.querySelector("button")).toBeNull();
+    expect(container.querySelector("details")).toBeNull();
     act(() => root.unmount());
   });
 
@@ -73,6 +75,28 @@ describe("Assistant workspace presentation", () => {
     expect(container.textContent).toContain("The full transcription is unavailable");
     expect(container.textContent).toContain("Which customer?");
     expect(container.textContent).not.toMatch(/Attest now|PRIVATE|\[object Object\]/);
+    act(() => root.unmount());
+  });
+
+  test("shows the next purchasing question while keeping every field and blocker inspectable", () => {
+    const parameters = [{ label: "Vendor", value: "Paper Co" }, { label: "Date", value: "not supplied" },
+      { label: "Still needed", value: "Which PO?" }, { label: "Still needed", value: "Which material?" }];
+    const { container, root } = render([{ kind: "missing_information", title: "Vendor document review", summary: "Choose a PO and a material.", sourceLinks: [], details: { reviewKind: "vendor_purchasing", parameters } }]);
+    expect(container.querySelector("section > p")?.textContent).toBe("Which PO?");
+    const details = container.querySelector("details")!;
+    expect(details.open).toBe(false);
+    act(() => details.querySelector("summary")!.click());
+    expect(details.open).toBe(true);
+    expect(Array.from(details.querySelectorAll("dd"), row => row.textContent)).toEqual(parameters.map(row => row.value));
+    act(() => root.unmount());
+  });
+
+  test("quote intake uses its existing missing list without exposing internal state", () => {
+    const { container, root } = render([{ kind: "missing_information", title: "Quote information needed", summary: "Please provide: customer, dimensions.", sourceLinks: [], details: { missing: ["customer", "dimensions"], sessionId: "PRIVATE" } }]);
+    expect(container.querySelector("section > p:nth-of-type(2)")?.textContent).toBe("Still needed: customer");
+    expect(container.querySelector("details")!.open).toBe(false);
+    expect(Array.from(container.querySelectorAll("details li"), item => item.textContent)).toEqual(["customer", "dimensions"]);
+    expect(container.textContent).not.toContain("PRIVATE");
     act(() => root.unmount());
   });
 

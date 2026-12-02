@@ -28,6 +28,8 @@ export function mayReplayRegisteredReads(conversation: AssistantConversationDeta
     if (!allReadPolicies && message.provider !== 'operator_runtime' && !message.structuredCards?.length) return false;
     for (const value of message.structuredCards ?? []) {
       const card = record(value);
+      if ((record(card.details).reviewKind === 'vendor_purchasing' || String(record(card.plan).action ?? '').startsWith('purchasing.')) &&
+        (!permissions.includes('assistant.internal_staff') || !permissions.includes('assistant.purchasing.attach_vendor_document'))) return false;
       if (['tool_warning', 'permission_denied', 'not_found'].includes(String(card.kind)) && card.details == null && Array.isArray(card.sourceLinks) && !card.sourceLinks.length) continue;
       const sources = definitions.filter(tool => title(tool.name) === card.title);
       if (!sources.length) {

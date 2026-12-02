@@ -8,6 +8,14 @@ const context = assistantContextEnvelopeSchema.parse({ contextVersion: "v1", rou
 const trustedContext = { scope: { organizationId: "org_1", userId: "user_1" }, actor: { userId: "user_1", email: "user@example.test" }, permissions: ["assistant.internal_staff"], context, correlationId: "correlation_1", goal: "test goal" };
 
 describe("AssistantOperatorRuntime", () => {
+  test("a trusted operation question pauses the turn without another decision or batch action", async () => {
+    const question = "Which order line should I use?";
+    const execute = jest.fn<AssistantOperatorToolExecutor["execute"]>(async ({toolName}) => ({toolName, status:"rejected", pendingQuestion:{subject:"selected_line", question}}));
+    const decide = jest.fn(async () => ({ kind:"call_tools", calls:[{toolName:"application.prepare_change",arguments:{}},{toolName:"other",arguments:{}}] }));
+    const result = await new AssistantOperatorRuntime({ decide }, {catalog:()=>[],execute}).run({goal:"Prepare the change",taskId:"pending",trustedContext});
+    expect(result).toMatchObject({status:"awaiting_input",response:question,missingInformation:["selected_line"]});
+    expect(decide).toHaveBeenCalledTimes(1); expect(execute).toHaveBeenCalledTimes(1);
+  });
   test.each([
     ["operator_tool_selection_missing", { kind: "call_tools", calls: [] }],
     ["operator_decision_schema_rejected", { kind: "call_tools", calls: [{ toolName: "search.global", arguments: "invalid" }] }],

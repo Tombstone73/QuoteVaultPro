@@ -3,27 +3,32 @@ import { purchasingCommandNames } from "@shared/purchasingAssistantCommands";
 import { reviewedPurchaseMaterialSchema } from "@shared/vendorDocumentReview";
 import type { AssistantOperatorSemanticTool } from "./operatorToolExecutor";
 import { readInputJsonSchema } from "./readToolDescriptor";
-import { correctPurchasingReview, needsPurchasingAttestation, purchasingCorrectionSupported, resolvePurchasingReview, verifyPurchasingEvidence, vendorPurchasingRequestSchema,
+import { correctPurchasingReview, needsPurchasingAttestation, printedPoNumber, purchasingCorrectionSupported, resolvePurchasingReview, verifyPurchasingEvidence, vendorPurchasingRequestSchema,
   type Catalog, type Evidence, type PurchasingTarget, type ReviewedMaterial, type Selections } from "./vendorPurchasingPreparation";
 
 export type Scope = { organizationId:string; userId:string; conversationId:string };
 type Original = {attachmentId:string;fileRecordId:string;sha256:string;fileName:string;mimeType:string};
 type Review = { vendorId:string; invoiceRef:string|null; documentType:"estimate"|"final"; documentDate:string|null; original:Original; target:PurchasingTarget; reviewedMaterials:ReviewedMaterial[]; separateDraftConfirmed:boolean; summary:string; parameters:{label:string;value:string}[] };
 export type PurchasingState = {version:number;source:Evidence;effective:Evidence;original:Original;selections:Selections;review:Review|null;
-  blockers:string[];matches:string[];kind:string;fingerprint:string;visualVerification:string|null};
+  blockers:string[];matches:string[];kind:string;fingerprint:string;visualVerification:string|null;
+  candidateNumbers?:string[];sourceChecks?:{needsAttestation:boolean;verbatim:boolean;discount:boolean}};
 
 const store = () => import("./vendorPurchasingStore");
-async function readOriginal(scope: Scope,id: string):Promise<{original:Original;text:string;complete:boolean}> {
+async function originalBytes(scope: Scope,id: string) {
   const {readAssistantOriginal} = await import("../assistantImageAttachments");
-  const {extractAssistantAttachment} = await import("../assistantAttachmentExtraction");
   const file = await readAssistantOriginal(scope,id);
+  return {file,original:{attachmentId:id,fileRecordId:file.fileRecordId,fileName:file.fileName,mimeType:file.mimeType,sha256:createHash("sha256").update(file.buffer).digest("hex")}};
+}
+async function readOriginal(scope: Scope,id: string):Promise<{original:Original;text:string;complete:boolean}> {
+  const {file,original} = await originalBytes(scope,id);
+  const {extractAssistantAttachment} = await import("../assistantAttachmentExtraction");
   const extracted = await extractAssistantAttachment(file.buffer,file.fileName);
   if (file.mimeType !== extracted.mimeType) throw new Error("Attachment changed type.");
-  return {original:{attachmentId:id,fileRecordId:file.fileRecordId,fileName:file.fileName,mimeType:file.mimeType,sha256:createHash("sha256").update(file.buffer).digest("hex")},
+  return {original,
     text:extracted.text, complete:!extracted.scannedPageNumbers.length && !extracted.mimeType.startsWith("image/") && extracted.tables.every(t=>t.rows.length <= 20)};
 }
 const digest = (input: unknown) => createHash("sha256").update(JSON.stringify(input, (_key,v) => v && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.keys(v).sort().map(k=>[k,v[k]])) : v)).digest("hex");
-type Dependencies = { readOriginal?: typeof readOriginal; catalog?: Catalog; readState?: typeof import("./vendorPurchasingStore").readPurchasingState;
+type Dependencies = { readOriginal?: typeof readOriginal; readIdentity?:(scope:Scope,id:string)=>Promise<{original:Original}>; catalog?: Catalog; readState?: typeof import("./vendorPurchasingStore").readPurchasingState;
   saveState?: typeof import("./vendorPurchasingStore").savePurchasingState; identity?: typeof import("../purchasing/vendorDocumentService").readVendorDocumentIdentity };
 
 /** Return only the server's latest exact revision, with live native target resolution. */
@@ -34,12 +39,13 @@ export async function loadVendorPurchasingProposal(scope: Scope,proposalId:strin
   const {fingerprint,...snapshot}=state;
   if (fingerprint!==digest({scope,...snapshot})) throw new Error("Stored purchasing review no longer matches its fingerprint.");
   const current = await resolvePurchasingReview(scope.organizationId,state.effective,state.selections,deps.catalog ?? (await store()).purchasingCatalog);
+  if (review.separateDraftConfirmed && (!state.selections.separateFrom?.length || digest(current.candidateNumbers)!==digest(state.selections.separateFrom))) throw new Error("Review the current possible duplicate before choosing a separate draft.");
   if (current.kind !== state.kind || digest(current.target) !== digest(review.target) || current.vendor?.id !== review.vendorId || digest(current.reviewedMaterials)!==digest(review.reviewedMaterials) || digest(current.matches) !== digest(state.matches)) throw new Error("Native purchasing facts changed. Review again.");
   // jsonb round-trips dates as strings; native resolution restores the validated draft Date.
   return {...review,target:current.target!,reviewedMaterials:review.reviewedMaterials.map(terms=>reviewedPurchaseMaterialSchema.parse(terms))};
 }
 export function createVendorPurchasingBinding(options: {attachmentIds: readonly string[]},deps:Dependencies = {}): AssistantOperatorSemanticTool {
-  return {name:"purchasing.prepare_vendor_document",description:"Review an uploaded vendor invoice, purchase confirmation or estimate, not a customer order. Extract verbatim documentTitle, vendor, references, document date, currency, all lines, purchase quantities, units, unit and extended costs, subtotal, tax, freight, other charges and total; retain all printed decimal digits and use null for each missing value (never infer zero). Copy an exact excerpt for each line. Inspect the current review for follow-ups; correct using expectedVersion and ONLY changed fields at zero-based line indices. Do not guess matches or charges. No vendor, material, PO, stock, cost or receipt is created by this preparation. Only human GO can create a draft PO or attach the original to a matching existing PO.",
+  return {name:"purchasing.prepare_vendor_document",description:"Review an uploaded vendor invoice, purchase confirmation or estimate, not a customer order. Extract verbatim documentTitle, vendor, references, document date, currency, all lines, purchase quantities, units, unit and extended costs, subtotal, tax, freight, other charges and total; retain all printed decimal digits and use null for each missing value (never infer zero). A vendor order reference is not a native poNumber. Copy an exact excerpt for each line. Set target from the staff request, not the document. Reuse the saved review for follow-ups; inspect it or correct using expectedVersion and ONLY changed fields at zero-based line indices. Do not guess matches or charges. No vendor, material, PO, stock, cost or receipt is created by this preparation. Only human GO can create a draft PO or attach the original to a matching existing PO.",
     inputSchema:readInputJsonSchema(vendorPurchasingRequestSchema),
     entityType:"purchase_order", conditionalPreparation:{requiredPermissions:["assistant.internal_staff","assistant.purchasing.attach_vendor_document"],missingInput:()=>options.attachmentIds.length ? null : "Upload the vendor PDF or original document in this conversation to prepare a draft purchase order or attach it to an existing PO. You will review it before GO."},
     async execute({arguments:args,context}) {
@@ -53,28 +59,41 @@ export function createVendorPurchasingBinding(options: {attachmentIds: readonly 
         const prior = await (deps.readState ?? (await store()).readPurchasingState)(scope);
         if (req.mode !== "extract" && !prior) return reject("No vendor document review exists in this conversation.");
         if (req.mode === "correct" && req.expectedVersion !== prior!.state.version) return reject("Inspect the current review version before correcting it.");
-        if (req.mode === "correct" && !purchasingCorrectionSupported(req.changes,context.goal)) return reject("Only apply values or selections explicitly supplied by staff on this turn. Ask for the missing value.");
+        if (req.mode === "correct") {
+          const selected = prior!.state.selections;
+          const pending = !!(selected.targetPending || prior!.state.candidateNumbers?.length || selected.target === req.changes.target);
+          if (!purchasingCorrectionSupported(req.changes,context.goal,pending)) return reject("Only apply values or selections explicitly supplied by staff on this turn. Ask for the missing value.");
+        }
         const id = req.mode === "extract" ? req.attachmentId : prior!.state.original.attachmentId;
         if (req.mode !== "extract" && options.attachmentIds.length && !options.attachmentIds.includes(id)) return reject("A different original is selected. Extract it as a new review.");
-        const file = await (deps.readOriginal ?? readOriginal)(scope,id);
+        const cached = prior?.state.original.attachmentId === id && prior.state.sourceChecks;
+        const extracted = cached ? null : await (deps.readOriginal ?? readOriginal)(scope,id);
+        const file = extracted ?? await (deps.readIdentity ?? deps.readOriginal ?? originalBytes)(scope,id);
         const sameSource = !!prior && digest(prior.state.original) === digest(file.original);
-        if (req.mode !== "extract" && !sameSource) return reject("The reviewed original changed. Extract it again.");
+        if ((cached || req.mode !== "extract") && !sameSource) return reject("The reviewed original changed. Select its replacement as a new original.");
         if (req.mode === "extract" && sameSource && digest(prior!.state.source) !== digest(req.evidence)) return reject("This source already has a review. Inspect it and patch only explicit corrections.");
         const source = req.mode === "extract" ? req.evidence : prior!.state.source;
         const base: {effective:Evidence;selections:Selections} = sameSource ? prior!.state : {effective:source,selections:{materials:{}}};
         const initialChoice = req.mode === "extract" && !sameSource && req.target ? { target: req.target } : null;
         const priorInstruction = context.recoveredStaffInstruction;
-        if (initialChoice && ![context.goal, priorInstruction?.operation === "purchasing.prepare_vendor_document" && priorInstruction.attachmentId === id ? priorInstruction.message : ""].some(message => purchasingCorrectionSupported(initialChoice, message))) return reject("The purchasing target must match your explicit choice of a new draft or an existing PO.");
-        const {effective,selections} = req.mode === "correct" ? correctPurchasingReview(base.effective,base.selections,req.changes) : initialChoice ? correctPurchasingReview(base.effective,base.selections,initialChoice) : base;
+        const supported = initialChoice && [context.goal, priorInstruction?.operation === "purchasing.prepare_vendor_document" && priorInstruction.attachmentId === id ? priorInstruction.message : ""].some(message => purchasingCorrectionSupported(initialChoice, message));
+        const {effective,selections} = req.mode === "correct" ? correctPurchasingReview(base.effective,base.selections,req.changes) : supported ? correctPurchasingReview(base.effective,base.selections,initialChoice!) : {...base,selections:{...base.selections,...(initialChoice && {targetPending:true})}};
+        if (!sameSource && extracted && source.poNumber && !printedPoNumber(source.poNumber,extracted.text)) selections.unconfirmedPoNumber = true;
+        if (req.mode === "correct" && req.changes.target === "draft" && Object.keys(req.changes).length === 1 && prior?.state.candidateNumbers?.length) {
+          const noun = /\b(?:(separate)\s+(?:new\s+)?)?(?:draft|purchase order|po)\b/i.exec(context.goal);
+          if (noun?.[1]) selections.separateFrom = [...prior.state.candidateNumbers];
+        }
         const facts = await resolvePurchasingReview(scope.organizationId,effective,selections,deps.catalog ?? (await store()).purchasingCatalog);
+        if (facts.targetPending) selections.targetPending = true;
         if (facts.target?.kind === "draft" && !context.permissions.includes("assistant.purchasing.create_draft_from_vendor_document")) return {status:"permission_denied"};
         const visualDigest = digest({original:file.original,source,effective});
-        const visualNeeded = !file.complete || (!effective.subtotal && !effective.total) || needsPurchasingAttestation(source,file.text);
+        const sourceChecks = cached || {needsAttestation:!extracted!.complete || needsPurchasingAttestation(source,extracted!.text),verbatim:verifyPurchasingEvidence(source,extracted!.text),discount:/\b(?:discount|coupon|rebate|store credit)\b/i.test(extracted!.text)};
+        const visualNeeded = sourceChecks.needsAttestation || (!effective.subtotal && !effective.total);
         const confirmPhrase = "I verified the complete vendor document transcription";
         const visualVerification = visualNeeded && sameSource && (prior!.state.visualVerification === visualDigest || (req.mode === "inspect" && context.goal.trim().replace(/[.!]$/,"").toLowerCase() === confirmPhrase.toLowerCase())) ? visualDigest : null;
         if (visualNeeded && !visualVerification) facts.blockers.unshift(`Compare every transcribed line, amount and missing field against the entire original, then reply: ${confirmPhrase}. This is not GO.`);
-        else if (!visualNeeded && !verifyPurchasingEvidence(source,file.text)) facts.blockers.unshift("The verbatim fields were not found in the extracted original. Supply a corrected readable original before GO.");
-        if (facts.target?.kind === "draft" && /\b(?:discount|coupon|rebate|store credit)\b/i.test(file.text)) facts.blockers.unshift("This source mentions a discount or credit. Do not silently drop it or represent it as a positive charge; review natively or associate the original to an existing PO.");
+        else if (!visualNeeded && !sourceChecks.verbatim) facts.blockers.unshift("The verbatim fields were not found in the extracted original. Supply a corrected readable original before GO.");
+        if (facts.target?.kind === "draft" && sourceChecks.discount) facts.blockers.unshift("This source mentions a discount or credit. Do not silently drop it or represent it as a positive charge; review natively or associate the original to an existing PO.");
         let duplicate: {poNumber:string;purchaseOrderId:string;documentId:string}|null = null;
         if (facts.vendor) {
           const identity = await (deps.identity ?? (await import("../purchasing/vendorDocumentService")).readVendorDocumentIdentity)({organizationId:scope.organizationId,vendorId:facts.vendor.id,invoiceRef:effective.invoiceRef,sha256:file.original.sha256,attachmentId:id});
@@ -82,7 +101,7 @@ export function createVendorPurchasingBinding(options: {attachmentIds: readonly 
           if (identity.status === "duplicate") { duplicate=identity; facts.blockers.unshift(`Already associated with ${identity.poNumber}; no new PO or association is needed.`); }
         }
          const documentLabel = {estimate:"Estimate (not a final invoice)",order_confirmation:"Vendor order confirmation (not proof of payment or receipt of goods)",final:"Final vendor document",unknown:"Unclassified document"}[facts.kind];
-         const summary = `${documentLabel} ${effective.invoiceRef ?? "(reference missing)"} from ${facts.vendor?.name ?? effective.vendorName ?? "unknown vendor"}: ${facts.target?.kind === "existing" ? `associate original to ${effective.poNumber}` : "prepare a draft PO and associate original"}. No receiving or inventory changes.`;
+         const summary = `${documentLabel} ${effective.invoiceRef ?? "(reference missing)"} from ${facts.vendor?.name ?? effective.vendorName ?? "unknown vendor"}: ${facts.targetPending ? "PO destination not yet selected" : (facts.target?.kind === "existing" || selections.target === "existing") ? `associate original to ${effective.poNumber ?? "the selected PO"}` : "prepare a draft PO and associate original"}. No receiving or inventory changes.`;
         const fmt = (s: string|null) => s ?? "not supplied";
         const parameters = [{label:"Original",value:file.original.fileName},{label:"Printed document title / classification",value:`${fmt(source.documentTitle)} / ${facts.kind}`},{label:"Vendor",value:fmt(effective.vendorName)},{label:"Matched vendor",value:fmt(facts.vendor?.name ?? null)},{label:"Vendor reference / PO number",value:`${fmt(effective.invoiceRef)} / ${fmt(effective.poNumber)}`},{label:"Date / currency",value:`${fmt(effective.documentDate)} / ${fmt(effective.currency)}`},
           ...effective.lines.map((l,i)=>({label:`Line ${i+1}`,value:`${fmt(l.vendorSku)} | ${fmt(l.description)} | ${fmt(l.quantity)} ${fmt(l.unit)} @ ${fmt(l.unitCost)}; extended ${fmt(l.lineTotal)}. ${facts.matches.find(v=>v.startsWith(`Line ${i+1}:`)) ?? "No match"}`})),
@@ -99,18 +118,22 @@ export function createVendorPurchasingBinding(options: {attachmentIds: readonly 
         if (facts.target?.kind === "draft") parameters.push({label:"Native draft defaults",value:"Unissued; no receipts. Header charges use native value allocation including freight; recorded as expected, not actual costs."});
          // Native documentType selects reference validation; the reviewed business kind remains in state and the preview.
          const documentType: Review["documentType"] = facts.kind === "estimate" ? "estimate" : "final";
-         const review = facts.target && facts.vendor && facts.kind !== "unknown" && !facts.blockers.length ? {vendorId:facts.vendor.id,invoiceRef:effective.invoiceRef,documentType,documentDate:/^\d{4}-\d{2}-\d{2}$/.test(effective.documentDate ?? "") ? effective.documentDate : null,original:file.original,target:facts.target,reviewedMaterials:facts.reviewedMaterials,separateDraftConfirmed:selections.target === "draft",summary,parameters} : null;
+          const review = facts.target && facts.vendor && facts.kind !== "unknown" && !facts.blockers.length ? {vendorId:facts.vendor.id,invoiceRef:effective.invoiceRef,documentType,documentDate:/^\d{4}-\d{2}-\d{2}$/.test(effective.documentDate ?? "") ? effective.documentDate : null,original:file.original,target:facts.target,reviewedMaterials:facts.reviewedMaterials,separateDraftConfirmed:!!facts.candidateNumbers.length && !!selections.separateFrom?.length,summary,parameters} : null;
         const version = (prior?.state.version ?? 0)+1;
-        const next = {source,effective,selections,visualVerification,original:file.original,kind:facts.kind,matches:facts.matches,blockers:facts.blockers,review};
+        const next = {source,effective,selections,sourceChecks,candidateNumbers:facts.candidateNumbers,visualVerification,original:file.original,kind:facts.kind,matches:facts.matches,blockers:facts.blockers,review};
         const unchanged = prior && digest({...prior.state,version:0,fingerprint:""}) === digest({...next,version:0,fingerprint:""});
         const state:PurchasingState = unchanged ? prior.state : {...next,version,fingerprint:digest({scope,version,...next})};
         const proposalId = unchanged ? prior.id : await (deps.saveState ?? (await store()).savePurchasingState)(scope,prior?.state.version ?? 0,state);
-         const data = {version:state.version,kind:facts.kind,source,effective,matches:facts.matches,blockers:facts.blockers,duplicate,response:summary,...(materialHandoff && {materialHandoff}),requiresGo:!!review};
+          const data = {reviewKind:"vendor_purchasing",version:state.version,kind:facts.kind,source,effective,matches:facts.matches,blockers:facts.blockers,duplicate,response:summary,...(materialHandoff && {materialHandoff}),requiresGo:!!review};
          const result = {status:"succeeded" as const,data};
          if (!review) parameters.push(...facts.blockers.map(value => ({label:"Still needed",value})));
-         if (!review) return {status:"succeeded",result,presentation:{cards:[{kind:"missing_information",title:"Vendor document review",summary:[...facts.blockers.slice(0,3),materialHandoff].filter(Boolean).join(" ").slice(0,2000) || summary,details:{reviewKind:"vendor_purchasing",parameters},sourceLinks:[]}]}};
+          if (!review) {
+            const question = facts.blockers[0];
+             if (req.mode === "inspect" && unchanged) return {status:"succeeded",result};
+             return {status:"succeeded",result,...(question && !duplicate && {pendingQuestion:{subject:"vendor_purchasing.review",question}}),presentation:{cards:[{kind:"missing_information",title:"Vendor document review",summary:[question,materialHandoff].filter(Boolean).join(" ").slice(0,2000) || summary,details:{reviewKind:"vendor_purchasing",sourceAttachmentId:id,parameters},sourceLinks:[]}]}};
+          }
         const existing = review.target.kind === "existing" ? {action:purchasingCommandNames[0],purchaseOrderId:review.target.purchaseOrderId} : {action:purchasingCommandNames[1]};
-        return {status:"succeeded",result,presentation:{cards:[{kind:"action_proposal",title:"Review vendor purchasing document",summary,sourceLinks:[],details:{parameters},plan:{...existing,vendorId:review.vendorId,proposalId,proposalFingerprint:state.fingerprint}}]}};
+        return {status:"succeeded",result,presentation:{cards:[{kind:"action_proposal",title:"Review vendor purchasing document",summary,sourceLinks:[],details:{reviewKind:"vendor_purchasing",sourceAttachmentId:id,parameters},plan:{...existing,vendorId:review.vendorId,proposalId,proposalFingerprint:state.fingerprint}}]}};
       } catch { return reject("Vendor document review is unavailable or changed. Verify the original, review version and selected lines. No purchasing records were changed."); }
     },
   };

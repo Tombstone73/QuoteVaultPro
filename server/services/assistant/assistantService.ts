@@ -935,7 +935,11 @@ export class AssistantService {
     if (currentImages.length > 4) throw new AssistantServiceError("ASSISTANT_VISUAL_PAGE_LIMIT", "Attach at most four images or scanned PDF pages in one message.", 413);
     let remainingHistoryImages = 4 - currentImages.length;
     const activePriorMessage = [...conversationMessages].reverse().find(item => item.role === "user" && item.attachmentIds?.length);
-    if (activePriorMessage && attachmentContext.priorAttachmentIds.length) {
+    const savedPurchasingReview = !request.attachmentIds.length && activePriorMessage && conversation.messages.some(message => message.role === "assistant" && message.structuredCards?.some(value => {
+      const card = value as { details?: { reviewKind?: string; sourceAttachmentId?: string } };
+      return card.details?.reviewKind === "vendor_purchasing" && attachmentContext.priorAttachmentIds.length === 1 && card.details.sourceAttachmentId === attachmentContext.priorAttachmentIds[0];
+    }));
+    if (activePriorMessage && attachmentContext.priorAttachmentIds.length && !savedPurchasingReview) {
       const previous = await loadAssistantProviderAttachmentContext(scopeForImages, attachmentContext.priorAttachmentIds, attachmentVision);
       if (previous.documents.length) activePriorMessage.content += `\n\n${previous.documents.join("\n\n")}`;
       activePriorMessage.images = previous.images.slice(0, remainingHistoryImages);
@@ -1401,12 +1405,12 @@ export class AssistantService {
     const compositeCards = run.observations.flatMap((observation) => observation.presentation?.cards ?? []);
     const cards = Array.isArray(productObservation?.presentation?.cards)
       ? productObservation.presentation.cards
-      : [...renderToolResults(run.observations).cards, ...compositeCards];
+      : [...renderToolResults(run.observations.filter(item => !(item.toolName === "application.prepare_change" && item.result?.data?.reviewKind === "vendor_purchasing"))).cards, ...compositeCards];
     const compositeResponse = [...run.observations].reverse().map((observation) => observation.result?.data).find((data): data is { response?: unknown } => Boolean(data && typeof data === "object" && typeof (data as any).response === "string"));
     const newMaterialReview = run.materialCandidate && !pendingMaterialReview
       ? startMaterialPendingReview({ candidate: run.materialCandidate, sourceMessage: request.message, question: run.response, conversationId: conversation.id, taskId: task.id, correlationId }) : null;
     const readinessReview = run.observations.flatMap(observation => observation.presentation?.cards ?? []).find(card => card.kind === "action_proposal" && ["fulfillment.adjust_physical_readiness", "production.complete_job", "production.intake_line_items", "purchasing.attach_vendor_document", "purchasing.create_draft_from_vendor_document"].includes(String(card.plan?.action)));
-    const response = readinessReview?.kind === "action_proposal" ? readinessReview.summary : (newMaterialReview ? materialConfirmationQuestion(newMaterialReview) : typeof productData?.response === "string" ? productData.response : typeof compositeResponse?.response === "string" ? compositeResponse.response : run.response);
+    const response = newMaterialReview ? materialConfirmationQuestion(newMaterialReview) : run.status === "awaiting_input" ? run.response : readinessReview?.kind === "action_proposal" ? readinessReview.summary : (typeof productData?.response === "string" ? productData.response : typeof compositeResponse?.response === "string" ? compositeResponse.response : run.response);
     const status = run.status === "failed" ? "failed" : "responded" as const;
     const proposalId = typeof productData?.proposalId === "string" ? productData.proposalId : null;
     // A completed read-only detour must not close an unfinished authoritative

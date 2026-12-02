@@ -76,7 +76,8 @@ export function createApplicationOperationTools(adapters: readonly AssistantOper
       if (adapter?.conditionalPreparation) {
         if (!discoverable(adapter, context)) return { status: "rejected", warning: "That application change operation is unavailable for this signed-in user or session." };
         const missing = adapter.conditionalPreparation.missingInput(context);
-        if (missing) return { status: "rejected", failureCategory: "business_validation", warning: missing };
+        if (missing) return { status: "rejected", failureCategory: "business_validation", warning: missing,
+          pendingQuestion: { subject: `prerequisite:${adapter.action?.operation ?? adapter.name}`, question: missing } };
       }
       if (adapter?.action?.targetBinding && adapter.action.requiredPermissions.every(p => context.permissions.includes(p)) && !adapter.action.contextAvailable(context)) {
         return { status: "rejected", failureCategory: "business_validation", failureCode: TARGET_BINDING_REJECTED, warning: "Resolve the intended target in the current context before preparing this operation. Nothing was submitted." };
