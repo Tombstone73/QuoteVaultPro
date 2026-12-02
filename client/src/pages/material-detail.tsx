@@ -89,7 +89,7 @@ export default function MaterialDetailPage({ params }: Props) {
       </div>
       {material.materialForm === "roll" ? (
         <div className="rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">
-          Roll inventory may be tracked in usable square feet or linear feet; production may consume square or linear feet when roll dimensions are configured.
+          For a full roll, enter the gross square feet or linear feet per purchased roll. Production accounts for edge, lead, and tail waste separately.
         </div>
       ) : null}
       <div className="grid md:grid-cols-3 gap-4">

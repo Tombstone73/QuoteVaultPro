@@ -2,8 +2,11 @@ import { afterAll, beforeAll, expect, test } from "@jest/globals";
 import { randomUUID } from "node:crypto";
 import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
+import express from "express";
+import request from "supertest";
 import { eq } from "drizzle-orm";
 import * as schema from "@shared/schema";
+import { calculateUsableRollCapacity } from "@shared/materialUnits";
 import { assistantContextEnvelopeSchema, purchasingUnitDecisionSchema, type AssistantStructuredCard, type PurchasingUnitDecision } from "@shared/assistantContracts";
 import { db, pool } from "../db";
 import { createVendorPurchasingBinding } from "../services/assistant/vendorPurchasingBinding";
@@ -15,9 +18,11 @@ import { createPurchasingExecutionCommand } from "../services/assistant/executio
 import { ExecutionPlanningService } from "../services/assistant/execution/executionPlanningService";
 import { DrizzleAssistantExecutionRepository } from "../storage/assistantExecution.repo";
 import type { ExecutionActorScope } from "../services/assistant/execution/types";
+import { registerProcurementRoutes } from "../routes/procurement.routes";
 
 // Assigned isolated root only. Real local SQL, original-file reads, canonical
-// material mutation and purchasing GO. No transport/provider mocks or receiving.
+// material mutation and purchasing GO. Only the final explicit native-receipt
+// regression receives stock; no external transport/provider calls are made.
 const org = randomUUID(), foreignOrg = randomUUID(), actor = randomUUID(), otherActor = randomUUID(), providerId = randomUUID();
 const commandName = "purchasing.create_draft_from_vendor_document";
 const permissions = ["assistant.internal_staff", "assistant.purchasing.attach_vendor_document", `assistant.${commandName}`];
@@ -58,6 +63,7 @@ beforeAll(async () => {
   await db.insert(schema.organizations).values([{ id: org, name: "Synthetic full roll QA", slug: org }, { id: foreignOrg, name: "Synthetic foreign QA", slug: foreignOrg }]);
   await db.insert(schema.users).values([{ id: actor, role: "admin", accountType: "INTERNAL_USER" }, { id: otherActor, role: "employee", accountType: "INTERNAL_USER" }]);
   await db.insert(schema.userOrganizations).values([{ organizationId: org, userId: actor, role: "owner" }, { organizationId: org, userId: otherActor, role: "member" }]);
+  await db.insert(schema.companySettings).values({ organizationId: org, companyName: "Synthetic Full Roll Purchasing" });
   await db.insert(schema.storageProviderConfigs).values({ id: providerId, organizationId: org, providerType: "local_filesystem", role: "canonical", displayName: "Synthetic full roll originals", status: "validated", configJson: {} });
 });
 afterAll(async () => {
@@ -66,12 +72,12 @@ afterAll(async () => {
   delete process.env.FILE_STORAGE_ROOT;
 });
 
-async function fixture(conversion: string | null = "675", image = false) {
+async function fixture(conversion: string | null = "675", image = false, waste: { edgeWasteInPerSide?: string; leadWasteFt?: string; tailWasteFt?: string } = {}) {
   const materialId = randomUUID(), vendorId = randomUUID(), conversationId = randomUUID(), attachmentId = randomUUID(), fileId = randomUUID(), turnId = randomUUID(), messageId = randomUUID();
   const sku = `ROLL-${materialId}`, vendorName = `Synthetic roll supplier ${vendorId}`;
   await db.insert(schema.vendors).values({ id: vendorId, organizationId: org, name: vendorName });
   await db.insert(schema.materials).values({ id: materialId, organizationId: org, name: `Synthetic film ${materialId}`, sku, vendorSku: `SUP-${materialId}`, preferredVendorId: vendorId,
-    type: "roll", materialForm: "roll", inventoryUnit: "square_foot", consumptionUnit: "square_foot", width: "54", rollLengthFt: "150", costPerRoll: "238", vendorCostPerUnit: "238", costPerUnit: "0.3526", vendorCostUnit: "each", inventoryUnitsPerPurchaseUnit: conversion, stockQuantity: "37", edgeWasteInPerSide: "0", leadWasteFt: "0", tailWasteFt: "0" });
+    type: "roll", materialForm: "roll", inventoryUnit: "square_foot", consumptionUnit: "square_foot", width: "54", rollLengthFt: "150", costPerRoll: "238", vendorCostPerUnit: "238", costPerUnit: "0.3526", vendorCostUnit: "each", inventoryUnitsPerPurchaseUnit: conversion, stockQuantity: "37", edgeWasteInPerSide: "0", leadWasteFt: "0", tailWasteFt: "0", ...waste });
   const evidence: Evidence = { vendorName, invoiceRef: `FULL-${randomUUID()}`, documentTitle: "Invoice", documentDate: "2026-12-02", poNumber: null, currency: "USD", subtotal: "476.00", tax: "0.00", freight: "0.00", total: "476.00", otherCharges: [],
     lines: [{ vendorSku: sku, description: "Synthetic film 54 in x 150 ft", quantity: "2", unit: "item", unitCost: "238.00", lineTotal: "476.00", excerpt: `2 item Synthetic film 54 in x 150 ft ${sku} @ 238.00 = 476.00` }] };
   const fileName = image ? "synthetic-roll-invoice.png" : "synthetic-roll-invoice.txt", mimeType = image ? "image/png" : "text/plain";
@@ -238,4 +244,63 @@ test("native Material optimistic version and stock authority remain intact; zero
   expect((await db.select().from(schema.materials).where(eq(schema.materials.organizationId, org))).every(m => m.stockQuantity === "37.000000")).toBe(true);
   expect((await pool.query("SELECT count(*)::int AS n FROM purchase_order_line_items WHERE quantity_received<>0")).rows[0].n).toBe(0);
   for (const table of ["inventory_adjustments", "inventory_reservations", "production_jobs", "shipments", "orders", "invoices"]) if ((await pool.query("SELECT to_regclass($1) AS name", [`public.${table}`])).rows[0].name) expect((await pool.query(`SELECT count(*)::int AS n FROM public.${table}`)).rows[0].n).toBe(0);
+});
+
+test("gross 54in x 150ft full-roll GO with waste receives ONE historical purchased roll as exactly 675 inventory units", async () => {
+  const f = await fixture("675", false, { edgeWasteInPerSide: "2", leadWasteFt: "1", tailWasteFt: "4" });
+  const readMaterial = async () => (await db.select().from(schema.materials).where(eq(schema.materials.id, f.materialId)))[0];
+  const adjustments = () => db.select().from(schema.inventoryAdjustments).where(eq(schema.inventoryAdjustments.materialId, f.materialId));
+  const native = express(); native.use(express.json());
+  registerProcurementRoutes(native, {
+    isAuthenticated: (req: express.Request, _res: express.Response, next: express.NextFunction) => { Object.assign(req, { user: { id: actor, accountType: "STAFF" } }); next(); },
+    tenantContext: (req: express.Request, _res: express.Response, next: express.NextFunction) => { Object.assign(req, { organizationId: org }); next(); },
+    isAdminOrOwner: (_req: express.Request, _res: express.Response, next: express.NextFunction) => next(),
+  });
+  const initial = await readMaterial(), usable = calculateUsableRollCapacity(initial);
+  expect(initial).toMatchObject({ width: "54.00", rollLengthFt: "150.00", edgeWasteInPerSide: "2.00", leadWasteFt: "1.00", tailWasteFt: "4.00", inventoryUnitsPerPurchaseUnit: "675.000000", stockQuantity: "37.000000" });
+  expect(usable.ok).toBe(true);
+  if (!usable.ok) throw new Error("Synthetic waste-adjusted capacity should remain valid");
+  expect(usable.value.usableSquareFeet).toBeCloseTo(604.1666666667, 6);
+  expect(f.question.canConfirm).toBe(true);
+  const beforeConfirmation = await snapshot(), yes = await f.click(f.question, "yes");
+  onlyChanged(beforeConfirmation, await snapshot(), interactionWrites);
+  const state = await readPurchasingState(f.owner);
+  expect(state?.state.source).toEqual(f.evidence);
+  expect(state?.state.selections.unitEvidence?.[0]).toMatchObject({ rollsPerItem: 1, nativePoUnit: "each", inventoryUnitsPerPurchaseUnit: "675.000000" });
+  expect(await readMaterial()).toEqual(initial); expect(await adjustments()).toEqual([]);
+  const p = await planFor(f, yes.cards), beforeGo = await snapshot();
+  expect((await p.service.confirmAndExecute(executionScope(), p.confirmation)).result?.status).toBe("succeeded");
+  onlyChanged(beforeGo, await snapshot(), [...aiWrites, "purchase_orders", "purchase_order_line_items", "purchase_order_vendor_documents", "global_variables", "audit_logs"]);
+  const [document] = await db.select().from(schema.purchaseOrderVendorDocuments).where(eq(schema.purchaseOrderVendorDocuments.attachmentId, f.attachmentId));
+  const [line] = await db.select().from(schema.purchaseOrderLineItems).where(eq(schema.purchaseOrderLineItems.purchaseOrderId, document.purchaseOrderId));
+  expect(document.originalBytes).toEqual(f.bytes);
+  expect(line).toMatchObject({ materialId: f.materialId, quantityOrdered: "2.00", quantityReceived: "0.00", purchaseUnit: "each", inventoryUnitsPerPurchaseUnit: "675.000000" });
+  expect(await readMaterial()).toEqual(initial); expect(await adjustments()).toEqual([]);
+
+  // A later catalog edit is legitimate but must not rewrite the agreed PO ratio.
+  const beforeEdit = await snapshot();
+  const changed = await materialMutationService.update({ organizationId: org, materialId: f.materialId, expectedUpdatedAt: initial.updatedAt.toISOString(), material: { inventoryUnitsPerPurchaseUnit: 700 } });
+  expect(changed.material).toMatchObject({ inventoryUnitsPerPurchaseUnit: "700.000000", stockQuantity: "37.000000", edgeWasteInPerSide: "2.00", leadWasteFt: "1.00", tailWasteFt: "4.00" });
+  onlyChanged(beforeEdit, await snapshot(), ["materials"]);
+  const [po] = await db.select().from(schema.purchaseOrders).where(eq(schema.purchaseOrders.id, document.purchaseOrderId));
+  const url = `/api/purchase-orders/${po.id}`;
+  const issued = await request(native).post(url + "/issue").send({ expectedVersion: po.version });
+  expect({ status: issued.status, error: issued.body.error }).toEqual({ status: 200, error: undefined });
+  expect((await readMaterial()).stockQuantity).toBe("37.000000"); expect(await adjustments()).toEqual([]);
+  const receive = (items: Array<{ lineItemId: string; quantityToReceive: string }>) => request(native).post(url + "/receipts").send({ expectedVersion: issued.body.data.version, items });
+  const oneRoll = { lineItemId: line.id, quantityToReceive: "1" };
+  const beforeInvalid = await snapshot();
+  expect((await receive([oneRoll, { lineItemId: randomUUID(), quantityToReceive: "1" }])).status).toBe(400);
+  expect(await snapshot()).toEqual(beforeInvalid); // receipt transaction rollback
+  const beforeReceipt = await snapshot(), received = await receive([oneRoll]);
+  expect(received.status).toBe(200); expect(received.body.data.status).toBe("partially_received");
+  onlyChanged(beforeReceipt, await snapshot(), ["materials", "inventory_adjustments", "purchase_orders", "purchase_order_line_items", "audit_logs"]);
+  const afterReceipt = await readMaterial(), delta = Number(afterReceipt.stockQuantity) - Number(initial.stockQuantity);
+  expect(afterReceipt).toMatchObject({ stockQuantity: "712.000000", inventoryUnitsPerPurchaseUnit: "700.000000" });
+  expect(delta).toBe(675); expect(delta).not.toBeCloseTo(604.17, 2); expect(delta).not.toBe(700);
+  expect(await adjustments()).toEqual([expect.objectContaining({ type: "purchase_receipt", quantityChange: "675.000000", quantityBefore: "37.000000", quantityAfter: "712.000000" })]);
+  const [historical] = await db.select().from(schema.purchaseOrderLineItems).where(eq(schema.purchaseOrderLineItems.id, line.id));
+  expect(historical).toMatchObject({ quantityOrdered: "2.00", quantityReceived: "1.00", inventoryUnitsPerPurchaseUnit: "675.000000", purchaseUnit: "each" });
+  const applied = await snapshot();
+  expect((await receive([oneRoll])).status).toBe(409); expect(await snapshot()).toEqual(applied);
 });

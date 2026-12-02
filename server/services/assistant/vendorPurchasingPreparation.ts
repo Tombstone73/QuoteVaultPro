@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { createHash } from "node:crypto";
 import { normalizeMaterialPurchaseUnit } from "@shared/materialVendorCost";
-import { calculateUsableRollCapacity, normalizeMaterialUnit, roundMaterialQuantity, type RollGeometryInput } from "@shared/materialUnits";
+import { grossInventoryPerRoll, normalizeMaterialUnit, type RollGeometryInput } from "@shared/materialUnits";
 import { purchaseChargeAmount, purchaseDate, purchaseLineTotal, purchaseQuantity, purchaseTotals, purchaseUnitCost, scaledDecimal } from "@shared/purchaseOrderWorkflow";
 import type { InsertPurchaseOrder } from "@shared/schema";
 import type { PurchasingMaterialSelection } from "@shared/assistantContracts";
@@ -235,13 +235,12 @@ function unitQuestion(org:string, vendorId:string, sourceId:string|undefined, li
     conversion:m.conversion ?? null,width:m.width ?? null,rollLengthFt:m.rollLengthFt ?? null} as const;
   // Explicit field order is stable after PostgreSQL jsonb reorders the source line's keys.
   const subject = [org,vendorId,sourceId,lineIndex,l.description,l.vendorSku,l.unit,l.quantity,l.unitCost,l.lineTotal,l.excerpt,
-    m.sku,m.vendorSku,m.preferredVendorId,m.minimum,m.type,m.edgeWasteInPerSide,m.leadWasteFt,m.tailWasteFt,facts];
+    m.sku,m.vendorSku,m.preferredVendorId,m.minimum,m.type,facts];
   const inventory = normalizeMaterialUnit(facts.inventoryUnit);
-  const capacity = calculateUsableRollCapacity(m);
-  const fullRoll = inventory==='each' ? 1 : !capacity.ok ? null : inventory==='square_foot' ? capacity.value.usableSquareFeet : inventory==='linear_foot' ? capacity.value.usableLengthFeet : null;
-  const fitsCapacity = fullRoll!==null && positiveConversion(facts.conversion) && Number(facts.conversion)===roundMaterialQuantity(fullRoll);
-  const canConfirm = !!sourceId && problem!==rollConflict && !!facts.nativePoUnit && facts.materialForm==='roll' && fitsCapacity && capacity.ok;
-  return {question:{...facts,canConfirm,factsFingerprint:createHash('sha256').update(JSON.stringify(subject)).digest('hex')}, fitsCapacity:fitsCapacity && capacity.ok};
+  const fullRoll = grossInventoryPerRoll(m, inventory);
+  const fitsCapacity = fullRoll!==null && positiveConversion(facts.conversion) && Number(facts.conversion)===fullRoll;
+  const canConfirm = !!sourceId && problem!==rollConflict && !!facts.nativePoUnit && facts.materialForm==='roll' && fitsCapacity;
+  return {question:{...facts,canConfirm,factsFingerprint:createHash('sha256').update(JSON.stringify(subject)).digest('hex')}, fitsCapacity};
 }
 
 export function purchasingMaterialCandidate(line:Evidence["lines"][number], m:Material, vendorId?:string):PurchasingMaterialSelection["lines"][number]["candidates"][number] {

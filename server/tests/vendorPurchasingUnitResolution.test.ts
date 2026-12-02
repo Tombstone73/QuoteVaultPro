@@ -1,3 +1,4 @@
+import { describe, expect, it } from '@jest/globals';
 import { confirmPurchasingUnit, correctPurchasingReview, resolvePurchasingReview, type Catalog, type Evidence, type Selections } from '../services/assistant/vendorPurchasingPreparation';
 
 type Material = Awaited<ReturnType<Catalog['materials']>>[number];
@@ -37,15 +38,16 @@ describe('line-scoped staff unit evidence',()=>{
       expect(()=>confirmPurchasingUnit(q!,invalid as typeof answer)).toThrow();
     }
   });
-  it.each([['square_foot','590','675'],['linear_foot','147.5','150']])('requires native usable %s capacity, accounting for all configured waste',async(inventoryUnit,usable,gross)=>{
-    const terms={inventoryUnit,edgeWasteInPerSide:'3',leadWasteFt:'1',tailWasteFt:'1.5',conversion:usable};
+  it.each([['square_foot','604.166667','675'],['linear_foot','145','150']])('requires gross %s per roll, unaffected by production waste',async(inventoryUnit,usable,gross)=>{
+    const terms={inventoryUnit,edgeWasteInPerSide:'2',leadWasteFt:'1',tailWasteFt:'4',conversion:gross};
     const {unitQuestions:[q],reviewedMaterials}=await resolve(terms);
     expect(reviewedMaterials[0]?.inventoryUnit).toBe(inventoryUnit);
-    expect(confirmPurchasingUnit(q!,{...answer,inventoryUnitsPerPurchaseUnit:usable})).toMatchObject({inventoryUnitsPerPurchaseUnit:usable});
-    const {unitQuestions:[bad]}=await resolve({...terms,conversion:gross});
+    expect(confirmPurchasingUnit(q!,{...answer,inventoryUnitsPerPurchaseUnit:gross})).toMatchObject({inventoryUnitsPerPurchaseUnit:gross});
+    const {unitQuestions:[bad]}=await resolve({...terms,conversion:usable});
     expect(bad?.canConfirm).toBe(false);
     const printed={...source,lines:[{...line,excerpt:line.excerpt+'; 1 roll per item'}]};
-    expect((await resolve({...terms,conversion:gross,purchaseUnit:'roll'},selected,printed)).target).toBeNull();
+    expect((await resolve({...terms,purchaseUnit:'roll'},selected,printed)).target).toMatchObject({kind:'draft'});
+    expect((await resolve({...terms,purchaseUnit:'roll',conversion:usable},selected,printed)).target).toBeNull();
   });
   it('requires a known raw inventory basis even with exactly matching PO labels',async()=>{
     const rollLine={...source,lines:[{...line,unit:'roll'}]};
