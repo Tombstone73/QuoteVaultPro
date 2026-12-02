@@ -3,6 +3,8 @@ import { dateOnlyDeadline, type OrderDeadlineState } from "@shared/orderDeadline
 import { InboundOrdersRepository } from "./inboundOrders.repo";
 import { getOrderCreditHold } from "../services/orderCreditHoldService";
 import { db } from "../db";
+import { hasOperationalEventScope, withOperationalEventScope } from '../services/operationalDependencyEvents';
+import { stageCreatedOrderDependency } from '../services/orderOperationalDependencies';
 import {
     orders,
     orderLineItems,
@@ -1682,9 +1684,9 @@ export class OrdersRepository {
         // transaction-scoped repository, so this outer transaction safely
         // composes with those workflows as a savepoint.
         if (!this.atomicConversionScoped) {
-            return this.dbInstance.transaction(async (tx) => {
+            return withOperationalEventScope(() => this.dbInstance.transaction(async (tx) => {
                 return this.withExecutor(tx, true).createOrder(organizationId, data);
-            });
+            }));
         }
         await this.validateOrderIdentity(organizationId, data.customerId ?? null, data.contactId ?? null);
         if (!data.lineItems || data.lineItems.length === 0) throw new Error('At least one line item required');
@@ -2128,6 +2130,10 @@ export class OrdersRepository {
                 return { ...li, product, productVariant } as any;
             })
         );
+        if (hasOperationalEventScope()) {
+            stageCreatedOrderDependency({ organizationId, order: created.order,
+                origin: data.invoiceAuditSource === 'inbound_order' ? 'integration' : 'staff' });
+        }
         return {
             ...created.order,
             lineItems: enrichedLineItems,
@@ -2301,9 +2307,9 @@ export class OrdersRepository {
         contactId?: string | null;
     }): Promise<OrderWithRelations> {
         if (!this.atomicConversionScoped) {
-            return this.dbInstance.transaction(async (tx) => {
+            return withOperationalEventScope(() => this.dbInstance.transaction(async (tx) => {
                 return this.withExecutor(tx, true).convertQuoteToOrder(organizationId, quoteId, createdByUserId, options);
-            });
+            }));
         }
 
         // Evidence writers and inbound resolution use tenant advisory -> Quote

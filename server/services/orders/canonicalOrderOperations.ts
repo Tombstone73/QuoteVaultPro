@@ -10,6 +10,7 @@ import { and, eq, ne, sql } from "drizzle-orm";
 
 import { auditLogs, stripePaymentAttempts, customerPaymentBatches, invoiceGuestPaymentTokens, customerAccountCreditApplications, customerAccountCredits, stripeRefundRequests, invoiceEmailDeliveryJobs, invoiceEmailLogs, customers, invoices, orders, payments, type OrderWithRelations } from "@shared/schema";
 import { db } from "../../db";
+import { withOperationalEventScope } from '../operationalDependencyEvents';
 import { storage } from "../../storage";
 import { OrdersRepository } from "../../storage/orders.repo";
 import { resolveOrderCustomerContactIds } from "../orderCustomerResolutionService";
@@ -116,7 +117,7 @@ class CanonicalOrderOperations {
       return order;
     };
     if (tx) return persist(tx);
-    if (input.upsPayer && input.upsPayer.mode !== "company") return db.transaction(persist);
+    if (input.upsPayer && input.upsPayer.mode !== "company") return withOperationalEventScope(() => db.transaction(persist));
     return storage.createOrder(input.organizationId, payload);
   }
 

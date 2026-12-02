@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { staffOrderCreateRequests, type OrderWithRelations } from "@shared/schema";
 import { db } from "../../db";
+import { withOperationalEventScope } from '../operationalDependencyEvents';
 import { storage } from "../../storage";
 
 type Executor = Parameters<Parameters<typeof db.transaction>[0]>[0];
@@ -40,7 +41,7 @@ export async function readStaffOrderCreateReceipt(request: StaffOrderCreateReque
 }
 
 export async function runStaffOrderCreateRequest(request: StaffOrderCreateRequest, create: (tx: Executor) => Promise<OrderWithRelations>) {
-    return db.transaction(async tx => {
+    return withOperationalEventScope(() => db.transaction(async tx => {
         const scope = JSON.stringify([request.organizationId, request.actorUserId, request.operation, request.keyHash]);
         await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${scope}, 0))`);
         const receipt = await readStaffOrderCreateReceipt(request, tx);
@@ -48,7 +49,7 @@ export async function runStaffOrderCreateRequest(request: StaffOrderCreateReques
         const order = await create(tx);
         await tx.insert(staffOrderCreateRequests).values({ ...request, orderId: order.id });
         return { order, replayed: false } as const;
-    });
+    }));
 }
 
 export async function recoverStaffOrderCreateResult(organizationId: string, receipt: StaffOrderCreateReceipt) {

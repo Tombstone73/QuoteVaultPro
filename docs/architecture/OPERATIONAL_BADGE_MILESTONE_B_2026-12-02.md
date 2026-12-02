@@ -1,12 +1,50 @@
 # Operational sidebar badges: Milestone B coverage audit
 
+## B1 implementation status
+
+`server/services/operationalDependencyEvents.ts` now defines a typed, small
+dependency event and a transport-independent publisher. The default transport
+is an in-process subscriber set. No subscriber registration or publication
+performs a database query. Events have tenant ID, dependency keys, affected
+entity IDs, ID, process-local sequence, origin, optional correlation ID, and
+timestamp. They contain no business record payload.
+
+`withOperationalEventScope` is the explicit commit boundary. Producers stage
+dependencies inside the complete business operation. Nested scopes merge only
+after successful completion; a rejected scope discards its staged changes.
+The outer scope publishes one consolidated event per tenant after its wrapped
+transaction resolves. Subscriber errors are logged and isolated from the
+committed operation. Callers must wrap their actual outer transaction; the
+helper cannot infer a transaction that was not wrapped. Delivery is best
+effort, process-local, non-durable, and neither exactly once nor ordered across
+restarts or replicas. Process-local sequence resets on restart.
+
+| Orders producer | B1 status | Commit boundary / remaining limit |
+| --- | --- | --- |
+| Direct repository creation and quote conversion | Implemented; isolated database producer test pending | Repository outer transaction wraps inner create; idempotent conversion replay creates no event. |
+| Staff idempotent creation | Covered indirectly through repository; wrapper tested | `runStaffOrderCreateRequest` wraps its transaction; receipt replay records nothing. |
+| Portal storefront checkout | Covered indirectly through repository | `submitPortalStorefrontCart` wraps its cart and Order transaction. |
+| Portal quote approval conversion | Covered indirectly through repository | Quote conversion uses its own canonical Order transaction; portal approval performs a separate transaction. |
+| Inbound conversion | Covered indirectly through repository | Inbound repository transaction is wrapped and the Order repository uses that executor without opening a separate outer scope. |
+| Assistant confirmed direct intake | Covered indirectly through repository | Confirmed direct-create transaction is wrapped. Other assistant creation paths need review. |
+| Order duplication / redo | Covered indirectly through repository | Duplication transaction is wrapped; replay returns before new create. |
+| Cancellation | Implemented; dependency and rollback tests | Canonical cancellation transaction stages Open and fulfillment dependencies; post-commit follow-up cannot erase the event. Full service integration needs a database fixture. |
+| Completion and reopening | Implemented and service tested | State service stages Open only when crossing Open, fulfillment when crossing production-complete. |
+| Manual status-pill assignment | Implemented and tested | Locked before/after Open membership; unchanged assignments and blocked Closed changes emit nothing. |
+| Direct Order updates/deletion outside these services in `server/routes/orders.routes.ts` | Not yet implemented | Inspect their saved state and post-commit boundary before removing polling. |
+| Auto-close, reconciliation and other order writers | Requires further investigation | `server/services/orderAutoCloseService.ts`, `server/services/orderWorkflowSyncService.ts`, and other direct writers may change membership. |
+| Downstream design, proofing, prepress, production, fulfillment, and invoice dependencies from Order creation | Not yet implemented | The first creation producer stages the canonical Open count. Add only predicates established by those domains. |
+
+The current sidebar still polls. No SSE, shared transport, count distribution,
+or retention scheduler was added in B1.
+
 ## Status and decision
 
 The event-driven replacement is **not implemented**. The existing 120-second
 sidebar poll remains. An authenticated SSE connection with an in-memory bus is
 plausible for the reported single Railway replica, but an SSE endpoint cannot
-observe committed mutations by itself. There is no central post-commit event
-source. Relevant writes are distributed across routes, repositories, services,
+observe committed mutations by itself. B1 adds the publisher and initial Orders
+producers, but other domains still lack event coverage. Relevant writes are distributed across routes, repositories, services,
 portal operations, and workers. Removing the poll before each badge has
 producer coverage would leave other open windows stale indefinitely. Client
 mutation-success handlers cannot cover portal and worker writes.

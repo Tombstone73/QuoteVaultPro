@@ -1,5 +1,6 @@
 import { beforeAll, describe, expect, jest, test } from '@jest/globals';
 import { PgDialect } from 'drizzle-orm/pg-core';
+import { subscribeToOperationalEvents, type OperationalDependencyEvent } from '../services/operationalDependencyEvents';
 
 const db: any = {};
 jest.unstable_mockModule('../db', () => ({ db }));
@@ -40,6 +41,8 @@ describe('Open badge membership after a committed pill assignment', () => {
     ['complete', 'approved', true],
     ['complete', 'complete', false],
   ] as const)('%s to %s changes Open count: %s', async (previousKey, nextKey, expected) => {
+    const events: OperationalDependencyEvent[] = [];
+    const unsubscribe = subscribeToOperationalEvents(event => { events.push(event); });
     const previous = { id: `pill-${previousKey}`, key: previousKey, name: previousKey === 'complete' ? 'Complete' : 'Other' };
     const target = { id: `pill-${nextKey}`, key: nextKey, name: nextKey === 'complete' ? 'Complete' : 'Other' };
     const rows = [[{ state: 'open', statusPillId: previous.id, statusPillValue: previous.name }], [previous], [target]];
@@ -57,5 +60,8 @@ describe('Open badge membership after a committed pill assignment', () => {
     const result = await assign({ organizationId: 'tenant', orderId: 'order', statusPillId: target.id, actorUserId: 'staff', scheduleProductionJobs: false });
     expect(result.openCountChanged).toBe(expected);
     expect(result.eventId).toBe(previous.id === target.id ? null : 'event-1');
+    expect(events.map(event => event.dependencies)).toEqual(expected ? [['orders.open']] : []);
+    if (expected) expect(events[0]).toMatchObject({ organizationId: 'tenant', entityIds: ['order'] });
+    unsubscribe();
   });
 });

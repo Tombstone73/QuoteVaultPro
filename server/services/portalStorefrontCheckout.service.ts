@@ -10,6 +10,7 @@ import {
 import { getPbv2FixedDimensions } from '@shared/pbv2/fixedDimensions';
 import type { OptionTreeV2 } from '@shared/optionTreeV2';
 import { db } from '../db';
+import { withOperationalEventScope } from './operationalDependencyEvents';
 import { calculateQuoteOrderTotals, getOrganizationTaxSettings } from '../quoteOrderPricing';
 import { canonicalOrderOperations, CanonicalOrderOperationError } from './orders/canonicalOrderOperations';
 import { PortalAccessError, getPortalScope, parsePortalFileSubmissionPayload } from './portal.service';
@@ -314,7 +315,7 @@ export async function submitPortalStorefrontCart(req: Request) {
   const parsed = submitInput.safeParse(req.body);
   if (!parsed.success) throw new PortalAccessError(400, 'Review the current cart before placing the Order.');
   const { reviewToken, submissionKey } = parsed.data;
-  return db.transaction(async tx => {
+  return withOperationalEventScope(() => db.transaction(async tx => {
     await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`portal-checkout:${scope.organizationId}:${submissionKey}`}))`);
     const [prior] = await tx.select().from(portalStorefrontCarts).where(and(
       eq(portalStorefrontCarts.organizationId, scope.organizationId), eq(portalStorefrontCarts.submissionKey, submissionKey),
@@ -422,5 +423,5 @@ export async function submitPortalStorefrontCart(req: Request) {
       orderNumber: order.displayNumber || order.orderNumber, totalCents: priced.summary.totalCents,
       currency: priced.summary.currency, artworkStatus: priced.files.length
         ? 'Artwork pending staff review' : 'Artwork may be sent later; staff review pending' };
-  });
+  }), { origin: 'portal' });
 }

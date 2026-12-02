@@ -21,6 +21,7 @@ import type { Request } from "express";
 import { z } from "zod";
 
 import { db } from "../db";
+import { withOperationalEventScope } from './operationalDependencyEvents';
 import {
   auditLogs,
   companySettings,
@@ -4821,11 +4822,11 @@ export async function approvePortalQuote(req: Request, quoteId: string): Promise
 
     let createdOrder: QuotePortalOrderSummaryDto | null = null;
     try {
-      const order = await canonicalOrderOperations.convertQuoteToOrder({
+      const order = await withOperationalEventScope(() => canonicalOrderOperations.convertQuoteToOrder({
         organizationId: scope.organizationId,
         actorUserId,
         quoteId: quote.id,
-      });
+      }), { origin: 'portal' });
       createdOrder = {
         id: order.id,
         orderNumber: order.orderNumber,

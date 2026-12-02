@@ -2,6 +2,7 @@ import { retireInvoicePaymentSessions, lockInvoicePaymentContext } from './invoi
 import { and, desc, eq, inArray, ne, or } from "drizzle-orm";
 
 import { db } from "../db";
+import { recordOperationalDependency, withOperationalEventScope } from './operationalDependencyEvents';
 import {
   auditLogs,
   fulfillmentEvents,
@@ -39,6 +40,12 @@ import {
   isUnfinishedProductionRunMember,
 } from "@shared/productionRunLifecycle";
 import { applyWorkflowStatusPillFailSoft } from "./workflowStatusPillService";
+
+export function stageOrderCancellationDependencies(organizationId: string, orderId: string, previousState: string | null) {
+  recordOperationalDependency({ organizationId,
+    dependencies: previousState === 'open' ? ['orders.open', 'fulfillment.queue'] : ['fulfillment.queue'],
+    entityId: orderId, origin: 'staff' });
+}
 
 export type OrderCancellationBlockCode =
   | "ORDER_NOT_FOUND"
@@ -485,7 +492,7 @@ export async function cancelOrder(args: {
   ipAddress?: string | null;
   userAgent?: string | null;
 }): Promise<OrderCancellationResult> {
-  const result = await db.transaction(async (tx) => {
+  const result = await withOperationalEventScope(() => db.transaction(async (tx) => {
     const now = new Date();
     const nowIso = now.toISOString();
     const warnings: string[] = [];
@@ -831,6 +838,7 @@ export async function cancelOrder(args: {
     if (!updatedOrder) {
       throw new OrderCancellationError(409, "ORDER_ALREADY_CANCELED", "Order was already cancelled by another request.");
     }
+    stageOrderCancellationDependencies(args.organizationId, args.orderId, order.state);
 
     if (workflowStatus) {
       await tx.insert(orderStatusEvents).values({
@@ -902,7 +910,7 @@ export async function cancelOrder(args: {
     }
 
     return { order: updatedOrder, warnings, sideEffects };
-  });
+  }));
 
   // Canonical cancellation commits first. Status-pill automation is fail-soft and
   // cannot roll back or weaken the cancellation side effects.

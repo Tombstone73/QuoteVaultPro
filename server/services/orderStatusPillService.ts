@@ -12,6 +12,7 @@ import type { OrderStatusPill, InsertOrderStatusPill } from '@shared/schema';
 import type { OrderState } from './orderStateService';
 import { scheduleOrderStatusNotifications } from './orderStatusNotifications';
 import { isCanonicalOpenOrder } from '@shared/openOrderBadgePolicy';
+import { recordOperationalDependency, withOperationalEventScope } from './operationalDependencyEvents';
 
 type DbExecutor = any;
 export type StatusChangeSource = 'user' | 'system' | 'automation';
@@ -406,7 +407,7 @@ export async function assignOrderStatusPill(args: {
     source = 'user', reason = null, metadata = {}, scheduleProductionJobs = true,
   } = args;
 
-  const change = await db.transaction(async (tx) => {
+  const change = await withOperationalEventScope(() => db.transaction(async (tx) => {
     const [order] = await tx
       .select()
       .from(orders)
@@ -463,7 +464,10 @@ export async function assignOrderStatusPill(args: {
 
     const previousIdentity = order.statusPillId ?? previousPill?.id ?? (previousPillValue ? `legacy:${previousPillValue}` : null);
     const sameAssignment = previousIdentity === (targetPill?.id ?? null);
-    const context = { previousPill, targetPill, currentState, previousPillValue, nextPillValue, shouldScheduleProductionJobs };
+    const openCountChanged = !sameAssignment &&
+      isCanonicalOpenOrder({ state: currentState, statusPillKey: previousPill?.key, statusPillValue: previousPillValue }) !==
+      isCanonicalOpenOrder({ state: currentState, statusPillKey: targetPill?.key, statusPillValue: nextPillValue });
+    const context = { previousPill, targetPill, currentState, previousPillValue, nextPillValue, shouldScheduleProductionJobs, openCountChanged };
     // Serialize with closure so late billing events cannot replace Closed.
     if (order.state === 'closed' && targetPill?.key !== 'closed') {
       return { ...context, eventId: null, blocked: true };
@@ -492,15 +496,15 @@ export async function assignOrderStatusPill(args: {
       .returning({ id: orderStatusEvents.id });
     if (!event) throw new Error('Failed to record status pill change event');
     await scheduleOrderStatusNotifications(tx, organizationId, orderId, event.id);
+    if (openCountChanged) recordOperationalDependency({ organizationId, dependencies: ['orders.open'], entityId: orderId,
+      origin: source === 'user' ? 'staff' : source === 'automation' ? 'worker' : 'system', correlationId: event.id });
     return { ...context, eventId: event.id, blocked: false };
-  });
+  }));
 
   const { previousPill, targetPill, currentState, previousPillValue, nextPillValue, shouldScheduleProductionJobs } = change;
   if (change.blocked) return { eventId: null, statusPill: previousPill ?? null, openCountChanged: false };
 
-  const openCountChanged = Boolean(change.eventId) &&
-    isCanonicalOpenOrder({ state: currentState, statusPillKey: previousPill?.key, statusPillValue: previousPillValue }) !==
-    isCanonicalOpenOrder({ state: currentState, statusPillKey: targetPill?.key, statusPillValue: nextPillValue });
+  const openCountChanged = Boolean(change.eventId) && change.openCountChanged;
 
   if (shouldScheduleProductionJobs) {
     const [{ scheduleOrderLineItemsForProduction }, { loadProductionLineItemStatusRulesForOrganization, appendEvent }] =

@@ -9,6 +9,7 @@ import { db } from '../db';
 import { orders, orderLineItems, orderAuditLog } from '@shared/schema';
 import { eq, and, sql } from 'drizzle-orm';
 import type { Order } from '@shared/schema';
+import { recordOperationalDependency, withOperationalEventScope, type OperationalDependency } from './operationalDependencyEvents';
 
 export type OrderState = 'open' | 'production_complete' | 'closed' | 'canceled';
 
@@ -181,6 +182,7 @@ export async function transitionOrderState(args: {
   notes?: string;
   metadata?: Record<string, any>;
 }): Promise<Order> {
+  return withOperationalEventScope(async () => {
   const { organizationId, orderId, nextState, actorUserId, actorUserName, notes, metadata } = args;
   if (['canceled', 'cancelled'].includes(String(nextState || '').toLowerCase())) throw new Error('USE_CANONICAL_CANCELLATION');
 
@@ -228,6 +230,13 @@ export async function transitionOrderState(args: {
     .where(eq(orders.id, orderId))
     .returning();
 
+  if (currentState !== nextState && updatedOrder) {
+    const dependencies: OperationalDependency[] = [];
+    if (currentState === 'open' || nextState === 'open') dependencies.push('orders.open');
+    if (currentState === 'production_complete' || nextState === 'production_complete') dependencies.push('fulfillment.queue');
+    recordOperationalDependency({ organizationId, dependencies, entityId: orderId, origin: 'staff' });
+  }
+
   // Create audit log entry
   try {
     await db.insert(orderAuditLog).values({
@@ -250,6 +259,7 @@ export async function transitionOrderState(args: {
   }
 
   return updatedOrder;
+  });
 }
 
 /**
@@ -266,6 +276,7 @@ export async function reopenOrder(args: {
   reason: string; // REQUIRED
   targetState?: OrderState; // Optional, defaults to 'production_complete'
 }): Promise<Order> {
+  return withOperationalEventScope(async () => {
   const { organizationId, orderId, actorUserId, actorUserName, reason, targetState = 'production_complete' } = args;
 
   if (!reason || reason.trim().length === 0) {
@@ -312,6 +323,11 @@ export async function reopenOrder(args: {
     .where(eq(orders.id, orderId))
     .returning();
 
+  if (updatedOrder) {
+    recordOperationalDependency({ organizationId, dependencies: targetState === 'open'
+      ? ['orders.open', 'fulfillment.queue'] : ['fulfillment.queue'], entityId: orderId, origin: 'staff' });
+  }
+
   // Create audit log entry with reopen context
   try {
     await db.insert(orderAuditLog).values({
@@ -335,4 +351,5 @@ export async function reopenOrder(args: {
   }
 
   return updatedOrder;
+  });
 }

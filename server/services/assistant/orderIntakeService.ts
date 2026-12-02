@@ -16,6 +16,7 @@ import {
   type AssistantOrderIntakeSessionRow,
 } from "@shared/schema";
 import { db } from "../../db";
+import { withOperationalEventScope } from '../operationalDependencyEvents';
 import { storage } from "../../storage";
 import { canonicalOrderOperations } from "../orders/canonicalOrderOperations";
 import { calculateQuoteOrderTotals, getOrganizationTaxSettings } from "../../quoteOrderPricing";
@@ -708,7 +709,7 @@ export class OrderIntakeService {
   }
 
   private async createConfirmedDirect(input: { organizationId: string; actorUserId: string; orderIntakeSessionId: string; proposalFingerprint: string }, session: AssistantOrderIntakeSessionRow, intake: DirectIntake, proposal: any) {
-    return this.createDirect(input.organizationId, input.actorUserId, intake, proposal, async (payload) => db.transaction(async (tx) => {
+    return this.createDirect(input.organizationId, input.actorUserId, intake, proposal, async (payload) => withOperationalEventScope(() => db.transaction(async (tx) => {
       const poNumber = intake.header?.poNumber ?? intake.purchaseOrder?.poNumber;
       if (poNumber) await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${input.organizationId}), hashtext(${poNumber.trim().toLowerCase()}))`);
       await tx.execute(sql`select id from ${assistantOrderIntakeSessions} where ${assistantOrderIntakeSessions.id} = ${session.id} and ${assistantOrderIntakeSessions.organizationId} = ${input.organizationId} for update`);
@@ -737,7 +738,7 @@ export class OrderIntakeService {
       await tx.update(assistantOrderIntakeSessions).set({ status: "created", orderId: order.id, updatedAt: new Date() }).where(eq(assistantOrderIntakeSessions.id, session.id));
       await tx.insert(auditLogs).values({ organizationId: input.organizationId, userId: input.actorUserId, entityType: "order", entityId: order.id, actionType: "assistant_order_created", description: "Assistant confirmed Order with deferred production intake.", newValues: { productionIntakePolicy: "deferred", assistantOrderIntakeSessionId: session.id, sourceAttachmentId: intake.purchaseOrder?.attachmentId, poNumber, customerPoTotalCents: intake.customerPoTotalCents } });
       return order;
-    }));
+    })));
   }
 
   private async createDirect(organizationId: string, actorUserId: string, intake: DirectIntake, proposal: any, create?: (payload: any) => Promise<any>) {

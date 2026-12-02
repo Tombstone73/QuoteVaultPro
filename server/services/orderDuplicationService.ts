@@ -1,4 +1,5 @@
 import { requireOrderConcurrencyTimestamp } from "@shared/orderConcurrencyTimestamp";
+import { withOperationalEventScope } from './operationalDependencyEvents';
 import { createHash } from "node:crypto";
 import { redoGroupSelectionError, redoSourceGroupId, createRedoOrderSchema, type CreateRedoOrderRequest, type RedoOrderDetails, type RedoPricingPreview, redoOrderPreviewSchema } from "@shared/orderRedo";
 import { getInitialWorkflowState, transitionLineItemWorkflowState } from "./lineItemWorkflowService";
@@ -207,7 +208,7 @@ export async function duplicateOrder(input: {
   const redo = input.redo ? createRedoOrderSchema.parse(input.redo) : undefined;
   if (redo?.disposition === "charge_customer" && !hasAdminOrOwnerOperationalRole(input.actorOrgRole)) throw Object.assign(new Error("Organization Admin or Owner pricing permission is required."), {statusCode:403});
   const fingerprint = redo ? createHash("sha256").update(JSON.stringify({ sourceOrderId: input.sourceOrderId, actorUserId: input.actorUserId, ...redo, lines: [...redo.lines].sort((a,b) => a.sourceLineItemId.localeCompare(b.sourceLineItemId)) })).digest("hex") : null;
-  return db.transaction(async (tx) => {
+  return withOperationalEventScope(() => db.transaction(async (tx) => {
     const repository = new OrdersRepository(tx, true);
     if (redo) {
       // Database-scoped lock plus durable key survives retries, workers and restarts.
@@ -411,5 +412,5 @@ export async function duplicateOrder(input: {
     });
 
     return redo ? repository.getOrderById(input.organizationId, duplicated.id) : duplicated;
-  });
+  }));
 }

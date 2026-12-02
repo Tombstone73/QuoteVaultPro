@@ -1,4 +1,5 @@
 import { productKnowledgeSizeFits } from "../../storage/inboundProductKnowledgeMatcher";
+import { withOperationalEventScope } from '../operationalDependencyEvents';
 import { applyInboundReviewProjection, resolveInboundReviewIssue, isReviewableInboundInterpretation } from '@shared/inboundReviewIssues';
 import { InboundEmailIntakeSettingsService } from '../inboundEmailIntakeSettingsService';
 import { dateOnlyDeadline } from "@shared/orderDeadline";
@@ -4145,19 +4146,19 @@ export class InboundOrderService {
         return order;
       };
 
-      const order = typeof (this.repository as any).transaction === "function"
+      const order = await withOperationalEventScope(async () => typeof (this.repository as any).transaction === "function"
         ? await (this.repository as any).transaction(async (tx: any, conversionRepository: typeof this.repository) => {
           const orderRepository = typeof (this.orderRepository as any).withExecutor === "function"
-            ? (this.orderRepository as any).withExecutor(tx)
+            ? (this.orderRepository as any).withExecutor(tx, true)
             : this.orderRepository;
           return convertWithRepositories(conversionRepository, orderRepository, tx);
         })
         : await this.repository.transaction(async (tx: any, conversionRepository: typeof this.repository) => {
           const orderRepository = typeof (this.orderRepository as any).withExecutor === "function"
-            ? (this.orderRepository as any).withExecutor(tx)
+            ? (this.orderRepository as any).withExecutor(tx, true)
             : this.orderRepository;
           return convertWithRepositories(conversionRepository, orderRepository, tx);
-        });
+        }));
 
       if (!order) {
         const latest = await this.getDetail({
