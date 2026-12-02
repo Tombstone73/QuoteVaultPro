@@ -11,6 +11,7 @@ import { PurchaseOrderActualCostDialog } from "@/components/PurchaseOrderActualC
 import { PurchaseOrderEmailDialog, purchaseOrderPdfUrl } from "@/components/PurchaseOrderEmailDialog";
 import { PurchaseOrderSummary, purchaseMoney } from "@/components/PurchaseOrderSummary";
 import { PurchaseOrderPaymentDialog, PurchaseOrderPaymentHistoryPanel } from "@/components/PurchaseOrderPayments";
+import { PurchaseOrderCheckDialog } from "@/components/PurchaseOrderCheckDialog";
 import { canRecordPurchaseOrderPayment, type PurchaseOrderPaymentEntry } from "@shared/purchaseOrderPayments";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -124,12 +125,12 @@ export default function PurchaseOrderDetailPage() {
   const queryClient = useQueryClient();
   const po = query.data;
   useWorkspaceTitle(po?.poNumber || (query.isLoading ? "Loading Purchase Order" : "Purchase Order unavailable"));
-  const { isAdminOrOwner } = useActiveOrganizationRole();
+  const { isAdminOrOwner, activeOrgId } = useActiveOrganizationRole();
   const issueMutation = useSendPurchaseOrder(id || "");
   const updateMutation = useUpdatePurchaseOrder(id || "");
   const deleteMutation = useDeletePurchaseOrder();
   const [dirty, setDirty] = useState(false);
-  const [dialog, setDialog] = useState<"receive" | "actual" | "email" | "payment" | null>(null);
+  const [dialog, setDialog] = useState<"receive" | "actual" | "email" | "payment" | "check" | null>(null);
   const [voidEntry, setVoidEntry] = useState<PurchaseOrderPaymentEntry | null>(null);
   const paymentHistory = usePurchaseOrderPayments(po && po.status !== "draft" ? po.id : undefined);
   const [emailRevision, setEmailRevision] = useState<number | null>(null);
@@ -171,6 +172,8 @@ export default function PurchaseOrderDetailPage() {
         <Button asChild variant="outline"><a href={pdfUrl + "?download=1"} download><Download className="mr-2 h-4 w-4" />Download PDF</a></Button>
         <Button asChild variant="outline"><a href={pdfUrl} target="_blank" rel="noreferrer"><Printer className="mr-2 h-4 w-4" />Print PO</a></Button>
       </>}
+      {isAdminOrOwner && <Button type="button" variant="outline" disabled={dirty || actionPending || (po.status !== "draft" && paymentHistory.isLoading)}
+        onClick={() => setDialog("check")}><Printer className="mr-2 h-4 w-4" />Print Check</Button>}
       {canIssue && <Button disabled={dirty || actionPending} onClick={() => void runAction(() => issueMutation.mutateAsync(po.version))}>
         <Send className="mr-2 h-4 w-4" />{issueMutation.isPending ? "Issuing…" : "Issue PO"}
       </Button>}
@@ -220,6 +223,8 @@ export default function PurchaseOrderDetailPage() {
     </ContentLayout>
     {dialog === "receive" && <ReceivePurchaseOrderItemsForm open onOpenChange={open => { if (!open) setDialog(null); }} purchaseOrder={po} />}
     {dialog === "actual" && <PurchaseOrderActualCostDialog po={po} onClose={() => setDialog(null)} />}
+    {isAdminOrOwner && dialog === "check" && !dirty && <PurchaseOrderCheckDialog key={po.id} po={po} organizationId={activeOrgId}
+      history={paymentHistory.data} onClose={() => setDialog(null)} />}
     {isAdminOrOwner && dialog === "payment" && paymentEligible && <PurchaseOrderPaymentDialog key={po.id} poId={po.id}
       method={po.paymentMethod} balance={paymentHistory.data?.balance ?? null} onClose={() => setDialog(null)} />}
     {isAdminOrOwner && voidEntry && <PurchaseOrderPaymentDialog key={voidEntry.id} poId={po.id} entry={voidEntry}

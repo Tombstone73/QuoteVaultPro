@@ -263,6 +263,37 @@ test("saved drafts download and open inline with their saved values and no issue
   expect((await app(org, false, "portal").get(path + "/pdf")).status).toBe(403);
 });
 
+test("vendor check PDFs are authorized, tenant scoped, and keep payments, inventory, and PO lifecycle intact", async () => {
+  const po = await create();
+  const path = endpoint + "/" + po.id + "/check-pdf";
+  const input = { payee: "Synthetic Vendor", date: "2026-12-02", amount: "25.07", memo: "Synthetic test",
+    horizontalMm: 2, verticalMm: -1, testPrint: true };
+  const poBefore = await db.select().from(purchaseOrders).where(eq(purchaseOrders.id, po.id));
+  const linesBefore = await db.select().from(purchaseOrderLineItems).where(eq(purchaseOrderLineItems.purchaseOrderId, po.id));
+  const auditBefore = await db.select().from(auditLogs).where(eq(auditLogs.entityId, po.id));
+  const stockBefore = await db.select({ id: inventoryAdjustments.id }).from(inventoryAdjustments);
+  const qbBefore = await db.select({ id: accountingSyncJobs.id }).from(accountingSyncJobs);
+  expect((await app(org, false).post(path).send(input)).status).toBe(403);
+  expect((await app(org, true, "anonymous").post(path).send(input)).status).toBe(401);
+  expect((await app(org, true, "portal").post(path).send(input)).status).toBe(403);
+  expect((await app(otherOrg).post(path).send(input)).status).toBe(404);
+  expect((await app().post(path).send({ ...input, amount: "0" })).status).toBe(400);
+
+  const [sample, print] = await Promise.all([
+    app().post(path).send(input), app().post(path).send({ ...input, testPrint: false }),
+  ]);
+  expect([sample.status, print.status]).toEqual([200, 200]);
+  expect(sample.headers["content-disposition"]).toBe('inline; filename="check-alignment-test.pdf"');
+  expect(print.type).toBe("application/pdf");
+  expect(print.headers["cache-control"]).toBe("private, no-store");
+  expect(await db.select().from(purchaseOrders).where(eq(purchaseOrders.id, po.id))).toEqual(poBefore);
+  expect(await db.select().from(purchaseOrderLineItems).where(eq(purchaseOrderLineItems.purchaseOrderId, po.id))).toEqual(linesBefore);
+  expect(await db.select().from(auditLogs).where(eq(auditLogs.entityId, po.id))).toEqual(auditBefore);
+  expect(await db.select().from(purchaseOrderPayments).where(eq(purchaseOrderPayments.purchaseOrderId, po.id))).toEqual([]);
+  expect(await db.select({ id: inventoryAdjustments.id }).from(inventoryAdjustments)).toEqual(stockBefore);
+  expect(await db.select({ id: accountingSyncJobs.id }).from(accountingSyncJobs)).toEqual(qbBefore);
+});
+
 test("issued revision preserves original snapshot and received quantities", async () => {
   const po = await create();
   const issued = await issue(po);

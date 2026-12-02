@@ -34,33 +34,48 @@ export async function openAuthenticatedPdfPreview(
     target?: string;
     features?: string;
     revokeDelayMs?: number;
+    postJson?: object;
+    requestPrint?: boolean;
   } = {},
 ): Promise<void> {
-  const objectUrl = await fetchAuthenticatedPdfObjectUrl(url);
+  const target = options.target ?? "_blank";
+  const features = options.features ?? DEFAULT_PREVIEW_FEATURES;
+  // The POST needs a new tab reserved while the click still has user activation.
+  const reserved = options.postJson ? window.open("about:blank", target, features) : null;
+  if (options.postJson && !reserved) throw new Error("Allow pop-ups for PrintersHero and try again.");
 
+  let objectUrl: string | undefined;
   try {
-    const opened = window.open(
-      objectUrl,
-      options.target ?? "_blank",
-      options.features ?? DEFAULT_PREVIEW_FEATURES,
-    );
-
-    if (!opened) {
-      throw new Error("PDF preview was blocked by the browser.");
-    }
-    // Retain the PDF Blob for the native viewer's Download button. Revoking it
-    // after a minute makes that button fail even while the preview is visible.
-    try { opened.opener = null; } catch { /* The viewer still uses only the authenticated Blob URL. */ }
+    objectUrl = await fetchAuthenticatedPdfObjectUrl(url, options.postJson);
+    const opened = reserved ?? window.open(objectUrl, target, features);
+    if (!opened) throw new Error("PDF preview was blocked by the browser.");
+    try { opened.opener = null; } catch { /* The viewer uses only the authenticated Blob URL. */ }
+    if (reserved) reserved.location.replace(objectUrl);
+    // Retain the Blob for the native viewer's Print and Download controls while it remains open.
+    const previewUrl = objectUrl;
     const releaseWhenClosed = () => {
-      if (opened.closed) URL.revokeObjectURL(objectUrl);
+      if (opened.closed) URL.revokeObjectURL(previewUrl);
       else window.setTimeout(releaseWhenClosed, options.revokeDelayMs ?? PREVIEW_CLOSE_CHECK_MS);
     };
     window.setTimeout(releaseWhenClosed, options.revokeDelayMs ?? PREVIEW_CLOSE_CHECK_MS);
+    if (options.requestPrint) requestBrowserPdfPrint(opened);
   } catch (error) {
-    URL.revokeObjectURL(objectUrl);
+    if (objectUrl) URL.revokeObjectURL(objectUrl);
+    reserved?.close();
     throw error;
   }
+}
 
+function requestBrowserPdfPrint(opened: Window, delay = 750) {
+  window.setTimeout(() => {
+    try {
+      if (opened.closed) return;
+      opened.focus?.();
+      opened.print?.();
+    } catch {
+      // Some viewers block programmatic printing. Their native Print control remains available.
+    }
+  }, delay);
 }
 
 export async function openAuthenticatedImagePreview(url: string): Promise<void> {
@@ -83,13 +98,13 @@ export async function openAuthenticatedImagePreview(url: string): Promise<void> 
   window.setTimeout(() => URL.revokeObjectURL(objectUrl), DEFAULT_BLOB_REVOKE_DELAY_MS);
 }
 
-async function fetchAuthenticatedPdfObjectUrl(url: string): Promise<string> {
-  const response = await apiFetch(url, {
-    method: "GET",
-    credentials: "include",
-    headers: {
-      Accept: "application/pdf",
-    },
+async function fetchAuthenticatedPdfObjectUrl(url: string, postJson?: object): Promise<string> {
+  const response = await apiFetch(url, postJson ? {
+    method: "POST", credentials: "include",
+    headers: { Accept: "application/pdf", "Content-Type": "application/json" },
+    body: JSON.stringify(postJson),
+  } : {
+    method: "GET", credentials: "include", headers: { Accept: "application/pdf" },
   });
 
   if (!response.ok) {
@@ -146,14 +161,7 @@ export async function openAuthenticatedPdfForPrint(
       throw new Error("PDF preview was blocked by the browser.");
     }
 
-    window.setTimeout(() => {
-      try {
-        opened.focus?.();
-        opened.print?.();
-      } catch {
-        // Some browsers disallow printing Blob tabs. The preview tab remains usable.
-      }
-    }, options.printDelayMs ?? 750);
+    requestBrowserPdfPrint(opened, options.printDelayMs);
   } catch (error) {
     URL.revokeObjectURL(objectUrl);
     throw error;
