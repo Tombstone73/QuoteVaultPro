@@ -96,7 +96,7 @@ async function fixture(conversion: string | null = "675", image = false) {
   expect(question).toMatchObject({ sourceAttachmentId: attachmentId, lineIndex: 0, materialId });
   expect((await readPurchasingState(owner))?.state.review).toBeNull();
   await db.insert(schema.aiTurns).values({ id: turnId, orgId: org, conversationId, userId: actor, correlationId: randomUUID(), status: "responded" });
-  await db.insert(schema.aiMessages).values({ id: messageId, orgId: org, conversationId, turnId, actorUserId: actor, role: "assistant", sequence: 1, content: cards[0]?.summary ?? "Synthetic unit question", structuredCards: cards });
+  await db.insert(schema.aiMessages).values({ id: messageId, orgId: org, conversationId, turnId, actorUserId: actor, role: "assistant", sequence: 1, content: question.question, structuredCards: cards });
   const click = (q: PurchasingUnitDecision, decision: "yes" | "no" | "correct" | "resume") => interactWithPurchasingReview(owner, permissions, { ...identity(q), action: "unit", decision });
   return { materialId, vendorId, owner, evidence, attachmentId, bytes, originalPath, context, question, click, turnId, messageId };
 }
@@ -223,7 +223,7 @@ test("changed original bytes cannot approve a full-roll question or write a purc
 test.each(["conversion", "inventory_unit", "purchase_unit"] as const)("GO rejects changed native %s even after structured full-roll confirmation", async changed => {
   const f = await fixture(), yes = await f.click(f.question, "yes"), p = await planFor(f, yes.cards);
   const [prior] = await db.select().from(schema.materials).where(eq(schema.materials.id, f.materialId));
-  const material = changed === "conversion" ? { inventoryUnitsPerPurchaseUnit: 700 } : changed === "inventory_unit" ? { inventoryUnit: "linear_foot" as const, consumptionUnit: "linear_foot" as const } : { vendorCostUnit: "roll" };
+  const material = changed === "conversion" ? { inventoryUnitsPerPurchaseUnit: 700 } : changed === "inventory_unit" ? { inventoryUnit: "linear_foot" as const, consumptionUnit: "linear_foot" as const } : { vendorCostUnit: "roll" as const };
   await materialMutationService.update({ organizationId: org, materialId: f.materialId, expectedUpdatedAt: prior.updatedAt.toISOString(), material });
   const before = await snapshot();
   await expect(p.service.confirmAndExecute(executionScope(), p.confirmation)).rejects.toMatchObject({ code: "PLAN_STALE" });
