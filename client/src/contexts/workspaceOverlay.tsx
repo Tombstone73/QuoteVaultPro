@@ -17,11 +17,14 @@ export function useWorkspaceOverlayState(props: { open?: boolean; defaultOpen?: 
   };
 }
 
-/** Detaching a portal's DOM preserves its React form state while Radix releases modal effects. */
-export function useParkedWorkspaceContent(children: React.ReactNode) {
+/** Detaching a portal's DOM preserves its React form state while Radix releases modal effects.
+ * Nested popovers can stay in Radix's event tree by opting out of this detached portal.
+ */
+export function useParkedWorkspaceContent(children: React.ReactNode, preserveOnWorkspaceSwitch = true) {
   const workspace = useWorkspace(), overlay = useContext(WorkspaceOverlayContext);
+  const shouldPark = Boolean(workspace && preserveOnWorkspaceSwitch);
   const host = useRef<HTMLDivElement | null>(null);
-  if (workspace && !host.current && typeof document !== "undefined") {
+  if (shouldPark && !host.current && typeof document !== "undefined") {
     host.current = document.createElement("div"); host.current.style.display = "contents";
   }
   const attach = useCallback((node: HTMLDivElement | null) => {
@@ -29,7 +32,7 @@ export function useParkedWorkspaceContent(children: React.ReactNode) {
     else host.current?.remove();
   }, []);
   return {
-    parked: workspace && overlay?.desiredOpen && host.current ? createPortal(children, host.current) : null,
-    content: workspace ? <div style={{ display: "contents" }} ref={attach} /> : children,
+    parked: shouldPark && overlay?.desiredOpen && host.current ? createPortal(children, host.current) : null,
+    content: shouldPark ? <div style={{ display: "contents" }} ref={attach} /> : children,
   };
 }

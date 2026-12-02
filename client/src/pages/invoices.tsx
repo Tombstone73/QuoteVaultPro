@@ -207,7 +207,7 @@ function InvoiceCategoricalFilter({
           <Filter className="mr-2 h-4 w-4" />{label}: {selectedLabel}
         </Button>
       </PopoverTrigger>
-      <PopoverContent className="w-64 p-2" align="start">
+      <PopoverContent aria-label={label} className="w-64 p-2" align="start">
         <div className="mb-1 flex items-center justify-between px-2 py-1">
           <span className="text-sm font-medium">{label}</span>
           <Button type="button" variant="ghost" size="sm" className="h-7 px-2" onClick={() => onChange("")} disabled={selected.length === 0}>Clear</Button>
@@ -1080,6 +1080,8 @@ export default function InvoicesListPage() {
                 </Button>
               </PopoverTrigger>
               <PopoverContent
+                aria-label="Column filters"
+                preserveOnWorkspaceSwitch={false}
                 className="w-[min(680px,calc(100vw-2rem))] max-h-[var(--radix-popover-content-available-height)] overflow-y-auto overscroll-contain"
                 align="end"
                 collisionPadding={16}
