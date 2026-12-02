@@ -64,7 +64,8 @@ export async function generateVendorCheckPdf(poNumber: string, input: VendorChec
   // The box and legal-amount line already carry their currency marks on the stock.
   write(date, "Date", 470, 78, 101, true);
   write(input.payee, "Payee", 84, 108, 390);
-  write(number, "Amount", 503, 108, 68, true);
+  // Move the right edge from 571 to 535 pt and leave 3 pt after the payee field.
+  write(number, "Amount", 477, 108, 58, true);
   write(vendorCheckAmountInWords(input.amount), "Amount in words", 40, 139, 495);
   write(input.memo, "Memo", 57, 192, 420);
 
