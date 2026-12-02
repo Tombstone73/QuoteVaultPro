@@ -9,6 +9,16 @@ const original={attachmentId:sourceAttachmentId,fileRecordId:'file',sha256:'a'.r
 const evidence:Evidence={documentTitle:'Shopping cart',vendorName:'Paper',documentDate:null,invoiceRef:null,poNumber:null,currency:'USD',subtotal:'10',freight:'0',tax:'0',otherCharges:[],total:'10',lines:[{vendorSku:'DUP',description:'Paper',unit:'box',quantity:'1',unitCost:'10',lineTotal:'10',excerpt:'1 box Paper DUP 10'}]};
 const rows=['a','b','extra'].map(id=>({id,name:`Paper ${id}`,sku:id,vendorSku:'DUP',preferredVendorId:'vendor',purchaseUnit:'box'}));
 const catalog:Catalog={vendors:async()=>[{id:'vendor',name:'Paper'}],materials:async(_org,_v,_sku,_desc,choice)=>choice?rows.filter(r=>r.id===choice):rows.slice(0,2),orders:async()=>[]};
+test('an unresolved PO target takes precedence over a later ambiguous material', async () => {
+  let saved: PurchasingState | undefined;
+  const result = await runPurchasingReview({attachmentIds:[sourceAttachmentId]}, {
+    catalog, readOriginal:async()=>({original,text:'',complete:false}), identity:async()=>({status:'new' as const}), readState:async()=>null,
+    saveState:async(_scope,_version,state)=>{ saved=state; return 'review'; },
+  }, {mode:'extract',attachmentId:sourceAttachmentId,evidence:{...evidence,documentTitle:'Invoice',invoiceRef:'F1'}}, {scope,conversationId:scope.conversationId,permissions,goal:'Review my invoice'});
+  expect(result.pendingQuestion?.question).toMatch(/existing PO/i);
+  expect(result.presentation?.cards[0]).not.toHaveProperty('details.materialSelection');
+  expect(saved?.materialChoices?.[0]?.candidates).toHaveLength(2);
+});
 test('typed actions only amend a fresh displayed choice; dismissal, search and replay respect the stored revision',async()=>{
   let saved:{id:string,state:PurchasingState}|null=null;
   const state=():PurchasingState=>saved!.state;

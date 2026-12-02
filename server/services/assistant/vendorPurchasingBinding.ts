@@ -184,13 +184,14 @@ export async function runPurchasingReview(options:{attachmentIds:readonly string
          if (!review) parameters.push(...facts.blockers.map(value => ({label:"Still needed",value})));
           if (!review) {
              const blocker = facts.blockers[0];
-             const materialLine = /^Line (\d+): identify one existing material/.exec(blocker ?? "");
+              const materialLine = /^Line (\d+):/.exec(blocker ?? "");
+              const activeChoice = materialLine && materialChoices.find(choice => choice.lineIndex === Number(materialLine[1]) - 1);
              const charge = /^Confirm (tax|freight)\b/i.exec(blocker ?? "");
-             const line = materialLine && effective.lines[Number(materialLine[1])-1];
+              const line = activeChoice && effective.lines[activeChoice.lineIndex];
               const question = line && materialLine ? `Which existing material should line ${materialLine[1]} (${line.description ?? line.vendorSku ?? "description missing"}) use? Choose a match or search by name or SKU.${materialHandoff ? " If it is new, you can review Material setup options separately." : ""}` : charge ? `How much ${charge[1]} did the vendor charge? Reply with "${charge[1]}" followed by the amount, or "no ${charge[1]}" if none was charged.` : blocker;
              const verifying = question === verificationQuestion;
              if (req.mode === "inspect" && unchanged && !verifying) return {status:"succeeded",result};
-              const materialSelection:PurchasingMaterialSelection|undefined = materialChoices.length ? {reviewId:proposalId,expectedVersion:state.version,sourceAttachmentId:id,lines:materialChoices} : undefined;
+               const materialSelection:PurchasingMaterialSelection|undefined = activeChoice ? {reviewId:proposalId,expectedVersion:state.version,sourceAttachmentId:id,lines:[activeChoice]} : undefined;
               return {status:"succeeded",result,...(question && !duplicate && {pendingQuestion:{subject:verifying ? verificationSubject(state) : "vendor_purchasing.review",question}}),presentation:{cards:[{kind:"missing_information",title:"Vendor document review",summary:question || summary,details:{reviewKind:"vendor_purchasing",sourceAttachmentId:id,question,parameters,...(materialSelection && {materialSelection})},sourceLinks:[]}]}};
           }
         const existing = review.target.kind === "existing" ? {action:purchasingCommandNames[0],purchaseOrderId:review.target.purchaseOrderId} : {action:purchasingCommandNames[1]};
