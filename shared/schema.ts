@@ -7607,7 +7607,16 @@ export type PurchaseOrderSnapshot = Pick<PurchaseOrder,
   'poNumber' | 'subtotal' | 'taxTotal' | 'shippingTotal' | 'grandTotal' | 'paymentTerms' | 'paymentMethod' | 'paymentInstructions' | 'notes'> & {
   issueDate: string;
   expectedDate: string | null;
-  vendor: { name: string; email: string | null; phone: string | null } | null;
+  vendor: { name: string; email: string | null; phone: string | null; address?: string | null } | null;
+  company?: {
+    name: string;
+    address: string;
+    phone: string;
+    email: string;
+    website: string;
+    logoAssetId: string | null;
+    inlineLogo: string | null;
+  };
   orderNumber: string | null;
   shipTo: string | null;
   otherCharges?: PurchaseOtherCharge[];

@@ -80,7 +80,7 @@ function PurchaseOrderHistory({ po, dirty, canManage }: { po: PurchaseOrder; dir
             {revision.reason && <p className="break-words text-sm">{revision.reason}</p>}
           </div>
           {dirty ? <span className="text-sm text-muted-foreground">Save changes to open PDF</span> :
-            <Button asChild variant="outline" size="sm"><a href={purchaseOrderPdfUrl(po.id, revision.revision)} target="_blank" rel="noreferrer">Open revision PDF</a></Button>}
+            <Button asChild variant="outline" size="sm"><a href={purchaseOrderPdfUrl(po.id, revision.revision)} target="_blank" rel="noreferrer">Open archived PDF</a></Button>}
         </li>)}
       </ul> : <p className="text-sm text-muted-foreground">{po.status === "draft" ? "Issue this purchase order to save its first revision." : "No verified revision history is available for this legacy purchase order."}</p>}
     </DataCard>

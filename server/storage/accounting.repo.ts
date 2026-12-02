@@ -23,6 +23,8 @@ import { canRecordPurchaseOrderPayment, type PurchaseOrderPaymentEntry, type Pur
     type RecordPurchaseOrderPayment } from "@shared/purchaseOrderPayments";
 import type { InventoryRepository } from "./inventory.repo";
 import { generatePurchaseOrderPdf } from "../lib/purchaseOrderPdf";
+import { buildDocumentAddressBlock, buildDocumentCompanyBranding, resolveCompanyLogoDataUrl } from "../lib/documentCompanyBranding";
+import { isInvoiceLogoDataUrl } from "@shared/companyInfoInvoiceBranding";
 import { recoverPurchaseOrderIssuance } from "../lib/purchaseOrderLegacyBaseline";
 import { formatNormalizedMaterialCost, normalizeMaterialPurchaseUnit } from "@shared/materialVendorCost";
 import { eq, and, or, gte, lte, ilike, desc, getTableColumns, sql } from "drizzle-orm";
@@ -445,15 +447,23 @@ export class AccountingRepository {
     private async buildPurchaseOrderSnapshot(tx: PurchaseOrderTransaction, po: PurchaseOrder, lines: PurchaseOrderLineItem[]): Promise<PurchaseOrderSnapshot> {
         const { vendor, relatedOrder } = await this.hydratePurchaseOrder(tx, po, lines);
         const [settings] = await tx.select({
-            name: companySettings.companyName, address: companySettings.address, physicalAddress: companySettings.physicalAddress,
+            companyName: companySettings.companyName, companyDisplayName: companySettings.companyDisplayName,
+            legalCompanyName: companySettings.legalCompanyName, address: companySettings.address, physicalAddress: companySettings.physicalAddress,
+            phone: companySettings.phone, email: companySettings.email, website: companySettings.website,
+            invoiceLogoAssetId: companySettings.invoiceLogoAssetId, invoiceLogoUrl: companySettings.invoiceLogoUrl, logoUrl: companySettings.logoUrl,
         }).from(companySettings).where(eq(companySettings.organizationId, po.organizationId));
-        const physical = settings?.physicalAddress;
-        const address = physical ? [physical.line1, physical.line2, physical.city, physical.state, physical.postalCode, physical.country].filter(Boolean).join(', ') : settings?.address;
+        const branding = buildDocumentCompanyBranding(settings ?? null);
+        const address = buildDocumentAddressBlock({ ...settings?.physicalAddress, legacy: settings?.address, includeCountry: true });
         return {
             poNumber: po.poNumber, issueDate: po.issueDate.toISOString(), expectedDate: po.expectedDate?.toISOString() ?? null,
             vendor: vendor ? { name: vendor.name, email: vendor.email, phone: vendor.phone } : null,
             orderNumber: relatedOrder?.displayNumber ?? relatedOrder?.orderNumber ?? null,
-            shipTo: [settings?.name, address].filter(Boolean).join(' - ') || null,
+            shipTo: [settings?.companyName, address].filter(Boolean).join(' - ') || null,
+            company: settings ? {
+                name: branding.companyDisplayName, address, phone: branding.phone, email: branding.email, website: branding.website,
+                logoAssetId: branding.invoiceLogoAssetId || null,
+                inlineLogo: isInvoiceLogoDataUrl(branding.invoiceLogoUrl) ? branding.invoiceLogoUrl : null,
+            } : undefined,
             subtotal: po.subtotal, taxTotal: po.taxTotal, shippingTotal: po.shippingTotal, grandTotal: po.grandTotal,
             otherCharges: po.otherCharges, landedCostAllocation: po.landedCostAllocation,
             expectedLandedCosts: expectedPurchaseLandedCosts(po, lines),
@@ -471,13 +481,25 @@ export class AccountingRepository {
         await this.archiveSnapshot(tx, po, actor, snapshot, revision, source, reason);
     }
 
+    private async renderSnapshotPdf(
+        organizationId: string, snapshot: PurchaseOrderSnapshot, revision: number | null, at: Date,
+        draftLineNotes?: ReadonlyMap<string, string | null>,
+    ) {
+        const company = snapshot.company;
+        const logoDataUrl = company && (company.logoAssetId || company.inlineLogo)
+            ? await resolveCompanyLogoDataUrl({ organizationId, invoiceLogoAssetId: company.logoAssetId, logoUrl: company.inlineLogo })
+            : null;
+        return generatePurchaseOrderPdf(snapshot, revision, at, { draftLineNotes, logoDataUrl });
+    }
+
     private async archiveSnapshot(
         tx: PurchaseOrderTransaction, po: PurchaseOrder, actor: PurchaseOrderActor, snapshot: PurchaseOrderSnapshot, revision: number,
         source: 'issued' | 'revision' | 'legacy_capture', reason?: string, originalEvent?: { userId: string | null; createdAt: Date },
     ) {
-        const pdfBytes = await generatePurchaseOrderPdf(snapshot, revision, new Date());
+        const createdAt = originalEvent?.createdAt ?? new Date();
+        const pdfBytes = await this.renderSnapshotPdf(po.organizationId, snapshot, revision, createdAt);
         await tx.insert(purchaseOrderRevisions).values({ purchaseOrderId: po.id, revision, source, reason, snapshot, pdfBytes,
-            actorId: originalEvent ? originalEvent.userId : actor.userId, createdAt: originalEvent?.createdAt ?? new Date() });
+            actorId: originalEvent ? originalEvent.userId : actor.userId, createdAt });
         await this.auditPurchaseOrder(tx, po, actor, 'PDF_GENERATED', 'Generated the PDF for revision ' + revision, null, { revision, source });
     }
 
@@ -767,7 +789,7 @@ export class AccountingRepository {
     async getCurrentPurchaseOrderPdf(organizationId: string, id: string) {
         const saved = await this.dbInstance.transaction(async tx => {
             // PO writes lock this row first. Read the saved header and lines from
-            // one version, then release the lock before rendering a draft.
+            // one version, then release the lock before rendering the printable copy.
             const [po] = await tx.select().from(purchaseOrders).where(this.poScope(organizationId, id)).for('share');
             if (!po) throw poError('Purchase order not found.', 404);
             if (po.status === 'draft') {
@@ -777,11 +799,11 @@ export class AccountingRepository {
             }
             if (po.revision === null) throw poError('No saved agreement PDF is available for this purchase order.', 409);
             const { revision } = await this.getPurchaseOrderRevision(organizationId, id, po.revision, false, tx);
-            return { poNumber: revision.snapshot.poNumber, revision: revision.revision, pdfBytes: revision.pdfBytes };
+            return { poNumber: revision.snapshot.poNumber, revision: revision.revision, snapshot: revision.snapshot,
+                at: revision.createdAt, lineNotes: undefined };
         });
-        if (saved.revision !== null) return saved;
-        const pdfBytes = await generatePurchaseOrderPdf(saved.snapshot, null, saved.at, saved.lineNotes);
-        return { poNumber: saved.poNumber, revision: null, pdfBytes };
+        const pdfBytes = await this.renderSnapshotPdf(organizationId, saved.snapshot, saved.revision, saved.at, saved.lineNotes);
+        return { poNumber: saved.poNumber, revision: saved.revision, pdfBytes };
     }
 
     async getPurchaseOrderRevision(organizationId: string, id: string, revision: number, currentOnly = false, executor: PurchaseOrderExecutor = this.dbInstance) {

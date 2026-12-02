@@ -7,7 +7,8 @@ import PurchaseOrderDetailPage from "./purchase-order-detail";
 import { openAuthenticatedPdfPreview } from "@/lib/authenticatedPdfPreview";
 
 const fixture = { id: "order with space", poNumber: "PO-200", version: 1, revision: null as number | null,
-  status: "draft", grandTotal: "500.75", paymentMethod: "check", vendor: { name: "Synthetic vendor" }, lineItems: [], revisions: [], timeline: [] };
+  status: "draft", grandTotal: "500.75", paymentMethod: "check", vendor: { name: "Synthetic vendor" }, lineItems: [],
+  revisions: [] as Array<{ revision: number; source: string; createdAt: string; total: string }>, timeline: [] };
 const mutation = { isPending: false };
 const role = { isAdminOrOwner: true, activeOrgId: "org-1" };
 const checkAlignmentKey = "titanos:vendor-check:alignment:v1:user-1:org-1";
@@ -37,8 +38,14 @@ jest.mock("@/components/PurchaseOrderForm", () => ({
 }));
 jest.mock("@/components/ReceivePurchaseOrderItemsForm", () => ({ ReceivePurchaseOrderItemsForm: () => null }));
 jest.mock("@/components/PurchaseOrderActualCostDialog", () => ({ PurchaseOrderActualCostDialog: () => null }));
-jest.mock("@/components/PurchaseOrderEmailDialog", () => ({ PurchaseOrderEmailDialog: () => null }));
-jest.mock("@/components/PurchaseOrderSummary", () => ({ PurchaseOrderSummary: () => null }));
+jest.mock("@/components/PurchaseOrderEmailDialog", () => ({
+  ...jest.requireActual<typeof import("@/components/PurchaseOrderEmailDialog")>("@/components/PurchaseOrderEmailDialog"),
+  PurchaseOrderEmailDialog: () => null,
+}));
+jest.mock("@/components/PurchaseOrderSummary", () => ({
+  ...jest.requireActual<typeof import("@/components/PurchaseOrderSummary")>("@/components/PurchaseOrderSummary"),
+  PurchaseOrderSummary: () => null,
+}));
 jest.mock("@/components/titan", () => ({
   Page: ({ children }: { children: ReactNode }) => <main>{children}</main>,
   PageHeader: ({ actions }: { actions: ReactNode }) => <header>{actions}</header>,
@@ -60,6 +67,7 @@ beforeEach(() => {
   openPreview.mockReset().mockResolvedValue(undefined);
   localStorage.removeItem(checkAlignmentKey);
   fixture.revision = null;
+  fixture.revisions = [];
   mutation.isPending = false;
   role.isAdminOrOwner = true;
   host = document.createElement("div");
@@ -92,6 +100,16 @@ test.each(["draft", "issued"])("%s opens the saved PDF for printing and download
   expect(download?.href).toBe(path + "?download=1");
   expect(print?.href).toBe(path);
   expect(print?.target).toBe("_blank");
+});
+
+test("opens the original archived revision through its own PDF endpoint", () => {
+  fixture.status = "issued";
+  fixture.revision = 0;
+  fixture.revisions = [{ revision: 0, source: "issued", createdAt: "2026-12-01T12:00:00Z", total: "500.75" }];
+  render();
+  const archived = action<HTMLAnchorElement>("a", "Open archived PDF");
+  expect(archived?.getAttribute("href")).toBe("/api/purchase-orders/order%20with%20space/revisions/0/pdf");
+  expect(archived?.target).toBe("_blank");
 });
 
 test("unsaved changes remove both PDF links until the form saves", () => {
