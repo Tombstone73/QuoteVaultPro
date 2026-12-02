@@ -4,7 +4,7 @@ import express from "express";
 import request from "supertest";
 import { and, eq } from "drizzle-orm";
 import { db } from "../db";
-import { accountingSyncJobs, auditLogs, customers, inventoryAdjustments, materialProductLinks, materials, orders, organizations, payments, products, purchaseOrderLineItems, purchaseOrderPayments, purchaseOrderRevisions, purchaseOrders, users, vendors } from "@shared/schema";
+import { accountingSyncJobs, auditLogs, companySettings, customers, inventoryAdjustments, materialProductLinks, materials, orders, organizations, payments, products, purchaseOrderLineItems, purchaseOrderPayments, purchaseOrderRevisions, purchaseOrders, users, vendors } from "@shared/schema";
 import { registerProcurementRoutes } from "../routes/procurement.routes";
 import { registerOrderRoutes } from "../routes/orders.routes";
 import { safeTestDatabaseUrl } from "./helpers/safeTestDatabase";
@@ -15,6 +15,7 @@ import { materialFamilyAssignmentService } from "../services/materialFamilyAssig
 import { materialMutationService } from "../services/materialMutation.service";
 import { InventoryRepository } from "../storage/inventory.repo";
 import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
+import { PDFDocument } from "pdf-lib";
 import { tenantContext } from "../tenantContext";
 import type { PurchaseAllocation } from "@shared/purchaseOrderWorkflow";
 
@@ -24,7 +25,7 @@ if (!url || url !== process.env.DATABASE_URL || !["127.0.0.1", "localhost", "[::
 const org = randomUUID();
 const otherOrg = randomUUID();
 const actor = randomUUID();
-const vendorId = randomUUID();
+const vendorId: string = randomUUID();
 const foreignVendor = randomUUID();
 const alternateVendor = randomUUID();
 let orderId: string;
@@ -52,6 +53,10 @@ function app(tenant = org, canWrite = true, identity: "staff" | "anonymous" | "p
 beforeAll(async () => {
   await db.insert(organizations).values([{ id: org, name: "Purchasing fixture", slug: org }, { id: otherOrg, name: "Other tenant", slug: otherOrg }]);
   await db.insert(users).values({ id: actor, role: "admin" });
+  await db.insert(companySettings).values({
+    organizationId: org, companyName: "Synthetic Purchasing Company", phone: "555-0101",
+    physicalAddress: { line1: "110 Fixture Avenue", city: "Indianapolis", state: "IN", postalCode: "46204" },
+  });
   await db.insert(vendors).values([
     { id: vendorId, organizationId: org, name: "Synthetic Vendor", email: "orders@example.invalid", salesRepEmail: "rep@example.invalid" },
     { id: foreignVendor, organizationId: otherOrg, name: "Foreign Vendor" },
@@ -248,10 +253,10 @@ test("saved drafts download and open inline with their saved values and no issue
     const { items } = await (await document.getPage(1)).getTextContent();
     const text = items.map(item => "str" in item ? item.str : "").join(" ");
     for (const value of [po.poNumber, "DRAFT", "Synthetic Vendor", "Saved roll stock", "ROLL-QA",
-      "3.00 purchase units x $12.5000", "Purchase order total $43.50", "Hold for morning pickup", "Use unopened stock"]) {
+      "$12.5000", "Grand Total", "$43.50", "Synthetic Purchasing Company", "110 Fixture Avenue", "Hold for morning pickup", "Use unopened stock"]) {
       expect(text).toContain(value);
     }
-    expect(text).not.toContain("Issued");
+    expect(text).not.toContain("Issue date");
   } finally {
     await document.destroy();
   }
@@ -261,6 +266,62 @@ test("saved drafts download and open inline with their saved values and no issue
   expect((await app(otherOrg).get(path + "/pdf")).status).toBe(404);
   expect((await app(org, false, "anonymous").get(path + "/pdf")).status).toBe(401);
   expect((await app(org, false, "portal").get(path + "/pdf")).status).toBe(403);
+});
+
+test("formats a legacy revision for print and download while preserving archived bytes, email and snapshot history", async () => {
+  const [frozenVendor] = await db.insert(vendors).values({
+    organizationId: org, name: "Frozen vendor name", email: "old-vendor@example.invalid",
+  }).returning();
+  const po = await create({ ...draft([line("10,000 grommet fixture", "10000", "0.08")]), vendorId: frozenVendor.id,
+    notes: "Unclassified note that belongs in the draft only" });
+  await issue(po);
+  const id = eq(purchaseOrderRevisions.purchaseOrderId, po.id);
+  const [issued] = await db.select().from(purchaseOrderRevisions).where(id);
+  expect(issued.snapshot.company).toMatchObject({ name: "Synthetic Purchasing Company", phone: "555-0101" });
+  const { company: _newBranding, ...legacy } = issued.snapshot;
+  const oldStyle = await PDFDocument.create();
+  oldStyle.addPage([612, 792]).drawText("Original archived purchasing document", { x: 44, y: 744 });
+  const archived = Buffer.from(await oldStyle.save());
+  await db.update(purchaseOrderRevisions).set({ snapshot: legacy, pdfBytes: archived }).where(id);
+  await db.update(vendors).set({ name: "Updated vendor profile", email: "new-vendor@example.invalid" }).where(eq(vendors.id, frozenVendor.id));
+
+  const path = endpoint + "/" + po.id;
+  const before = (await app().get(path)).body.data;
+  const revisionsBefore = await db.select().from(purchaseOrderRevisions).where(id);
+  const inline = await app(org, false).get(path + "/pdf");
+  const download = await app(org, false).get(path + "/pdf?download=1");
+  expect(inline.status).toBe(200);
+  expect(download.status).toBe(200);
+  expect(inline.headers["content-disposition"]).toBe('inline; filename="' + po.poNumber + '-r0.pdf"');
+  expect(download.headers["content-disposition"]).toBe('attachment; filename="' + po.poNumber + '-r0.pdf"');
+  expect(download.body).toEqual(inline.body);
+  expect(download.body.equals(archived)).toBe(false);
+
+  const document = await getDocument({ data: Uint8Array.from(download.body), useSystemFonts: true }).promise;
+  try {
+    const { items } = await (await document.getPage(1)).getTextContent();
+    const text = items.map(item => "str" in item ? item.str : "").join(" ");
+    for (const value of ["Frozen vendor name", "old-vendor@example.invalid", "Synthetic Purchasing Company",
+      "110 Fixture Avenue", "Description / SKU", "$0.0800", "Grand Total", "$800.00"]) expect(text).toContain(value);
+    expect(text).not.toMatch(/Updated vendor profile|Unclassified note|Original archived purchasing document/);
+  } finally {
+    await document.destroy();
+  }
+  const original = await app().get(path + "/revisions/0/pdf");
+  expect(original.status).toBe(200);
+  expect(original.body).toEqual(archived);
+  expect((await app().get(path)).body.data).toEqual(before);
+  expect(await db.select().from(purchaseOrderRevisions).where(id)).toEqual(revisionsBefore);
+  expect((await app(otherOrg).get(path + "/pdf")).status).toBe(404);
+
+  sendEmail.mockClear();
+  const sent = await app().post(path + "/email").set("Idempotency-Key", randomUUID()).send({
+    revision: 0, subject: "Synthetic archived PO", message: "", recipients: { to: ["old-vendor@example.invalid"] },
+  });
+  expect(sent.status).toBe(200);
+  expect(sendEmail).toHaveBeenCalledTimes(1);
+  expect(sendEmail.mock.calls[0][1]).toMatchObject({ attachments: [{ content: archived }] });
+  expect(await db.select().from(purchaseOrderRevisions).where(id)).toEqual(revisionsBefore);
 });
 
 test("vendor check PDFs are authorized, tenant scoped, and keep payments, inventory, and PO lifecycle intact", async () => {
