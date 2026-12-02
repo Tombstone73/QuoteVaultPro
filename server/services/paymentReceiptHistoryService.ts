@@ -1,19 +1,17 @@
 import { sql, type SQL } from "drizzle-orm";
 import { payments, invoices, orders, customers, customerContacts } from "@shared/schema";
-import { projectPaymentReceipt, type PaymentReceipt } from "@shared/paymentReceiptHistory";
+import { projectPaymentReceipt, type PaymentReceipt, type PaymentReceiptLink } from "@shared/paymentReceiptHistory";
 import { db } from "../db";
 import { canonicalInvoiceCustomerId } from "./invoiceCustomerProjection";
 import { getOrganizationTimezone } from "./orderDueDateService";
 import { normalizePaymentListSort, paymentDateWindow, type PaymentListInput } from "./paymentListService";
 
 type Input = { organizationId: string; customerId?: string; search?: string; method?: string; from?: Date; until?: Date;
-  sortBy?: PaymentListInput["sortBy"]; sortDir?: "asc" | "desc"; page?: number; pageSize?: number | null };
+  receiptId?: string; invoiceId?: string; sortBy?: PaymentListInput["sortBy"]; sortDir?: "asc" | "desc"; page?: number; pageSize?: number | null };
 type Header = Omit<PaymentReceipt, "allocatedCents" | "refundedCents" | "unappliedCents">;
 
-/** Display-only aggregation, before filtering/pagination. Never writes financial history. */
-export async function readPaymentReceiptHistory(input: Input) {
-  if (input.pageSize === null && !input.customerId) throw new Error("Unpaged receipt history requires a customer.");
-  const prefix = sql`with allocation_rows as (
+function receiptMembershipSql(organizationId: string) {
+  return sql`with allocation_rows as (
     select ${payments.id} as payment_id, coalesce(${payments.customerPaymentBatchId}, refund_original.customer_payment_batch_id) as batch_id,
       refund_original.id as original_payment_id, ca.customer_account_credit_id as credit_id,
       ${payments.amountCents} as amount_cents, ${payments.status} as status,
@@ -27,23 +25,23 @@ export async function readPaymentReceiptHistory(input: Input) {
       ${invoices.id} as invoice_id, coalesce(nullif(trim(${invoices.displayNumber}), ''), case when ${invoices.numberCore} > 0 then ${invoices.numberCore}::text end, ${invoices.invoiceNumber}::text) as invoice_number,
       ${orders.id} as order_id, ${orders.orderNumber} as order_number, ${orders.label} as job_name
     from ${payments}
-    join ${invoices} on ${payments.invoiceId} = ${invoices.id} and ${invoices.organizationId} = ${input.organizationId}
-    left join ${orders} on ${invoices.orderId} = ${orders.id} and ${orders.organizationId} = ${input.organizationId}
-    left join ${customers} on ${customers.id} = ${canonicalInvoiceCustomerId} and ${customers.organizationId} = ${input.organizationId}
-    left join ${customerContacts} on ${customerContacts.id} = ${invoices.contactId} and ${customerContacts.organizationId} = ${input.organizationId}
+    join ${invoices} on ${payments.invoiceId} = ${invoices.id} and ${invoices.organizationId} = ${organizationId}
+    left join ${orders} on ${invoices.orderId} = ${orders.id} and ${orders.organizationId} = ${organizationId}
+    left join ${customers} on ${customers.id} = ${canonicalInvoiceCustomerId} and ${customers.organizationId} = ${organizationId}
+    left join ${customerContacts} on ${customerContacts.id} = ${invoices.contactId} and ${customerContacts.organizationId} = ${organizationId}
     left join payments refund_original on ${payments.status} = 'refunded' and ${payments.provider} = 'stripe'
       and refund_original.id = ${payments.metadata}->'stripeRefund'->>'originalPaymentId'
-      and refund_original.organization_id = ${input.organizationId} and refund_original.invoice_id = ${payments.invoiceId}
+      and refund_original.organization_id = ${organizationId} and refund_original.invoice_id = ${payments.invoiceId}
       and refund_original.provider = 'stripe' and refund_original.status in ('succeeded','captured','partially_refunded')
       and (${payments.customerPaymentBatchId} is null or ${payments.customerPaymentBatchId} = refund_original.customer_payment_batch_id)
     left join customer_account_credit_applications ca on ca.id = ${payments.customerAccountCreditApplicationId}
-      and ca.organization_id = ${input.organizationId} and ca.customer_id = ${canonicalInvoiceCustomerId}
+      and ca.organization_id = ${organizationId} and ca.customer_id = ${canonicalInvoiceCustomerId}
       and ca.invoice_id = ${payments.invoiceId} and ca.amount_cents = ${payments.amountCents}
-    where ${payments.organizationId} = ${input.organizationId}
+    where ${payments.organizationId} = ${organizationId}
   ), verified_batches as (
     select b.*, c.company_name as customer_name from customer_payment_batches b
     join customers c on c.id = b.customer_id and c.organization_id = b.organization_id
-    where b.organization_id = ${input.organizationId} and b.status in ('succeeded','captured','refunded','partially_refunded','voided','reversed')
+    where b.organization_id = ${organizationId} and b.status in ('succeeded','captured','refunded','partially_refunded','voided','reversed')
       and not exists (
         select 1 from payments p left join allocation_rows a on a.payment_id = p.id
         where p.customer_payment_batch_id = b.id and (p.organization_id <> b.organization_id or a.payment_id is null or a.customer_id is distinct from b.customer_id or p.customer_account_credit_application_id is not null)
@@ -51,7 +49,7 @@ export async function readPaymentReceiptHistory(input: Input) {
   ), verified_advances as (
     select cr.*, c.company_name as customer_name from customer_account_credits cr
     join customers c on c.id = cr.customer_id and c.organization_id = cr.organization_id
-    where cr.organization_id = ${input.organizationId} and cr.source_type = 'customer_advance'
+    where cr.organization_id = ${organizationId} and cr.source_type = 'customer_advance'
       and not exists (select 1 from customer_account_credit_applications ca left join allocation_rows a on a.credit_id = cr.id and a.payment_id in (
         select p.id from payments p where p.customer_account_credit_application_id = ca.id)
         where ca.customer_account_credit_id = cr.id and (ca.organization_id <> cr.organization_id or ca.customer_id <> cr.customer_id or a.payment_id is null or a.customer_id is distinct from cr.customer_id))
@@ -88,7 +86,31 @@ export async function readPaymentReceiptHistory(input: Input) {
     select 'payment-' || coalesce(a.original_payment_id, a.payment_id), a.* from allocation_rows a
       where not exists (select 1 from verified_batches b where b.id = a.batch_id)
         and not exists (select 1 from verified_advances cr where cr.id = a.credit_id)
-  ), receipt_details as (
+  )`;
+}
+
+const visibleReceiptMember = sql`(a.status in ('succeeded','captured','refunded','partially_refunded','voided','reversed')
+  or (a.credit_id is not null and a.status = 'canceled'))`;
+
+/** Resolves only rows belonging to this Invoice through the canonical receipt membership. */
+export async function readInvoicePaymentReceiptLinks(organizationId: string, invoiceId: string) {
+  const result = await db.execute<{ payment_id: string; receipt_id: string; reference: string | null }>(
+    sql`${receiptMembershipSql(organizationId)}
+      select a.payment_id, min(h.id) as receipt_id, min(h.reference) as reference
+      from receipt_members a join headers h on h.id = a.receipt_id
+      where a.invoice_id = ${invoiceId} and ${visibleReceiptMember}
+      group by a.payment_id having count(*) = 1`,
+  );
+  return new Map<string, PaymentReceiptLink>(result.rows.map(row =>
+    [row.payment_id, { id: row.receipt_id, reference: row.reference }],
+  ));
+}
+
+/** Display-only aggregation, before filtering/pagination. Never writes financial history. */
+export async function readPaymentReceiptHistory(input: Input) {
+  if (input.pageSize === null && !input.customerId) throw new Error("Unpaged receipt history requires a customer.");
+  const targetAllocation = input.receiptId ? sql`and a.receipt_id = ${input.receiptId}` : sql``;
+  const prefix = sql`${receiptMembershipSql(input.organizationId)}, receipt_details as (
     select receipt_id, jsonb_agg(jsonb_build_object('paymentId', a.payment_id, 'invoiceId', a.invoice_id, 'invoiceNumber', a.invoice_number,
       'amountCents', a.amount_cents, 'status', a.status, 'reference', a.reference, 'originalPaymentId', a.original_payment_id, 'appliedAt', a.applied_at,
       'orderId', a.order_id, 'orderNumber', a.order_number, 'jobName', a.job_name) order by a.invoice_number, a.payment_id) as allocations,
@@ -96,7 +118,7 @@ export async function readPaymentReceiptHistory(input: Input) {
       string_agg(a.job_name, ' ') as job_names, string_agg(a.notes, ' ') as allocation_notes,
       sum(case when a.status in ('refunded','voided','reversed') then a.amount_cents else 0 end) as refunded_cents
     from receipt_members a
-    where a.status in ('succeeded','captured','refunded','partially_refunded','voided','reversed') or (a.credit_id is not null and a.status = 'canceled')
+    where ${visibleReceiptMember} ${targetAllocation}
     group by receipt_id
   ), receipts as (
     select h.*, coalesce(detail.allocations, '[]'::jsonb) as allocations,
@@ -107,6 +129,10 @@ export async function readPaymentReceiptHistory(input: Input) {
     from headers h left join receipt_details detail on detail.receipt_id = h.id
   )`;
   const filters: SQL[] = [];
+  if (input.receiptId) filters.push(sql`id = ${input.receiptId}`);
+  if (input.invoiceId) filters.push(sql`exists (
+    select 1 from receipt_members a where a.receipt_id = receipts.id and a.invoice_id = ${input.invoiceId} and ${visibleReceiptMember}
+  )`);
   if (input.customerId) filters.push(sql`customer_id = ${input.customerId}`);
   if (input.method) filters.push(sql`method = ${input.method}`);
   const parentDates: SQL[] = [], allocationDates: SQL[] = [];
@@ -143,4 +169,10 @@ export async function listPaymentReceipts(input: PaymentListInput) {
   const timezone = await getOrganizationTimezone(input.organizationId);
   const window = paymentDateWindow(input.datePreset || "all", timezone, input.now, input.dateFrom, input.dateTo);
   return { ...await readPaymentReceiptHistory({ ...input, from: window.start, until: window.endExclusive }), timezone, datePreset: input.datePreset || "all" };
+}
+
+export async function readPaymentReceipt(organizationId: string, receiptId: string, invoiceId?: string) {
+  const history = await readPaymentReceiptHistory({ organizationId, receiptId, invoiceId, pageSize: 1 });
+  if (!history.rows.length) return null;
+  return { receipt: history.rows[0], timezone: await getOrganizationTimezone(organizationId) };
 }
