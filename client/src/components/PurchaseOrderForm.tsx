@@ -20,7 +20,7 @@ import { Select, SelectTrigger, SelectValue, SelectContent, SelectItem } from "@
 import { Badge } from "@/components/ui/badge";
 import { DataCard } from "@/components/titan";
 import { Search, X, Plus, Trash2, Save } from "lucide-react";
-import { defaultPurchaseAllocation, otherPurchaseChargeKey, purchaseAllocationSchema, purchaseChargeAmount, purchaseOtherChargeSchema,
+import { configuredPurchaseConversion, defaultPurchaseAllocation, otherPurchaseChargeKey, purchaseAllocationSchema, purchaseChargeAmount, purchaseOtherChargeSchema,
   purchasePaymentMethods, purchasePaymentTerms, purchaseQuantity, purchaseUnitCost, purchaseLineTotal, purchaseTotals } from "@shared/purchaseOrderWorkflow";
 import { expectedPurchaseLandedCosts } from "@shared/purchaseLandedCosts";
 import { normalizeMaterialPurchaseUnit } from "@shared/materialVendorCost";
@@ -34,10 +34,12 @@ const lineItemSchema = z.object({
   vendorSku: z.string().optional().or(z.literal("")),
   quantityOrdered: purchaseQuantity,
   unitCost: purchaseUnitCost,
-  inventoryUnitsPerPurchaseUnit: z.coerce.number().positive().default(1),
+  inventoryUnitsPerPurchaseUnit: z.string().nullable(),
   purchaseUnit: z.string().nullable().optional(),
   manualLandedAmount: purchaseChargeAmount,
   notes: z.string().optional().or(z.literal("")),
+}).refine(line => !line.materialId || configuredPurchaseConversion(line.inventoryUnitsPerPurchaseUnit) !== null, {
+  path: ["inventoryUnitsPerPurchaseUnit"], message: "Set the conversion in the Material editor before saving this line.",
 });
 
 const poSchema = z.object({
@@ -169,7 +171,7 @@ function RelatedOrderPicker({
 
 function defaultLine() {
   return { materialId: "", description: "", vendorSku: "", quantityOrdered: "1", unitCost: "0",
-    inventoryUnitsPerPurchaseUnit: 1, purchaseUnit: null, manualLandedAmount: "0", notes: "" };
+    inventoryUnitsPerPurchaseUnit: "1", purchaseUnit: null, manualLandedAmount: "0", notes: "" };
 }
 
 function formValues(purchaseOrder?: PurchaseOrder, initialVendorId?: string | null): POFormValues {
@@ -193,7 +195,7 @@ function formValues(purchaseOrder?: PurchaseOrder, initialVendorId?: string | nu
         vendorSku: li.vendorSku || "",
         quantityOrdered: li.quantityOrdered,
         unitCost: li.unitCost,
-        inventoryUnitsPerPurchaseUnit: parseFloat(li.inventoryUnitsPerPurchaseUnit || "1"),
+        inventoryUnitsPerPurchaseUnit: configuredPurchaseConversion(li.inventoryUnitsPerPurchaseUnit),
         purchaseUnit: li.purchaseUnit ?? null,
         manualLandedAmount: li.manualLandedAmount ?? "0",
         notes: li.notes || "",
@@ -268,7 +270,7 @@ export function PurchaseOrderForm({ purchaseOrder, initialVendorId, onCancel, on
     const material = line.materialId ? materialsById.get(line.materialId) : undefined;
     return {
       ...line, quantityOrdered: quantity.success ? quantity.data : "0",
-      lineTotal: previewLineTotal(line), inventoryUnitsPerPurchaseUnit: String(line.inventoryUnitsPerPurchaseUnit),
+      lineTotal: previewLineTotal(line), inventoryUnitsPerPurchaseUnit: line.inventoryUnitsPerPurchaseUnit ?? "0", // unavailable per-inventory-unit preview, never submitted
       manualLandedAmount: previewCharge(line.manualLandedAmount),
       purchaseUnit: line.purchaseUnit ?? normalizeMaterialPurchaseUnit(material?.vendorCostUnit),
     };
@@ -286,21 +288,19 @@ export function PurchaseOrderForm({ purchaseOrder, initialVendorId, onCancel, on
 
   function handleMaterialSelect(index: number, materialId: string) {
     const material = materialsById.get(materialId);
+    const savedLine = purchaseOrder?.lineItems.find(item => item.id === form.getValues(`lineItems.${index}.persistedId`) && item.materialId === materialId);
     const previousId = form.getValues(`lineItems.${index}.materialId`);
     form.setValue(`lineItems.${index}.materialId`, materialId === "none" ? "" : materialId, { shouldDirty: true });
     if (previousId !== materialId) {
-      form.setValue(`lineItems.${index}.purchaseUnit`, normalizeMaterialPurchaseUnit(material?.vendorCostUnit), { shouldDirty: true });
+      form.setValue(`lineItems.${index}.purchaseUnit`, savedLine ? savedLine.purchaseUnit : normalizeMaterialPurchaseUnit(material?.vendorCostUnit), { shouldDirty: true });
       form.setValue(`lineItems.${index}.manualLandedAmount`, "0", { shouldDirty: true });
     }
+    form.setValue(`lineItems.${index}.inventoryUnitsPerPurchaseUnit`, materialId === "none" || !materialId ? "1" : configuredPurchaseConversion(savedLine ? savedLine.inventoryUnitsPerPurchaseUnit : material?.inventoryUnitsPerPurchaseUnit), { shouldDirty: true, shouldValidate: true });
     if (!material) return;
     form.setValue(`lineItems.${index}.description`, material.name, { shouldDirty: true, shouldValidate: true });
     form.setValue(`lineItems.${index}.vendorSku`, material.vendorSku || "", { shouldDirty: true });
     const unitCost = Number(material.vendorCostPerUnit ?? material.costPerUnit ?? 0);
     if (Number.isFinite(unitCost)) form.setValue(`lineItems.${index}.unitCost`, String(unitCost), { shouldDirty: true, shouldValidate: true });
-    const inventoryUnits = Number(material.inventoryUnitsPerPurchaseUnit ?? 1);
-    if (Number.isFinite(inventoryUnits) && inventoryUnits > 0) {
-      form.setValue(`lineItems.${index}.inventoryUnitsPerPurchaseUnit`, inventoryUnits, { shouldDirty: true, shouldValidate: true });
-    }
     const minimumPurchaseQuantity = Number(material.minimumPurchaseQuantity ?? 1);
     if (Number.isFinite(minimumPurchaseQuantity) && minimumPurchaseQuantity > 0 && Number(form.getValues(`lineItems.${index}.quantityOrdered`)) < minimumPurchaseQuantity) {
       form.setValue(`lineItems.${index}.quantityOrdered`, String(minimumPurchaseQuantity), { shouldDirty: true, shouldValidate: true });
@@ -432,8 +432,8 @@ export function PurchaseOrderForm({ purchaseOrder, initialVendorId, onCancel, on
                     <PurchaseOrderMaterialPicker materials={materials} value={line.materialId} savedDescription={line.description}
                       onChange={(materialId) => handleMaterialSelect(index, materialId)} />
                     {line.materialId ? (
-                      <p className="text-[11px] text-titan-text-muted">
-                        1 purchase unit = {Number(line.inventoryUnitsPerPurchaseUnit || 1).toLocaleString()} inventory unit{Number(line.inventoryUnitsPerPurchaseUnit || 1) === 1 ? "" : "s"}
+                      line.inventoryUnitsPerPurchaseUnit === null ? <p role="alert" className="text-xs text-destructive">Set the conversion in the Material editor before saving this line.</p> : <p className="text-[11px] text-titan-text-muted">
+                        1 purchase unit = {Number(line.inventoryUnitsPerPurchaseUnit).toLocaleString(undefined, { maximumFractionDigits: 6 })} inventory unit{Number(line.inventoryUnitsPerPurchaseUnit) === 1 ? "" : "s"}
                       </p>
                     ) : null}
                   </div>

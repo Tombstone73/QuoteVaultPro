@@ -432,9 +432,34 @@ test("tenant scope and staff permissions protect vendor, purchase orders, revisi
   expect((await app(org, false).post(path + "/email").send({})).status).toBe(403);
 });
 
+test("new material lines require an explicit conversion without changing historical or manual lines", async () => {
+  const [material] = await db.insert(materials).values({ organizationId: org, name: "Conversion fixture", sku: randomUUID(), type: "sheet", costPerUnit: "5", vendorCostUnit: "pack" }).returning();
+  const stock = { ...line("Stock", "2", "5"), materialId: material.id };
+  // The stock column permits NULL; its database constraint already rejects zero and negative numbers.
+  const result = await app().post(endpoint + "/workflow").send(draft([stock]));
+  expect(result.status).toBe(400);
+  expect(JSON.stringify(result.body)).toContain("Set it in the Material editor");
+  await db.update(materials).set({ inventoryUnitsPerPurchaseUnit: "1" }).where(eq(materials.id, material.id));
+  const original = await create(draft([stock, freight]));
+  expect(original.lineItems[0].inventoryUnitsPerPurchaseUnit).toBe("1.000000");
+  await db.update(materials).set({ inventoryUnitsPerPurchaseUnit: null }).where(eq(materials.id, material.id));
+  const path = `${endpoint}/${original.id}/workflow`;
+  const lines = [{ ...stock, id: original.lineItems[0].id, quantityOrdered: "3" }, { ...freight, id: original.lineItems[1].id }];
+  const update = await app().patch(path).send({ expectedVersion: original.version, lineItems: lines });
+  expect(update.status).toBe(200);
+  expect(update.body.data.lineItems.map((item: { inventoryUnitsPerPurchaseUnit: string }) => item.inventoryUnitsPerPurchaseUnit)).toEqual(["1.000000", "1.000000"]);
+  for (const changed of [[...lines, stock], [lines[0], { ...stock, id: lines[1].id }]]) {
+    expect((await app().patch(path).send({ expectedVersion: update.body.data.version, lineItems: changed })).status).toBe(400);
+  }
+  const reload = (await app().get(`${endpoint}/${original.id}`)).body.data;
+  expect(reload.version).toBe(update.body.data.version);
+  expect(reload.lineItems).toEqual(update.body.data.lineItems);
+});
+
 test("vendor payments persist before receipt and after close, reconcile finalized PO costs, and preserve financial and inventory boundaries", async () => {
   const [material] = await db.insert(materials).values({
     organizationId: org, name: "Payment stock fixture", sku: randomUUID(), type: "sheet", costPerUnit: "5",
+    inventoryUnitsPerPurchaseUnit: "1",
     materialForm: "sheet", inventoryUnit: "each", consumptionUnit: "each",
   }).returning();
   const po = await create(draft([{ ...line("Stock", "2", "500"), materialId: material.id }]));

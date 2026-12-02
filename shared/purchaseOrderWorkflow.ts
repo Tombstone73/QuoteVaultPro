@@ -89,6 +89,13 @@ export type ActualPurchaseCost = {
   date: string;
 };
 
+// A new PO line must snapshot an explicit Material conversion, including an explicit 1:1.
+export function configuredPurchaseConversion(value: unknown): string | null {
+  if (typeof value !== "string" && typeof value !== "number") return null;
+  const decimal = String(value);
+  return /^\d{1,8}(\.\d{1,6})?$/.test(decimal) && Number(decimal) > 0 ? decimal : null;
+}
+
 export function scaledDecimal(value: string, scale: number): bigint {
   const negative = value.startsWith("-");
   const [whole, fraction = ""] = (negative ? value.slice(1) : value).split(".");

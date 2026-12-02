@@ -23,9 +23,9 @@ import { useAssistantConversationScroll } from "./useAssistantConversationScroll
 import { AssistantConversationSidebar } from "./AssistantConversationManagement";
 import { AssistantWorkingIndicator, resolveAssistantWorkingState, TurnElapsed } from "./AssistantWorkingIndicator";
 import { AssistantComposerInputs, AssistantImagePreviews } from "./AssistantComposerInputs";
-import { AssistantMaterialChoice } from "./AssistantMaterialChoice";
+import { AssistantMaterialChoice, AssistantUnitDecision } from "./AssistantMaterialChoice";
 import { useVendorPurchasingInteraction } from "@/hooks/useAssistantApi";
-import { purchasingMaterialSelectionSchema, type VendorPurchasingInteraction } from "@shared/assistantContracts";
+import { purchasingMaterialSelectionSchema, purchasingUnitDecisionSchema, type VendorPurchasingInteraction } from "@shared/assistantContracts";
 import { assistantImageUrl, type AssistantDraftImage } from "./useAssistantDraftImages";
 import { apiFetchBlob } from "@/lib/queryClient";
 import type { AssistantResponseState } from "@shared/assistantContracts";
@@ -594,7 +594,13 @@ export function ResultCards({
       const attachmentId = text(card.details?.sourceAttachmentId);
       const parsed = purchasingMaterialSelectionSchema.safeParse(card.details?.materialSelection);
       const selection = !incomplete && parsed.success && parsed.data.sourceAttachmentId === attachmentId ? parsed.data : null;
+      const parsedUnit = purchasingUnitDecisionSchema.safeParse(card.details?.unitDecision);
+      const conflict = selection?.lines[0]?.candidates.some(option => option.dimensionConflict && parsedUnit.success && option.materialId === parsedUnit.data.materialId);
+      const unit = !incomplete && !conflict && parsedUnit.success && parsedUnit.data.sourceAttachmentId === attachmentId ? parsedUnit.data : null;
+      const disabledReason = materialDisabledReason ?? (!onMaterialChoice || !conversationId ? "This review is read-only." : unit && !rows.some(row => row.label === `Line ${unit.lineIndex + 1}`) ? "The document line is unavailable. Request a fresh review." : undefined);
       const line = selection?.lines[0];
+      const contextRows = unit ? rows.filter(({label}) => ["Transcription", "Original", "Matched vendor", "Vendor reference / PO number", `Line ${unit.lineIndex + 1}`].includes(label)) : [];
+      const materialRows = unit ? rows.filter(({label}) => label.startsWith("Material: ")).map(({label,value}) => ({label:label.slice("Material: ".length), value})) : [];
       const documentLine = line && rows.find(row => row.label === `Line ${line.lineIndex + 1}`)?.value;
       const excerpt = documentLine?.split("\nSource excerpt: ").at(-1);
       const fields = <dl className="divide-y">{rows.filter(row => !incomplete || row.label !== "Still needed").map(({ label, value }, i) => <div key={i} className="py-1">
@@ -602,8 +608,14 @@ export function ResultCards({
       </div>)}</dl>;
       return <section key={index} className="space-y-2 rounded-xl border border-border/70 bg-card px-3 py-3 text-sm">
         <h3 className="font-semibold">{card.title}</h3>
-        {selection && line ? <AssistantMaterialChoice key={`${selection.reviewId}:${selection.expectedVersion}:${line.lineIndex}`} line={`Document line ${line.lineIndex + 1}: ${excerpt || "Source wording unavailable. Check the original document."}`} candidates={line.candidates}
-          disabledReason={materialDisabledReason ?? (!onMaterialChoice || !conversationId ? "This review is read-only." : undefined)}
+        {unit ? <AssistantUnitDecision key={`${conversationId}:${unit.reviewId}:${unit.expectedVersion}:${unit.lineIndex}:${unit.materialId}`} unit={unit} disabledReason={disabledReason} onChoice={action => onMaterialChoice!(action)}>
+          <div className="grid gap-2 lg:grid-cols-2">
+            {[{title:"Document context", entries:contextRows}, {title:"Material catalog", entries:materialRows}].map(({title,entries}) => <div key={title} className="min-w-0 rounded-md border bg-muted/30 p-3"><h5 className="font-semibold">{title}</h5>
+              {entries.length ? <dl>{entries.map(({label,value}) => <div key={label} className="mt-1.5"><dt className="text-xs text-muted-foreground">{label}</dt><dd className="whitespace-pre-wrap break-words">{value}</dd></div>)}</dl> : <p>Details unavailable. Request a fresh review.</p>}
+            </div>)}
+          </div>
+        </AssistantUnitDecision> : selection && line ? <AssistantMaterialChoice key={`${selection.reviewId}:${selection.expectedVersion}:${line.lineIndex}`} line={`Document line ${line.lineIndex + 1}: ${excerpt || "Source wording unavailable. Check the original document."}`} candidates={line.candidates}
+          disabledReason={disabledReason}
           onChoice={action => onMaterialChoice!({ ...action, reviewId: selection.reviewId, expectedVersion: selection.expectedVersion, sourceAttachmentId: selection.sourceAttachmentId, lineIndex: line.lineIndex })} />
           : <p>{incomplete ? "The full transcription is unavailable. Request a fresh review before verifying it." : question ?? card.summary}</p>}
         <details><summary className="cursor-pointer font-medium">Review original and all document fields</summary>

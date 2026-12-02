@@ -17,6 +17,7 @@ import {
     editablePurchaseOrderStatuses, receivablePurchaseOrderStatuses, purchaseLineTotal, purchaseTotals,
     defaultPurchaseAllocation, otherPurchaseChargeKey, purchaseHeaderCharges, type PurchaseOtherCharge,
     scaledDecimal, formatScaledDecimal, roundPurchaseDecimal, type ActualPurchaseCost, type ActualPurchaseCostInput,
+    configuredPurchaseConversion,
 } from "@shared/purchaseOrderWorkflow";
 import { actualPurchaseLandedCosts, expectedPurchaseLandedCosts } from "@shared/purchaseLandedCosts";
 import { canRecordPurchaseOrderPayment, type PurchaseOrderPaymentEntry, type PurchaseOrderPaymentHistory,
@@ -367,7 +368,11 @@ export class AccountingRepository {
         if (materialId && (!prior || materialId !== prior.materialId || !purchaseUnit || scaledDecimal(input.quantityOrdered, 2) !== scaledDecimal(prior.quantityOrdered, 2))) {
             const [material] = await tx.select().from(materials).where(and(eq(materials.id, materialId), eq(materials.organizationId, organizationId)));
             if (!material) throw poError('A selected material was not found in this organization.');
-            if (!prior || materialId !== prior.materialId) conversion = material.inventoryUnitsPerPurchaseUnit ?? '1';
+            if (!prior || materialId !== prior.materialId) {
+                const configured = configuredPurchaseConversion(material.inventoryUnitsPerPurchaseUnit);
+                if (configured === null) throw poError(material.name + ' needs a positive inventory-units-per-purchase-unit conversion. Set it in the Material editor before saving this line.');
+                conversion = configured;
+            }
             purchaseUnit ??= normalizeMaterialPurchaseUnit(material.vendorCostUnit);
             const minimum = material.minimumPurchaseQuantity ?? '1';
             if ((!prior || prior.materialId !== materialId || scaledDecimal(input.quantityOrdered, 2) !== scaledDecimal(prior.quantityOrdered, 2)) &&

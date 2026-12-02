@@ -1,14 +1,82 @@
 import { purchasingMaterialCandidate, type Catalog, type Evidence } from '../services/assistant/vendorPurchasingPreparation';
 import { runPurchasingReview, type PurchasingState } from '../services/assistant/vendorPurchasingBinding';
-import { vendorPurchasingInteractionSchema, type VendorPurchasingInteraction } from '@shared/assistantContracts';
+import { purchasingUnitDecisionSchema, vendorPurchasingInteractionSchema, type VendorPurchasingInteraction } from '@shared/assistantContracts';
 
 const sourceAttachmentId='9fa23487-669d-47b9-8362-d940aba1e731';
 const scope={organizationId:'org',userId:'owner',conversationId:'conversation'};
 const permissions=['assistant.internal_staff','assistant.purchasing.attach_vendor_document','assistant.purchasing.create_draft_from_vendor_document'];
 const original={attachmentId:sourceAttachmentId,fileRecordId:'file',sha256:'a'.repeat(64),mimeType:'image/png',fileName:'test.png'};
-const evidence:Evidence={documentTitle:'Shopping cart',vendorName:'Paper',documentDate:null,invoiceRef:null,poNumber:null,currency:'USD',subtotal:'10',freight:'0',tax:'0',otherCharges:[],total:'10',lines:[{vendorSku:'DUP',description:'Paper',unit:'box',quantity:'1',unitCost:'10',lineTotal:'10',excerpt:'1 box Paper DUP 10'}]};
-const rows=['a','b','extra'].map(id=>({id,name:`Paper ${id}`,sku:id,vendorSku:'DUP',preferredVendorId:'vendor',purchaseUnit:'box'}));
+const evidence:Evidence={documentTitle:'Shopping cart',vendorName:'Paper',documentDate:null,invoiceRef:null,poNumber:null,currency:'USD',subtotal:'10',freight:'0',tax:'0',otherCharges:[],total:'10',lines:[{vendorSku:'DUP',description:'Paper',unit:'case',quantity:'1',unitCost:'10',lineTotal:'10',excerpt:'1 case Paper DUP 10'}]};
+const rows=['a','b','extra'].map(id=>({id,name:`Paper ${id}`,sku:id,vendorSku:'DUP',preferredVendorId:'vendor',type:'sheet',materialForm:'sheet',purchaseUnit:'case',inventoryUnit:'sheet',conversion:'500'}));
 const catalog:Catalog={vendors:async()=>[{id:'vendor',name:'Paper'}],materials:async(_org,_v,_sku,_desc,choice)=>choice?rows.filter(r=>r.id===choice):rows.slice(0,2),orders:async()=>[]};
+describe('versioned unit decision',()=>{
+  function displayed(result:Awaited<ReturnType<typeof runPurchasingReview>>) {
+    const card=result.presentation?.cards[0];
+    return purchasingUnitDecisionSchema.parse(card?.kind==='missing_information' && card.details?.unitDecision);
+  }
+  const line={...evidence.lines[0]!,unit:'each',description:'Film',excerpt:'54 inches x 150 feet Film DUP 1 each @ 10'};
+  const document={...evidence,lines:[line]};
+  async function setup(source=document) {
+    let saved:{id:string,state:PurchasingState}|null=null;
+    const row={...rows[0]!,name:'Film',type:'roll',materialForm:'roll',inventoryUnit:'each',purchaseUnit:'roll',width:'54',rollLengthFt:'150',conversion:'1',minimum:'1'};
+    const laminate={...row,id:'laminate',name:'Laminate',sku:'LAM',vendorSku:'LAM-54',inventoryUnit:'linear_foot',conversion:'150'};
+    const deps={catalog:{...catalog,materials:async(_org:string,_vendor:string,sku:string|null)=>[row,laminate].filter(m=>m.vendorSku===sku)},readOriginal:async()=>({original,text:'',complete:false}),readIdentity:async()=>({original}),identity:async()=>({status:'new' as const}),readState:async()=>saved,
+      saveState:async(_s:unknown,_previous:number,state:PurchasingState)=>{saved={id:'review',state};return 'review';}};
+    const options={attachmentIds:[sourceAttachmentId]},context={scope,conversationId:scope.conversationId,permissions,goal:'Create a new draft PO'};
+    const result=await runPurchasingReview(options,deps,{mode:'extract',evidence:source,target:'draft',attachmentId:sourceAttachmentId},context);
+    const unit=displayed(result);
+    const state=()=>saved!.state;
+    const input={action:'unit' as const,reviewId:unit.reviewId,expectedVersion:unit.expectedVersion,sourceAttachmentId,lineIndex:0,materialId:row.id};
+    const click=(input:VendorPurchasingInteraction)=>runPurchasingReview(options,deps,{mode:'inspect'},{...context,goal:''},{input,choices:async()=>{throw Error('Not a material search');}});
+    const attest=(subject:string)=>runPurchasingReview(options,deps,{mode:'inspect'},{...context,goal:'It matches the original.',task:{id:'review',domain:'purchasing',canonicalProductIntentProposalId:null,entityReferences:[],missingInformation:[subject]}});
+    return {row,input,click,state,unit,attest};
+  }
+  test('confirms film and laminate independently before offering one unchanged draft',async()=>{
+    const source={...document,subtotal:'967.94',total:'967.94',lines:[
+      {...line,quantity:'2',unitCost:'238.00',lineTotal:'476.00',excerpt:'DUP Film 54 in x 150 ft; 2 each @ 238.00 = 476.00'},
+      {...line,vendorSku:'LAM-54',description:'Laminate',quantity:'3',unitCost:'163.98',lineTotal:'491.94',excerpt:'LAM-54 Laminate 54 in x 150 ft; 3 each @ 163.98 = 491.94'},
+    ]};
+    const {unit,input,click,state,attest}=await setup(source);
+    expect(unit).toMatchObject({lineIndex:0,materialId:'a',canConfirm:true});
+    const first={...input,decision:'yes' as const};
+    const next=await click(first);
+    const second=displayed(next);
+    expect(second).toMatchObject({lineIndex:1,materialId:'laminate',canConfirm:true});
+    expect(state().review).toBeNull();
+    expect((await click(first)).status).toBe('rejected');
+    const last=await click({...first,lineIndex:second.lineIndex,materialId:second.materialId,expectedVersion:second.expectedVersion});
+    expect(last.pendingQuestion?.question).toMatch(/transcription/i);
+    expect(state().review).toBeNull();
+    expect((await attest(last.pendingQuestion!.subject)).presentation?.cards).toEqual([expect.objectContaining({kind:'action_proposal'})]);
+    expect(state()).toMatchObject({source,effective:source,review:{target:{kind:'draft',data:{lineItems:[
+      {materialId:'a',quantityOrdered:'2',unitCost:'238.00'},{materialId:'laminate',quantityOrdered:'3',unitCost:'163.98'},
+    ]}}}});
+  });
+  test('confirmation binds only the displayed line, material, source and native facts',async()=>{
+    const {input,row,click,state,unit}=await setup();
+    expect(unit).toMatchObject({canConfirm:true,stage:'question'});
+    const yes={...input,decision:'yes' as const};
+    for(const change of [{lineIndex:1},{materialId:'b'},{expectedVersion:99},{sourceAttachmentId:'b'}]) expect((await click({...yes,...change})).status).toBe('rejected');
+    row.conversion='2'; expect((await click(yes)).status).toBe('rejected'); row.conversion='1';
+    const answer=await click(yes);
+    expect(answer.pendingQuestion?.question).toMatch(/transcription/i);
+    expect(state().source).toEqual(document); expect(state().effective).toEqual(document); expect(state().review).toBeNull();
+    expect((await click(yes)).status).toBe('rejected');
+    expect(vendorPurchasingInteractionSchema.safeParse({...yes,purchaseUnit:'roll'}).success).toBe(false);
+  });
+  test.each(['correct','no'] as const)('%s hands off to native Material; resume uses the current row, not client edits',async decision=>{
+    const {input,row,click,state}=await setup();
+    const handoff=await click({...input,decision});
+    expect(displayed(handoff)).toMatchObject({stage:'correction',materialId:row.id});
+    expect(state().review).toBeNull(); expect(row.purchaseUnit).toBe('roll');
+    expect((await click({...input,expectedVersion:state().version,decision:'yes'})).status).toBe('rejected');
+    row.inventoryUnit='linear_foot'; row.conversion='150'; // An independent native Material save.
+    const refreshed=await click({...input,expectedVersion:state().version,decision:'resume'});
+    expect(displayed(refreshed)).toMatchObject({stage:'question',canConfirm:true});
+    expect(refreshed.pendingQuestion?.question).toMatch(/150 linear_foot/);
+    expect(state().effective).toEqual(document); expect(state().review).toBeNull();
+  });
+});
 test('an unresolved PO target takes precedence over a later ambiguous material', async () => {
   let saved: PurchasingState | undefined;
   const result = await runPurchasingReview({attachmentIds:[sourceAttachmentId]}, {

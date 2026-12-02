@@ -1098,7 +1098,13 @@ export const purchasingMaterialSelectionSchema = z.object({ ...purchasingChoiceI
   lines: z.array(z.object({ lineIndex: purchasingLineIndex, candidates: z.array(purchasingMaterialChoiceSchema).max(12) }).strict()).max(100),
 }).strict();
 const purchasingLineIdentity = { ...purchasingChoiceIdentity, lineIndex: purchasingLineIndex };
+const purchasingUnitIdentity = { ...purchasingLineIdentity, materialId: purchasingMaterialChoiceSchema.shape.materialId };
+export const purchasingUnitDecisionSchema = z.object({ ...purchasingUnitIdentity, question: z.string().min(1),
+  stage: z.enum(['question', 'correction']), canConfirm: z.boolean(),
+}).strict();
+export type PurchasingUnitDecision = z.infer<typeof purchasingUnitDecisionSchema>;
 export const vendorPurchasingInteractionSchema = z.discriminatedUnion('action', [
+  z.object({ ...purchasingUnitIdentity, action: z.literal('unit'), decision: z.enum(['yes', 'no', 'correct', 'resume']) }).strict(),
   z.object({ ...purchasingLineIdentity, action: z.literal('select'), materialId: purchasingMaterialChoiceSchema.shape.materialId }).strict(),
   z.object({ ...purchasingLineIdentity, action: z.literal('dismiss'), materialId: purchasingMaterialChoiceSchema.shape.materialId }).strict(),
   z.object({ ...purchasingLineIdentity, action: z.literal('search'), query: z.string().trim().min(2).max(80) }).strict(),

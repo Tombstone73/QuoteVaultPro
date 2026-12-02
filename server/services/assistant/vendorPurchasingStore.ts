@@ -23,7 +23,7 @@ export function catalogFor(reader: Tx|typeof db):Catalog {return {
       when ${same(m.sku,printedSku)} then case when ${vendor} and ${same(m.vendorSku,printedSku)} then 'internal_and_vendor' else 'internal' end
       when ${vendor} then 'vendor' else 'other_vendor_candidate' end` : null;
     // Sort applicable identities first so the bounded list cannot conceal a real match behind unrelated suppliers.
-    const rows = await reader.select({id:m.id,name:m.name,sku:m.sku,vendorSku:m.vendorSku,purchaseUnit:m.vendorCostUnit,conversion:m.inventoryUnitsPerPurchaseUnit,minimum:m.minimumPurchaseQuantity,preferredVendorId:m.preferredVendorId,type:m.type,width:m.width,rollLengthFt:m.rollLengthFt,...(exact && {skuMatch:exact})}).from(m)
+    const rows = await reader.select({id:m.id,name:m.name,sku:m.sku,vendorSku:m.vendorSku,purchaseUnit:m.vendorCostUnit,conversion:m.inventoryUnitsPerPurchaseUnit,minimum:m.minimumPurchaseQuantity,preferredVendorId:m.preferredVendorId,type:m.type,materialForm:m.materialForm,inventoryUnit:m.inventoryUnit,width:m.width,rollLengthFt:m.rollLengthFt,edgeWasteInPerSide:m.edgeWasteInPerSide,leadWasteFt:m.leadWasteFt,tailWasteFt:m.tailWasteFt,...(exact && {skuMatch:exact})}).from(m)
       .where(and(eq(m.organizationId,org),eq(m.isActive,true),filter)).orderBy(...(exact ? [sql`case when (${exact}) = 'other_vendor_candidate' then 1 else 0 end`] : []),m.id).limit(12);
     const applicable = rows.filter(row => row.skuMatch !== 'other_vendor_candidate');
     return applicable.length ? applicable : rows;

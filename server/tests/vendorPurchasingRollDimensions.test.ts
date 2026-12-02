@@ -1,7 +1,7 @@
 import { purchasingMaterialCandidate, resolvePurchasingReview, type Catalog, type Evidence, type Selections } from "../services/assistant/vendorPurchasingPreparation";
 
 type Material = Awaited<ReturnType<Catalog["materials"]>>[number];
-const roll: Material = { id:"m", name:"Film", sku:"film", vendorSku:"F", type:"roll", purchaseUnit:"roll", width:"54.00", rollLengthFt:"150.00" };
+const roll: Material = { id:"m", name:"Film", sku:"film", vendorSku:"F", type:"roll", materialForm:"roll", purchaseUnit:"roll", inventoryUnit:"each", conversion:"1", width:"54.00", rollLengthFt:"150.00" };
 const size = "54 inches x 50 yards";
 async function review(printed:string, unit:string|null="item", description="Film", material:Partial<Material>={}, selections:Selections={materials:{}}, more:Material[]=[]) {
   const e:Evidence = { documentTitle:"Estimate", invoiceRef:null, poNumber:null, vendorName:"Mill", documentDate:"2026-12-02", currency:"USD", tax:"0", freight:"0", subtotal:"20", total:"20", otherCharges:[],

@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { insertPurchaseOrderSchema, materials, purchaseOrders, purchaseOrderVendorDocuments as docs, userOrganizations, users, vendors, type InsertPurchaseOrder } from '@shared/schema';
 import { hasAdminOrOwnerOperationalRole } from '@shared/roleAccess';
 import { reviewedPurchaseMaterialSchema } from '@shared/vendorDocumentReview';
+import { normalizeMaterialUnit } from '@shared/materialUnits';
 import { isPortalCustomerIdentity } from '../customerPortalAccessService';
 import { db } from '../../db';
 import { AccountingRepository } from '../../storage/accounting.repo';
@@ -108,14 +109,15 @@ export async function applyVendorDocument(input: VendorDocumentInput, preconditi
     const selected = reviewed ?? [];
     const lockIds = Array.from(new Set([...materialIds, ...selected.map(m => m.id)]));
     const rows = lockIds.length ? await tx.select({id: materials.id, active: materials.isActive, conversion: materials.inventoryUnitsPerPurchaseUnit,
-      minimum: materials.minimumPurchaseQuantity, purchaseUnit: materials.vendorCostUnit, preferredVendorId: materials.preferredVendorId}).from(materials)
+      minimum: materials.minimumPurchaseQuantity, purchaseUnit: materials.vendorCostUnit, inventoryUnit: materials.inventoryUnit, preferredVendorId: materials.preferredVendorId}).from(materials)
       .where(and(eq(materials.organizationId, i.organizationId), inArray(materials.id, lockIds))).orderBy(asc(materials.id)).for('update') : [];
     if (rows.length !== lockIds.length || rows.some(m => !m.active)) throw conflict('A reviewed material is unavailable or inactive.');
     const terms = new Map(selected.map(m => [m.id, m]));
     if ((precondition || reviewed) && materialIds.some(id => !terms.has(id))) throw conflict('Missing reviewed material purchasing terms.');
+    if (reviewed && materialIds.some(id => typeof normalizeMaterialUnit(terms.get(id)?.inventoryUnit) !== 'string')) throw conflict('Reviewed material draft requires a configured inventory unit.');
     if (terms.size !== selected.length || rows.some(row => {
       const term = terms.get(row.id);
-      return term && (row.conversion !== term.conversion || row.minimum !== term.minimum || row.purchaseUnit !== term.purchaseUnit || (term.preferredVendorId !== undefined && row.preferredVendorId !== term.preferredVendorId));
+      return term && (row.conversion !== term.conversion || row.minimum !== term.minimum || row.purchaseUnit !== term.purchaseUnit || row.inventoryUnit !== term.inventoryUnit || (term.preferredVendorId !== undefined && row.preferredVendorId !== term.preferredVendorId));
     })) throw conflict('Material purchasing terms no longer match the review.');
     if (precondition) await precondition(tx);
     const prior = await lookup(tx, i, invoiceKey);

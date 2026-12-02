@@ -1,27 +1,20 @@
 import * as React from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import type { PurchasingMaterialSelection, VendorPurchasingInteraction } from "@shared/assistantContracts";
+import { PurchasingMaterialAdjustment } from "@/components/PurchasingMaterialAdjustment";
+import type { PurchasingMaterialSelection, PurchasingUnitDecision, VendorPurchasingInteraction } from "@shared/assistantContracts";
 
 type ChoiceAction = Pick<Extract<VendorPurchasingInteraction, { action: "search" }>, "action" | "query"> | { action: "select" | "dismiss"; materialId: string };
 
-export function AssistantMaterialChoice({ line, candidates, disabledReason, onChoice }: {
-  line: string;
-  candidates: PurchasingMaterialSelection["lines"][number]["candidates"];
-  disabledReason?: string;
-  onChoice: (action: ChoiceAction) => Promise<unknown>;
-}) {
-  const [query, setQuery] = React.useState("");
+function useReviewAction<T>(onChoice: (action: T) => Promise<unknown>, disabledReason?: string) {
   const [state, setState] = React.useState<"idle" | "pending" | "saved" | "error" | "stale" | "denied">("idle");
   const inFlight = React.useRef(false);
-  const searchId = React.useId();
   const heading = React.useRef<HTMLHeadingElement>(null);
   React.useLayoutEffect(() => {
     if (heading.current?.closest("article") === document.activeElement) heading.current?.focus({ preventScroll: true });
   }, []);
-  const validQuery = query.trim().length >= 2 && query.trim().length <= 80;
   const disabled = Boolean(disabledReason) || ["pending", "saved", "stale", "denied"].includes(state);
-  async function send(action: ChoiceAction) {
+  async function send(action: T) {
     if (disabled || inFlight.current) return;
     const article = document.activeElement?.closest<HTMLElement>("article");
     if (article) { article.tabIndex = -1; article.focus({ preventScroll: true }); }
@@ -33,6 +26,20 @@ export function AssistantMaterialChoice({ line, candidates, disabledReason, onCh
       setState(status === 409 || status === 410 ? "stale" : status === 401 || status === 403 ? "denied" : "error");
     } finally { inFlight.current = false; }
   }
+  const status = disabledReason || ({ idle: "", pending: "Updating the review...", saved: "Review updated. Continue with the latest review.", stale: "This review has changed. Continue with the latest review.", denied: "You no longer have access to change this review.", error: "Could not update the review. Check the latest review before trying again." })[state];
+  return { disabled, status, heading, send };
+}
+
+export function AssistantMaterialChoice({ line, candidates, disabledReason, onChoice }: {
+  line: string;
+  candidates: PurchasingMaterialSelection["lines"][number]["candidates"];
+  disabledReason?: string;
+  onChoice: (action: ChoiceAction) => Promise<unknown>;
+}) {
+  const [query, setQuery] = React.useState("");
+  const searchId = React.useId();
+  const validQuery = query.trim().length >= 2 && query.trim().length <= 80;
+  const { disabled, status, heading, send } = useReviewAction(onChoice, disabledReason);
   const single = candidates.length === 1;
   return <div className="min-w-0 space-y-3">
     <div className="space-y-1">
@@ -53,6 +60,37 @@ export function AssistantMaterialChoice({ line, candidates, disabledReason, onCh
         <Button type="submit" size="sm" variant="outline" disabled={disabled || !validQuery}>Search</Button></div>
       <p id={`${searchId}-hint`} className="text-xs text-muted-foreground">Enter at least 2 characters.</p>
     </form>
-    <p role="status" className="text-xs leading-5 text-muted-foreground">{!disabledReason && state === "idle" && <span className="sr-only">{candidates.length} material {single ? "match" : "matches"}. </span>}{disabledReason || ({ idle: "Choosing a material updates the review only. It does not submit a purchase order.", pending: "Updating the review...", saved: "Review updated. Continue with the latest review.", stale: "This review has changed. Continue with the latest review.", denied: "You no longer have access to change this review.", error: "Could not update the review. Check the latest review before trying again." })[state]}</p>
+    <p role="status" className="text-xs leading-5 text-muted-foreground">{status || <><span className="sr-only">{candidates.length} material {single ? "match" : "matches"}. </span>Choosing a material updates the review only. It does not submit a purchase order.</>}</p>
+  </div>;
+}
+
+type UnitAction = Extract<VendorPurchasingInteraction, { action: "unit" }>;
+
+export function AssistantUnitDecision({ unit, disabledReason, onChoice, children }: {
+  unit: PurchasingUnitDecision;
+  disabledReason?: string;
+  onChoice: (action: UnitAction) => Promise<unknown>;
+  children: React.ReactNode;
+}) {
+  const [editing, setEditing] = React.useState(false);
+  const { reviewId, expectedVersion, lineIndex, sourceAttachmentId, materialId } = unit;
+  const { heading, disabled, status, send } = useReviewAction((decision: UnitAction["decision"]) =>
+    onChoice({ action: "unit", decision, reviewId, expectedVersion, lineIndex, sourceAttachmentId, materialId }), disabledReason);
+  return <div className="min-w-0 space-y-3">
+    <h4 ref={heading} tabIndex={-1} className="break-words text-base font-semibold">{unit.question}</h4>
+    {children}
+    {unit.stage === "question" ? <div className="flex flex-wrap gap-2">
+      <Button type="button" size="sm" disabled={disabled || !unit.canConfirm} onClick={() => void send("yes")}>Yes</Button>
+      <Button type="button" size="sm" variant="outline" disabled={disabled} onClick={() => void send("no")}>No</Button>
+      <Button type="button" size="sm" variant="outline" disabled={disabled} onClick={() => void send("correct")}>Correct details</Button>
+    </div> : <>
+      <p className="text-sm">Save any changes in the Material Editor. This review will then check the saved material details.</p>
+      <div className="flex flex-wrap gap-2">
+        <Button type="button" size="sm" disabled={disabled} onClick={() => setEditing(true)}>Open Material Editor</Button>
+        <Button type="button" size="sm" variant="outline" disabled={disabled} onClick={() => void send("resume")}>Recheck saved details</Button>
+      </div>
+      {editing && !disabled && <PurchasingMaterialAdjustment materialId={materialId} open={editing} onOpenChange={setEditing} onSaved={() => { setEditing(false); void send("resume"); }} />}
+    </>}
+    <p role="status" className="text-xs leading-5 text-muted-foreground">{status || "Your answer updates this review only. It does not change the material or submit a purchase order."}</p>
   </div>;
 }

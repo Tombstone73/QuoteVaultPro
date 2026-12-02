@@ -22,7 +22,7 @@ jest.unstable_mockModule('../services/customerPortalAccessService', () => ({isPo
 let applyVendorDocument: typeof import('../services/purchasing/vendorDocumentService').applyVendorDocument;
 beforeAll(async () => { ({applyVendorDocument} = await import('../services/purchasing/vendorDocumentService')); });
 const bytes = Buffer.from('Native estimate original');
-const terms = {id:'material', conversion:'12.000000', minimum:'2.000000', purchaseUnit:'box'};
+const terms = {id:'material', conversion:'12.000000', minimum:'2.000000', purchaseUnit:'box', inventoryUnit:'ea'};
 const input: VendorDocumentInput = {organizationId:'org',userId:'buyer',vendorId:'vendor', invoiceRef:null,documentType:'estimate',
   target:{kind:'draft',data:{vendorId:'vendor',issueDate:new Date(),lineItems:[{materialId:'material',description:'Test',quantityOrdered:'2',unitCost:'10'}]}},
   original:{attachmentId:'upload',bytes,sha256:createHash('sha256').update(bytes).digest('hex'),fileName:'estimate.txt',mimeType:'text/plain'}, reviewedMaterials:[terms]};
@@ -43,7 +43,7 @@ describe('native vendor document transaction guards', () => {
     await expect(applyVendorDocument({...input,documentType:'final'})).rejects.toThrow(/requires a vendor reference/);
     expect(create).not.toHaveBeenCalled();
   });
-  test.each([{minimum:'1.000000'}, {conversion:'1.000000'}, {purchaseUnit:'each'}, {active:false}])('rejects changed reviewed material: %o', async delta => {
+  test.each([{minimum:'1.000000'}, {conversion:'1.000000'}, {purchaseUnit:'each'}, {inventoryUnit:'each'}, {inventoryUnit:'square_foot'}, {active:false}])('rejects changed reviewed material: %o', async delta => {
     tables.set(materials,[{...terms, active:true, ...delta}]);
     await expect(applyVendorDocument(input)).rejects.toMatchObject({code:'VENDOR_DOCUMENT_CONFLICT'});
     expect(create).not.toHaveBeenCalled(); expect(stored).toBeUndefined();

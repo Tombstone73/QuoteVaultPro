@@ -9,6 +9,8 @@ import { apiRequest } from "@/lib/queryClient";
 import { useVendorPurchasingInteraction } from "@/hooks/useAssistantApi";
 jest.mock("@/lib/apiConfig", () => ({ apiUrl: (path: string) => path }));
 jest.mock("@/lib/queryClient", () => ({ ...jest.requireActual<typeof import("@/lib/queryClient")>("@/lib/queryClient"), apiRequest: jest.fn() }));
+jest.mock("@/components/PurchasingMaterialAdjustment", () => ({ PurchasingMaterialAdjustment: ({materialId, onSaved, onOpenChange}: {materialId:string; onSaved:()=>void; onOpenChange:(open:boolean)=>void}) =>
+  <div role="dialog" data-material={materialId}><button onClick={() => onOpenChange(false)}>Cancel native edit</button><button onClick={onSaved}>Simulate native save</button></div> }));
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 let root: Root;
@@ -21,6 +23,93 @@ function show(overrides: Partial<React.ComponentProps<typeof AssistantMaterialCh
   act(() => root.render(<AssistantMaterialChoice line="Line 2: White vinyl" candidates={[film]} onChoice={choose} {...overrides} />));
 }
 const button = (label: string) => Array.from(host.querySelectorAll("button")).find(node => node.textContent === label)!;
+
+const unitIdentity = { reviewId: "review-A", expectedVersion: 3, lineIndex: 0, sourceAttachmentId: "12400000-0000-4000-b000-000000000123", materialId: film.materialId };
+const postUnit = jest.fn<NonNullable<React.ComponentProps<typeof ResultCards>["onMaterialChoice"]>>();
+function renderUnit({ stage = "question", canConfirm = true, disabledReason, unverified = false, attachmentId = unitIdentity.sourceAttachmentId, conversion = "1", version = 3, conflict = false }:
+  { stage?: "question" | "correction"; canConfirm?: boolean; disabledReason?: string; unverified?: boolean; attachmentId?: string; conversion?: string; version?: number; conflict?: boolean } = {}) {
+  postUnit.mockReset().mockResolvedValue(undefined);
+  const parameters = [{ label: "Transcription", value: unverified ? "Unverified transcription" : "Checked by staff against complete original; not machine-verified." }, { label: "Line 1", value: "VINYL | Film | 2 EA @ 50; extended 100.\nSource excerpt: 2 EA matte rolls" }];
+  parameters.push({label:"Original", value:"invoice.pdf"}, {label:"Matched vendor",value:"Film supplier"}, ...Object.entries({Name:"Matte vinyl", SKU:"MV-54", Form:"roll", Width:"54 in", Length:"150 ft", "Purchase unit":"roll", "Inventory unit":"each", "Inventory units per purchase unit":conversion}).map(([label,value]) => ({label:`Material: ${label}`,value})));
+  const details = { reviewKind: "vendor_purchasing", sourceAttachmentId: attachmentId, parameters, unitDecision: { ...unitIdentity, expectedVersion:version, question: "Does each EA on this line mean one roll?", stage, canConfirm }, ...(conflict && {materialSelection:{reviewId:unitIdentity.reviewId, expectedVersion:version, sourceAttachmentId:attachmentId, lines:[{lineIndex:0,candidates:[{...film, dimensionConflict:true}]}]}}) };
+  act(() => root.render(<article><ResultCards cards={[{kind:"missing_information", title:"Vendor document review", summary:"Review the units", sourceLinks:[], details}]} context={{} as never} executionPlans={{}} conversationId="chat/A" onCancelPlan={async () => {}} onCreatePlan={async () => {}} onConfirmPlan={async () => {}} onMaterialChoice={postUnit} materialDisabledReason={disabledReason} /></article>));
+}
+
+test.each([["Yes", "yes"], ["No", "no"], ["Correct details", "correct"]])("%s sends only the scoped unit decision", async (label, decision) => {
+  renderUnit();
+  expect(host.querySelector("h4")?.textContent).toBe("Does each EA on this line mean one roll?");
+  expect(host.textContent).toContain("2 EA matte rolls");
+  expect(host.querySelector("input, [role=dialog]")).toBeNull();
+  await act(async () => { button(label).click(); button(label).click(); });
+  expect(postUnit.mock.calls).toEqual([[{...unitIdentity, action:"unit", decision}]]);
+});
+
+test("incomplete native facts cannot be confirmed; unverified transcriptions can clarify units but not approve a PO", () => {
+  renderUnit({canConfirm:false});
+  expect(button("Yes").disabled).toBe(true);
+  expect(button("Correct details").disabled).toBe(false);
+  renderUnit({disabledReason:"Earlier review."});
+  expect(["Yes", "No", "Correct details"].every(label => button(label).disabled)).toBe(true);
+  renderUnit({unverified:true});
+  expect(button("Yes").disabled).toBe(false);
+  expect(host.querySelector("h5")?.parentElement?.textContent).toContain("Unverified transcription");
+  expect(button("GO")).toBeUndefined();
+  renderUnit({attachmentId:"another-attachment"});
+  expect(button("Correct details")).toBeUndefined();
+});
+
+test("a dimension conflict offers another material instead of editing the unit", () => {
+  renderUnit({conflict:true});
+  expect(button("No, show alternatives").disabled).toBe(false);
+  expect(button("Yes, use this material").disabled).toBe(true);
+  expect(button("Correct details")).toBeUndefined();
+});
+
+test("a late resume cannot lock the replacement review", async () => {
+  renderUnit({stage:"correction"});
+  let finish!: () => void;
+  postUnit.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve(undefined); }));
+  act(() => button("Recheck saved details").click());
+  renderUnit({version:4});
+  await act(async () => finish());
+  expect(button("Yes").disabled).toBe(false);
+  expect(host.querySelector('[role="status"]')?.textContent).not.toContain("Review updated.");
+});
+
+test.each(["Not configured", "1"])('displays the saved conversion "%s" verbatim alongside the reviewed document', conversion => {
+  renderUnit({conversion, canConfirm:conversion === "1"});
+  const groups = Array.from(host.querySelectorAll("h5"));
+  const catalog = groups.find(node => node.textContent === "Material catalog")!.parentElement!;
+  const read = (label:string) => Array.from(catalog.querySelectorAll("dt")).find(node => node.textContent === label)?.nextElementSibling?.textContent;
+  expect(read("Inventory units per purchase unit")).toBe(conversion);
+  expect([read("Name"),read("SKU"),read("Form"),read("Width"),read("Length"),read("Purchase unit"),read("Inventory unit")]).toEqual(["Matte vinyl","MV-54","roll","54 in","150 ft","roll","each"]);
+  expect(catalog.textContent).not.toContain("675");
+  const doc = groups.find(node => node.textContent === "Document context")!.parentElement!;
+  for (const field of ["invoice.pdf", "Film supplier", "Checked by staff", "2 EA @ 50; extended 100"]) expect(doc.textContent).toContain(field);
+});
+
+test("native edit opens for the reviewed material, cancellation is inert, and save rechecks the same review", async () => {
+  renderUnit({stage:"correction"});
+  expect(button("Yes")).toBeUndefined();
+  act(() => button("Open Material Editor").click());
+  expect(host.querySelector('[role="dialog"]')?.getAttribute("data-material")).toBe(unitIdentity.materialId);
+  act(() => button("Cancel native edit").click());
+  expect(postUnit).not.toHaveBeenCalled();
+  act(() => button("Open Material Editor").click());
+  await act(async () => button("Simulate native save").click());
+  expect(postUnit.mock.calls).toEqual([[{...unitIdentity, action:"unit", decision:"resume"}]]);
+  expect(host.querySelector('[role="dialog"]')).toBeNull();
+});
+
+test("a stale recheck never reopens the editor or silently confirms new terms", async () => {
+  renderUnit({stage:"correction"});
+  postUnit.mockRejectedValueOnce({status:409});
+  await act(async () => button("Recheck saved details").click());
+  expect(host.querySelector('[role="status"]')?.textContent).toContain("review has changed");
+  expect(button("Open Material Editor").disabled).toBe(true);
+  expect(button("Recheck saved details").disabled).toBe(true);
+  expect(postUnit.mock.calls).toEqual([[{...unitIdentity, action:"unit", decision:"resume"}]]);
+});
 
 test("compares the document line with only supplied catalog facts and selects the opaque choice once", async () => {
   let finish!: () => void;

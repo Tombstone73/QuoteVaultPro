@@ -84,8 +84,8 @@ beforeAll(async () => {
   await db.insert(schema.userOrganizations).values([{ organizationId: org, userId: actor, role: "owner" }, { organizationId: org, userId: employee, role: "member" }, { organizationId: foreignOrg, userId: actor, role: "owner" }]);
   await db.insert(schema.vendors).values([{ id: vendorA, organizationId: org, name: "Synthetic Alpha Supply" }, { id: vendorB, organizationId: org, name: "Synthetic Beta Supply" }, { id: foreignVendor, organizationId: foreignOrg, name: "Synthetic Foreign Supply" }]);
   await db.insert(schema.materials).values([
-    { id: stockA, organizationId: org, name: "Alpha stock", sku: "LOCAL-A", vendorSku: "SKU-A", preferredVendorId: vendorA, type: "sheet", costPerUnit: "1.25", vendorCostUnit: "pack", inventoryUnitsPerPurchaseUnit: "10", stockQuantity: "37" },
-    { id: stockB, organizationId: org, name: "Beta stock", sku: "LOCAL-B", vendorSku: "SKU-B", preferredVendorId: vendorB, type: "sheet", costPerUnit: "2.50", vendorCostUnit: "pack", inventoryUnitsPerPurchaseUnit: "5", stockQuantity: "19" },
+    { id: stockA, organizationId: org, name: "Alpha stock", sku: "LOCAL-A", vendorSku: "SKU-A", preferredVendorId: vendorA, type: "sheet", inventoryUnit:"sheet", costPerUnit: "1.25", vendorCostUnit: "pack", inventoryUnitsPerPurchaseUnit: "10", stockQuantity: "37" },
+    { id: stockB, organizationId: org, name: "Beta stock", sku: "LOCAL-B", vendorSku: "SKU-B", preferredVendorId: vendorB, type: "sheet", inventoryUnit:"sheet", costPerUnit: "2.50", vendorCostUnit: "pack", inventoryUnitsPerPurchaseUnit: "5", stockQuantity: "19" },
   ]);
   await db.insert(schema.storageProviderConfigs).values({ id: providerId, organizationId: org, providerType: "local_filesystem", role: "canonical", displayName: "Synthetic isolated fixture originals", status: "validated", configJson: {} });
 });
@@ -167,7 +167,7 @@ test("normal staff multipart upload links the original on the native PO, scoped 
   const source = original(), invoiceRef = randomUUID();
   const [stock] = await db.select().from(schema.materials).where(eq(schema.materials.id, stockA));
   const review = { vendorId: vendorA, invoiceRef, separateDraftConfirmed: true, documentType: "final", documentDate: "2026-12-01",
-    reviewedMaterials: [{ id: stockA, conversion: stock.inventoryUnitsPerPurchaseUnit, minimum: stock.minimumPurchaseQuantity, purchaseUnit: stock.vendorCostUnit, preferredVendorId: stock.preferredVendorId }], target: { kind: "draft", data: draft() } };
+    reviewedMaterials: [{ id: stockA, conversion: stock.inventoryUnitsPerPurchaseUnit, minimum: stock.minimumPurchaseQuantity, purchaseUnit: stock.vendorCostUnit, inventoryUnit: stock.inventoryUnit, preferredVendorId: stock.preferredVendorId }], target: { kind: "draft", data: draft() } };
   const response = await native().post("/api/purchase-orders/vendor-documents").field("review", JSON.stringify(review)).attach("file", source.bytes, { filename: source.fileName, contentType: source.mimeType });
   expect({ status: response.status, error: response.body.error }).toEqual({ status: 200, error: undefined });
   const { purchaseOrderId, documentId } = response.body.data;
@@ -376,12 +376,13 @@ test("synthetic checkout PNG cannot silently trust model transcription; separate
   expect(saved.originalBytes).toEqual(png); expect(saved).toMatchObject({ mimeType: "image/png", documentType: "estimate", invoiceRef: null });
 });
 
-test.each(["review", "conversion", "removed_original", "changed_original"] as const)("protected GO rejects changed %s without creating a purchasing obligation", async changed => {
+test.each(["review", "conversion", "inventory_unit", "removed_original", "changed_original"] as const)("protected GO rejects changed %s without creating a purchasing obligation", async changed => {
   const f = await preparedPlan();
   if (changed === "review") {
     const state = await readPurchasingState({ ...f.trusted.scope, conversationId: f.conversationId });
     expect((await f.execute({ mode: "correct", expectedVersion: state!.state.version, changes: { header: { freight: "8.00", total: "36.25" } } }, "Change freight to 8.00 and total to 36.25.")).status).toBe("succeeded");
   } else if (changed === "conversion") await db.update(schema.materials).set({ inventoryUnitsPerPurchaseUnit: "20" }).where(eq(schema.materials.id, stockA));
+  else if (changed === "inventory_unit") await db.update(schema.materials).set({ inventoryUnit:"square_foot" }).where(eq(schema.materials.id, stockA));
   else if (changed === "removed_original") await db.update(schema.aiMessageAttachments).set({ removedAt: new Date() }).where(eq(schema.aiMessageAttachments.id, f.source.attachmentId));
   else await writeFile(path.join(storageRoot, f.source.attachmentId + ".txt"), "Changed original after review");
   const before = await snapshot();
@@ -389,7 +390,10 @@ test.each(["review", "conversion", "removed_original", "changed_original"] as co
     await expect(f.service.confirmAndExecute(executionScope(), f.confirmation)).rejects.toMatchObject({ code: "PLAN_STALE" });
     onlyChanged(before, await snapshot(), ["ai_execution_plans", "ai_confirmations", "ai_execution_steps", "ai_idempotency_records", "ai_audit_events"]);
     expect(await db.select().from(schema.purchaseOrderVendorDocuments).where(eq(schema.purchaseOrderVendorDocuments.attachmentId, f.source.attachmentId))).toHaveLength(0);
-  } finally { if (changed === "conversion") await db.update(schema.materials).set({ inventoryUnitsPerPurchaseUnit: "10" }).where(eq(schema.materials.id, stockA)); }
+  } finally {
+    if (changed === "conversion") await db.update(schema.materials).set({ inventoryUnitsPerPurchaseUnit: "10" }).where(eq(schema.materials.id, stockA));
+    if (changed === "inventory_unit") await db.update(schema.materials).set({ inventoryUnit:"sheet" }).where(eq(schema.materials.id, stockA));
+  }
 });
 
 test("native callback inside transaction can reject a superseded review before any PO, audit, numbering or original persists", async () => {
@@ -397,7 +401,7 @@ test("native callback inside transaction can reject a superseded review before a
   const [stock] = await db.select().from(schema.materials).where(eq(schema.materials.id, stockA));
   let observedTransaction = false;
   await expect(applyVendorDocument({ organizationId: org, userId: actor, vendorId: vendorA, separateDraftConfirmed: true, invoiceRef: randomUUID(), original: source,
-    reviewedMaterials: [{ id: stockA, conversion: stock.inventoryUnitsPerPurchaseUnit, minimum: stock.minimumPurchaseQuantity, purchaseUnit: stock.vendorCostUnit, preferredVendorId: stock.preferredVendorId }], target: { kind: "draft", data: draft() } }, async tx => {
+    reviewedMaterials: [{ id: stockA, conversion: stock.inventoryUnitsPerPurchaseUnit, minimum: stock.minimumPurchaseQuantity, purchaseUnit: stock.vendorCostUnit, inventoryUnit: stock.inventoryUnit, preferredVendorId: stock.preferredVendorId }], target: { kind: "draft", data: draft() } }, async tx => {
     observedTransaction = true;
     const state = await tx.execute<{ pid: number; isolation: string }>(sql`SELECT pg_backend_pid() as pid,current_setting('transaction_isolation') as isolation`);
     expect(state.rows[0].pid).toBeGreaterThan(0);

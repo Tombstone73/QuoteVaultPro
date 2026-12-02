@@ -35,10 +35,10 @@ const saveState = jest.fn(async (s: Scope, previousVersion: number, state: Purch
   return "fixture-review";
 });
 const vendor = { id: "fixture-mill", name: "Fixture Mill" };
-const material = { id: "fixture-film", name: "Film", purchaseUnit: "roll", sku: "FILM", vendorSku: "FM-7" };
+const material = { id: "fixture-film", name: "Film", type: "roll", materialForm: "roll", purchaseUnit: "roll", inventoryUnit: "each", conversion: "1", sku: "FILM", vendorSku: "FM-7" };
 const laminate = { ...material, id: "fixture-laminate", name: "Laminate", sku: "LAM", vendorSku: null };
 const grimco = { id: "fixture-grimco", name: "GRIMCO" };
-const roll = { purchaseUnit: "roll", type: "roll", width: "54.00", rollLengthFt: "150.00", conversion: "1", minimum: "1" };
+const roll = { purchaseUnit: "roll", type: "roll", materialForm: "roll", inventoryUnit: "each", width: "54.00", rollLengthFt: "150.00", conversion: "1", minimum: "1" };
 const grimcoRolls = [
   { ...roll, id: "fixture-print-film", name: "Film", sku: "BL-PP541507030", vendorSku: "OTHER-17", preferredVendorId: "fixture-other-vendor", skuMatch: "internal" },
   { ...roll, id: "fixture-clear-laminate", name: "Laminate", sku: "CLEAR-LAM", vendorSku: "IM2201-54", preferredVendorId: grimco.id, skuMatch: "vendor" },

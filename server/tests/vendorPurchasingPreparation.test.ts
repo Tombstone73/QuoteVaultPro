@@ -1,17 +1,17 @@
 import { classifyVendorDocument, correctPurchasingReview, purchasingCorrectionSupported, resolvePurchasingReview, verifyPurchasingEvidence, vendorPurchasingRequestSchema, type Catalog, type Evidence } from "../services/assistant/vendorPurchasingPreparation";
 import { createVendorPurchasingBinding, loadVendorPurchasingProposal, type PurchasingState, type Scope } from "../services/assistant/vendorPurchasingBinding";
 import type { AssistantOperatorTrustedContext } from "../services/assistant/operatorRuntime";
-import { applyVendorDocument } from "../services/purchasing/vendorDocumentService";
 import { jest } from "@jest/globals";
 
-jest.mock("../services/purchasing/vendorDocumentService",()=>({applyVendorDocument:jest.fn()}));
+const applyVendorDocument=jest.fn();
+jest.unstable_mockModule("../services/purchasing/vendorDocumentService",()=>({applyVendorDocument}));
 
 const attachmentId="29deb76b-89fe-43d1-9dec-7e22baf36db8";
 const scope={organizationId:"org",userId:"actor",conversationId:"chat"};
 const sku="V-002", excerpt="V-002 Film 2.00 roll 1.2345 2.4690";
 const source:Evidence={documentTitle:"Checkout",vendorName:"Acme",invoiceRef:null,documentDate:"2026-11-30",poNumber:null,currency:"USD",subtotal:"2.47",tax:null,freight:"0.00",total:"2.47",otherCharges:[],lines:[{description:"Film",vendorSku:sku,quantity:"2.00",unit:"roll",unitCost:"1.2345",lineTotal:"2.4690",excerpt}]};
 const text="Acme Checkout 2026-11-30 USD 2.47 freight 0.00\n"+excerpt;
-const material={id:"m",name:"Film",sku:"internal",vendorSku:sku,purchaseUnit:"roll"};
+const material={id:"m",name:"Film",sku:"internal",vendorSku:sku,type:"roll",materialForm:"roll",purchaseUnit:"roll",inventoryUnit:"each",conversion:"1"};
 const catalog:Catalog={vendors:async()=>[{id:"v",name:"Acme"}],materials:async()=>[material],orders:async()=>[{id:"po",poNumber:"PO-1",version:7}]};
 function session(originalText=text, nativeCatalog=catalog) {
   let row:{id:string;state:PurchasingState}|null=null;

@@ -1,6 +1,6 @@
 import { and, desc, eq, isNull, notInArray, or, sql } from 'drizzle-orm';
 import { aiConversations, aiMessageAttachments, aiMessages, aiOperatorTasks, materials } from '@shared/schema';
-import { assistantStructuredCardSchema, purchasingMaterialSelectionSchema, type VendorPurchasingInteraction } from '@shared/assistantContracts';
+import { assistantStructuredCardSchema, purchasingMaterialSelectionSchema, purchasingUnitDecisionSchema, type VendorPurchasingInteraction } from '@shared/assistantContracts';
 import { db } from '../../db';
 import { runPurchasingReview, type PurchasingState, type Scope } from './vendorPurchasingBinding';
 import { catalogFor } from './vendorPurchasingStore';
@@ -27,10 +27,19 @@ export async function interactWithPurchasingReview(scope:Scope,permissions:reado
     if (!message?.turnId || message.role!=='assistant') throw stale();
     const index=message.structuredCards.findIndex(card=>{
       if (card.kind!=='missing_information' || card.details?.reviewKind!=='vendor_purchasing') return false;
+      if (input.action==='unit') {
+        const unit=purchasingUnitDecisionSchema.safeParse(card.details.unitDecision);
+        return unit.success && unit.data.reviewId===task.id && unit.data.expectedVersion===input.expectedVersion && unit.data.sourceAttachmentId===upload.id && unit.data.lineIndex===input.lineIndex && unit.data.materialId===input.materialId && (input.decision==='resume' ? unit.data.stage==='correction' : unit.data.stage==='question') && (input.decision!=='yes' || unit.data.canConfirm);
+      }
       const parsed=purchasingMaterialSelectionSchema.safeParse(card.details.materialSelection);
       return parsed.success && parsed.data.reviewId===task.id && parsed.data.expectedVersion===input.expectedVersion && parsed.data.sourceAttachmentId===upload.id && parsed.data.lines.some(l=>l.lineIndex===input.lineIndex && (input.action==='search' || l.candidates.some(c=>c.materialId===input.materialId)));
     });
     if (index<0) throw stale();
+    if (input.action==='unit') {
+      // Hold the native terms stable across the check, resolution and stored response.
+      const [material]=await tx.select({id:materials.id}).from(materials).where(and(eq(materials.id,input.materialId),eq(materials.organizationId,org),eq(materials.isActive,true))).for('share');
+      if (!material) throw stale();
+    }
     const result=await runPurchasingReview({attachmentIds:[upload.id]}, {
       catalog:catalogFor(tx),readState:async()=>({id:task.id,state}),saveState:async(_scope,previous,next)=>{
         if (previous!==input.expectedVersion || next.version!==previous+1) throw stale();
@@ -40,7 +49,7 @@ export async function interactWithPurchasingReview(scope:Scope,permissions:reado
     }, {mode:'inspect'}, {scope,conversationId,permissions,goal:''}, {input,choices:async(vendorId,line,dismissed)=>{
       const literal = (column:typeof materials.name|typeof materials.sku|typeof materials.vendorSku,term:string)=>sql`strpos(lower(${column}),lower(${term}::text)) > 0`;
       const filter=input.action==='search' ? or(literal(materials.name,input.query),literal(materials.sku,input.query),and(eq(materials.preferredVendorId,vendorId),literal(materials.vendorSku,input.query))) : eq(materials.id,input.materialId);
-      const rows=await tx.select({id:materials.id,name:materials.name,sku:materials.sku,vendorSku:materials.vendorSku,preferredVendorId:materials.preferredVendorId,purchaseUnit:materials.vendorCostUnit,conversion:materials.inventoryUnitsPerPurchaseUnit,minimum:materials.minimumPurchaseQuantity,type:materials.type,width:materials.width,rollLengthFt:materials.rollLengthFt}).from(materials).where(and(eq(materials.organizationId,org),eq(materials.isActive,true),dismissed.length?notInArray(materials.id,dismissed):undefined,filter)).orderBy(materials.name,materials.id).limit(12).for('share');
+      const rows=await tx.select({id:materials.id,name:materials.name,sku:materials.sku,vendorSku:materials.vendorSku,preferredVendorId:materials.preferredVendorId,purchaseUnit:materials.vendorCostUnit,conversion:materials.inventoryUnitsPerPurchaseUnit,minimum:materials.minimumPurchaseQuantity,type:materials.type,materialForm:materials.materialForm,inventoryUnit:materials.inventoryUnit,width:materials.width,rollLengthFt:materials.rollLengthFt}).from(materials).where(and(eq(materials.organizationId,org),eq(materials.isActive,true),dismissed.length?notInArray(materials.id,dismissed):undefined,filter)).orderBy(materials.name,materials.id).limit(12).for('share');
       return rows.map(row=>purchasingMaterialCandidate(line,row,vendorId));
     }});
     const card=result.presentation?.cards[0];
