@@ -21,6 +21,16 @@ const rows = [
 ];
 
 describe("assistant table comparison", () => {
+  test("text-only registration preserves table samples and full-sheet totals", async () => {
+    const [inspect] = createAssistantAttachmentAnalysisTools({
+      readFile: async () => ({ attachment: { id: attachmentId, fileName: "comparison.csv", mimeType: "text/csv", sizeBytes: 120 }, extracted: await extracted }),
+    });
+    const context = { scope: { organizationId: "org_test", userId: "staff_test" }, conversationId: "conversation_test", permissions: ["assistant.internal_staff"] } as any;
+    const response = await inspect.execute({ context, arguments: { attachmentId, rowLimit: 1, sumColumns: ["Amount"] } });
+    expect(response.result?.data).toMatchObject({ totalRows: 6, displayedRows: 1, rows: [{ rowNumber: 2 }], completeRowInspection: false, totals: [{ total: "40.00", invalidRowCount: 1 }] });
+    expect((await inspect.execute({ context, arguments: { attachmentId, pages: [1] } })).status).toBe("rejected");
+  });
+
   test("reports deterministic matches, duplicates, differences, unknown currency, and source rows without writes", async () => {
     const file = await extracted;
     let appReadCount = 0;

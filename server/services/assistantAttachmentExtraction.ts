@@ -234,7 +234,7 @@ async function extractPdf(buffer: Buffer): Promise<AssistantExtractedFile> {
     if (result.truncated) failLimit("The PDF has more than 300,000 extracted characters.");
     return { mimeType: "application/pdf", text: result.text, tables: [], pageCount: result.pageCount, scannedPageNumbers: result.scannedPageNumbers,
       warnings: [
-        ...(result.scannedPageNumbers.length ? [`Pages ${result.scannedPageNumbers.join(", ")} need visual reading; extracted text alone does not cover them. Only the first four are initially supplied; inspect additional pages deliberately.`] : []),
+        ...(result.scannedPageNumbers.length ? [`Pages ${result.scannedPageNumbers.join(", ")} need visual reading; extracted text alone does not cover them.`] : []),
         ...(result.formPageNumbers?.length ? [`Form values and page geometry are included on pages ${result.formPageNumbers.join(", ")}; field names are advisory.`] : []),
       ] };
   } catch (error) {

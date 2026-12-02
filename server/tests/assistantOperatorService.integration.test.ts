@@ -101,6 +101,7 @@ describe("AssistantService Operator Runtime integration", () => {
       const ids = scenario === "multiple sources" ? [source, replacement] : [source];
       const first = await service.createTurn(scope, chat.id, staff, { message: "Use option two and its listed price.", context, attachmentIds: ids });
       expect(first.status).toBe("failed");
+      expect(load).toHaveBeenCalledWith({ ...scope, conversationId: chat.id }, ids, false);
       expect(tasks.task.status).toBe("active");
       expect(tasks.task.semanticChanges.inspectedOperationNames).toEqual([operation]);
       expect(JSON.stringify([tasks.task.semanticChanges, first.assistantMessage.structuredCards])).not.toMatch(/inputSchema|private extracted content/);
@@ -119,7 +120,7 @@ describe("AssistantService Operator Runtime integration", () => {
         expect(instructions.at(-1)).toEqual(["retry", "unique list match"].includes(scenario) ? { operation, attachmentId: source, message: "Use option two and its listed price." } : undefined);
         if (scenario === "replacement") expect(JSON.stringify(input.conversationMessages)).not.toMatch(/option two|000000000001/);
         else expect(input.conversationMessages[0].content).toContain(`Use option two and its listed price.\n\ncurrent excerpt ${source}`);
-        expect(load).toHaveBeenLastCalledWith({ ...scope, conversationId: chat.id }, scenario === "replacement" ? [replacement] : ids);
+        expect(load).toHaveBeenLastCalledWith({ ...scope, conversationId: chat.id }, scenario === "replacement" ? [replacement] : ids, false);
         expect(tasks.task.semanticChanges.inspectedOperationNames).toEqual([]);
       }
     } finally {

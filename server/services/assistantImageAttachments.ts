@@ -116,11 +116,15 @@ export async function loadAssistantProviderImages(scope: AssistantImageScope, id
 /** File bytes remain in private storage. Extracted context is rebuilt from the
  * authorized original on every turn, so reloads and follow-ups keep access
  * without persisting a second unguarded copy of document content. */
-export async function loadAssistantProviderAttachmentContext(scope: AssistantImageScope, ids: readonly string[]): Promise<AssistantProviderAttachmentContext> {
+export async function loadAssistantProviderAttachmentContext(scope: AssistantImageScope, ids: readonly string[], vision = false): Promise<AssistantProviderAttachmentContext> {
   const rows = await getAssistantImageRows(scope, ids);
   const images: AssistantProviderImage[] = [];
   const documents: string[] = [];
   for (const row of rows) {
+    if (vision !== true && row.mimeType.startsWith("image/")) {
+      documents.push(`Attachment ${row.id}: visual inspection was not performed. Provide text or a transcription of the image.`);
+      continue;
+    }
     const file = await readArtworkFileForOrganization({ organizationId: scope.organizationId, fileRecordId: row.fileRecordId, variant: "original" });
     if (!file || file.buffer.length > ASSISTANT_ATTACHMENT_MAX_BYTES) throw new AssistantImageError(409, "An attached file is unavailable. Remove it or retry after storage recovers.");
     if (row.mimeType.startsWith("image/")) {
@@ -132,6 +136,10 @@ export async function loadAssistantProviderAttachmentContext(scope: AssistantIma
     if (extracted.mimeType !== row.mimeType) throw new AssistantImageError(409, "An attached file no longer matches its recorded type.");
     documents.push(assistantFileModelContext(row.id, row.originalFilename, extracted, 16_000));
     if (extracted.mimeType === "application/pdf" && extracted.scannedPageNumbers.length) {
+      if (vision !== true) {
+        documents.push(`Attachment ${row.id}: visual inspection was not performed. For content missing from the extracted text, provide a searchable PDF, OCR text, or a transcription.`);
+        continue;
+      }
       const { renderAssistantPdfPages } = await import("./assistantPdfVision");
       const pages = await renderAssistantPdfPages(file.buffer, extracted.scannedPageNumbers.slice(0, 4));
       images.push(...pages);

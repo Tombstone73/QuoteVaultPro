@@ -40,6 +40,7 @@ import type { AiConversationMessage } from "../ai/providers/AiProviderAdapter";
 import { getAssistantImageRows, loadAssistantProviderAttachmentContext } from "../assistantImageAttachments";
 import type { AssistantImageAttachment } from "@shared/assistantContracts";
 import { aiProviderResolver } from "../ai/aiProviderResolver";
+import { resolveAiProviderCapabilities } from "../ai/providers/providerCapabilities";
 import { productManagementSkillService, type ActiveSemanticProductDraftContext } from "./productManagementSkill";
 import { ExistingProductEditError, existingProductEditOperationsSchema, existingProductEditService, type TrustedExistingProductEditContext } from "./existingProductEditService";
 import { existingProductEditProviderInputSchema, existingProductEditValidationDetails } from "./existingProductEditContract";
@@ -925,15 +926,17 @@ export class AssistantService {
     const attachmentContext = activeDocumentContext(operatorConversationHistory(conversation.messages), request.attachmentIds);
     const conversationMessages = attachmentContext.history;
     const scopeForImages = { ...scope, conversationId };
+    const attachmentVision = attachmentContext.activeAttachmentIds.length > 0 && await this.operatorProviderResolver.resolveProvider({ orgId: scope.organizationId, feature: "assistant" })
+      .then(config => config.enabled && resolveAiProviderCapabilities(config).vision).catch(() => false);
     const currentAttachments = request.attachmentIds.length
-      ? await loadAssistantProviderAttachmentContext(scopeForImages, request.attachmentIds)
+      ? await loadAssistantProviderAttachmentContext(scopeForImages, request.attachmentIds, attachmentVision)
       : { images: [], documents: [] };
     const currentImages = currentAttachments.images;
     if (currentImages.length > 4) throw new AssistantServiceError("ASSISTANT_VISUAL_PAGE_LIMIT", "Attach at most four images or scanned PDF pages in one message.", 413);
     let remainingHistoryImages = 4 - currentImages.length;
     const activePriorMessage = [...conversationMessages].reverse().find(item => item.role === "user" && item.attachmentIds?.length);
     if (activePriorMessage && attachmentContext.priorAttachmentIds.length) {
-      const previous = await loadAssistantProviderAttachmentContext(scopeForImages, attachmentContext.priorAttachmentIds);
+      const previous = await loadAssistantProviderAttachmentContext(scopeForImages, attachmentContext.priorAttachmentIds, attachmentVision);
       if (previous.documents.length) activePriorMessage.content += `\n\n${previous.documents.join("\n\n")}`;
       activePriorMessage.images = previous.images.slice(0, remainingHistoryImages);
       if (previous.images.length > remainingHistoryImages) activePriorMessage.content += "\nSome older visual pages were omitted from this model request. Reinspect the attachment before claiming visual coverage.";
@@ -1288,7 +1291,7 @@ export class AssistantService {
       ...forEntity("quote", [...quoteApplicationTools.filter(tool => tool.name === "quotes.prepare_create"), ...quoteEditorTools.filter(tool => tool.name === "quotes.editor_save")]),
       ...forEntity("material", materialProposalTools.filter(tool => tool.name === "materials.prepare_action")),
     ]);
-    const semanticTools: AssistantOperatorSemanticTool[] = [...createAssistantAttachmentAnalysisTools(), ...purchaseOrderTools, ...orderPreparationTools, ...quoteApplicationTools, ...quoteEditorTools, ...applicationOperations, ...materialProposalTools, ...productIntentTools, ...prepareFulfillmentPickupTools, {
+    const semanticTools: AssistantOperatorSemanticTool[] = [...createAssistantAttachmentAnalysisTools({ vision: attachmentVision }), ...purchaseOrderTools, ...orderPreparationTools, ...quoteApplicationTools, ...quoteEditorTools, ...applicationOperations, ...materialProposalTools, ...productIntentTools, ...prepareFulfillmentPickupTools, {
       name: "analysis.run",
       description: "Safely calculate over an already-authorized observation only. Arguments: purpose, dataset {source current_turn|trusted_task, toolName, optional array path}, and a declarative program. Available operations are filter, classify_range (AI-selected inclusive start/exclusive end labels), project, group, pivot, calculate (add/subtract/multiply/divide/average/percent_change), sort, limit, and summarize. Use classify_range + group + pivot + calculate for comparable-period analysis. It cannot run code, SQL, network, filesystem, or application-service access.",
       execute: async ({ arguments: args, context }) => {
@@ -1824,7 +1827,9 @@ function renderToolResults(executions: Array<{ toolName: string; status: string;
     // Capability metadata and raw document excerpts are model inputs, not
     // historical business-record cards. Reload current source on a new turn.
     if (execution.status === "succeeded" && execution.toolName === "attachments.inspect") {
-      cards.push({ kind: "partial_result", title: "Private attachment inspected", summary: "The requested part of the attachment was inspected.", sourceLinks: [], details: { sourceTool: "attachments.inspect" } });
+      const data = execution.result?.data;
+      const summary = data?.coverage === "unavailable" ? "No readable text was available for the requested portion. Visual verification is not established." : data?.visualInspectionPerformed === false ? "Extracted text only; images and layout were not visually verified." : Array.isArray(data?.pages) ? "Requested pages were rendered. Rendering alone does not verify their contents." : "Attachment lookup returned evidence for the requested portion.";
+      cards.push({ kind: "partial_result", title: "Private attachment evidence", summary, sourceLinks: [], details: { sourceTool: "attachments.inspect" } });
       continue;
     }
     if (execution.status === "succeeded" && ["application.operations", "application.capabilities"].includes(execution.toolName)) continue;
