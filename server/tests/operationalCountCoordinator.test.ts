@@ -99,6 +99,25 @@ describe('shared operational count coordination', () => {
     log.mockRestore();
   });
 
+  test('a failing subscriber does not retry counts or block other subscribers', async () => {
+    const log = jest.spyOn(console, 'error').mockImplementation(() => {});
+    const calculate = jest.fn(async () => ({ 'orders.open': 3 }));
+    coordinator = new OperationalCountCoordinator(calculate as any, 10);
+    coordinator.subscribe('a', () => { throw new Error('disconnected response'); });
+    const healthy = jest.fn();
+    coordinator.subscribe('a', healthy);
+    await settle();
+    expect(calculate).toHaveBeenCalledTimes(1);
+    expect(healthy).toHaveBeenCalledWith(expect.objectContaining({ kind: 'snapshot' }));
+    await jest.advanceTimersByTimeAsync(30_000);
+    expect(calculate).toHaveBeenCalledTimes(1);
+    await event('a');
+    await settle();
+    expect(calculate).toHaveBeenCalledTimes(2);
+    expect(healthy).toHaveBeenCalledTimes(2);
+    log.mockRestore();
+  });
+
   test('committed recovery coalesces a single full calculation', async () => {
     const calculate = jest.fn(async () => ({ 'orders.open': 0, 'fulfillment.queue': 0 }));
     coordinator = new OperationalCountCoordinator(calculate as any, 10);

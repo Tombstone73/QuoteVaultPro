@@ -10,6 +10,15 @@ export type BadgeMessage = {
   counts?: OperationalCountValues;
 };
 type Listener = (message: BadgeMessage) => void;
+function notifyListener(listener: Listener, message: BadgeMessage): void {
+  try {
+    listener(message);
+  } catch (error) {
+    // A disconnected or faulty SSE response cannot turn a successful count
+    // calculation into a tenant-wide retry.
+    console.error('[OperationalCounts] Subscriber failed', { error });
+  }
+}
 type Tenant = {
   listeners: Map<Listener, boolean>;
   counts: OperationalCountValues;
@@ -60,7 +69,7 @@ export class OperationalCountCoordinator {
       this.retention.start(organizationId);
     }
     state.listeners.set(listener, approvalsAllowed);
-    if (state.ready) listener({ generation: this.generation, version: state.version, kind: 'snapshot', counts: state.counts });
+    if (state.ready) notifyListener(listener, { generation: this.generation, version: state.version, kind: 'snapshot', counts: state.counts });
     else if (!state.running && !state.timer) this.queue(organizationId, state,
       [...SIDEBAR_COUNT_DEPENDENCIES, ...(approvalsAllowed ? ['quotes.approvals' as const] : [])]);
     if (approvalsAllowed && state.counts['quotes.approvals'] === undefined) {
@@ -107,11 +116,11 @@ export class OperationalCountCoordinator {
         generation: this.generation, version: ++state.version,
         kind: state.version === 1 ? 'snapshot' : 'update', counts: result,
       };
-      state.listeners.forEach((_, listener) => listener(message));
+      state.listeners.forEach((_, listener) => notifyListener(listener, message));
     } catch (error) {
       console.error('[OperationalCounts] Calculation failed', { organizationId: id, error });
       dependencies.forEach(d => state.pending.add(d));
-      state.listeners.forEach((_, listener) => listener({
+      state.listeners.forEach((_, listener) => notifyListener(listener, {
         generation: this.generation, version: state.version, kind: 'stale',
       }));
       if (state.listeners.size && this.tenants.get(id) === state) {
