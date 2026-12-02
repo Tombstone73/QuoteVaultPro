@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { purchaseChargeAmount, purchaseDate, purchaseLineTotal, purchaseQuantity, purchaseTotals, purchaseUnitCost, scaledDecimal } from "@shared/purchaseOrderWorkflow";
 import type { InsertPurchaseOrder } from "@shared/schema";
+import type { PurchasingMaterialSelection } from "@shared/assistantContracts";
 
 const value = z.string().min(1).max(255);
 const nullable = value.nullable();
@@ -23,7 +24,7 @@ export type Evidence = z.infer<typeof vendorPurchasingEvidenceSchema>;
 export type Correction = z.infer<typeof correction>;
 /** Native PurchaseOrderForm default; snapshot at preparation, never at GO. */
 export const nativeDraftIssueDateDefault = (now = new Date()) => now.toISOString().substring(0, 10);
-export type Selections = { kind?: Correction["kind"]; vendorChoice?: string; target?: "draft" | "existing"; targetPending?: boolean; unconfirmedPoNumber?: boolean; separateFrom?: string[]; defaultIssueDate?: string; materials: Record<string, string> };
+export type Selections = { kind?: Correction["kind"]; vendorChoice?: string; target?: "draft" | "existing"; targetPending?: boolean; unconfirmedPoNumber?: boolean; separateFrom?: string[]; defaultIssueDate?: string; materials: Record<string, string>; dismissedMaterials?: Record<string,string[]> };
 const norm = (s: string) => s.trim().replace(/\s+/g, " ").toLowerCase();
 function checkpoint(label: string): "merchandise" | "beforeTax" | "freight" | null {
   const key = norm(label).replace(/:$/, "").trim();
@@ -131,28 +132,86 @@ export function correctPurchasingReview(e: Evidence, prior: Selections, patch: C
   delete selections.separateFrom;
   if (patch.target) delete selections.targetPending;
   if (patch.header?.poNumber !== undefined) delete selections.unconfirmedPoNumber;
-  if (patch.vendorChoice || patch.header?.vendorName !== undefined) { selections.materials = {}; delete selections.vendorChoice; }
+  if (patch.vendorChoice || patch.header?.vendorName !== undefined) { selections.materials = {}; delete selections.vendorChoice; delete selections.dismissedMaterials; }
   for (const key of ["kind", "vendorChoice", "target"] as const) if (patch[key] !== undefined) Object.assign(selections, { [key]: patch[key] });
   const touched = new Set<number>();
   for (const {index, changes, materialChoice} of patch.lines ?? []) {
     if (!effective.lines[index] || touched.has(index)) throw new Error("Select each existing line index at most once.");
     touched.add(index); effective.lines[index] = { ...effective.lines[index]!, ...changes };
     if (materialChoice === null || changes.vendorSku !== undefined || changes.description !== undefined) delete selections.materials[index];
+    if (selections.dismissedMaterials && (changes.vendorSku !== undefined || changes.description !== undefined)) {
+      selections.dismissedMaterials = {...selections.dismissedMaterials}; delete selections.dismissedMaterials[index];
+    }
     if (materialChoice) selections.materials[index] = materialChoice;
   }
   return { effective, selections };
 }
+type Material = {id:string;name:string;vendorSku:string|null;purchaseUnit:string|null;sku:string|null;conversion?:string|null;minimum?:string|null;preferredVendorId?:string|null;type?:string|null;width?:string|null;rollLengthFt?:string|null;skuMatch?:"internal"|"vendor"|"internal_and_vendor"|"other_vendor_candidate"};
 export type Catalog = {
   vendors(organizationId: string, name: string): Promise<{id:string; name:string}[]>;
-  materials(organizationId:string,vendorId:string,sku:string|null,description:string|null,choice:string|null):Promise<{id:string;name:string;vendorSku:string|null;purchaseUnit:string|null;sku:string|null;conversion?:string|null;minimum?:string|null;preferredVendorId?:string|null}[]>;
+  materials(organizationId:string,vendorId:string,sku:string|null,description:string|null,choice:string|null):Promise<Material[]>;
   orders(organizationId:string,vendorId:string,poNumber:string):Promise<{id:string;poNumber:string;version:number}[]>;
   similarOrders?(organizationId:string,vendorId:string,materialIds:string[],grandTotal:string):Promise<{poNumber:string}[]>;
 };
 export type PurchasingTarget = {kind:"existing";purchaseOrderId:string;expectedVersion:number} | {kind:"draft";data:InsertPurchaseOrder};
 export type ReviewedMaterial = {id:string;purchaseUnit:string|null;conversion:string|null;minimum:string|null;preferredVendorId:string|null};
+
+// Physical dimensions only. Quantities, prices and inventory conversions never use these factors.
+const lengthUnit = String.raw`(?:inches|inch|in|feet|foot|ft|yards?|yds?|["\u2033\u201d'\u2032\u2019])`;
+const dimension = String.raw`(\d+(?:\.\d+)?)\s*(${lengthUnit})`;
+const sizePair = new RegExp(String.raw`(?<![\w./,+\-])${dimension}\s*(?:x|\u00d7|by)\s*${dimension}(?![\w/])`, "ig");
+const leftoverSize = new RegExp(String.raw`\d\s*(?:${lengthUnit}|mm|cm|m|(?:milli|centi)?met(?:er|re)s?)\b|\d\s*["'\u2032\u2033\u2019\u201d]|\d(?:\s*[a-z]+)?\s*(?:x|by)\s*\d|\u00d7|\b(?:width|length|wide|long)\b`, "i");
+
+function sameLength(source:string, unit:string, native:string|null|undefined, nativeFactor:number) {
+  if (!native || !/^\d+(?:\.\d+)?$/.test(native)) return false;
+  const factor = /^(?:f|['\u2032\u2019])/i.test(unit) ? 12 : /^(?:y)/i.test(unit) ? 36 : 1;
+  const scale = Math.max(source.split(".")[1]?.length ?? 0, native.split(".")[1]?.length ?? 0);
+  const integer = (text:string) => { const [whole, fraction=""] = text.split("."); return BigInt(whole + fraction.padEnd(scale,"0")); };
+  return integer(source) > BigInt(0) && integer(source)*BigInt(factor) === integer(native)*BigInt(nativeFactor);
+}
+
+const rollConflict = "confirm the source roll dimensions and packaging against the native material; no inferred conversion.";
+function purchaseUnitProblem(l:Evidence["lines"][number], m:Material|null) {
+  const expected = norm(m?.purchaseUnit ?? ""), unit = norm(l.unit ?? "");
+  const unknown = "confirm the native purchase unit; no inferred conversion.";
+  const conflict = rollConflict;
+  const texts = [l.description ?? "", l.excerpt];
+  if (!m) return unknown;
+  if (expected !== "roll" && norm(m.type ?? "") !== "roll") {
+    if (texts.some(t=>/\b(?:one|1|single)[ -]roll\b/i.test(t))) return conflict;
+    return expected && expected === unit ? null : unknown;
+  }
+  let printedSize = false;
+  for (const text of texts) {
+    // A valid pair cannot cancel a second, partial, approximate or unsupported size.
+    const pairs = Array.from(text.matchAll(sizePair));
+    const residual = text.replace(sizePair," #SIZE# ");
+    if (leftoverSize.test(residual) || (pairs.length && /(?:[~\u2248<>]|\b(?:approx(?:imately)?\.?|about|nominal|up to|between|over|under|at least|or|to)\s*|\d\s*(?:[-/x]|by)\s*)\s*#SIZE#|#SIZE#\s*(?:[x/\u00d7\u00b1]|to\b|or\b|approx\b|[-+]\s*\d)/i.test(residual))) return conflict;
+    if (pairs.some(([,w,wu,h,hu])=>!sameLength(w,wu,m.width,1) || !sameLength(h,hu,m.rollLengthFt,12))) return conflict;
+    if (pairs.length && text === l.excerpt) printedSize = true;
+  }
+  // Plural and grouped packaging cannot establish that one purchased item is one roll.
+  if (texts.some(t=>/\b(?:rolls|(?:multi[- ]?)?packs?|packages?|cases?|boxes|box|cartons?|bundles?|sets?|kits?|sheets?|pairs?|double|twin|half|partial|sample|not)\b|\d\s*[- ]?pk\b|\b(?:[2-9]\d*|\d{2,}|two|three|multi)-roll\b/i.test(t))) return conflict;
+  if (m.type && norm(m.type) !== "roll") return conflict;
+  if (unit && unit === expected) return null;
+  if (expected !== "roll" || !/^(?:each|ea|item)$/.test(unit) || norm(m.type ?? "") !== "roll" || !printedSize) return unknown;
+  // Require a packaging assertion, not a product name containing "roll" (e.g. roll cutter).
+  const singleton = /(?:^|[;,(|:]\s*|\b(?:packaging|uom)\s+)(?:1|one|single)[ -]roll(?:\s*(?:per|\/)\s*(?:item|each|ea))?(?=\s*(?:$|[;,|)]|\d+\s+(?:item|each|ea)\b))/i;
+  if (texts.some(t=>/\b(?:[2-9]\d*|\d{2,}|two|three|four|multi)[ -]roll\b|\b(?:no|without|except|excluding|instead|or|either)\b/i.test(t))) return conflict;
+  return singleton.test(l.excerpt) ? null : unknown;
+}
+
+export function purchasingMaterialCandidate(line:Evidence["lines"][number], m:Material, vendorId?:string):PurchasingMaterialSelection["lines"][number]["candidates"][number] {
+  const dimensions = m.width || m.rollLengthFt ? `; width ${m.width ?? "unknown"} in; roll length ${m.rollLengthFt ?? "unknown"} ft` : "";
+  const supplier = !m.preferredVendorId ? "no preferred vendor" : m.preferredVendorId === vendorId ? "preferred vendor matches" : "different preferred vendor";
+  const label = `${m.name}; internal SKU: ${m.sku ?? "none"}; vendor SKU: ${m.vendorSku ?? "none"}; ${supplier}; purchase unit: ${m.purchaseUnit ?? "not configured"}${dimensions}`;
+  return {materialId:m.id,label:label.slice(0,1000),dimensionConflict:purchaseUnitProblem(line,m)===rollConflict};
+}
+
 export async function resolvePurchasingReview(org: string,e: Evidence,s: Selections,catalog: Catalog) {
   const blockers: string[] = [], matches: string[] = [];
   const missingMaterialLines: number[] = [];
+  const materialChoices:PurchasingMaterialSelection["lines"] = [];
   const kind = s.kind ?? classifyVendorDocument(e.documentTitle);
   const reviewedMaterials:ReviewedMaterial[]=[];
   const needsReference = kind === "final" || kind === "order_confirmation";
@@ -178,17 +237,25 @@ export async function resolvePurchasingReview(org: string,e: Evidence,s: Selecti
   for (let i=0;i<e.lines.length;i++) {
     const l=e.lines[i]!;
     const prefix = `Line ${i+1}`;
-    const candidates = vendor ? await catalog.materials(org,vendor.id,l.vendorSku,l.description,s.materials[i] ?? null) : [];
-    const m = candidates.length === 1 ? candidates[0] : null;
+    const selected = s.materials[i], dismissed = s.dismissedMaterials?.[i] ?? [];
+    const rows = vendor ? await catalog.materials(org,vendor.id,l.vendorSku,l.description,selected ?? null) : [];
+    const candidates = rows.filter(row=>!dismissed.includes(row.id));
+    // Dismissing an identity is never approval of the sole remaining row.
+    const unique = rows.length === 1 && candidates.length === 1 ? candidates[0] : null;
+    const m = unique && (selected || (!dismissed.length && unique.skuMatch !== "other_vendor_candidate")) ? unique : null;
     if (!m && destination === "existing") { matches.push(`${prefix}: no unique material match (original evidence only)`); continue; }
-    if (vendor && candidates.length === 0) missingMaterialLines.push(i);
+    if (vendor && rows.length === 0) missingMaterialLines.push(i);
+    if (vendor && destination === "draft" && (!m || purchaseUnitProblem(l,m)===rollConflict)) {
+      materialChoices.push({lineIndex:i,candidates:candidates.slice(0,12).map(c=>purchasingMaterialCandidate(l,c,vendor.id))});
+    }
     if (!m) blockers.push(`${prefix}: identify one existing material${candidates.length ? `: ${candidates.map(c=>c.sku ? `${c.name} (${c.sku})` : c.name).join(", ")}` : "; no unique vendor match"}.`);
     else {
       matches.push(`${prefix}: ${m.name}${m.sku ? ` (${m.sku})` : ""}; purchase unit ${m.purchaseUnit ?? "not configured"}; inventory units per purchase unit ${m.conversion ?? "1"}${s.materials[i] ? "; selected by staff" : ""}`);
       if(!reviewedMaterials.some(r=>r.id===m.id)) reviewedMaterials.push({id:m.id,purchaseUnit:m.purchaseUnit,conversion:m.conversion ?? null,minimum:m.minimum ?? null,preferredVendorId:m.preferredVendorId ?? null});
     }
     if (destination === "existing") continue; // Evidence only; never rewrite existing PO values.
-    if (!l.unit || !m?.purchaseUnit || norm(l.unit) !== norm(m.purchaseUnit)) blockers.push(`${prefix}: confirm the native purchase unit; no inferred conversion.`);
+    const unitProblem = purchaseUnitProblem(l,m);
+    if (unitProblem) blockers.push(`${prefix}: ${unitProblem}`);
     const qty = purchaseQuantity.safeParse(numeric(l.quantity)), cost = purchaseUnitCost.safeParse(numeric(l.unitCost));
     if (!qty.success || !cost.success || !l.description) blockers.push(`${prefix}: supply description, purchase quantity and unit cost.`);
     else {
@@ -246,5 +313,5 @@ export async function resolvePurchasingReview(org: string,e: Evidence,s: Selecti
       target = {kind:"draft",data:{vendorId:vendor.id,issueDate:date.data,lineItems:lines,taxTotal:tax.data,shippingTotal:freight.data,otherCharges:charges}};
     }
   }
-  return {kind, vendor, matches, missingMaterialLines, reviewedMaterials, candidateNumbers, targetPending, blockers: Array.from(new Set(blockers)), target:blockers.length ? null : target};
+  return {kind, vendor, matches, missingMaterialLines, materialChoices, dismissedMaterials:s.dismissedMaterials ?? {}, reviewedMaterials, candidateNumbers, targetPending, blockers: Array.from(new Set(blockers)), target:blockers.length ? null : target};
 }

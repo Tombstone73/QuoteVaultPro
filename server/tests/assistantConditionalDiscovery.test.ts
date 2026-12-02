@@ -37,14 +37,25 @@ const saveState = jest.fn(async (s: Scope, previousVersion: number, state: Purch
 const vendor = { id: "fixture-mill", name: "Fixture Mill" };
 const material = { id: "fixture-film", name: "Film", purchaseUnit: "roll", sku: "FILM", vendorSku: "FM-7" };
 const laminate = { ...material, id: "fixture-laminate", name: "Laminate", sku: "LAM", vendorSku: null };
-jest.unstable_mockModule("../db", () => ({ db: {}, pool: {}, hasQuoteAttachmentPagesTable: () => false, hasPageCountStatusColumn: () => false }));
+const grimco = { id: "fixture-grimco", name: "GRIMCO" };
+const roll = { purchaseUnit: "roll", type: "roll", width: "54.00", rollLengthFt: "150.00", conversion: "1", minimum: "1" };
+const grimcoRolls = [
+  { ...roll, id: "fixture-print-film", name: "Film", sku: "BL-PP541507030", vendorSku: "OTHER-17", preferredVendorId: "fixture-other-vendor", skuMatch: "internal" },
+  { ...roll, id: "fixture-clear-laminate", name: "Laminate", sku: "CLEAR-LAM", vendorSku: "IM2201-54", preferredVendorId: grimco.id, skuMatch: "vendor" },
+];
+const nativeWrite = jest.fn(() => { throw new Error("Preparation must not write PO or inventory records"); });
+jest.unstable_mockModule("../db", () => ({ db: { insert: nativeWrite, update: nativeWrite, delete: nativeWrite, transaction: nativeWrite, execute: nativeWrite }, pool: {}, hasQuoteAttachmentPagesTable: () => false, hasPageCountStatusColumn: () => false }));
 jest.unstable_mockModule("../services/assistantImageAttachments", () => ({ assistantImageDto: jest.fn(), readAssistantOriginal: original, readAssistantExtractedFile: extractedFile,
   getAssistantImageRows: async () => [{ id: attachmentId }], loadAssistantProviderAttachmentContext: async (_scope: unknown, ids: string[]) => ({ images: [],
     documents: await Promise.all(ids.map(async id => assistantFileModelContext(id, file.fileName, await extractAssistantAttachment(file.buffer, file.fileName), 16000))) }) }));
 jest.unstable_mockModule("../services/purchasing/vendorDocumentService", () => ({ applyVendorDocument, readVendorDocumentIdentity: async () => ({ status: "new" }) }));
 jest.unstable_mockModule("../services/assistant/vendorPurchasingStore", () => ({ readPurchasingState: readState, savePurchasingState: saveState,
-  purchasingCatalog: { vendors: async (org: string, name: string) => org === scope.organizationId && name === vendor.name ? [vendor] : [],
-    materials: async (org: string, vendorId: string, sku: string, _description: string, choice: string | null) => org !== scope.organizationId || vendorId !== vendor.id ? [] : choice === laminate.sku ? [laminate] : (sku === material.vendorSku || choice === material.sku) ? [material] : [], orders: async () => [] } }));
+  purchasingCatalog: { vendors: async (org: string, name: string) => org === scope.organizationId ? [vendor, grimco].filter(v => v.name === name) : [],
+    materials: async (org: string, vendorId: string, sku: string | null, _description: string | null, choice: string | null) => {
+      if (org !== scope.organizationId) return [];
+      if (vendorId === grimco.id && !choice) return grimcoRolls.filter(m => m.sku === sku || (m.preferredVendorId === vendorId && m.vendorSku === sku));
+      return vendorId !== vendor.id ? [] : choice === laminate.sku ? [laminate] : (sku === material.vendorSku || choice === material.sku) ? [material] : [];
+    }, orders: async () => [] } }));
 beforeEach(() => { jest.clearAllMocks(); states.clear(); file = txt; });
 
 const list = { toolName: "application.operations", arguments: {} };
@@ -237,6 +248,48 @@ test("a corrected GRIMCO-like order confirmation advances through chat to one dr
     { materialId: material.id, quantityOrdered: "2", unitCost: "238.00" }, { materialId: laminate.id, quantityOrdered: "3", unitCost: "163.98" },
   ] } } } });
   expect(applyVendorDocument).not.toHaveBeenCalled();
+});
+
+test("GRIMCO single-roll items with exact SKUs reach GO review only after missing tax and transcription are resolved", async () => {
+  const lines = [
+    { description: "Film", vendorSku: "BL-PP541507030", quantity: "2", unit: "item", unitCost: "238.00", lineTotal: "476.00", excerpt: "BL-PP541507030 Film 54 in x 150 ft; 1 roll per item; 2 item @ 238.00 = 476.00" },
+    { description: "Laminate", vendorSku: "IM2201-54", quantity: "3", unit: "item", unitCost: "163.98", lineTotal: "491.94", excerpt: "IM2201-54 Laminate 54 in x 150 ft; 1 roll per item; 3 item @ 163.98 = 491.94" },
+  ];
+  const source = { ...evidence, documentTitle: "Order Confirmation", vendorName: "GRIMCO", invoiceRef: "CONF-42", documentDate: "2026-11-30", lines,
+    subtotal: "967.94", freight: "0.00", tax: null, total: null, otherSourceValues: [{ description: "Total before tax", amount: "967.94" }] };
+  file = { ...txt, fileName: "grimco-confirmation.txt", buffer: Buffer.from(["GRIMCO Order Confirmation CONF-42 2026-11-30 USD", ...lines.map(l => l.excerpt),
+    "Merchandise subtotal 967.94", "Shipping 0.00", "Total before tax 967.94"].join("\n")) };
+  const turn = await conversation([staff, purchasingGrant, "assistant.purchasing.create_draft_from_vendor_document"]);
+  const state = () => states.get(key({ ...scope, conversationId }))!;
+  const operation = (args: Record<string, unknown>) => ({ toolName: prepare.toolName, arguments: { operation: purchasing, arguments: args } });
+  const first = await turn("Prepare a new draft PO to track this purchase.", [attachmentId], [operation({ mode: "extract", attachmentId, target: "draft", evidence: source })]);
+  expect(state()).toMatchObject({ source, effective: source, selections: { target: "draft", materials: {} }, review: null });
+  expect(first.turnResult.assistantMessage.content).toMatch(/how much tax/i);
+  expect(first.turnResult.assistantMessage.structuredCards).not.toContainEqual(expect.objectContaining({ kind: "action_proposal" }));
+  extractAssistantAttachment.mockClear();
+
+  const corrected = await turn("No tax was charged.", [], await fromPrompt(prompt => {
+    if (!prompt.observations.length) return call(prepare.toolName, operation({ mode: "inspect" }).arguments);
+    if (prompt.observations.length === 1) return call(prepare.toolName, operation({ mode: "correct", expectedVersion: prompt.observations[0].result.version, changes: { header: { tax: "0.00" } } }).arguments);
+    return { kind: "complete", response: "Review updated." };
+  }));
+  expect(state()).toMatchObject({ source, effective: { ...source, tax: "0.00" }, review: null });
+  expect(corrected.turnResult.assistantMessage.content).toMatch(/transcription.*match\?/i);
+  expect(corrected.turnResult.assistantMessage.structuredCards).not.toContainEqual(expect.objectContaining({ kind: "action_proposal" }));
+
+  const final = await turn("Yes, it matches.", [], [operation({ mode: "inspect" })]);
+  expect(state()).toMatchObject({ blockers: [], source, effective: { ...source, tax: "0.00" }, review: { vendorId: grimco.id,
+    reviewedMaterials: grimcoRolls.map(({ id, purchaseUnit, preferredVendorId }) => ({ id, purchaseUnit, preferredVendorId })),
+    target: { kind: "draft", data: { vendorId: grimco.id, shippingTotal: "0.00", taxTotal: "0.00", otherCharges: [], lineItems: [
+      { materialId: grimcoRolls[0]!.id, vendorSku: "BL-PP541507030", quantityOrdered: "2", unitCost: "238.00" },
+      { materialId: grimcoRolls[1]!.id, vendorSku: "IM2201-54", quantityOrdered: "3", unitCost: "163.98" },
+    ] } } } });
+  expect(final.turnResult.assistantMessage.structuredCards).toEqual([expect.objectContaining({ kind: "action_proposal", plan: expect.objectContaining({
+    action: "purchasing.create_draft_from_vendor_document", vendorId: grimco.id, proposalId: "fixture-review", proposalFingerprint: state().fingerprint,
+  }) })]);
+  expect(extractAssistantAttachment).not.toHaveBeenCalled();
+  expect(applyVendorDocument).not.toHaveBeenCalled();
+  expect(nativeWrite).not.toHaveBeenCalled();
 });
 
 test("after a PDF inspection and provider outage, retry uses the original and the stated NEW draft choice", async () => {

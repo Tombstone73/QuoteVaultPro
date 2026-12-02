@@ -6,7 +6,7 @@ import type { PurchasingState, Scope } from "./vendorPurchasingBinding";
 
 const same = (col: SQLWrapper, value: string) => sql`lower(trim(${col})) = lower(trim(${value}::text))`;
 type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
-function catalogFor(reader: Tx|typeof db):Catalog {return {
+export function catalogFor(reader: Tx|typeof db):Catalog {return {
   vendors(org, name) { return reader.select({id:v.id,name:v.name}).from(v).where(and(eq(v.organizationId,org),eq(v.isActive,true),or(same(v.name,name),eq(v.id,name)))).limit(12); },
   async materials(org,vendorId,sku,description,choice) {
     const vendor = eq(m.preferredVendorId, vendorId);
@@ -14,13 +14,19 @@ function catalogFor(reader: Tx|typeof db):Catalog {return {
     // A staff selection can identify any active tenant material by its native identity.
     // Supplier identifiers, including a staff-supplied one, only mean something for that vendor.
     const filter = selected ? or(eq(m.id,selected), same(m.sku,selected), same(m.name,selected), and(vendor,same(m.vendorSku,selected)))
-      : printedSku ? and(vendor,or(same(m.vendorSku,printedSku),and(or(isNull(m.vendorSku),same(m.vendorSku,"")),same(m.sku,printedSku))))
+      : printedSku ? or(same(m.sku,printedSku),same(m.vendorSku,printedSku))
       : printedName ? and(vendor,same(m.name,printedName)) : undefined;
     // No silent name fallback after an unknown printed SKU. Parsing hints and vendor notes
     // are prose (possibly exclusions), not alternate identifiers for a purchase.
     if (!filter || (choice !== null && !selected)) return [];
-    return reader.select({id:m.id,name:m.name,sku:m.sku,vendorSku:m.vendorSku,purchaseUnit:m.vendorCostUnit,conversion:m.inventoryUnitsPerPurchaseUnit,minimum:m.minimumPurchaseQuantity,preferredVendorId:m.preferredVendorId}).from(m)
-      .where(and(eq(m.organizationId,org),eq(m.isActive,true),filter)).orderBy(m.id).limit(12);
+    const exact = !selected && printedSku ? sql<'internal'|'vendor'|'internal_and_vendor'|'other_vendor_candidate'>`case
+      when ${same(m.sku,printedSku)} then case when ${vendor} and ${same(m.vendorSku,printedSku)} then 'internal_and_vendor' else 'internal' end
+      when ${vendor} then 'vendor' else 'other_vendor_candidate' end` : null;
+    // Sort applicable identities first so the bounded list cannot conceal a real match behind unrelated suppliers.
+    const rows = await reader.select({id:m.id,name:m.name,sku:m.sku,vendorSku:m.vendorSku,purchaseUnit:m.vendorCostUnit,conversion:m.inventoryUnitsPerPurchaseUnit,minimum:m.minimumPurchaseQuantity,preferredVendorId:m.preferredVendorId,type:m.type,width:m.width,rollLengthFt:m.rollLengthFt,...(exact && {skuMatch:exact})}).from(m)
+      .where(and(eq(m.organizationId,org),eq(m.isActive,true),filter)).orderBy(...(exact ? [sql`case when (${exact}) = 'other_vendor_candidate' then 1 else 0 end`] : []),m.id).limit(12);
+    const applicable = rows.filter(row => row.skuMatch !== 'other_vendor_candidate');
+    return applicable.length ? applicable : rows;
   },
   orders(org,vendorId,number) { return reader.select({id:po.id,version:po.version,poNumber:po.poNumber}).from(po).where(and(eq(po.organizationId,org),eq(po.vendorId,vendorId),eq(po.poNumber,number))).limit(2); },
   similarOrders(org,vendorId) { return reader.select({poNumber:po.poNumber}).from(po).where(and(eq(po.organizationId,org),eq(po.vendorId,vendorId))).orderBy(desc(po.createdAt)).limit(6); },

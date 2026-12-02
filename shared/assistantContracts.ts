@@ -1089,6 +1089,23 @@ export const assistantStructuredCardSchema = z.union([
 ]);
 export type AssistantStructuredCard = z.infer<typeof assistantStructuredCardSchema>;
 
+const purchasingChoiceIdentity = {
+  reviewId: z.string().min(1).max(128), expectedVersion: z.number().int().positive(), sourceAttachmentId: z.string().uuid(),
+};
+const purchasingLineIndex = z.number().int().min(0).max(99);
+export const purchasingMaterialChoiceSchema = z.object({ materialId: z.string().min(1).max(128), label: z.string().min(1).max(1000), dimensionConflict: z.boolean() }).strict();
+export const purchasingMaterialSelectionSchema = z.object({ ...purchasingChoiceIdentity,
+  lines: z.array(z.object({ lineIndex: purchasingLineIndex, candidates: z.array(purchasingMaterialChoiceSchema).max(12) }).strict()).max(100),
+}).strict();
+const purchasingLineIdentity = { ...purchasingChoiceIdentity, lineIndex: purchasingLineIndex };
+export const vendorPurchasingInteractionSchema = z.discriminatedUnion('action', [
+  z.object({ ...purchasingLineIdentity, action: z.literal('select'), materialId: purchasingMaterialChoiceSchema.shape.materialId }).strict(),
+  z.object({ ...purchasingLineIdentity, action: z.literal('dismiss'), materialId: purchasingMaterialChoiceSchema.shape.materialId }).strict(),
+  z.object({ ...purchasingLineIdentity, action: z.literal('search'), query: z.string().trim().min(2).max(80) }).strict(),
+]);
+export type VendorPurchasingInteraction = z.infer<typeof vendorPurchasingInteractionSchema>;
+export type PurchasingMaterialSelection = z.infer<typeof purchasingMaterialSelectionSchema>;
+
 // Stage 8.2 reporting entity selection is deliberately separate from the
 // mutation-plan framework above.  The browser receives a short-lived opaque
 // candidate identifier, never a customer primary key or a report plan.

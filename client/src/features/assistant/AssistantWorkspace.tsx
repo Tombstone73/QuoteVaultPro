@@ -23,6 +23,9 @@ import { useAssistantConversationScroll } from "./useAssistantConversationScroll
 import { AssistantConversationSidebar } from "./AssistantConversationManagement";
 import { AssistantWorkingIndicator, resolveAssistantWorkingState, TurnElapsed } from "./AssistantWorkingIndicator";
 import { AssistantComposerInputs, AssistantImagePreviews } from "./AssistantComposerInputs";
+import { AssistantMaterialChoice } from "./AssistantMaterialChoice";
+import { useVendorPurchasingInteraction } from "@/hooks/useAssistantApi";
+import { purchasingMaterialSelectionSchema, type VendorPurchasingInteraction } from "@shared/assistantContracts";
 import { assistantImageUrl, type AssistantDraftImage } from "./useAssistantDraftImages";
 import { apiFetchBlob } from "@/lib/queryClient";
 import type { AssistantResponseState } from "@shared/assistantContracts";
@@ -481,6 +484,8 @@ export function ResultCards({
   onRetry,
   onSubmitSuggestion,
   conversationId,
+  onMaterialChoice,
+  materialDisabledReason,
 }: {
   cards: AssistantStructuredCard[];
   context: AssistantContextEnvelope;
@@ -499,6 +504,8 @@ export function ResultCards({
   onRetry?: () => void;
   onSubmitSuggestion?: (prompt: string) => void;
   conversationId?: string | null;
+  onMaterialChoice?: (input: VendorPurchasingInteraction) => Promise<unknown>;
+  materialDisabledReason?: string;
 }) {
   const [diagnosticsOpen, setDiagnosticsOpen] = React.useState(false);
   const [lookupsOpen, setLookupsOpen] = React.useState(false);
@@ -585,12 +592,20 @@ export function ResultCards({
       const { rows, incomplete, unverified, question } = clarification;
       const original = rows.find(row => row.label === "Original")?.value;
       const attachmentId = text(card.details?.sourceAttachmentId);
+      const parsed = purchasingMaterialSelectionSchema.safeParse(card.details?.materialSelection);
+      const selection = !incomplete && parsed.success && parsed.data.sourceAttachmentId === attachmentId ? parsed.data : null;
+      const line = selection?.lines[0];
+      const documentLine = line && rows.find(row => row.label === `Line ${line.lineIndex + 1}`)?.value;
+      const excerpt = documentLine?.split("\nSource excerpt: ").at(-1);
       const fields = <dl className="divide-y">{rows.filter(row => !incomplete || row.label !== "Still needed").map(({ label, value }, i) => <div key={i} className="py-1">
         <dt className="break-words font-medium">{label}</dt><dd className="whitespace-pre-wrap break-words">{value}</dd>
       </div>)}</dl>;
       return <section key={index} className="space-y-2 rounded-xl border border-border/70 bg-card px-3 py-3 text-sm">
         <h3 className="font-semibold">{card.title}</h3>
-        <p>{incomplete ? "The full transcription is unavailable. Request a fresh review before verifying it." : question ?? card.summary}</p>
+        {selection && line ? <AssistantMaterialChoice key={`${selection.reviewId}:${selection.expectedVersion}:${line.lineIndex}`} line={`Document line ${line.lineIndex + 1}: ${excerpt || "Source wording unavailable. Check the original document."}`} candidates={line.candidates}
+          disabledReason={materialDisabledReason ?? (!onMaterialChoice || !conversationId ? "This review is read-only." : undefined)}
+          onChoice={action => onMaterialChoice!({ ...action, reviewId: selection.reviewId, expectedVersion: selection.expectedVersion, sourceAttachmentId: selection.sourceAttachmentId, lineIndex: line.lineIndex })} />
+          : <p>{incomplete ? "The full transcription is unavailable. Request a fresh review before verifying it." : question ?? card.summary}</p>}
         <details><summary className="cursor-pointer font-medium">Review original and all document fields</summary>
           {unverified && <p>Compare the entries below with every page, including fields marked not supplied. Checking the transcription is not GO.</p>}
           {conversationId && attachmentId && original ? <PurchasingOriginal conversationId={conversationId} attachmentId={attachmentId} fileName={original} /> : <p>Use the original attachment in this conversation for comparison.</p>}
@@ -907,6 +922,7 @@ function ConversationContent() {
     return restored;
   }, [executionPlans, persistedPlans.data]);
   const canonicalInteraction = useCanonicalProductIntentInteraction();
+  const materialInteraction = useVendorPurchasingInteraction();
   React.useEffect(() => {
     if (!activeConversationId && conversations.data?.[0]) setActiveConversationId(conversations.data[0].id);
   }, [activeConversationId, conversations.data]);
@@ -1058,7 +1074,12 @@ function ConversationContent() {
                 const reviewFirst = clarifications.length > 0;
                 const narrative = <AssistantMessageContent content={message.content} />;
                 const content = clarifications.some(view => view.incomplete || (view.purchasing && message.content === view.question)) ? null : reviewFirst && message.content ? <details className="mt-2 text-sm"><summary className="cursor-pointer font-medium">Full assistant response</summary>{narrative}</details> : narrative;
-                return <article key={message.id} className="max-w-3xl">{!reviewFirst && content}<ResultCards cards={message.structuredCards ?? []} presentation={message.presentation} responseState={message.responseState} context={context} conversationId={activeConversationId} onCancelPlan={(planId, expectedPlanVersion) => cancelPlan.mutateAsync({ planId, expectedPlanVersion })} onConfirmPlan={confirmQuoteNotePlan} onCreatePlan={createPlanFromProposal} onCanonicalInteraction={applyCanonicalInteraction} executionPlans={restoredExecutionPlans} cancellingPlanId={cancelPlan.isPending ? cancelPlan.variables.planId : undefined} confirmingPlanId={confirmPlan.isPending ? confirmPlan.variables.planId : undefined} diagnosticsEnabled={Boolean(capabilities?.diagnosticsEnabled)} correlationId={message.correlationId} onRetry={previousUserMessage ? () => void retry(previousUserMessage) : undefined} onSubmitSuggestion={(prompt) => void submitSuggestedPrompt(prompt)} />{reviewFirst && content}<time className="mt-2 block text-[11px] text-muted-foreground">{new Date(message.createdAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</time><TurnElapsed timing={turnTimings?.[`${activeConversationId}:${message.id}`]} /></article>;
+                const materialDisabledReason = index !== messages.length - 1 ? "Earlier review. Continue with the latest message."
+                  : !toolsEnabled || detail.data?.status !== "active" || message.responseState?.kind === "permission_denied" ? "This review is read-only."
+                  : activeTurn ? "Wait for the current response before choosing a material." : undefined;
+                return <article key={message.id} className="max-w-3xl">{!reviewFirst && content}<ResultCards cards={message.structuredCards ?? []} presentation={message.presentation} responseState={message.responseState} context={context} conversationId={activeConversationId}
+                  materialDisabledReason={materialDisabledReason} onMaterialChoice={activeConversationId && !materialDisabledReason ? interaction => materialInteraction.mutateAsync({ conversationId: activeConversationId, interaction }) : undefined}
+                  onCancelPlan={(planId, expectedPlanVersion) => cancelPlan.mutateAsync({ planId, expectedPlanVersion })} onConfirmPlan={confirmQuoteNotePlan} onCreatePlan={createPlanFromProposal} onCanonicalInteraction={applyCanonicalInteraction} executionPlans={restoredExecutionPlans} cancellingPlanId={cancelPlan.isPending ? cancelPlan.variables.planId : undefined} confirmingPlanId={confirmPlan.isPending ? confirmPlan.variables.planId : undefined} diagnosticsEnabled={Boolean(capabilities?.diagnosticsEnabled)} correlationId={message.correlationId} onRetry={previousUserMessage ? () => void retry(previousUserMessage) : undefined} onSubmitSuggestion={(prompt) => void submitSuggestedPrompt(prompt)} />{reviewFirst && content}<time className="mt-2 block text-[11px] text-muted-foreground">{new Date(message.createdAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</time><TurnElapsed timing={turnTimings?.[`${activeConversationId}:${message.id}`]} /></article>;
               })}
               <AssistantWorkingIndicator active={assistantWorking.active} label={assistantWorking.label} startedAt={visibleTurn?.startedAt} />
               {visibleTurnNotice ? <p role="status" className="rounded-md border border-destructive/30 bg-destructive/5 p-3 text-sm text-destructive">{visibleTurnNotice}<TurnElapsed timing={turnNotice?.timing} /></p> : null}

@@ -9,6 +9,7 @@ import {
   assistantReportResolutionSelectionRequestSchema,
   assistantUpdateConversationRequestSchema,
   assistantTurnRequestSchema,
+  vendorPurchasingInteractionSchema,
   type AssistantReportResolutionSelectionRequest,
   type AssistantReportResolutionCancelRequest,
   type AssistantReportResolutionSelectionResponse,
@@ -472,6 +473,21 @@ export function registerAssistantRoutes(
 
   /** Opaque canonical interaction IDs are resolved only against the latest
    * tenant/actor-bound session. No browser-supplied patch is accepted. */
+  app.post("/api/assistant/conversations/:conversationId/vendor-purchasing-interactions", ...guarded, async (req,res)=>{
+    try {
+      const input=vendorPurchasingInteractionSchema.parse(req.body);
+      const scope=resolveScope(req), actor=buildActor(req,scope.userId);
+      const {interactWithPurchasingReview,PurchasingInteractionUnavailable}=await import('../services/assistant/vendorPurchasingInteraction');
+      try {
+        const result=await interactWithPurchasingReview({...scope,conversationId:req.params.conversationId},actor.permissions??[],input);
+        return res.json({success:true,data:{...result,cards:withTurnBoundProposals(result.cards,result.turnId)}});
+      } catch(error) {
+        if(error instanceof PurchasingInteractionUnavailable) return res.status(409).json({error:{code:'purchasing_review_stale',message:error.message,retryable:false}});
+        throw error;
+      }
+    } catch(error) { return sendError(res,error); }
+  });
+
   app.post("/api/assistant/conversations/:conversationId/product-intent-interactions", ...guarded, async (req, res) => {
     try {
       const scope = resolveScope(req); const input = canonicalInteractionRequestSchema.parse(withoutUntrustedIdentity(req.body ?? {}));

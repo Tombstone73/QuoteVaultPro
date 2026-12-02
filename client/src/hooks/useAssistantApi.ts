@@ -3,7 +3,7 @@ import { isPurchasingCommand } from "@shared/purchasingAssistantCommands";
 import { apiRequest, ApiRequestError } from "@/lib/queryClient";
 import { invalidateFulfillment } from "./useFulfillment";
 import { ASSISTANT_MESSAGE_MAX_CONTENT_CHARS, ASSISTANT_MESSAGE_TOO_LONG_MESSAGE } from "@shared/assistantContracts";
-import type { AssistantExecutionPlan } from "@shared/assistantContracts";
+import type { AssistantExecutionPlan, VendorPurchasingInteraction } from "@shared/assistantContracts";
 import type {
   AssistantCapabilities,
   AssistantContextEnvelope,
@@ -314,6 +314,18 @@ export function useCanonicalProductIntentInteraction() {
       return unwrap<{ card?: unknown; cards?: unknown[]; turnId?: string; navigation?: { href: string; abandon: boolean; cloneProductId?: string } }>(await response.json());
     },
     onSuccess: () => { queryClient.invalidateQueries({ queryKey: conversationsKey }); },
+  });
+}
+
+/** Refresh the same persisted review after a choice, including version conflicts. */
+export function useVendorPurchasingInteraction() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    retry: false,
+    mutationFn: async ({ conversationId, interaction }: { conversationId: string; interaction: VendorPurchasingInteraction }) => {
+      await apiRequest("POST", `/api/assistant/conversations/${encodeURIComponent(conversationId)}/vendor-purchasing-interactions`, interaction);
+    },
+    onSettled: (_data, _error, { conversationId }) => queryClient.invalidateQueries({ queryKey: [...conversationsKey, conversationId], exact: true }),
   });
 }
 

@@ -16,13 +16,13 @@ function capture(rows: unknown[] = []) {
 
 beforeEach(() => jest.clearAllMocks());
 
-test("automatic SKU matching is tenant-, active- and vendor-scoped and never falls through to a name", async () => {
+test("automatic SKU lookup checks both exact fields in active tenant rows without name fallback", async () => {
   const candidates = [{id:"one"}, {id:"two"}];
   const query = capture(candidates);
   expect(await purchasingCatalog.materials("tenant","vendor","  Code-2 ","Film",null)).toEqual(candidates);
   const {sql, params} = query();
-  expect(params).toEqual(["tenant",true,"vendor","Code-2","","Code-2"]);
-  expect(sql).toMatch(/organization_id.* and .*is_active.* and .*preferred_vendor_id.* and .*vendor_sku.* or .*vendor_sku" is null.* and .*"sku"/);
+  expect(params).toEqual(["tenant",true,"Code-2","Code-2"]);
+  expect(sql).toMatch(/organization_id.* and .*is_active.* and .*lower\(trim\("materials"\."sku"\)\).* or .*lower\(trim\("materials"\."vendor_sku"\)\)/);
   expect(sql).not.toMatch(/"name"|ilike|ai_parsing_description/i);
   expect(db.select).toHaveBeenCalledWith(expect.objectContaining({purchaseUnit:materials.vendorCostUnit,conversion:materials.inventoryUnitsPerPurchaseUnit,minimum:materials.minimumPurchaseQuantity}));
 });

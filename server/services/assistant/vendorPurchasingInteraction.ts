@@ -1,0 +1,56 @@
+import { and, desc, eq, isNull, notInArray, or, sql } from 'drizzle-orm';
+import { aiConversations, aiMessageAttachments, aiMessages, aiOperatorTasks, materials } from '@shared/schema';
+import { assistantStructuredCardSchema, purchasingMaterialSelectionSchema, type VendorPurchasingInteraction } from '@shared/assistantContracts';
+import { db } from '../../db';
+import { runPurchasingReview, type PurchasingState, type Scope } from './vendorPurchasingBinding';
+import { catalogFor } from './vendorPurchasingStore';
+import { purchasingMaterialCandidate } from './vendorPurchasingPreparation';
+
+export class PurchasingInteractionUnavailable extends Error {}
+const stale = () => new PurchasingInteractionUnavailable('This material choice is no longer available. Refresh the conversation.');
+
+/** Refresh the same persisted answer, not a fabricated user turn. State and card advance together. */
+export async function interactWithPurchasingReview(scope:Scope,permissions:readonly string[],input:VendorPurchasingInteraction) {
+  if (!['assistant.internal_staff','assistant.purchasing.attach_vendor_document','assistant.purchasing.create_draft_from_vendor_document'].every(p=>permissions.includes(p))) throw stale();
+  return db.transaction(async tx=>{
+    const {organizationId:org,userId,conversationId}=scope;
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${'vendor_purchasing:'+conversationId}))`);
+    const [conversation]=await tx.select({id:aiConversations.id}).from(aiConversations).where(and(eq(aiConversations.id,conversationId),eq(aiConversations.orgId,org),eq(aiConversations.userId,userId),eq(aiConversations.status,'active'))).for('update');
+    if (!conversation) throw stale();
+    const taskScope=and(eq(aiOperatorTasks.orgId,org),eq(aiOperatorTasks.userId,userId),eq(aiOperatorTasks.conversationId,conversationId));
+    const [task]=await tx.select().from(aiOperatorTasks).where(and(taskScope,eq(aiOperatorTasks.domain,'vendor_purchasing'))).orderBy(desc(aiOperatorTasks.updatedAt)).limit(1).for('update');
+    const state=task?.semanticChanges.vendorPurchasing as PurchasingState|undefined;
+    if (!task || task.id!==input.reviewId || task.status!=='awaiting_input' || !state || state.review || state.version!==input.expectedVersion || state.original.attachmentId!==input.sourceAttachmentId) throw stale();
+    const [upload]=await tx.select({id:aiMessageAttachments.id}).from(aiMessageAttachments).where(and(eq(aiMessageAttachments.id,input.sourceAttachmentId),eq(aiMessageAttachments.fileRecordId,state.original.fileRecordId),eq(aiMessageAttachments.orgId,org),eq(aiMessageAttachments.uploadedByUserId,userId),eq(aiMessageAttachments.conversationId,conversationId),isNull(aiMessageAttachments.removedAt))).for('share');
+    if (!upload) throw stale();
+    const [message]=await tx.select().from(aiMessages).where(and(eq(aiMessages.orgId,org),eq(aiMessages.conversationId,conversationId))).orderBy(desc(aiMessages.sequence)).limit(1).for('update');
+    if (!message?.turnId || message.role!=='assistant') throw stale();
+    const index=message.structuredCards.findIndex(card=>{
+      if (card.kind!=='missing_information' || card.details?.reviewKind!=='vendor_purchasing') return false;
+      const parsed=purchasingMaterialSelectionSchema.safeParse(card.details.materialSelection);
+      return parsed.success && parsed.data.reviewId===task.id && parsed.data.expectedVersion===input.expectedVersion && parsed.data.sourceAttachmentId===upload.id && parsed.data.lines.some(l=>l.lineIndex===input.lineIndex && (input.action==='search' || l.candidates.some(c=>c.materialId===input.materialId)));
+    });
+    if (index<0) throw stale();
+    const result=await runPurchasingReview({attachmentIds:[upload.id]}, {
+      catalog:catalogFor(tx),readState:async()=>({id:task.id,state}),saveState:async(_scope,previous,next)=>{
+        if (previous!==input.expectedVersion || next.version!==previous+1) throw stale();
+        await tx.update(aiOperatorTasks).set({semanticChanges:{...task.semanticChanges,vendorPurchasing:next},status:next.review?'awaiting_confirmation':'awaiting_input',updatedAt:new Date()}).where(and(taskScope,eq(aiOperatorTasks.id,task.id)));
+        return task.id;
+      },
+    }, {mode:'inspect'}, {scope,conversationId,permissions,goal:''}, {input,choices:async(vendorId,line,dismissed)=>{
+      const literal = (column:typeof materials.name|typeof materials.sku|typeof materials.vendorSku,term:string)=>sql`strpos(lower(${column}),lower(${term}::text)) > 0`;
+      const filter=input.action==='search' ? or(literal(materials.name,input.query),literal(materials.sku,input.query),and(eq(materials.preferredVendorId,vendorId),literal(materials.vendorSku,input.query))) : eq(materials.id,input.materialId);
+      const rows=await tx.select({id:materials.id,name:materials.name,sku:materials.sku,vendorSku:materials.vendorSku,preferredVendorId:materials.preferredVendorId,purchaseUnit:materials.vendorCostUnit,conversion:materials.inventoryUnitsPerPurchaseUnit,minimum:materials.minimumPurchaseQuantity,type:materials.type,width:materials.width,rollLengthFt:materials.rollLengthFt}).from(materials).where(and(eq(materials.organizationId,org),eq(materials.isActive,true),dismissed.length?notInArray(materials.id,dismissed):undefined,filter)).orderBy(materials.name,materials.id).limit(12).for('share');
+      return rows.map(row=>purchasingMaterialCandidate(line,row,vendorId));
+    }});
+    const card=result.presentation?.cards[0];
+    if (result.status!=='succeeded' || !card || (card.kind!=='action_proposal' && card.kind!=='missing_information')) throw stale();
+    const cards=[...message.structuredCards]; cards[index]=assistantStructuredCardSchema.parse(card);
+    const content=card.summary;
+    await tx.update(aiMessages).set({structuredCards:cards,content}).where(eq(aiMessages.id,message.id));
+    await tx.update(aiConversations).set({lastMessagePreview:content.slice(0,240),updatedAt:new Date(),lastActivityAt:new Date()}).where(eq(aiConversations.id,conversationId));
+    // A following chat reply must answer the new question, not the pre-click material prompt.
+    await tx.update(aiOperatorTasks).set({missingInformation:result.pendingQuestion?[result.pendingQuestion.subject]:[],workingSummary:content.slice(0,2000),updatedAt:new Date()}).where(and(taskScope,eq(aiOperatorTasks.status,'active'),sql`${aiOperatorTasks.semanticChanges}->>'activeDocumentSource' = ${upload.id}`));
+    return {turnId:message.turnId,cards,content};
+  });
+}
