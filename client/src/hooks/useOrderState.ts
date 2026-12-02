@@ -6,7 +6,7 @@
 
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { useToast } from '@/hooks/use-toast';
-import { orderDetailQueryKey, orderTimelineQueryKey } from './useOrders';
+import { openOrderCountQueryKey, orderDetailQueryKey, orderTimelineQueryKey } from './useOrders';
 
 export type OrderState = 'open' | 'production_complete' | 'closed' | 'canceled';
 
@@ -105,6 +105,7 @@ export function useTransitionOrderState(orderId: string) {
       queryClient.invalidateQueries({ queryKey: ['/api', 'orders', orderId] });
       queryClient.invalidateQueries({ queryKey: ['/api', 'orders'] });
       queryClient.invalidateQueries({ queryKey: ['/api', 'timeline'] });
+      queryClient.invalidateQueries({ queryKey: openOrderCountQueryKey() });
 
       // Show success toast
       toast({
@@ -143,6 +144,7 @@ export function useCloseOrder(orderId: string) {
       queryClient.invalidateQueries({ queryKey: ['/api', 'orders', orderId] });
       queryClient.invalidateQueries({ queryKey: ['/api', 'orders'] });
       queryClient.invalidateQueries({ queryKey: ['/api', 'timeline'] });
+      queryClient.invalidateQueries({ queryKey: openOrderCountQueryKey() });
       toast({ title: 'Order Closed', description: data.message || 'Order has been closed.' });
     },
     onError: (error: Error) => {
@@ -172,6 +174,7 @@ export function useCompleteOrder(orderId: string) {
       queryClient.invalidateQueries({ queryKey: orderDetailQueryKey(orderId) });
       queryClient.invalidateQueries({ queryKey: orderTimelineQueryKey(orderId) });
       queryClient.invalidateQueries({ queryKey: ['orders', 'list'] });
+      queryClient.invalidateQueries({ queryKey: openOrderCountQueryKey() });
       queryClient.invalidateQueries({ queryKey: ['invoices'] });
       toast({ title: 'Order Completed', description: data.message || 'Order is operationally complete.' });
     },
@@ -209,6 +212,7 @@ export function useReopenOrder(orderId: string) {
       queryClient.invalidateQueries({ queryKey: ['/api', 'orders', orderId] });
       queryClient.invalidateQueries({ queryKey: ['/api', 'orders'] });
       queryClient.invalidateQueries({ queryKey: ['/api', 'timeline'] });
+      queryClient.invalidateQueries({ queryKey: openOrderCountQueryKey() });
 
       // Show success toast
       toast({

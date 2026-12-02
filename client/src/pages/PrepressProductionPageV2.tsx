@@ -780,7 +780,6 @@ export default function PrepressProductionPageV2() {
   const refreshPrepressNavigationCount = React.useCallback(async () => {
     const queryKey = ["/api/operational-summary"] as const;
     await queryClient.invalidateQueries({ queryKey });
-    await queryClient.refetchQueries({ queryKey, type: "active" });
   }, [queryClient]);
 
   const refreshLineItemQueries = React.useCallback(async (lineItemId: string | null) => {

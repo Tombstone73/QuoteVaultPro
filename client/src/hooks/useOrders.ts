@@ -62,6 +62,15 @@ export const orderWorkflowQueryKey = () =>
 export const orderCancellationEligibilityQueryKey = (orderId: string) =>
   ["orders", "cancellation-eligibility", orderId] as const;
 
+export const openOrderCountQueryKey = (organizationId?: string | null) =>
+  organizationId ? ["/api/orders/open-count", organizationId] as const : ["/api/orders/open-count"] as const;
+
+const NON_WORKFLOW_ORDER_HEADER_FIELDS = new Set(['notesInternal', 'poNumber']);
+
+export function isNonWorkflowOrderHeaderPatch(patch: Record<string, unknown>): boolean {
+  return Object.keys(patch).every((field) => NON_WORKFLOW_ORDER_HEADER_FIELDS.has(field));
+}
+
 export function invalidateOrderOperationalQueries(queryClient: QueryClient, orderId?: string) {
   if (orderId) {
     // List Close Job actions subscribe to this canonical preview separately
@@ -691,6 +700,7 @@ export function useCreateOrder() {
     onSuccess: () => {
       // Invalidate all orders list queries (all filter combinations)
       queryClient.invalidateQueries({ queryKey: ["orders", "list"] });
+      queryClient.invalidateQueries({ queryKey: openOrderCountQueryKey() });
       queryClient.invalidateQueries({ queryKey: ["/api/operational-summary"] });
       toast({
         title: "Success",
@@ -725,10 +735,20 @@ export function useUpdateOrder(id: string, options: { suppressSuccessToast?: boo
       }
       return response.json();
     },
-    onSuccess: (updatedOrder) => {
-      invalidateOrderOperationalQueries(queryClient, id);
+    onSuccess: (updatedOrder, submittedPatch) => {
+      const nonWorkflowPatch = isNonWorkflowOrderHeaderPatch(submittedPatch);
+      if (nonWorkflowPatch) {
+        queryClient.invalidateQueries({ queryKey: ["orders", "list"] });
+        queryClient.invalidateQueries({ queryKey: orderDetailQueryKey(id) });
+        queryClient.invalidateQueries({ queryKey: orderTimelineQueryKey(id) });
+        queryClient.invalidateQueries({ queryKey: ["/api/orders", id] });
+      } else {
+        invalidateOrderOperationalQueries(queryClient, id);
+      }
       // An owner change can retarget the untouched Order-backed Invoice too.
-      queryClient.invalidateQueries({ queryKey: ["invoices"] });
+      if (!nonWorkflowPatch || 'poNumber' in submittedPatch) {
+        queryClient.invalidateQueries({ queryKey: ["invoices"] });
+      }
       
       // Optimistically update the detail cache
       queryClient.setQueryData(orderDetailQueryKey(id), (old: any) => {
@@ -779,6 +799,7 @@ export function useCancelOrder(orderId: string) {
       queryClient.invalidateQueries({ queryKey: orderTimelineQueryKey(orderId) });
       queryClient.invalidateQueries({ queryKey: ["orders", "list"] });
       queryClient.invalidateQueries({ queryKey: ["orders", "internalNotes", orderId] });
+      queryClient.invalidateQueries({ queryKey: openOrderCountQueryKey() });
       queryClient.invalidateQueries({ queryKey: ["/api/operational-summary"] });
       queryClient.invalidateQueries({ queryKey: ["invoices"] });
       queryClient.invalidateQueries({ queryKey: ["shipments", orderId] });
@@ -852,6 +873,7 @@ export function useDeleteOrder() {
     onSuccess: () => {
       // Invalidate all list queries
       queryClient.invalidateQueries({ queryKey: ["orders", "list"] });
+      queryClient.invalidateQueries({ queryKey: openOrderCountQueryKey() });
       
       toast({
         title: "Success",
@@ -908,6 +930,7 @@ export function useConvertQuoteToOrder(quoteId?: string | null) {
       
       // Invalidate order queries
       queryClient.invalidateQueries({ queryKey: ["orders", "list"] });
+      queryClient.invalidateQueries({ queryKey: openOrderCountQueryKey() });
       if (orderId) {
         queryClient.invalidateQueries({ queryKey: ["/api/orders", orderId] });
         queryClient.invalidateQueries({ queryKey: ["orders", "timeline", orderId] });
@@ -1488,6 +1511,7 @@ export function useTransitionOrderStatus(orderId: string) {
       // Invalidate detail and timeline for full refresh
       queryClient.invalidateQueries({ queryKey: orderDetailQueryKey(orderId) });
       queryClient.invalidateQueries({ queryKey: orderTimelineQueryKey(orderId) });
+      queryClient.invalidateQueries({ queryKey: openOrderCountQueryKey() });
       queryClient.invalidateQueries({ queryKey: ["/api/operational-summary"] });
       
       // Invalidate all queue domains — order status transitions (cancel, hold, etc.)

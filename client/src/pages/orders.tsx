@@ -12,7 +12,8 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Plus, Search, Calendar, DollarSign, Package, Check, X, Eye, ChevronUp, ChevronDown, Copy, Edit, Printer, Loader2, Download, RotateCcw, Ban } from "lucide-react";
 import { useAuth } from "@/hooks/useAuth";
-import { useOrders, type OrderRow, type OrdersFilterParams, type OrdersListResponse, orderDetailQueryKey, orderTimelineQueryKey } from "@/hooks/useOrders";
+import { useActiveOrganizationRole } from "@/hooks/useActiveOrganizationRole";
+import { useOrders, type OrderRow, type OrdersFilterParams, type OrdersListResponse, openOrderCountQueryKey, orderDetailQueryKey, orderTimelineQueryKey } from "@/hooks/useOrders";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiFetch } from "@/lib/queryClient";
 import { OrderPriorityBadge } from "@/components/order-status-badge";
@@ -207,6 +208,7 @@ const ORDER_COLUMNS: ColumnDefinition[] = [
 
 export default function Orders() {
   const { user } = useAuth();
+  const { activeOrgId } = useActiveOrganizationRole({ enabled: Boolean(user) });
   const { toast } = useToast();
   const navigate = useNavigate();
   const location = useLocation();
@@ -240,14 +242,14 @@ export default function Orders() {
   const [productionFilter, setProductionFilter] = useState<ProductionFilterValue>("all");
   const [proofFilter, setProofFilter] = useState<ProofFilterValue>("all");
   const canonicalOpenCountQuery = useQuery({
-    queryKey: ["/api/operational-summary"],
+    queryKey: openOrderCountQueryKey(activeOrgId),
     queryFn: async () => {
-      const response = await apiFetch("/api/operational-summary", { credentials: "include" });
+      const response = await apiFetch("/api/orders/open-count", { credentials: "include" });
       if (!response.ok) return null;
-      const payload = await response.json();
-      return payload.data as { orders?: number } | undefined;
+      return response.json() as Promise<{ count: number }>;
     },
     staleTime: 60_000,
+    enabled: Boolean(activeOrgId),
     refetchOnWindowFocus: false,
   });
   
@@ -450,7 +452,7 @@ export default function Orders() {
     ? (ordersData.items as OrderRow[])
     : ((ordersData as OrderRow[] | undefined) ?? []);
   const totalCount = isPaginated ? ordersData.totalCount : orders.length;
-  const canonicalOpenCount = canonicalOpenCountQuery.data?.orders ?? totalCount;
+  const canonicalOpenCount = canonicalOpenCountQuery.data?.count ?? totalCount;
   const totalPages = isPaginated ? ordersData.totalPages : 1;
   const hasNext = isPaginated ? ordersData.hasNext : false;
   const hasPrev = isPaginated ? ordersData.hasPrev : false;
@@ -678,6 +680,7 @@ export default function Orders() {
       queryClient.invalidateQueries({ queryKey: ["orders", "list"] });
       queryClient.invalidateQueries({ queryKey: orderDetailQueryKey(variables.orderId) });
       queryClient.invalidateQueries({ queryKey: orderTimelineQueryKey(variables.orderId) });
+      queryClient.invalidateQueries({ queryKey: openOrderCountQueryKey() });
       setPendingStateAction(null);
       setStateActionNote("");
       toast({ title: "Order updated", description: `Order ${variables.action === "complete" ? "completed" : variables.action === "close" ? "closed" : variables.action === "reopen" ? "reopened" : "cancelled"}.` });

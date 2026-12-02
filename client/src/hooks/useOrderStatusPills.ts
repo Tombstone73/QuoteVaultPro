@@ -8,7 +8,7 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { useToast } from '@/hooks/use-toast';
 import type { OrderState } from './useOrderState';
 import type { OrderStatusPillLifecycleMapping } from '@shared/schema';
-import { orderDetailQueryKey, orderTimelineQueryKey, type OrderRow, type OrdersListResponse, type OrdersQueryParams } from './useOrders';
+import { openOrderCountQueryKey, orderDetailQueryKey, orderTimelineQueryKey, type OrderRow, type OrdersListResponse, type OrdersQueryParams } from './useOrders';
 import { buildOrderStatusPillsUrl } from '@/lib/orderStatusPills';
 import { orderWorkQueueState } from '@shared/openOrderBadgePolicy';
 
@@ -90,6 +90,9 @@ export function applyOrderStatusPillMutationSuccess(args: {
     statusPillAssignedByUserId: updatedOrder.statusPillAssignedByUserId ?? null,
     updatedAt: updatedOrder.updatedAt ?? null,
   };
+  // The mutation compared persisted before/after membership under the order lock.
+  // Older servers lack this field, so refresh conservatively during rollout.
+  const openCountCouldChange = data?.openCountChanged !== false;
 
   // A read started before this confirmed write must not restore old membership.
   void queryClient.cancelQueries({ queryKey: ['orders', 'list'] }, { revert: false });
@@ -105,6 +108,7 @@ export function applyOrderStatusPillMutationSuccess(args: {
   // Only confirmed persistence changes membership. Refetch fills page gaps and
   // refreshes other tabs/counts without resetting their filters or navigation.
   queryClient.invalidateQueries({ queryKey: ['orders', 'list'] });
+  if (openCountCouldChange) queryClient.invalidateQueries({ queryKey: openOrderCountQueryKey() });
   queryClient.invalidateQueries({ queryKey: ['/api/operational-summary'] });
   queryClient.invalidateQueries({ queryKey: orderDetailQueryKey(orderId) });
   queryClient.invalidateQueries({ queryKey: orderTimelineQueryKey(orderId) });
