@@ -4,6 +4,29 @@ import { AiProviderResponseError } from "../services/ai/providers/AiProviderAdap
 process.env.DATABASE_URL ??= "postgresql://readonly:readonly@127.0.0.1:1/quotevault_test";
 
 describe("ConfiguredAssistantOperatorDecisionProvider", () => {
+  test.each([
+    ["network_failure", null, "unknown"], ["internal_error", null, "unknown"], ["malformed_response_json", null, "parse_failed"],
+    ["http_failure", 503, "received"], ["authentication_failure", 401, "received"], ["rate_limit", 429, "received"],
+    ["empty_response", null, "empty"], ["truncated_output", null, "received"], ["malformed_response", null, "parse_failed"],
+  ] as const)("reports the adapter's %s without exposing its message", async (kind, status, responseState) => {
+    const { ConfiguredAssistantOperatorDecisionProvider } = await import("../services/assistant/operatorDecisionProvider");
+    const provider = new ConfiguredAssistantOperatorDecisionProvider("org", { generateJson: async () => { throw new AiProviderResponseError({ kind, status, message: "private error content" }); } } as any,
+      { resolveProvider: async () => ({ enabled: true, provider: "openai_compatible", endpoint: "https://provider.test", apiKey: "fixture", model: "test" }) } as any);
+    const onTerminalFailure = jest.fn();
+    const result = await provider.decide({ goal: "test", taskId: "task", step: 1, remainingSteps: 2, toolCatalog: [], observations: [], safeWorkingSummary: null, onTerminalFailure });
+    expect(onTerminalFailure.mock.calls).toEqual([[{ kind, responseState }]]);
+    expect(JSON.stringify(result)).not.toContain("private error content");
+  });
+
+  test("resolver exception is classified before any request is made", async () => {
+    const { ConfiguredAssistantOperatorDecisionProvider } = await import("../services/assistant/operatorDecisionProvider");
+    const generateJson = jest.fn();
+    const provider = new ConfiguredAssistantOperatorDecisionProvider("org", { generateJson } as any, { resolveProvider: async () => { throw Error("private config detail"); } });
+    const onTerminalFailure = jest.fn();
+    await expect(provider.decide({ goal: "test", taskId: "task", step: 1, remainingSteps: 2, toolCatalog: [], observations: [], safeWorkingSummary: null, onTerminalFailure })).rejects.toThrow("AI Operator configuration is unavailable.");
+    expect(onTerminalFailure.mock.calls).toEqual([[{ kind: "provider_config_resolution_failed", responseState: "not_received" }]]);
+    expect(generateJson).not.toHaveBeenCalled();
+  });
   test("accepts an ordinary provider answer without interpreting malformed control JSON as prose", async () => {
     const { ConfiguredAssistantOperatorDecisionProvider } = await import("../services/assistant/operatorDecisionProvider");
     const generateJson = jest.fn().mockResolvedValueOnce({ rawText: "The five Quotes total $125.00." })
@@ -217,7 +240,7 @@ describe("ConfiguredAssistantOperatorDecisionProvider", () => {
   ])("rebuilds a rejected continuation from authorized evidence: %s", async (goal, toolName) => {
     const { ConfiguredAssistantOperatorDecisionProvider } = await import("../services/assistant/operatorDecisionProvider");
     const call = { toolName, arguments: {} };
-    const generate = jest.fn<(request: { user: string; responseContinuation: unknown[] }) => Promise<unknown>>()
+    const generate = jest.fn<(request: { user: string; responseContinuation: unknown[]; repairAttempt: boolean }) => Promise<unknown>>()
       .mockResolvedValueOnce({ rawText: JSON.stringify({ kind: "call_tools", calls: [call] }), requestMetadata: {}, operatorContinuation: { items: [{ type: "function_call", call_id: "c", name: toolName, arguments: "{}" }], functionCalls: [{ callId: "c", toolName }] } })
       .mockRejectedValueOnce(new AiProviderResponseError({ kind: "http_failure", status: 413, message: "fixture" }))
       .mockResolvedValueOnce({ rawText: '{"kind":"complete","response":"Only the returned page was available."}', requestMetadata: {} });
@@ -227,6 +250,7 @@ describe("ConfiguredAssistantOperatorDecisionProvider", () => {
     const data = { rows: ["fixture_record_1"], hasMore: true };
     const result = await provider.decide({ ...base, step: 2, observations: [{ step: 1, toolName, status: "succeeded", result: { status: "succeeded", data } as any }] });
     expect(result).toMatchObject({ kind: "complete" }); expect(generate).toHaveBeenCalledTimes(3);
+    expect(generate.mock.calls.map(([request]) => request.repairAttempt)).toEqual([false, false, true]);
     const [first, recovered] = generate.mock.calls.slice(1).map(([request]) => request);
     expect(first.user).not.toContain("fixture_record_1");
     expect(JSON.stringify(first.responseContinuation)).toContain("fixture_record_1");
@@ -248,6 +272,7 @@ describe("ConfiguredAssistantOperatorDecisionProvider", () => {
       .resolves.toEqual({ kind: "complete", response: "Banner results are ready." });
     expect(generateOperatorDecision).toHaveBeenCalledTimes(2);
     expect(generateOperatorDecision.mock.calls.map((call) => call[0].operatorRequestSequence)).toEqual([1, 2]);
+    expect(generateOperatorDecision.mock.calls.map((call) => call[0].repairAttempt)).toEqual([false, true]);
   });
 
   test("an oversized observation is explicitly omitted, not silently presented as a complete result", async () => {

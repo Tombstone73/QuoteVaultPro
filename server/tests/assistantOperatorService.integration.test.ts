@@ -136,20 +136,27 @@ describe("AssistantService Operator Runtime integration", () => {
     const diagnostics = await import("../services/aiDiagnosticsService");
     const { sanitizeAiDiagnosticEnvelope } = await import("@shared/aiDiagnostics");
     const persistence = jest.spyOn(diagnostics, "persistAiDiagnostic").mockImplementation(async envelope => sanitizeAiDiagnosticEnvelope(envelope));
+    const info = jest.spyOn(console, "info").mockImplementation(() => {});
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
     try {
       const repo = repository();
-      const provider = { decide: async ({ step }: { step: number }) => step === 1
-        ? { kind: "call_tools", calls: [{ toolName: "search.global", arguments: {} }] }
-        : { kind: "fail", response: "Unavailable." } };
-      const execute = jest.fn(async () => ({ toolName: "search.global", status: "succeeded", result: { status: "succeeded", data: { response: "Synthetic search result", results: [] } } }));
-      const service = new AssistantService(repo as any, { getCapabilities: jest.fn(async () => ({ enabled: true, toolsEnabled: true, providerConfigured: true })) }, undefined, undefined, undefined, undefined, undefined, () => provider, taskStore(), undefined, () => ({ catalog: () => [], execute }) as any, operatorProviderResolver as any);
+      const sentinel = "private_provider_tool_name_sentinel";
+      const provider = { decide: async ({ step, onTerminalFailure }: Parameters<import("../services/assistant/operatorRuntime").AssistantOperatorDecisionProvider["decide"]>[0]) => {
+        if (step === 1) return { kind: "call_tools", calls: [{ toolName: "search.global", arguments: {} }, { toolName: sentinel, arguments: {} }] };
+        onTerminalFailure?.({ kind: "rate_limit", responseState: "received" });
+        return { kind: "fail", response: "Unavailable." };
+      } };
+      const execute = jest.fn(async ({ toolName }: { toolName: string }) => toolName === sentinel ? { toolName, status: "rejected" } : { toolName, status: "succeeded", result: { status: "succeeded", data: { response: "Synthetic search result", results: [] } } });
+      const service = new AssistantService(repo as any, { getCapabilities: jest.fn(async () => ({ enabled: true, toolsEnabled: true, providerConfigured: true })) }, undefined, undefined, undefined, undefined, undefined, () => provider, taskStore(), undefined, () => ({ catalog: () => [{ name: "search.global", description: "Search" }], execute }) as any, operatorProviderResolver as any);
       await service.createTurn(scope, "conversation_1", actor, { message: "Show active production jobs for Brainstorm Print.", context, attachmentIds: [] });
-      expect(persistence).toHaveBeenCalledWith(expect.objectContaining({ errorCode: "operator_fail_decision", providerResponseState: "received", validationSchema: null,
-        operatorRuntime: expect.objectContaining({ decisionType: "fail", toolName: null, handlerEntered: false, observationReturned: false, continuationStarted: true, toolObservations: [expect.objectContaining({ toolName: "search.global", status: "succeeded" })] }),
+      expect(persistence).toHaveBeenCalledWith(expect.objectContaining({ errorCode: "rate_limit", providerResponseState: "received", validationSchema: null,
+        operatorRuntime: expect.objectContaining({ decisionType: "fail", toolName: null, handlerEntered: false, observationReturned: false, continuationStarted: true, toolObservations: [expect.objectContaining({ toolName: "search.global", status: "succeeded" }), expect.objectContaining({ toolName: "unknown_tool", status: "rejected" })], firstFailedTool: expect.objectContaining({ toolName: "unknown_tool" }) }),
       }));
       expect(repo.createFoundationTurn).toHaveBeenCalledWith(expect.objectContaining({ status: "failed", response: expect.stringMatching(/Synthetic search result.*could not finish/i) }));
-      expect(execute).toHaveBeenCalledTimes(1);
+      expect(execute).toHaveBeenCalledTimes(2);
+      expect(JSON.stringify([persistence.mock.calls, info.mock.calls, warn.mock.calls])).not.toContain(sentinel);
     } finally {
+      info.mockRestore(); warn.mockRestore();
       persistence.mockRestore();
       jest.dontMock("../services/assistantAttachmentExtraction");
       jest.dontMock("../services/assistant/fulfillmentOperationsService");

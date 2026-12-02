@@ -76,6 +76,7 @@ export class AiProviderUnavailableError extends Error {
 }
 
 export class AiProviderTimeoutError extends Error {
+  responseMetadata?: Record<string, unknown>;
   timeoutMs: number;
   elapsedMs: number;
   provider: string | null;
@@ -100,6 +101,9 @@ export class AiProviderTimeoutError extends Error {
 }
 
 export type AiProviderFailureKind =
+  | "network_failure"
+  | "malformed_response_json"
+  | "internal_error"
   | "http_failure"
   | "authentication_failure"
   | "rate_limit"

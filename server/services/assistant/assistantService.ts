@@ -55,7 +55,7 @@ import {
 import { quoteDraftIntakeService } from "./quoteDraftIntakeService";
 import { createQuoteApplicationTools, createQuoteEditorApplicationTools } from "./quoteApplicationTools";
 import { describeCurrentReadiness } from "./currentOrderReadinessTool";
-import { recordOperatorCompletion } from "./operatorTurnMetrics";
+import { getOperatorTransportAttempts, recordOperatorCompletion } from "./operatorTurnMetrics";
 import { createPhysicalReadinessTool } from "./physicalReadinessTool";
 import { createProductionCompletionTool } from "./productionCompletionTool";
 import { orderIntakeService } from "./orderIntakeService";
@@ -618,15 +618,6 @@ function mergeTrustedOperatorObservations(
   };
 }
 
-function operatorFailureKind(response: string): string {
-  if (/provider did not return (?:a )?usable (?:investigation result|response)/i.test(response)) return "provider_result_unusable";
-  if (/provider returned an unusable (?:investigation result|response)/i.test(response)) return "provider_operator_result_invalid";
-  if (/provider (?:did not finish.*timed out|timed out)/i.test(response)) return "provider_timeout";
-  if (/could not complete.*(?:Operator could not complete its investigation|assistant could not finish its next step)/i.test(response)) return "operator_decision_unavailable";
-  if (/within the configured safety limit/i.test(response)) return "operator_step_limit";
-  return "operator_failed";
-}
-
 export class AssistantService {
   constructor(
     private readonly repo: AssistantRepository,
@@ -1008,7 +999,6 @@ export class AssistantService {
       });
     }
     const audits: AssistantToolExecutionAudit[] = [];
-    const providerConfig = await this.operatorProviderResolver.resolveProvider({ orgId: scope.organizationId, feature: "assistant" });
     // Public queries pass the server egress boundary even for native-search providers.
     const fallbackWebTools = availablePublicWebResearchTools();
     const mayBeginProductDraft = !staffRoleDiscussion && !materialCreationRequest && hasPermission(actor, "assistant.products.create_inactive_draft");
@@ -1477,16 +1467,19 @@ export class AssistantService {
     };
     const hasFailedTool = run.observations.some((observation) => observation.status === "rejected" || observation.status === "failed" || observation.status === "timed_out");
     const boundary = run.diagnostics.terminalFailure;
-    const providerKind = operatorFailureKind(run.response);
-    const failureKind = boundary === "operator_fail_decision" && providerKind.startsWith("provider_") ? providerKind
-      : boundary ?? (hasFailedTool ? "operator_tool_failure" : providerKind);
-    const diagnostic = (run.status === "failed" || hasFailedTool)
+    const decisionFailure = run.diagnostics.decisionFailure;
+    const failureKind = decisionFailure?.kind ?? boundary ?? (hasFailedTool ? "operator_tool_failure" : run.status === "step_limit" ? "operator_step_limit" : "operator_failed");
+    const needsDiagnostic = run.status === "failed" || hasFailedTool || Boolean(decisionFailure);
+    // Optional display metadata must not prevent recording the original failure.
+    const providerConfig = needsDiagnostic && decisionFailure?.kind !== "provider_config_resolution_failed"
+      ? await this.operatorProviderResolver.resolveProvider({ orgId: scope.organizationId, feature: "assistant" }).catch(() => null) : null;
+    const diagnostic = needsDiagnostic
       ? await persistAiDiagnostic({
         version: 1, referenceId: correlationId, correlationId, diagnosticType: "operator_runtime",
         tenantId: scope.organizationId, actorId: actor.userId, conversationId: conversation.id,
-        provider: providerConfig.provider ?? null, model: providerConfig.model ?? null, providerRequestId: null,
+        provider: providerConfig?.provider ?? null, model: providerConfig?.model ?? null, providerRequestId: null,
         stage: "operator_runtime_failure", errorCode: failureKind,
-        providerResponseState: boundary === "operator_decision_unavailable" ? "not_received" : run.diagnostics.decisionValidation ? "contract_failed" : "received",
+        providerResponseState: decisionFailure?.responseState ?? (run.diagnostics.decisionValidation ? "contract_failed" : "received"),
         parseMethod: "none", repairAttempted: false, repairResult: "not_attempted",
         ...(() => {
           const validationFailure = !boundary ? run.observations.find((observation) => observation.failureCategory === "argument_validation") : undefined;
@@ -1500,21 +1493,23 @@ export class AssistantService {
         persistenceAttempted: true, persistenceResult: "succeeded", createdAt: new Date().toISOString(),
         operatorRuntime: {
           ...(() => {
-            const toolObservations = run.observations.slice(-12).map((observation) => ({ toolName: observation.toolName.slice(0, 160), status: observation.status, failureCode: observation.failureCode ?? null, failureCategory: observation.failureCategory ?? null, failingStep: observation.failingStep ?? null, validationSchema: observation.validationSchema ?? null, validationIssuePaths: observation.validationIssuePaths ?? [], validationIssueCodes: observation.validationIssueCodes ?? [], operationType: observation.operationType ?? null }));
+            const diagnosticObservation = (observation: (typeof run.observations)[number]) => ({ toolName: observation.diagnosticToolName ?? "unknown_tool", status: observation.status, failureCode: observation.failureCode ?? null, failureCategory: observation.failureCategory ?? null, failingStep: observation.failingStep ?? null, validationSchema: observation.validationSchema ?? null, validationIssuePaths: observation.validationIssuePaths ?? [], validationIssueCodes: observation.validationIssueCodes ?? [], operationType: observation.operationType ?? null });
+            const toolObservations = run.observations.slice(-12).map(diagnosticObservation);
             const firstFailed = run.observations.find((observation) => observation.status === "rejected" || observation.status === "failed" || observation.status === "timed_out");
             return {
               toolObservations,
-              firstFailedTool: firstFailed ? { toolName: firstFailed.toolName.slice(0, 160), status: firstFailed.status, failureCode: firstFailed.failureCode ?? null, failureCategory: firstFailed.failureCategory ?? null, failingStep: firstFailed.failingStep ?? null, validationSchema: firstFailed.validationSchema ?? null, validationIssuePaths: firstFailed.validationIssuePaths ?? [], validationIssueCodes: firstFailed.validationIssueCodes ?? [], operationType: firstFailed.operationType ?? null } : null,
+              firstFailedTool: firstFailed ? diagnosticObservation(firstFailed) : null,
             };
           })(),
           step: Math.max(1, Math.min(25, run.diagnostics.stepsConsumed)),
           decisionType: boundary ? boundary === "operator_fail_decision" ? "fail" : null : run.status === "completed" ? "complete" : "fail",
-          toolName: boundary ? run.diagnostics.decisionValidation?.toolName ?? null : run.observations.at(-1)?.toolName ?? null,
+          toolName: boundary ? run.diagnostics.decisionValidation?.toolName ?? null : run.observations.at(-1)?.diagnosticToolName ?? null,
           argumentValidationSucceeded: !boundary && run.observations.length > 0 && !run.observations.some((observation) => observation.failureCategory === "argument_validation"),
           handlerEntered: !boundary && run.observations.length > 0, observationReturned: !boundary && run.observations.length > 0,
           continuationStarted: run.diagnostics.providerDecisionCount > 1,
           finalResultAccepted: run.status === "completed", failureKind,
           providerDecisionShape: run.diagnostics.providerDecisionShape ?? null,
+          transportAttempts: getOperatorTransportAttempts(),
         },
       }).catch(() => null)
       : null;
@@ -1729,7 +1724,7 @@ export class AssistantService {
       mode: "ai_operator_runtime", promptVersion: "ai-operator-runtime-v1", errorCode: result.errorCode,
       errorMessage: result.status === "failed" ? result.response : null,
       toolExecutions: result.audits.map((audit) => ({
-        toolName: audit.toolName, toolVersion: audit.toolVersion,
+        toolName: audit.failureCode === "unknown_tool" ? "unknown_tool" : audit.toolName, toolVersion: audit.toolVersion,
         status: audit.status === "succeeded" || audit.status === "not_found" || audit.status === "partial" ? "succeeded" : audit.status === "rejected" ? "disabled" : "failed",
         errorCode: audit.failureCode, auditStatus: audit.status, durationMs: audit.durationMs,
         failureCategory: audit.failureCategory, failingStep: audit.failingStep, coreResultSucceeded: audit.coreResultSucceeded,

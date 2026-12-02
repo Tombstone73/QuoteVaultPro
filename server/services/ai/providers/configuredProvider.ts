@@ -1,3 +1,4 @@
+import { types } from "node:util";
 import { buildAssistantVisionMessages } from "./assistantVisionPayload";
 import { clarificationFunction, decodeClarification } from "./operatorClarification";
 import {
@@ -12,6 +13,8 @@ import {
 import { resolveAiProviderCapabilities } from "./providerCapabilities";
 import { resolveOpenAiCompatibleRequestPolicy } from "./providerRequestPolicy";
 import { ASSISTANT_OPERATOR_MAX_TOOL_CALLS_PER_DECISION } from "../../assistant/operatorRuntime";
+import { recordProviderAttempt, recordOperatorTransportAttempt } from "../../assistant/operatorTurnMetrics";
+import { nativeAttempt } from "./operatorTransportAttempt";
 
 const DEFAULT_AI_JSON_MAX_TOKENS = 2048;
 const MIN_AI_JSON_MAX_TOKENS = 128;
@@ -450,6 +453,15 @@ export class OpenAiCompatibleBugReviewProvider implements AiProviderAdapter {
    * Function calls are returned as the runtime's ordinary call_tools decision;
    * public research uses screened server tools instead of native web_search. */
   async generateOperatorDecision(request: AiProviderOperatorRequest): Promise<AiProviderResponse> {
+    try { return await this.nativeDecision(request); }
+    catch (error) {
+      request.signal?.throwIfAborted();
+      if (error instanceof AiProviderResponseError || error instanceof AiProviderTimeoutError || error instanceof AiProviderUnavailableError) throw error;
+      throw new AiProviderResponseError({ kind: "internal_error", message: "Native Operator request could not be processed." });
+    }
+  }
+
+  private async nativeDecision(request: AiProviderOperatorRequest): Promise<AiProviderResponse> {
     const config = request.providerConfig ?? await (async () => {
       const { aiProviderResolver } = await import("../aiProviderResolver");
       return aiProviderResolver.resolveProvider({ orgId: request.orgId, feature: request.feature });
@@ -470,6 +482,7 @@ export class OpenAiCompatibleBugReviewProvider implements AiProviderAdapter {
     if (request.signal?.aborted) controller.abort();
     const timeout = setTimeout(() => controller.abort(), timeoutMs);
     const started = Date.now();
+    let attempt: ReturnType<typeof nativeAttempt> | undefined;
     try {
       const providerFunctions = request.toolCatalog.map((tool, index) => ({ providerName: nativeFunctionName(index, tool.name), tool }));
       const providerFunctionNames = new Map(providerFunctions.map(({ providerName, tool }) => [providerName, tool.name]));
@@ -480,43 +493,60 @@ export class OpenAiCompatibleBugReviewProvider implements AiProviderAdapter {
       }
       const messages = [{ role: "system", content: request.system }, ...buildAssistantVisionMessages({ surface: chat ? "chat" : "responses", history: request.conversationMessages, currentText: request.user, currentImages: request.currentImages })];
       const continuation = request.responseContinuation ?? [];
-      const response = await fetch(endpoint, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${config.apiKey}` },
-        signal: controller.signal,
-        body: JSON.stringify(chat ? {
-          model: config.model, messages: [...messages, ...continuation], max_completion_tokens: resolveAiOperatorMaxOutputTokens(),
-          ...(functions.length ? { tools: functions.map(fn => ({ type: "function", function: fn })), tool_choice: "auto" } : {}),
+      const items = [...messages, ...continuation];
+      const tools = functions.map(fn => chat ? { type: "function", function: fn } : { type: "function", ...fn });
+      const maxOutputTokens = resolveAiOperatorMaxOutputTokens();
+      const wire = JSON.stringify({ model: config.model, ...(tools.length ? { tools, tool_choice: "auto" } : {}), ...(chat ? {
+          messages: items, max_completion_tokens: maxOutputTokens,
           ...(/^gpt-5/i.test(config.model) ? { reasoning_effort: request.reasoning === "none" ? "minimal" : request.reasoning ?? "low" } : {}),
         } : {
-          model: config.model,
-          input: [...messages, ...continuation],
-          ...(functions.length ? { tools: functions.map(fn => ({ type: "function", ...fn })), tool_choice: "auto" } : {}),
+          input: items,
           // Keep reasoning bounded and ephemeral; continuation already carries
           // provider reasoning without persisting or exposing it to the user.
           reasoning: { effort: request.reasoning ?? "low" },
-          max_output_tokens: resolveAiOperatorMaxOutputTokens(),
-        }),
-      });
+          max_output_tokens: maxOutputTokens,
+        }) });
+      request.signal?.throwIfAborted();
+      attempt = nativeAttempt({ chat, model: config.model, sequence: request.operatorRequestSequence, retry: request.repairAttempt, timeoutMs, maxOutputTokens, messages, tools, continuation, body: wire });
+      recordProviderAttempt();
+      let response: Response;
+      try {
+        response = await fetch(endpoint, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${config.apiKey}` }, signal: controller.signal, body: wire });
+      } catch {
+        throw new AiProviderResponseError({ kind: "network_failure", message: "Native Operator transport failed." });
+      }
+      attempt.httpStatus = response.status;
       if (!response.ok) {
-        const diagnostics = await readSafeProviderErrorDiagnostics(response);
         const failureKind = classifyHttpFailure(response.status);
-        logProviderFailure({ message: "[AI_PROVIDER] Native Operator request failed.", provider: config.provider, model: config.model, endpoint, status: response.status, ...diagnostics, failureKind, timeoutMs, elapsedMs: Date.now() - started, feature: request.feature, useCase: request.timeoutUseCase ?? request.feature });
-        throw new AiProviderResponseError({ kind: failureKind, status: response.status, provider: config.provider, model: config.model, providerRequestId: diagnostics.providerRequestId, message: `Native Operator request returned HTTP ${response.status}.` });
+        void response.body?.cancel().catch(() => {});
+        throw new AiProviderResponseError({ kind: failureKind, status: response.status, message: `Native Operator request returned HTTP ${response.status}.` });
       }
       let body: any;
       try { body = await response.json(); }
-      catch {
-        throw new AiProviderResponseError({ kind: "malformed_response", status: response.status, provider: config.provider, model: config.model, providerRequestId: providerRequestIdFromHeaders(response.headers), message: "DeepSeek Responses response could not be parsed safely." });
+      catch (error) {
+        // Undici may create errors in another JS realm.
+        const name = types.isNativeError(error) ? error.name : null;
+        if (name === "TypeError") throw new AiProviderResponseError({ kind: "network_failure", message: "Native Operator response body could not be received." });
+        if (name === "SyntaxError") throw new AiProviderResponseError({ kind: "malformed_response_json", message: "Native Operator response was not valid JSON." });
+        throw error;
       }
-      const providerRequestId = providerRequestIdFromHeaders(response.headers) ?? providerRequestIdFromBody(body);
-      if (chat) return parseNativeChat(body, providerFunctionNames, config.model, request.operatorRequestSequence, request.clarificationSource);
+      if (chat) {
+        const choice = body?.choices?.[0];
+        attempt.reason = diagnosticEnum(choice?.finish_reason, ["stop", "length", "content_filter", "tool_calls", "function_call"]);
+        attempt.outputItemTypes = Array.isArray(choice?.message?.tool_calls) ? choice.message.tool_calls.slice(0, 32).map((call: any) => diagnosticEnum(call?.type, ["function"])) : choice?.message ? ["message"] : [];
+        const result = parseNativeChat(body, providerFunctionNames, attempt.model, attempt.requestSequence ?? undefined, request.clarificationSource);
+        attempt.responseStatus = "completed";
+        result.requestMetadata.transportAttempt = attempt;
+        result.model = config.model;
+        return result;
+      }
+      const providerRequestId = null;
       const output = Array.isArray(body?.output) ? body.output : [];
       const responseStatus = diagnosticEnum(body?.status, RESPONSE_STATUSES);
       const incompleteReason = body?.incomplete_details?.reason == null ? null : diagnosticEnum(body.incomplete_details.reason, ["max_output_tokens", "content_filter"]);
-      const providerErrorCode = body?.error?.code == null ? null : diagnosticEnum(body.error.code, ["server_error", "rate_limit_exceeded", "invalid_prompt"]);
       const outputItemTypes = output.slice(0, 32).map((item: any) => diagnosticEnum(item?.type, RESPONSE_ITEM_TYPES));
       const outputItemStatuses = output.slice(0, 32).map((item: any) => diagnosticEnum(item?.status, RESPONSE_STATUSES));
+      Object.assign(attempt, { responseStatus, reason: incompleteReason, outputItemTypes, outputItemStatuses });
       const functionCallItems = output.filter((item: any) => item?.type === "function_call");
       const functionCalls: Array<{ name: string; arguments?: unknown; call_id?: unknown }> = functionCallItems.filter((item: { name?: unknown; arguments?: unknown; call_id?: unknown }): item is { name: string; arguments?: unknown; call_id?: unknown } =>
         typeof item.name === "string" && providerFunctionNames.has(item.name),
@@ -547,7 +577,6 @@ export class OpenAiCompatibleBugReviewProvider implements AiProviderAdapter {
       if (decodedFunctionCalls.length) {
         console.info("[AI_OPERATOR_TRACE]", {
           stage: "tool_call_detected", requestSequence: request.operatorRequestSequence ?? null,
-          toolNames: decodedFunctionCalls.map((call) => call.toolName).slice(0, 12),
           toolCallCount: decodedFunctionCalls.length,
         });
         console.info("[AI_OPERATOR_TRACE]", {
@@ -569,58 +598,32 @@ export class OpenAiCompatibleBugReviewProvider implements AiProviderAdapter {
       });
       if (incompleteEnvelope) {
         const failureKind = responseStatus === "incomplete" && incompleteReason === "max_output_tokens" ? "truncated_output" : "malformed_response";
-        logProviderFailure({ message: "[AI_PROVIDER] DeepSeek Responses Operator did not reach a terminal completion.", provider: config.provider, model: config.model, endpoint, status: response.status, providerRequestId, providerErrorCode, incompleteReason, failureKind, timeoutMs, elapsedMs: Date.now() - started, feature: request.feature, useCase: request.timeoutUseCase ?? request.feature });
         throw new AiProviderResponseError({ kind: failureKind, status: response.status, provider: config.provider, model: config.model, providerRequestId, message: "DeepSeek Responses did not return a complete Operator result.", responseMetadata });
       }
       if (invalidFunctionCalls || nativeWebSearchCalls.length || output.some((item: any) => !RESPONSE_ITEM_TYPES.includes(item.type))) {
         throw new AiProviderResponseError({ kind: "provider_protocol_failure", status: response.status, provider: config.provider, model: config.model, providerRequestId, message: "DeepSeek returned an invalid function-call batch.", responseMetadata });
       }
       if (!functionCalls.length && (controlProtocol || malformedControlEnvelope)) {
-        console.warn("[AI_PROVIDER] DeepSeek Responses returned unconsumed control protocol.", {
-          provider: config.provider, model: config.model, apiSurface: "deepseek_responses", providerRequestId,
-          responseStatus, outputItemTypes, responseItemCount: output.length, structuredToolCallDetected: false,
-          textualControlProtocolDetected: true, protocolStage: "message_output_text",
-        });
         throw new AiProviderResponseError({ kind: "provider_protocol_failure", status: response.status, provider: config.provider, model: config.model, providerRequestId, message: "DeepSeek returned an unconsumed tool-control protocol.", responseMetadata });
       }
       const ask = functionCalls.findIndex(call => call.name === clarificationFunction.name);
       if (ask !== -1) return { provider: config.provider, model: config.model, operatorClarification: true,
-        rawText: decodeClarification(decodedFunctionCalls[ask]!.arguments, request.clarificationSource, functionCalls.length), requestMetadata: responseMetadata };
+        rawText: decodeClarification(decodedFunctionCalls[ask]!.arguments, request.clarificationSource, functionCalls.length), requestMetadata: { ...responseMetadata, transportAttempt: attempt } };
       const rawText = functionCalls.length
         ? JSON.stringify({ kind: "call_tools", calls: decodedFunctionCalls.map((call) => ({ toolName: call.toolName, arguments: call.arguments })), workingSummary: "Continuing authorized investigation." })
         : terminalText ? JSON.stringify({ kind: "complete", response: terminalText }) : "";
       if (!rawText.trim()) throw new AiProviderResponseError({ kind: "empty_response", status: response.status, provider: config.provider, model: config.model, providerRequestId, message: "DeepSeek Responses did not include a usable function call, web-search continuation, or final answer.", responseMetadata });
-      console.info("[AI_PROVIDER] DeepSeek Responses Operator result.", {
-        model: config.model,
-        apiSurface: "deepseek_responses",
-        requestSequence: request.operatorRequestSequence ?? null,
-        responseStatus,
-        responseId: safeProviderDiagnosticToken(body?.id),
-        httpStatus: response.status,
-        outputItemCount: output.length,
-        outputItemTypes,
-        outputItemStatuses,
-        functionCallCount: functionCalls.length,
-        functionAliases: functionCalls.map((item: any) => item.name).slice(0, 12),
-        nativeWebSearchCallCount: nativeWebSearchCalls.length,
-        configuredOperatorMaxOutputTokens: resolveAiOperatorMaxOutputTokens(),
-        messageOutputTextPresent: Boolean(finalText),
-        terminalClassification,
-        continuationReason: functionCalls.length ? "function_calls" : null,
-        parseClassification,
-      });
       const result: AiProviderResponse = {
         rawText,
         provider: config.provider,
         model: config.model,
         requestMetadata: {
           latencyMs: Date.now() - started, promptVersion: request.promptVersion, mode: config.mode, source: config.source,
-          providerRequestId, providerResponseId: safeProviderDiagnosticToken(body?.id),
+          transportAttempt: attempt,
           apiSurface: "deepseek_responses", toolChoice: "auto", nativeWebSearch: false,
           configuredOperatorMaxOutputTokens: resolveAiOperatorMaxOutputTokens(),
           requestSequence: request.operatorRequestSequence ?? null, responseStatus, httpStatus: response.status,
           ...responseMetadata,
-          functionAliases: functionCalls.map((item: any) => item.name).slice(0, 12),
           functionCallCount: functionCalls.length,
           functionArgumentDecodeSucceeded: decodedFunctionCalls.length ? decodedFunctionCalls.every((call) => call.argumentDecodeSucceeded) : null,
           continuationReason: functionCalls.length ? "function_calls" : null,
@@ -641,24 +644,34 @@ export class OpenAiCompatibleBugReviewProvider implements AiProviderAdapter {
       }
       return result;
     } catch (error) {
-      request.signal?.throwIfAborted();
+      if (request.signal?.aborted) {
+        if (attempt) attempt.outcome = "cancelled";
+        request.signal.throwIfAborted();
+      }
       if (controller.signal.aborted) {
         const elapsedMs = Date.now() - started;
-        logProviderFailure({
-          message: chat ? "[AI_PROVIDER] Native Chat Completions request timed out." : "[AI_PROVIDER] DeepSeek Responses request timed out.",
-          feature: request.feature,
-          useCase: request.timeoutUseCase ?? request.feature,
-          timeoutMs,
-          elapsedMs,
-          provider: config.provider,
-          model: config.model,
-          endpoint,
-          failureKind: "timeout",
-        });
-        throw new AiProviderTimeoutError({ timeoutMs, elapsedMs, provider: config.provider, model: config.model, useCase: request.timeoutUseCase ?? request.feature });
+        if (attempt) attempt.outcome = "timeout";
+        const timeoutError = new AiProviderTimeoutError({ timeoutMs, elapsedMs, provider: attempt?.provider ?? null, model: attempt?.model ?? null, useCase: "assistant_operator_decision" });
+        if (attempt) timeoutError.responseMetadata = { transportAttempt: attempt };
+        throw timeoutError;
       }
-      throw error;
-    } finally { clearTimeout(timeout); request.signal?.removeEventListener("abort", onExternalAbort); }
+      const safe = error instanceof AiProviderResponseError ? error : new AiProviderResponseError({ kind: "internal_error", message: "Native Operator request could not be processed." });
+      if (attempt) {
+        attempt.outcome = safe.kind;
+        safe.status = attempt.httpStatus;
+        safe.model = attempt.model;
+        safe.provider = attempt.provider;
+        safe.responseMetadata = { ...safe.responseMetadata, transportAttempt: attempt };
+      }
+      throw safe;
+    } finally {
+      clearTimeout(timeout); request.signal?.removeEventListener("abort", onExternalAbort);
+      if (attempt) {
+        attempt.elapsedMs = Math.max(0, Date.now() - started);
+        recordOperatorTransportAttempt(attempt);
+        console.info("[AI_OPERATOR_TRACE]", { stage: "transport_attempt", ...attempt });
+      }
+    }
   }
 }
 
@@ -704,8 +717,11 @@ function parseNativeChat(body: any, names: Map<string, string>, model: string, s
 }
 
 function decodeDeepSeekFunctionArguments(value: unknown): { arguments: Record<string, unknown>; argumentDecodeSucceeded: boolean } {
-  if (value && typeof value === "object" && !Array.isArray(value)) return { arguments: value as Record<string, unknown>, argumentDecodeSucceeded: true };
-  if (typeof value !== "string" || value.length > 64_000) return { arguments: {}, argumentDecodeSucceeded: false };
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    if (Buffer.byteLength(JSON.stringify(value)) > 64_000) return { arguments: {}, argumentDecodeSucceeded: false };
+    return { arguments: value as Record<string, unknown>, argumentDecodeSucceeded: true };
+  }
+  if (typeof value !== "string" || Buffer.byteLength(value) > 64_000) return { arguments: {}, argumentDecodeSucceeded: false };
   try {
     const parsed = JSON.parse(value);
     return parsed && typeof parsed === "object" && !Array.isArray(parsed)

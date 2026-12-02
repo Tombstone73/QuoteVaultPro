@@ -53,8 +53,17 @@ export class ConfiguredAssistantOperatorDecisionProvider implements AssistantOpe
       fallback: loadedSkills.diagnostics.fallback,
       selectionReasons: skillSelection.reasons,
     });
-    const config = await this.resolver.resolveProvider({ orgId: this.organizationId, feature: "assistant" });
+    let config: ResolvedAiProvider;
+    try {
+      config = await this.resolver.resolveProvider({ orgId: this.organizationId, feature: "assistant" });
+    } catch {
+      input.signal?.throwIfAborted();
+      input.onTerminalFailure?.({ kind: "provider_config_resolution_failed", responseState: "not_received" });
+      throw new AiProviderUnavailableError("AI Operator configuration is unavailable.");
+    }
+    input.signal?.throwIfAborted();
     if (!config.enabled || !config.endpoint || !config.apiKey || !config.model || (config.provider !== "openai" && config.provider !== "openai_compatible")) {
+      input.onTerminalFailure?.({ kind: "provider_unavailable", responseState: "not_received" });
       throw new AiProviderUnavailableError("AI Operator is unavailable.");
     }
     const capabilities = resolveAiProviderCapabilities(config);
@@ -170,14 +179,14 @@ export class ConfiguredAssistantOperatorDecisionProvider implements AssistantOpe
     };
     if (nativeFunctions) {
       let response: AiProviderResponse;
-      const generateDecision = () => {
-        recordProviderAttempt();
+      const generateDecision = (repairAttempt = false) => {
         return this.provider.generateOperatorDecision!({
         signal: input.signal,
         orgId: this.organizationId, feature: "assistant", promptVersion: "ai-operator-runtime-v1", timeoutUseCase: "assistant_operator_decision", timeoutMs: operatorTimeoutMs,
         providerConfig: config, system, user: user(), conversationMessages: input.conversationMessages, currentImages, toolCatalog: input.finalSynthesis ? [] : input.toolCatalog, responseContinuation: this.responseContinuation,
         clarificationSource: input.finalSynthesis ? undefined : input.goal,
         operatorRequestSequence: ++this.responseRequestSequence,
+        repairAttempt,
         });
       };
       try {
@@ -193,7 +202,7 @@ export class ConfiguredAssistantOperatorDecisionProvider implements AssistantOpe
         // their existing safe failure behavior.
         const rejectedTranscript = error instanceof AiProviderResponseError && error.kind === "http_failure" && [400, 413, 422].includes(error.status ?? 0) && this.responseContinuation.length > 0 && input.observations.length > 0;
         if (!(error instanceof AiProviderResponseError) || (error.kind !== "provider_protocol_failure" && !rejectedTranscript)) {
-          return providerFailureDecision(error, { taskId: input.taskId, ...contextTrace });
+          return providerFailureDecision(error, input.onTerminalFailure, { taskId: input.taskId, ...contextTrace });
         }
         if (rejectedTranscript) this.resetTranscript(); // Retry interpretation from the observations, not application operations.
         console.warn("[AI_OPERATOR_TRACE]", {
@@ -202,11 +211,11 @@ export class ConfiguredAssistantOperatorDecisionProvider implements AssistantOpe
           requestSequence: this.responseRequestSequence,
         });
         try {
-          response = await generateDecision();
+          response = await generateDecision(true);
         } catch (retryError) {
           input.signal?.throwIfAborted();
           recordParseError(retryError);
-          return providerFailureDecision(retryError, { taskId: input.taskId, ...contextTrace });
+          return providerFailureDecision(retryError, input.onTerminalFailure, { taskId: input.taskId, ...contextTrace });
         }
       }
       const continuation = response.operatorContinuation;
@@ -220,15 +229,9 @@ export class ConfiguredAssistantOperatorDecisionProvider implements AssistantOpe
           this.pendingFunctionCalls[i]?.toolName === call.toolName && input.toolCatalog.some(tool => tool.name === call.toolName))
         : !this.pendingFunctionCalls.length && (decision?.kind === "complete" || (decision?.kind === "ask_user" && response.operatorClarification === true && !input.finalSynthesis));
       if (!decision || !nativeDecisionValid) {
+        input.onTerminalFailure?.({ kind: "invalid_operator_decision", responseState: "contract_failed" });
         this.resetTranscript();
         recordResponseParseFailure();
-        console.warn("[AI_PROVIDER] DeepSeek Responses Operator decision could not be parsed.", {
-          requestSequence: response.requestMetadata.requestSequence ?? null,
-          apiSurface: response.requestMetadata.apiSurface ?? null,
-          responseStatus: response.requestMetadata.responseStatus ?? null,
-          outputItemTypes: response.requestMetadata.outputItemTypes ?? [],
-          parseClassification: "invalid_operator_json",
-        });
         console.warn("[AI_OPERATOR_TRACE]", {
           stage: "final_result_validation", taskId: input.taskId,
           requestSequence: response.requestMetadata.requestSequence ?? null,
@@ -237,8 +240,8 @@ export class ConfiguredAssistantOperatorDecisionProvider implements AssistantOpe
         return { kind: "fail", response: "The AI provider returned an unusable response. No application action was completed by this response.", providerDecisionShape: safeProviderDecisionShape(response.requestMetadata) };
       }
       if (hasProviderControlProtocol(decision)) {
+        input.onTerminalFailure?.({ kind: "provider_protocol_failure", responseState: "contract_failed" });
         recordResponseParseFailure();
-        console.warn("[AI_PROVIDER] Blocking provider control protocol from Operator terminal output.", { requestSequence: response.requestMetadata.requestSequence ?? null, apiSurface: response.requestMetadata.apiSurface ?? null, outputItemTypes: response.requestMetadata.outputItemTypes ?? [] });
         console.warn("[AI_OPERATOR_TRACE]", {
           stage: "final_result_validation", taskId: input.taskId,
           requestSequence: response.requestMetadata.requestSequence ?? null,
@@ -273,7 +276,7 @@ export class ConfiguredAssistantOperatorDecisionProvider implements AssistantOpe
     } catch (error) {
       input.signal?.throwIfAborted();
       recordParseError(error);
-      return providerFailureDecision(error, { taskId: input.taskId, ...contextTrace });
+      return providerFailureDecision(error, input.onTerminalFailure, { taskId: input.taskId, ...contextTrace });
     }
     const fence = /^```(?:json)?\s*\n([\s\S]*?)\n```$/i.exec(response.rawText.trim());
     const wrapped = fence && parseAssistantOperatorDecisionText(fence[1]);
@@ -282,6 +285,7 @@ export class ConfiguredAssistantOperatorDecisionProvider implements AssistantOpe
     if (!decision || hasProviderControlProtocol(decision)) {
       recordResponseParseFailure();
       const length = response.rawText.trim().length;
+      input.onTerminalFailure?.(length ? { kind: "invalid_operator_decision", responseState: "contract_failed" } : { kind: "empty_response", responseState: "empty" });
       return { kind: "fail", response: "The AI provider returned an unusable decision. Check previously returned results before retrying.", providerDecisionShape: safeProviderDecisionShape({ messageOutputTextPresent: length > 0, finalTextLength: length, parseClassification: length ? "invalid_operator_decision" : "empty_response" }) };
     }
     if (decision.kind === "fail") return { kind: "fail", response: decision.response, recoverySummary: decision.recoverySummary };
@@ -375,12 +379,20 @@ function trustedContextTrace(input: Parameters<AssistantOperatorDecisionProvider
 }
 
 function recordParseError(error: unknown): void {
-  if (error instanceof AiProviderResponseError && ["malformed_response", "provider_protocol_failure", "empty_response"].includes(error.kind)) recordResponseParseFailure();
+  if (error instanceof AiProviderResponseError && ["malformed_response", "malformed_response_json", "provider_protocol_failure", "empty_response"].includes(error.kind)) recordResponseParseFailure();
 }
 
-function providerFailureDecision(error: unknown, context: { taskId: string; authoritativeBusinessContextAvailable: boolean; activeProductDraftAvailable: boolean; relevantTrustedFactsFound: boolean }): { kind: "fail"; response: string; providerDecisionShape?: ProviderDecisionShape } {
-  if (error instanceof AiProviderTimeoutError) return { kind: "fail", response: "The AI provider timed out before completing this request. Check any previously returned operation result before retrying." };
+function providerFailureDecision(error: unknown, report: Parameters<AssistantOperatorDecisionProvider["decide"]>[0]["onTerminalFailure"], context: { taskId: string; authoritativeBusinessContextAvailable: boolean; activeProductDraftAvailable: boolean; relevantTrustedFactsFound: boolean }): { kind: "fail"; response: string; providerDecisionShape?: ProviderDecisionShape } {
+  if (error instanceof AiProviderTimeoutError) {
+    report?.({ kind: "provider_timeout", responseState: "unknown" });
+    return { kind: "fail", response: "The AI provider timed out before completing this request. Check any previously returned operation result before retrying." };
+  }
+  if (error instanceof AiProviderUnavailableError) report?.({ kind: "provider_unavailable", responseState: "unknown" });
   if (error instanceof AiProviderResponseError) {
+    const responseState = error.kind === "empty_response" ? "empty" : error.kind === "malformed_response_json" || error.kind === "malformed_response" ? "parse_failed"
+      : error.kind === "provider_protocol_failure" ? "contract_failed"
+      : error.status != null || error.kind === "truncated_output" ? "received" : "unknown";
+    report?.({ kind: error.kind, responseState });
     console.warn("[AI_OPERATOR_TRACE]", { stage: "provider_response_failure", ...context, providerFailureKind: error.kind, providerStatus: error.status, toolCallRequested: false, directAnswerDecision: false, finalAnswerAccepted: false });
     const providerDecisionShape = error.responseMetadata ? safeProviderDecisionShape(error.responseMetadata) : undefined;
     if (error.kind === "truncated_output") return { kind: "fail", response: "The AI provider reached its output limit before completing this request.", ...(providerDecisionShape ? { providerDecisionShape } : {}) };

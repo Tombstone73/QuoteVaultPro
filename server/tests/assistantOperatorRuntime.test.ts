@@ -18,6 +18,7 @@ describe("AssistantOperatorRuntime", () => {
     const decide = async () => { if (!decision) throw Error("Unavailable"); return decision; };
     const result = await new AssistantOperatorRuntime({ decide }, { catalog: () => [{ name: "search.global", description: "Search" }], execute }).run({ goal: "Show active production jobs for Brainstorm Print", taskId: "synthetic", trustedContext: { ...trustedContext, conversationId: "test" } });
     expect(result).toMatchObject({ status: "failed", observations: [], diagnostics: { terminalFailure: failure } });
+    if (!decision) expect(result.diagnostics.decisionFailure).toEqual({ kind: "operator_internal_failure", responseState: "unknown" });
     expect(execute).not.toHaveBeenCalled();
   });
 

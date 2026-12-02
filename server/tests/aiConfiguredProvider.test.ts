@@ -341,7 +341,7 @@ describe("configured AI provider", () => {
     ] })) as unknown as typeof fetch;
 
     await expect(new OpenAiCompatibleBugReviewProvider().generateOperatorDecision!({ ...baseRequest(), toolCatalog: [] }))
-      .rejects.toMatchObject({ name: "AiProviderResponseError", kind: "truncated_output", providerRequestId: "resp_incomplete" });
+      .rejects.toMatchObject({ name: "AiProviderResponseError", kind: "truncated_output", providerRequestId: null });
   });
 
   test("keeps a valid answer when optional source annotations are malformed", async () => {
@@ -721,13 +721,14 @@ describe("configured AI provider", () => {
       const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
       const provider = new OpenAiCompatibleBugReviewProvider();
       const request = provider.generateOperatorDecision!({ ...baseRequest({ timeoutMs: 7, timeoutUseCase: "assistant_operator_decision" }), toolCatalog: [] }).catch((error) => error);
+      const info = jest.spyOn(console, "info").mockImplementation(() => undefined);
       await jest.advanceTimersByTimeAsync(7);
 
       const error = await request;
       expect(error).toBeInstanceOf(AiProviderTimeoutError);
       expect(error).toMatchObject({ timeoutMs: 7, provider: "openai_compatible", model: "deepseek-v4-flash", useCase: "assistant_operator_decision" });
-      expect(JSON.stringify(warn.mock.calls)).toContain("DeepSeek Responses request timed out.");
-      expect(JSON.stringify(warn.mock.calls)).not.toContain("secret-test-key");
+      expect(info).toHaveBeenCalledWith("[AI_OPERATOR_TRACE]", expect.objectContaining({ stage: "transport_attempt", outcome: "timeout", timeoutMs: 7 }));
+      expect(JSON.stringify([warn.mock.calls, info.mock.calls])).not.toContain("secret-test-key");
     } finally {
       jest.useRealTimers();
     }
