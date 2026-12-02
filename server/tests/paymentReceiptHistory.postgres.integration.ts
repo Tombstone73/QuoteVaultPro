@@ -23,7 +23,8 @@ beforeAll(async()=>{
    res.status(401).json({ message: 'Unauthorized' });
    return;
   }
-  req.user = { id: req.get('X-Fixture-User') || actor };
+  req.user = { id: req.get('X-Fixture-User') || actor,
+   ...(req.get('X-Fixture-Auth') === 'portal' ? { role: 'customer' } : {}) };
   next();
  };
  const tenantContext: express.RequestHandler = (req, res, next) => {
@@ -114,6 +115,11 @@ test('mounted payment GETs preserve distinct receipt and invoice history without
    expect.objectContaining({ id: p[0].id, invoiceId: target.id, customerPaymentBatchId: b.id,
     createdBy: { id: actor, name: expect.any(String), email: expect.any(String) } }),
   ] });
+  expect(history.body.data.map((row: { receiptLink: unknown }) => row.receiptLink)).toEqual([
+   { id: 'payment-' + refund.id, reference: null },
+   null,
+   { id: 'batch-' + b.id, reference: b.reference },
+  ]);
   expect(history.body.data[2].createdBy.name).toBe(history.body.data[2].createdBy.email);
   expect(await snapshot()).toEqual(before);
   expect(outbound).not.toHaveBeenCalled();
@@ -202,10 +208,11 @@ test('the actual registrar preserves payment history position and matches static
  const confirmation = index('post', '/api/invoices/:id/payments/stripe/confirm');
  expect(confirmation).toBeGreaterThanOrEqual(0);
  expect(index('get', '/api/payments')).toBe(confirmation + 1);
- expect(index('get', '/api/invoices/:id/payments')).toBe(confirmation + 2);
- expect(index('get', '/api/invoices/:id/pdf')).toBe(confirmation + 3);
+ expect(index('get', '/api/payments/receipts/:id')).toBe(confirmation + 2);
+ expect(index('get', '/api/invoices/:id/payments')).toBe(confirmation + 3);
+ expect(index('get', '/api/invoices/:id/pdf')).toBe(confirmation + 4);
  const detail = index('get', '/api/invoices/:id');
- expect(detail).toBeGreaterThan(confirmation + 3);
+ expect(detail).toBeGreaterThan(confirmation + 4);
  expect(index('get', '/api/invoices/reminder-settings')).toBe(detail - 2);
  expect(index('get', '/api/invoices/reminder-preview')).toBe(detail - 1);
  expect(index('put', '/api/invoices/reminder-settings')).toBeGreaterThan(detail);
@@ -349,6 +356,12 @@ test('customer advances are received once; their later applications and reversal
  const ab=(await db.insert(customerAccountCreditApplicationBatches).values({organizationId:org,customerId:customer,allocationMode:'custom',idempotencyKey:randomUUID(),appliedAt:date}).returning())[0];
  const i=await invoice('ADVANCE-INV');const a=(await db.insert(customerAccountCreditApplications).values({organizationId:org,customerId:customer,customerAccountCreditId:advance.id,applicationBatchId:ab.id,invoiceId:i.id,amountCents:20000,appliedAt:date}).returning())[0];await payment(i.id,20000,{customerAccountCreditApplicationId:a.id,provider:'customer_credit'});
  let r=await read();expect(r.rows).toHaveLength(1);expect(r.rows[0]).toMatchObject({creditId:advance.id,amountCents:50000,allocatedCents:20000,unappliedCents:30000});expect(r.summary.totalCollectedCents).toBe(50000);
+ const advanceReceipt = await request(app).get('/api/payments/receipts/advance-' + advance.id).query({ invoiceId: i.id }).expect(200);
+ expect(advanceReceipt.body.data.receipt).toMatchObject({
+  provider: 'customer_advance', amountCents: 50000, unappliedCents: 30000, allocations: [{ invoiceId: i.id, amountCents: 20000 }],
+ });
+ const fromInvoice = await request(app).get('/api/invoices/' + i.id + '/payments').expect(200);
+ expect(fromInvoice.body.data[0].receiptLink).toEqual({ id: 'advance-' + advance.id, reference: advance.reference });
  const response=await request(app).get('/api/customers/'+customer+'/transactions');expect(response.body.rows.filter((r:any)=>r.type==='payment'||r.type==='credit')).toHaveLength(1);
  await db.update(payments).set({status:'canceled'}).where(eq(payments.customerAccountCreditApplicationId,a.id));await db.update(customerAccountCreditApplications).set({status:'reversed'}).where(eq(customerAccountCreditApplications.id,a.id));r=await read();expect(r.rows[0].unappliedCents).toBe(50000);expect(r.rows[0].allocations[0].status).toBe('canceled');expect(r.summary.totalCollectedCents).toBe(50000);
 });
@@ -372,6 +385,7 @@ test('foreign-tenant allocation linkage fails closed without exposing another te
  await payment(inv.id,50000,{organizationId:foreign.id,customerPaymentBatchId:b.id});
  expect((await read()).rows).toEqual([]);
  const other=await read({organizationId:foreign.id,customerId:owner.id});expect(other.rows).toHaveLength(1);expect(other.rows[0].batchId).toBeNull();expect(other.rows[0].reference).not.toBe(b.reference);expect(other.rows[0].allocations[0].invoiceId).toBe(inv.id);
+ await request(app).get('/api/payments/receipts/batch-' + b.id).expect(404);
  const response=await request(app).get('/api/customers/'+owner.id+'/transactions');expect(response.status).toBe(404);
  const global = await request(app).get('/api/payments').set('X-Organization-Id', foreign.id);
  expect(global.status).toBe(200);
@@ -381,4 +395,53 @@ test('foreign-tenant allocation linkage fails closed without exposing another te
   expect(history.status).toBe(404);
   expect(history.body).toEqual({ error: 'Invoice not found' });
  }
+});
+
+test('Invoice allocation and exact deep link resolve the original four-Invoice check without writes', async () => {
+ const numbers = ['20914', '20946', '20964', '20965'];
+ const amounts = [7500, 12000, 4400, 8400];
+ const b = await batch(32300, { method: 'check', reference: '022833', notes: 'June check' });
+ const inv = await Promise.all(numbers.map(number => invoice(number)));
+ const applied = await Promise.all(inv.map((row, index) => payment(row.id, amounts[index], {
+  customerPaymentBatchId: b.id, method: 'check', metadata: { reference: '022833' },
+ })));
+ const single = await payment(inv[3].id, 8400, { method: 'check', metadata: { reference: '022833' } });
+ const otherOwner = (await db.insert(customers).values({ organizationId: org, companyName: 'Other buyer' }).returning())[0];
+ const otherInvoice = await invoice('NOT-ALLOCATED', otherOwner.id);
+ const foreign = (await db.insert(organizations).values({name:'Other receipt tenant',slug:'foreign-receipt-'+randomUUID()}).returning())[0];
+ orgs.push(foreign.id);
+ const [member] = await db.insert(users).values({ email: randomUUID() + '@example.invalid', role: 'user' }).returning();
+ additionalUsers.push(member.id);
+ await db.insert(userOrganizations).values({ userId: member.id, organizationId: foreign.id, role: 'member' });
+ const before = await snapshot();
+ const id = 'batch-' + b.id;
+ const exact = '/api/payments/receipts/' + id;
+ const history = await request(app).get('/api/invoices/' + inv[3].id + '/payments').expect(200);
+ expect(history.body.data).toEqual(expect.arrayContaining([
+  expect.objectContaining({ id: applied[3].id, amountCents: 8400, receiptLink: { id, reference: '022833' } }),
+  expect.objectContaining({ id: single.id, receiptLink: { id: 'payment-' + single.id, reference: '022833' } }),
+ ]));
+ const detail = await request(app).get(exact).query({
+  invoiceId: inv[3].id, search: 'different reference', datePreset: 'today', customerId: otherOwner.id,
+ }).expect(200);
+ expect(detail.headers['cache-control']).toBe('private, no-store');
+ expect(detail.body.data.receipt).toMatchObject({
+  id, amountCents: 32300, allocatedCents: 32300, unappliedCents: 0, method: 'check',
+  customerId: customer, reference: '022833', notes: 'June check',
+  allocations: inv.map((row, index) => ({ invoiceId: row.id, invoiceNumber: numbers[index], amountCents: amounts[index] })),
+ });
+ expect((await request(app).get(exact).expect(200)).body).toEqual(detail.body);
+ const individual = await request(app).get('/api/payments/receipts/payment-' + single.id).expect(200);
+ expect(individual.body.data.receipt).toMatchObject({ amountCents: 8400, batchId: null, allocations: [{ paymentId: single.id }] });
+ await request(app).get('/api/payments/receipts/payment-' + applied[3].id).expect(404);
+ await request(app).get(exact).query({ invoiceId: otherInvoice.id }).expect(404);
+ await request(app).get(exact).set('X-Fixture-Auth', 'anonymous').expect(401);
+ const foreignScope = {
+  'X-Fixture-Membership': 'true', 'X-Fixture-User': member.id, 'X-Organization-Id': foreign.id,
+ };
+ await request(app).get(exact).set(foreignScope).expect(404);
+ const portal = await request(app).get(exact).set(foreignScope).set('X-Fixture-Auth', 'portal').expect(403);
+ expect(portal.body.code).toBe('PORTAL_CUSTOMER_INTERNAL_ACCESS_DENIED');
+ await request(app).get(exact).set({ ...foreignScope, 'X-Organization-Id': org }).expect(403);
+ expect(await snapshot()).toEqual(before);
 });

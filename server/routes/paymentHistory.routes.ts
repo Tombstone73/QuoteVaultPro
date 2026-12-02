@@ -5,7 +5,7 @@ import { manualPaymentMethodSchema, payments, users } from "@shared/schema";
 import { db } from "../db";
 import { getInvoiceWithRelations } from "../invoicesService";
 import { normalizePaymentListSort, type PaymentDatePreset } from "../services/paymentListService";
-import { listPaymentReceipts } from "../services/paymentReceiptHistoryService";
+import { listPaymentReceipts, readInvoicePaymentReceiptLinks, readPaymentReceipt } from "../services/paymentReceiptHistoryService";
 
 export function registerPaymentHistoryRoutes(app: Express, deps: {
   isAuthenticated: RequestHandler;
@@ -49,6 +49,26 @@ export function registerPaymentHistoryRoutes(app: Express, deps: {
     }
   });
 
+  app.get('/api/payments/receipts/:id', isAuthenticated, tenantContext, async (req, res) => {
+    res.set('Cache-Control', 'private, no-store');
+    try {
+      const organizationId = getRequestOrganizationId(req);
+      if (!organizationId) return res.status(500).json({ success: false, error: 'Missing organization context' });
+      const receiptId = req.params.id;
+      const invoiceId = req.query.invoiceId;
+      if (!/^(batch|advance|payment)-[A-Za-z0-9_-]{1,128}$/.test(receiptId) ||
+        (invoiceId !== undefined && (typeof invoiceId !== 'string' || !invoiceId || invoiceId.length > 128))) {
+        return res.status(404).json({ success: false, error: 'Payment receipt unavailable' });
+      }
+      const data = await readPaymentReceipt(organizationId, receiptId, invoiceId);
+      if (!data) return res.status(404).json({ success: false, error: 'Payment receipt unavailable' });
+      return res.json({ success: true, data });
+    } catch (error) {
+      console.error('Error fetching payment receipt:', error);
+      return res.status(500).json({ success: false, error: 'Failed to fetch payment receipt' });
+    }
+  });
+
   // ------------------------------------------------------------
   // Payments list (invoice-scoped, tenant-scoped)
   // ------------------------------------------------------------
@@ -72,11 +92,17 @@ export function registerPaymentHistoryRoutes(app: Express, deps: {
         .where(and(eq(payments.invoiceId, inv.id), eq(payments.organizationId, organizationId)))
         .orderBy(desc(payments.createdAt));
 
-      const data = rows.filter(r => isFinancialPaymentHistory(r.payment)).map((r: any) => {
-        const u = r.createdBy as any;
+      const visible = rows.filter(r => isFinancialPaymentHistory(r.payment));
+      const receiptLinks = visible.length ? await readInvoicePaymentReceiptLinks(organizationId, inv.id).catch(error => {
+        console.error('Error resolving Invoice payment receipts:', error);
+        return undefined;
+      }) : undefined;
+      const data = visible.map(r => {
+        const u = r.createdBy;
         const name = u ? `${u.firstName || ''} ${u.lastName || ''}`.trim() : '';
         return {
-          ...(r.payment as any),
+          ...r.payment,
+          receiptLink: receiptLinks?.get(r.payment.id) ?? null,
           createdBy: u
             ? {
                 id: u.id,

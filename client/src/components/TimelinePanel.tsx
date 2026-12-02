@@ -1,6 +1,9 @@
 import { useQuery } from "@tanstack/react-query";
 import { format } from "date-fns";
 import { Link } from "react-router-dom";
+import { apiFetch } from "@/lib/queryClient";
+import { Button } from "@/components/ui/button";
+import type { PaymentReceiptLink } from "@shared/paymentReceiptHistory";
 import { Skeleton } from "@/components/ui/skeleton";
 import { orderTimelineQueryKey } from "@/hooks/useOrders";
 import type { StructuredTimelineEvent } from "@shared/timelineEvents";
@@ -177,11 +180,15 @@ export function TimelinePanel({
   orderId,
   invoiceId,
   limit = 50,
+  paymentReceipts,
+  onOpenPaymentReceipt,
 }: {
   quoteId?: string;
   orderId?: string;
   invoiceId?: string;
   limit?: number;
+  paymentReceipts?: ReadonlyMap<string, PaymentReceiptLink>;
+  onOpenPaymentReceipt?: (receiptId: string) => void;
 }) {
   const enabled = Boolean(quoteId || orderId || invoiceId);
 
@@ -197,7 +204,7 @@ export function TimelinePanel({
       if (invoiceId) params.set("invoiceId", invoiceId);
       if (limit) params.set("limit", String(limit));
 
-      const response = await fetch(`/api/timeline?${params.toString()}`, {
+      const response = await apiFetch(`/api/timeline?${params.toString()}`, {
         credentials: "include",
       });
 
@@ -237,6 +244,11 @@ export function TimelinePanel({
               const message = structured ? formatStructuredMessage(structured) : evt.message;
               const entityLabel = formatEntityLabel(structured?.entityType ?? evt.entityType);
               const inboundRecordId = inboundRecordIdForEvent(evt);
+              const paymentId = evt.metadata?.paymentId;
+              const receipt = invoiceId && evt.entityType === "payment" && evt.eventType === "applied"
+                && evt.metadata?.invoiceId === invoiceId && typeof paymentId === "string" && evt.id === "payment:" + paymentId
+                ? paymentReceipts?.get(paymentId)
+                : undefined;
 
               const isLineItemJump = structured?.entityType === "line_item" && Boolean(structured?.entityId);
 
@@ -278,6 +290,12 @@ export function TimelinePanel({
                   <div className="text-xs text-muted-foreground truncate whitespace-nowrap">
                     {actor} • {entityLabel} • {whenText}
                   </div>
+                  {receipt && onOpenPaymentReceipt && (
+                    <Button type="button" variant="link" size="sm" className="h-auto px-0 py-1"
+                      onClick={() => onOpenPaymentReceipt(receipt.id)}>
+                      View Payment Receipt
+                    </Button>
+                  )}
                   {inboundRecordId ? (
                     <Link
                       to={`/inbound-orders?recordId=${encodeURIComponent(inboundRecordId)}`}

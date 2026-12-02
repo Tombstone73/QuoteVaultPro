@@ -1,4 +1,5 @@
 /** Read-only receipt projection. IDs always identify existing canonical records. */
+export type PaymentReceiptLink = { id: string; reference: string | null };
 export type PaymentReceiptAllocation = {
   paymentId: string; invoiceId: string; invoiceNumber: string; amountCents: number;
   originalPaymentId?: string | null; appliedAt?: string;

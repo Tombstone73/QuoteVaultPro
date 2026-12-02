@@ -50,6 +50,8 @@ import { format } from "date-fns";
 import { CustomerSelect, type CustomerWithContacts } from "@/components/CustomerSelect";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { TimelinePanel } from "@/components/TimelinePanel";
+import type { PaymentReceiptLink } from "@shared/paymentReceiptHistory";
+import { PaymentReceiptDialog } from "@/components/payments/PaymentReceiptView";
 import StripePayDialog from "@/components/payments/StripePayDialog";
 import { QBTransientDisconnectBanner } from "@/components/integrations/QBTransientDisconnectBanner";
 import { resolveDocumentDisplayNumber } from "@shared/documentNumbering";
@@ -221,6 +223,17 @@ export default function InvoiceDetailPage() {
   const deleteInvoice = useDeleteInvoice();
   const updateInvoice = useUpdateInvoice();
   const invoicePayments = useInvoicePayments(invoiceId);
+  const [receiptSelection, setReceiptSelection] = useState<{ invoiceId: string; receiptId: string } | null>(null);
+  const paymentReceipts = useMemo(() => {
+    const links = new Map<string, PaymentReceiptLink>();
+    for (const payment of invoicePayments.data ?? []) {
+      if (payment.receiptLink) links.set(payment.id, payment.receiptLink);
+    }
+    return links;
+  }, [invoicePayments.data]);
+  const openPaymentReceipt = (receiptId: string) => {
+    if (invoiceId) setReceiptSelection({ invoiceId, receiptId });
+  };
   const recordManualPayment = useRecordManualInvoicePayment();
   const voidInvoicePayment = useVoidInvoicePayment();
   const initiateStripeRefund = useInitiateStripeInvoiceRefund();
@@ -1365,6 +1378,13 @@ export default function InvoiceDetailPage() {
 
   return (
     <Page maxWidth="full">
+      {receiptSelection && receiptSelection.invoiceId === invoiceId && (
+        <PaymentReceiptDialog
+          invoiceId={receiptSelection.invoiceId}
+          receiptId={receiptSelection.receiptId}
+          onClose={() => setReceiptSelection(null)}
+        />
+      )}
       <div className="mx-auto w-full max-w-[1600px] space-y-4 min-w-0">
         <StripePayDialog
           open={stripePayOpen}
@@ -2652,11 +2672,12 @@ export default function InvoiceDetailPage() {
               {bottomPanel !== "collapsed" && (
                 <CardContent className="py-4 px-6">
                   {bottomPanel === "timeline" && (
-                    invoice.orderId ? (
-                      <TimelinePanel orderId={invoice.orderId} invoiceId={invoice.id} />
-                    ) : (
-                      <div className="text-sm text-muted-foreground">No activity yet.</div>
-                    )
+                    <TimelinePanel
+                      orderId={invoice.orderId || undefined}
+                      invoiceId={invoice.id}
+                      paymentReceipts={paymentReceipts}
+                      onOpenPaymentReceipt={openPaymentReceipt}
+                    />
                   )}
 
                   {bottomPanel === "payments" && (
@@ -2838,6 +2859,7 @@ export default function InvoiceDetailPage() {
                           <TableBody>
                             {paymentsList.map((payment: any) => (
                               (() => {
+                                const receipt = paymentReceipts.get(payment.id);
                                 const provider = normalizeProvider(payment);
                                 const status = normalizePaymentStatus(payment);
                                 const isVoided = status === 'voided';
@@ -2899,7 +2921,7 @@ export default function InvoiceDetailPage() {
                                     ) : (
                                       <Badge variant="outline" className="gap-1">
                                         <HandCoins className="h-3.5 w-3.5" />
-                                        Manual
+                                        {payment.provider === "customer_credit" ? "Customer credit" : "Manual"}
                                       </Badge>
                                     )}
                                     <div className="text-sm text-muted-foreground">
@@ -2912,7 +2934,26 @@ export default function InvoiceDetailPage() {
                                   </div>
                                 </TableCell>
                                 <TableCell className={isVoided ? 'text-muted-foreground' : 'font-medium'}>
-                                  {formatCurrency(payment.amount)}
+                                  {receipt ? (
+                                    <>
+                                      <div className="whitespace-nowrap">
+                                        {payment.method === "check" && receipt.reference && (
+                                          <span className="text-muted-foreground">Check #{receipt.reference} · </span>
+                                        )}
+                                        {formatCurrency(payment.amount)}
+                                        {isSettled && <span className="font-normal text-muted-foreground"> applied</span>}
+                                      </div>
+                                      {receipt.reference && payment.method !== "check" && (
+                                        <div className="max-w-40 truncate text-xs font-normal text-muted-foreground" title={receipt.reference}>
+                                          {receipt.reference}
+                                        </div>
+                                      )}
+                                      <Button type="button" size="sm" variant="link" className="h-auto px-0 py-1"
+                                        onClick={() => openPaymentReceipt(receipt.id)}>
+                                        View Full Payment
+                                      </Button>
+                                    </>
+                                  ) : formatCurrency(payment.amount)}
                                 </TableCell>
                                 <TableCell>
                                   <div className="flex items-center gap-2">

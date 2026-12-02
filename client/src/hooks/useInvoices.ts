@@ -1,6 +1,7 @@
 import { useQuery, useMutation, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import type { Invoice, Payment, InvoiceLineItem } from '@shared/schema';
 import type { InvoiceAccountingDisplay, QuickBooksLineItemDisplay } from '@shared/invoiceAccountingDisplay';
+import type { PaymentReceiptLink } from "@shared/paymentReceiptHistory";
 import type { InvoiceEmailRecipient } from '@shared/invoiceEmailRecipients';
 import { apiFetch, apiRequest } from '@/lib/queryClient';
 
@@ -187,6 +188,7 @@ interface InvoiceWithRelations {
 }
 
 export interface InvoicePaymentWithCreatedBy extends Payment {
+  receiptLink: PaymentReceiptLink | null;
   createdBy?: { id: string; name: string | null; email: string | null } | null;
 }
 

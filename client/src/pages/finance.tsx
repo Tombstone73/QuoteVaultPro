@@ -4,7 +4,9 @@ import { PaymentReceiptDetails } from "@/components/payments/PaymentReceiptDetai
 import { useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowDown, ArrowUp, ChevronLeft, ChevronRight } from "lucide-react";
-import { Link, useSearchParams } from "react-router-dom";
+import { Link } from "react-router-dom";
+import { useWorkspaceSearchParams } from "@/contexts/WorkspaceContext";
+import { PaymentReceiptView } from "@/components/payments/PaymentReceiptView";
 import { CustomerSelect } from "@/components/CustomerSelect";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -25,7 +27,8 @@ function formatCurrency(cents: number) { return new Intl.NumberFormat("en-US", {
 function isSortKey(value: string | null): value is SortKey { return SORT_KEYS.some((key) => key === value); }
 
 export default function FinancePage() {
-  const [searchParams, setSearchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useWorkspaceSearchParams();
+  const receiptId = searchParams.get("receipt");
   const requestedDatePreset = searchParams.get("datePreset");
   const datePreset = requestedDatePreset && DATE_PRESETS.has(requestedDatePreset) ? requestedDatePreset : "all";
   const page = Math.max(1, Number(searchParams.get("page") || "1") || 1);
@@ -40,6 +43,7 @@ export default function FinancePage() {
   });
   const queryString = useMemo(() => {
     const next = new URLSearchParams(searchParams);
+    next.delete("receipt");
     next.set("page", String(page)); next.set("pageSize", String(PAGE_SIZE)); next.set("datePreset", datePreset); next.set("sortBy", sortBy); next.set("sortDir", sortDir);
     return next.toString();
   }, [searchParams, page, datePreset, sortBy, sortDir]);
@@ -59,6 +63,11 @@ export default function FinancePage() {
   return <Page>
     <PageHeader title="Payments" />
     <ContentLayout className="space-y-4">
+      {receiptId && <DataCard title="Selected payment receipt" headerActions={
+        <Button type="button" variant="outline" size="sm" onClick={() => updateParams({ receipt: null }, false)}>Close receipt</Button>
+      }>
+        <PaymentReceiptView receiptId={receiptId} />
+      </DataCard>}
       <div className="grid gap-4 sm:grid-cols-2">
         <DataCard title="Payment History Entries"><p className="text-2xl font-semibold">{data?.summary.totalPayments ?? "—"}</p></DataCard>
         <DataCard title="Net Receipts"><p className="text-2xl font-semibold">{data ? formatCurrency(data.summary.totalCollectedCents) : "—"}</p></DataCard>
@@ -84,7 +93,7 @@ export default function FinancePage() {
             <TitanTableCell>{allocation?.orderId ? <Link className="text-primary hover:underline" to={ROUTES.orders.detail(allocation.orderId)}>{allocation.orderNumber || "Order"}</Link> : invoiceCount > 1 ? "Multiple allocations" : "—"}</TitanTableCell>
             <TitanTableCell>{allocation?.jobName || "—"}</TitanTableCell>
             <TitanTableCell>{formatMethod(payment.method)}<div className="text-xs text-muted-foreground">{payment.provider} · {payment.status.replace(/_/g, " ")}</div></TitanTableCell>
-            <TitanTableCell className="max-w-xs break-words">{payment.reference || payment.batchId || payment.creditId || payment.paymentId}{payment.notes && <p className="text-xs text-muted-foreground">{payment.notes}</p>}</TitanTableCell>
+            <TitanTableCell className="max-w-xs break-words">{payment.reference || "—"}{payment.notes && <p className="text-xs text-muted-foreground">{payment.notes}</p>}</TitanTableCell>
             <TitanTableCell className="text-right font-medium">{formatCurrency(payment.amountCents)}</TitanTableCell>
           </TitanTableRow>;
         })}

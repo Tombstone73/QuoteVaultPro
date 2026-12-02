@@ -1,9 +1,26 @@
-import { createContext, useContext, useRef, useState, type MouseEvent, type ReactNode } from "react";
-import { createPath } from "react-router-dom";
+import { createContext, forwardRef, useContext, useRef, useState, type MouseEvent, type ReactNode } from "react";
+import { createPath, type LinkProps } from "react-router-dom";
+import { WorkspaceLink } from "@/contexts/WorkspaceContext";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { isWorkspaceShellPath } from "./workspacePersistence";
 
 export const WorkspaceLinkPathContext = createContext(isWorkspaceShellPath);
+const OpenWorkspaceLinkContext = createContext<((path: string) => void) | null>(null);
+
+export const NewWorkspaceLink = forwardRef<HTMLAnchorElement, Omit<LinkProps, "to"> & { to: string }>(
+  ({ to, onClick, ...props }, ref) => {
+    const openWorkspaceLink = useContext(OpenWorkspaceLinkContext);
+    return <WorkspaceLink {...props} ref={ref} to={to} onClick={event => {
+      onClick?.(event);
+      if (openWorkspaceLink && !event.defaultPrevented && event.button === 0 &&
+          !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey && !props.target) {
+        event.preventDefault();
+        openWorkspaceLink(to);
+      }
+    }} />;
+  },
+);
+NewWorkspaceLink.displayName = "NewWorkspaceLink";
 
 function workspaceLink(event: MouseEvent<HTMLDivElement>, matchesWorkspace: (path: string) => boolean) {
   if (event.defaultPrevented || !(event.target instanceof Element)) return;
@@ -36,7 +53,7 @@ export function WorkspaceLinkActions({ children, navigate, openInNewTab }: {
     event.stopPropagation();
     openInNewTab(link.path);
   };
-  return <div className="contents"
+  return <OpenWorkspaceLinkContext.Provider value={openInNewTab}><div className="contents"
     onClickCapture={event => {
       if (event.button === 0 && (event.ctrlKey || event.metaKey)) openModified(event);
     }}
@@ -72,5 +89,5 @@ export function WorkspaceLinkActions({ children, navigate, openInNewTab }: {
         <DropdownMenuItem onSelect={() => { if (menu) openInNewTab(menu.path); }}>Open in New Workspace Tab</DropdownMenuItem>
       </DropdownMenuContent>
     </DropdownMenu>
-  </div>;
+  </div></OpenWorkspaceLinkContext.Provider>;
 }

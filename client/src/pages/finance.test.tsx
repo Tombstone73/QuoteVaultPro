@@ -6,7 +6,7 @@ const dashboardCard = readFileSync("client/src/components/dashboard/FulfillmentF
 
 describe("Payments page and dashboard shortcuts", () => {
   it("keeps list filters, sorting, and pagination server-backed in URL state", () => {
-    expect(paymentsPage).toContain("useSearchParams");
+    expect(paymentsPage).toContain("useWorkspaceSearchParams");
     expect(paymentsPage).toContain("/api/payments?");
     expect(paymentsPage).toContain('next.set("pageSize", String(PAGE_SIZE))');
     expect(paymentsPage).toContain('next.set("datePreset", datePreset)');
