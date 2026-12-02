@@ -7,6 +7,7 @@ import { orderLineItems, orders, products, productionJobs } from "@shared/schema
 import { isUnprintedCoroplastOrderSnapshot } from "@shared/blankCoroplast";
 
 import { db } from "../db";
+import { withOperationalEventScope } from '../services/operationalDependencyEvents';
 import { getRequestOrganizationId } from "../tenantContext";
 import { ensureProductionMapForOrg } from "../services/productionMapService";
 import { canonicalProductionOperations } from "../services/canonicalProductionOperations";
@@ -359,7 +360,7 @@ export function registerProductionConfigRoutes(
         if (!stationKey || !stepKey) return res.json({ success: true, data: null,
           warnings: ["Routing resolver missing station/step; no job created."] });
         const actorUserId = getUserId(req.user) ?? null;
-        const job = await db.transaction(async tx => {
+        const job = await withOperationalEventScope(() => db.transaction(async tx => {
           await assertProductionIntakeNotHeld(tx, organizationId, lineItem.id);
           const targetState = getInitialWorkflowState({ requiresDesign: Boolean(lineItem.requiresDesign),
             requiresPrepress: Boolean(lineItem.requiresPrepress), requiresProofApproval: Boolean(lineItem.requiresProofApproval) });
@@ -380,7 +381,7 @@ export function registerProductionConfigRoutes(
             .where(and(eq(productionJobs.organizationId, organizationId), eq(productionJobs.id, transition.activeOwnerJobId)))
             .limit(1);
           return out;
-        });
+        }));
 
         res.json({ success: true, data: job });
       } catch (error: any) {

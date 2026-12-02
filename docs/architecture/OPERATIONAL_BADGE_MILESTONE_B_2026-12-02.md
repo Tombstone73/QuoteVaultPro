@@ -24,6 +24,30 @@ completion route's Order update is an independent autocommit operation; audit,
 billing, workflow pill and auto-close follow-ups occur after that commit.
 `GET /api/orders/:id` billing-status recomputation remains unchanged.
 
+## B2.2 Design, proofing and prepress producer coverage
+
+`lineWorkflowOperationalDependencies` compares persisted workflow, lifecycle,
+proof requirement, Prepress requirement, bypass, quantity and previous/resulting
+station ownership already present in canonical mutations. It stages candidate
+keys only when those inputs change. It does not run a queue count in a write
+transaction. A Design `needs_design` to `in_design` move stays in the same badge
+bucket; a flatbed to roll ownership move names both boards and Overview.
+
+| Canonical state input / entry points | Mutation owner and actual transaction owner | Dependency keys / coverage | Tests and remaining gap |
+| --- | --- | --- | --- |
+| Line workflow and active station ownership; staff Design, Jobs, Orders, Prepress and production intake | `transitionLineItemWorkflowState`; caller transactions in `design.routes.ts`, `jobs.routes.ts`, `orders.routes.ts`, `prepress.routes.ts`, `productionConfig.routes.ts`, `CanonicalPrepressOperations`, `returnUpstreamService` | `design.queue`, `proofing.queue`, `prepress.queue`, `production.overview`, `production.flatbed`, `production.roll`, `fulfillment.queue` selected from before/after inputs | Selector and Design regressions pass. `productionScheduling` and `productionRunService` callers still need B2.3 scope review. |
+| Saved line requirement, quantity, bypass; Order editor and bypass route | `orders.routes.ts` outer transaction; `OrdersRepository.updateOrderLineItem` within it | Candidate proofing, Prepress, Design and fulfillment keys on actual input differences; notes and unchanged input stage none | Selector tests pass. Direct route/database integration pending. |
+| Proof draft, revision, combined package, send, response, cancellation, manual override, proof not required, canonical artwork auto-sync | `proofingService` called within `proofing.routes.ts`, `orderLineItemFiles.routes.ts`, `orders.routes.ts`, Design and Return Upstream transactions | `proofing.queue`, and `prepress.queue` where a loaded line requires Prepress; line workflow keys consolidate in the same scope | Proof draft commit/rollback harness, attachment bridge and Return Upstream regressions pass. Database-backed multi-line package test pending. |
+| Customer approval, rejection, revision request | `portal.service.ts` outer proof-action transaction, `CanonicalProofingOperations.recordResponse` | `proofing.queue`, potential `prepress.queue`, portal origin; no event on replay/no-op | Portal route wired to canonical service; direct portal event integration test pending. |
+| Prepress session start, completion, return and recovery | `prepress.routes.ts` and `CanonicalPrepressOperations` outer transactions; canonical workflow transition owns handoff | Workflow/ownership selector above; notes and issue metadata alone stage none | Prepress workflow regression needed with a database fixture. |
+| Order proof approval policy | `orders.routes.ts` independent autocommit update | `proofing.queue` only if saved policy differs | Direct route integration pending. |
+
+The canonical line and proofing services accept an executor supplied by their
+caller. They stage only when an event scope is active; they cannot infer commit
+from a borrowed executor. The remaining production-run/scheduling and inbound
+callers therefore remain **uncovered** until their transaction owners are
+wrapped in B2.3/B2.4. The existing 120-second sidebar poll remains required.
+
 ## B1 implementation status
 
 `server/services/operationalDependencyEvents.ts` now defines a typed, small

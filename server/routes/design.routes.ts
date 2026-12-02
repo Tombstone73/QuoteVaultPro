@@ -24,6 +24,7 @@ import {
   orders,
 } from "@shared/schema";
 import { db } from "../db";
+import { withOperationalEventScope } from "../services/operationalDependencyEvents";
 import { getRequestOrganizationId } from "../tenantContext";
 import {
   completeLineItemDesign,
@@ -224,7 +225,7 @@ const executeExplicitLineItemWorkflowAction = async (args: {
     return;
   }
 
-  const result = await db.transaction(async (tx) => {
+  const result = await withOperationalEventScope(() => db.transaction(async (tx) => {
     return transitionLineItemWorkflowState(tx, {
       organizationId,
       lineItemId: args.lineItemId,
@@ -233,7 +234,7 @@ const executeExplicitLineItemWorkflowAction = async (args: {
       note: args.note ?? null,
       metadata: { source: args.source },
     });
-  });
+  }));
 
   await db.insert(auditLogs).values({
     organizationId,
@@ -823,7 +824,7 @@ export function registerDesignRoutes(
         return res.status(404).json({ error: "Line item not found" });
       }
 
-      const result = await db.transaction(async (tx) => {
+      const result = await withOperationalEventScope(() => db.transaction(async (tx) => {
         const completed = await completeLineItemDesign(tx, {
           organizationId,
           lineItemId,
@@ -842,7 +843,7 @@ export function registerDesignRoutes(
         }
 
         return completed;
-      });
+      }));
 
       await db.insert(auditLogs).values({
         organizationId,

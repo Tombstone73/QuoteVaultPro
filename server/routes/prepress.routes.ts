@@ -43,6 +43,7 @@ import {
 } from "@shared/schema";
 import { resolveMaterialsOverrideModeFromOrgPreferences } from "@shared/materialsOverrideMode";
 import { db } from "../db";
+import { withOperationalEventScope } from "../services/operationalDependencyEvents";
 import { getRequestOrganizationId } from "../tenantContext";
 import { transitionLineItemWorkflowState } from "../services/lineItemWorkflowService";
 import { lockWorkflowLines } from "../services/workflowMutationLock";
@@ -2009,7 +2010,7 @@ export function registerPrepressQueueRoutes(
       const persistedOp = withServerDefaultsForOverride(parsed.data, userId);
       let updatedSpecsJson: Record<string, any> | null = null;
 
-      await db.transaction(async (tx) => {
+      await withOperationalEventScope(() => db.transaction(async (tx) => {
         await lockWorkflowLines(tx, organizationId, [lineItemId]);
         const [current] = await tx.select().from(orderLineItems).where(eq(orderLineItems.id, lineItemId));
         if (!current || new Date(current.updatedAt).getTime() !== new Date(context.lineItem.updatedAt).getTime()) {
@@ -2096,7 +2097,7 @@ export function registerPrepressQueueRoutes(
             diffSummary: effectiveForAudit.diffSummary,
           },
         });
-      });
+      }));
 
       const payload = await buildPrepressMaterialsEffectivePayload({
         organizationId,
@@ -2527,7 +2528,7 @@ export function registerPrepressQueueRoutes(
 
       lineItemId = parsed.data.lineItemId;
 
-      const result = await db.transaction(async (tx) => {
+      const result = await withOperationalEventScope(() => db.transaction(async (tx) => {
         await lockWorkflowLines(tx, orgId, [lineItemId]);
         startFailureStage = "load_line_item";
         // Get line item
@@ -2697,7 +2698,7 @@ export function registerPrepressQueueRoutes(
           lineItemWorkflowState: "in_prepress",
           resumed: false,
         };
-      });
+      }));
 
       res.json({ success: true, data: result });
     } catch (error: any) {
@@ -2734,7 +2735,7 @@ export function registerPrepressQueueRoutes(
 
           if (existingActiveSession[0]) {
             const recoveryOrganizationId = organizationId;
-            await db.transaction(async (tx) => {
+            await withOperationalEventScope(() => db.transaction(async (tx) => {
               await transitionLineItemWorkflowState(tx, {
                 organizationId: recoveryOrganizationId,
                 lineItemId,
@@ -2742,7 +2743,7 @@ export function registerPrepressQueueRoutes(
                 actorUserId: getUserId(req.user) ?? null,
                 metadata: { source: "prepress_session_collision_recovery" },
               });
-            });
+            }));
 
             return res.json({ success: true, data: existingActiveSession[0] });
           }
@@ -2786,7 +2787,7 @@ export function registerPrepressQueueRoutes(
       const [sessionRef] = await db.select({ lineItemId: prepressSessions.lineItemId })
         .from(prepressSessions).where(and(eq(prepressSessions.id, sessionId), eq(prepressSessions.organizationId, organizationId))).limit(1);
       if (!sessionRef) return res.status(404).json({ error: "Session not found" });
-      await db.transaction(async (tx) => {
+      await withOperationalEventScope(() => db.transaction(async (tx) => {
         await lockWorkflowLines(tx, organizationId, [sessionRef.lineItemId]);
         const [existingSession] = await tx.select().from(prepressSessions).where(and(
           eq(prepressSessions.id, sessionId), eq(prepressSessions.organizationId, organizationId),
@@ -2808,7 +2809,7 @@ export function registerPrepressQueueRoutes(
         await tx.update(prepressSessions).set(updates).where(and(
           eq(prepressSessions.id, sessionId), eq(prepressSessions.organizationId, organizationId), eq(prepressSessions.status, "active"),
         ));
-      });
+      }));
 
       res.json({ success: true });
     } catch (error: any) {
@@ -2832,7 +2833,7 @@ export function registerPrepressQueueRoutes(
 
       const sessionId = req.params.id;
 
-      const result = await db.transaction(async (tx) => {
+      const result = await withOperationalEventScope(() => db.transaction(async (tx) => {
         completeFailureStage = "load_session";
         // Get session
         const sessions = await tx
@@ -3077,7 +3078,7 @@ export function registerPrepressQueueRoutes(
           stationKey: workflowTransition.activeOwnerStationKey,
           stepKey: workflowTransition.activeOwnerStepKey,
         };
-      });
+      }));
 
       const bridgeResults = await Promise.all(result.finalArtworkFiles.map(async (file) => {
         try {
@@ -3294,7 +3295,7 @@ export function registerPrepressQueueRoutes(
       const effectiveFingerprint = effectivePayload?.effectiveFingerprint || buildEffectiveMaterialsFingerprint([]);
 
       // 5. Close prepress owner and create the downstream owner in one transaction.
-      const handoffResult = await db.transaction(async (tx) => {
+      const handoffResult = await withOperationalEventScope(() => db.transaction(async (tx) => {
         const workflowTransition = await transitionLineItemWorkflowState(tx, {
           organizationId,
           lineItemId,
@@ -3394,7 +3395,7 @@ export function registerPrepressQueueRoutes(
         });
 
         return workflowTransition;
-      });
+      }));
 
       if (process.env.NODE_ENV !== "production") {
         console.log(`[DEV][Send to Print] lineItemId=${lineItemId} productionJobId=${handoffResult.activeOwnerJobId} station=${handoffResult.activeOwnerStationKey} step=${handoffResult.activeOwnerStepKey}`);
@@ -3470,7 +3471,7 @@ export function registerPrepressQueueRoutes(
         return res.status(404).json({ error: "Line item not found" });
       }
 
-      const result = await db.transaction(async (tx) => {
+      const result = await withOperationalEventScope(() => db.transaction(async (tx) => {
         // 1. Check for active downstream job and complete it, creating prepress job
         const activeJob = await findActiveJobForLineItem(tx, {
           organizationId,
@@ -3593,7 +3594,7 @@ export function registerPrepressQueueRoutes(
         });
 
         return { sessionId, prepressJobId };
-      });
+      }));
 
       if (process.env.NODE_ENV !== "production") {
         console.log(`[DEV][Send to Prepress] lineItemId=${lineItemId} prepressJobId=${result.prepressJobId} userId=${userId}`);

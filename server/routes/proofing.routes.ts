@@ -21,6 +21,7 @@ import { getProofVersionFile, readProofVersionFile } from "../services/proofingS
 
 import type { Express } from "express";
 import { db } from "../db";
+import { withOperationalEventScope } from "../services/operationalDependencyEvents";
 import { eq } from "drizzle-orm";
 import { auditLogs, organizations } from "@shared/schema";
 import { z } from "zod";
@@ -327,11 +328,11 @@ export function registerProofingRoutes(
 
       const parsed = z.object({ sourceId: z.string().trim().min(1).optional() }).safeParse(req.body ?? {});
       if (!parsed.success) return res.status(400).json({ success: false, message: fromZodError(parsed.error).message });
-      const result = await db.transaction(async (tx) => generateLineItemArtworkPreviewDerivative(tx, {
+      const result = await withOperationalEventScope(() => db.transaction(async (tx) => generateLineItemArtworkPreviewDerivative(tx, {
         organizationId,
         lineItemId: String(req.params.lineItemId),
         sourceId: parsed.data.sourceId ?? null,
-      }));
+      })));
 
       return res.json({ success: true, data: result, message: result.message });
     } catch (error: any) {
@@ -378,7 +379,7 @@ export function registerProofingRoutes(
       const key = z.string().uuid().optional().safeParse(req.headers["idempotency-key"]);
       if (!key.success) return res.status(400).json({ success: false, error: "Invalid proof generation request identity." });
       const requestId = key.data;
-      const created = await db.transaction(async (tx) => runProofGenerationRequest(tx, {
+      const created = await withOperationalEventScope(() => db.transaction(async (tx) => runProofGenerationRequest(tx, {
         organizationId, actorUserId: userId, requestId,
         fingerprint: JSON.stringify({ path: req.path, body: parsed.data }),
       }, async () => {
@@ -407,7 +408,7 @@ export function registerProofingRoutes(
           userAgent: req.headers["user-agent"] || null,
         } as any);
         return result;
-      }));
+      })));
 
       return res.json({ success: true, data: created });
     } catch (error: any) {
@@ -474,7 +475,7 @@ export function registerProofingRoutes(
       const key = z.string().uuid().optional().safeParse(req.headers["idempotency-key"]);
       if (!key.success) return res.status(400).json({ success: false, error: "Invalid proof generation request identity." });
       const requestId = key.data;
-      const created = await db.transaction(async (tx) => runProofGenerationRequest(tx, {
+      const created = await withOperationalEventScope(() => db.transaction(async (tx) => runProofGenerationRequest(tx, {
         organizationId, actorUserId: userId, requestId,
         fingerprint: JSON.stringify({ path: req.path, body: parsed.data }),
       }, async () => {
@@ -548,7 +549,7 @@ export function registerProofingRoutes(
         } as any);
 
         return { proofVersion, proofing };
-      }));
+      })));
 
       return res.json({ success: true, data: created });
     } catch (error: any) {
@@ -601,7 +602,7 @@ export function registerProofingRoutes(
 
       type EmailPayload = { deliveryAttemptId: string; to: string; rawToken: string; versionNumber: number; sentToName: string | null; customerMessage: string | null; subject: string | null };
 
-      const { emailPayload: proofEmailPayload, ...result } = await db.transaction(async (tx) => {
+      const { emailPayload: proofEmailPayload, ...result } = await withOperationalEventScope(() => db.transaction(async (tx) => {
         const created = await createAndSendProofVersion(tx, {
           organizationId,
           lineItemId,
@@ -668,7 +669,7 @@ export function registerProofingRoutes(
         });
 
         return { ...created, proofing, emailPayload };
-      });
+      }));
 
       // Send email after transaction commits — failure is logged but does not roll back.
       const delivery = proofEmailPayload ? await deliverProofEmail({
@@ -717,7 +718,7 @@ export function registerProofingRoutes(
       const customerVisibleDisclaimer = await loadOrgProofDisclaimer(organizationId);
       type SendEmailPayload = { deliveryAttemptId: string; to: string; rawToken: string; versionNumber: number; sentToName: string | null; customerMessage: string | null; subject: string | null };
 
-      const { emailPayload: sendEmailPayload, ...result } = await db.transaction(async (tx) => {
+      const { emailPayload: sendEmailPayload, ...result } = await withOperationalEventScope(() => db.transaction(async (tx) => {
         const deliveryAttemptId = normalizedSentToEmail ? await claimProofEmailDelivery(tx, { organizationId, actorUserId: userId, proofVersionId: String(req.params.proofVersionId), requestId: req.get("Idempotency-Key") }) : null;
         const sendResult = await canonicalProofingOperations.sendVersion(tx, {
           organizationId,
@@ -779,7 +780,7 @@ export function registerProofingRoutes(
         });
 
         return { ...sendResult, proofing, emailPayload };
-      });
+      }));
 
       const delivery = sendEmailPayload ? await deliverProofEmail({
         organizationId, attemptId: sendEmailPayload.deliveryAttemptId, to: sendEmailPayload.to,
@@ -829,7 +830,7 @@ export function registerProofingRoutes(
       const customerVisibleDisclaimer = await loadOrgProofDisclaimer(organizationId);
       type ResendEmailPayload = { deliveryAttemptId: string; to: string; rawToken: string; versionNumber: number; sentToName: string | null; customerMessage: string | null; subject: string | null };
 
-      const { emailPayload: resendEmailPayload, ...result } = await db.transaction(async (tx) => {
+      const { emailPayload: resendEmailPayload, ...result } = await withOperationalEventScope(() => db.transaction(async (tx) => {
         const deliveryAttemptId = normalizedSentToEmail ? await claimProofEmailDelivery(tx, { organizationId, actorUserId: userId, proofVersionId: String(req.params.proofVersionId), requestId: req.get("Idempotency-Key") }) : null;
         const resendResult = await resendProofVersion(tx, {
           organizationId,
@@ -884,7 +885,7 @@ export function registerProofingRoutes(
         });
 
         return { ...resendResult, proofing, emailPayload };
-      });
+      }));
 
       const delivery = resendEmailPayload ? await deliverProofEmail({
         organizationId, attemptId: resendEmailPayload.deliveryAttemptId, to: resendEmailPayload.to,
@@ -921,7 +922,7 @@ export function registerProofingRoutes(
         return res.status(400).json({ error: fromZodError(parsed.error).message });
       }
 
-      const result = await db.transaction(async (tx) => {
+      const result = await withOperationalEventScope(() => db.transaction(async (tx) => {
         const cancelResult = await cancelProofVersion(tx, {
           organizationId,
           proofVersionId: String(req.params.proofVersionId),
@@ -963,7 +964,7 @@ export function registerProofingRoutes(
           status: cancelResult.proofVersion.status,
           proofing,
         };
-      });
+      }));
 
       return res.json({ success: true, data: result, message: "Proof version cancelled." });
     } catch (error: any) {
@@ -993,7 +994,7 @@ export function registerProofingRoutes(
         return res.status(400).json({ error: fromZodError(parsed.error).message });
       }
 
-      const result = await db.transaction(async (tx) => {
+      const result = await withOperationalEventScope(() => db.transaction(async (tx) => {
         const responseResult = await canonicalProofingOperations.recordResponse(tx, {
           organizationId,
           proofVersionId: String(req.params.proofVersionId),
@@ -1033,7 +1034,7 @@ export function registerProofingRoutes(
           ...responseResult,
           proofing,
         };
-      });
+      }));
 
       return res.json({ success: true, data: result });
     } catch (error: any) {
@@ -1053,10 +1054,10 @@ export function registerProofingRoutes(
       }).strict().safeParse(req.body);
       if (!parsed.success) return res.status(400).json({ error: fromZodError(parsed.error).message });
       const lineItemId = String(req.params.lineItemId);
-      const result = await db.transaction(async tx => {
+      const result = await withOperationalEventScope(() => db.transaction(async tx => {
         const release = await releaseProofToProductionEarly(tx, { ...parsed.data, organizationId, actorUserId, lineItemId });
         return { ...release, proofing: await resolveLineItemProofingTruth(tx, { organizationId, lineItemId }) };
-      });
+      }));
       return res.json({ success: true, data: result });
     } catch (error: any) {
       return res.status(error.statusCode || 500).json({ error: error.message || "Early release failed", code: error.code });
@@ -1082,7 +1083,7 @@ export function registerProofingRoutes(
       }
 
       const lineItemId = String(req.params.lineItemId);
-      const result = await db.transaction(async (tx) => {
+      const result = await withOperationalEventScope(() => db.transaction(async (tx) => {
         const overrideResult = await recordManualProofApprovalOverride(tx, {
           organizationId,
           lineItemId,
@@ -1124,7 +1125,7 @@ export function registerProofingRoutes(
           ...overrideResult,
           proofing,
         };
-      });
+      }));
 
       return res.json({ success: true, data: result });
     } catch (error: any) {
@@ -1156,7 +1157,7 @@ export function registerProofingRoutes(
         return res.status(400).json({ error: fromZodError(parsed.error).message });
       }
 
-      const result = await db.transaction(async (tx) => {
+      const result = await withOperationalEventScope(() => db.transaction(async (tx) => {
         const overrides = await recordManualProofApprovalOverrides(tx, {
           organizationId,
           lineItemIds: parsed.data.lineItemIds,
@@ -1199,7 +1200,7 @@ export function registerProofingRoutes(
           });
         }
         return { items };
-      });
+      }));
 
       return res.json({ success: true, data: result });
     } catch (error: any) {
@@ -1226,7 +1227,7 @@ export function registerProofingRoutes(
         return res.status(400).json({ success: false, message: fromZodError(parsed.error).message });
       }
 
-      const result = await db.transaction(async (tx) => {
+      const result = await withOperationalEventScope(() => db.transaction(async (tx) => {
         const markResult = await markLineItemProofNotRequired(tx, {
           organizationId,
           lineItemId: String(req.params.lineItemId),
@@ -1239,7 +1240,7 @@ export function registerProofingRoutes(
           lineItemId: String(req.params.lineItemId),
         });
         return { ...markResult, proofing };
-      });
+      }));
 
       return res.json({ success: true, data: result, message: "Proof gate removed for this line item." });
     } catch (error: any) {

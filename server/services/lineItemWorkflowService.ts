@@ -12,6 +12,8 @@ import { resolvePostPrepressProductionRoute } from "./productionRoutingResolver"
 import { syncParentOrderForOperationalChildren } from "./orderWorkflowSyncService";
 import { resolveLineItemProofReleaseGate } from "./proofGateService";
 import { readPrepressProductionDestinationOverride } from "@shared/productionStations";
+import { hasOperationalEventScope } from './operationalDependencyEvents';
+import { stageLineWorkflowOperationalDependencies } from './lineWorkflowOperationalDependencies';
 
 export const NON_TERMINAL_WORKFLOW_STATES: LineItemWorkflowState[] = [
   "new",
@@ -488,6 +490,8 @@ export async function transitionLineItemWorkflowState(tx: any, args: {
     organizationId: args.organizationId,
     lineItemId: args.lineItemId,
   });
+  const previousWorkflowInput = { workflowState: lineItem.workflowState, lifecycleStatus: lineItem.status,
+    requiresProofApproval: lineItem.requiresProofApproval, requiresPrepress: lineItem.requiresPrepress };
 
   if (args.toState === 'canceled') {
     const [member] = await tx.select({ id: productionRunMembers.id }).from(productionRunMembers)
@@ -592,6 +596,15 @@ export async function transitionLineItemWorkflowState(tx: any, args: {
     organizationId: args.organizationId,
     lineItemId: args.lineItemId,
   });
+  const stageTransition = (nextOwnerStationKey: string | null, nextStatus: string) => {
+    if (!hasOperationalEventScope()) return;
+    stageLineWorkflowOperationalDependencies({ organizationId: args.organizationId, lineItemId: lineItem.id,
+      previous: { ...previousWorkflowInput, ownerStationKey: activeJob?.stationKey ?? null },
+      next: { workflowState: args.toState, lifecycleStatus: nextStatus,
+        requiresProofApproval: args.toState === 'awaiting_proof_approval' ? true : lineItem.requiresProofApproval,
+        requiresPrepress: ['ready_for_prepress', 'in_prepress'].includes(args.toState) ? true : lineItem.requiresPrepress,
+        ownerStationKey: nextOwnerStationKey }, origin: 'staff' });
+  };
 
   const fromState = deriveLegacyWorkflowState({
     workflowState: lineItem.workflowState,
@@ -707,6 +720,7 @@ export async function transitionLineItemWorkflowState(tx: any, args: {
       });
     }
 
+    stageTransition(invariant.activeOwnerStationKey, lifecycleStatus);
     return {
       lineItemId: lineItem.id,
       fromState,
@@ -803,6 +817,7 @@ export async function transitionLineItemWorkflowState(tx: any, args: {
     });
   }
 
+  stageTransition(invariant.activeOwnerStationKey, lifecycleStatus);
   return {
     lineItemId: lineItem.id,
     fromState,

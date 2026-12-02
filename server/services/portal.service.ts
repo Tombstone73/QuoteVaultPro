@@ -21,7 +21,7 @@ import type { Request } from "express";
 import { z } from "zod";
 
 import { db } from "../db";
-import { withOperationalEventScope } from './operationalDependencyEvents';
+import { recordOperationalDependency, withOperationalEventScope } from './operationalDependencyEvents';
 import {
   auditLogs,
   companySettings,
@@ -782,6 +782,7 @@ type PortalProofRow = {
   fulfillmentStatus: string | null;
   shippingMethod: string | null;
   lineItemId: string;
+  requiresPrepress: boolean | null;
   lineItemDescription: string;
   lineItemQuantity: number | null;
   lineItemWidth: unknown;
@@ -3156,6 +3157,7 @@ async function loadPortalProofRows(scope: PortalScope, proofId?: string, tx: any
       fulfillmentStatus: orders.fulfillmentStatus,
       shippingMethod: orders.shippingMethod,
       lineItemId: lineItemProofVersions.lineItemId,
+      requiresPrepress: orderLineItems.requiresPrepress,
       lineItemDescription: orderLineItems.description,
       lineItemQuantity: orderLineItems.quantity,
       lineItemWidth: orderLineItems.width,
@@ -3316,7 +3318,7 @@ export async function submitPortalProofAction(req: Request, proofId: string, act
   const note = typeof req.body?.note === "string" ? req.body.note.slice(0, 2000) : null;
 
   try {
-    const result = await db.transaction(async (tx) => {
+    const result = await withOperationalEventScope(() => db.transaction(async (tx) => {
       const [row] = await loadPortalProofRows(scope, proofId, tx);
       if (!row) return null;
 
@@ -3351,6 +3353,8 @@ export async function submitPortalProofAction(req: Request, proofId: string, act
         decision: proofActionDecision(action),
         responseNotes: note,
       });
+      recordOperationalDependency({ organizationId: scope.organizationId, entityId: row.lineItemId,
+        dependencies: row.requiresPrepress ? ['proofing.queue', 'prepress.queue'] : ['proofing.queue'], origin: 'portal' });
 
       await tx.insert(auditLogs).values({
         organizationId: scope.organizationId,
@@ -3390,7 +3394,7 @@ export async function submitPortalProofAction(req: Request, proofId: string, act
         proof: mapPortalProofRow(updatedRow, await loadPortalProofHistory(scope, updatedRow.lineItemId, tx)),
         message: portalProofActionMessage(action, "Awaiting Your Approval"),
       };
-    });
+    }), { origin: 'portal' });
 
     return result;
   } catch (error: any) {

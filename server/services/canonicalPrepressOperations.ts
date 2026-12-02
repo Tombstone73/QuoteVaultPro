@@ -6,6 +6,7 @@ import { db } from "../db";
 import { ReturnToPrepressError, returnProductionJobsToPrepressInTransaction } from "./productionReturnToPrepressService";
 import { findActiveJobForLineItem, isPrepressOwnershipJob } from "./productionOwnership";
 import { lockWorkflowLines } from "./workflowMutationLock";
+import { withOperationalEventScope } from './operationalDependencyEvents';
 
 /**
  * The safe Prepress recovery boundary.  It intentionally owns only the
@@ -40,7 +41,7 @@ export class CanonicalPrepressOperations {
     jobIds: string[];
     reason: string;
   }) {
-    return db.transaction((tx) => returnProductionJobsToPrepressInTransaction(tx, input));
+    return withOperationalEventScope(() => db.transaction((tx) => returnProductionJobsToPrepressInTransaction(tx, input)));
   }
 
   async returnLineItemFromProduction(input: {

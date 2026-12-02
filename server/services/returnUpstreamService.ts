@@ -4,6 +4,7 @@ import { auditLogs, orderLineItems, orders, prepressSessions, productionJobs, pr
 import { ACTIVE_PRODUCTION_RUN_STATUSES } from "@shared/productionRunLifecycle";
 import { isCanceledOrder, isTerminalProductionStatus } from "@shared/operationalState";
 import { db } from "../db";
+import { withOperationalEventScope } from './operationalDependencyEvents';
 import { lockWorkflowLines } from "./workflowMutationLock";
 import { isPrepressOwnershipJob } from "./productionOwnership";
 import { transitionLineItemWorkflowState } from "./lineItemWorkflowService";
@@ -29,7 +30,7 @@ export class ReturnUpstreamError extends Error {
 }
 
 export async function returnUpstream(input: ReturnUpstreamInput) {
-  return db.transaction((tx) => returnUpstreamInTransaction(tx, input));
+  return withOperationalEventScope(() => db.transaction((tx) => returnUpstreamInTransaction(tx, input)));
 }
 
 /** All decisions and audit writes share the caller's transaction. Never call with the global db executor. */

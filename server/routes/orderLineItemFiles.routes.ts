@@ -16,6 +16,7 @@ import type { Express } from "express";
 import { randomUUID } from "node:crypto";
 import { eq, and, desc, sql, inArray, ne } from "drizzle-orm";
 import { db } from "../db";
+import { withOperationalEventScope } from "../services/operationalDependencyEvents";
 import {
   orders,
   orderLineItems,
@@ -771,7 +772,7 @@ export function registerOrderLineItemFileRoutes(
             : (c.fileName || guessFileNameFromKey(c.fileKey));
 
           if (createsOrdinaryArtwork && c.kind === "existing-file-record") {
-            await db.transaction((tx) => canonicalArtworkWriteService.attachSourceArtwork({
+            await withOperationalEventScope(() => db.transaction((tx) => canonicalArtworkWriteService.attachSourceArtwork({
               tx,
               organizationId,
               orderId,
@@ -780,7 +781,7 @@ export function registerOrderLineItemFileRoutes(
               side: "na",
               actorUserId: userId ?? null,
               origin: "staff_upload",
-            }));
+            })));
           }
           const asset: any = finalized?.linkedRecord ?? await assetRepository.createAsset(organizationId, {
             fileRecordId: candidateFileRecordId,
@@ -900,14 +901,14 @@ export function registerOrderLineItemFileRoutes(
       }
       if (userId) {
         try {
-          await db.transaction((tx) =>
+          await withOperationalEventScope(() => db.transaction((tx) =>
             autoSyncCanonicalProofForLineItem(tx, {
               organizationId,
               lineItemId,
               actorUserId: userId,
               reason: "artwork_saved",
             }),
-          );
+          ));
         } catch (proofSyncError) {
           console.error("[OrderLineItemFiles:POST] Auto proof sync failed (non-fatal)", proofSyncError);
         }
@@ -935,7 +936,7 @@ export function registerOrderLineItemFileRoutes(
     }
 
     try {
-      const updated = await db.transaction(async (tx) => {
+      const updated = await withOperationalEventScope(() => db.transaction(async (tx) => {
         const assigned = await assignOrderLineItemArtworkSide({
         organizationId,
         orderId,
@@ -1192,7 +1193,7 @@ export function registerOrderLineItemFileRoutes(
             .where(and(eq(orderLineItems.id, lineItemId), eq(orderLineItems.orderId, orderId)));
         }
         return assigned;
-      });
+      }));
 
       const userId = getUserId(req.user);
       try {
@@ -1213,12 +1214,12 @@ export function registerOrderLineItemFileRoutes(
 
       if (userId) {
         try {
-          await db.transaction((tx) => autoSyncCanonicalProofForLineItem(tx, {
+          await withOperationalEventScope(() => db.transaction((tx) => autoSyncCanonicalProofForLineItem(tx, {
             organizationId,
             lineItemId,
             actorUserId: userId,
             reason: "artwork_saved",
-          }));
+          })));
         } catch (proofSyncError) {
           console.warn("[OrderLineItemFiles:ARTWORK_SIDE] Proof sync failed after assignment", proofSyncError);
         }
@@ -1320,7 +1321,7 @@ export function registerOrderLineItemFileRoutes(
     }
 
     try {
-      const result = await db.transaction(async (tx) => {
+      const result = await withOperationalEventScope(() => db.transaction(async (tx) => {
         const [lineItem] = await tx.select({ id: orderLineItems.id, quantity: orderLineItems.quantity })
           .from(orderLineItems)
           .innerJoin(orders, eq(orders.id, orderLineItems.orderId))
@@ -1469,7 +1470,7 @@ export function registerOrderLineItemFileRoutes(
             finalFileIds: mappedFinals.map((file) => file.id),
           },
         };
-      });
+      }));
       await storage.createOrderAuditLog({
         orderId, orderLineItemId: lineItemId, userId: getUserId(req.user), userName: `${req.user.firstName || ""} ${req.user.lastName || ""}`.trim() || req.user.email,
         actionType: "artwork_allocation_updated", fromStatus: null, toStatus: null,
@@ -1506,7 +1507,7 @@ export function registerOrderLineItemFileRoutes(
       const actorUserId = getUserId(req.user);
 
       // First try: DB-backed order attachments (some legacy/alternate UIs store these here)
-      const deletedAttachment = await db.transaction(async (tx) => {
+      const deletedAttachment = await withOperationalEventScope(() => db.transaction(async (tx) => {
         // Do this before deleting the attachment: the foreign key deliberately
         // nulls sourceOrderAttachmentId on delete, which would otherwise erase
         // the only safe identity for the original-file mirror.
@@ -1563,7 +1564,7 @@ export function registerOrderLineItemFileRoutes(
           }
         }
         return removed;
-      });
+      }));
 
       if (deletedAttachment.length) {
         const record = deletedAttachment[0];
@@ -1802,7 +1803,7 @@ export function registerOrderLineItemFileRoutes(
         removedAsset = null;
       }
 
-      await db.transaction(async (tx) => {
+      await withOperationalEventScope(() => db.transaction(async (tx) => {
         await tx.delete(assetLinks).where(and(
           eq(assetLinks.organizationId, organizationId),
           eq(assetLinks.assetId, fileId),
@@ -1830,7 +1831,7 @@ export function registerOrderLineItemFileRoutes(
             reason: "artwork_deleted",
           });
         }
-      });
+      }));
 
       try {
         const userId = getUserId(req.user);

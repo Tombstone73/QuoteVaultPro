@@ -27,6 +27,7 @@ import { fromZodError } from "zod-validation-error";
 import { eq, and } from "drizzle-orm";
 import { storage } from "../storage";
 import { db } from "../db";
+import { withOperationalEventScope } from '../services/operationalDependencyEvents';
 import { getRequestOrganizationId } from "../tenantContext";
 import { transitionLineItemWorkflowState } from "../services/lineItemWorkflowService";
 import { orderLineItems, orders, auditLogs } from "@shared/schema";
@@ -166,7 +167,7 @@ export function registerJobsRoutes(
         return res.status(404).json({ error: "Line item not found" });
       }
 
-      const result = await db.transaction(async (tx) => {
+      const result = await withOperationalEventScope(() => db.transaction(async (tx) => {
         return transitionLineItemWorkflowState(tx, {
           organizationId,
           lineItemId,
@@ -175,7 +176,7 @@ export function registerJobsRoutes(
           note: parsed.data.note ?? null,
           metadata: { source: "api_line_item_workflow_transition" },
         });
-      });
+      }));
 
       await db.insert(auditLogs).values({
         organizationId,

@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, jest, test } from "@jest/globals";
 import { auditLogs, lineItemProofVersions, orderAttachments, orderAuditLog, orderLineItems, prepressSessions, productionEvents } from "@shared/schema";
 import { scriptedWorkflowTx } from "./helpers/scriptedWorkflowTx";
+import { subscribeToOperationalEvents, withOperationalEventScope, type OperationalDependencyEvent } from '../services/operationalDependencyEvents';
 
 // Real proof bridge, auto-sync, version creation and upstream orchestration;
 // database results and external boundaries are simulated, with no live I/O.
@@ -66,6 +67,26 @@ beforeEach(() => {
 });
 
 describe("canonical proof attachment bridge", () => {
+  test('a committed proof draft stages proofing and prepress; aborted scope publishes nothing', async () => {
+    const events: OperationalDependencyEvent[] = [];
+    const unsubscribe = subscribeToOperationalEvents(event => { events.push(event); });
+    try {
+      const committed = scriptedWorkflowTx(versionReads('proof-attachment'));
+      await withOperationalEventScope(async () => {
+        await createLineItemProofVersion(committed.tx, { ...input, proofFileId: 'proof-attachment', createdByUserId: 'actor' });
+        expect(events).toHaveLength(0);
+      });
+      expect(events[0]).toMatchObject({ organizationId: 'tenant', entityIds: ['line'],
+        dependencies: ['prepress.queue', 'proofing.queue'] });
+
+      const aborted = scriptedWorkflowTx(versionReads('proof-attachment'));
+      await expect(withOperationalEventScope(async () => {
+        await createLineItemProofVersion(aborted.tx, { ...input, proofFileId: 'proof-attachment', createdByUserId: 'actor' });
+        throw new Error('rollback');
+      })).rejects.toThrow('rollback');
+      expect(events).toHaveLength(1);
+    } finally { unsubscribe(); }
+  });
   test.each(["artwork", "reference", "attachment"])("preserves %s and creates a proof-role reference to the same file", async role => {
     const source = { ...artwork, role };
     const before = structuredClone(source);

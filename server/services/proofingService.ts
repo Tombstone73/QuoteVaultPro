@@ -4,6 +4,7 @@ import { FulfillmentDashboardRepo } from "./fulfillment/repository";
 import { findActiveJobForLineItem } from "./productionOwnership";
 import { lockWorkflowLines, lockProofWorkflowLines } from "./workflowMutationLock";
 import { getOrderCreditHold } from "./orderCreditHoldService";
+import { hasOperationalEventScope, recordOperationalDependency } from './operationalDependencyEvents';
 import { and, desc, eq, inArray, isNotNull, isNull, ne, notInArray, or, sql } from "drizzle-orm";
 import { PDFDocument } from "pdf-lib";
 
@@ -72,6 +73,13 @@ import {
 import { resolveProofArtworkLayout } from "@shared/proofArtwork";
 import { buildArtworkAllocationStatus } from "@shared/artworkAllocation";
 import { lineItemArtworkReadResolver } from "./artwork/LineItemArtworkReadResolver";
+
+function stageProofQueueMutation(organizationId: string,
+  lines: readonly { lineItemId: string; requiresPrepress?: boolean | null }[]) {
+  if (!hasOperationalEventScope()) return;
+  for (const line of lines) recordOperationalDependency({ organizationId, entityId: line.lineItemId,
+    dependencies: line.requiresPrepress ? ['proofing.queue', 'prepress.queue'] : ['proofing.queue'], origin: 'staff' });
+}
 
 type ProofDecision = "approved" | "rejected" | "revision_requested";
 type ProofVersionStatus = "draft" | "awaiting_response" | "approved" | "rejected" | "revision_requested" | "cancelled" | "superseded";
@@ -1567,6 +1575,11 @@ export async function createGeneratedCombinedProofVersion(tx: any, args: {
     quantitySnapshot: item.snapshot.quantity == null ? null : String(item.snapshot.quantity),
   }))).onConflictDoNothing();
 
+  if (hasOperationalEventScope()) for (const member of members) {
+    recordOperationalDependency({ organizationId: args.organizationId, entityId: member.snapshot.lineItemId,
+      dependencies: ['proofing.queue'], origin: 'staff' });
+  }
+
   return {
     proofVersion,
     artifact,
@@ -2822,6 +2835,7 @@ export async function retireProofAuthorityForUpstream(tx: any, args: {
     : [];
   await tx.update(orderLineItems).set({ approvedProofVersionId: null, updatedAt: new Date() })
     .where(and(eq(orderLineItems.id, args.lineItemId), eq(orderLineItems.orderId, args.orderId)));
+  if (line.approvedProofVersionId || superseded.length) stageProofQueueMutation(args.organizationId, [line]);
   return {
     priorApprovedProofVersionId: line.approvedProofVersionId,
     priorProofs: related.map((version: any) => ({ id: version.id, status: version.status, versionNumber: version.versionNumber })),
@@ -2922,6 +2936,7 @@ export async function autoSyncCanonicalProofForLineItem(tx: any, args: {
           toState: workflowTransition.toState,
         });
 
+        stageProofQueueMutation(args.organizationId, [lineItem]);
         return { status: "invalidated", toState: workflowTransition.toState };
       }
 
@@ -2932,6 +2947,7 @@ export async function autoSyncCanonicalProofForLineItem(tx: any, args: {
         toState: lineItem.workflowState,
       });
 
+      stageProofQueueMutation(args.organizationId, [lineItem]);
       return { status: "invalidated", toState: lineItem.workflowState };
     }
 
@@ -3095,6 +3111,7 @@ export async function cancelProofVersion(tx: any, args: {
         });
       }
 
+      stageProofQueueMutation(args.organizationId, packageLineItems);
       return {
         proofVersion: updatedDraft,
         lineItem: packageLineItems[0],
@@ -3163,6 +3180,7 @@ export async function cancelProofVersion(tx: any, args: {
       });
     }
 
+    stageProofQueueMutation(args.organizationId, packageLineItems);
     return {
       proofVersion: updatedVersion,
       lineItem,
@@ -3839,6 +3857,7 @@ export async function createLineItemProofVersion(tx: any, args: {
       });
     }
 
+    stageProofQueueMutation(args.organizationId, revisionMembers.length ? revisionMembers : [lineItem]);
     return created;
   } catch (error: any) {
     normalizeProofingWriteError(error);
@@ -3987,6 +4006,7 @@ export async function markProofVersionSent(tx: any, args: {
       });
     }
 
+    stageProofQueueMutation(args.organizationId, packageLineItems);
     return { proofVersion: updatedVersion, workflowTransition: workflowTransitions[0], workflowTransitions };
   } catch (error: any) {
     normalizeProofingWriteError(error);
@@ -4130,6 +4150,7 @@ export async function recordProofResponse(tx: any, args: {
       });
     }
 
+    stageProofQueueMutation(args.organizationId, packageLineItems);
     return {
       approval,
       workflowTransition: workflowTransitions[0],
@@ -4328,6 +4349,7 @@ export async function recordManualProofApprovalOverride(tx: any, args: {
       },
     });
 
+    stageProofQueueMutation(args.organizationId, [lineItem]);
     return {
       manualApprovalOverride,
       workflowTransition,
@@ -4441,6 +4463,7 @@ export async function markLineItemProofNotRequired(tx: any, args: {
     },
   });
 
+  stageProofQueueMutation(args.organizationId, [lineItem]);
   return {
     lineItemId: lineItem.lineItemId,
     workflowTransition,
