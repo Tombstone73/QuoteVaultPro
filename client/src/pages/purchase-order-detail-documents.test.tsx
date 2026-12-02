@@ -4,11 +4,17 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, jest, test } from "@jest/globals";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import PurchaseOrderDetailPage from "./purchase-order-detail";
+import { openAuthenticatedPdfPreview } from "@/lib/authenticatedPdfPreview";
 
 const fixture = { id: "order with space", poNumber: "PO-200", version: 1, revision: null as number | null,
-  status: "draft", paymentMethod: "check", vendor: { name: "Synthetic vendor" }, lineItems: [], revisions: [], timeline: [] };
+  status: "draft", grandTotal: "500.75", paymentMethod: "check", vendor: { name: "Synthetic vendor" }, lineItems: [], revisions: [], timeline: [] };
 const mutation = { isPending: false };
-const role = { isAdminOrOwner: true };
+const role = { isAdminOrOwner: true, activeOrgId: "org-1" };
+const checkAlignmentKey = "titanos:vendor-check:alignment:v1:user-1:org-1";
+const openPreview = jest.mocked(openAuthenticatedPdfPreview);
+
+jest.mock("@/lib/authenticatedPdfPreview", () => ({ openAuthenticatedPdfPreview: jest.fn() }));
+jest.mock("@/hooks/useAuth", () => ({ useAuth: () => ({ user: { id: "user-1" } }) }));
 
 jest.mock("@/lib/apiConfig", () => ({ getApiUrl: (path: string) => "https://api.example.invalid" + path }));
 jest.mock("@/contexts/WorkspaceContext", () => ({
@@ -51,6 +57,8 @@ beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   Object.defineProperty(crypto, "randomUUID", { configurable: true, value: randomUUID });
   fixture.status = "draft";
+  openPreview.mockReset().mockResolvedValue(undefined);
+  localStorage.removeItem(checkAlignmentKey);
   fixture.revision = null;
   mutation.isPending = false;
   role.isAdminOrOwner = true;
@@ -160,7 +168,56 @@ test("hides unreliable balances and restricts payment actions to the purchasing 
   fetchList.mockResolvedValue(response(provisional));
   await act(async () => render());
   expect(action("header button", "Record Payment")).toBeUndefined();
+  expect(action("header button", "Print Check")).toBeUndefined();
   expect(host.textContent).toContain("Total paid $600.00");
   expect(host.textContent).toContain("Balance pending final vendor costs");
   expect(host.textContent).not.toContain("Remaining balance");
+});
+
+test("defaults to the saved vendor and PO estimate, accepts edits, and opens each check PDF mode", async () => {
+  localStorage.setItem(checkAlignmentKey, JSON.stringify({ horizontalMm: 2, verticalMm: -1.5 }));
+  await act(async () => render());
+  await act(async () => action("header button", "Print Check")!.click());
+  const dialog = document.querySelector('[role="dialog"]')!;
+  const form = dialog.querySelector("form")!;
+  const field = (name: string) => form.querySelector<HTMLInputElement>('input[name="' + name + '"]')!;
+  expect(field("payee").value).toBe("Synthetic vendor");
+  expect(field("date").value).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+  expect(field("amount").value).toBe("500.75");
+  expect(field("memo").value).toBe("PO-200");
+  expect(field("horizontalMm").value).toBe("2");
+  expect(field("verticalMm").value).toBe("-1.5");
+  expect(dialog.textContent).toContain("Final payable costs are unavailable");
+
+  field("payee").value = "Edited Vendor";
+  field("date").value = "2026-12-02";
+  field("amount").value = "123.07";
+  field("memo").value = "Supplies";
+  field("horizontalMm").value = "3.5";
+  for (const [label, requestPrint, testPrint] of [
+    ["Preview Check", false, false], ["Test Print", true, true], ["Print Check", true, false],
+  ] as const) {
+    const submitter = Array.from(form.querySelectorAll("button")).find(button => button.textContent === label);
+    const event = new Event("submit", { bubbles: true, cancelable: true });
+    Object.defineProperty(event, "submitter", { value: submitter });
+    await act(async () => { form.dispatchEvent(event); });
+    expect(openPreview).toHaveBeenLastCalledWith("/api/purchase-orders/order%20with%20space/check-pdf", {
+      postJson: { payee: "Edited Vendor", date: "2026-12-02", amount: "123.07", memo: "Supplies",
+        horizontalMm: 3.5, verticalMm: -1.5, testPrint }, requestPrint,
+    });
+  }
+  expect(JSON.parse(localStorage.getItem(checkAlignmentKey)!)).toEqual({ horizontalMm: 3.5, verticalMm: -1.5 });
+  expect(fetchList.mock.calls.some(([, init]) => init?.method === "POST")).toBe(false);
+});
+
+test("prefers the finalized outstanding balance instead of the PO estimate", async () => {
+  fixture.status = "closed";
+  const history = { currency: "USD", entries: [], totalPayable: "400.00", totalPaid: "300.00", balance: "100.00", status: "partially_paid" };
+  queryClient.setQueryData(["/api/purchase-orders", fixture.id, "payments"], history);
+  fetchList.mockImplementation(async input => response(String(input).endsWith("/payments") ? history : []));
+  await act(async () => render());
+  await act(async () => action("header button", "Print Check")!.click());
+  const dialog = document.querySelector('[role="dialog"]')!;
+  expect(dialog.querySelector<HTMLInputElement>('input[name="amount"]')?.value).toBe("100.00");
+  expect(dialog.textContent).toContain("Based on finalized vendor costs less recorded payments");
 });

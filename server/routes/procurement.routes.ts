@@ -30,6 +30,8 @@ import { recordPurchaseOrderPaymentSchema, voidPurchaseOrderPaymentSchema } from
 import { buildOrderCreationFingerprint } from "./helpers/orderCreationIdempotency.helpers";
 import { getInvoiceEmailDeliveryFailureKind } from "../services/invoiceEmailDeliveryFailure";
 import { purchaseOrderPdfFilename } from "../lib/purchaseOrderPdf";
+import { vendorCheckSchema } from "@shared/vendorCheck";
+import { generateVendorCheckPdf, VendorCheckLayoutError } from "../lib/vendorCheckPdf";
 import { emailService } from "../emailService";
 import { z } from "zod";
 import { storage } from "../storage";
@@ -380,6 +382,23 @@ export function registerProcurementRoutes(
       res.json({ success: true });
     } catch (error) {
       purchaseOrderFailure(res, error);
+    }
+  });
+
+  app.post('/api/purchase-orders/:id/check-pdf', isAuthenticated, tenantContext, isAdminOrOwner, async (req, res) => {
+    res.set('Cache-Control', 'private, no-store');
+    try {
+      const organizationId = getRequestOrganizationId(req);
+      if (!organizationId) return res.status(403).json({ error: 'Select an organization before opening a check PDF.' });
+      const input = vendorCheckSchema.parse(req.body);
+      const po = await storage.getPurchaseOrderWithLines(organizationId, req.params.id);
+      if (!po) return res.status(404).json({ error: 'Purchase order not found.' });
+      const pdf = await generateVendorCheckPdf(po.poNumber, input);
+      const filename = input.testPrint ? 'check-alignment-test.pdf' : 'vendor-check.pdf';
+      res.set({ 'Content-Type': 'application/pdf', 'Content-Disposition': 'inline; filename="' + filename + '"' }).send(pdf);
+    } catch (error) {
+      if (error instanceof VendorCheckLayoutError) return res.status(422).json({ error: error.message });
+      return purchaseOrderFailure(res, error);
     }
   });
 

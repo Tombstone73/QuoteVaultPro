@@ -93,6 +93,40 @@ describe("openAuthenticatedPdfPreview", () => {
     expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:quote-pdf");
   });
 
+  test("reserves a native viewer during the click and submits edited PDF data through the authenticated API", async () => {
+    const replace = jest.fn();
+    const print = jest.fn();
+    const previewWindow = { closed: false, location: { replace }, print } as unknown as Window;
+    window.open = jest.fn(() => previewWindow);
+    mockedApiFetch.mockImplementation(async () => {
+      expect(window.open).toHaveBeenCalledWith("about:blank", "_blank", "");
+      return mockResponse({ ok: true, status: 200, contentType: "application/pdf" });
+    });
+    const check = { amount: "25.07" };
+    await openAuthenticatedPdfPreview("/api/purchase-orders/po/check-pdf", { postJson: check, requestPrint: true });
+    expect(mockedApiFetch).toHaveBeenCalledWith("/api/purchase-orders/po/check-pdf", {
+      method: "POST", credentials: "include",
+      headers: { Accept: "application/pdf", "Content-Type": "application/json" }, body: JSON.stringify(check),
+    });
+    expect(replace).toHaveBeenCalledWith("blob:quote-pdf");
+    expect(previewWindow.opener).toBeNull();
+    jest.advanceTimersByTime(750);
+    expect(print).toHaveBeenCalledTimes(1);
+  });
+
+  test("reports blocked pop-ups or closes a reserved window after a rejected PDF", async () => {
+    window.open = jest.fn(() => null);
+    await expect(openAuthenticatedPdfPreview("/check", { postJson: {} })).rejects.toThrow("Allow pop-ups");
+    expect(mockedApiFetch).not.toHaveBeenCalled();
+    const close = jest.fn();
+    window.open = jest.fn(() => ({ close } as unknown as Window));
+    mockedApiFetch.mockResolvedValue(mockResponse({
+      ok: false, status: 422, contentType: "application/json", json: { error: "Payee is too long." },
+    }));
+    await expect(openAuthenticatedPdfPreview("/check", { postJson: {} })).rejects.toThrow("Payee is too long");
+    expect(close).toHaveBeenCalledTimes(1);
+  });
+
   test("reports expired authentication with a useful action", async () => {
     mockedApiFetch.mockResolvedValue(mockResponse({ ok: false, status: 401, contentType: "application/json", json: { message: "Unauthorized" } }));
     await expect(downloadAuthenticatedPdf("/api/orders/order_123/pdf?disposition=download", "Order_20727.pdf"))
