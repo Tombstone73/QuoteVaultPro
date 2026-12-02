@@ -20,11 +20,20 @@ function session(originalText=text, nativeCatalog=catalog) {
     identity:jest.fn(async()=>({status:"new" as const})),saveState:jest.fn(async(_scope:Scope,version:number,state:PurchasingState)=>{
       expect(version).toBe(row?.state.version ?? 0);row={id:"task",state};return row.id;
     })};
-  const call=(args:Record<string,unknown>,ids:readonly string[]=[attachmentId],permissions=["assistant.internal_staff","assistant.purchasing.attach_vendor_document","assistant.purchasing.create_draft_from_vendor_document"],goal="Use tax 0.00")=>createVendorPurchasingBinding({attachmentIds:ids},deps)
-    .execute({arguments:args,context:{scope,conversationId:scope.conversationId,permissions,goal} as unknown as AssistantOperatorTrustedContext});
+  const call=(args:Record<string,unknown>,ids:readonly string[]=[attachmentId],permissions=["assistant.internal_staff","assistant.purchasing.attach_vendor_document","assistant.purchasing.create_draft_from_vendor_document"],goal="Use tax 0.00",subject?:string)=>createVendorPurchasingBinding({attachmentIds:ids},deps)
+    .execute({arguments:args,context:{scope,conversationId:scope.conversationId,permissions,goal,...(subject && {task:{missingInformation:[subject]}})} as unknown as AssistantOperatorTrustedContext});
   return {deps,call,state:()=>row!.state};
 }
 describe("vendor purchasing preparation",()=>{
+  it("recognizes the staff purchase preamble without treating it as separate-draft confirmation",async()=>{
+    const request="I just purchased this stuff. I need a PO written for it to track it.";
+    const h=session(text.replace("freight", "tax 0.00 freight"),{...catalog,similarOrders:async()=>[{poNumber:"PO-7"}]});
+    await h.call({mode:"extract",attachmentId,evidence:{...source,tax:"0.00"},target:"draft"},undefined,undefined,request);
+    expect(h.state()).toMatchObject({selections:{target:"draft"},candidateNumbers:["PO-7"],review:null});
+    for (const unsupported of [request.replace("a PO","the PO"), request.replace("purchased","never purchased"),"Check the existing order. I need a PO written for it to track it.",request+" Wait.",request.replace("track it.","track it?")]) {
+      expect(purchasingCorrectionSupported({target:"draft"},unsupported)).toBe(false);
+    }
+  });
   it.each(["Create a new draft purchase order", "Enter this receipt as a purchase order", "Create a PO from this invoice", "I need a PO for these materials", "Add this purchase to purchasing as a PO", "Record this vendor purchase as a draft PO", "I need the following receipt entered into the system as a purchase order.", "I need a new purchase order created to track this material purchase."])("grounds the proposed draft in the requested destination: %s",async goal=>{
     const h=session();await h.call({mode:"extract",attachmentId,evidence:source,target:"draft"},undefined,undefined,goal);
     expect(h.state().selections.target).toBe("draft");expect(h.state().blockers).toEqual([expect.stringMatching(/confirm tax/i)]);
@@ -114,8 +123,9 @@ describe("vendor purchasing preparation",()=>{
     expect((await h.call({mode:"correct",expectedVersion:1,changes:{header:{unitCost:"100"}}})).status).toBe("rejected");
     expect((await h.call({mode:"correct",expectedVersion:1,changes:{header:{tax:"100"}}})).status).toBe("rejected");
     expect((await h.call({mode:"inspect"},["another-original"])).status).toBe("rejected");
-    await h.call({mode:"inspect"},[],undefined,"GO");expect(h.state().review).toBeNull();
-    await h.call({mode:"inspect"},[],undefined,"I verified the complete vendor document transcription.");expect(h.state().review).not.toBeNull();
+    const pending=await h.call({mode:"inspect"},[],undefined,"GO");expect(h.state().review).toBeNull();
+    expect(pending.pendingQuestion?.subject).toBeTruthy();
+    await h.call({mode:"inspect"},[],undefined,"I verified the complete vendor document transcription.",pending.pendingQuestion!.subject);expect(h.state().review).not.toBeNull();
     await h.call({mode:"correct",expectedVersion:2,changes:{header:{documentDate:"2026-12-01"}}},[],undefined,"Use date 2026-12-01");expect(h.state().review).toBeNull();
   });
   it("retains a non-executable estimate, issues a versioned review after correction, and invalidates a superseded GO",async()=>{
@@ -154,7 +164,7 @@ Total 229.00`;
 
   it("reconciles two roll lines to 967.94 without treating before-tax as zero tax",async()=>{
     const rows = [["BL-PP541507030","2","238.00","476.00"],["IM2201-54","3","163.98","491.94"]].map(([vendorSku,quantity,unitCost,lineTotal])=>({...confirmation.lines[0]!,vendorSku,quantity,unitCost,lineTotal}));
-    const evidence = { lines:rows, subtotal:"967.94", freight:"0.00", total:null, otherCharges:[], otherSourceValues:[{description:"Merchandise Total",amount:"967.94"},{description:"Total before tax",amount:"967.94"}] };
+    const evidence = { lines:rows, subtotal:"967.94", freight:"0.00", total:null, otherCharges:[], otherSourceValues:[{description:"Merchandise Total",amount:"967.94"},{description:"Shipping",amount:"$0.00"},{description:"Total before tax",amount:"967.94"}] };
     const lookup = {...grimco, materials:async (_org:string,_vendor:string,sku:string|null)=>[{...material,id:`roll-${sku}`,vendorSku:sku,purchaseUnit:"roll"}]};
     expect((await resolve({...evidence,tax:null},lookup)).blockers).toEqual([expect.stringMatching(/tax/i)]);
     expect((await resolve({...evidence,tax:"0.00"},lookup)).target).toMatchObject({kind:"draft",data:{shippingTotal:"0.00",taxTotal:"0.00",otherCharges:[],lineItems:[{quantityOrdered:"2",unitCost:"238.00"},{quantityOrdered:"3",unitCost:"163.98"}]}});
@@ -162,6 +172,49 @@ Total 229.00`;
   it("cannot add a printed subtotal as an allocatable fee even without a grand total",async()=>{
     const result=await resolve({otherCharges:[merchandise],otherSourceValues:[],total:null});
     expect(result.target).toBeNull(); expect(result.blockers.join(" ")).toMatch(/cannot be added as a PO charge/i);
+  });
+
+  it("retains repeated nonzero shipping as source evidence and charges it once on an unrelated vendor draft",async()=>{
+    const shipping={description:"Shipping",amount:"$10.00"};
+    const evidence={...confirmation,vendorName:"Acme",otherSourceValues:[merchandise,beforeTax,shipping],otherCharges:[fee,{description:"Freight",amount:"10.00"}]};
+    const h=session(original.replace("GRIMCO","Acme")+"\nShipping $10.00");
+    await h.call({mode:"extract",attachmentId,evidence,target:"draft"},undefined,undefined,"Create a draft PO");
+    expect(h.state().source).toEqual(evidence);
+    expect((await loadVendorPurchasingProposal(scope,"task",h.state().fingerprint,h.deps)).target).toMatchObject({kind:"draft",data:{shippingTotal:"10.00",otherCharges:[{...fee,allocatable:true}]}});
+  });
+
+  it.each([["10.00","10.01"],[null,"0.00"],["unknown","0.00"],["0.00",null],["0.00","unknown"],["10.00","-10.00"],["10.00","10.001"]])("blocks unresolved header freight %s vs source Shipping %s",async(freight,amount)=>{
+    for (const key of ["otherSourceValues","otherCharges"]) {
+      const facts=await resolve({freight,total:null,otherSourceValues:[],[key]:[{description:"Shipping",amount}]});
+      expect(facts.target).toBeNull();expect(facts.blockers.join(" ")).toMatch(/cannot reconcile shipping/i);
+    }
+  });
+
+  it("does not silently absorb an unidentified shipping-related charge",async()=>{
+    const facts=await resolve({otherCharges:[{description:"Shipping and packing estimate",amount:"2.00"}]});
+    expect(facts.target).toBeNull(); expect(facts.blockers.join(" ")).toContain("Shipping and packing estimate");
+  });
+
+  it("uses the captured UTC date only for a missing date, never to mask an invalid one",async()=>{
+    const selections={target:"draft" as const,materials:{},defaultIssueDate:"2026-12-02"};
+    const withDate=(documentDate:string|null)=>resolvePurchasingReview("org",{...confirmation,documentDate},selections,grimco);
+    expect((await withDate(null)).target).toMatchObject({data:{issueDate:new Date("2026-12-02T00:00:00Z")}});
+    expect((await withDate("2026-11-30")).target).toMatchObject({data:{issueDate:new Date("2026-11-30T00:00:00Z")}});
+    expect((await withDate("2026-02-31")).target).toBeNull();
+  });
+
+  it("keeps the reviewed PO issue date at GO after UTC midnight without filling the printed date",async()=>{
+    jest.useFakeTimers().setSystemTime(new Date("2026-12-02T23:59:59Z"));
+    try {
+      const h=session(original.replace("2026-11-30 ",""),grimco);
+      await h.call({mode:"extract",attachmentId,evidence:{...confirmation,documentDate:null},target:"draft"},undefined,undefined,"Create a draft PO");
+      const reviewed=h.state();
+      expect(reviewed).toMatchObject({source:{documentDate:null},effective:{documentDate:null},selections:{defaultIssueDate:"2026-12-02"},review:{documentDate:null}});
+      jest.setSystemTime(new Date("2026-12-03T00:00:01Z"));
+      const proposal=await loadVendorPurchasingProposal(scope,"task",reviewed.fingerprint,h.deps);
+      expect(proposal.target).toMatchObject({kind:"draft",data:{issueDate:new Date("2026-12-02T00:00:00Z")}});
+      expect(proposal.documentDate).toBeNull();
+    } finally { jest.useRealTimers(); }
   });
 
   it("keeps both printed totals as evidence and prepares only the reconciled native draft proposal",async()=>{
@@ -252,9 +305,9 @@ Total 229.00`;
     expect(h.state().blockers.join(" ")).toMatch(/line 1.*material/i);
     const card=result.presentation!.cards[0]!;
     if (card.kind !== "missing_information") throw new Error("Expected a blocked material review");
-    const summary=card.summary;
-    if(canCreate) expect(summary).toMatch(/material setup options separately/i);
-    else expect(summary).not.toMatch(/material setup/i);
+    expect(card.summary).toMatch(/which existing material/i);
+    if(canCreate) expect(JSON.stringify(card.details)).toMatch(/material setup options separately/i);
+    else expect(JSON.stringify(card)).not.toMatch(/material setup/i);
     expect(applyVendorDocument).not.toHaveBeenCalled();
   });
   it.each(["Merchandise Total","Items Subtotal","Subtotal"])("treats the exact label %s as a merchandise checkpoint, not a fee",async description=>{

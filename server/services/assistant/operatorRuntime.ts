@@ -93,6 +93,7 @@ export type AssistantOperatorObservation = {
   step: number;
   toolName: string;
   diagnosticToolName?: string;
+  recoveredInputError?: boolean;
   status: "succeeded" | "not_found" | "permission_denied" | "partial" | "failed" | "rejected" | "timed_out";
   result?: AssistantToolResultEnvelope;
   warning?: string;
@@ -373,6 +374,7 @@ export class AssistantOperatorRuntime {
     let continuationCount = 0;
     const deterministicFailures = new Map<string, { prior: Omit<AssistantOperatorObservation, "step">; attemptedEvidence: Set<string> }>();
     const executedKeys = new Set<string>();
+    const inputErrors = new Map<string, AssistantOperatorObservation[]>();
     // A rejected semantic product operation is often a correct canonical
     // safety result, not a terminal workflow failure.  Require one explicit
     // reconsideration per rejected observation before accepting a terminal
@@ -555,6 +557,15 @@ export class AssistantOperatorRuntime {
             deterministicFailures.set(callKey, { prior: execution, attemptedEvidence });
           }
           observations.push({ step, ...execution, diagnosticToolName });
+          if (call.toolName === "application.prepare_change" && typeof call.arguments.operation === "string") {
+            const input = call.arguments.arguments as Record<string, unknown> | undefined;
+            const key = input?.mode === "extract" && typeof input.attachmentId === "string" && input.attachmentId ? JSON.stringify([call.arguments.operation, input.attachmentId]) : null;
+            if (key && execution.status === "rejected" && execution.failureCategory === "argument_validation") {
+              inputErrors.set(key, [...(inputErrors.get(key) ?? []), observations[observations.length - 1]!]);
+            } else if (key && execution.status === "succeeded" && execution.presentation?.cards.some(card => "details" in card && card.details?.sourceAttachmentId === input?.attachmentId)) {
+              for (const obs of inputErrors.get(key) ?? []) obs.recoveredInputError = true;
+            }
+          }
           console.info("[AI_OPERATOR_TRACE]", { stage: "observation_returned", taskId: input.taskId, step, toolName: diagnosticToolName, status: execution.status });
           if (execution.pendingQuestion && execution.status !== "permission_denied" && execution.status !== "failed") {
             return { status: "awaiting_input", response: execution.pendingQuestion.question, missingInformation: [execution.pendingQuestion.subject], clarification: "single_field", observations, safeWorkingSummary,

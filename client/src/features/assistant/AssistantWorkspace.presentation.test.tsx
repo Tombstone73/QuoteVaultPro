@@ -4,6 +4,8 @@ import { createRoot, type Root } from "react-dom/client";
 import { describe, expect, jest, test } from "@jest/globals";
 
 jest.mock("@/lib/apiConfig", () => ({ apiUrl: (path: string) => path }));
+import { apiFetchBlob } from "@/lib/queryClient";
+jest.mock("@/lib/queryClient", () => ({ ...jest.requireActual<typeof import("@/lib/queryClient")>("@/lib/queryClient"), apiFetchBlob: jest.fn() }));
 jest.mock("./AssistantWorkspaceProvider", () => ({ useAssistantWorkspace: () => ({}) }));
 const submitOrderSelection = jest.fn();
 jest.mock("@/hooks/useAssistantApi", () => ({ useSubmitAssistantOrderOptionSelections: () => ({ mutate: submitOrderSelection, isPending: false, isSuccess: false, isError: false }) }));
@@ -35,6 +37,7 @@ function render(cards: any[], options: { diagnosticsEnabled?: boolean; correlati
 test("a plain yes binds only one awaiting governed pickup plan", () => {
   const plans = { turn_pickup: { turnId: "turn_pickup", confirmationToken: "token", plan: { id: "plan_pickup", action: "fulfillment.record_pickup", status: "awaiting_confirmation", planVersion: 1 } } };
   expect(pendingPickupConfirmationForReply("yes", plans)).toEqual({ planId: "plan_pickup", expectedPlanVersion: 1, confirmationToken: "token" });
+  expect(pendingPickupConfirmationForReply("yes", plans, [{kind:"missing_information", details:{reviewKind:"vendor_purchasing"}} as any])).toBeNull();
   expect(pendingPickupConfirmationForReply("yes", { ...plans, second: { turnId: "second", confirmationToken: "token2", plan: { id: "plan_second", action: "fulfillment.record_pickup", status: "awaiting_confirmation", planVersion: 1 } } })).toBeNull();
   expect(pendingPickupConfirmationForReply("yes", { turn_quote: { turnId: "turn_quote", confirmationToken: "token", plan: { id: "plan_quote", action: "quotes.add_internal_note", status: "awaiting_confirmation", planVersion: 1 } } })).toBeNull();
 });
@@ -42,25 +45,33 @@ test("a plain yes binds only one awaiting governed pickup plan", () => {
 describe("Assistant workspace presentation", () => {
   afterEach(() => document.body.innerHTML = "");
 
-  test("shows every purchasing transcription row before requesting verification, without GO", () => {
-    const summary = "Compare against the entire original, then reply: I verified the complete vendor document transcription.";
+  test("keeps an unverified transcription closed until staff open the original and fields, without GO", async () => {
+    const summary = "After comparing every line, amount and missing field with the original, does this transcription match?";
     const parameters = [
-      { label: "Original", value: "invoice-scan.png" }, { label: "Date / currency", value: "not supplied / USD" },
+      { label: "Transcription", value: "Unverified transcription." }, { label: "Original", value: "invoice-scan.png" }, { label: "Date / currency", value: "not supplied / USD" },
       ...Array.from({ length: 32 }, (_, i) => ({ label: `Line ${i+1}`, value: `SKU-${i+1} | Paper | 4 packs @ 1.2345; extended 4.9380. No match` })),
       { label: "Totals", value: "Subtotal 158.0160; tax not supplied; freight 9.00; other none listed; total 165.0160" },
       { label: "Additional source value: credit", value: "-2.00" },
       { label: "Still needed", value: summary },
     ];
     const { container, root } = render([{ kind: "missing_information", title: "Vendor document review", summary, sourceLinks: [],
-      details: { reviewKind: "vendor_purchasing", parameters, vendorId: "internal-vendor-id", debug: { attachmentId: "private-upload-key" } } }]);
+      details: { reviewKind: "vendor_purchasing", parameters, sourceAttachmentId:"doc1", vendorId: "internal-vendor-id", debug: { attachmentId: "private-upload-key" } } }], {conversationId:"conv1"});
+    const details = container.querySelector("details")!;
+    expect(details.open).toBe(false);
+    expect(container.querySelector("section > p")?.textContent).toBe(summary);
+    act(() => details.querySelector("summary")!.click());
+    expect(details.open).toBe(true);
     expect(Array.from(container.querySelectorAll("dt"), row => row.textContent)).toEqual(parameters.map(row => row.label));
     expect(Array.from(container.querySelectorAll("dd"), row => row.textContent)).toEqual(parameters.map(row => row.value));
     const content = container.textContent!;
-    expect(content.indexOf(summary)).toBeGreaterThan(content.indexOf("-2.00"));
     expect(content).toContain("Checking the transcription is not GO");
     expect(content).not.toMatch(/internal-vendor-id|private-upload-key/);
-    expect(container.querySelector("button")).toBeNull();
-    expect(container.querySelector("details")).toBeNull();
+    expect(Array.from(container.querySelectorAll("button"), b => b.textContent)).toEqual(["Download original: invoice-scan.png"]);
+    expect(apiFetchBlob).not.toHaveBeenCalled();
+    jest.mocked(apiFetchBlob).mockRejectedValueOnce(new Error("not available"));
+    await act(async () => details.querySelector("button")!.click());
+    expect(apiFetchBlob).toHaveBeenCalledWith("/api/assistant/conversations/conv1/attachments/doc1", {method:"GET"});
+    expect(details.querySelector('[role="alert"]')?.textContent).toMatch(/do not verify/i);
     act(() => root.unmount());
   });
 

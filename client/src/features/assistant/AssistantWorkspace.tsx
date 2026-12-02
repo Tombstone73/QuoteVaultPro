@@ -23,7 +23,8 @@ import { useAssistantConversationScroll } from "./useAssistantConversationScroll
 import { AssistantConversationSidebar } from "./AssistantConversationManagement";
 import { AssistantWorkingIndicator, resolveAssistantWorkingState, TurnElapsed } from "./AssistantWorkingIndicator";
 import { AssistantComposerInputs, AssistantImagePreviews } from "./AssistantComposerInputs";
-import type { AssistantDraftImage } from "./useAssistantDraftImages";
+import { assistantImageUrl, type AssistantDraftImage } from "./useAssistantDraftImages";
+import { apiFetchBlob } from "@/lib/queryClient";
 import type { AssistantResponseState } from "@shared/assistantContracts";
 import { ASSISTANT_MESSAGE_MAX_CONTENT_CHARS, ASSISTANT_MESSAGE_TOO_LONG_MESSAGE } from "@shared/assistantContracts";
 
@@ -41,8 +42,18 @@ function isPurchasingClarification(card: AssistantStructuredCard) {
   return card.kind === "missing_information" && card.details?.reviewKind === "vendor_purchasing" && !card.plan;
 }
 
-function requestsTranscriptionAttestation(value: string) {
-  return /I verified the complete vendor document transcription/i.test(value);
+function PurchasingOriginal({ conversationId, attachmentId, fileName }: { conversationId: string; attachmentId: string; fileName: string }) {
+  const [failed, setFailed] = React.useState(false);
+  async function download() {
+    try {
+      const blob = await apiFetchBlob(assistantImageUrl(conversationId, attachmentId), { method: "GET" });
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(blob); link.download = fileName; link.click();
+      window.setTimeout(() => URL.revokeObjectURL(link.href), 30_000);
+      setFailed(false);
+    } catch { setFailed(true); }
+  }
+  return <><button type="button" className="text-primary underline" onClick={download}>Download original: {fileName}</button>{failed && <p role="alert">Original unavailable. Do not verify until you can compare it.</p>}</>;
 }
 
 function clarificationView(card: AssistantStructuredCard) {
@@ -55,11 +66,10 @@ function clarificationView(card: AssistantStructuredCard) {
     const label = text(row.label), value = text(row.value);
     return label && value ? [{ label, value }] : [];
   });
-  const question = purchasing ? rows.find(row => row.label === "Still needed")?.value : missing[0] && `Still needed: ${missing[0]}`;
+  const question = purchasing ? text(card.details?.question) ?? rows.find(row => row.label === "Still needed")?.value : missing[0] && `Still needed: ${missing[0]}`;
   const incomplete = purchasing && (!Array.isArray(parameters) || !rows.length || rows.length !== parameters.length);
   const unverified = rows.some(row => row.label === "Transcription" && row.value.startsWith("Unverified"));
-  const fullReview = purchasing && (incomplete || !question || unverified || requestsTranscriptionAttestation(card.summary) || rows.some(row => row.label === "Still needed" && requestsTranscriptionAttestation(row.value)));
-  return purchasing || question ? { purchasing, question, incomplete, fullReview, rows, missing } : null;
+  return purchasing || question ? { purchasing, question, incomplete, unverified, rows, missing } : null;
 }
 
 function diagnosticLabel(card: AssistantStructuredCard): string {
@@ -92,7 +102,8 @@ function actionErrorMessage(error: unknown, fallback: string) {
 
 /** A typed "yes" can only consume the one server-issued confirmation token
  * for the exact pending pickup plan. It never creates or selects a command. */
-export function pendingPickupConfirmationForReply(message: string, executionPlans: Record<string, { turnId: string; plan: unknown; confirmationToken: string | null }>) {
+export function pendingPickupConfirmationForReply(message: string, executionPlans: Record<string, { turnId: string; plan: unknown; confirmationToken: string | null }>, latestCards: readonly AssistantStructuredCard[] = []) {
+  if (latestCards.some(card => "details" in card && card.details?.reviewKind === "vendor_purchasing")) return null;
   if (!/^\s*(?:yes|yep|yeah|confirm|confirmed|correct)\b[\s.!]*$/i.test(message)) return null;
   const candidates = Object.values(executionPlans).flatMap((entry) => {
     const plan = isRecord(entry.plan) ? entry.plan : null;
@@ -571,15 +582,19 @@ export function ResultCards({
   const renderCard = (card: AssistantStructuredCard, index: number) => {
     const clarification = clarificationView(card);
     if (clarification && card.kind === "missing_information" && clarification.purchasing) {
-      const { rows, incomplete, fullReview, question } = clarification;
-      const fields = <dl className="divide-y">{rows.filter(row => !incomplete || !(row.label === "Still needed" && requestsTranscriptionAttestation(row.value))).map(({ label, value }, i) => <div key={i} className="py-1">
+      const { rows, incomplete, unverified, question } = clarification;
+      const original = rows.find(row => row.label === "Original")?.value;
+      const attachmentId = text(card.details?.sourceAttachmentId);
+      const fields = <dl className="divide-y">{rows.filter(row => !incomplete || row.label !== "Still needed").map(({ label, value }, i) => <div key={i} className="py-1">
         <dt className="break-words font-medium">{label}</dt><dd className="whitespace-pre-wrap break-words">{value}</dd>
       </div>)}</dl>;
       return <section key={index} className="space-y-2 rounded-xl border border-border/70 bg-card px-3 py-3 text-sm">
         <h3 className="font-semibold">{card.title}</h3>
-        {fullReview ? <><p className="text-muted-foreground">Checking the transcription is not GO. It does not create or change a purchase order.</p>{fields}
-          <p>{incomplete ? "The full transcription is unavailable. Request a fresh review before verifying it." : card.summary}</p></> :
-          <><p>{question}</p><details><summary className="cursor-pointer font-medium">Review all document fields and remaining questions</summary>{fields}<p>{card.summary}</p></details></>}
+        <p>{incomplete ? "The full transcription is unavailable. Request a fresh review before verifying it." : question ?? card.summary}</p>
+        <details><summary className="cursor-pointer font-medium">Review original and all document fields</summary>
+          {unverified && <p>Compare the entries below with every page, including fields marked not supplied. Checking the transcription is not GO.</p>}
+          {conversationId && attachmentId && original ? <PurchasingOriginal conversationId={conversationId} attachmentId={attachmentId} fileName={original} /> : <p>Use the original attachment in this conversation for comparison.</p>}
+          {fields}</details>
       </section>;
     }
     const configurableProposal = toConfigurableProductProposal(card);
@@ -907,7 +922,7 @@ function ConversationContent() {
     const message = draft;
     const attachmentIds = draftImages.filter(image => image.state === "ready" && image.attachment).map(image => image.attachment!.id);
     if ((!message.trim() && !attachmentIds.length) || message.length > ASSISTANT_MESSAGE_MAX_CONTENT_CHARS || draftImages.some(image => image.state !== "ready") || activeTurn || !toolsEnabled) return;
-    const pickupConfirmation = pendingPickupConfirmationForReply(message, executionPlans);
+    const pickupConfirmation = pendingPickupConfirmationForReply(message, executionPlans, persistedMessages[persistedMessages.length-1]?.structuredCards ?? []);
     if (pickupConfirmation && !attachmentIds.length) {
       try {
         await confirmQuoteNotePlan({ ...pickupConfirmation, context });
@@ -1042,7 +1057,7 @@ function ConversationContent() {
                 const clarifications = message.structuredCards?.map(clarificationView).filter(view => view !== null) ?? [];
                 const reviewFirst = clarifications.length > 0;
                 const narrative = <AssistantMessageContent content={message.content} />;
-                const content = clarifications.some(view => view.incomplete) ? null : reviewFirst && !clarifications.some(view => view.fullReview) && message.content ? <details className="mt-2 text-sm"><summary className="cursor-pointer font-medium">Full assistant response</summary>{narrative}</details> : narrative;
+                const content = clarifications.some(view => view.incomplete || (view.purchasing && message.content === view.question)) ? null : reviewFirst && message.content ? <details className="mt-2 text-sm"><summary className="cursor-pointer font-medium">Full assistant response</summary>{narrative}</details> : narrative;
                 return <article key={message.id} className="max-w-3xl">{!reviewFirst && content}<ResultCards cards={message.structuredCards ?? []} presentation={message.presentation} responseState={message.responseState} context={context} conversationId={activeConversationId} onCancelPlan={(planId, expectedPlanVersion) => cancelPlan.mutateAsync({ planId, expectedPlanVersion })} onConfirmPlan={confirmQuoteNotePlan} onCreatePlan={createPlanFromProposal} onCanonicalInteraction={applyCanonicalInteraction} executionPlans={restoredExecutionPlans} cancellingPlanId={cancelPlan.isPending ? cancelPlan.variables.planId : undefined} confirmingPlanId={confirmPlan.isPending ? confirmPlan.variables.planId : undefined} diagnosticsEnabled={Boolean(capabilities?.diagnosticsEnabled)} correlationId={message.correlationId} onRetry={previousUserMessage ? () => void retry(previousUserMessage) : undefined} onSubmitSuggestion={(prompt) => void submitSuggestedPrompt(prompt)} />{reviewFirst && content}<time className="mt-2 block text-[11px] text-muted-foreground">{new Date(message.createdAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</time><TurnElapsed timing={turnTimings?.[`${activeConversationId}:${message.id}`]} /></article>;
               })}
               <AssistantWorkingIndicator active={assistantWorking.active} label={assistantWorking.label} startedAt={visibleTurn?.startedAt} />

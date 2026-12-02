@@ -36,6 +36,7 @@ const saveState = jest.fn(async (s: Scope, previousVersion: number, state: Purch
 });
 const vendor = { id: "fixture-mill", name: "Fixture Mill" };
 const material = { id: "fixture-film", name: "Film", purchaseUnit: "roll", sku: "FILM", vendorSku: "FM-7" };
+const laminate = { ...material, id: "fixture-laminate", name: "Laminate", sku: "LAM", vendorSku: null };
 jest.unstable_mockModule("../db", () => ({ db: {}, pool: {}, hasQuoteAttachmentPagesTable: () => false, hasPageCountStatusColumn: () => false }));
 jest.unstable_mockModule("../services/assistantImageAttachments", () => ({ assistantImageDto: jest.fn(), readAssistantOriginal: original, readAssistantExtractedFile: extractedFile,
   getAssistantImageRows: async () => [{ id: attachmentId }], loadAssistantProviderAttachmentContext: async (_scope: unknown, ids: string[]) => ({ images: [],
@@ -43,7 +44,7 @@ jest.unstable_mockModule("../services/assistantImageAttachments", () => ({ assis
 jest.unstable_mockModule("../services/purchasing/vendorDocumentService", () => ({ applyVendorDocument, readVendorDocumentIdentity: async () => ({ status: "new" }) }));
 jest.unstable_mockModule("../services/assistant/vendorPurchasingStore", () => ({ readPurchasingState: readState, savePurchasingState: saveState,
   purchasingCatalog: { vendors: async (org: string, name: string) => org === scope.organizationId && name === vendor.name ? [vendor] : [],
-    materials: async (org: string, vendorId: string, sku: string, _description: string, choice: string | null) => org === scope.organizationId && vendorId === vendor.id && (sku === material.vendorSku || choice === material.sku) ? [material] : [], orders: async () => [] } }));
+    materials: async (org: string, vendorId: string, sku: string, _description: string, choice: string | null) => org !== scope.organizationId || vendorId !== vendor.id ? [] : choice === laminate.sku ? [laminate] : (sku === material.vendorSku || choice === material.sku) ? [material] : [], orders: async () => [] } }));
 beforeEach(() => { jest.clearAllMocks(); states.clear(); file = txt; });
 
 const list = { toolName: "application.operations", arguments: {} };
@@ -187,6 +188,55 @@ test("a receipt target answer advances the saved review without extracting again
   expect(applyVendorDocument).not.toHaveBeenCalled();
   expect(extractedFile).not.toHaveBeenCalled();
   expect(extractAssistantAttachment).not.toHaveBeenCalled();
+});
+
+test("a corrected GRIMCO-like order confirmation advances through chat to one draft review", async () => {
+  const lines = [
+    { description: "Film", vendorSku: material.vendorSku, quantity: "2", unit: "roll", unitCost: "238.00", lineTotal: "476.00", excerpt: "FM-7 Film 2 roll 238.00 476.00" },
+    { description: "Laminate", vendorSku: "IM2201-54", quantity: "3", unit: "roll", unitCost: "163.98", lineTotal: "491.94", excerpt: "IM2201-54 Laminate 3 roll 163.98 491.94" },
+  ];
+  const confirmation = { ...evidence, documentTitle: "Order Confirmation", invoiceRef: "CONF-42", documentDate: "2026-11-30", lines,
+    subtotal: "967.94", freight: "0.00", tax: null, total: null,
+    otherSourceValues: [{ description: "Shipping Total", amount: "0.00" }, { description: "Total before tax", amount: "967.94" }] };
+  file = { ...txt, fileName: "fixture-confirmation.txt", buffer: Buffer.from([
+    "Fixture Mill Order Confirmation CONF-42 2026-11-30 USD", "Customer account 876543", ...lines.map(l => l.excerpt),
+    "Merchandise subtotal 967.94", "Shipping 0.00", "Shipping Total 0.00", "Total before tax 967.94",
+  ].join("\n")) };
+  const turn = await conversation([staff, purchasingGrant, "assistant.purchasing.create_draft_from_vendor_document"]);
+  const state = () => states.get(key({ ...scope, conversationId }))!;
+  const extract = (source: unknown) => ({ toolName: prepare.toolName, arguments: { operation: purchasing, arguments: { mode: "extract", target: "draft", attachmentId, evidence: source } } });
+  const inspect = { toolName: prepare.toolName, arguments: { operation: purchasing, arguments: { mode: "inspect" } } };
+  const first = await turn("I just purchased this stuff. I need a PO written for it to track it.", [attachmentId], [
+    extract({ ...confirmation, lines: [{ ...lines[0], quantity: 2 }, lines[1]] }), extract(confirmation),
+  ]);
+  expect(first[0]).toMatchObject({ status: "rejected", failureCategory: "argument_validation", validationIssuePaths: expect.arrayContaining([expect.stringMatching(/lines\.0\.quantity$/)]) });
+  expect(saveState).toHaveBeenCalledTimes(1);
+  expect(state()).toMatchObject({ kind: "order_confirmation", source: confirmation, effective: confirmation, selections: { target: "draft" }, review: null });
+  expect(state().blockers.join(" ")).toMatch(/tax/i);
+  expect(state().blockers.join(" ")).toMatch(/material/i);
+  const { content, structuredCards } = first.turnResult.assistantMessage;
+  const question = /which.*material.*line 2/i;
+  expect(content).toMatch(question);
+  expect((content.match(/\?/g) ?? [])).toHaveLength(1);
+  expect(content).not.toContain(first[0]!.warning!);
+  const informational = { kind: "notice", tone: "info" };
+  expect(structuredCards).toContainEqual(expect.objectContaining({ kind: "missing_information", summary: expect.stringMatching(question) }));
+  for (const card of structuredCards?.slice(1) ?? []) expect(card).toMatchObject(informational);
+  expect(structuredCards?.[0]).toMatchObject({ kind: "missing_information" });
+  expect(JSON.stringify(structuredCards)).not.toContain(first[0]!.warning!);
+  const version = state().version;
+  const correction = await turn("Tax is 0.00. Line 2 material is LAM.", [], [{ toolName: prepare.toolName, arguments: { operation: purchasing,
+    arguments: { mode: "correct", expectedVersion: version, changes: { header: { tax: "0.00" }, lines: [{ index: 1, changes: {}, materialChoice: laminate.sku }] } } } }]);
+  expect(state()).toMatchObject({ source: confirmation, effective: { ...confirmation, tax: "0.00" } });
+  expect(state().review).toBeNull();
+  expect(correction.turnResult.assistantMessage.content).toMatch(/transcription.*match\?/i);
+  const final = await turn("Yes, it matches.", [], [inspect]);
+  expect(state().visualVerification).toBeTruthy();
+  expect(final.turnResult.assistantMessage.structuredCards).toEqual([expect.objectContaining({ kind: "action_proposal", plan: expect.objectContaining({ action: "purchasing.create_draft_from_vendor_document", proposalId: "fixture-review" }) })]);
+  expect(state()).toMatchObject({ blockers: [], review: { target: { kind: "draft", data: { shippingTotal: "0.00", taxTotal: "0.00", otherCharges: [], lineItems: [
+    { materialId: material.id, quantityOrdered: "2", unitCost: "238.00" }, { materialId: laminate.id, quantityOrdered: "3", unitCost: "163.98" },
+  ] } } } });
+  expect(applyVendorDocument).not.toHaveBeenCalled();
 });
 
 test("after a PDF inspection and provider outage, retry uses the original and the stated NEW draft choice", async () => {

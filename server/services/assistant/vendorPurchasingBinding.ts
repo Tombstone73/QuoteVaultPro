@@ -3,7 +3,7 @@ import { purchasingCommandNames } from "@shared/purchasingAssistantCommands";
 import { reviewedPurchaseMaterialSchema } from "@shared/vendorDocumentReview";
 import type { AssistantOperatorSemanticTool } from "./operatorToolExecutor";
 import { readInputJsonSchema } from "./readToolDescriptor";
-import { correctPurchasingReview, needsPurchasingAttestation, printedPoNumber, purchasingCorrectionSupported, resolvePurchasingReview, verifyPurchasingEvidence, vendorPurchasingRequestSchema,
+import { correctPurchasingReview, nativeDraftIssueDateDefault, needsPurchasingAttestation, printedPoNumber, purchasingCorrectionSupported, resolvePurchasingReview, verifyPurchasingEvidence, vendorPurchasingRequestSchema,
   type Catalog, type Evidence, type PurchasingTarget, type ReviewedMaterial, type Selections } from "./vendorPurchasingPreparation";
 
 export type Scope = { organizationId:string; userId:string; conversationId:string };
@@ -28,6 +28,14 @@ async function readOriginal(scope: Scope,id: string):Promise<{original:Original;
     text:extracted.text, complete:!extracted.scannedPageNumbers.length && !extracted.mimeType.startsWith("image/") && extracted.tables.every(t=>t.rows.length <= 20)};
 }
 const digest = (input: unknown) => createHash("sha256").update(JSON.stringify(input, (_key,v) => v && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.keys(v).sort().map(k=>[k,v[k]])) : v)).digest("hex");
+const verificationQuestion = "After comparing every line, amount and missing field with the original, does this transcription match? Tell me what to correct if it doesn't. This check does not approve a PO.";
+const verificationSubject = (state: PurchasingState) => `vendor_purchasing.verify:${state.version}:${state.fingerprint}`;
+function affirmsTranscription(message: string) {
+  const reply = message.trim().toLowerCase().replace(/’/g, "'").replace(/\s+/g, " ").replace(/[.!]$/, "").replace(/^yes,? /, "");
+  return ["yes", "it does", "correct", "that's correct", "that is correct", "looks correct", "looks right", "i verified the complete vendor document transcription"].includes(reply)
+    || /^(?:the transcription|everything|it) (?:is correct|matches(?: the original)?)$/.test(reply)
+    || /^i (?:checked|verified) (?:it|the transcription) against the original(?: and (?:everything|it) matches)?$/.test(reply);
+}
 type Dependencies = { readOriginal?: typeof readOriginal; readIdentity?:(scope:Scope,id:string)=>Promise<{original:Original}>; catalog?: Catalog; readState?: typeof import("./vendorPurchasingStore").readPurchasingState;
   saveState?: typeof import("./vendorPurchasingStore").savePurchasingState; identity?: typeof import("../purchasing/vendorDocumentService").readVendorDocumentIdentity };
 
@@ -70,7 +78,11 @@ export function createVendorPurchasingBinding(options: {attachmentIds: readonly 
         const extracted = cached ? null : await (deps.readOriginal ?? readOriginal)(scope,id);
         const file = extracted ?? await (deps.readIdentity ?? deps.readOriginal ?? originalBytes)(scope,id);
         const sameSource = !!prior && digest(prior.state.original) === digest(file.original);
-        if ((cached || req.mode !== "extract") && !sameSource) return reject("The reviewed original changed. Select its replacement as a new original.");
+         if ((cached || req.mode !== "extract") && !sameSource) return reject("The reviewed original changed. Select its replacement as a new original.");
+         if (sameSource) {
+           const {fingerprint,...snapshot} = prior!.state;
+           if (fingerprint !== digest({scope,...snapshot})) return reject("The saved review no longer matches the snapshot shown to staff. Start a new review.");
+         }
         if (req.mode === "extract" && sameSource && digest(prior!.state.source) !== digest(req.evidence)) return reject("This source already has a review. Inspect it and patch only explicit corrections.");
         const source = req.mode === "extract" ? req.evidence : prior!.state.source;
         const base: {effective:Evidence;selections:Selections} = sameSource ? prior!.state : {effective:source,selections:{materials:{}}};
@@ -83,15 +95,19 @@ export function createVendorPurchasingBinding(options: {attachmentIds: readonly 
           const noun = /\b(?:(separate)\s+(?:new\s+)?)?(?:draft|purchase order|po)\b/i.exec(context.goal);
           if (noun?.[1]) selections.separateFrom = [...prior.state.candidateNumbers];
         }
-        const facts = await resolvePurchasingReview(scope.organizationId,effective,selections,deps.catalog ?? (await store()).purchasingCatalog);
+         if (effective.documentDate === null && !selections.defaultIssueDate && selections.target !== "existing") selections.defaultIssueDate = nativeDraftIssueDateDefault();
+         const facts = await resolvePurchasingReview(scope.organizationId,effective,selections,deps.catalog ?? (await store()).purchasingCatalog);
         if (facts.targetPending) selections.targetPending = true;
         if (facts.target?.kind === "draft" && !context.permissions.includes("assistant.purchasing.create_draft_from_vendor_document")) return {status:"permission_denied"};
         const visualDigest = digest({original:file.original,source,effective});
         const sourceChecks = cached || {needsAttestation:!extracted!.complete || needsPurchasingAttestation(source,extracted!.text),verbatim:verifyPurchasingEvidence(source,extracted!.text),discount:/\b(?:discount|coupon|rebate|store credit)\b/i.test(extracted!.text)};
         const visualNeeded = sourceChecks.needsAttestation || (!effective.subtotal && !effective.total);
-        const confirmPhrase = "I verified the complete vendor document transcription";
-        const visualVerification = visualNeeded && sameSource && (prior!.state.visualVerification === visualDigest || (req.mode === "inspect" && context.goal.trim().replace(/[.!]$/,"").toLowerCase() === confirmPhrase.toLowerCase())) ? visualDigest : null;
-        if (visualNeeded && !visualVerification) facts.blockers.unshift(`Compare every transcribed line, amount and missing field against the entire original, then reply: ${confirmPhrase}. This is not GO.`);
+         const outstanding = context.task?.missingInformation;
+         const answeringVerification = prior && req.mode === "inspect" && prior.state.blockers[0] === verificationQuestion && outstanding?.length === 1 && outstanding[0] === verificationSubject(prior.state)
+           && !facts.blockers.length && digest(prior.state.matches) === digest(facts.matches) && affirmsTranscription(context.goal);
+         const corrected = req.mode === "correct" && digest({effective,selections}) !== digest({effective:base.effective,selections:base.selections});
+         const visualVerification = visualNeeded && sameSource && !corrected && (prior!.state.visualVerification === visualDigest || answeringVerification) ? visualDigest : null;
+         if (visualNeeded && !visualVerification) facts.blockers.push(verificationQuestion);
         else if (!visualNeeded && !sourceChecks.verbatim) facts.blockers.unshift("The verbatim fields were not found in the extracted original. Supply a corrected readable original before GO.");
         if (facts.target?.kind === "draft" && sourceChecks.discount) facts.blockers.unshift("This source mentions a discount or credit. Do not silently drop it or represent it as a positive charge; review natively or associate the original to an existing PO.");
         let duplicate: {poNumber:string;purchaseOrderId:string;documentId:string}|null = null;
@@ -104,9 +120,10 @@ export function createVendorPurchasingBinding(options: {attachmentIds: readonly 
          const summary = `${documentLabel} ${effective.invoiceRef ?? "(reference missing)"} from ${facts.vendor?.name ?? effective.vendorName ?? "unknown vendor"}: ${facts.targetPending ? "PO destination not yet selected" : (facts.target?.kind === "existing" || selections.target === "existing") ? `associate original to ${effective.poNumber ?? "the selected PO"}` : "prepare a draft PO and associate original"}. No receiving or inventory changes.`;
         const fmt = (s: string|null) => s ?? "not supplied";
         const parameters = [{label:"Original",value:file.original.fileName},{label:"Printed document title / classification",value:`${fmt(source.documentTitle)} / ${facts.kind}`},{label:"Vendor",value:fmt(effective.vendorName)},{label:"Matched vendor",value:fmt(facts.vendor?.name ?? null)},{label:"Vendor reference / PO number",value:`${fmt(effective.invoiceRef)} / ${fmt(effective.poNumber)}`},{label:"Date / currency",value:`${fmt(effective.documentDate)} / ${fmt(effective.currency)}`},
-          ...effective.lines.map((l,i)=>({label:`Line ${i+1}`,value:`${fmt(l.vendorSku)} | ${fmt(l.description)} | ${fmt(l.quantity)} ${fmt(l.unit)} @ ${fmt(l.unitCost)}; extended ${fmt(l.lineTotal)}. ${facts.matches.find(v=>v.startsWith(`Line ${i+1}:`)) ?? "No match"}`})),
+           ...effective.lines.map((l,i)=>({label:`Line ${i+1}`,value:`${fmt(l.vendorSku)} | ${fmt(l.description)} | ${fmt(l.quantity)} ${fmt(l.unit)} @ ${fmt(l.unitCost)}; extended ${fmt(l.lineTotal)}. ${facts.matches.find(v=>v.startsWith(`Line ${i+1}:`)) ?? "No match"}\nSource excerpt: ${l.excerpt}`})),
           {label:"Totals",value:`Subtotal ${fmt(effective.subtotal)}; tax ${fmt(effective.tax)}; freight ${fmt(effective.freight)}; other ${effective.otherCharges.map(c=>`${c.description}: ${fmt(c.amount)}`).join(", ") || "none listed"}; total ${fmt(effective.total)}`}];
-         parameters.push(...(effective.otherSourceValues ?? []).map(c=>({label:`Additional source value: ${c.description}`,value:fmt(c.amount)})));
+          parameters.push(...(effective.otherSourceValues ?? []).map(c=>({label:`Additional source value: ${c.description}`,value:fmt(c.amount)})));
+          if (!effective.documentDate && selections.defaultIssueDate && (selections.target === "draft" || (!effective.poNumber && selections.target !== "existing"))) parameters.push({label:"Draft PO issue date",value:`${selections.defaultIssueDate} (native PO default; not a date printed on the document)`});
          const materialHandoff = !duplicate && facts.missingMaterialLines.length && context.permissions.includes("assistant.materials.create")
            ? `No material matched for ${facts.missingMaterialLines.length === 1 ? "line" : "lines"} ${facts.missingMaterialLines.map(i=>i+1).join(", ")}. You can identify an existing material, or ask to review available Material setup options separately. Nothing will be created from this document.` : null;
          if (materialHandoff) parameters.push({label:"Material matching",value:materialHandoff});
@@ -128,9 +145,14 @@ export function createVendorPurchasingBinding(options: {attachmentIds: readonly 
          const result = {status:"succeeded" as const,data};
          if (!review) parameters.push(...facts.blockers.map(value => ({label:"Still needed",value})));
           if (!review) {
-            const question = facts.blockers[0];
-             if (req.mode === "inspect" && unchanged) return {status:"succeeded",result};
-             return {status:"succeeded",result,...(question && !duplicate && {pendingQuestion:{subject:"vendor_purchasing.review",question}}),presentation:{cards:[{kind:"missing_information",title:"Vendor document review",summary:[question,materialHandoff].filter(Boolean).join(" ").slice(0,2000) || summary,details:{reviewKind:"vendor_purchasing",sourceAttachmentId:id,parameters},sourceLinks:[]}]}};
+             const blocker = facts.blockers[0];
+             const materialLine = /^Line (\d+): identify one existing material/.exec(blocker ?? "");
+             const charge = /^Confirm (tax|freight)\b/i.exec(blocker ?? "");
+             const line = materialLine && effective.lines[Number(materialLine[1])-1];
+             const question = line && materialLine ? `Which existing material should line ${materialLine[1]} (${line.description ?? line.vendorSku ?? "description missing"}) use? Reply with "Line ${materialLine[1]} material" followed by its name or SKU.${materialHandoff ? " If it is new, you can review Material setup options separately." : ""}` : charge ? `How much ${charge[1]} did the vendor charge? Reply with "${charge[1]}" followed by the amount, or "no ${charge[1]}" if none was charged.` : blocker;
+             const verifying = question === verificationQuestion;
+             if (req.mode === "inspect" && unchanged && !verifying) return {status:"succeeded",result};
+             return {status:"succeeded",result,...(question && !duplicate && {pendingQuestion:{subject:verifying ? verificationSubject(state) : "vendor_purchasing.review",question}}),presentation:{cards:[{kind:"missing_information",title:"Vendor document review",summary:question || summary,details:{reviewKind:"vendor_purchasing",sourceAttachmentId:id,question,parameters},sourceLinks:[]}]}};
           }
         const existing = review.target.kind === "existing" ? {action:purchasingCommandNames[0],purchaseOrderId:review.target.purchaseOrderId} : {action:purchasingCommandNames[1]};
         return {status:"succeeded",result,presentation:{cards:[{kind:"action_proposal",title:"Review vendor purchasing document",summary,sourceLinks:[],details:{reviewKind:"vendor_purchasing",sourceAttachmentId:id,parameters},plan:{...existing,vendorId:review.vendorId,proposalId,proposalFingerprint:state.fingerprint}}]}};

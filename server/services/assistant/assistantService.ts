@@ -1405,7 +1405,8 @@ export class AssistantService {
     const compositeCards = run.observations.flatMap((observation) => observation.presentation?.cards ?? []);
     const cards = Array.isArray(productObservation?.presentation?.cards)
       ? productObservation.presentation.cards
-      : [...renderToolResults(run.observations.filter(item => !(item.toolName === "application.prepare_change" && item.result?.data?.reviewKind === "vendor_purchasing"))).cards, ...compositeCards];
+      : [...renderToolResults(run.observations.filter(item => !item.recoveredInputError && !(item.toolName === "application.prepare_change" && (item.result?.data as {reviewKind?: unknown} | undefined)?.reviewKind === "vendor_purchasing"))).cards, ...compositeCards,
+        ...(run.observations.some(item => item.recoveredInputError) ? [{ kind: "notice" as const, tone: "info" as const, title: "Corrected preparation", body: "An earlier request had invalid inputs. The corrected preparation succeeded; the rejected attempt submitted nothing." }] : [])];
     const compositeResponse = [...run.observations].reverse().map((observation) => observation.result?.data).find((data): data is { response?: unknown } => Boolean(data && typeof data === "object" && typeof (data as any).response === "string"));
     const newMaterialReview = run.materialCandidate && !pendingMaterialReview
       ? startMaterialPendingReview({ candidate: run.materialCandidate, sourceMessage: request.message, question: run.response, conversationId: conversation.id, taskId: task.id, correlationId }) : null;

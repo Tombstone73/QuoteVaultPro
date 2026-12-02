@@ -21,11 +21,14 @@ export const vendorPurchasingRequestSchema = z.discriminatedUnion("mode", [
 ]);
 export type Evidence = z.infer<typeof vendorPurchasingEvidenceSchema>;
 export type Correction = z.infer<typeof correction>;
-export type Selections = { kind?: Correction["kind"]; vendorChoice?: string; target?: "draft" | "existing"; targetPending?: boolean; unconfirmedPoNumber?: boolean; separateFrom?: string[]; materials: Record<string, string> };
+/** Native PurchaseOrderForm default; snapshot at preparation, never at GO. */
+export const nativeDraftIssueDateDefault = (now = new Date()) => now.toISOString().substring(0, 10);
+export type Selections = { kind?: Correction["kind"]; vendorChoice?: string; target?: "draft" | "existing"; targetPending?: boolean; unconfirmedPoNumber?: boolean; separateFrom?: string[]; defaultIssueDate?: string; materials: Record<string, string> };
 const norm = (s: string) => s.trim().replace(/\s+/g, " ").toLowerCase();
-function checkpoint(label: string): "merchandise" | "beforeTax" | null {
+function checkpoint(label: string): "merchandise" | "beforeTax" | "freight" | null {
   const key = norm(label).replace(/:$/, "").trim();
   if (["merchandise total", "merchandise subtotal", "subtotal", "items subtotal"].includes(key)) return "merchandise";
+  if (["shipping", "freight", "shipping / freight", "shipping/freight", "shipping total", "freight total"].includes(key)) return "freight";
   return key === "total before tax" ? "beforeTax" : null;
 }
 function contains(haystack: string, needle: string) {
@@ -55,7 +58,8 @@ export function purchasingCorrectionSupported(patch: Correction, message: string
     // An explicit prohibition on the opposite destination is not a retraction.
     const affirmative = patch.target === "draft" ? instruction.replace(/[;,]\s*do not (?:attach|link|associate)\b[^.;!?]*\bexisting (?:po|purchase order)[.!]?$/i,"") : instruction;
     if (/[?]|\b(?:or|if|unless|maybe|whether|instead|rather than|not|never|don't|without|avoid|cancel|wait|already)\b/i.test(affirmative)) return false;
-    const statement = norm(affirmative).replace(/^please\s+/,"").replace(/[.!]$/,"");
+    // Only strip a factual purchase preamble, never an arbitrary earlier instruction.
+    const statement = norm(affirmative).replace(/^i (?:just )?(?:purchased|bought) (?:this(?: stuff)?|these (?:items|materials))\.\s+(?=i (?:need|want) a (?:po|purchase order) written\b)/,"").replace(/^please\s+/,"").replace(/[.!]$/,"");
     if (/[.;!?]|\b(?:how|show|find|check|look up|whether|status|number of)\b/.test(statement)) return false;
     let nouns = Array.from(statement.matchAll(/\b(?:purchase order|po)\b/g));
     if (!nouns.length && pendingTarget) nouns = Array.from(statement.matchAll(/\bdraft\b/g));
@@ -65,7 +69,8 @@ export function purchasingCorrectionSupported(patch: Correction, message: string
     if (patch.target === "existing") {
       if (!association || /\b(?:new|draft)\s*$/.test(before) || !/^(?:attach|associate|link|use|select|choose|(?:an? |the )?existing)\b/.test(statement)) return false;
     } else {
-      if (association || (after && !/^(?:for|from|created to|to track)\b/.test(after))) return false;
+      const writtenRequest = /^i (?:need|want) a$/.test(before) && /^written for (?:it|this)(?: to track (?:it|this purchase))?$/.test(after);
+      if (association || (after && !writtenRequest && !/^(?:for|from|created to|to track)\b/.test(after))) return false;
       // Strip noun modifiers. What remains must request the PO itself, name
       // it as the result of conversion, or answer the server's pending choice.
       const head = before.replace(/(?:\b(?:a|an|the|separate|new|draft)\s*)+$/,"").trim();
@@ -73,7 +78,7 @@ export function purchasingCorrectionSupported(patch: Correction, message: string
       const direct = /^(?:create|prepare|make|start)$/.test(head) || (/^i (?:need|want)$/.test(head) && (/\b(?:new|draft)\b/.test(before) || (/\ba$/.test(before) && /^for\b/.test(after))));
       const result = /\b(?:as|into)$/.test(head) && (/^(?:enter|record|turn|convert|put|make|add)\b/.test(head) || (requested && /\b(?:entered|recorded|converted)\b/.test(head)));
       const choice = /\b(?:new|draft)\b/.test(before) && (!head || (pendingTarget && /^(?:this|it)(?: is|'s)$/.test(head)));
-      if (!direct && !result && !choice) return false;
+      if (!direct && !result && !choice && !writtenRequest) return false;
     }
   }
   if (patch.otherCharges) {
@@ -196,22 +201,24 @@ export async function resolvePurchasingReview(org: string,e: Evidence,s: Selecti
   }
   if (destination === "draft") {
     if(e.otherCharges.some(c=>/\b(?:discounts?|coupons?|credits?|rebates?)\b/i.test(c.description))) blockers.push("Source discounts or credits cannot be mapped to a native draft without changing their meaning. Use an existing PO association or review these values natively.");
-    const date = purchaseDate.safeParse(e.documentDate);
+    const date = purchaseDate.safeParse(e.documentDate === null ? s.defaultIssueDate : e.documentDate);
     if (!date.success) blockers.push("Supply the PO issue date as YYYY-MM-DD.");
     if (!/^(?:USD|US\$)$/i.test(e.currency ?? "")) blockers.push("Confirm USD purchasing currency; foreign amounts cannot be converted implicitly.");
     const tax = purchaseChargeAmount.safeParse(numeric(e.tax)), freight = purchaseChargeAmount.safeParse(numeric(e.freight));
     if (!tax.success || !freight.success) blockers.push(`Confirm ${[!tax.success && "tax", !freight.success && "freight"].filter(Boolean).join(" and ")}, including explicit zero when none. Missing is not zero.`);
     const charges: NonNullable<InsertPurchaseOrder["otherCharges"]> = [];
-    for (const c of e.otherCharges) { const amount = purchaseChargeAmount.safeParse(numeric(c.amount));
+    const extraCharges = e.otherCharges.filter(c=>checkpoint(c.description) !== "freight");
+    for (const c of extraCharges) { const amount = purchaseChargeAmount.safeParse(numeric(c.amount));
       if (checkpoint(c.description)) blockers.push(`A printed total (${c.description}) cannot be added as a PO charge. Review its classification.`);
+      else if (/\b(?:freight|shipping)\b/i.test(c.description)) blockers.push(`Review whether ${c.description} is included in freight. It was not added to the draft.`);
       else if (!amount.success || c.description.length > 150) blockers.push(`Review other charge: ${c.description}.`);
       else charges.push({description:c.description,amount:amount.data,allocatable:true}); }
     // Printed checkpoints validate native amounts; they never become PO charges.
     const allLines = sourceLines.length === e.lines.length;
     const merchandise = allLines ? purchaseTotals(sourceLines).subtotal : null;
-    const beforeTax = allLines && freight.success && charges.length === e.otherCharges.length
+    const beforeTax = allLines && freight.success && charges.length === extraCharges.length
       ? purchaseTotals(sourceLines, "0", freight.data, charges).grandTotal : null;
-    const grand = allLines && tax.success && freight.success && charges.length === e.otherCharges.length
+    const grand = allLines && tax.success && freight.success && charges.length === extraCharges.length
       ? purchaseTotals(sourceLines, tax.data, freight.data, charges).grandTotal : null;
     for (const [printed, expected] of [[e.subtotal, merchandise], [e.total, grand]]) {
       if (printed !== null && (!purchaseChargeAmount.safeParse(numeric(printed)).success ||
@@ -219,13 +226,13 @@ export async function resolvePurchasingReview(org: string,e: Evidence,s: Selecti
         blockers.push("Source totals do not reconcile with native PO totals.");
       }
     }
-    for (const value of e.otherSourceValues ?? []) {
+    for (const value of [...(e.otherSourceValues ?? []), ...e.otherCharges.filter(c=>checkpoint(c.description) === "freight")]) {
       const kind = checkpoint(value.description);
       if (!kind) {
         blockers.push(`Review unmapped source value: ${value.description}. It was not added to the draft.`);
         continue;
       }
-      const expected = kind === "merchandise" ? merchandise : beforeTax;
+      const expected = kind === "freight" ? (freight.success ? freight.data : null) : kind === "merchandise" ? merchandise : beforeTax;
       const amount = purchaseChargeAmount.safeParse(numeric(value.amount));
       if (!amount.success || expected === null || scaledDecimal(amount.data, 2) !== scaledDecimal(expected, 2)) {
         blockers.push(`Cannot reconcile ${value.description} (${value.amount ?? "amount missing"})${expected !== null ? ` with native amount ${expected}` : " until its component amounts are established"}.`);
