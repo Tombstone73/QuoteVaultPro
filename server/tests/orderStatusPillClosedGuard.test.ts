@@ -39,7 +39,7 @@ describe('Open badge membership after a committed pill assignment', () => {
     ['waiting_on_approval', 'complete', true],
     ['complete', 'approved', true],
     ['complete', 'complete', false],
-  ] as const)('%s to %s changes Open count: %s', async (previousKey, nextKey, expected) => {
+  ] as [string, string, boolean][])('%s to %s changes Open count: %s', async (previousKey, nextKey, expected) => {
     const previous = { id: `pill-${previousKey}`, key: previousKey, name: previousKey === 'complete' ? 'Complete' : 'Other' };
     const target = { id: `pill-${nextKey}`, key: nextKey, name: nextKey === 'complete' ? 'Complete' : 'Other' };
     const rows = [[{ state: 'open', statusPillId: previous.id, statusPillValue: previous.name }], [previous], [target]];

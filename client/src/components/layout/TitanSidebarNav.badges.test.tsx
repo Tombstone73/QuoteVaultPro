@@ -30,7 +30,10 @@ jest.mock("@/hooks/useOrgPreferences", () => ({ useOrgPreferences: () => ({ pref
 jest.mock("@/hooks/useInboundEmailIntakeSettings", () => ({ useInboundEmailIntakeSettings: () => ({ data: undefined }) }));
 jest.mock("@/contexts/NavigationGuardContext", () => ({ useNavigationGuard: () => ({ guardedNavigate: jest.fn() }) }));
 jest.mock("@/components/ThemeToggle", () => ({ ThemeToggle: () => null }));
-jest.mock("react-router-dom", () => ({ useLocation: () => ({ pathname: "/orders", search: "", hash: "", state: null, key: "test" }) }));
+jest.mock("react-router-dom", () => ({
+  Link: ({ children, to, ...props }: any) => <a href={to} {...props}>{children}</a>,
+  useLocation: () => ({ pathname: "/orders", search: "", hash: "", state: null, key: "test" }),
+}));
 
 const summary = {
   orders: 34, inboundOrders: 3, overview: 22, design: 2, proofing: 5,
@@ -45,7 +48,7 @@ function renderSidebar() {
 }
 
 function navBadge(root: HTMLElement, label: string): string | null {
-  const button = Array.from(root.querySelectorAll('nav[aria-label="Application navigation"] button'))
+  const button = Array.from(root.querySelectorAll('nav[aria-label="Application navigation"] a'))
     .find((candidate) => candidate.querySelector("span")?.textContent === label);
   return button?.querySelector("div")?.textContent ?? null;
 }
