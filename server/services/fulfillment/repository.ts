@@ -2449,7 +2449,13 @@ export class FulfillmentDashboardRepo {
 
     const ticketRows = orderIds.length > 0
       ? await this.dbInstance
-        .select()
+        .select({
+          id: pickupTickets.id,
+          orderId: pickupTickets.orderId,
+          status: pickupTickets.status,
+          readyAt: pickupTickets.readyAt,
+          pickedUpAt: pickupTickets.pickedUpAt,
+        })
         .from(pickupTickets)
         .where(and(
           eq(pickupTickets.organizationId, orgId),
@@ -2475,27 +2481,19 @@ export class FulfillmentDashboardRepo {
         .orderBy(desc(productionJobs.updatedAt))
       : [];
 
-    const productionContextRows = orderIds.length > 0
+    // Printer filtering needs only assignment metadata. Defer line-item JSON
+    // and display context until the final page is known.
+    const printerFilterRows = orderIds.length > 0 && filters.printer && filters.printer !== 'all'
       ? await this.dbInstance
         .select({
-          id: productionJobs.id,
           orderId: productionJobs.orderId,
           stationKey: productionJobs.stationKey,
-          status: productionJobs.status,
           assignedPrinterName: productionJobs.assignedPrinterName,
           assignedPrinterAt: productionJobs.assignedPrinterAt,
           completedAt: productionJobs.completedAt,
           updatedAt: productionJobs.updatedAt,
-          lineItemId: productionJobs.lineItemId,
-          description: orderLineItems.description,
-          productionNotes: orderLineItems.productionNotes,
-          optionSelectionsJson: orderLineItems.optionSelectionsJson,
-          pbv2SnapshotJson: orderLineItems.pbv2SnapshotJson,
-          specsJson: orderLineItems.specsJson,
-          selectedOptions: orderLineItems.selectedOptions,
         })
         .from(productionJobs)
-        .leftJoin(orderLineItems, eq(orderLineItems.id, productionJobs.lineItemId))
         .where(and(
           eq(productionJobs.organizationId, orgId),
           inArray(productionJobs.orderId, orderIds),
@@ -2523,16 +2521,14 @@ export class FulfillmentDashboardRepo {
       productionJobsByOrder.set(job.orderId, list);
     }
 
-    type ProductionContextRow = (typeof productionContextRows)[number];
-    const productionContextByOrder = new Map<string, QueueRowDto['productionContext']>();
-    const rowsByOrder = new Map<string, ProductionContextRow[]>();
-    for (const row of productionContextRows) {
-      const list = rowsByOrder.get(row.orderId) ?? [];
+    const printerRowsByOrder = new Map<string, typeof printerFilterRows>();
+    for (const row of printerFilterRows) {
+      const list = printerRowsByOrder.get(row.orderId) ?? [];
       list.push(row);
-      rowsByOrder.set(row.orderId, list);
+      printerRowsByOrder.set(row.orderId, list);
     }
-
-    for (const [orderId, contextRows] of Array.from(rowsByOrder.entries())) {
+    const printerSummaryByOrder = new Map<string, { primaryPrinterName: string | null; printerNames: string[] }>();
+    for (const [orderId, contextRows] of Array.from(printerRowsByOrder.entries())) {
       const printRows = contextRows.filter((row) => {
         const station = cleanText(row.stationKey).toLowerCase();
         return !PRINT_CONTEXT_EXCLUDED_STATIONS.has(station);
@@ -2545,15 +2541,9 @@ export class FulfillmentDashboardRepo {
           const right = new Date((b.assignedPrinterAt ?? b.completedAt ?? b.updatedAt) as any).getTime();
           return (Number.isFinite(right) ? right : 0) - (Number.isFinite(left) ? left : 0);
         });
-      const lineItemContexts = sourceRows.map((row) => buildLineItemProductionContext(row));
-      productionContextByOrder.set(orderId, {
+      printerSummaryByOrder.set(orderId, {
         primaryPrinterName: cleanText(printerRows[0]?.assignedPrinterName) || null,
         printerNames: uniqueNonEmpty(sourceRows.map((row) => row.assignedPrinterName)),
-        finishingRequirements: uniqueNonEmpty(lineItemContexts.flatMap((ctx) => ctx.finishingRequirements)),
-        lamination: uniqueNonEmpty(lineItemContexts.map((ctx) => ctx.lamination))[0] ?? null,
-        registrationMarks: uniqueNonEmpty(lineItemContexts.flatMap((ctx) => ctx.registrationMarks)),
-        productionNotes: uniqueNonEmpty(lineItemContexts.flatMap((ctx) => ctx.productionNotes)),
-        completedAt: latestIso(sourceRows.map((row) => row.completedAt)),
       });
     }
 
@@ -2577,10 +2567,10 @@ export class FulfillmentDashboardRepo {
       const isPickup = effectiveOrderFulfillmentMethod(order.shippingMethod) === 'pickup';
       if (filters.type === 'ship' && isPickup) continue;
       if (filters.type === 'pickup' && !isPickup) continue;
-      const productionContext = productionContextByOrder.get(order.id);
       if (filters.printer && filters.printer !== 'all') {
-        const names = productionContext?.printerNames ?? [];
-        if (filters.printer === 'unassigned' ? Boolean(productionContext?.primaryPrinterName) : !names.includes(filters.printer)) continue;
+        const summary = printerSummaryByOrder.get(order.id);
+        const names = summary?.printerNames ?? [];
+        if (filters.printer === 'unassigned' ? Boolean(summary?.primaryPrinterName) : !names.includes(filters.printer)) continue;
       }
 
       if (isPickup) {
@@ -2620,7 +2610,6 @@ export class FulfillmentDashboardRepo {
           isHistorical,
           archivedReason: isArchivedPickup ? `Picked up more than ${pickupRetentionDays} day(s) ago` : null,
           productionJobs: productionJobsByOrder.get(order.id) ?? [],
-          productionContext,
         };
 
         if (filters.status !== 'all' && filters.status.toLowerCase() !== status.toLowerCase()) continue;
@@ -2673,7 +2662,6 @@ export class FulfillmentDashboardRepo {
         isHistorical,
         archivedReason: isArchivedShip && !awaitingDelivery ? `Shipped more than ${pickupRetentionDays} day(s) ago` : null,
         productionJobs: productionJobsByOrder.get(order.id) ?? [],
-        productionContext,
       });
     }
 
@@ -2697,6 +2685,55 @@ export class FulfillmentDashboardRepo {
     const total = rows.length;
     const start = (filters.page - 1) * filters.pageSize;
     const paged = rows.slice(start, start + filters.pageSize);
+
+    if (paged.length) {
+      const pageOrderIds = paged.map((row) => row.orderId);
+      const contextRows = await this.dbInstance.select({
+        orderId: productionJobs.orderId,
+        stationKey: productionJobs.stationKey,
+        assignedPrinterName: productionJobs.assignedPrinterName,
+        assignedPrinterAt: productionJobs.assignedPrinterAt,
+        completedAt: productionJobs.completedAt,
+        updatedAt: productionJobs.updatedAt,
+        description: orderLineItems.description,
+        productionNotes: orderLineItems.productionNotes,
+        optionSelectionsJson: orderLineItems.optionSelectionsJson,
+        pbv2SnapshotJson: orderLineItems.pbv2SnapshotJson,
+        specsJson: orderLineItems.specsJson,
+        selectedOptions: orderLineItems.selectedOptions,
+      }).from(productionJobs)
+        .leftJoin(orderLineItems, eq(orderLineItems.id, productionJobs.lineItemId))
+        .where(and(eq(productionJobs.organizationId, orgId),
+          inArray(productionJobs.orderId, pageOrderIds), ne(productionJobs.status, 'cancelled' as any)))
+        .orderBy(desc(productionJobs.updatedAt));
+      const contextsByOrder = new Map<string, typeof contextRows>();
+      for (const row of contextRows) {
+        const bucket = contextsByOrder.get(row.orderId) ?? [];
+        bucket.push(row);
+        contextsByOrder.set(row.orderId, bucket);
+      }
+      for (const row of paged) {
+        const all = contextsByOrder.get(row.orderId);
+        if (!all?.length) continue;
+        const printRows = all.filter((job) => !PRINT_CONTEXT_EXCLUDED_STATIONS.has(cleanText(job.stationKey).toLowerCase()));
+        const sourceRows = printRows.length ? printRows : all;
+        const assigned = sourceRows.filter((job) => cleanText(job.assignedPrinterName)).sort((a, b) => {
+          const left = new Date((a.assignedPrinterAt ?? a.completedAt ?? a.updatedAt) as any).getTime();
+          const right = new Date((b.assignedPrinterAt ?? b.completedAt ?? b.updatedAt) as any).getTime();
+          return (Number.isFinite(right) ? right : 0) - (Number.isFinite(left) ? left : 0);
+        });
+        const lineContexts = sourceRows.map((job) => buildLineItemProductionContext(job));
+        row.productionContext = {
+          primaryPrinterName: cleanText(assigned[0]?.assignedPrinterName) || null,
+          printerNames: uniqueNonEmpty(sourceRows.map((job) => job.assignedPrinterName)),
+          finishingRequirements: uniqueNonEmpty(lineContexts.flatMap((ctx) => ctx.finishingRequirements)),
+          lamination: uniqueNonEmpty(lineContexts.map((ctx) => ctx.lamination))[0] ?? null,
+          registrationMarks: uniqueNonEmpty(lineContexts.flatMap((ctx) => ctx.registrationMarks)),
+          productionNotes: uniqueNonEmpty(lineContexts.flatMap((ctx) => ctx.productionNotes)),
+          completedAt: latestIso(sourceRows.map((job) => job.completedAt)),
+        };
+      }
+    }
 
     return { rows: paged, total };
   }
