@@ -14,6 +14,7 @@
 
 import type { Express } from "express";
 import { z } from "zod";
+import sharp from "sharp";
 import { fromZodError } from "zod-validation-error";
 import { storage } from "../storage";
 import { getRequestOrganizationId } from "../tenantContext";
@@ -40,7 +41,7 @@ const logoUploadSchema = z.object({
   dataBase64: z.string().min(1, "Logo file is empty"),
 });
 
-function decodeLogoUpload(body: unknown): { fileName: string; mimeType: string; buffer: Buffer } {
+async function decodeLogoUpload(body: unknown): Promise<{ fileName: string; mimeType: string; buffer: Buffer }> {
   const parsed = logoUploadSchema.parse(body);
   const buffer = Buffer.from(parsed.dataBase64, "base64");
   if (!buffer.length) {
@@ -50,6 +51,15 @@ function decodeLogoUpload(body: unknown): { fileName: string; mimeType: string; 
     const error = new Error(INVOICE_LOGO_TOO_LARGE_MESSAGE) as Error & { statusCode?: number };
     error.statusCode = 413;
     throw error;
+  }
+  try {
+    const metadata = await sharp(buffer).metadata();
+    const expectedFormat = parsed.mimeType === "image/png" ? "png" : "jpeg";
+    if (metadata.format !== expectedFormat || !metadata.width || !metadata.height) {
+      throw new Error("Logo file contents do not match its PNG or JPG type.");
+    }
+  } catch {
+    throw new Error("Logo file is not a valid PNG or JPG image.");
   }
   return {
     fileName: parsed.fileName,
@@ -72,20 +82,19 @@ async function withInvoiceLogoDisplayUrls(rawSettings: unknown, organizationId: 
       const assetRecord = await assetRepository.getAssetById(organizationId, assetId);
       if (assetRecord) {
         const asset = await enrichAssetWithUrls(assetRecord as any);
-        const displayUrl = asset.previewUrl ?? asset.originalUrl ?? asset.fileUrl ?? null;
+        const originalUrl = asset.originalUrl ?? asset.fileUrl ?? null;
+        const displayUrl = asset.previewUrl ?? originalUrl;
         return {
           ...normalized,
-          invoiceLogoPreviewUrl: displayUrl,
+          invoiceLogoPreviewUrl: asset.previewUrl ?? null,
+          invoiceLogoOriginalUrl: originalUrl,
           invoiceLogoDisplayUrl: displayUrl,
         };
       }
     } catch {
-      return {
-        ...normalized,
-        invoiceLogoPreviewUrl: null,
-        invoiceLogoDisplayUrl: null,
-      };
+      // A saved asset must resolve within this organization before exposing a URL.
     }
+    return { ...normalized, invoiceLogoPreviewUrl: null, invoiceLogoOriginalUrl: null, invoiceLogoDisplayUrl: null };
   }
 
   const stableUrl = normalized.invoiceLogoUrl || null;
@@ -96,6 +105,7 @@ async function withInvoiceLogoDisplayUrls(rawSettings: unknown, organizationId: 
   return {
     ...normalized,
     invoiceLogoPreviewUrl: displayUrl,
+    invoiceLogoOriginalUrl: displayUrl,
     invoiceLogoDisplayUrl: displayUrl,
   };
 }
@@ -175,7 +185,7 @@ export function registerCompanySettingsRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
 
-      const upload = decodeLogoUpload(req.body);
+      const upload = await decodeLogoUpload(req.body);
       const finalized = await storageApplicationService.finalizeUpload({
         organizationId,
         createdByUserId: getUserId(req.user),
@@ -209,7 +219,6 @@ export function registerCompanySettingsRoutes(
       });
 
       const asset = await enrichAssetWithUrls(finalized.linkedRecord as any);
-      const dataUrl = `data:${upload.mimeType};base64,${upload.buffer.toString("base64")}`;
       const savedLogoUrl = asset.originalUrl ?? asset.fileUrl ?? asset.objectPath ?? null;
 
       res.json({
@@ -220,7 +229,7 @@ export function registerCompanySettingsRoutes(
         originalUrl: asset.originalUrl ?? null,
         fileUrl: asset.fileUrl ?? null,
         objectPath: asset.objectPath ?? null,
-        previewUrl: asset.originalUrl ?? asset.fileUrl ?? dataUrl,
+        previewUrl: asset.previewUrl ?? asset.originalUrl ?? asset.fileUrl ?? null,
         fileName: asset.fileName,
         mimeType: asset.mimeType,
       });

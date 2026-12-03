@@ -9,10 +9,12 @@ import { INVOICE_LOGO_MAX_BYTES, INVOICE_LOGO_TOO_LARGE_MESSAGE, INVOICE_LOGO_UN
 (globalThis as any).TextDecoder = TextDecoder;
 
 const mockApiRequest = jest.fn<(...args: any[]) => Promise<any>>();
+const mockApiFetchBlob = jest.fn<(...args: any[]) => Promise<Blob>>();
 const mockToast = jest.fn();
 
 jest.mock("@/lib/queryClient", () => ({
   apiRequest: mockApiRequest,
+  apiFetchBlob: mockApiFetchBlob,
 }));
 
 jest.mock("@/hooks/use-toast", () => ({
@@ -35,7 +37,12 @@ beforeAll(() => {
 
 beforeEach(() => {
   mockApiRequest.mockClear();
+  mockApiFetchBlob.mockReset();
+  mockApiFetchBlob.mockResolvedValue(new Blob(["logo"], { type: "image/png" }));
   mockToast.mockClear();
+  Object.defineProperty(URL, "createObjectURL", { configurable: true, value: jest.fn(() => "blob:logo-preview") });
+  Object.defineProperty(URL, "revokeObjectURL", { configurable: true, value: jest.fn() });
+  Object.defineProperty(HTMLImageElement.prototype, "decode", { configurable: true, value: jest.fn(async () => {}) });
 });
 
 afterEach(() => {
@@ -249,7 +256,7 @@ describe("CompanyInfoInvoiceBrandingCard", () => {
         expect.objectContaining({ fileName: "logo.png", mimeType: "image/png" }),
       );
       const preview = container.querySelector("img[alt='Invoice logo preview']") as HTMLImageElement | null;
-      expect(preview?.getAttribute("src")).toBe(logoDataUrl);
+      expect(preview?.getAttribute("src")).toBe("blob:logo-preview");
     });
 
     clickSave(container);
@@ -270,7 +277,7 @@ describe("CompanyInfoInvoiceBrandingCard", () => {
     cleanup(root, container);
   });
 
-  it("shows the returned preview after logo upload", async () => {
+  it("shows the selected file immediately instead of the returned storage URL", async () => {
     mockApiRequest.mockResolvedValue({
       json: async () => ({
         success: true,
@@ -284,15 +291,20 @@ describe("CompanyInfoInvoiceBrandingCard", () => {
 
     attachLogo(container, file("logo.png", 1000, "image/png"));
 
+    const immediatePreview = container.querySelector("img[alt='Invoice logo preview']") as HTMLImageElement | null;
+    expect(immediatePreview?.getAttribute("src")).toBe("blob:logo-preview");
+
     await waitForExpectation(() => {
       const preview = container.querySelector("img[alt='Invoice logo preview']") as HTMLImageElement | null;
-      expect(preview?.getAttribute("src")).toBe(logoDataUrl);
+      expect(preview?.getAttribute("src")).toBe("blob:logo-preview");
     });
+    expect(mockApiFetchBlob).not.toHaveBeenCalled();
+    expect(mockToast).not.toHaveBeenCalledWith(expect.objectContaining({ title: "Logo uploaded" }));
 
     cleanup(root, container);
   });
 
-  it("shows resolved logo preview URL on initial settings load", () => {
+  it("reads the saved logo through the authenticated object path on initial settings load", async () => {
     const { container, root } = renderInteractive({
       id: "settings_1",
       invoiceLogoAssetId: "asset_1",
@@ -300,8 +312,12 @@ describe("CompanyInfoInvoiceBrandingCard", () => {
       invoiceLogoPreviewUrl: "/objects/uploads/org_1/invoice-logo/logo.png",
     });
 
-    const preview = container.querySelector("img[alt='Invoice logo preview']") as HTMLImageElement | null;
-    expect(preview?.getAttribute("src")).toBe("/objects/uploads/org_1/invoice-logo/logo.png");
+    await waitForExpectation(() => {
+      expect(mockApiFetchBlob).toHaveBeenCalledWith("/objects/uploads/org_1/invoice-logo/logo.png", expect.objectContaining({ method: "GET" }));
+      const preview = container.querySelector("img[alt='Invoice logo preview']") as HTMLImageElement | null;
+      expect(preview?.getAttribute("src")).toBe("blob:logo-preview");
+      expect(container.textContent).toContain("Saved and active");
+    });
 
     cleanup(root, container);
   });
@@ -320,21 +336,42 @@ describe("CompanyInfoInvoiceBrandingCard", () => {
     cleanup(root, container);
   });
 
-  it("replaces a failed preview image with a friendly fallback", () => {
+  it("falls back from a missing derivative to the original image", async () => {
+    mockApiFetchBlob.mockImplementation(async (url: string) => {
+      if (url.includes("preview")) throw new Error("404");
+      return new Blob(["original"], { type: "image/png" });
+    });
+    const { container, root } = renderInteractive({
+      id: "settings_1", invoiceLogoAssetId: "asset_1",
+      invoiceLogoPreviewUrl: "/objects/preview.png", invoiceLogoOriginalUrl: "/objects/original.png",
+    });
+    await waitForExpectation(() => expect(container.textContent).toContain("Saved and active"));
+    expect(mockApiFetchBlob.mock.calls.map(call => call[0])).toEqual(["/objects/preview.png", "/objects/original.png"]);
+    cleanup(root, container);
+  });
+
+  it("shows a saved-preview error after authorized and original image reads fail", async () => {
+    mockApiFetchBlob.mockRejectedValue(new Error("403 Access denied"));
     const { container, root } = renderInteractive({
       id: "settings_1",
       invoiceLogoAssetId: "asset_1",
-      invoiceLogoPreviewUrl: "/objects/missing-logo.png",
+      invoiceLogoPreviewUrl: "/objects/missing-logo.png", invoiceLogoOriginalUrl: "/objects/broken-original.png",
     });
-
-    const preview = container.querySelector("img[alt='Invoice logo preview']") as HTMLImageElement;
-    act(() => {
-      preview.dispatchEvent(new Event("error", { bubbles: false }));
-    });
-
-    expect(container.textContent).toContain("Logo could not be loaded");
+    await waitForExpectation(() => expect(container.textContent).toContain("Saved, but preview unavailable"));
+    expect(mockApiFetchBlob).toHaveBeenCalledTimes(2);
     expect(container.querySelector("img[alt='Invoice logo preview']")).toBeNull();
 
+    cleanup(root, container);
+  });
+
+  it("reports upload failure without claiming the logo is ready to save", async () => {
+    mockApiRequest.mockRejectedValue(new Error("503: storage unavailable"));
+    const { container, root } = renderInteractive({ id: "settings_1" });
+    attachLogo(container, file("logo.png", 178 * 1024, "image/png"));
+    await waitForExpectation(() => expect(container.textContent).toContain("Upload failed"));
+    expect(container.textContent).not.toContain("Uploaded, ready to save");
+    expect(mockToast).toHaveBeenCalledWith(expect.objectContaining({ title: "Logo upload failed", variant: "destructive" }));
+    expect(mockToast).toHaveBeenCalledTimes(1);
     cleanup(root, container);
   });
 });
