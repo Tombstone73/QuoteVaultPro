@@ -9,13 +9,14 @@ import { assistantContextEnvelopeSchema, purchasingFieldDecisionSchema, purchasi
 import { db, pool } from "../db";
 import { materialMutationService } from "../services/materialMutation.service";
 import { createVendorPurchasingBinding } from "../services/assistant/vendorPurchasingBinding";
-import { readPurchasingState, recoverPurchasingSource } from "../services/assistant/vendorPurchasingStore";
+import { readPurchasingState, recoverPurchasingSource, selectPurchasingSource } from "../services/assistant/vendorPurchasingStore";
 import { interactWithPurchasingReview } from "../services/assistant/vendorPurchasingInteraction";
 import { activeDocumentContext } from "../services/assistant/activeDocumentContext";
 import type { Evidence } from "../services/assistant/vendorPurchasingPreparation";
 import { createPurchasingExecutionCommand } from "../services/assistant/execution/purchasingCommands";
 import { ExecutionPlanningService } from "../services/assistant/execution/executionPlanningService";
 import { DrizzleAssistantExecutionRepository } from "../storage/assistantExecution.repo";
+import { DrizzleAssistantRepository } from "../storage/assistant.repo";
 import type { ExecutionActorScope } from "../services/assistant/execution/types";
 
 // SQL, storage ownership, persisted cards/reviews, native material save and GO
@@ -82,14 +83,11 @@ async function fixture() {
   const bytes = Buffer.from(JSON.stringify(evidence)), sha256 = createHash("sha256").update(bytes).digest("hex"), originalPath = path.join(storageRoot, attachmentId + ".txt");
   await writeFile(originalPath, bytes);
   await db.insert(schema.aiConversations).values({ id: conversationId, orgId: org, userId: actor, title: "Synthetic continuity conversation" });
-  const uploadTurnId = randomUUID(), uploadMessageId = randomUUID();
-  await db.insert(schema.aiTurns).values({ id: uploadTurnId, orgId: org, conversationId, userId: actor, correlationId: randomUUID(), status: "responded" });
-  await db.insert(schema.aiMessages).values({ id: uploadMessageId, orgId: org, conversationId, turnId: uploadTurnId, actorUserId: actor, role: "user", sequence: 1, content: "Prepare a new draft purchase order from this uploaded invoice.", structuredCards: [] });
   await db.insert(schema.fileRecords).values({ id: fileId, organizationId: org, originalFilename: "synthetic-continuity.txt", mimeType: "text/plain", sizeBytes: bytes.length, lifecycleState: "stored_hot", checksum: sha256, createdByUserId: actor });
   await db.insert(schema.storagePlacements).values({ fileRecordId: fileId, providerConfigId: providerId, localPathRef: attachmentId + ".txt", sizeBytes: bytes.length });
-  await db.insert(schema.aiMessageAttachments).values({ id: attachmentId, orgId: org, conversationId, messageId: uploadMessageId, uploadedByUserId: actor, fileRecordId: fileId, originalFilename: "synthetic-continuity.txt", mimeType: "text/plain", sizeBytes: bytes.length });
+  await db.insert(schema.aiMessageAttachments).values({ id: attachmentId, orgId: org, conversationId, uploadedByUserId: actor, fileRecordId: fileId, originalFilename: "synthetic-continuity.txt", mimeType: "text/plain", sizeBytes: bytes.length });
   const owner = { organizationId: org, userId: actor, conversationId };
-  let sequence = 1;
+  let sequence = 2; // canonical initial publication stores user 1 / assistant 2
   const publish = async (cards: AssistantStructuredCard[], content: string) => {
     const turnId = randomUUID(), messageId = randomUUID();
     await db.insert(schema.aiTurns).values({ id: turnId, orgId: org, conversationId, userId: actor, correlationId: randomUUID(), status: "responded" });
@@ -98,12 +96,16 @@ async function fixture() {
   };
   const context = (goal: string, route = "/purchase-orders") => ({ scope: { organizationId: org, userId: actor }, actor: { userId: actor, email: null, organizationRole: "owner" }, correlationId: randomUUID(), conversationId, permissions, context: page(route), goal });
   const binding = createVendorPurchasingBinding({ attachmentIds: [attachmentId] });
+  await selectPurchasingSource(owner, [attachmentId]);
   const before = await snapshot();
   const extracted = await binding.execute({ arguments: { mode: "extract", target: "draft", attachmentId, evidence }, context: context("Prepare a new draft purchase order from this invoice for review.") });
   expect(extracted.status).toBe("succeeded");
   onlyChanged(before, await snapshot(), ["ai_operator_tasks"]);
   const cards = extracted.presentation?.cards ?? [], question = unit(cards);
-  await publish(cards, question.question);
+  const beforePublication = await snapshot();
+  const published = await new DrizzleAssistantRepository().createFoundationTurn({ ...owner, actor: { userId: actor, email: null, ipAddress: null, userAgent: null }, message: "Prepare a new draft purchase order from this uploaded invoice.", attachmentIds: [attachmentId], context: page("/purchase-orders"), response: question.question, correlationId: randomUUID(), status: "responded", structuredCards: cards });
+  expect(published).not.toBeNull();
+  onlyChanged(beforePublication, await snapshot(), Object.keys(beforePublication).filter(table => table.startsWith("ai_")));
   const click = (input: VendorPurchasingInteraction) => interactWithPurchasingReview(owner, permissions, input);
   const inspect = (goal: string, route: string) => createVendorPurchasingBinding({ attachmentIds: [] }).execute({ arguments: { mode: "inspect" }, context: context(goal, route) });
   return { materialId, vendorId, owner, context, publish, click, inspect, question, evidence, attachmentId, fileId, originalPath, bytes, sha256 };
@@ -146,18 +148,20 @@ async function purchasingPlan(f: Awaited<ReturnType<typeof fixture>>, cards: Ass
   return { service, confirmation: { planId: plan.id, expectedVersion: issued.plan.version, token: issued.token, context } };
 }
 async function replacementSource(f: Awaited<ReturnType<typeof fixture>>, removed = false, batchSize = 1) {
-  const createdAt = new Date();
-  const turnId = randomUUID(), messageId = randomUUID();
-  const nextSequence = Number((await pool.query("SELECT coalesce(max(sequence),0)+1 AS next FROM ai_messages WHERE org_id=$1 AND conversation_id=$2", [org, f.owner.conversationId])).rows[0].next);
-  await db.insert(schema.aiTurns).values({ id: turnId, orgId: org, conversationId: f.owner.conversationId, userId: actor, correlationId: randomUUID(), status: "responded" });
-  await db.insert(schema.aiMessages).values({ id: messageId, orgId: org, conversationId: f.owner.conversationId, turnId, actorUserId: actor, role: "user", sequence: nextSequence, content: "Use the newly uploaded original instead.", structuredCards: [] });
+  const createdAt = new Date(), attachmentIds: string[] = [];
   for (let i = 0; i < batchSize; i++) {
     const id = randomUUID(), fileId = randomUUID(), bytes = Buffer.from(`Synthetic superseding original ${id}`);
     await writeFile(path.join(storageRoot, id + ".txt"), bytes);
     await db.insert(schema.fileRecords).values({ id: fileId, organizationId: org, originalFilename: "synthetic-replacement.txt", mimeType: "text/plain", sizeBytes: bytes.length, lifecycleState: "stored_hot", checksum: createHash("sha256").update(bytes).digest("hex"), createdByUserId: actor });
     await db.insert(schema.storagePlacements).values({ fileRecordId: fileId, providerConfigId: providerId, localPathRef: id + ".txt", sizeBytes: bytes.length });
-    await db.insert(schema.aiMessageAttachments).values({ id, orgId: org, conversationId: f.owner.conversationId, messageId, uploadedByUserId: actor, fileRecordId: fileId, originalFilename: "synthetic-replacement.txt", mimeType: "text/plain", sizeBytes: bytes.length, createdAt, removedAt: removed ? new Date() : null });
+    await db.insert(schema.aiMessageAttachments).values({ id, orgId: org, conversationId: f.owner.conversationId, uploadedByUserId: actor, fileRecordId: fileId, originalFilename: "synthetic-replacement.txt", mimeType: "text/plain", sizeBytes: bytes.length, createdAt });
+    attachmentIds.push(id);
   }
+  const beforeSubmission = await snapshot();
+  await selectPurchasingSource(f.owner, attachmentIds);
+  if (removed) await db.update(schema.aiMessageAttachments).set({ removedAt: new Date() }).where(eq(schema.aiMessageAttachments.id, attachmentIds[0]));
+  else expect(await new DrizzleAssistantRepository().createFoundationTurn({ ...f.owner, actor: { userId: actor, email: null, ipAddress: null, userAgent: null }, message: "Use the newly uploaded original instead.", attachmentIds, context: page("/dashboard"), response: "Synthetic extraction failed; no purchasing review was produced.", correlationId: randomUUID(), clientRequestId: randomUUID(), status: "failed", structuredCards: [], errorCode: "SYNTHETIC_EXTRACTION_FAILED" })).not.toBeNull();
+  onlyChanged(beforeSubmission, await snapshot(), [...Object.keys(beforeSubmission).filter(table => table.startsWith("ai_"))]);
 }
 
 test("native save/resume/Yes then currency and tax answers preserve immutable original and create no pre-GO business records", async () => {
@@ -290,7 +294,7 @@ test("two simultaneous currency clicks consume one persisted revision with no bu
 test.each(["new_original", "removed_replacement", "ambiguous_new_batch"] as const)("%s without a new review cannot execute a stale old GO", async variant => {
   const f = await answeredFields(), p = await purchasingPlan(f, f.done.cards);
   await replacementSource(f, variant === "removed_replacement", variant === "ambiguous_new_batch" ? 2 : 1);
-  expect((await readPurchasingState(f.owner))?.state.original.attachmentId).toBe(f.attachmentId);
+  expect(await readPurchasingState(f.owner)).toBeNull();
   const before = await snapshot();
   const outcome = await p.service.confirmAndExecute(scope(), p.confirmation).then(
     value => ({ status: "resolved", resultStatus: value.result?.status }),
