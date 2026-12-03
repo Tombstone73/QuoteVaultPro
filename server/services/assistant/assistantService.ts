@@ -24,7 +24,7 @@ import { runOperatorAnalysis } from "./operatorAnalysisWorkspace";
 import { createAssistantAttachmentAnalysisTools } from "./attachmentAnalysisTools";
 import { activeDocumentContext } from "./activeDocumentContext";
 import { createPurchaseOrderAttachmentTool } from "./purchaseOrderAttachmentTool";
-import { createVendorPurchasingBinding, runPurchasingReview } from "./vendorPurchasingBinding";
+import { createVendorPurchasingBinding } from "./vendorPurchasingBinding";
 import { createAssistantOperatorToolExecutor, type AssistantOperatorSemanticTool } from "./operatorToolExecutor";
 import { createProductCloneApplicationTool } from "./productCloneApplicationTool";
 import { createApplicationOperationTools } from "./applicationOperationTools";
@@ -991,19 +991,6 @@ export class AssistantService {
       // but its conclusions can still be present in recent text turns.
       if (request.attachmentIds.length) conversationMessages.length = 0;
       task = { ...task, domain: null, goal: request.message, workingSummary: null, entityReferences: [], missingInformation: [], semanticChanges: {}, canonicalProductIntentProposalId: null, lastObservationSummary: null };
-    }
-    // A request for the PO is not an answer to an outstanding financial or
-    // material question. Render the current revision; never infer an answer or GO.
-    if (!sourceReplaced && reviewSource?.awaitingInput && /^(?:please\s+)?(?:create|prepare|resume|continue)\s+(?:the\s+)?(?:draft\s+)?(?:po|purchase order)[.!]?$/i.test(request.message.trim())) {
-      if (!hasPermission(actor, 'assistant.purchasing.create_draft_from_vendor_document')) throw new AssistantServiceError('ASSISTANT_DOCUMENT_HISTORY_FORBIDDEN', 'Your current permissions do not allow preparing this PO.', 403);
-      const result = await runPurchasingReview({attachmentIds: attachmentContext.activeAttachmentIds}, reviewDeps!, {mode: 'inspect'}, { scope, conversationId, permissions: actor.permissions ?? [], goal: request.message });
-      if (result.status !== 'succeeded') throw unavailable();
-      const data = result.result?.data as {blockers: string[]; response: string};
-      const cards = result.presentation?.cards ?? [];
-      const response = result.pendingQuestion?.question ?? data.blockers[0] ?? data.response;
-      return this.persistOperatorResponse(input, {response, cards, status: 'responded', errorCode: null, audits: []}, {
-        taskId: task.id, expectedQuestion: null, patch: {status: 'active', workingSummary: response, missingInformation: result.pendingQuestion ? [result.pendingQuestion.subject] : [], semanticChanges: {...task.semanticChanges, activeDocumentSource}},
-      });
     }
     if (!reviewSource && !sourceReplaced && task.domain === "purchase_orders" && hasPermission(actor, "assistant.orders.create") && hasPermission(actor, "assistant.internal_staff")) {
       const continued = await orderIntakeService.continuePurchaseOrder({ organizationId: scope.organizationId, userId: actor.userId, conversationId: conversation.id, message: request.message });

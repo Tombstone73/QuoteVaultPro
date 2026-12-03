@@ -161,8 +161,8 @@ async function modelFixture(quoteMode: "exact" | "wrong_quote" | "changed_quanti
   await selectPurchasingSource(owner, [attachmentId]);
   const before = await snapshot(), binding = createVendorPurchasingBinding({ attachmentIds: [attachmentId] });
   if (provisionalMissing) expect(supportsProvisionalTax(evidence, bytes.toString())).toBe(true);
-  const extracted = await binding.execute({ arguments: { mode: "extract", readCatalog: true, target: "draft", attachmentId, evidence }, context: trusted });
-  if (extracted.status !== "succeeded") throw new Error(`readCatalog extraction failed: ${JSON.stringify(extracted)}`);
+  const extracted = await binding.execute({ arguments: { mode: "extract", target: "draft", attachmentId, evidence }, context: trusted });
+  if (extracted.status !== "succeeded") throw new Error(`Catalog extraction failed: ${JSON.stringify(extracted)}`);
   expect(extracted.pendingQuestion).toBeUndefined();
   onlyChanged(before, await snapshot(), ["ai_operator_tasks"]);
   const catalog = z.object({ version: z.number().int(), catalogLines: z.array(z.object({ lineIndex: z.number().int(), candidates: z.array(z.object({ id: z.string(), purchaseUnit: z.string() })) })) }).parse(extracted.result?.data);

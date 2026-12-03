@@ -23,7 +23,7 @@ const correction = z.object({ header: z.object(fields).strict().partial().option
     materialChoice: nullable.optional() }).strict()).max(100).optional(),
   kind: z.enum(["estimate", "order_confirmation", "final"]).optional(), vendorChoice: value.optional(), target: z.enum(["draft", "existing"]).optional() }).strict();
 export const vendorPurchasingRequestSchema = z.discriminatedUnion("mode", [
-  z.object({ mode: z.literal("extract"), attachmentId: z.string().uuid(), evidence: vendorPurchasingEvidenceSchema, target: correction.shape.target, readCatalog:z.boolean().optional() }).strict(),
+  z.object({ mode: z.literal("extract"), attachmentId: z.string().uuid(), evidence: vendorPurchasingEvidenceSchema, target: correction.shape.target }).strict(),
   z.object({ mode: z.literal("inspect") }).strict(),
   z.object({ mode:z.literal('propose'),expectedVersion:z.number().int().positive(),proposals:z.array(modelProposal).min(1).max(100) }).strict(),
   z.object({ mode: z.literal("correct"), expectedVersion: z.number().int().positive(), changes: correction }).strict(),
@@ -45,26 +45,80 @@ function contains(haystack: string, needle: string) {
   const escaped = norm(needle).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   return new RegExp(`(?<![\\p{L}\\p{N}])${escaped}(?![\\p{L}\\p{N}])`, "u").test(norm(haystack));
 }
+// Compare the entire answer, not a matching substring of a rate, malformed
+// amount, different field or alternative. Grouping is presentation only.
+function groundedChargeAnswer(label: string, proposed: string, message: string, allowBare: boolean) {
+  const value = purchaseChargeAmount.safeParse(proposed);
+  if (!value.success) return false;
+  const assignment = `(?:(?:please\\s+)?(?:change|set|use)\\s+)?${label}\\b\\s*(?:(?:is|to)\\s+|[:=]\\s*)?`;
+  // A document topic before ':' is not part of the assignment. Do not strip
+  // arbitrary preambles (e.g. a condition, question or hypothetical example).
+  const answer = message.trim().replace(/^(?:back to|for|regarding) (?:the |this )?(?:receipt|invoice|order confirmation|document):\s*/i, '');
+  const match = new RegExp(`^(?:${assignment})${allowBare && answer === message.trim() ? '?' : ''}\\$?\\s*((?:\\d{1,3}(?:,\\d{3})+|\\d+)(?:\\.\\d+)?)\\.?$`, 'i').exec(answer);
+  const supplied = purchaseChargeAmount.safeParse(match?.[1]?.replace(/,/g, ''));
+  return supplied.success && scaledDecimal(supplied.data, 2) === scaledDecimal(value.data, 2);
+}
+
+/** The caller obtains pendingField from the current, scoped saved prompt, never the model. */
+export function pendingPurchasingAnswer(patch: Correction, message: string, pendingField: 'tax'|'currency'|undefined): 'supported'|'confirm'|'unsupported' {
+  if (!pendingField || Object.keys(patch).length !== 1 || !patch.header || Object.keys(patch.header).length !== 1) return 'unsupported';
+  const proposed = patch.header[pendingField];
+  if (typeof proposed !== 'string') return 'unsupported';
+  if (pendingField === 'currency') return proposed === 'USD' && message.trim().toUpperCase() === proposed ? 'supported' : 'unsupported';
+  if (groundedChargeAnswer('(?:sales )?tax', proposed, message, true)) return 'supported';
+
+  // A pending field supplies the label. In prose, require a single explicit USD
+  // amount; don't attribute a rate, another field or a choice of amounts to tax.
+  const dollars = message.match(/\$\s*((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)/);
+  if (dollars && !/[?%]|n['’]t\b|\b(?:or|if|maybe|not|but|unknown|percent|freight|shipping|total|subtotal|paid)\b/i.test(message)) {
+    const rest = message.replace(dollars[0], '');
+    const amount = purchaseChargeAmount.safeParse(dollars[1].replace(/,/g,''));
+    const target = purchaseChargeAmount.safeParse(proposed);
+    if (!/[\d$+\-]/.test(rest) && amount.success && target.success && scaledDecimal(amount.data,2)===scaledDecimal(target.data,2)) return 'confirm';
+  }
+
+  // Without a stated amount, zero is a model interpretation displayed with
+  // the staff reply for explicit GO, not a numeric fact printed on the source.
+  const value = purchaseChargeAmount.safeParse(proposed);
+  const statement = message.trim().replace(/[.!]$/, '');
+  if (!value.success || scaledDecimal(value.data, 2) !== BigInt(0) || !new RegExp("^\\p{L}[\\p{L} '\u2019,-]*$", 'u').test(statement) ||
+      /\b(?:or|if|maybe|unsure|uncertain|unknown|whether|unless|percent|percentage|but)\b|^(?:is|are|was|were|can|could|should|what|why|how|did|does|do)\b/i.test(statement)) return 'unsupported';
+  return 'confirm';
+}
+
 /** The provider may interpret a correction, but its invented values are not staff input. */
 export function purchasingCorrectionSupported(patch: Correction, message: string, pendingTarget = false): boolean {
   const clauses = message.split(/[;\n]|,(?!\d)|\b(?:and|but)\b/i).map(c=>c.trim()).filter(c=>!/[?]|\b(?:not|never|if|unless|instead of|without|avoid|rather than|don't|do not)\b/i.test(c.replace(/[’]/g,"'")));
   const aliases:Record<string,string> = {vendorName:"vendor(?: name)?", invoiceRef:"(?:invoice|document|confirmation)(?: ref(?:erence)?| number)?", documentDate:"(?:document |issue )?date", poNumber:"(?:po|purchase order)(?: number)?", currency:"currency", subtotal:"subtotal",tax:"(?:sales )?tax",freight:"(?:freight|shipping)", total:"(?:grand )?total",description:"description",vendorSku:"(?:vendor )?sku",quantity:"(?:quantity|qty)",unit:"(?:purchase )?unit",unitCost:"(?:unit cost|unit price)",lineTotal:"(?:line total|extended cost)",material:"material",vendorChoice:"vendor"};
   const escaped=(s:string)=>s.replace(/[.*+?^${}()|[\]\\]/g,"\\$&");
+  // Exclude only *complete* sibling assignments grounded in this same patch.
+  // Never discard unexplained amounts, competing assignments or retractions.
+  const sibling = (clause:string) => {
+    if (patch.kind && classifyVendorDocument(clause) === patch.kind && !/\d|\?|\b(?:not|if|unless|but)\b/i.test(clause)) return true;
+    const line = /^line\s+#?(\d+)\s+(.+)$/i.exec(clause);
+    const matching = line && patch.lines?.find(l => l.index === Number(line[1])-1);
+    const values = line ? matching && {...matching.changes,material:matching.materialChoice} : patch.header;
+    return !!values && Object.entries(values).some(([key,val])=>key !== 'tax' && typeof val === 'string' && aliases[key] &&
+      new RegExp(`^${aliases[key]}\\b\\s*(?:(?:is|to|as|of|at)\\s+|[:=]\\s*)?${escaped(val.trim())}\\.?$`,'i').test(line?.[2] ?? clause));
+  };
   const field = (key:string,v:string|null,parts=clauses) => {
     const label = aliases[key]; if (!label) return false;
+    if (key === 'tax') {
+      const parts = message.trim().split(/\.\s+|\s*;\s*|\s+and\s+|,\s+|\n+/i).map(c=>c.trim());
+      const remaining = parts.filter(c=>!sibling(c));
+      return v !== null && remaining.length === 1 && groundedChargeAnswer(label, v, remaining[0]!, false);
+    }
     const token = v === null ? "(?:unknown|missing|unspecified)" : escaped(v.trim());
     const positive = new RegExp(`\\b${label}\\s*(?:(?:is|to|as|of|at)\\s+)?[:=$]?\\s*${token}(?![\\w.]\\d|[\\w])`,"i");
     return parts.some(c=>{
-      if (['tax','freight','subtotal','total','unitCost','lineTotal','otherCharge'].includes(key) && v!==null) {
-        if (/^0(?:\.0+)?$/.test(v) && new RegExp(`\\b(?:no|free|zero)\\s+${label}\\b`, 'i').test(c)) return true;
+      if (['freight','subtotal','total','unitCost','lineTotal','otherCharge'].includes(key) && v!==null) {
         const amount=new RegExp(`\\b${label}\\s*(?:(?:is|to|as|of|at)\\s+)?[:=]?\\s*\\$?\\s*((?:\\d{1,3}(?:,\\d{3})+|\\d+)(?:\\.\\d+)?)(?!\\w|[.,]\\d|\\s*(?:%|percent\\b|per\\s+cent\\b))`, 'i').exec(c);
         if (!amount || /\b(?:before|excluding|pre|without)[\s-]+$/i.test(c.slice(0,amount.index))) return false;
         const proposed=v.trim().replace(/^\$\s*/, '');
         return /^(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?$/.test(proposed) && proposed.replace(/,/g,'')===amount[1]!.replace(/,/g,'');
       }
       const assignment=positive.exec(c);
-      return (assignment !== null && !(key === "tax" && /\b(?:before|excluding|pre|without)[\s-]+$/i.test(c.slice(0,assignment.index)))) ||
-        (v !== null && /^0(?:\.0+)?$/.test(v) && new RegExp(`\\b(?:no|free|zero)\\s+${label}\\b`,"i").test(c));
+      return assignment !== null;
     });
   };
   if (patch.target) {

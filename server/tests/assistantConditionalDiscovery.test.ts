@@ -304,7 +304,7 @@ test("GRIMCO single-roll proposals resume the saved review and reach GO with pro
   const operation = (args: Record<string, unknown>) => ({ toolName: prepare.toolName, arguments: { operation: purchasing, arguments: args } });
   let proposals: NonNullable<PurchasingState['modelProposals']> = [];
   const first = await turn("Prepare a new draft PO to track this purchase.", [attachmentId], { decide: async ({ observations }) => {
-    if (!observations.length) return { kind: "call_tools", calls: [operation({ mode: "extract", readCatalog: true, attachmentId, target: "draft", evidence: source })] };
+     if (!observations.length) return { kind: "call_tools", calls: [operation({ mode: "extract", attachmentId, target: "draft", evidence: source })] };
     const catalog = observations[0].result?.data as { version: number; catalogLines: { lineIndex: number; candidates: { id: string; purchaseUnit: string }[] }[] };
     proposals = catalog.catalogLines.map(({ lineIndex, candidates: [candidate] }) => ({ lineIndex, sourceAttachmentId: attachmentId,
       materialId: candidate.id, purchaseUnit: candidate.purchaseUnit, quantity: lines[lineIndex].quantity, unitCost: lines[lineIndex].unitCost,
@@ -327,14 +327,8 @@ test("GRIMCO single-roll proposals resume the saved review and reach GO with pro
   const otherTurn = await conversation(permissions,'different-conversation');
   const other = await otherTurn('Can I prepare a PO?',[],[list]);
   expect(other[0]).toMatchObject({result:{data:{operations:expect.arrayContaining([expect.objectContaining({name:purchasing,availability:'needs_input'})])}}});
-  const resumed = await turn('create the po', [], {decide: async () => { throw new Error('A PO resume must not need a provider decision'); }},{...context,route:'/customers',pageTitle:'Customers'});
-  expect(resumed.turnResult.assistantMessage.structuredCards).toMatchObject([{kind:'missing_information', details:{unitDecision:{lineIndex:1,materialId:grimcoRolls[1].id,expectedVersion:beforeResume.version,sourceAttachmentId:attachmentId}}}]);
-  expect(state()).toEqual(beforeResume);
-   // Revalidate the printed roll relationship from the original, without a provider turn or a new upload.
-   expect(original).toHaveBeenCalledWith({...scope,conversationId}, attachmentId);
-   expect(extractAssistantAttachment).toHaveBeenCalled();
-
-  const final = await turn("Check line 2 against the original too.", [], [operation({ mode: "propose", expectedVersion: beforeResume.version, proposals })]);
+  const final = await turn('create the po', [], [operation({ mode: "propose", expectedVersion: beforeResume.version, proposals })],{...context,route:'/customers',pageTitle:'Customers'});
+  expect(original).toHaveBeenCalledWith({...scope,conversationId}, attachmentId);
   expect(state()).toMatchObject({ blockers: [], source, effective: source, review: { vendorId: grimco.id,
     reviewedMaterials: grimcoRolls.map(({ id, purchaseUnit, preferredVendorId }) => ({ id, purchaseUnit, preferredVendorId })),
     target: { kind: "draft", data: { vendorId: grimco.id, shippingTotal: "0.00", taxTotal: "0.00", expectedTaxProvisional: true, otherCharges: [], lineItems: [

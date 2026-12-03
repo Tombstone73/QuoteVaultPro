@@ -1,4 +1,4 @@
-import { classifyVendorDocument, correctPurchasingReview, purchasingCorrectionSupported, resolvePurchasingReview, verifyPurchasingEvidence, vendorPurchasingRequestSchema, type Catalog, type Evidence } from "../services/assistant/vendorPurchasingPreparation";
+import { classifyVendorDocument, correctPurchasingReview, pendingPurchasingAnswer, purchasingCorrectionSupported, resolvePurchasingReview, verifyPurchasingEvidence, vendorPurchasingRequestSchema, type Catalog, type Evidence } from "../services/assistant/vendorPurchasingPreparation";
 import { createVendorPurchasingBinding, loadVendorPurchasingProposal, type PurchasingState, type Scope } from "../services/assistant/vendorPurchasingBinding";
 import type { AssistantOperatorTrustedContext } from "../services/assistant/operatorRuntime";
 import { jest } from "@jest/globals";
@@ -67,13 +67,14 @@ describe("vendor purchasing preparation",()=>{
   it("resumes an interrupted choice without re-extracting or losing earlier corrections",async()=>{
     const h=session();await h.call({mode:"extract",attachmentId,evidence:source,target:"existing"},undefined,undefined,"Review my receipt");
     await h.call({mode:"correct",expectedVersion:1,changes:{header:{tax:"0.00"}}},[],undefined,"Tax 0.00");
+    const readsAfterCorrection=h.deps.readOriginal.mock.calls.length;
     await h.call({mode:"inspect"},[],undefined,"What is the quantity?");
     expect(h.state().review).toBeNull();
     const choice={mode:"correct",expectedVersion:h.state().version,changes:{target:"draft"}};
     expect((await h.call(choice,[],undefined,"Yes")).status).toBe("rejected");
     await h.call(choice,[],undefined,"It's a new PO.");
     expect(h.state()).toMatchObject({source:{tax:null},effective:{tax:"0.00"},selections:{target:"draft"},review:{separateDraftConfirmed:false}});
-    expect(h.deps.readOriginal).toHaveBeenCalledTimes(1);expect(applyVendorDocument).not.toHaveBeenCalled();
+    expect(h.deps.readOriginal).toHaveBeenCalledTimes(readsAfterCorrection);expect(applyVendorDocument).not.toHaveBeenCalled();
   });
   it("does not use a related vendor order reference as an existing native PO even on an identifier collision",async()=>{
     const orders=jest.fn(catalog.orders), h=session(`${text}\nRelated vendor order number: 5544`,{...catalog,orders});
@@ -269,7 +270,45 @@ Total 229.00`;
     expect(supported('Sales tax: $1,000.25','1000.25')).toBe(true);
     for (const rate of ['7%','7 %','7 percent','7.25%']) expect(supported(`Tax is ${rate}`,rate.startsWith('7.25')?'7.25':'7')).toBe(false);
     expect(supported('Tax is $7','7')).toBe(true);
-    expect(supported('No tax','0')).toBe(true);
+    expect(supported('No tax','0')).toBe(false);
+    expect(supported('Tax is $7 or $8','7')).toBe(false);
+  });
+  it('grounds a single numeric answer in the persisted field and the entire current turn',()=>{
+    const tax = {header:{tax:'1000.20'}};
+    expect(pendingPurchasingAnswer(tax,'$1,000.2','tax')).toBe('supported');
+    expect(pendingPurchasingAnswer({header:{tax:'12.50'}},'They charged $12.50 tax','tax')).toBe('confirm');
+    for (const reply of ["Tax isn't $7.","Don't use $7.","Tax was $7, but that was reversed."]) expect(pendingPurchasingAnswer({header:{tax:'7'}},reply,'tax')).toBe('unsupported');
+    expect(pendingPurchasingAnswer(tax,'$1,000.2','currency')).toBe('unsupported');
+    expect(pendingPurchasingAnswer(tax,'$1,000.2',undefined)).toBe('unsupported');
+    expect(pendingPurchasingAnswer({...tax,target:'draft'},'$1,000.2','tax')).toBe('unsupported');
+    for (const text of ['$1,000.21','$10,00.20','+1000.20','1000.200','1000.2%','1000.2 per cent','freight: 1000.20','1000.20?','1000.20 or 70','1000.20; actually 0']) {
+      expect(pendingPurchasingAnswer(tax,text,'tax')).toBe('unsupported');
+    }
+    for (const amount of ['1e3','100000000','0.000','-0.00','1,000','$7']) {
+      expect(pendingPurchasingAnswer({header:{tax:amount}},amount,'tax')).toBe('unsupported');
+    }
+  });
+  it('isolates a principal amount from its document topic and complete sibling assignments only',()=>{
+    const patch = {header:{tax:'7.00'},lines:[{index:1,changes:{},materialChoice:'LAM'}]};
+    const subject = 'Back to the receipt: tax is $7';
+    expect(purchasingCorrectionSupported(patch,`${subject}. Line 2 material is LAM.`)).toBe(true);
+    expect(purchasingCorrectionSupported(patch,`Line 2 material is LAM; ${subject}.`)).toBe(true);
+    for (const text of [`${subject} or $8. Line 2 material is LAM.`, `${subject}%. Line 2 material is LAM.`,
+      `${subject}. Line 2 material is LAM. Tax is $8.`, `${subject}. Line 2 material is LAM. Actually, don't.`,
+      'Do not use this receipt: tax is $7. Line 2 material is LAM.', `${subject}. Line 1 material is LAM.`]) {
+      expect(purchasingCorrectionSupported(patch,text)).toBe(false);
+    }
+  });
+  it('requires structured confirmation for a model interpretation without monetary evidence',()=>{
+    const zero = {header:{tax:'0.00'}};
+    for (const text of ['Tax-free','No tax',"We don't pay tax.",'We are tax exempt.','They did not charge us sales tax.']) {
+      expect(pendingPurchasingAnswer(zero,text,'tax')).toBe('confirm');
+      expect(pendingPurchasingAnswer(zero,text,'currency')).toBe('unsupported');
+      expect(pendingPurchasingAnswer({header:{tax:'8.50'}},text,'tax')).toBe('unsupported');
+    }
+    for (const text of ['Tax-free?','Is this tax free','Maybe tax free','Tax free or taxable','Tax free, but tax is $7','Tax free at 7%','']) {
+      expect(pendingPurchasingAnswer(zero,text,'tax')).toBe('unsupported');
+    }
   });
   const missingTaxOriginal=original.replace('\nSales Tax 17.00\nTotal 229.00','');
   const missingTaxEvidence={...confirmation,tax:null,total:null};

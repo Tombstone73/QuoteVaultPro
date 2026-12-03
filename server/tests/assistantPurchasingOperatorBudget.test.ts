@@ -1,11 +1,14 @@
 import { afterEach, expect, jest, test } from '@jest/globals';
 import { PDFDocument } from 'pdf-lib';
-import { assistantContextEnvelopeSchema } from '@shared/assistantContracts';
+import { createHash } from 'node:crypto';
+import { assistantContextEnvelopeSchema, purchasingFieldDecisionSchema } from '@shared/assistantContracts';
+import type { AssistantOperatorTrustedContext } from '../services/assistant/operatorRuntime';
 import { extractAssistantAttachment } from '../services/assistantAttachmentExtraction';
 import { OpenAiCompatibleBugReviewProvider } from '../services/ai/providers/configuredProvider';
 import { createApplicationOperationTools } from '../services/assistant/applicationOperationTools';
 import { createAssistantAttachmentAnalysisTools } from '../services/assistant/attachmentAnalysisTools';
 import { createVendorPurchasingBinding, type PurchasingState } from '../services/assistant/vendorPurchasingBinding';
+import { resolvePurchasingReview, type Catalog } from '../services/assistant/vendorPurchasingPreparation';
 import type { AssistantOperatorSemanticTool } from '../services/assistant/operatorToolExecutor';
 
 const scope = { organizationId: 'synthetic-shop', userId: 'synthetic-staff' };
@@ -30,7 +33,8 @@ afterEach(() => { jest.restoreAllMocks(); jest.clearAllMocks(); });
 type Step = { tool: string; args: Record<string, unknown> | ((previous: any) => Record<string, unknown>) };
 // Only provider decisions and repository IO are scripted. Replay outputs must be
 // from the real registered tools, not hand-written tool-result messages.
-async function turn(goal: string, steps: Step[], tools: AssistantOperatorSemanticTool[], finish: string) {
+type Continuation = {task:NonNullable<AssistantOperatorTrustedContext['task']>; history:{role:'user'|'assistant';content:string}[]};
+async function turn(goal: string, steps: Step[], tools: AssistantOperatorSemanticTool[], finish: string, prior?:Continuation) {
   const { ConfiguredAssistantOperatorDecisionProvider } = await import('../services/assistant/operatorDecisionProvider');
   const { AssistantOperatorRuntime } = await import('../services/assistant/operatorRuntime');
   const { createAssistantOperatorToolExecutor } = await import('../services/assistant/operatorToolExecutor');
@@ -45,29 +49,32 @@ async function turn(goal: string, steps: Step[], tools: AssistantOperatorSemanti
     expect(String(url)).toBe(endpoint);
     const raw = String(init?.body), body = JSON.parse(raw), i = bytes.length;
     bytes.push(Buffer.byteLength(raw));
+    if (prior && i === 0) for (const message of prior.history) expect(raw).toContain(message.content);
     const outputs = body.messages.filter((m: any) => m.role === 'tool');
     expect(outputs.map((m: any) => m.tool_call_id)).toEqual(steps.slice(0, i).map((_, j) => `call_${j}`));
     for (const output of outputs) expect(JSON.parse(output.content).status).toBe('succeeded');
     const step = steps[i], args = typeof step?.args === 'function' ? step.args(JSON.parse(outputs.at(-1).content).data) : step?.args;
-    const fn = step && body.tools.find((t: any) => t.function.description.startsWith(`${step.tool}:`))?.function;
+    const fn = step && body.tools.find((t: any) => t.function.name === step.tool || t.function.description.startsWith(`${step.tool}:`))?.function;
     if (step) expect(fn).toBeDefined();
     return Response.json({ choices: [{ index: 0, finish_reason: step ? 'tool_calls' : 'stop', message: step ? { role: 'assistant', content: null,
       tool_calls: [{ id: `call_${i}`, type: 'function', function: { name: fn.name, arguments: JSON.stringify(args) } }] } : { role: 'assistant', content: finish } }] });
   });
   const runtime = new AssistantOperatorRuntime(decision, createAssistantOperatorToolExecutor(undefined, tools), 8);
-  const result = await runtime.run({ goal, taskId: 'fixture-task', trustedContext: { goal, scope, conversationId: 'fixture-chat', correlationId: 'fixture-turn',
+  const result = await runtime.run({ goal, taskId: 'fixture-task', conversationMessages:prior?.history, trustedContext: { goal, scope, conversationId: 'fixture-chat', correlationId: 'fixture-turn',task:prior?.task,
     actor: { userId: scope.userId, email: null }, permissions, context: assistantContextEnvelopeSchema.parse({ contextVersion: 'v1', route: '/assistant',
       pageTitle: 'Assistant', capturedAt: '2026-12-01T00:00:00Z', unsavedChanges: false }) } });
-  expect(result.observations.map(o => [o.toolName, o.status])).toEqual(steps.map(s => [s.tool, 'succeeded']));
+  expect(result.observations.map(o => [o.toolName, o.status])).toEqual(steps.filter(s=>s.tool!=='operator_ask_user').map(s => [s.tool, 'succeeded']));
   console.log('Synthetic native operator', { goal, status: result.status, toolCalls: steps.length, providerCalls: bytes.length, requestBytes: bytes, totalBytes: bytes.reduce((a,b) => a+b,0) });
   expect(applyVendorDocument).not.toHaveBeenCalled();
   return { result, bytes };
 }
 
+const reported = 'I just purchased this stuff. I need a PO written for it to track it.';
 test.each([
-  ['GRIMCO', 'Prepare a new draft PO to track this purchase.', 'BL-PP541507030', 'IM2201-54'],
-  ['Cascade Supply', 'Please turn this confirmation into a draft purchase order.', 'CS-PAPER-7', 'CS-BLUE-4'],
-])('%s: two lines through inspection and native preparation', async (vendorName, goal, film, laminate) => {
+  ['GRIMCO', reported, 'BL-PP541507030', 'IM2201-54', '', 'fresh'],
+  ['Cascade Supply', 'Please turn this confirmation into a draft purchase order.', 'CS-PAPER-7', 'CS-BLUE-4', '', 'fresh'],
+  ...["It's tax free", '0.00'].flatMap(answer=>['fresh','legacy tax first'].map(order=>['GRIMCO', reported, 'BL-PP541507030', 'IM2201-54', answer, order])),
+])('%s: %s (%s, %s); staff tax reply: "%s" (%s)', async (vendorName, goal, film, laminate, reply, order) => {
   const lines = [[film, 'Film', '2', '238.00', '476.00'], [laminate, 'Laminate', '3', '163.98', '491.94']].map(([vendorSku, name, quantity, unitCost, lineTotal]) => {
     const description = vendorName === 'GRIMCO' ? (name === 'Film' ? 'Briteline 70/30 Precision Perf 54 in x 150 ft' : 'Briteline eSeries IM2201/IM2203 54 in x 50 yd') : `Coated ${name === 'Film' ? 'Ivory' : 'Blue'} Cover`;
     const unit = vendorName === 'GRIMCO' ? 'item' : 'carton';
@@ -77,7 +84,7 @@ test.each([
   });
   const reference = vendorName === 'GRIMCO' ? '36374766' : 'CONF-42';
   const evidence = { documentTitle: 'Order Confirmation', vendorName, invoiceRef: reference, documentDate: '2026-12-01', poNumber: null, currency: null,
-    subtotal: '967.94', tax: null, freight: '0.00', total: null, otherCharges: [], otherSourceValues:[{description:'Total before tax',amount:'967.94'}],
+    subtotal: '967.94', tax: null, freight: '0.00', total: null, otherCharges: [], otherSourceValues:reply ? [] : [{description:'Total before tax',amount:'967.94'}],
     lines:lines.map(({printed, ...line}) => line) };
   // Generated searchable PDF, not a supplier original. Each product occupies
   // several visual rows. Ordinary PDFs are flattened per page by production extraction.
@@ -90,54 +97,103 @@ test.each([
       ...(index === 0 ? ['Bill to: Example Studio, 172 Sample Lane, Reno NV 89502', 'Ship to: Receiving, 63 Fixture Road, Sparks NV 89431',
         'Shipping method: Ground delivery to receiving dock', 'Payment method: VISA **** 4821'] : ['Ship to: Example Studio receiving dock']),
       'Product code / description                 Quantity / price / amount', ...line.printed,
-      ...(index === 0 ? ['Continued on next page'] : ['Merchandise subtotal $967.94', 'Shipping $0.00', 'Total before tax $967.94']), `Page ${index+1} of 2`];
+      ...(index === 0 ? ['Continued on next page'] : ['Merchandise subtotal $967.94', 'Shipping $0.00', ...(reply ? [] : ['Total before tax $967.94'])]), `Page ${index+1} of 2`];
     rows.forEach((row,i) => page.drawText(row,{x:42,y:744-i*31,size:11}));
   });
   const fileName = 'confirmation.pdf', buffer = Buffer.from(await pdf.save());
   const extracted = await extractAssistantAttachment(buffer, fileName);
   expect(extracted).toMatchObject({mimeType:'application/pdf',pageCount:2,scannedPageNumbers:[]});
   const text = extracted.text;
-  expect(text).toMatch(/\[PDF page 1\][\s\S]*4821[\s\S]*\[PDF page 2\][\s\S]*Total before tax \$967.94/);
+  expect(text).toMatch(/\[PDF page 1\][\s\S]*4821[\s\S]*\[PDF page 2\][\s\S]*Merchandise subtotal \$967.94/);
+  expect(text.includes('Total before tax $967.94')).toBe(!reply);
   expect(text).not.toMatch(/\bTax\s*[:$]?\s*0\.00/i);
   for (const line of lines) expect(text).toContain(line.excerpt);
   original.mockResolvedValue({ fileRecordId: 'fixture-original', fileName, mimeType: 'application/pdf', buffer });
   const readFile = jest.fn(async () => ({ extracted, attachment: { id: attachmentId, fileName, mimeType: 'application/pdf' as const, sizeBytes: buffer.length } }));
   const saved: PurchasingState[] = [];
-  const binding = createVendorPurchasingBinding({ attachmentIds: [attachmentId] }, { readState: async () => saved.length ? {id:'fixture-review',state:saved[saved.length-1]!} : null,
-    saveState: async (_scope, _version, state) => { saved.push(state); return 'fixture-review'; }, identity: async () => ({ status: 'new' }),
-    catalog: { currency: async () => 'USD', vendors: async (org,name) => org === scope.organizationId && name === vendorName ? [{ id: 'vendor', name }] : [], orders: async () => [],
+  const scoped = {...scope,conversationId:'fixture-chat'};
+  const catalog:Catalog={ currency: async () => 'USD', vendors: async (org,name) => org === scope.organizationId && name === vendorName ? [{ id: 'vendor', name }] : [], orders: async () => [],
       materials: async (org,vendor,sku) => org === scope.organizationId && vendor === 'vendor' ? lines.filter(l => l.vendorSku === sku).map(l => ({ id: `mat-${l.vendorSku}`, name: l.description,
-          sku: `INTERNAL-${l.vendorSku}`, vendorSku: l.vendorSku, skuMatch: 'vendor', preferredVendorId: vendor, ...(vendorName === 'GRIMCO' ? {type:'roll',materialForm:'roll',width:'54',rollLengthFt:'150',purchaseUnit:sku === film ? 'each' : 'roll',inventoryUnit:'square_foot',conversion:'675'} : {type:'sheet',materialForm:'sheet',purchaseUnit:'case',inventoryUnit:'sheet',conversion:'12'}) })) : [] } });
-  // Replays on 7ec528518 use its published schema; the originals do not change.
-  const baseline = process.env.PURCHASING_OPERATOR_BASELINE === '7ec528518';
-  const args = { mode: 'extract', target: 'draft', attachmentId, ...(baseline ? {} : {readCatalog:true}), evidence: baseline && vendorName === 'GRIMCO' ? { ...evidence, lines: evidence.lines.map(line => ({ ...line,
-    unitInterpretation: { meaning: 'one_full_roll_per_supplier_unit', sourceQuote: line.excerpt } })) } : evidence };
+          sku: `INTERNAL-${l.vendorSku}`, vendorSku: l.vendorSku, skuMatch: 'vendor', preferredVendorId: vendor, ...(vendorName === 'GRIMCO' ? {type:'roll',materialForm:'roll',width:'54',rollLengthFt:'150',purchaseUnit:sku === film ? 'each' : 'roll',inventoryUnit:'square_foot',conversion:'675'} : {type:'sheet',materialForm:'sheet',purchaseUnit:'case',inventoryUnit:'sheet',conversion:'12'}) })) : [] };
+  const binding = createVendorPurchasingBinding({ attachmentIds: [attachmentId] }, { catalog, readState: async reader => {expect(reader).toEqual(scoped);return saved.length ? {id:'fixture-review',state:saved[saved.length-1]!} : null;},
+    saveState: async (writer, version, state) => { expect(writer).toEqual(scoped);expect(version).toBe(saved.length);saved.push(state); return 'fixture-review'; }, identity: async () => ({ status: 'new' }) });
+  const args = { mode: 'extract', target: 'draft', attachmentId, evidence };
   const steps:Step[] = [{ tool: 'application.operations', args: { operation } }, { tool: 'attachments.inspect', args: { attachmentId } },
     { tool: 'application.prepare_change', args: { operation, arguments: args } }];
-  if (!baseline) steps.push({tool:'application.prepare_change', args: data => ({operation, arguments:{mode:'propose', expectedVersion:data.version,
+  const propose:Step={tool:'application.prepare_change', args: data => ({operation, arguments:{mode:'propose', expectedVersion:data.version,
     proposals:lines.map((l,i) => {
       const entry=data.catalogLines.find((row:any)=>row.lineIndex===i);
       expect(entry.candidates).toHaveLength(1);
       const [candidate]=entry.candidates;
       return {lineIndex:i,materialId:candidate.id,purchaseUnit:candidate.purchaseUnit,quantity:l.quantity,unitCost:l.unitCost,
         sourceAttachmentId:attachmentId,references:l.printed.map(quote=>({quote}))};
-    })}})});
-  const { result, bytes } = await turn(goal, steps, [...createApplicationOperationTools([binding]), ...createAssistantAttachmentAnalysisTools({ readFile })], 'Review the purchasing details. Nothing has been applied.');
+     })}})};
+  if (order !== 'legacy tax first') steps.push(propose);
+  const tools=[...createApplicationOperationTools([binding]), ...createAssistantAttachmentAnalysisTools({ readFile })];
+  const { result, bytes } = await turn(goal, steps, tools, 'Review the purchasing details. Nothing has been applied.');
   expect(readFile).toHaveBeenCalledTimes(1);
   expect(original).toHaveBeenCalledWith({ ...scope, conversationId:'fixture-chat' },attachmentId);
-  expect(saved).toHaveLength(baseline ? 1 : 2);
+  expect(saved).toHaveLength(order === 'legacy tax first' ? 1 : 2);
   const state=saved[saved.length-1]!;
   expect(state.source).toMatchObject(evidence);
   expect(result.observations[0]!.result?.data).toMatchObject({ name: operation, inputSchema: expect.any(Object), nextTool: 'application.prepare_change' });
   expect(result.observations[1]!.result?.data).toMatchObject({ text, pageCount:2, visualInspectionPerformed:false, coverage:'partial', omittedAfter:0 });
-  if (baseline) {
-    expect(bytes).toHaveLength(3);
-    expect(result).toMatchObject({ status: 'awaiting_input' });
-    expect(saved[0]!.blockers.length).toBeGreaterThan(0);
-    expect(saved[0]!.review).toBeNull();
+  expect(saved[0]!.review).toBeNull();
+  if (order === 'legacy tax first') {
+    // Rehydrate an older prompt from the actual extracted revision. Fresh extraction
+    // offers catalog candidates first; no current or historical model proposal is seeded.
+    expect(state.modelProposals).toBeUndefined();
+    expect(state.semanticUnitEvidence).toBeUndefined();
+    const taxBlocker=state.blockers.find(b=>b.startsWith('Confirm tax'));
+    expect(taxBlocker).toBeDefined();
+    const digest=(v:unknown)=>createHash('sha256').update(JSON.stringify(v,(_k,x)=>x && typeof x==='object' && !Array.isArray(x) ? Object.fromEntries(Object.keys(x).sort().map(k=>[k,x[k]])) : x)).digest('hex');
+    const {fingerprint:_hash,unitPrompt:_unit,...snapshot}=state;
+    const facts=await resolvePurchasingReview(scoped.organizationId,evidence,state.selections,catalog,attachmentId,null,false,text);
+    const legacy={...snapshot,blockers:[taxBlocker!],fieldPrompt:{field:'tax' as const,materialIds:facts.reviewedMaterials.map(m=>m.id),
+      factsFingerprint:digest([facts.vendor,facts.matches,facts.reviewedMaterials,facts.currency])}};
+    saved[0]={...legacy,fingerprint:digest({scope:scoped,...legacy})};
+    const question='How much tax did the vendor charge in USD? Enter 0 if none was charged.';
+    const resumed=await turn(reply,[{tool:'application.prepare_change',args:{operation,arguments:{mode:'correct',expectedVersion:state.version,changes:{header:{tax:'0.00'}}}}},propose],tools,'Review the draft. Nothing has been applied.',{
+      history:[{role:'user',content:goal},{role:'assistant',content:question},{role:'user',content:reply}],
+      task:{id:'fixture-task',domain:'purchasing',canonicalProductIntentProposalId:null,entityReferences:[],missingInformation:['vendor_purchasing.review']}});
+    expect(resumed.bytes).toHaveLength(3);
+    const [corrected,proposed]=resumed.result.observations;
+    expect(corrected).toMatchObject({result:{data:{version:2,requiresGo:false,catalogLines:lines.map((l,i)=>({lineIndex:i,candidates:[{id:`mat-${l.vendorSku}`,vendorSku:l.vendorSku}]}))}}});
+    expect(corrected!.pendingQuestion).toBeUndefined();
+    expect(saved[1]).toMatchObject({source:evidence,effective:{tax:'0.00'},review:null,staffTaxAnswer:{utterance:reply,amount:'0.00',questionVersion:1}});
+    expect(saved[1]!.modelProposals).toBeUndefined();
+    const final=saved[2]!;
+    expect(final).toMatchObject({version:3,source:evidence,blockers:[],staffTaxAnswer:saved[1]!.staffTaxAnswer,semanticUnitEvidence:lines.map((l,i)=>({lineIndex:i,materialId:`mat-${l.vendorSku}`})),
+      review:{target:{kind:'draft',data:{taxTotal:'0.00',lineItems:lines.map(l=>({materialId:`mat-${l.vendorSku}`,quantityOrdered:l.quantity,unitCost:l.unitCost}))}}}});
+    expect(final.review?.target.kind==='draft' && final.review.target.data.expectedTaxProvisional).not.toBe(true);
+    expect(proposed).toMatchObject({result:{data:{requiresGo:true}},presentation:{cards:[{kind:'action_proposal',plan:{action:'purchasing.create_draft_from_vendor_document',proposalFingerprint:final.fingerprint}}]}});
+    expect(resumed.result.status).toBe('completed');
+    expect(readFile).toHaveBeenCalledTimes(1);
     return;
   }
-  expect(saved[0]!.review).toBeNull();
+  if (reply) {
+    expect(result).toMatchObject({status:'awaiting_input',clarification:'single_field'});
+    expect(result.missingInformation).toEqual([`vendor_purchasing.tax:${state.version}:${state.fingerprint}`]);
+    expect(bytes).toHaveLength(4);
+    expect(state.review).toBeNull();
+    expect(state.blockers).toEqual([expect.stringMatching(/^Confirm tax/)]);
+    expect(state.semanticUnitEvidence).toHaveLength(2);
+    const card=result.observations[3]!.presentation!.cards[0]!;
+    const field=purchasingFieldDecisionSchema.parse(card.kind==='missing_information' && card.details?.fieldDecision);
+    expect(field).toMatchObject({field:'tax',sourceAttachmentId:attachmentId,reviewId:'fixture-review',expectedVersion:state.version,question:result.response});
+    expect(state.fieldPrompt).toMatchObject({field:'tax',factsFingerprint:expect.stringMatching(/^[a-f0-9]{64}$/)});
+    const resumed=await turn(reply,[{tool:'application.prepare_change',args:{operation,arguments:{mode:'correct',expectedVersion:field.expectedVersion,changes:{header:{tax:'0.00'}}}}}],tools,'The draft is ready for your review.',
+      {history:[{role:'user',content:goal},{role:'assistant',content:result.response},{role:'user',content:reply}],
+        task:{id:'fixture-task',domain:'purchasing',canonicalProductIntentProposalId:null,entityReferences:[],missingInformation:result.missingInformation}});
+    expect(resumed.result.status).toBe('completed');
+    const final=saved[2]!;
+    expect(final).toMatchObject({blockers:[],source:evidence,effective:{...evidence,tax:'0.00'},staffTaxAnswer:{utterance:reply,questionVersion:field.expectedVersion,amount:'0.00'},semanticUnitEvidence:state.semanticUnitEvidence,
+      review:{target:{kind:'draft',data:{taxTotal:'0.00',lineItems:lines.map(l=>({materialId:`mat-${l.vendorSku}`,quantityOrdered:l.quantity,unitCost:l.unitCost}))}}}});
+    expect(final.review?.target.kind==='draft' && final.review.target.data.expectedTaxProvisional).not.toBe(true);
+    expect(resumed.result.observations[0]).toMatchObject({presentation:{cards:[{kind:'action_proposal',plan:{action:'purchasing.create_draft_from_vendor_document',proposalFingerprint:final.fingerprint}}]}});
+    expect(readFile).toHaveBeenCalledTimes(1);
+    return;
+  }
   expect(state.blockers).toEqual([]);
   expect(state.semanticUnitEvidence).toHaveLength(lines.length);
   for (const proof of state.semanticUnitEvidence!) {
@@ -167,4 +223,25 @@ test('follows the order customer into the customer-owned terms, through two auth
   expect(getCustomerSummary).toHaveBeenCalledWith(scope.organizationId, 'customer-7', expect.any(Number));
   expect(result).toMatchObject({ status: 'completed', observations: [{ result: { data: { orders: [{ orderNumber: 'SO-7', customer: { name: 'Example Studio' }, total: 19.5 }] } } },
     { result: { data:{paymentTerms:'Net 30'} } }] });
+});
+
+test('an ordinal reply selects a customer from the two actual order results', async () => {
+  getAllOrdersPaginated.mockResolvedValueOnce({totalCount:2,page:1,pageSize:2,totalPages:1,hasNext:false,hasPrev:false,items:[
+    {order:{id:'ord-6',orderNumber:'SO-6',status:'new',createdAt:'2026-12-01',total:'72.00'},customer:{id:'customer-6',companyName:'Other Studio'}},
+    {order:{id:'ord-7',orderNumber:'SO-7',status:'new',createdAt:'2026-12-02',total:'19.50'},customer:{id:'customer-7',companyName:'Example Studio'}}]});
+  const goal='Which payment terms apply to the customer on the Studio order?';
+  const first=await turn(goal,[{tool:'orders.search',args:{query:'Studio',limit:2,sort:'order_number_asc'}},
+    {tool:'operator_ask_user',args:data=>({question:`Which order: ${data.orders.map((o:any)=>o.orderNumber).join(' or ')}?`,missingInformation:['order_selection']})}],[], '');
+  expect(first.result).toMatchObject({status:'awaiting_input',response:'Which order: SO-6 or SO-7?',missingInformation:['order_selection']});
+  const read=first.result.observations[0]!.result!;
+  const rows=(read.data as {orders:{customer:{id:string}}[]}).orders;
+  const reply='The second one.';
+  const follow=await turn(reply,[{tool:'customers.get_summary',args:{customerId:rows[1]!.customer.id}}],[],'Example Studio has Net 30 terms.',{
+    task:{id:'fixture-task',domain:'orders',canonicalProductIntentProposalId:null,entityReferences:[],missingInformation:first.result.missingInformation,
+      trustedObservations:[{toolName:'orders.search',data:read.data,capturedAt:read.provenance!.freshness.capturedAt}]},
+    history:[{role:'user',content:goal},{role:'assistant',content:first.result.response},{role:'user',content:reply}]});
+  expect(getAllOrdersPaginated).toHaveBeenCalledTimes(1);
+  expect(getCustomerSummary).toHaveBeenCalledWith(scope.organizationId, 'customer-7', expect.any(Number));
+  expect(follow.result).toMatchObject({status:'completed',observations:[{result:{data:{paymentTerms:'Net 30'}}}]});
+  expect(original).not.toHaveBeenCalled();
 });
