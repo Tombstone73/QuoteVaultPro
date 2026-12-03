@@ -58,14 +58,14 @@ async function lookup(sku: string | null, choice: string | null = null, descript
 async function resolved(sku: string) { return resolvePurchasingReview(org, evidence(sku), { target: "draft", separateFrom: (await purchasingCatalog.similarOrders!(org, vendor, [], "35.25")).map(p => p.poNumber), materials: {} }, purchasingCatalog); }
 
 beforeAll(async () => {
-  expect((await pool.query("SELECT current_database() AS name,host(inet_server_addr()) AS host,inet_server_port() AS port")).rows[0]).toEqual({ name: "printershero_vendor_match_test", host: "127.0.0.1", port: 55635 });
+  expect((await pool.query("SELECT current_database() AS name,host(inet_server_addr()) AS host,inet_server_port() AS port")).rows[0]).toEqual({ name: "printershero_vendor_match_test", host: "127.0.0.1", port: 55636 });
   storageRoot = await mkdtemp("C:\\Users\\dale9\\AppData\\Local\\Temp\\kilo\\vendor-match-files-");
   process.env.FILE_STORAGE_ROOT = storageRoot;
   await db.insert(schema.organizations).values([{ id: org, name: "Synthetic material match", slug: org }, { id: foreignOrg, name: "Synthetic foreign material", slug: foreignOrg }]);
   await db.insert(schema.users).values({ id: actor, role: "admin", accountType: "INTERNAL_USER" });
   await db.insert(schema.userOrganizations).values({ organizationId: org, userId: actor, role: "owner" });
   await db.insert(schema.vendors).values([{ id: vendor, organizationId: org, name: "Synthetic Selected Supplier" }, { id: otherVendor, organizationId: org, name: "Synthetic Other Supplier" }, { id: foreignVendor, organizationId: foreignOrg, name: "Synthetic Foreign Supplier" }, { id: inactiveVendor, organizationId: org, name: "Synthetic Inactive Supplier", isActive: false }]);
-  const base = { organizationId: org, name: "Synthetic stock", type: "sheet", costPerUnit: "1.25", vendorCostUnit: "pack", inventoryUnitsPerPurchaseUnit: "10", stockQuantity: "37", preferredVendorId: vendor };
+  const base = { organizationId: org, name: "Synthetic stock", type: "sheet", materialForm: "sheet" as const, inventoryUnit: "sheet" as const, consumptionUnit: "sheet" as const, costPerUnit: "1.25", vendorCostUnit: "pack", inventoryUnitsPerPurchaseUnit: "10", stockQuantity: "37", preferredVendorId: vendor };
   await db.insert(schema.materials).values([
     { ...base, id: ids.primary, sku: "LOCAL-PRIMARY", vendorSku: "SUP-PRIMARY" },
     { ...base, id: ids.alternate, sku: "LOCAL-OTHER", vendorSku: "SUP-OTHER", preferredVendorId: otherVendor },

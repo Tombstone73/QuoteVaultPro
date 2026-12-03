@@ -76,7 +76,7 @@ function economics(po: Record<string, unknown>) {
 }
 beforeAll(async () => {
   const identity = (await pool.query("SELECT current_database() AS name,host(inet_server_addr()) AS host,inet_server_port() AS port")).rows[0];
-  expect(identity).toEqual({ name: "printershero_vendor_purchasing_test", host: "127.0.0.1", port: 55634 });
+  expect(identity).toEqual({ name: "printershero_vendor_purchasing_test", host: "127.0.0.1", port: 55636 });
   storageRoot = await mkdtemp("C:\\Users\\dale9\\AppData\\Local\\Temp\\kilo\\vendor-purchasing-files-");
   process.env.FILE_STORAGE_ROOT = storageRoot;
   await db.insert(schema.organizations).values([{ id: org, name: "Synthetic purchasing QA", slug: org }, { id: foreignOrg, name: "Synthetic foreign QA", slug: foreignOrg }]);
@@ -113,7 +113,7 @@ async function attachedReview(evidence: Evidence, file?: { bytes: Buffer; fileNa
   const context = assistantContextEnvelopeSchema.parse({ contextVersion: "v1", route: "/purchase-orders", pageTitle: "Purchase orders", unsavedChanges: false, capturedAt: new Date().toISOString() });
   const trusted = { scope: { organizationId: org, userId: actor }, actor: { userId: actor, email: null, organizationRole: "owner" }, correlationId: randomUUID(), conversationId, permissions, context, goal: "Review this vendor document and prepare native purchasing for my confirmation." };
   const binding = createVendorPurchasingBinding({ attachmentIds: [source.attachmentId] });
-  const execute = (args: Record<string, unknown>, goal = trusted.goal) => binding.execute({ arguments: args, context: { ...trusted, goal } });
+  const execute = (args: Record<string, unknown>, goal = trusted.goal, pendingSubject?: string) => binding.execute({ arguments: args, context: { ...trusted, goal, ...(pendingSubject ? { task: { id: randomUUID(), domain: "vendor_purchasing", canonicalProductIntentProposalId: null, entityReferences: [], missingInformation: [pendingSubject] } } : {}) } });
   return { conversationId, source, context, trusted, execute };
 }
 function cleanEvidence(vendorName = "Synthetic Alpha Supply", vendorSku = "SKU-A"): Evidence {
@@ -212,9 +212,11 @@ test("two vendors: checkout is not assumed final; invoice unmatched SKU and unkn
   const before = await snapshot();
   const blocked = await resolvePurchasingReview(org, base, { materials: {} }, purchasingCatalog);
   expect(blocked.target).toBeNull(); expect(blocked.kind).toBe("estimate"); expect(blocked.blockers.join(" ")).toMatch(/material/); expect(blocked.blockers.join(" ")).toMatch(/tax|freight/);
-  const resolved = await resolvePurchasingReview(org, { ...base, tax: "3.25", freight: "7.00", total: "35.25" }, { kind: "estimate", target: "draft", materials: { 0: stockA } }, purchasingCatalog);
+  const separateFrom = (await purchasingCatalog.similarOrders!(org, vendorA, [stockA], "35.25")).map(po => po.poNumber).sort();
+  const resolved = await resolvePurchasingReview(org, { ...base, tax: "3.25", freight: "7.00", total: "35.25" }, { kind: "estimate", target: "draft", separateFrom, materials: { 0: stockA } }, purchasingCatalog);
   expect(resolved.blockers).toEqual([]); expect(resolved.target?.kind).toBe("draft");
-  const invoice = await resolvePurchasingReview(org, { ...base, vendorName: "Synthetic Beta Supply", documentTitle: "Invoice", invoiceRef: "INVOICE-42", tax: "0.00", freight: "5.00", total: "30.00", lines: [{ ...base.lines[0], description: "Beta stock", vendorSku: "SKU-B" }] }, { target: "draft", materials: {} }, purchasingCatalog);
+  const separateBeta = (await purchasingCatalog.similarOrders!(org, vendorB, [stockB], "30.00")).map(po => po.poNumber).sort();
+  const invoice = await resolvePurchasingReview(org, { ...base, vendorName: "Synthetic Beta Supply", documentTitle: "Invoice", invoiceRef: "INVOICE-42", tax: "0.00", freight: "5.00", total: "30.00", lines: [{ ...base.lines[0], description: "Beta stock", vendorSku: "SKU-B" }] }, { target: "draft", separateFrom: separateBeta, materials: {} }, purchasingCatalog);
   expect(invoice.blockers).toEqual([]); expect(invoice.vendor?.id).toBe(vendorB);
   expect(await snapshot()).toEqual(before);
 });
@@ -271,8 +273,14 @@ test("real original extraction and durable review correction retain source and u
   const scope = { ...f.trusted.scope, conversationId: f.conversationId };
   const pending = await readPurchasingState(scope); expect(pending?.state.review).toBeNull();
   onlyChanged(before, await snapshot(), ["ai_operator_tasks"]);
-  const corrected = await f.execute({ mode: "correct", expectedVersion: pending!.state.version, changes: { kind: "estimate", target: "draft", header: { tax: "3.25", freight: "7.00", total: "35.25" }, lines: [{ index: 0, changes: {}, materialChoice: stockA }] } }, `Use a separate new draft PO, keep this as an estimate, tax 3.25, freight 7.00, total 35.25 and material ${stockA} for line 1.`);
+  expect((await f.execute({ mode: "correct", expectedVersion: pending!.state.version, changes: { target: "draft" } }, "Prepare a separate new draft PO.")).status).toBe("succeeded");
+  const selected = await readPurchasingState(scope);
+  let corrected = await f.execute({ mode: "correct", expectedVersion: selected!.state.version, changes: { kind: "estimate", header: { tax: "3.25", freight: "7.00", total: "35.25" }, lines: [{ index: 0, changes: {}, materialChoice: stockA }] } }, `This is an estimate; tax 3.25; freight 7.00; total 35.25; line 1 material ${stockA}.`);
   expect(corrected.status).toBe("succeeded");
+  const financiallyResolved = await readPurchasingState(scope);
+  // Changed commercial facts require a new explicit choice against the current
+  // duplicate candidates, rather than carrying an earlier approval forward.
+  corrected = await f.execute({ mode: "correct", expectedVersion: financiallyResolved!.state.version, changes: { target: "draft" } }, "Prepare a separate new draft PO.");
   const state = await readPurchasingState(scope);
   expect(state?.state.source).toEqual(evidence);
   expect(state?.state.effective.lines[0]).toEqual(evidence.lines[0]);
@@ -317,7 +325,11 @@ test("existing-PO protected GO attaches unmatched invoice evidence without rewri
   const f = await attachedReview(evidence);
   await db.update(schema.materials).set({ inventoryUnitsPerPurchaseUnit: "20", costPerUnit: "9.99" }).where(eq(schema.materials.id, stockA));
   try {
-    const response = await f.execute({ mode: "extract", attachmentId: f.source.attachmentId, evidence });
+    await f.execute({ mode: "extract", attachmentId: f.source.attachmentId, evidence });
+    const pending = (await readPurchasingState({ ...f.trusted.scope, conversationId: f.conversationId }))!.state;
+    expect((await f.execute({ mode: "correct", expectedVersion: pending.version, changes: { header: { poNumber: historical.poNumber } } }, `PO number is ${historical.poNumber}.`)).status).toBe("succeeded");
+    const referenced = (await readPurchasingState({ ...f.trusted.scope, conversationId: f.conversationId }))!.state;
+    const response = await f.execute({ mode: "correct", expectedVersion: referenced.version, changes: { target: "existing" } }, "Use existing PO.");
     const card = response.presentation?.cards?.find(c => c.kind === "action_proposal");
     if (!card || card.kind !== "action_proposal" || !card.plan) throw new Error(`Existing native PO review failed: ${JSON.stringify(response)}`);
     expect(card.plan.action).toBe("purchasing.attach_vendor_document");
@@ -383,10 +395,12 @@ test("synthetic checkout PNG cannot silently trust model transcription; separate
   let state = await readPurchasingState({ ...f.trusted.scope, conversationId: f.conversationId });
   expect(state?.state.review).toBeNull(); expect(state?.state.blockers.join(" ")).toMatch(/complete|transcription|verified/i);
   const before = await snapshot();
-  expect((await f.execute({ mode: "inspect" }, "I verified the complete vendor document transcription")).status).toBe("succeeded");
+  const selected = await f.execute({ mode: "correct", expectedVersion: state!.state.version, changes: { target: "draft" } }, "Prepare a separate new draft PO for this checkout.");
+  expect(selected.status).toBe("succeeded");
+  const subject = selected.pendingQuestion?.subject;
+  if (!subject?.startsWith("vendor_purchasing.verify:")) throw new Error(`Expected an authoritative transcription question: ${JSON.stringify(selected)}`);
+  const corrected = await f.execute({ mode: "inspect" }, "Yes, it matches.", subject);
   onlyChanged(before, await snapshot(), ["ai_operator_tasks"]);
-  state = await readPurchasingState({ ...f.trusted.scope, conversationId: f.conversationId });
-  const corrected = await f.execute({ mode: "correct", expectedVersion: state!.state.version, changes: { target: "draft" } }, "Prepare a separate new draft PO for this checkout.");
   const card = corrected.presentation?.cards?.find(c => c.kind === "action_proposal");
   if (!card || card.kind !== "action_proposal" || !card.plan) throw new Error(`Image checkout did not yield a verified review: ${JSON.stringify(corrected)}`);
   const service = planner();

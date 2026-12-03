@@ -11,7 +11,8 @@ const nullable = value.nullable();
 const fields = { vendorName: nullable, invoiceRef: nullable, documentDate: nullable, poNumber: nullable, currency: nullable,
   subtotal: nullable, tax: nullable, freight: nullable, total: nullable };
 const lineFields = { description: nullable, vendorSku: nullable, quantity: nullable, unit: nullable, unitCost: nullable, lineTotal: nullable };
-const line = z.object({ ...lineFields, excerpt: z.string().min(1).max(1600) }).strict();
+const excerpt = z.string().min(1).max(1600);
+const line = z.object({ ...lineFields, excerpt, unitInterpretation:z.object({meaning:z.literal('one_full_roll_per_supplier_unit'),sourceQuote:excerpt}).strict().optional() }).strict();
 const charge = z.object({ description: value, amount: nullable }).strict();
 export const vendorPurchasingEvidenceSchema = z.object({ ...fields, documentTitle: nullable, otherCharges: z.array(charge).max(50), otherSourceValues:z.array(charge).max(50).optional(), lines: z.array(line).min(1).max(100) }).strict();
 const correction = z.object({ header: z.object(fields).strict().partial().optional(), otherCharges: z.array(charge).max(50).optional(),
@@ -27,7 +28,7 @@ export type Evidence = z.infer<typeof vendorPurchasingEvidenceSchema>;
 export type Correction = z.infer<typeof correction>;
 /** Native PurchaseOrderForm default; snapshot at preparation, never at GO. */
 export const nativeDraftIssueDateDefault = (now = new Date()) => now.toISOString().substring(0, 10);
-export type Selections = { kind?: Correction["kind"]; vendorChoice?: string; target?: "draft" | "existing"; targetPending?: boolean; unconfirmedPoNumber?: boolean; separateFrom?: string[]; defaultIssueDate?: string; materials: Record<string, string>; dismissedMaterials?: Record<string,string[]>; unitEvidence?:Record<string,PurchasingUnitEvidence> };
+export type Selections = { kind?: Correction["kind"]; vendorChoice?: string; target?: "draft" | "existing"; targetPending?: boolean; unconfirmedPoNumber?: boolean; separateFrom?: string[]; defaultIssueDate?: string; materials: Record<string, string>; dismissedMaterials?: Record<string,string[]>; unitEvidence?:Record<string,PurchasingUnitEvidence>; unitInterpretationDeclined?:Record<string,string> };
 const norm = (s: string) => s.trim().replace(/\s+/g, " ").toLowerCase();
 function checkpoint(label: string): "merchandise" | "beforeTax" | "freight" | null {
   const key = norm(label).replace(/:$/, "").trim();
@@ -109,7 +110,7 @@ export function verifyPurchasingEvidence(e: Evidence, text: string) {
   if (!text.trim()) return false;
   const { lines, otherCharges, otherSourceValues=[], ...header } = e;
   return Object.values(header).every(v => v === null || contains(text, v)) && [...otherCharges,...otherSourceValues].every(c => Object.values(c).every(v => v === null || contains(text, v))) &&
-    lines.every(({ excerpt, ...rest }) => norm(text).includes(norm(excerpt)) && Object.values(rest).every(v => v === null || contains(excerpt, v)));
+    lines.every(({ excerpt, unitInterpretation:_proposal, ...rest }) => norm(text).includes(norm(excerpt)) && Object.values(rest).every(v => v === null || contains(excerpt, v)));
 }
 /** A vendor's related order/reference is not evidence of a native PO number. */
 export function printedPoNumber(number:string,text:string) {
@@ -121,7 +122,7 @@ export function printedPoNumber(number:string,text:string) {
  * source structure or numeric coverage is uncertain, require staff verification. */
 export function needsPurchasingAttestation(e:Evidence,text:string) {
   const numbers=(value:string)=>value.match(/\b\d+(?:[.,]\d+)*\b/g) ?? [];
-  const captured=new Set(numbers(JSON.stringify({...e,lines:e.lines.map(({excerpt:_excerpt,...line})=>line)})));
+  const captured=new Set(numbers(JSON.stringify({...e,lines:e.lines.map(({excerpt:_excerpt,unitInterpretation:_proposal,...line})=>line)})));
   if(numbers(text).some(token=>!captured.has(token))) return true;
   for(const [label,printed] of [[/\b(?:sales tax|tax|vat|gst)\b/ig,e.tax],[/\b(?:freight|shipping|delivery)\b/ig,e.freight]] as const) {
     if(printed===null) continue;
@@ -152,6 +153,7 @@ export function correctPurchasingReview(e: Evidence, prior: Selections, patch: C
   for (const {index, changes, materialChoice} of patch.lines ?? []) {
     if (!effective.lines[index] || touched.has(index)) throw new Error("Select each existing line index at most once.");
     touched.add(index); effective.lines[index] = { ...effective.lines[index]!, ...changes };
+    if (materialChoice !== undefined || Object.keys(changes).length) delete effective.lines[index]!.unitInterpretation;
     if (selections.unitEvidence?.[index] && (materialChoice !== undefined || Object.keys(changes).length)) {
       selections.unitEvidence = {...selections.unitEvidence}; delete selections.unitEvidence[index];
     }
@@ -189,6 +191,15 @@ function sameLength(source:string, unit:string, native:string|null|undefined, na
 }
 
 const rollConflict = "confirm the source roll dimensions and packaging against the native material; no inferred conversion.";
+const rxLiteral=(v:string)=>v.trim().replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
+const rowToken=(pattern:string)=>new RegExp(`(?<![\\w./+\\-])${pattern}(?![\\w./+\\-])`,'i');
+const fullRollRelation=(unit:string)=>rowToken(`(?:one|1|single)[ -](?:full[ -])?roll\\s+(?:per|for each)\\s+${rxLiteral(unit)}`);
+const printedSingleton=rowToken('(?:one|1|single)[ -](?:full[ -])?roll');
+/** Read hint only. An excerpt never authorizes equivalence without its original. */
+export function mayInterpretPurchasingUnit(l:Evidence['lines'][number]) {
+  const text=l.unit?.trim().toLowerCase()==='roll' && l.quantity ? l.excerpt.replace(rowToken(`${rxLiteral(l.quantity)}\\s+roll`),' ') : l.excerpt;
+  return !!l.unitInterpretation || printedSingleton.test(text);
+}
 function purchaseUnitProblem(l:Evidence["lines"][number], m:Material|null) {
   const expected = normalizeMaterialPurchaseUnit(m?.purchaseUnit), unit = norm(l.unit ?? "");
   const unknown = "confirm the native purchase unit; no inferred conversion.";
@@ -199,24 +210,19 @@ function purchaseUnitProblem(l:Evidence["lines"][number], m:Material|null) {
     if (texts.some(t=>/\b(?:one|1|single)[ -]roll\b/i.test(t))) return conflict;
     return expected && expected === normalizeMaterialPurchaseUnit(unit) ? null : unknown;
   }
-  let printedSize = false;
   for (const text of texts) {
     // A valid pair cannot cancel a second, partial, approximate or unsupported size.
     const pairs = Array.from(text.matchAll(sizePair));
     const residual = text.replace(sizePair," #SIZE# ");
     if (leftoverSize.test(residual) || (pairs.length && /(?:[~\u2248<>]|\b(?:approx(?:imately)?\.?|about|nominal|up to|between|over|under|at least|or|to)\s*|\d\s*(?:[-/x]|by)\s*)\s*#SIZE#|#SIZE#\s*(?:[x/\u00d7\u00b1]|to\b|or\b|approx\b|[-+]\s*\d)/i.test(residual))) return conflict;
     if (pairs.some(([,w,wu,h,hu])=>!sameLength(w,wu,m.width,1) || !sameLength(h,hu,m.rollLengthFt,12))) return conflict;
-    if (pairs.length && text === l.excerpt) printedSize = true;
   }
   // Plural and grouped packaging cannot establish that one purchased item is one roll.
-  if (texts.some(t=>/\b(?:rolls|(?:multi[- ]?)?packs?|packages?|cases?|boxes|box|cartons?|bundles?|sets?|kits?|sheets?|pairs?|double|twin|half|partial|sample|not|multiples?)\b|\d\s*[- ]?pk\b|\b(?:[2-9]\d*|\d{2,}|two|three|multi)-roll\b|\broll\s*(?:per|\/)\s*(?!item\b|each\b|ea\b)\S/i.test(t))) return conflict;
+  if (texts.some(t=>/\b(?:rolls|(?:multi[- ]?)?packs?|packages?|cases?|boxes|box|cartons?|bundles?|sets?|kits?|sheets?|pairs?|double|twin|half|partial|sample|not|multiples?)\b|\d\s*[- ]?pk\b|\b(?:[2-9]\d*|\d{2,}|two|three|multi)-roll\b/i.test(t) || /\broll\s*(?:per|\/)\s*(?!item\b|each\b|ea\b)\S/i.test(unit ? t.replace(fullRollRelation(unit),' ') : t))) return conflict;
   if ((m.type && norm(m.type) !== "roll") || (m.materialForm && norm(m.materialForm) !== "roll")) return conflict;
   if (/^(?:each|ea|item)$/.test(unit) && texts.some(t=>/\b(?:[2-9]\d*|\d{2,}|two|three|four|multi)[ -]roll\b|\b(?:no|without|except|excluding|instead|or|either)\b/i.test(t))) return conflict;
   if (expected && normalizeMaterialPurchaseUnit(unit) === expected) return null;
-  if (expected !== "roll" || !/^(?:each|ea|item)$/.test(unit) || norm(m.type ?? "") !== "roll" || !printedSize) return unknown;
-  // Require a packaging assertion, not a product name containing "roll" (e.g. roll cutter).
-  const singleton = /(?:^|[;,(|:]\s*|\b(?:packaging|uom)\s+)(?:1|one|single)[ -]roll(?:\s*(?:per|\/)\s*(?:item|each|ea))?(?=\s*(?:$|[;,|)]|\d+\s+(?:item|each|ea)\b))/i;
-  return singleton.test(l.excerpt) ? null : unknown;
+  return unknown;
 }
 
 export type PurchasingUnitQuestion = {
@@ -231,6 +237,32 @@ function positiveConversion(text:string|null|undefined):text is string {
   return typeof text === 'string' && /^\d{1,8}(?:\.\d{1,6})?$/.test(text) && scaledDecimal(text,6)>BigInt(0);
 }
 
+/** Account for the whole quoted row. Never discard arbitrary supplier prose as
+ * a description: it may qualify the size, package count or pricing basis. */
+function verifiedRollLine(l:Evidence['lines'][number], m:Material, original:string|undefined, qty:string, cost:string, total:string|undefined) {
+  if (!original || !l.vendorSku?.trim() || !l.description || !l.unit?.trim() || (l.unitInterpretation && l.unitInterpretation.sourceQuote!==l.excerpt) ||
+      !/^\d+(?:\.0+)?$/.test(qty) || !total || !/^\d{1,8}(?:\.\d{1,4})?$/.test(total) ||
+      scaledDecimal(total,4)!==scaledDecimal(purchaseLineTotal(qty,cost),4)) return false;
+  const row=l.excerpt.trim();
+  if (original.split(/\r?\n/).filter(text=>text.trim()===row).length!==1 || !contains(row,l.description)) return false;
+  const pairs=Array.from(row.matchAll(sizePair));
+  if (pairs.length!==1 || !sameLength(pairs[0]![1]!,pairs[0]![2]!,m.width,1) || !sameLength(pairs[0]![3]!,pairs[0]![4]!,m.rollLengthFt,12)) return false;
+  let rest=row.replace(sizePair,' ');
+  // Generic count units describe one saleable SKU. A different supplier term
+  // needs a printed relationship, not a synonym lookup or model confidence.
+  const relation=fullRollRelation(l.unit);
+  if (!/^(?:each|ea|item|roll)$/i.test(l.unit) && !relation.test(rest)) return false;
+  rest=relation.test(rest) ? rest.replace(relation,' ') : rest.replace(printedSingleton,' ');
+  for (const field of [rxLiteral(l.vendorSku),`${rxLiteral(l.quantity!)}\\s+${rxLiteral(l.unit)}`,rxLiteral(l.unitCost!),rxLiteral(l.lineTotal!)]) {
+    const re=rowToken(field); if (!re.test(rest)) return false;
+    rest=rest.replace(re,' ');
+  }
+  // The only unconsumed words may identify the native product. Unknown
+  // qualifiers (including new ways of saying multipack/partial) fail closed.
+  const product=rest.replace(/[;,@=$|:]/g,' ').trim().replace(/\s+/g,' ');
+  return product==='' || contains(m.name,product);
+}
+
 export function confirmPurchasingUnit(q:PurchasingUnitQuestion, answer:UnitAnswer):PurchasingUnitEvidence {
   if (!q.canConfirm || !q.nativePoUnit || answer.nativePoUnit !== q.nativePoUnit || answer.rollsPerItem !== 1 ||
       !positiveConversion(answer.inventoryUnitsPerPurchaseUnit) || !positiveConversion(q.conversion) ||
@@ -239,8 +271,8 @@ export function confirmPurchasingUnit(q:PurchasingUnitQuestion, answer:UnitAnswe
     rollsPerItem:1,inventoryUnitsPerPurchaseUnit:answer.inventoryUnitsPerPurchaseUnit};
 }
 
-function unitQuestion(org:string, vendorId:string, sourceId:string|undefined, lineIndex:number, l:Evidence['lines'][number], m:Material, problem:string|null):{question:PurchasingUnitQuestion;fitsCapacity:boolean}|null {
-  if (!/^(?:each|ea|item)$/i.test(l.unit?.trim() ?? '') || ![m.type,m.materialForm,m.purchaseUnit].some(t=>norm(t ?? '')==='roll')) return null;
+function unitQuestion(org:string, vendorId:string, sourceId:string|undefined, lineIndex:number, l:Evidence['lines'][number], m:Material, problem:string|null, declined:boolean):{question:PurchasingUnitQuestion;fitsCapacity:boolean}|null {
+  if (!declined && ((!mayInterpretPurchasingUnit(l) && !/^(?:each|ea|item)$/i.test(l.unit?.trim() ?? '')) || ![m.type,m.materialForm,m.purchaseUnit].some(t=>norm(t ?? '')==='roll'))) return null;
   const label = normalizeMaterialPurchaseUnit(m.purchaseUnit);
   const facts = {lineIndex,materialId:m.id,materialName:m.name,supplierUnit:l.unit,purchaseUnit:m.purchaseUnit,
     nativePoUnit:label==='roll'||label==='each'?label:null,materialForm:m.materialForm ?? null,inventoryUnit:m.inventoryUnit ?? null,
@@ -251,7 +283,8 @@ function unitQuestion(org:string, vendorId:string, sourceId:string|undefined, li
   const inventory = normalizeMaterialUnit(facts.inventoryUnit);
   const fullRoll = grossInventoryPerRoll(m, inventory);
   const fitsCapacity = fullRoll!==null && positiveConversion(facts.conversion) && Number(facts.conversion)===fullRoll;
-  const canConfirm = !!sourceId && problem!==rollConflict && !!facts.nativePoUnit && facts.materialForm==='roll' && fitsCapacity;
+  const countBasis=!!l.unit && (/^(?:each|ea|item|roll)$/i.test(l.unit.trim()) || fullRollRelation(l.unit).test(l.excerpt));
+  const canConfirm = !!sourceId && countBasis && problem!==rollConflict && !!facts.nativePoUnit && facts.materialForm==='roll' && fitsCapacity;
   return {question:{...facts,canConfirm,factsFingerprint:createHash('sha256').update(JSON.stringify(subject)).digest('hex')}, fitsCapacity};
 }
 
@@ -297,11 +330,13 @@ function draftCurrency(tenant:string|null, printed:string|null, reviewed:string|
   const blocker=blocked ? `${label} Native draft POs support USD only. No amounts were converted. Review the original against an existing PO instead.` : null;
   return {tenant,printed,basis,label,blocker};
 }
-export async function resolvePurchasingReview(org: string,e: Evidence,s: Selections,catalog: Catalog,sourceAttachmentId?:string,printed=e.currency,nonUsd=false) {
+export async function resolvePurchasingReview(org: string,e: Evidence,s: Selections,catalog: Catalog,sourceAttachmentId?:string,printed=e.currency,nonUsd=false,originalText?:string) {
   const blockers: string[] = [], matches: string[] = [];
   const missingMaterialLines: number[] = [];
   const materialChoices:PurchasingMaterialSelection["lines"] = [];
   const unitQuestions:PurchasingUnitQuestion[] = [];
+  const semanticUnitEvidence:Pick<PurchasingUnitEvidence,'lineIndex'|'materialId'|'factsFingerprint'>[]=[];
+  const verifiedRows=new Set<string>(), pendingInterpretations:PurchasingUnitQuestion[]=[];
   const kind = s.kind ?? classifyVendorDocument(e.documentTitle);
   const reviewedMaterials:ReviewedMaterial[]=[];
   const needsReference = kind === "final" || kind === "order_confirmation";
@@ -347,19 +382,35 @@ export async function resolvePurchasingReview(org: string,e: Evidence,s: Selecti
     if (destination === "existing") continue; // Evidence only; never rewrite existing PO values.
     if (m && typeof normalizeMaterialUnit(m.inventoryUnit)!=='string') blockers.push(`${prefix}: configure a valid native inventory unit before preparing a material-backed draft.`);
     let unitProblem = purchaseUnitProblem(l,m);
-    const units = m && vendor && unitQuestion(org,vendor.id,sourceAttachmentId,i,l,m,unitProblem);
+    const declined=!!m && s.unitInterpretationDeclined?.[i]===m.id;
+    if (declined) unitProblem ??= 'staff declined this unit interpretation; confirm the purchase terms for this material.';
+    const units = m && vendor && unitQuestion(org,vendor.id,sourceAttachmentId,i,l,m,unitProblem,declined);
     const q = units?.question;
-    if (units && q && (unitProblem || !units.fitsCapacity || q.nativePoUnit==='each')) {
+    const qty = purchaseQuantity.safeParse(numeric(l.quantity)), cost = purchaseUnitCost.safeParse(numeric(l.unitCost));
+    const interpreting=mayInterpretPurchasingUnit(l);
+    const verified=!!(q?.canConfirm && m && interpreting && qty.success && cost.success && verifiedRollLine(l,m,originalText,qty.data,cost.data,numeric(l.lineTotal)));
+    if (verified) verifiedRows.add(l.excerpt.trim());
+    if (units && q && (unitProblem || !units.fitsCapacity || q.nativePoUnit==='each' || interpreting)) {
       const saved = s.unitEvidence?.[i];
       let confirmed = false;
-      if (saved && saved.factsFingerprint===q.factsFingerprint && saved.materialId===q.materialId && saved.lineIndex===i) {
+      if (!declined && saved && saved.factsFingerprint===q.factsFingerprint && saved.materialId===q.materialId && saved.lineIndex===i) {
         try { confirmPurchasingUnit(q,saved); confirmed=true; } catch { /* Stale or invalid evidence cannot resolve a line. */ }
       }
       if (confirmed) { unitProblem=null; matches.push(`${prefix}: staff confirmed 1 supplier ${q.supplierUnit} is 1 roll; native PO unit ${q.nativePoUnit}; ${q.conversion} ${q.inventoryUnit} per purchase unit.`); }
-      else { unitQuestions.push(q); unitProblem ??= 'confirm supplier packaging and configured native purchase terms.'; }
+      else {
+        let interpreted=false;
+        if (!declined && verified && m && vendor && l.vendorSku &&
+            e.lines.filter(row=>row.excerpt.trim()===l.excerpt.trim()).length===1 &&
+            (norm(l.vendorSku)===norm(m.sku ?? '') || (vendor.id===m.preferredVendorId && norm(l.vendorSku)===norm(m.vendorSku ?? '')))) {
+          const exact=selected ? await catalog.materials(org,vendor.id,l.vendorSku,l.description,null) : rows;
+          interpreted=exact.length===1 && exact[0]?.id===m.id;
+        }
+        if (interpreted) {
+          pendingInterpretations.push(q); unitProblem=null;
+        } else { unitQuestions.push(q); unitProblem ??= 'confirm supplier packaging and configured native purchase terms.'; }
+      }
     }
     if (unitProblem) blockers.push(`${prefix}: ${unitProblem}`);
-    const qty = purchaseQuantity.safeParse(numeric(l.quantity)), cost = purchaseUnitCost.safeParse(numeric(l.unitCost));
     if (!qty.success || !cost.success || !l.description) blockers.push(`${prefix}: supply description, purchase quantity and unit cost.`);
     else {
       const total = purchaseLineTotal(qty.data,cost.data);
@@ -370,6 +421,27 @@ export async function resolvePurchasingReview(org: string,e: Evidence,s: Selecti
     }
   }
   if (destination === "draft") {
+    if (pendingInterpretations.length && originalText) {
+      // A footer, continuation or separate terms paragraph can qualify any row.
+      // Allow ordinary headers and totals, never discard unclassified prose.
+      const identities=[vendor?.name,e.invoiceRef,e.poNumber,e.documentDate].filter((v):v is string=>!!v && (v===vendor?.name || /^[\w.-]+$/.test(v)));
+      const unknownTerms=originalText.split(/\r?\n/).some(text=>{
+        if (verifiedRows.has(text.trim())) return false;
+        for (const id of identities) text=text.replace(rowToken(rxLiteral(id)),' ');
+        text=text.replace(/\b(?:total before tax|subtotal|total|tax|freight|shipping)\b[\s:=]*(?:USD\s*)?\$?\d+(?:[,.]\d+)*/ig,' ')
+          .replace(/\b(?:order|purchase|confirmation|invoice|estimate|quote|quotation|receipt|date|reference|number|no|usd|grand|merchandise)\b/ig,' ');
+        return /[^\s.:#;|=-]/.test(text);
+      });
+      for (const q of pendingInterpretations) {
+        const prefix=`Line ${q.lineIndex+1}`;
+        if (unknownTerms) {
+          unitQuestions.push(q); blockers.push(`${prefix}: confirm supplier packaging; other original text may qualify the purchase unit.`);
+        } else {
+          semanticUnitEvidence.push({lineIndex:q.lineIndex,materialId:q.materialId,factsFingerprint:q.factsFingerprint});
+          matches.push(`${prefix}: interpreted one supplier ${q.supplierUnit} as one full roll from the source line and matching SKU and dimensions; native PO unit ${q.nativePoUnit}; ${q.conversion} ${q.inventoryUnit} per purchase unit.`);
+        }
+      }
+    }
     if(e.otherCharges.some(c=>/\b(?:discounts?|coupons?|credits?|rebates?)\b/i.test(c.description))) blockers.push("Source discounts or credits cannot be mapped to a native draft without changing their meaning. Use an existing PO association or review these values natively.");
     const date = purchaseDate.safeParse(e.documentDate === null ? s.defaultIssueDate : e.documentDate);
     if (!date.success) blockers.push("Supply the PO issue date as YYYY-MM-DD.");
@@ -416,5 +488,5 @@ export async function resolvePurchasingReview(org: string,e: Evidence,s: Selecti
       target = {kind:"draft",data:{vendorId:vendor.id,issueDate:date.data,lineItems:lines,taxTotal:tax.data,shippingTotal:freight.data,otherCharges:charges}};
     }
   }
-  return {kind, vendor, currency, matches, missingMaterialLines, materialChoices, unitQuestions, dismissedMaterials:s.dismissedMaterials ?? {}, reviewedMaterials, candidateNumbers, targetPending, blockers: Array.from(new Set(blockers)), target:blockers.length ? null : target};
+  return {kind, vendor, currency, matches, missingMaterialLines, materialChoices, unitQuestions, semanticUnitEvidence, dismissedMaterials:s.dismissedMaterials ?? {}, reviewedMaterials, candidateNumbers, targetPending, blockers: Array.from(new Set(blockers)), target:blockers.length ? null : target};
 }

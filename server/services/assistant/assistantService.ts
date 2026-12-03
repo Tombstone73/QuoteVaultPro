@@ -947,7 +947,6 @@ export class AssistantService {
         if (!fresh || fresh.version !== reviewSource.version || fresh.original.attachmentId !== id || id !== reviewSource.original.attachmentId) throw unavailable();
         return { original: fresh.original };
       },
-      readOriginal: async () => { throw unavailable(); },
     } : undefined;
     const conversationMessages = attachmentContext.history;
     const attachmentVision = attachmentContext.activeAttachmentIds.length > 0 && await this.operatorProviderResolver.resolveProvider({ orgId: scope.organizationId, feature: "assistant" })

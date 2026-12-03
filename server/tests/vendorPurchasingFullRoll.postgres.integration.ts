@@ -2,6 +2,7 @@ import { afterAll, beforeAll, expect, test } from "@jest/globals";
 import { createHash, randomUUID } from "node:crypto";
 import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import express from "express";
 import request from "supertest";
 import { eq } from "drizzle-orm";
@@ -10,13 +11,14 @@ import { calculateUsableRollCapacity } from "@shared/materialUnits";
 import { assistantContextEnvelopeSchema, purchasingUnitDecisionSchema, type AssistantStructuredCard, type PurchasingUnitDecision } from "@shared/assistantContracts";
 import { db, pool } from "../db";
 import { createVendorPurchasingBinding } from "../services/assistant/vendorPurchasingBinding";
-import { readPurchasingState } from "../services/assistant/vendorPurchasingStore";
+import { readPurchasingState, selectPurchasingSource } from "../services/assistant/vendorPurchasingStore";
 import { interactWithPurchasingReview } from "../services/assistant/vendorPurchasingInteraction";
 import type { Evidence } from "../services/assistant/vendorPurchasingPreparation";
 import { materialMutationService } from "../services/materialMutation.service";
 import { createPurchasingExecutionCommand } from "../services/assistant/execution/purchasingCommands";
 import { ExecutionPlanningService } from "../services/assistant/execution/executionPlanningService";
 import { DrizzleAssistantExecutionRepository } from "../storage/assistantExecution.repo";
+import { DrizzleAssistantRepository } from "../storage/assistant.repo";
 import type { ExecutionActorScope } from "../services/assistant/execution/types";
 import { registerProcurementRoutes } from "../routes/procurement.routes";
 
@@ -108,7 +110,7 @@ async function fixture(conversion: string | null = "675", image = false, waste: 
   const click = (q: PurchasingUnitDecision, decision: "yes" | "no" | "correct" | "resume") => interactWithPurchasingReview(owner, permissions, { ...identity(q), action: "unit", decision });
   return { materialId, vendorId, owner, evidence, attachmentId, bytes, originalPath, context, question, click, turnId, messageId };
 }
-async function planFor(f: Awaited<ReturnType<typeof fixture>>, cards: AssistantStructuredCard[]) {
+async function planFor(f: Pick<Awaited<ReturnType<typeof fixture>>, "owner" | "context">, cards: AssistantStructuredCard[]) {
   const card = cards.find(c => c.kind === "action_proposal");
   if (!card || card.kind !== "action_proposal" || !card.plan) throw new Error(`Expected a protected purchasing proposal: ${JSON.stringify(cards)}`);
   const service = planner();
@@ -132,6 +134,102 @@ test("structured full-roll Yes preserves supplier item evidence, Material and in
   expect(message.structuredCards).toEqual(result.cards);
   const after = await snapshot();
   await expect(f.click(f.question, "yes")).rejects.toThrow(); expect(await snapshot()).toEqual(after);
+});
+
+async function modelFixture(quoteMode: "exact" | "wrong_quote" | "hidden_tail" = "exact") {
+  const materialId = randomUUID(), vendorId = randomUUID(), conversationId = randomUUID(), attachmentId = randomUUID(), fileId = randomUUID();
+  const sku = `MODEL-${materialId}`, vendorName = `Synthetic model supplier ${vendorId}`;
+  await db.insert(schema.vendors).values({ id: vendorId, organizationId: org, name: vendorName });
+  await db.insert(schema.materials).values({ id: materialId, organizationId: org, name: "Synthetic film", sku, vendorSku: sku, preferredVendorId: vendorId, type: "roll", materialForm: "roll", inventoryUnit: "square_foot", consumptionUnit: "square_foot", width: "54", rollLengthFt: "150", costPerRoll: "238", vendorCostPerUnit: "238", costPerUnit: "0.3939", vendorCostUnit: "each", inventoryUnitsPerPurchaseUnit: "675", stockQuantity: "37", edgeWasteInPerSide: "2", leadWasteFt: "1", tailWasteFt: "4" });
+  const quote = `2 item Synthetic film 54 in x 150 ft ${sku} @ 238.00 = 476.00`;
+  const sourceEvidence: Evidence = { vendorName, invoiceRef: `MODEL-${randomUUID()}`, documentTitle: "Invoice", documentDate: "2026-12-03", poNumber: null, currency: "USD", subtotal: "476.00", tax: "0.00", freight: "0.00", total: "476.00", otherCharges: [], lines: [{ vendorSku: sku, description: "Synthetic film 54 in x 150 ft", quantity: "2", unit: "item", unitCost: "238.00", lineTotal: "476.00", excerpt: quote }] };
+  // The model claim is NOT copied into the original. Only the actual full row
+  // occurs in these bytes, so a claim cannot manufacture its own evidence.
+  const rawLine = quote + (quoteMode === "hidden_tail" ? " NOT A FULL ROLL" : "");
+  const bytes = Buffer.from(["Invoice", vendorName, `Invoice reference: ${sourceEvidence.invoiceRef}`, "Date: 2026-12-03", "USD", rawLine, "Subtotal: 476.00", "Tax: 0.00", "Freight: 0.00", "Total: 476.00"].join("\n"));
+  expect(bytes.toString()).not.toContain("one_full_roll_per_supplier_unit");
+  const evidence: Evidence = { ...sourceEvidence, lines: [{ ...sourceEvidence.lines[0], unitInterpretation: { meaning: "one_full_roll_per_supplier_unit", sourceQuote: quoteMode === "wrong_quote" ? "An invented unsupported supplier line" : quote } }] };
+  const sha256 = createHash("sha256").update(bytes).digest("hex"), originalPath = path.join(storageRoot, attachmentId + ".txt");
+  await writeFile(originalPath, bytes);
+  await db.insert(schema.aiConversations).values({ id: conversationId, orgId: org, userId: actor, title: "Synthetic model unit review" });
+  await db.insert(schema.fileRecords).values({ id: fileId, organizationId: org, originalFilename: "synthetic-model-invoice.txt", mimeType: "text/plain", sizeBytes: bytes.length, checksum: sha256, lifecycleState: "stored_hot", createdByUserId: actor });
+  await db.insert(schema.storagePlacements).values({ fileRecordId: fileId, providerConfigId: providerId, localPathRef: attachmentId + ".txt", sizeBytes: bytes.length });
+  await db.insert(schema.aiMessageAttachments).values({ id: attachmentId, orgId: org, conversationId, uploadedByUserId: actor, fileRecordId: fileId, originalFilename: "synthetic-model-invoice.txt", mimeType: "text/plain", sizeBytes: bytes.length });
+  const owner = { organizationId: org, userId: actor, conversationId }, context = assistantContextEnvelopeSchema.parse({ contextVersion: "v1", route: "/purchase-orders", pageTitle: "Purchasing", unsavedChanges: false, capturedAt: new Date().toISOString() });
+  const trusted = { scope: { organizationId: org, userId: actor }, actor: { userId: actor, email: null, organizationRole: "owner" }, correlationId: randomUUID(), conversationId, permissions, context, goal: "Prepare a new draft PO from this original for my review." };
+  await selectPurchasingSource(owner, [attachmentId]);
+  const before = await snapshot(), binding = createVendorPurchasingBinding({ attachmentIds: [attachmentId] });
+  const response = await binding.execute({ arguments: { mode: "extract", target: "draft", attachmentId, evidence }, context: trusted });
+  expect(response.status).toBe("succeeded"); onlyChanged(before, await snapshot(), ["ai_operator_tasks"]);
+  const cards = response.presentation?.cards ?? [];
+  const beforePublication = await snapshot();
+  expect(await new DrizzleAssistantRepository().createFoundationTurn({ ...owner, actor: { userId: actor, email: null, ipAddress: null, userAgent: null }, message: trusted.goal, attachmentIds: [attachmentId], context, response: "Synthetic model unit review.", correlationId: randomUUID(), status: "responded", structuredCards: cards })).not.toBeNull();
+  onlyChanged(beforePublication, await snapshot(), Object.keys(beforePublication).filter(table => table.startsWith("ai_")));
+  return { materialId, vendorId, owner, context, trusted, binding, evidence, bytes, sha256, attachmentId, originalPath, cards };
+}
+
+test("model interpretation of a complete original line prepares GO without fake staff confirmation; original, duplicates and replay stay safe with no stock", async () => {
+  const f = await modelFixture(), saved = (await readPurchasingState(f.owner))!.state;
+  expect(f.cards.some(c => c.kind === "action_proposal")).toBe(true);
+  expect(f.cards.some(c => c.kind === "missing_information" && c.details?.unitDecision)).toBe(false);
+  expect(saved.source).toEqual(f.evidence); expect(saved.original.sha256).toBe(f.sha256);
+  expect(saved.selections.unitEvidence?.[0]).toBeUndefined();
+  expect(saved.semanticUnitEvidence).toEqual([expect.objectContaining({ lineIndex: 0, materialId: f.materialId, factsFingerprint: expect.any(String) })]);
+  expect((await db.select().from(schema.materials).where(eq(schema.materials.id, f.materialId)))[0].stockQuantity).toBe("37.000000");
+  const p = await planFor(f, f.cards), beforeGo = await snapshot();
+  expect((await p.service.confirmAndExecute(executionScope(), p.confirmation)).result?.status).toBe("succeeded");
+  onlyChanged(beforeGo, await snapshot(), [...aiWrites, "purchase_orders", "purchase_order_line_items", "purchase_order_vendor_documents", "global_variables", "audit_logs"]);
+  const [document] = await db.select().from(schema.purchaseOrderVendorDocuments).where(eq(schema.purchaseOrderVendorDocuments.attachmentId, f.attachmentId));
+  expect(document.originalBytes).toEqual(f.bytes); expect(document.sha256).toBe(f.sha256);
+  const [line] = await db.select().from(schema.purchaseOrderLineItems).where(eq(schema.purchaseOrderLineItems.purchaseOrderId, document.purchaseOrderId));
+  expect(line).toMatchObject({ materialId: f.materialId, inventoryUnitsPerPurchaseUnit: "675.000000", quantityOrdered: "2.00", quantityReceived: "0.00" });
+  const applied = await snapshot(); expect((await planner().confirmAndExecute(executionScope(), p.confirmation)).result?.status).toBe("succeeded"); expect(await snapshot()).toEqual(applied);
+  const duplicate = await f.binding.execute({ arguments: { mode: "inspect" }, context: f.trusted });
+  expect(duplicate.presentation?.cards?.some(c => c.kind === "action_proposal")).not.toBe(true);
+  expect(await db.select().from(schema.purchaseOrderVendorDocuments).where(eq(schema.purchaseOrderVendorDocuments.attachmentId, f.attachmentId))).toHaveLength(1);
+  expect((await db.select().from(schema.materials).where(eq(schema.materials.id, f.materialId)))[0].stockQuantity).toBe("37.000000");
+});
+
+test.each(["wrong_quote", "hidden_tail"] as const)("model interpretation with %s cannot treat a snippet or invented quote as the complete original line", async mode => {
+  const f = await modelFixture(mode), saved = (await readPurchasingState(f.owner))!.state;
+  expect(f.cards.some(c => c.kind === "action_proposal")).toBe(false);
+  expect(unitDecision(f.cards).materialId).toBe(f.materialId);
+  expect(saved.review).toBeNull(); expect(saved.selections.unitEvidence?.[0]).toBeUndefined();
+});
+
+test.each(["conversion", "dimensions"] as const)("model interpretation rejects stale native %s before GO even with an unchanged original", async changed => {
+  const f = await modelFixture(), p = await planFor(f, f.cards), [prior] = await db.select().from(schema.materials).where(eq(schema.materials.id, f.materialId));
+  await materialMutationService.update({ organizationId: org, materialId: f.materialId, expectedUpdatedAt: prior.updatedAt.toISOString(), material: changed === "conversion" ? { inventoryUnitsPerPurchaseUnit: 700 } : { width: 53 } });
+  const before = await snapshot(); await expect(p.service.confirmAndExecute(executionScope(), p.confirmation)).rejects.toMatchObject({ code: "PLAN_STALE" });
+  onlyChanged(before, await snapshot(), aiWrites);
+  expect(await db.select().from(schema.purchaseOrderVendorDocuments).where(eq(schema.purchaseOrderVendorDocuments.attachmentId, f.attachmentId))).toHaveLength(0);
+});
+
+test("model interpretation is hash-bound and cannot survive changed original bytes or cross-tenant scope", async () => {
+  const f = await modelFixture(), p = await planFor(f, f.cards), beforeForeign = await snapshot();
+  const foreign = await f.binding.execute({ arguments: { mode: "extract", target: "draft", attachmentId: f.attachmentId, evidence: f.evidence }, context: { ...f.trusted, scope: { organizationId: foreignOrg, userId: actor } } });
+  expect(foreign.status).not.toBe("succeeded"); expect(await snapshot()).toEqual(beforeForeign);
+  await writeFile(f.originalPath, "Changed synthetic original after model interpretation");
+  const before = await snapshot(); await expect(p.service.confirmAndExecute(executionScope(), p.confirmation)).rejects.toMatchObject({ code: "PLAN_STALE" });
+  onlyChanged(before, await snapshot(), aiWrites);
+});
+
+test("model interpretation rechecks native dimensions inside real GO after a PostgreSQL authority-row wait", async () => {
+  const f = await modelFixture(), p = await planFor(f, f.cards), blocker = await pool.connect();
+  let pending: ReturnType<typeof p.service.confirmAndExecute> | undefined;
+  try {
+    await blocker.query("BEGIN"); const pid = (await blocker.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+    await blocker.query("SELECT user_id FROM user_organizations WHERE organization_id=$1 AND user_id=$2 FOR UPDATE", [org, actor]);
+    pending = p.service.confirmAndExecute(executionScope(), p.confirmation);
+    let blocked = false; const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) { blocked = (await pool.query("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1::int=ANY(pg_blocking_pids(pid))) AS blocked", [pid])).rows[0].blocked; if (blocked) break; await delay(25); }
+    expect(blocked).toBe(true);
+    const [prior] = await db.select().from(schema.materials).where(eq(schema.materials.id, f.materialId));
+    await materialMutationService.update({ organizationId: org, materialId: f.materialId, expectedUpdatedAt: prior.updatedAt.toISOString(), material: { width: 53 } });
+    const before = await snapshot(); await blocker.query("COMMIT");
+    expect((await pending).result?.status).toBe("failed"); onlyChanged(before, await snapshot(), aiWrites);
+    expect(await db.select().from(schema.purchaseOrderVendorDocuments).where(eq(schema.purchaseOrderVendorDocuments.attachmentId, f.attachmentId))).toHaveLength(0);
+  } finally { await blocker.query("ROLLBACK"); blocker.release(); await pending?.catch(() => undefined); }
 });
 
 test("unverified image transcription does not circularly block the scoped unit decision, and Yes still cannot approve purchasing", async () => {

@@ -1,19 +1,19 @@
 import { purchasingMaterialCandidate, resolvePurchasingReview, type Catalog, type Evidence, type Selections } from "../services/assistant/vendorPurchasingPreparation";
 
 type Material = Awaited<ReturnType<Catalog["materials"]>>[number];
-const roll: Material = { id:"m", name:"Film", sku:"film", vendorSku:"F", type:"roll", materialForm:"roll", purchaseUnit:"roll", inventoryUnit:"each", conversion:"1", width:"54.00", rollLengthFt:"150.00" };
+const roll: Material = { id:"m", name:"Film", sku:"film", vendorSku:"F", preferredVendorId:'v', type:"roll", materialForm:"roll", purchaseUnit:"roll", inventoryUnit:"each", conversion:"1", width:"54.00", rollLengthFt:"150.00" };
 const size = "54 inches x 50 yards";
 async function review(printed:string, unit:string|null="item", description="Film", material:Partial<Material>={}, selections:Selections={materials:{}}, more:Material[]=[]) {
   const e:Evidence = { documentTitle:"Estimate", invoiceRef:null, poNumber:null, vendorName:"Mill", documentDate:"2026-12-02", currency:"USD", tax:"0", freight:"0", subtotal:"20", total:"20", otherCharges:[],
-    lines:[{ description, vendorSku:"F", quantity:"2", unitCost:"10.00", lineTotal:"20", unit, excerpt:`F Film; ${printed}; Qty 2 @ 10.00 = 20` }] };
+    lines:[{ description, vendorSku:"F", quantity:"2", unitCost:"10.00", lineTotal:"20", unit, excerpt:`F Film; ${printed}; 2 ${unit} @ 10.00 = 20` }] };
   return resolvePurchasingReview("org", e, {target:"draft", ...selections}, {
     currency:async()=>"USD", vendors:async()=>[{id:"v",name:"Mill"}], materials:async()=>[{...roll,...material},...more], orders:async()=>[],
-  });
+  },'original',e.currency,false,e.lines[0]!.excerpt);
 }
 
 describe("source roll packaging and native dimensions",()=>{
   it.each([[size,"item"],["54\" \u00d7 150'","ea"],["4.5 ft by 1800 in","each"],["1.50 yards x 150.000 feet","item"]])("accepts exactly %s per %s without changing quantities or costs",async (dimensions,unit)=>{
-    const result=await review(`${dimensions}; 1 roll per item`,unit);
+    const result=await review(`${dimensions}; 1 roll per ${unit}`,unit);
     expect(result.blockers).toEqual([]);
     expect(result.target).toMatchObject({kind:"draft",data:{lineItems:[{quantityOrdered:"2",unitCost:"10.00"}]}});
   });
@@ -23,7 +23,7 @@ describe("source roll packaging and native dimensions",()=>{
   it.each(["54 x 150", "54 inches", "54 x 50 yd", "54 cm x 50 m", "50 yards x 54 inches", "54 in x 50.000000000000001 yd", "about 54 in x 150 ft", `${size} x 2`, `${size}; 10 cm`, "54-60 in x 150 ft"])('blocks unsupported or conflicting sizes for an explicit roll: %s',async dims=>{
     expect((await review(dims,"roll")).target).toBeNull();
   });
-  it.each([{width:null},{rollLengthFt:null},{width:"60"},{type:null},{type:"sheet"},{purchaseUnit:"each"}])("requires compatible native configuration %o",async native=>{
+  it.each([{width:null},{rollLengthFt:null},{width:"60"},{materialForm:null},{type:"sheet"},{purchaseUnit:"sheet"}])("requires compatible native configuration %o",async native=>{
     expect((await review(`${size}; single roll`,"item","Film",native)).target).toBeNull();
   });
   it.each([null,"box","ft","sheet"])('does not reinterpret purchasing unit %s',async unit=>{
@@ -46,7 +46,7 @@ describe("source roll packaging and native dimensions",()=>{
     expect(fresh.label).toMatch(/different preferred vendor/);
     expect(result.materialChoices).toEqual([{lineIndex:0,candidates:[fresh]}]);
     const selected=await review(`${size}; single roll`,"item","Film",row,{materials:{0:row.id}});
-    expect(selected.target?.kind).toBe("draft");
+    expect(selected.target).toBeNull(); expect(selected.unitQuestions).toHaveLength(1);
   });
   it("dismissal hides the row without implicitly selecting the remaining option",async()=>{
     const result=await review(size,"roll","Film",roll,{materials:{},dismissedMaterials:{0:["m"]}},[{...roll,id:"remaining"}]);
@@ -56,7 +56,7 @@ describe("source roll packaging and native dimensions",()=>{
   it("selection never overrides a source-unit mismatch or a contradictory native width",async()=>{
     const selection={materials:{0:roll.id}};
     const unit=await review(size,"box","Film",roll,selection);
-    expect(unit.target).toBeNull(); expect(unit.blockers.join(" ")).toMatch(/purchase unit/);
+    expect(unit.target).toBeNull(); expect(unit.blockers.join(" ")).toMatch(/packaging/);
     for(const nativeUnit of ["roll","item"]) {
       const mismatch=await review(`${size}; single roll`,"item","Film",{...roll,width:"60",purchaseUnit:nativeUnit},selection);
       expect(mismatch.target).toBeNull(); expect(mismatch.materialChoices[0]?.candidates[0]?.dimensionConflict).toBe(true);

@@ -318,8 +318,9 @@ test("GRIMCO single-roll items with exact SKUs reach GO review only after missin
   const resumed = await turn('create the po', [], {decide: async () => { throw new Error('A PO resume must not need a provider decision'); }},{...context,route:'/customers',pageTitle:'Customers'});
   expect(resumed.turnResult.assistantMessage.structuredCards).toMatchObject([{kind:'missing_information', details:{fieldDecision:{field:'tax',expectedVersion:beforeResume.version,sourceAttachmentId:attachmentId}}}]);
   expect(state()).toEqual(beforeResume);
-  expect(original).not.toHaveBeenCalled();
-  expect(extractAssistantAttachment).not.toHaveBeenCalled();
+   // Revalidate the printed roll relationship from the original, without a provider turn or a new upload.
+   expect(original).toHaveBeenCalledWith({...scope,conversationId}, attachmentId);
+   expect(extractAssistantAttachment).toHaveBeenCalled();
 
   const corrected = await turn("No tax was charged.", [], await fromPrompt(prompt => {
     if (!prompt.observations.length) return call(prepare.toolName, operation({ mode: "inspect" }).arguments);
@@ -340,7 +341,7 @@ test("GRIMCO single-roll items with exact SKUs reach GO review only after missin
   expect(final.turnResult.assistantMessage.structuredCards).toEqual([expect.objectContaining({ kind: "action_proposal", plan: expect.objectContaining({
     action: "purchasing.create_draft_from_vendor_document", vendorId: grimco.id, proposalId: "fixture-review", proposalFingerprint: state().fingerprint,
   }) })]);
-  expect(extractAssistantAttachment).not.toHaveBeenCalled();
+  expect(extractAssistantAttachment).toHaveBeenCalledWith(file.buffer, file.fileName);
   expect(applyVendorDocument).not.toHaveBeenCalled();
   expect(nativeWrite).not.toHaveBeenCalled();
 });
