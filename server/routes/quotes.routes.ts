@@ -2,6 +2,7 @@ import { OrderDeadlineValidationError } from "../services/orderDeadlineService";
 import { orderDeadlineStateSchema } from "@shared/orderDeadline";
 import { prepareLineCreateRequest, readLineCreateResult, runLineCreateRequest } from "../services/lineCreateRequests";
 import { QuotesRepository } from "../storage/quotes.repo";
+import { countPendingApprovalQuotes } from "../services/approvalBadgeCount";
 /**
  * quotes.routes.ts
  *
@@ -1174,6 +1175,21 @@ export function registerQuoteRoutes(
         },
       });
       res.status(500).json({ message: "Failed to create quote" });
+    }
+  });
+
+  app.get("/api/quotes/pending-approvals/count", isAuthenticated, tenantContext, async (req: any, res) => {
+    try {
+      const organizationId = getRequestOrganizationId(req);
+      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
+      const userRole = normalizeRole(req.actorOrgRole ?? req.orgRole);
+      if (!['owner', 'admin', 'manager', 'employee'].includes(userRole)) {
+        return res.status(403).json({ error: "Only internal users can view pending approvals" });
+      }
+      return res.json({ success: true, count: await countPendingApprovalQuotes(organizationId) });
+    } catch (error) {
+      console.error("Error counting pending approvals:", error);
+      return res.status(500).json({ error: "Failed to count pending approvals" });
     }
   });
 

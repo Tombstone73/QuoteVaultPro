@@ -217,9 +217,9 @@ export function TitanSidebarNav({ isCollapsed = false, onToggleCollapse, mobile 
 
   // Approvals badge (legacy single-item query — kept as separate query per existing pattern)
   const approvalsQuery = useQuery({
-    queryKey: ["/api/quotes/pending-approvals", activeOrgId],
+    queryKey: ["/api/quotes/pending-approvals", "count", activeOrgId],
     queryFn: async () => {
-      const res = await apiFetch("/api/quotes/pending-approvals");
+      const res = await apiFetch("/api/quotes/pending-approvals/count");
       if (!res.ok) throw new Error(`Approval count request failed: ${res.status}`);
       return res.json() as Promise<{ count: number }>;
     },

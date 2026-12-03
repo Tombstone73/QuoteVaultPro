@@ -22,7 +22,7 @@ import {
 } from "../../shared/schema";
 import { getProductionConfigForOrganization } from "../routes/production.shared";
 import { resolveProductionStationWork } from "./productionStationPopulation";
-import { listProofingQueue } from "./proofingService";
+import { countProofingBadge } from "./proofingBadgeCount";
 import type { ProofingQueueRow } from "@shared/proofing";
 import { FulfillmentDashboardRepo } from "./fulfillment/repository";
 import { resolvePrepressQueueEligibility } from "./prepressQueueEligibility";
@@ -98,7 +98,7 @@ export async function computeOperationalSummary(organizationId: string): Promise
     openOrdersResult,
     inboundResult,
     designResult,
-    proofingQueue,
+    proofingCount,
     prepressEligibility,
     overviewCount,
     flatbedCount,
@@ -137,10 +137,7 @@ export async function computeOperationalSummary(organizationId: string): Promise
         ),
       ),
 
-    listProofingQueue(db, {
-      organizationId,
-      slice: "all",
-    }),
+    countProofingBadge(organizationId),
 
     resolvePrepressQueueEligibility(db, {
       organizationId,
@@ -219,7 +216,7 @@ export async function computeOperationalSummary(organizationId: string): Promise
     inboundOrders: count(inboundResult),
     overview: overviewCount,
     design: count(designResult),
-    proofing: countAwaitingProofQueueRows(proofingQueue.rows),
+    proofing: proofingCount,
     // Total eligible jobs in the default Prepress view; user filters do not affect the badge.
     prepress: prepressEligibility.lineItemIds.length,
     flatbed: flatbedCount,
