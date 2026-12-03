@@ -79,6 +79,16 @@ test("valid organization executes the canonical count query and renders all reso
   }
 });
 
+test("polling approvals requests only the count projection", async () => {
+  renderSidebar();
+  const query = mockUseQuery.mock.calls.map(([options]) => options)
+    .find((options) => options.queryKey[0] === "/api/quotes/pending-approvals");
+  expect(query).toMatchObject({ queryKey: ["/api/quotes/pending-approvals", "count", "org-a"] });
+  mockApiFetch.mockResolvedValue({ ok: true, json: async () => ({ success: true, count: 4 }) });
+  await expect(query.queryFn()).resolves.toEqual({ success: true, count: 4 });
+  expect(mockApiFetch).toHaveBeenCalledWith("/api/quotes/pending-approvals/count");
+});
+
 test("authoritative zero displays while loading and failed requests do not claim zero", async () => {
   summaryByOrg = { "org-a": { ...summary, orders: 0, roll: 0 } };
   expect(navBadge(renderSidebar(), "Orders")).toBe("0");
@@ -114,6 +124,7 @@ test("the existing proofing queue excludes production bypass before strict proof
   expect(proofing).toContain('ne(orderLineItems.workflowState, "no_production_required" as any)');
   expect(proofing.indexOf('ne(orderLineItems.workflowState, "no_production_required" as any)'))
     .toBeLessThan(proofing.indexOf("const truthMap = await resolveProofingTruthMap(tx, {"));
-  expect(summaryService).toContain("listProofingQueue(db, {");
-  expect(summaryService).toContain("countAwaitingProofQueueRows((await listProofingQueue(db, {");
+  const badgeCount = readFileSync("server/services/proofingBadgeCount.ts", "utf8");
+  expect(summaryService).toContain("countProofingBadge(organizationId)");
+  expect(badgeCount).toContain("ne(orderLineItems.workflowState, 'no_production_required' as any)");
 });

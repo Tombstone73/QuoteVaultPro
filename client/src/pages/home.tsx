@@ -48,9 +48,9 @@ export default function Home() {
 
   // Fetch pending approvals count
   const { data: approvalsData } = useQuery({
-    queryKey: ["/api/quotes/pending-approvals"],
+    queryKey: ["/api/quotes/pending-approvals", "count"],
     queryFn: async () => {
-      const res = await fetch("/api/quotes/pending-approvals", {
+      const res = await fetch("/api/quotes/pending-approvals/count", {
         credentials: "include",
       });
       if (!res.ok) return { count: 0 };

@@ -19,11 +19,11 @@ import {
   orderLineItems,
   orders,
   productionJobs,
-  quotes,
 } from "../../shared/schema";
 import { getProductionConfigForOrganization } from "../routes/production.shared";
 import { resolveProductionStationWork } from "./productionStationPopulation";
-import { listProofingQueue } from "./proofingService";
+import { countProofingBadge } from "./proofingBadgeCount";
+import { countPendingApprovalQuotes } from "./approvalBadgeCount";
 import type { ProofingQueueRow } from "@shared/proofing";
 import { FulfillmentDashboardRepo } from "./fulfillment/repository";
 import { resolvePrepressQueueEligibility } from "./prepressQueueEligibility";
@@ -98,8 +98,7 @@ export const SIDEBAR_COUNT_DEPENDENCIES = OPERATIONAL_COUNT_DEPENDENCIES.filter(
 );
 export async function computeOperationalCounts(organizationId: string, dependencies: readonly OperationalDependency[]): Promise<OperationalCountValues> {
   const tasks: Partial<Record<OperationalDependency, () => Promise<number>>> = {
-    'quotes.approvals': async () => count(await db.select({ count: sql<number>`count(*)::int` }).from(quotes)
-      .where(and(eq(quotes.organizationId, organizationId), eq(quotes.status, 'pending_approval')))),
+    'quotes.approvals': async () => countPendingApprovalQuotes(organizationId),
     'orders.open': async () => count(await (db.select({ count: sql<number>`count(*)::int` }).from(orders).where(and(
       eq(orders.organizationId, organizationId),
       canonicalOpenOrderBucketPredicate(organizationId),
@@ -124,10 +123,7 @@ export async function computeOperationalCounts(organizationId: string, dependenc
           notInArray(orders.state as any, CLOSED_ORDER_STATES),
         ),
       ))),
-    'proofing.queue': async () => countAwaitingProofQueueRows((await listProofingQueue(db, {
-      organizationId,
-      slice: "all",
-    })).rows),
+    'proofing.queue': async () => countProofingBadge(organizationId),
     'prepress.queue': async () => (await resolvePrepressQueueEligibility(db, {
       organizationId,
       debugLabel: "operational-summary-prepress",
