@@ -18,13 +18,44 @@ function fixture(overrides = {}, quantities = {}) {
     return chain;
   }) };
   const repo = new FulfillmentDashboardRepo(db as any);
-  jest.spyOn(repo, 'getPickupRetentionDays').mockResolvedValue(30);
+  jest.spyOn(repo as any, 'getPickupRetentionDays').mockResolvedValue(30);
   const projection = resolveFulfillmentLineQuantity({ orderedQuantity: 10, productionCompleteQuantity: 10, shippedQuantity: 10, ...quantities });
   jest.spyOn(repo, 'listLineEligibility').mockResolvedValue([{ orderId: order.id, projection }] as any);
   return { repo, conditions, projection };
 }
 
 describe('historical fulfillment search (Order 20306)', () => {
+  test('hydrates large production context only for the returned page', async () => {
+    const first = { ...order, id: 'order-1', orderNumber: '1001', shippingMethod: 'pickup', state: 'production_complete', status: 'ready_for_pickup', fulfillmentStatus: 'ready' };
+    const second = { ...first, id: 'order-2', orderNumber: '1002' };
+    const selected: Record<string, unknown>[] = [];
+    const conditions: any[] = [];
+    const responses = [[first, second], [], [], [], [], [{ orderId: first.id, stationKey: 'flatbed', assignedPrinterName: 'Printer A', assignedPrinterAt: null, completedAt: null, updatedAt: new Date(), description: 'Test', productionNotes: 'Print notes', optionSelectionsJson: null, pbv2SnapshotJson: null, specsJson: null, selectedOptions: null }]];
+    const db = { select: jest.fn((fields: Record<string, unknown>) => {
+      selected.push(fields ?? {});
+      const rows = responses.shift() ?? [];
+      const chain: any = { then: (resolve: any) => Promise.resolve(rows).then(resolve) };
+      for (const method of ['from', 'leftJoin', 'innerJoin', 'groupBy', 'orderBy']) chain[method] = () => chain;
+      chain.where = (condition: any) => { conditions.push(condition); return chain; };
+      return chain;
+    }) };
+    const repo = new FulfillmentDashboardRepo(db as any);
+    jest.spyOn(repo as any, 'getPickupRetentionDays').mockResolvedValue(30);
+    const projection = resolveFulfillmentLineQuantity({ orderedQuantity: 10, productionCompleteQuantity: 10 });
+    jest.spyOn(repo, 'listLineEligibility').mockResolvedValue([{ orderId: first.id, projection }, { orderId: second.id, projection }] as any);
+
+    const result = await repo.listFulfillmentQueue('org-1', { ...filters, search: '', showArchived: false, pageSize: 1 });
+    expect(result.total).toBe(2);
+    expect(result.rows).toHaveLength(1);
+    expect(result.rows[0]).toMatchObject({ orderId: first.id, productionContext: { primaryPrinterName: 'Printer A', productionNotes: ['Print notes'] } });
+    const largeSelections = selected.filter((fields) => 'optionSelectionsJson' in fields);
+    expect(largeSelections).toHaveLength(1);
+    expect(Object.keys(selected[3])).toEqual(['id', 'orderId', 'status', 'readyAt', 'pickedUpAt']);
+    const contextQuery = new PgDialect().sqlToQuery(conditions.at(-1));
+    expect(contextQuery.params).toContain(first.id);
+    expect(contextQuery.params).not.toContain(second.id);
+  });
+
   test('returns Delivered history only on opt-in, retaining tenant/search predicates', async () => {
     const { repo, conditions } = fixture();
     const result = await repo.listFulfillmentQueue('org-1', filters);
