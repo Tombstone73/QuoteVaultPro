@@ -1,6 +1,7 @@
 import { jest, beforeAll, beforeEach, describe, expect, test } from "@jest/globals";
 import express from "express";
 import request from "supertest";
+import sharp from "sharp";
 import {
   INVOICE_LOGO_DATA_URL_MESSAGE,
   INVOICE_LOGO_MAX_BYTES,
@@ -172,8 +173,25 @@ describe("company settings routes", () => {
       invoiceLogoAssetId: "asset_1",
       invoiceLogoUrl: "uploads/private/logo.png",
       invoiceLogoPreviewUrl: "/objects/uploads/org_1/invoice-logo/logo-preview.png",
+      invoiceLogoOriginalUrl: "/objects/uploads/org_1/invoice-logo/logo.png",
       invoiceLogoDisplayUrl: "/objects/uploads/org_1/invoice-logo/logo-preview.png",
     });
+  });
+
+  test("uses the canonical original when the derivative is pending and hides an asset outside the organization", async () => {
+    storedSettings = { id: "settings_1", organizationId: "org_1", invoiceLogoAssetId: "asset_1", invoiceLogoUrl: "/objects/old-logo.png" };
+    getAssetById.mockResolvedValue({ id: "asset_1", organizationId: "org_1" });
+    enrichAssetWithUrls.mockResolvedValue({ id: "asset_1", previewUrl: null, originalUrl: "/objects/uploads/org_1/logo.png" });
+    const available = await request(buildApp()).get("/api/company-settings");
+    expect(available.body.invoiceLogoPreviewUrl).toBeNull();
+    expect(available.body.invoiceLogoOriginalUrl).toBe("/objects/uploads/org_1/logo.png");
+    expect(available.body.invoiceLogoDisplayUrl).toBe("/objects/uploads/org_1/logo.png");
+
+    getAssetById.mockResolvedValue(null);
+    const unavailable = await request(buildApp({ orgId: "org_2" })).get("/api/company-settings");
+    expect(getAssetById).toHaveBeenCalledWith("org_2", "asset_1");
+    expect(unavailable.body.invoiceLogoDisplayUrl).toBeNull();
+    expect(unavailable.body.invoiceLogoOriginalUrl).toBeNull();
   });
 
   test("POST creates org-scoped company invoice branding settings and GET loads the same shape", async () => {
@@ -252,6 +270,22 @@ describe("company settings routes", () => {
     expect(finalizeUpload).not.toHaveBeenCalled();
   });
 
+  test("rejects corrupt or falsely labeled images without writing an asset", async () => {
+    const jpeg = await sharp({ create: { width: 12, height: 8, channels: 3, background: "white" } }).jpeg().toBuffer();
+    for (const [mimeType, bytes] of [["image/png", Buffer.from("not an image")], ["image/png", jpeg]] as const) {
+      const response = await request(buildApp()).post("/api/company-settings/invoice-logo").send({ fileName: "logo.png", mimeType, dataBase64: bytes.toString("base64") });
+      expect(response.status).toBe(400);
+      expect(response.body.success).toBe(false);
+    }
+    expect(finalizeUpload).not.toHaveBeenCalled();
+  });
+
+  test("logo upload keeps owner/admin authorization", async () => {
+    const response = await request(buildApp({ orgRole: "manager" })).post("/api/company-settings/invoice-logo").send({ fileName: "logo.png", mimeType: "image/png", dataBase64: "x" });
+    expect(response.status).toBe(403);
+    expect(finalizeUpload).not.toHaveBeenCalled();
+  });
+
   test("rejects embedded data URLs in invoiceLogoUrl with a friendly message", async () => {
     const response = await request(buildApp())
       .post("/api/company-settings")
@@ -282,12 +316,14 @@ describe("company settings routes", () => {
       objectPath: "uploads/org_1/invoice-logo/logo.png",
     });
 
+    const png = await sharp({ create: { width: 308, height: 300, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } } }).png().toBuffer();
+    const logo178Kb = Buffer.concat([png, Buffer.alloc(178 * 1024 - png.length)]);
     const upload = await request(buildApp())
       .post("/api/company-settings/invoice-logo")
       .send({
         fileName: "logo.png",
         mimeType: "image/png",
-        dataBase64: Buffer.from("logo").toString("base64"),
+        dataBase64: logo178Kb.toString("base64"),
       });
 
     expect(upload.status).toBe(200);
@@ -299,6 +335,12 @@ describe("company settings routes", () => {
     });
     expect(upload.body.invoiceLogoUrl).not.toContain("data:image");
     expect(upload.body.previewUrl).toBe("/objects/uploads/org_1/invoice-logo/logo.png");
+    expect(finalizeUpload).toHaveBeenCalledWith(expect.objectContaining({
+      organizationId: "org_1",
+      resource: { organizationId: "org_1", resourceType: "organization", resourceId: "org_1" },
+      source: expect.objectContaining({ kind: "buffer", mimeType: "image/png" }),
+    }));
+    expect((finalizeUpload.mock.calls[0][0] as any).source.buffer).toHaveLength(178 * 1024);
 
     const save = await request(buildApp())
       .post("/api/company-settings")
@@ -314,5 +356,14 @@ describe("company settings routes", () => {
       invoiceLogoUrl: "/objects/uploads/org_1/invoice-logo/logo.png",
       logoUrl: "/objects/uploads/org_1/invoice-logo/logo.png",
     }));
+  });
+
+  test("accepts a valid JPEG through canonical storage", async () => {
+    finalizeUpload.mockResolvedValue({ linkedRecord: { id: "jpeg_asset", fileName: "logo.jpg", mimeType: "image/jpeg" } });
+    enrichAssetWithUrls.mockResolvedValue({ id: "jpeg_asset", originalUrl: "/objects/uploads/org_1/logo.jpg", fileName: "logo.jpg", mimeType: "image/jpeg" });
+    const jpeg = await sharp({ create: { width: 308, height: 300, channels: 3, background: "white" } }).jpeg().toBuffer();
+    const response = await request(buildApp()).post("/api/company-settings/invoice-logo").send({ fileName: "logo.jpg", mimeType: "image/jpeg", dataBase64: jpeg.toString("base64") });
+    expect(response.status).toBe(200);
+    expect(finalizeUpload).toHaveBeenCalledWith(expect.objectContaining({ source: expect.objectContaining({ mimeType: "image/jpeg" }) }));
   });
 });

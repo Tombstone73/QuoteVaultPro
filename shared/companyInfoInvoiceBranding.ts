@@ -7,7 +7,7 @@ export const INVOICE_LOGO_ACCEPT_ATTRIBUTE = INVOICE_LOGO_ACCEPTED_MIME_TYPES.jo
 export const INVOICE_LOGO_ACCEPTED_FORMATS_LABEL = "PNG or JPG";
 export const INVOICE_LOGO_MAX_SIZE_LABEL = "2 MB";
 export const INVOICE_LOGO_HELPER_TEXT =
-  `${INVOICE_LOGO_ACCEPTED_FORMATS_LABEL}, max ${INVOICE_LOGO_MAX_SIZE_LABEL}. Large logos should be resized before upload.`;
+  "Recommended: 800–1,200 pixels on the longest side. Maintain original proportions. Transparent PNG preferred. PNG or JPG, maximum 2 MB.";
 export const INVOICE_LOGO_TOO_LARGE_MESSAGE =
   `Logo file is too large. Please upload a ${INVOICE_LOGO_ACCEPTED_FORMATS_LABEL} under ${INVOICE_LOGO_MAX_SIZE_LABEL}.`;
 export const INVOICE_LOGO_UNSUPPORTED_TYPE_MESSAGE = "Logo must be a PNG or JPG file.";

@@ -9,7 +9,7 @@ import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { useToast } from "@/hooks/use-toast";
-import { apiRequest } from "@/lib/queryClient";
+import { apiFetchBlob, apiRequest } from "@/lib/queryClient";
 import { parseCustomerShippingChargeCents } from "@shared/upsCustomerCharge";
 import {
   INVOICE_LOGO_ACCEPT_ATTRIBUTE,
@@ -47,6 +47,7 @@ type CompanySettings = {
   invoiceLogoUrl?: string | null;
   invoiceLogoAssetId?: string | null;
   invoiceLogoPreviewUrl?: string | null;
+  invoiceLogoOriginalUrl?: string | null;
   invoiceLogoDisplayUrl?: string | null;
   invoicePaymentInstructions?: string | null;
   invoiceFooterNote?: string | null;
@@ -76,6 +77,7 @@ const emptySettings: CompanySettings = {
   invoiceLogoUrl: "",
   invoiceLogoAssetId: "",
   invoiceLogoPreviewUrl: "",
+  invoiceLogoOriginalUrl: "",
   invoiceLogoDisplayUrl: "",
   invoicePaymentInstructions: "",
   invoiceFooterNote: "",
@@ -143,30 +145,29 @@ function toSavedLogoUrl(value: unknown): string | null {
   return trimmed;
 }
 
-function toBrowserDisplayLogoUrl(value: unknown): string | null {
+function toAuthorizedLogoReadUrl(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
   if (!trimmed) return null;
-  if (
-    isInvoiceLogoDataUrl(trimmed) ||
-    trimmed.startsWith("blob:") ||
-    trimmed.startsWith("/objects/") ||
-    trimmed.startsWith("http://") ||
-    trimmed.startsWith("https://")
-  ) {
-    return trimmed;
+  if (trimmed.startsWith("/objects/")) return trimmed;
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.pathname.startsWith("/objects/")) return `${parsed.pathname}${parsed.search}`;
+    } catch {
+      return null;
+    }
   }
   return null;
 }
 
-function resolveLogoPreviewUrl(settings: CompanySettings): string {
-  return String(
-    toBrowserDisplayLogoUrl(settings.invoiceLogoPreviewUrl) ||
-    toBrowserDisplayLogoUrl(settings.invoiceLogoDisplayUrl) ||
-    toBrowserDisplayLogoUrl(settings.invoiceLogoUrl) ||
-    "",
-  ).trim();
+function savedLogoCandidates(settings: CompanySettings): string[] {
+  const candidates = [settings.invoiceLogoPreviewUrl, settings.invoiceLogoOriginalUrl, settings.invoiceLogoDisplayUrl];
+  if (!settings.invoiceLogoAssetId) candidates.push(settings.invoiceLogoUrl);
+  return Array.from(new Set(candidates.map(toAuthorizedLogoReadUrl).filter((url): url is string => !!url)));
 }
+
+type LogoStatus = "none" | "uploading" | "uploadFailed" | "uploadedLoading" | "uploadedReady" | "uploadedUnavailable" | "savedLoading" | "savedActive" | "savedUnavailable";
 
 export function CompanyInfoInvoiceBrandingCard() {
   const { toast } = useToast();
@@ -175,19 +176,83 @@ export function CompanyInfoInvoiceBrandingCard() {
   const [draft, setDraft] = useState<CompanySettings>(emptySettings);
   const [handlingFeeAmount, setHandlingFeeAmount] = useState("0.00");
   const [logoPreviewUrl, setLogoPreviewUrl] = useState("");
-  const [logoPreviewLoadFailed, setLogoPreviewLoadFailed] = useState(false);
+  const [logoStatus, setLogoStatus] = useState<LogoStatus>("none");
+  const [logoFileDetails, setLogoFileDetails] = useState("");
+  const selectedObjectUrlRef = useRef<string | null>(null);
+  const savedObjectUrlRef = useRef<string | null>(null);
+  const logoLoadGenerationRef = useRef(0);
+  const selectedImageLoadedRef = useRef(false);
+  const selectedImageFailedRef = useRef(false);
+  const selectedImageSizeRef = useRef(0);
+  const uploadSucceededRef = useRef(false);
 
   const { data: settings, isLoading } = useQuery<CompanySettings>({
     queryKey: ["/api/company-settings"],
   });
 
+  const revokeLogoUrls = () => {
+    if (selectedObjectUrlRef.current) URL.revokeObjectURL(selectedObjectUrlRef.current);
+    if (savedObjectUrlRef.current) URL.revokeObjectURL(savedObjectUrlRef.current);
+    selectedObjectUrlRef.current = null;
+    savedObjectUrlRef.current = null;
+  };
+
+  const loadSavedLogo = (normalized: CompanySettings) => {
+    const generation = ++logoLoadGenerationRef.current;
+    revokeLogoUrls();
+    setLogoPreviewUrl("");
+    setLogoFileDetails("");
+    const hasSavedLogo = !!(normalized.invoiceLogoAssetId || normalized.invoiceLogoUrl);
+    const candidates = savedLogoCandidates(normalized);
+    if (!hasSavedLogo) return setLogoStatus("none");
+    if (!candidates.length) {
+      // Older settings may contain an external image URL without a canonical asset.
+      const legacyUrl = !normalized.invoiceLogoAssetId && /^https?:\/\//i.test(normalized.invoiceLogoUrl ?? "")
+        ? String(normalized.invoiceLogoUrl)
+        : null;
+      if (legacyUrl) {
+        setLogoPreviewUrl(legacyUrl);
+        return setLogoStatus("savedLoading");
+      }
+      return setLogoStatus("savedUnavailable");
+    }
+    setLogoStatus("savedLoading");
+    void (async () => {
+      for (const candidate of candidates) {
+        let objectUrl: string | null = null;
+        try {
+          const blob = await apiFetchBlob(candidate, { method: "GET" });
+          objectUrl = URL.createObjectURL(blob);
+          const image = new Image();
+          image.src = objectUrl;
+          await image.decode();
+          if (generation !== logoLoadGenerationRef.current) {
+            URL.revokeObjectURL(objectUrl);
+            return;
+          }
+          savedObjectUrlRef.current = objectUrl;
+          setLogoPreviewUrl(objectUrl);
+          setLogoStatus("savedActive");
+          return;
+        } catch {
+          if (objectUrl) URL.revokeObjectURL(objectUrl);
+        }
+      }
+      if (generation === logoLoadGenerationRef.current) setLogoStatus("savedUnavailable");
+    })();
+  };
+
   useEffect(() => {
     const normalized = normalizeSettings(settings);
     setDraft(normalized);
     setHandlingFeeAmount(((normalized.upsShippingHandlingFeeCents ?? 0) / 100).toFixed(2));
-    setLogoPreviewUrl(resolveLogoPreviewUrl(normalized));
-    setLogoPreviewLoadFailed(false);
+    loadSavedLogo(normalized);
   }, [settings]);
+
+  useEffect(() => () => {
+    logoLoadGenerationRef.current++;
+    revokeLogoUrls();
+  }, []);
 
   const saveMutation = useMutation({
     mutationFn: async (data: CompanySettings) => {
@@ -220,8 +285,7 @@ export function CompanyInfoInvoiceBrandingCard() {
       const normalized = normalizeSettings(saved);
       setDraft(normalized);
       setHandlingFeeAmount(((normalized.upsShippingHandlingFeeCents ?? 0) / 100).toFixed(2));
-      setLogoPreviewUrl(resolveLogoPreviewUrl(normalized));
-      setLogoPreviewLoadFailed(false);
+      loadSavedLogo(normalized);
       queryClient.invalidateQueries({ queryKey: ["/api/company-settings"] });
       toast({ title: "Company info saved", description: "Invoice branding settings are ready for generated invoices." });
     },
@@ -246,19 +310,22 @@ export function CompanyInfoInvoiceBrandingCard() {
     },
     onSuccess: (uploaded) => {
       const savedLogoUrl = toSavedLogoUrl(uploaded.invoiceLogoUrl ?? uploaded.originalUrl ?? uploaded.fileUrl ?? uploaded.objectPath);
-      const previewUrl = String(uploaded.previewUrl || uploaded.originalUrl || savedLogoUrl || "").trim();
       setDraft((current) => ({
         ...current,
         invoiceLogoUrl: savedLogoUrl ?? "",
         invoiceLogoAssetId: uploaded.invoiceLogoAssetId ?? uploaded.assetId ?? "",
-        invoiceLogoPreviewUrl: previewUrl,
-        invoiceLogoDisplayUrl: previewUrl,
+        invoiceLogoPreviewUrl: uploaded.previewUrl ?? null,
+        invoiceLogoOriginalUrl: uploaded.originalUrl ?? savedLogoUrl,
+        invoiceLogoDisplayUrl: uploaded.previewUrl ?? uploaded.originalUrl ?? savedLogoUrl,
       }));
-      setLogoPreviewUrl(previewUrl);
-      setLogoPreviewLoadFailed(false);
-      toast({ title: "Logo uploaded", description: "Save settings to use this logo on invoices." });
+      uploadSucceededRef.current = true;
+      setLogoStatus(selectedImageFailedRef.current ? "uploadedUnavailable" : selectedImageLoadedRef.current ? "uploadedReady" : "uploadedLoading");
     },
     onError: (error: Error) => {
+      logoLoadGenerationRef.current++;
+      revokeLogoUrls();
+      setLogoPreviewUrl("");
+      setLogoStatus("uploadFailed");
       toast({ title: "Logo upload failed", description: extractUploadErrorMessage(error), variant: "destructive" });
     },
   });
@@ -280,9 +347,13 @@ export function CompanyInfoInvoiceBrandingCard() {
 
   const handlingFeeCents = parseCustomerShippingChargeCents(handlingFeeAmount.trim() || "0");
   const remittanceEnabled = draft.remittanceAddress?.enabled === true;
-  const displayLogoUrl = toBrowserDisplayLogoUrl(logoPreviewUrl) || toBrowserDisplayLogoUrl(draft.invoiceLogoUrl) || "";
-  const hasLogo = !!(displayLogoUrl || draft.invoiceLogoAssetId);
-  const showLogoFallback = hasLogo && (!displayLogoUrl || logoPreviewLoadFailed);
+  const hasLogo = !!(logoPreviewUrl || draft.invoiceLogoAssetId || draft.invoiceLogoUrl);
+  const showLogoFallback = logoStatus === "savedUnavailable" || logoStatus === "uploadedUnavailable" || logoStatus === "uploadFailed";
+  const logoStatusText: Record<LogoStatus, string> = {
+    none: "", uploading: "Uploading logo…", uploadFailed: "Upload failed", uploadedLoading: "Uploaded, loading preview…",
+    uploadedReady: "Uploaded, ready to save", uploadedUnavailable: "Uploaded, but preview unavailable",
+    savedLoading: "Loading saved logo…", savedActive: "Saved and active", savedUnavailable: "Saved, but preview unavailable",
+  };
 
   return (
     <Card>
@@ -345,19 +416,36 @@ export function CompanyInfoInvoiceBrandingCard() {
                 <div className="flex h-32 items-center justify-center rounded-md border bg-muted/30 p-3">
                   {hasLogo ? (
                     showLogoFallback ? (
-                      <span className="text-sm text-muted-foreground">Logo could not be loaded</span>
-                    ) : (
+                      <span className="text-sm text-muted-foreground">{logoStatus === "uploadFailed" ? "Logo upload failed" : "Logo could not be loaded"}</span>
+                    ) : logoPreviewUrl ? (
                       <img
-                        src={displayLogoUrl}
+                        src={logoPreviewUrl}
                         alt="Invoice logo preview"
                         className="max-h-full max-w-full object-contain"
-                        onError={() => setLogoPreviewLoadFailed(true)}
+                        onLoad={(event) => {
+                          if (selectedObjectUrlRef.current === logoPreviewUrl) {
+                            selectedImageLoadedRef.current = true;
+                            const image = event.currentTarget;
+                            setLogoFileDetails(`${image.naturalWidth} × ${image.naturalHeight} px · ${Math.round(selectedImageSizeRef.current / 1024)} KB`);
+                            if (uploadSucceededRef.current) setLogoStatus("uploadedReady");
+                          } else if (/^https?:\/\//i.test(logoPreviewUrl)) {
+                            setLogoStatus("savedActive");
+                          }
+                        }}
+                        onError={() => {
+                          if (selectedObjectUrlRef.current === logoPreviewUrl) selectedImageFailedRef.current = true;
+                          setLogoStatus(selectedObjectUrlRef.current === logoPreviewUrl ? "uploadedUnavailable" : "savedUnavailable");
+                        }}
                       />
+                    ) : (
+                      <span className="text-sm text-muted-foreground">Loading logo preview</span>
                     )
                   ) : (
                     <span className="text-sm text-muted-foreground">No logo selected</span>
                   )}
                 </div>
+                {logoStatusText[logoStatus] && <p role="status" className="text-xs text-muted-foreground">{logoStatusText[logoStatus]}</p>}
+                {logoFileDetails && <p className="text-xs text-muted-foreground">{logoFileDetails}</p>}
                 <input
                   ref={fileInputRef}
                   className="hidden"
@@ -370,6 +458,17 @@ export function CompanyInfoInvoiceBrandingCard() {
                       if (validationMessage) {
                         toast({ title: "Logo upload rejected", description: validationMessage, variant: "destructive" });
                       } else {
+                        logoLoadGenerationRef.current++;
+                        revokeLogoUrls();
+                        selectedImageLoadedRef.current = false;
+                        selectedImageFailedRef.current = false;
+                        selectedImageSizeRef.current = file.size;
+                        uploadSucceededRef.current = false;
+                        const objectUrl = URL.createObjectURL(file);
+                        selectedObjectUrlRef.current = objectUrl;
+                        setLogoPreviewUrl(objectUrl);
+                        setLogoStatus("uploading");
+                        setLogoFileDetails("");
                         uploadMutation.mutate(file);
                       }
                     }
@@ -385,11 +484,14 @@ export function CompanyInfoInvoiceBrandingCard() {
                   <Button
                     type="button"
                     variant="ghost"
-                    disabled={!hasLogo}
+                    disabled={!hasLogo || uploadMutation.isPending}
                     onClick={() => {
-                      setDraft((current) => ({ ...current, invoiceLogoUrl: "", invoiceLogoAssetId: "", invoiceLogoPreviewUrl: "", invoiceLogoDisplayUrl: "" }));
+                      logoLoadGenerationRef.current++;
+                      revokeLogoUrls();
+                      setDraft((current) => ({ ...current, invoiceLogoUrl: "", invoiceLogoAssetId: "", invoiceLogoPreviewUrl: "", invoiceLogoOriginalUrl: "", invoiceLogoDisplayUrl: "" }));
                       setLogoPreviewUrl("");
-                      setLogoPreviewLoadFailed(false);
+                      setLogoStatus("none");
+                      setLogoFileDetails("");
                     }}
                   >
                     <Trash2 className="mr-2 h-4 w-4" />
@@ -498,7 +600,7 @@ export function CompanyInfoInvoiceBrandingCard() {
                 onClick={() => {
                   if (handlingFeeCents !== null) saveMutation.mutate({ ...draft, upsShippingHandlingFeeCents: handlingFeeCents });
                 }}
-                disabled={saveMutation.isPending || handlingFeeCents === null}
+                disabled={saveMutation.isPending || uploadMutation.isPending || handlingFeeCents === null}
               >
                 {saveMutation.isPending ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Save className="mr-2 h-4 w-4" />}
                 Save Company Info
