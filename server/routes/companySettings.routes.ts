@@ -18,7 +18,8 @@ import sharp from "sharp";
 import { fromZodError } from "zod-validation-error";
 import { storage } from "../storage";
 import { getRequestOrganizationId } from "../tenantContext";
-import { assets } from "@shared/schema";
+import { assets, companySettings } from "@shared/schema";
+import { and, eq, sql } from "drizzle-orm";
 import {
   INVOICE_LOGO_MAX_BYTES,
   INVOICE_LOGO_TOO_LARGE_MESSAGE,
@@ -110,6 +111,20 @@ async function withInvoiceLogoDisplayUrls(rawSettings: unknown, organizationId: 
   };
 }
 
+async function updateLogoReference(tx: any, organizationId: string, assetId: string | null, logoUrl: string | null) {
+  await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${organizationId}), hashtext('company-logo'))`);
+  const [existing] = await tx.select({ id: companySettings.id }).from(companySettings)
+    .where(eq(companySettings.organizationId, organizationId)).limit(1);
+  const values = { invoiceLogoAssetId: assetId, invoiceLogoUrl: logoUrl, logoUrl };
+  if (existing) {
+    const [updated] = await tx.update(companySettings).set(values)
+      .where(and(eq(companySettings.id, existing.id), eq(companySettings.organizationId, organizationId))).returning();
+    return updated;
+  }
+  const [created] = await tx.insert(companySettings).values({ organizationId, companyName: "Company", ...values }).returning();
+  return created;
+}
+
 export function registerCompanySettingsRoutes(
   app: Express,
   middleware: {
@@ -138,7 +153,7 @@ export function registerCompanySettingsRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
       const settingsData = companyInfoInvoiceBrandingSchema.parse(req.body);
-      const settingsPayload = toCompanySettingsDbPayload(settingsData);
+      const { logoUrl: _legacyLogo, invoiceLogoUrl: _logoUrl, invoiceLogoAssetId: _logoAsset, ...settingsPayload } = toCompanySettingsDbPayload(settingsData);
       const existing = await storage.getCompanySettings(organizationId);
       const settings = existing
         ? await storage.updateCompanySettings(organizationId, existing.id, settingsPayload)
@@ -163,7 +178,7 @@ export function registerCompanySettingsRoutes(
         ...normalizeCompanySettingsDto(existing ?? null),
         ...settingsData,
       });
-      const updateData = toCompanySettingsDbPayload({
+      const { logoUrl: _legacyLogo, invoiceLogoUrl: _logoUrl, invoiceLogoAssetId: _logoAsset, ...updateData } = toCompanySettingsDbPayload({
         ...merged,
         upsShippingHandlingFeeCents: settingsData.upsShippingHandlingFeeCents,
       });
@@ -186,6 +201,7 @@ export function registerCompanySettingsRoutes(
       if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
 
       const upload = await decodeLogoUpload(req.body);
+      let persistedSettings: unknown = null;
       const finalized = await storageApplicationService.finalizeUpload({
         organizationId,
         createdByUserId: getUserId(req.user),
@@ -214,11 +230,22 @@ export function registerCompanySettingsRoutes(
           }).returning();
 
           if (!created) throw new Error("Failed to create invoice logo asset");
+          const logoUrl = stored.storedObject.objectKey
+            ? `/objects/${stored.storedObject.objectKey}`
+            : stored.storedObject.localPathRef;
+          if (!logoUrl) {
+            throw new Error("Failed to save company logo reference");
+          }
+          persistedSettings = await updateLogoReference(tx, organizationId, created.id, logoUrl);
+          if (!persistedSettings) throw new Error("Failed to save company logo reference");
           return created;
         },
       });
 
-      const asset = await enrichAssetWithUrls(finalized.linkedRecord as any);
+      // URL enrichment is display-only. The asset and settings reference have
+      // already committed, so a missing derivative must not report a failed save.
+      const asset = await enrichAssetWithUrls(finalized.linkedRecord as any)
+        .catch(() => finalized.linkedRecord as any);
       const savedLogoUrl = asset.originalUrl ?? asset.fileUrl ?? asset.objectPath ?? null;
 
       res.json({
@@ -232,6 +259,7 @@ export function registerCompanySettingsRoutes(
         previewUrl: asset.previewUrl ?? asset.originalUrl ?? asset.fileUrl ?? null,
         fileName: asset.fileName,
         mimeType: asset.mimeType,
+        settings: await withInvoiceLogoDisplayUrls(persistedSettings ?? await storage.getCompanySettings(organizationId), organizationId),
       });
     } catch (error) {
       if (error instanceof z.ZodError) {
@@ -243,6 +271,19 @@ export function registerCompanySettingsRoutes(
         console.error("Error uploading invoice logo:", error);
       }
       res.status(status).json({ success: false, message });
+    }
+  });
+
+  app.delete("/api/company-settings/invoice-logo", isAuthenticated, tenantContext, requireOrgOwnerAdmin, async (req: any, res) => {
+    try {
+      const organizationId = getRequestOrganizationId(req);
+      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
+      const { db } = await import("../db");
+      const settings = await db.transaction(tx => updateLogoReference(tx, organizationId, null, null));
+      res.json(await withInvoiceLogoDisplayUrls(settings, organizationId));
+    } catch (error) {
+      console.error("Error removing company logo:", error);
+      res.status(500).json({ message: "Could not remove company logo" });
     }
   });
 }

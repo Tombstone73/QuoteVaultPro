@@ -71,6 +71,7 @@ import { StationStepEditor } from "@/components/production/StationStepEditor";
 import { JobStatusSettings } from "@/components/job-status-settings";
 import { InvoiceRemindersTab } from "@/components/admin-settings";
 import { CompanyInfoInvoiceBrandingCard } from "@/components/settings/CompanyInfoInvoiceBrandingCard";
+import { useOptionalNavigationGuard } from "@/contexts/navigationGuardRegistration";
 import { SalesTaxSettingsCard } from "@/components/settings/SalesTaxSettingsCard";
 import {
   OrderStatusPillSettings,
@@ -146,6 +147,8 @@ function readSettingsSidebarCollapsed(): boolean {
 function SettingsNav({ activeOrgRole, collapsed, onToggleCollapsed }: { activeOrgRole?: string; collapsed: boolean; onToggleCollapsed: () => void }) {
   const location = useLocation();
   const navigate = useNavigate();
+  const navigationGuard = useOptionalNavigationGuard();
+  const navigateSettings = (destination: string) => navigationGuard ? navigationGuard.guardedNavigate(destination) : navigate(destination);
   const [query, setQuery] = React.useState("");
   const [activeIndex, setActiveIndex] = React.useState(0);
   const searchInputRef = React.useRef<HTMLInputElement>(null);
@@ -166,7 +169,7 @@ function SettingsNav({ activeOrgRole, collapsed, onToggleCollapsed }: { activeOr
       return;
     }
 
-    navigate(destination);
+    navigateSettings(destination);
   };
 
   const handleSearchKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
@@ -267,6 +270,7 @@ function SettingsNav({ activeOrgRole, collapsed, onToggleCollapsed }: { activeOr
             <NavLink
               key={item.id}
               to={item.route}
+              onClick={(event) => { event.preventDefault(); if (location.pathname !== item.route) navigateSettings(item.route); }}
               className={cn(
                 "flex items-center gap-3 rounded-titan-md px-3 py-2 text-sm font-medium transition-colors w-full",
                 "hover:bg-titan-bg-card-elevated",

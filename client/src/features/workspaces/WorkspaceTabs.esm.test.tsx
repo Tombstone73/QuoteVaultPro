@@ -632,12 +632,12 @@ test("tab placeholders never display route IDs and loaded titles use business nu
   expect(workspaceNumberTitle("Order", undefined, false)).toBe("Order unavailable");
 });
 
-test('Save and Continue waits for success, retains failed saves, and protects edits made while saving',async()=>{
+test('Save and Leave waits for success, retains failed saves, and protects edits made while saving',async()=>{
   let finish:((value?:void)=>void)|undefined,reject:((error:Error)=>void)|undefined;
   saveOperation=()=>new Promise<void>((resolve,fail)=>{finish=resolve;reject=fail;});act(()=>root.render(<App/>));
   const editor=activePanel();change(editor.querySelector('input')!,'First edit');close(0);
-  expect(document.body.textContent).toContain('Save and Continue');
-  const action=()=>Array.from(document.body.querySelectorAll('button')).find(button=>button.textContent==='Save and Continue')!;
+  expect(document.body.textContent).toContain('Save and Leave');
+  const action=()=>Array.from(document.body.querySelectorAll('button')).find(button=>button.textContent==='Save and Leave')!;
   await act(async()=>{action().click();});expect(tabs()).toHaveLength(1);
   await act(async()=>{reject!(new Error('Save rejected; edits retained'));});expect(document.body.textContent).toContain('Save rejected');expect(editor.querySelector('input')!.value).toBe('First edit');
   await act(async()=>{action().click();});change(editor.querySelector('input')!,'Newer edit');

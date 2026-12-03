@@ -2,6 +2,7 @@ import { jest, beforeAll, beforeEach, describe, expect, test } from "@jest/globa
 import express from "express";
 import request from "supertest";
 import sharp from "sharp";
+import { assets } from "@shared/schema";
 import {
   INVOICE_LOGO_DATA_URL_MESSAGE,
   INVOICE_LOGO_MAX_BYTES,
@@ -16,6 +17,9 @@ const updateCompanySettings = jest.fn<(...args: any[]) => Promise<any>>();
 const finalizeUpload = jest.fn<(...args: any[]) => Promise<any>>();
 const enrichAssetWithUrls = jest.fn<(...args: any[]) => Promise<any>>();
 const getAssetById = jest.fn<(...args: any[]) => Promise<any>>();
+const transaction = jest.fn<(...args: any[]) => Promise<any>>();
+
+jest.unstable_mockModule("../db", () => ({ db: { transaction } }));
 
 jest.unstable_mockModule("../storage", () => ({
   storage: {
@@ -46,6 +50,24 @@ jest.unstable_mockModule("../services/assets/AssetRepository", () => ({
 }));
 
 let registerCompanySettingsRoutes: any;
+
+function mockLogoTransaction() {
+  const tx = {
+    execute: jest.fn(async () => {}),
+    select: jest.fn(() => ({ from: () => ({ where: () => ({ limit: async () => storedSettings ? [{ id: storedSettings.id }] : [] }) }) })),
+    update: jest.fn(() => ({ set: (values: any) => ({ where: () => ({ returning: async () => {
+      storedSettings = { ...storedSettings, ...values };
+      return [storedSettings];
+    } }) }) })),
+    insert: jest.fn((table: any) => ({ values: (values: any) => ({ returning: async () => {
+      if (table === assets) return [{ id: "asset_1", ...values }];
+      storedSettings = { id: "settings_1", ...values };
+      return [storedSettings];
+    } }) })),
+  };
+  transaction.mockImplementation(async (callback: any) => callback(tx));
+  return tx;
+}
 
 beforeAll(async () => {
   const routeModule = await import("../routes/companySettings.routes");
@@ -98,6 +120,7 @@ describe("company settings routes", () => {
     });
     getAssetById.mockResolvedValue(null);
     enrichAssetWithUrls.mockImplementation(async (asset: any) => asset);
+    transaction.mockReset();
   });
 
   test("GET returns a safe normalized empty shape when no settings row exists", async () => {
@@ -299,14 +322,13 @@ describe("company settings routes", () => {
     expect(createCompanySettings).not.toHaveBeenCalled();
   });
 
-  test("saves company settings after logo upload using stable asset and storage references", async () => {
-    finalizeUpload.mockResolvedValue({
-      linkedRecord: {
-        id: "asset_1",
-        fileName: "logo.png",
-        mimeType: "image/png",
-      },
-    });
+  test("logo upload atomically saves its org-scoped reference without other dirty fields", async () => {
+    storedSettings = { id: "settings_1", organizationId: "org_1", companyName: "Original name", companyDisplayName: "Original name" };
+    const tx = mockLogoTransaction();
+    finalizeUpload.mockImplementation(async (options: any) => ({ linkedRecord: await options.persistLink(tx, {
+      fileRecord: { id: "file_1" },
+      storedObject: { objectKey: "uploads/org_1/invoice-logo/logo.png", originalFilename: "logo.png", mimeType: "image/png", sizeBytes: 178 * 1024, checksum: "hash" },
+    }) }));
     enrichAssetWithUrls.mockResolvedValue({
       id: "asset_1",
       fileName: "logo.png",
@@ -335,6 +357,9 @@ describe("company settings routes", () => {
     });
     expect(upload.body.invoiceLogoUrl).not.toContain("data:image");
     expect(upload.body.previewUrl).toBe("/objects/uploads/org_1/invoice-logo/logo.png");
+    expect(upload.body.settings).toMatchObject({ invoiceLogoAssetId: "asset_1", companyDisplayName: "Original name" });
+    expect(storedSettings).toMatchObject({ invoiceLogoAssetId: "asset_1", companyDisplayName: "Original name" });
+    expect(tx.execute).toHaveBeenCalledTimes(1);
     expect(finalizeUpload).toHaveBeenCalledWith(expect.objectContaining({
       organizationId: "org_1",
       resource: { organizationId: "org_1", resourceType: "organization", resourceId: "org_1" },
@@ -346,16 +371,50 @@ describe("company settings routes", () => {
       .post("/api/company-settings")
       .send({
         companyDisplayName: "Acme Print",
-        invoiceLogoAssetId: upload.body.invoiceLogoAssetId,
-        invoiceLogoUrl: upload.body.invoiceLogoUrl,
+        invoiceLogoAssetId: "asset_stale",
+        invoiceLogoUrl: "/objects/stale.png",
       });
 
     expect(save.status).toBe(200);
-    expect(createCompanySettings).toHaveBeenCalledWith("org_1", expect.objectContaining({
-      invoiceLogoAssetId: "asset_1",
-      invoiceLogoUrl: "/objects/uploads/org_1/invoice-logo/logo.png",
-      logoUrl: "/objects/uploads/org_1/invoice-logo/logo.png",
-    }));
+    const manualPayload = updateCompanySettings.mock.calls.at(-1)?.[2];
+    expect(manualPayload).not.toHaveProperty("invoiceLogoAssetId");
+    expect(manualPayload).not.toHaveProperty("invoiceLogoUrl");
+    expect(storedSettings).toMatchObject({ invoiceLogoAssetId: "asset_1", invoiceLogoUrl: "/objects/uploads/org_1/invoice-logo/logo.png", companyDisplayName: "Acme Print" });
+  });
+
+  test("logo removal clears only the active reference and keeps owner/admin authorization", async () => {
+    storedSettings = { id: "settings_1", organizationId: "org_1", companyDisplayName: "Unchanged", invoiceLogoAssetId: "asset_old", invoiceLogoUrl: "/objects/old.png", logoUrl: "/objects/old.png" };
+    const tx = mockLogoTransaction();
+    const denied = await request(buildApp({ orgRole: "manager" })).delete("/api/company-settings/invoice-logo");
+    expect(denied.status).toBe(403);
+    const removed = await request(buildApp()).delete("/api/company-settings/invoice-logo");
+    expect(removed.status).toBe(200);
+    expect(removed.body).toMatchObject({ companyDisplayName: "Unchanged", invoiceLogoAssetId: null, invoiceLogoUrl: null });
+    expect(tx.update).toHaveBeenCalledTimes(1);
+    expect(tx.insert).not.toHaveBeenCalled();
+  });
+
+  test("failed replacement retains the old reference, while URL enrichment failure does not undo a committed save", async () => {
+    storedSettings = { id: "settings_1", organizationId: "org_1", invoiceLogoAssetId: "asset_old", invoiceLogoUrl: "/objects/old.png" };
+    const png = await sharp({ create: { width: 12, height: 12, channels: 4, background: "transparent" } }).png().toBuffer();
+    const app = buildApp();
+    finalizeUpload.mockRejectedValueOnce(new Error("storage unavailable"));
+    const failed = await request(app).post("/api/company-settings/invoice-logo")
+      .send({ fileName: "logo.png", mimeType: "image/png", dataBase64: png.toString("base64") });
+    expect(failed.status).toBe(400);
+    expect(storedSettings.invoiceLogoAssetId).toBe("asset_old");
+
+    const tx = mockLogoTransaction();
+    finalizeUpload.mockImplementation(async (options: any) => ({ linkedRecord: await options.persistLink(tx, {
+      fileRecord: { id: "file_new" },
+      storedObject: { objectKey: "uploads/org_1/new.png", originalFilename: "logo.png", mimeType: "image/png", sizeBytes: png.length, checksum: "hash" },
+    }) }));
+    enrichAssetWithUrls.mockRejectedValue(new Error("preview service unavailable"));
+    const saved = await request(app).post("/api/company-settings/invoice-logo")
+      .send({ fileName: "logo.png", mimeType: "image/png", dataBase64: png.toString("base64") });
+    expect(saved.status).toBe(200);
+    expect(saved.body.settings.invoiceLogoAssetId).toBe("asset_1");
+    expect(storedSettings.invoiceLogoAssetId).toBe("asset_1");
   });
 
   test("accepts a valid JPEG through canonical storage", async () => {

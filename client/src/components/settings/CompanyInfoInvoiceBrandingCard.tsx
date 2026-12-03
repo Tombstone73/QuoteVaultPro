@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Building2, ImageUp, Loader2, Save, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -10,6 +10,7 @@ import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { useToast } from "@/hooks/use-toast";
 import { apiFetchBlob, apiRequest } from "@/lib/queryClient";
+import { useWorkspaceUnsavedChanges } from "@/contexts/navigationGuardRegistration";
 import { parseCustomerShippingChargeCents } from "@shared/upsCustomerCharge";
 import {
   INVOICE_LOGO_ACCEPT_ATTRIBUTE,
@@ -17,7 +18,6 @@ import {
   INVOICE_LOGO_MAX_BYTES,
   INVOICE_LOGO_TOO_LARGE_MESSAGE,
   INVOICE_LOGO_UNSUPPORTED_TYPE_MESSAGE,
-  isInvoiceLogoDataUrl,
   isInvoiceLogoAcceptedMimeType,
 } from "@shared/companyInfoInvoiceBranding";
 
@@ -138,13 +138,6 @@ function extractUploadErrorMessage(error: Error): string {
   return error.message;
 }
 
-function toSavedLogoUrl(value: unknown): string | null {
-  if (typeof value !== "string") return null;
-  const trimmed = value.trim();
-  if (!trimmed || isInvoiceLogoDataUrl(trimmed)) return null;
-  return trimmed;
-}
-
 function toAuthorizedLogoReadUrl(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
@@ -167,24 +160,35 @@ function savedLogoCandidates(settings: CompanySettings): string[] {
   return Array.from(new Set(candidates.map(toAuthorizedLogoReadUrl).filter((url): url is string => !!url)));
 }
 
-type LogoStatus = "none" | "uploading" | "uploadFailed" | "uploadedLoading" | "uploadedReady" | "uploadedUnavailable" | "savedLoading" | "savedActive" | "savedUnavailable";
+type LogoStatus = "none" | "uploading" | "selectedUnavailable" | "savedLoading" | "savedActive" | "savedUnavailable" | "removing" | "removed";
+
+const nonLogoKeys = ["companyDisplayName", "legalCompanyName", "phone", "email", "website", "taxId", "physicalAddress", "remittanceAddress", "invoicePaymentInstructions", "invoiceFooterNote", "checksPayableTo"] as const;
+function nonLogoFields(value: CompanySettings) {
+  return Object.fromEntries(nonLogoKeys.map(key => [key, key === "physicalAddress" || key === "remittanceAddress"
+    ? Object.fromEntries(Object.entries(normalizeAddress(value[key] as Address)).map(([name, field]) => [name, typeof field === "string" ? field.trim() : field]))
+    : String(value[key] ?? "").trim()]));
+}
 
 export function CompanyInfoInvoiceBrandingCard() {
   const { toast } = useToast();
   const queryClient = useQueryClient();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [draft, setDraft] = useState<CompanySettings>(emptySettings);
+  const [baseline, setBaseline] = useState<CompanySettings>(emptySettings);
+  const initializedRef = useRef(false);
+  const savedLogoRef = useRef<CompanySettings>(emptySettings);
+  const draftRef = useRef(draft); draftRef.current = draft;
   const [handlingFeeAmount, setHandlingFeeAmount] = useState("0.00");
+  const feeRef = useRef(handlingFeeAmount); feeRef.current = handlingFeeAmount;
+  const saveInFlightRef = useRef<Promise<unknown> | null>(null);
   const [logoPreviewUrl, setLogoPreviewUrl] = useState("");
   const [logoStatus, setLogoStatus] = useState<LogoStatus>("none");
+  const [logoSaveError, setLogoSaveError] = useState<string | null>(null);
   const [logoFileDetails, setLogoFileDetails] = useState("");
   const selectedObjectUrlRef = useRef<string | null>(null);
   const savedObjectUrlRef = useRef<string | null>(null);
   const logoLoadGenerationRef = useRef(0);
-  const selectedImageLoadedRef = useRef(false);
-  const selectedImageFailedRef = useRef(false);
   const selectedImageSizeRef = useRef(0);
-  const uploadSucceededRef = useRef(false);
 
   const { data: settings, isLoading } = useQuery<CompanySettings>({
     queryKey: ["/api/company-settings"],
@@ -243,8 +247,12 @@ export function CompanyInfoInvoiceBrandingCard() {
   };
 
   useEffect(() => {
+    if (!settings || initializedRef.current) return;
+    initializedRef.current = true;
     const normalized = normalizeSettings(settings);
     setDraft(normalized);
+    setBaseline(normalized);
+    savedLogoRef.current = normalized;
     setHandlingFeeAmount(((normalized.upsShippingHandlingFeeCents ?? 0) / 100).toFixed(2));
     loadSavedLogo(normalized);
   }, [settings]);
@@ -255,8 +263,7 @@ export function CompanyInfoInvoiceBrandingCard() {
   }, []);
 
   const saveMutation = useMutation({
-    mutationFn: async (data: CompanySettings) => {
-      const savedLogoUrl = toSavedLogoUrl(data.invoiceLogoUrl);
+    mutationFn: async ({ data, feeCents }: { data: CompanySettings; feeCents: number; feeAmount: string }) => {
       const payload = {
         companyDisplayName: data.companyDisplayName,
         legalCompanyName: data.legalCompanyName,
@@ -269,30 +276,51 @@ export function CompanyInfoInvoiceBrandingCard() {
           ...normalizeAddress(data.remittanceAddress),
           enabled: data.remittanceAddress?.enabled === true,
         },
-        invoiceLogoUrl: savedLogoUrl,
-        invoiceLogoAssetId: data.invoiceLogoAssetId || null,
         invoicePaymentInstructions: data.invoicePaymentInstructions,
         invoiceFooterNote: data.invoiceFooterNote,
         checksPayableTo: data.checksPayableTo,
-        upsShippingHandlingFeeCents: data.upsShippingHandlingFeeCents,
+        upsShippingHandlingFeeCents: feeCents,
       };
       const endpoint = data.id ? `/api/company-settings/${data.id}` : "/api/company-settings";
       const method = data.id ? "PATCH" : "POST";
       const response = await apiRequest(method, endpoint, payload);
       return response.json();
     },
-    onSuccess: (saved) => {
+    onSuccess: async (saved, variables) => {
+      await queryClient.cancelQueries({ queryKey: ["/api/company-settings"] });
       const normalized = normalizeSettings(saved);
-      setDraft(normalized);
-      setHandlingFeeAmount(((normalized.upsShippingHandlingFeeCents ?? 0) / 100).toFixed(2));
-      loadSavedLogo(normalized);
-      queryClient.invalidateQueries({ queryKey: ["/api/company-settings"] });
+      setBaseline(normalized);
+      queryClient.setQueryData(["/api/company-settings"], normalized);
+      setDraft(current => {
+        const merged = { ...current, id: normalized.id };
+        for (const key of nonLogoKeys) {
+          if (JSON.stringify(current[key]) === JSON.stringify(variables.data[key])) (merged as any)[key] = normalized[key];
+        }
+        return merged;
+      });
+      setHandlingFeeAmount(current => current === variables.feeAmount
+        ? ((normalized.upsShippingHandlingFeeCents ?? 0) / 100).toFixed(2) : current);
       toast({ title: "Company info saved", description: "Invoice branding settings are ready for generated invoices." });
     },
     onError: (error: Error) => {
       toast({ title: "Could not save company info", description: error.message, variant: "destructive" });
     },
   });
+
+  const saveManual = () => {
+    if (saveInFlightRef.current) return saveInFlightRef.current;
+    const feeCents = parseCustomerShippingChargeCents(feeRef.current.trim() || "0");
+    if (feeCents === null) return Promise.reject(new Error("Enter a nonnegative UPS handling fee with up to two decimal places."));
+    const data = { ...draftRef.current, upsShippingHandlingFeeCents: feeCents };
+    const promise = saveMutation.mutateAsync({ data, feeCents, feeAmount: feeRef.current }).finally(() => { saveInFlightRef.current = null; });
+    saveInFlightRef.current = promise;
+    return promise;
+  };
+  const feeCents = parseCustomerShippingChargeCents(handlingFeeAmount.trim() || "0");
+  const dirty = initializedRef.current && (JSON.stringify(nonLogoFields(draft)) !== JSON.stringify(nonLogoFields(baseline)) || feeCents !== (baseline.upsShippingHandlingFeeCents ?? 0));
+  const saveManualRef = useRef(saveManual); saveManualRef.current = saveManual;
+  const guardSave = useCallback(async () => { await saveManualRef.current(); }, []);
+  useWorkspaceUnsavedChanges(dirty, "Company Info", guardSave);
 
   const uploadMutation = useMutation({
     mutationFn: async (file: File) => {
@@ -308,25 +336,45 @@ export function CompanyInfoInvoiceBrandingCard() {
       });
       return response.json();
     },
-    onSuccess: (uploaded) => {
-      const savedLogoUrl = toSavedLogoUrl(uploaded.invoiceLogoUrl ?? uploaded.originalUrl ?? uploaded.fileUrl ?? uploaded.objectPath);
+    onSuccess: async (uploaded) => {
+      await queryClient.cancelQueries({ queryKey: ["/api/company-settings"] });
+      const normalized = normalizeSettings(uploaded.settings);
+      savedLogoRef.current = normalized;
+      queryClient.setQueryData(["/api/company-settings"], normalized);
+      setLogoSaveError(null);
       setDraft((current) => ({
         ...current,
-        invoiceLogoUrl: savedLogoUrl ?? "",
-        invoiceLogoAssetId: uploaded.invoiceLogoAssetId ?? uploaded.assetId ?? "",
-        invoiceLogoPreviewUrl: uploaded.previewUrl ?? null,
-        invoiceLogoOriginalUrl: uploaded.originalUrl ?? savedLogoUrl,
-        invoiceLogoDisplayUrl: uploaded.previewUrl ?? uploaded.originalUrl ?? savedLogoUrl,
+        invoiceLogoUrl: normalized.invoiceLogoUrl,
+        invoiceLogoAssetId: normalized.invoiceLogoAssetId,
+        invoiceLogoPreviewUrl: normalized.invoiceLogoPreviewUrl,
+        invoiceLogoOriginalUrl: normalized.invoiceLogoOriginalUrl,
+        invoiceLogoDisplayUrl: normalized.invoiceLogoDisplayUrl,
       }));
-      uploadSucceededRef.current = true;
-      setLogoStatus(selectedImageFailedRef.current ? "uploadedUnavailable" : selectedImageLoadedRef.current ? "uploadedReady" : "uploadedLoading");
+      loadSavedLogo(normalized);
     },
     onError: (error: Error) => {
       logoLoadGenerationRef.current++;
       revokeLogoUrls();
-      setLogoPreviewUrl("");
-      setLogoStatus("uploadFailed");
-      toast({ title: "Logo upload failed", description: extractUploadErrorMessage(error), variant: "destructive" });
+      loadSavedLogo(savedLogoRef.current);
+      setLogoSaveError(extractUploadErrorMessage(error));
+    },
+  });
+
+  const removeMutation = useMutation({
+    mutationFn: async () => (await apiRequest("DELETE", "/api/company-settings/invoice-logo")).json(),
+    onSuccess: async (saved) => {
+      await queryClient.cancelQueries({ queryKey: ["/api/company-settings"] });
+      const normalized = normalizeSettings(saved);
+      savedLogoRef.current = normalized;
+      queryClient.setQueryData(["/api/company-settings"], normalized);
+      setLogoSaveError(null);
+      setDraft(current => ({ ...current, invoiceLogoUrl: null, invoiceLogoAssetId: null, invoiceLogoPreviewUrl: null, invoiceLogoOriginalUrl: null, invoiceLogoDisplayUrl: null }));
+      loadSavedLogo(normalized);
+      setLogoStatus("removed");
+    },
+    onError: (error: Error) => {
+      loadSavedLogo(savedLogoRef.current);
+      setLogoSaveError(extractUploadErrorMessage(error));
     },
   });
 
@@ -348,11 +396,10 @@ export function CompanyInfoInvoiceBrandingCard() {
   const handlingFeeCents = parseCustomerShippingChargeCents(handlingFeeAmount.trim() || "0");
   const remittanceEnabled = draft.remittanceAddress?.enabled === true;
   const hasLogo = !!(logoPreviewUrl || draft.invoiceLogoAssetId || draft.invoiceLogoUrl);
-  const showLogoFallback = logoStatus === "savedUnavailable" || logoStatus === "uploadedUnavailable" || logoStatus === "uploadFailed";
+  const showLogoFallback = logoStatus === "savedUnavailable" || logoStatus === "selectedUnavailable";
   const logoStatusText: Record<LogoStatus, string> = {
-    none: "", uploading: "Uploading logo…", uploadFailed: "Upload failed", uploadedLoading: "Uploaded, loading preview…",
-    uploadedReady: "Uploaded, ready to save", uploadedUnavailable: "Uploaded, but preview unavailable",
-    savedLoading: "Loading saved logo…", savedActive: "Saved and active", savedUnavailable: "Saved, but preview unavailable",
+    none: "", uploading: "Saving logo…", selectedUnavailable: "Selected image preview unavailable while saving…",
+    savedLoading: "Loading saved logo…", savedActive: "Saved and active", savedUnavailable: "Saved, but preview unavailable", removing: "Removing logo…", removed: "Logo removed",
   };
 
   return (
@@ -416,7 +463,7 @@ export function CompanyInfoInvoiceBrandingCard() {
                 <div className="flex h-32 items-center justify-center rounded-md border bg-muted/30 p-3">
                   {hasLogo ? (
                     showLogoFallback ? (
-                      <span className="text-sm text-muted-foreground">{logoStatus === "uploadFailed" ? "Logo upload failed" : "Logo could not be loaded"}</span>
+                      <span className="text-sm text-muted-foreground">Logo could not be loaded</span>
                     ) : logoPreviewUrl ? (
                       <img
                         src={logoPreviewUrl}
@@ -424,17 +471,14 @@ export function CompanyInfoInvoiceBrandingCard() {
                         className="max-h-full max-w-full object-contain"
                         onLoad={(event) => {
                           if (selectedObjectUrlRef.current === logoPreviewUrl) {
-                            selectedImageLoadedRef.current = true;
                             const image = event.currentTarget;
                             setLogoFileDetails(`${image.naturalWidth} × ${image.naturalHeight} px · ${Math.round(selectedImageSizeRef.current / 1024)} KB`);
-                            if (uploadSucceededRef.current) setLogoStatus("uploadedReady");
                           } else if (/^https?:\/\//i.test(logoPreviewUrl)) {
                             setLogoStatus("savedActive");
                           }
                         }}
                         onError={() => {
-                          if (selectedObjectUrlRef.current === logoPreviewUrl) selectedImageFailedRef.current = true;
-                          setLogoStatus(selectedObjectUrlRef.current === logoPreviewUrl ? "uploadedUnavailable" : "savedUnavailable");
+                          setLogoStatus(selectedObjectUrlRef.current === logoPreviewUrl ? "selectedUnavailable" : "savedUnavailable");
                         }}
                       />
                     ) : (
@@ -445,6 +489,7 @@ export function CompanyInfoInvoiceBrandingCard() {
                   )}
                 </div>
                 {logoStatusText[logoStatus] && <p role="status" className="text-xs text-muted-foreground">{logoStatusText[logoStatus]}</p>}
+                {logoSaveError && <p role="alert" className="text-xs text-destructive">Could not save logo. Previous logo retained. {logoSaveError}</p>}
                 {logoFileDetails && <p className="text-xs text-muted-foreground">{logoFileDetails}</p>}
                 <input
                   ref={fileInputRef}
@@ -460,10 +505,8 @@ export function CompanyInfoInvoiceBrandingCard() {
                       } else {
                         logoLoadGenerationRef.current++;
                         revokeLogoUrls();
-                        selectedImageLoadedRef.current = false;
-                        selectedImageFailedRef.current = false;
                         selectedImageSizeRef.current = file.size;
-                        uploadSucceededRef.current = false;
+                        setLogoSaveError(null);
                         const objectUrl = URL.createObjectURL(file);
                         selectedObjectUrlRef.current = objectUrl;
                         setLogoPreviewUrl(objectUrl);
@@ -477,21 +520,17 @@ export function CompanyInfoInvoiceBrandingCard() {
                 />
                 <p className="text-xs text-muted-foreground">{INVOICE_LOGO_HELPER_TEXT}</p>
                 <div className="flex flex-wrap gap-2">
-                  <Button type="button" variant="outline" onClick={() => fileInputRef.current?.click()} disabled={uploadMutation.isPending}>
+                  <Button type="button" variant="outline" onClick={() => fileInputRef.current?.click()} disabled={uploadMutation.isPending || removeMutation.isPending || saveMutation.isPending}>
                     {uploadMutation.isPending ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <ImageUp className="mr-2 h-4 w-4" />}
                     {hasLogo ? "Replace" : "Upload"}
                   </Button>
                   <Button
                     type="button"
                     variant="ghost"
-                    disabled={!hasLogo || uploadMutation.isPending}
+                    disabled={!hasLogo || uploadMutation.isPending || removeMutation.isPending || saveMutation.isPending}
                     onClick={() => {
-                      logoLoadGenerationRef.current++;
-                      revokeLogoUrls();
-                      setDraft((current) => ({ ...current, invoiceLogoUrl: "", invoiceLogoAssetId: "", invoiceLogoPreviewUrl: "", invoiceLogoOriginalUrl: "", invoiceLogoDisplayUrl: "" }));
-                      setLogoPreviewUrl("");
-                      setLogoStatus("none");
-                      setLogoFileDetails("");
+                      setLogoStatus("removing");
+                      removeMutation.mutate();
                     }}
                   >
                     <Trash2 className="mr-2 h-4 w-4" />
@@ -598,9 +637,9 @@ export function CompanyInfoInvoiceBrandingCard() {
               <Button
                 type="button"
                 onClick={() => {
-                  if (handlingFeeCents !== null) saveMutation.mutate({ ...draft, upsShippingHandlingFeeCents: handlingFeeCents });
+                  if (handlingFeeCents !== null) void saveManual().catch(() => {});
                 }}
-                disabled={saveMutation.isPending || uploadMutation.isPending || handlingFeeCents === null}
+                disabled={saveMutation.isPending || uploadMutation.isPending || removeMutation.isPending || handlingFeeCents === null}
               >
                 {saveMutation.isPending ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Save className="mr-2 h-4 w-4" />}
                 Save Company Info
