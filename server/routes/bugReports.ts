@@ -19,12 +19,23 @@ import BusBoy from "busboy";
 import path from "path";
 import { promises as fs } from "fs";
 import { randomUUID } from "crypto";
+import archiver from "archiver";
 import { z } from "zod";
 import { db } from "../db";
 import { bugReports, bugReportNotes, auditLogs, organizations, productPlanningWorkItems, type BugReportScreenshotAttachment } from "@shared/schema";
 import { eq, and, desc, asc, or, sql } from "drizzle-orm";
 import { getRequestOrganizationId } from "../tenantContext";
 import { isSupabaseConfigured } from "../supabaseStorage";
+import { DrizzleAiReviewsRepository, toAiReviewDto } from "../storage/aiReviews.repo";
+import {
+  formatBugReportForChatGPT,
+  imageExtension,
+  packageScreenshotName,
+  reportScreenshotAttachments,
+  safeLocalScreenshotPath,
+  safeScreenshotObjectPath,
+  type ShareableBugReport,
+} from "../lib/bugReportSharing";
 
 // ─── Bug report screenshot storage configuration ─────────────────────────────
 
@@ -626,6 +637,117 @@ export function registerBugReportRoutes(
     } catch (err) {
       console.error("[BugReports] List failed:", err);
       return res.status(500).json({ success: false, message: "Failed to fetch bug reports." });
+    }
+  });
+
+  async function loadReportForSharing(req: Request) {
+    const orgId = getRequestOrganizationId(req);
+    const [report] = await db.select({
+      id: bugReports.id,
+      referenceNumber: bugReports.referenceNumber,
+      type: bugReports.type,
+      title: bugReports.title,
+      description: bugReports.description,
+      severity: bugReports.severity,
+      status: bugReports.status,
+      url: bugReports.url,
+      userAgent: bugReports.userAgent,
+      screenWidth: bugReports.screenWidth,
+      screenHeight: bugReports.screenHeight,
+      createdAt: bugReports.createdAt,
+      createdByEmail: bugReports.createdByEmail,
+      metadata: bugReports.metadata,
+      screenshotUrl: bugReports.screenshotUrl,
+      screenshotUrls: bugReports.screenshotUrls,
+      screenshotAttachments: bugReports.screenshotAttachments,
+    }).from(bugReports).where(and(eq(bugReports.orgId, orgId), eq(bugReports.id, req.params.id))).limit(1);
+    if (!report) return null;
+    const notes = await db.select({
+      note: bugReportNotes.note,
+      createdAt: bugReportNotes.createdAt,
+      createdByEmail: bugReportNotes.createdByEmail,
+    }).from(bugReportNotes).where(and(eq(bugReportNotes.orgId, orgId), eq(bugReportNotes.bugReportId, report.id))).orderBy(asc(bugReportNotes.createdAt));
+    const currentReview = await new DrizzleAiReviewsRepository().getCurrentReviewForBugReport(orgId, report.id);
+    const attachments = reportScreenshotAttachments(report as ShareableBugReport);
+    const text = formatBugReportForChatGPT(report as ShareableBugReport, notes, attachments, currentReview ? toAiReviewDto(currentReview) : null);
+    return { report, attachments, text, orgId };
+  }
+
+  // The text and package share the same org-scoped, admin-only source data.
+  router.get("/:id/share-text", isAuthenticated, tenantContext, requireOrgAdmin, async (req: Request, res: Response) => {
+    try {
+      const shared = await loadReportForSharing(req);
+      if (!shared) return res.status(404).json({ success: false, message: "Bug report not found." });
+      res.set("Cache-Control", "private, no-store");
+      return res.type("text/plain; charset=utf-8").send(shared.text);
+    } catch (err) {
+      console.error("[BugReports] Share text failed:", err);
+      return res.status(500).json({ success: false, message: "Failed to prepare bug report." });
+    }
+  });
+
+  router.get("/:id/report-package", isAuthenticated, tenantContext, requireOrgAdmin, async (req: Request, res: Response) => {
+    try {
+      const shared = await loadReportForSharing(req);
+      if (!shared) return res.status(404).json({ success: false, message: "Bug report not found." });
+
+      // Resolve and validate every image before streaming, so storage errors can be
+      // reported in the package rather than producing a broken partial download.
+      const images: Array<{ name: string; bytes: Buffer }> = [];
+      const unavailable: string[] = [];
+      let totalBytes = 0;
+      for (let index = 0; index < shared.attachments.length; index++) {
+        const attachment = shared.attachments[index];
+        try {
+          let bytes: Buffer;
+          if (attachment.storagePath.startsWith("local:")) {
+            const localPath = safeLocalScreenshotPath(attachment.storagePath);
+            if (!localPath) throw new Error("Invalid local screenshot path");
+            bytes = await fs.readFile(localPath);
+          } else {
+            const objectPath = safeScreenshotObjectPath(
+              attachment.storagePath,
+              shared.orgId,
+              BUG_REPORT_SCREENSHOT_BUCKET,
+              process.env.SUPABASE_URL,
+            );
+            if (!objectPath || !isSupabaseConfigured()) throw new Error("Screenshot storage is unavailable or outside the current organization");
+            const { SupabaseStorageService } = await import("../supabaseStorage");
+            bytes = await new SupabaseStorageService(BUG_REPORT_SCREENSHOT_BUCKET).downloadFile(objectPath);
+          }
+          const extension = imageExtension(bytes);
+          if (!extension || bytes.length > MAX_SCREENSHOT_BYTES || totalBytes + bytes.length > MAX_TOTAL_SCREENSHOT_BYTES) {
+            throw new Error("Unsupported or oversized screenshot");
+          }
+          totalBytes += bytes.length;
+          images.push({ name: packageScreenshotName(index, extension), bytes });
+        } catch (err) {
+          console.warn("[BugReports] Screenshot excluded from report package:", { reportId: req.params.id, index, reason: err instanceof Error ? err.message : "unknown" });
+          unavailable.push(`Screenshot ${index + 1} was unavailable or invalid.`);
+        }
+      }
+
+      const archive = archiver("zip", { zlib: { level: 6 } });
+      archive.on("error", (err) => {
+        console.error("[BugReports] Report package archive failed:", err);
+        res.destroy(err);
+      });
+      res.set("Cache-Control", "private, no-store");
+      res.set("X-Report-Screenshots-Included", String(images.length));
+      res.set("X-Report-Screenshots-Unavailable", String(unavailable.length));
+      const safeReference = shared.report.referenceNumber.replace(/[^a-zA-Z0-9_-]/g, "-");
+      res.attachment(`titanos-bug-report-${safeReference}.zip`);
+      archive.pipe(res);
+      archive.append(shared.text, { name: "report.txt" });
+      for (const image of images) archive.append(image.bytes, { name: image.name });
+      if (unavailable.length) {
+        archive.append(`The following stored screenshots could not be included:\n${unavailable.join("\n")}\n`, { name: "unavailable-screenshots.txt" });
+      }
+      await archive.finalize();
+    } catch (err) {
+      console.error("[BugReports] Report package failed:", err);
+      if (!res.headersSent) return res.status(500).json({ success: false, message: "Failed to prepare report package." });
+      res.destroy(err instanceof Error ? err : new Error("Report package failed"));
     }
   });
 
