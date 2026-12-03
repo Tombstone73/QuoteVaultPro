@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { format } from "date-fns";
-import { Brain, Bug, ClipboardList, Download, ExternalLink, FileText, RefreshCw, Send } from "lucide-react";
+import { Brain, Bug, ClipboardList, Copy, Download, ExternalLink, FileText, RefreshCw, Send } from "lucide-react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -696,9 +696,52 @@ export default function BugReportsPage() {
   const [selectedBriefId, setSelectedBriefId] = useState<string | null>(null);
   const [noteText, setNoteText]             = useState("");
   const [planningSummary, setPlanningSummary] = useState<ProductPlanningSummary | null>(null);
+  const [sharePending, setSharePending] = useState<"copy" | "download" | null>(null);
   const noteRef = useRef<HTMLTextAreaElement>(null);
 
   const isAdminOrOwner = user?.role === "admin" || user?.role === "owner";
+
+  async function copyReportForChatGPT(id: string) {
+    setSharePending("copy");
+    try {
+      const response = await fetch(`/api/bug-reports/${encodeURIComponent(id)}/share-text`, { credentials: "include" });
+      if (!response.ok) throw new Error((await response.json().catch(() => ({})) as { message?: string }).message ?? "Failed to prepare report");
+      await navigator.clipboard.writeText(await response.text());
+      toast({ title: "Report copied", description: "Paste it into ChatGPT to share it. Screenshots are available in the report package." });
+    } catch (err) {
+      toast({ title: "Copy failed", description: err instanceof Error ? err.message : "Clipboard access failed", variant: "destructive" });
+    } finally {
+      setSharePending(null);
+    }
+  }
+
+  async function downloadReportPackage(id: string) {
+    setSharePending("download");
+    try {
+      const response = await fetch(`/api/bug-reports/${encodeURIComponent(id)}/report-package`, { credentials: "include" });
+      if (!response.ok) throw new Error((await response.json().catch(() => ({})) as { message?: string }).message ?? "Failed to prepare report package");
+      const blob = await response.blob();
+      const filename = safeDownloadFilename(parseFilenameFromContentDisposition(response.headers.get("content-disposition")) ?? "titanos-bug-report.zip");
+      const objectUrl = URL.createObjectURL(blob);
+      try {
+        const anchor = document.createElement("a");
+        anchor.href = objectUrl;
+        anchor.download = filename;
+        anchor.style.display = "none";
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+      } finally {
+        URL.revokeObjectURL(objectUrl);
+      }
+      const unavailable = Number(response.headers.get("X-Report-Screenshots-Unavailable") ?? 0);
+      toast({ title: "Report package downloaded", description: unavailable ? `${unavailable} screenshot(s) could not be included. See unavailable-screenshots.txt in the package.` : "Review original screenshots for sensitive content before sharing." });
+    } catch (err) {
+      toast({ title: "Download failed", description: err instanceof Error ? err.message : "Failed to download package", variant: "destructive" });
+    } finally {
+      setSharePending(null);
+    }
+  }
 
   const { data: reports, isLoading, refetch, isRefetching } = useQuery<BugReportListItem[]>({
     queryKey: ["/api/bug-reports", statusFilter, severityFilter, typeFilter, searchFilter],
@@ -1214,6 +1257,17 @@ export default function BugReportsPage() {
               </SheetHeader>
 
               <div className="space-y-5 pt-6">
+                <div className="space-y-2 rounded-md border border-border p-3">
+                  <div className="flex flex-wrap gap-2">
+                    <Button variant="outline" size="sm" className="gap-2" disabled={sharePending !== null} onClick={() => copyReportForChatGPT(detail.id)}>
+                      <Copy className="h-4 w-4" />{sharePending === "copy" ? "Copying..." : "Copy for ChatGPT"}
+                    </Button>
+                    <Button variant="outline" size="sm" className="gap-2" disabled={sharePending !== null} onClick={() => downloadReportPackage(detail.id)}>
+                      <Download className="h-4 w-4" />{sharePending === "download" ? "Preparing..." : "Download Report Package"}
+                    </Button>
+                  </div>
+                  <p className="text-xs text-muted-foreground">Copying puts report text on your clipboard; paste it into a ChatGPT conversation yourself. The package includes available original screenshots, which should be reviewed before sharing.</p>
+                </div>
                 {/* Meta */}
                 <DetailSection label="Reference">
                   <p className="font-mono text-sm font-semibold">{detail.referenceNumber}</p>
