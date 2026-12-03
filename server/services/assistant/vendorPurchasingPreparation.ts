@@ -165,6 +165,7 @@ export function correctPurchasingReview(e: Evidence, prior: Selections, patch: C
 }
 type Material = Pick<RollGeometryInput,'edgeWasteInPerSide'|'leadWasteFt'|'tailWasteFt'> & {id:string;name:string;vendorSku:string|null;purchaseUnit:string|null;sku:string|null;conversion?:string|null;minimum?:string|null;preferredVendorId?:string|null;type?:string|null;materialForm?:string|null;inventoryUnit?:string|null;width?:string|null;rollLengthFt?:string|null;skuMatch?:"internal"|"vendor"|"internal_and_vendor"|"other_vendor_candidate"};
 export type Catalog = {
+  currency(organizationId:string):Promise<string|null>;
   vendors(organizationId: string, name: string): Promise<{id:string; name:string}[]>;
   materials(organizationId:string,vendorId:string,sku:string|null,description:string|null,choice:string|null):Promise<Material[]>;
   orders(organizationId:string,vendorId:string,poNumber:string):Promise<{id:string;poNumber:string;version:number}[]>;
@@ -261,7 +262,42 @@ export function purchasingMaterialCandidate(line:Evidence["lines"][number], m:Ma
   return {materialId:m.id,label:label.slice(0,1000),dimensionConflict:purchaseUnitProblem(line,m)===rollConflict};
 }
 
-export async function resolvePurchasingReview(org: string,e: Evidence,s: Selections,catalog: Catalog,sourceAttachmentId?:string) {
+export function printedForeignCurrency(value:string|null) {
+  const code=value?.trim();
+  return code && !/^(?:USD|US\$|\$)$/i.test(code) ? code : null;
+}
+// The transcription can omit an explicit currency next to an amount. Do not
+// default those amounts based on the tenant merely because its header is null.
+const currencyCodes=new Set((Intl as typeof Intl & {supportedValuesOf(key:'currency'):string[]}).supportedValuesOf('currency'));
+export function currencyInOriginalText(text:string):string|null {
+  const symbol=text.match(/\b(?:CA|AU|NZ|HK|SG|MX|NT|C|A)\$|[€£¥₹₩₽₫₺₱฿₪]/i);
+  if (symbol) return symbol[0];
+  const candidates=/\b([a-z]{3})\b/ig;
+  const standalone = new Set(text.split(/\r?\n/).map(line=>line.trim()).filter(line=>/^[A-Z]{3}$/.test(line)));
+  let usd = /\bUS\$\s*\d/i.test(text);
+  let match:RegExpExecArray|null;
+  while ((match=candidates.exec(text))!==null) {
+    const code=match[1]!.toUpperCase();
+    if (!currencyCodes.has(code)) continue;
+    // A catalog SKU or ordinary word (e.g. ALL) alone isn't a currency declaration.
+    if (/\b(?:currency|amounts? in|prices? in)\s*[:=]?\s*$/i.test(text.slice(Math.max(0,match.index!-28),match.index)) ||
+        /^\s*[$\d]/.test(text.slice(match.index+3,match.index+20)) || /\d\s*$/.test(text.slice(Math.max(0,match.index-20),match.index)) || standalone.has(code)) {
+      if(code!=='USD') return code;
+      usd=true;
+    }
+  }
+  return usd ? 'USD' : null;
+}
+function draftCurrency(tenant:string|null, printed:string|null, reviewed:string|null, nonUsd:boolean) {
+  const tenantLabel=tenant===null ? 'USD (system default; no tenant currency configured)' : `${tenant} (tenant setting)`;
+  const explicit=printedForeignCurrency(printed) ?? printedForeignCurrency(reviewed);
+  const blocked=nonUsd || !!explicit || (tenant!==null && tenant!=='USD');
+  const basis=blocked ? 'Not applied' : /^(?:USD|US\$)$/i.test(printed?.trim() ?? '') ? 'USD (printed on document)' : /^(?:USD|US\$)$/i.test(reviewed?.trim() ?? '') ? 'USD (staff confirmation)' : tenant===null ? 'USD (system default)' : 'USD (organization default)';
+  const label=`${basis.replace(/^USD \((organization|system) default\)$/,'USD from $1 default')}. Document: ${printed ?? 'not printed'}; organization: ${tenantLabel}.${nonUsd ? ' Staff reported non-USD.' : ''}`;
+  const blocker=blocked ? `${label} Native draft POs support USD only. No amounts were converted. Review the original against an existing PO instead.` : null;
+  return {tenant,printed,basis,label,blocker};
+}
+export async function resolvePurchasingReview(org: string,e: Evidence,s: Selections,catalog: Catalog,sourceAttachmentId?:string,printed=e.currency,nonUsd=false) {
   const blockers: string[] = [], matches: string[] = [];
   const missingMaterialLines: number[] = [];
   const materialChoices:PurchasingMaterialSelection["lines"] = [];
@@ -279,6 +315,7 @@ export async function resolvePurchasingReview(org: string,e: Evidence,s: Selecti
   const numeric = (s: string | null) => s?.trim().replace(/^\$\s*/, "").replace(/^(\d{1,3}(?:,\d{3})+)(\.\d+)?$/, (_,whole,frac) => whole.replace(/,/g,"")+(frac ?? ""));
   const poNumber = s.unconfirmedPoNumber ? null : e.poNumber;
   const destination = s.target ?? (poNumber ? "existing" : "draft");
+  const currency=destination==='draft' ? draftCurrency(await catalog.currency(org),printed,e.currency,nonUsd) : null;
   const targetPending = !s.target && (!!s.targetPending || (!poNumber && (needsReference || s.unconfirmedPoNumber === true)));
   if (targetPending) blockers.push("Does this document belong to an existing PO or should a new draft PO be prepared?");
   let candidateNumbers: string[] = [];
@@ -336,7 +373,7 @@ export async function resolvePurchasingReview(org: string,e: Evidence,s: Selecti
     if(e.otherCharges.some(c=>/\b(?:discounts?|coupons?|credits?|rebates?)\b/i.test(c.description))) blockers.push("Source discounts or credits cannot be mapped to a native draft without changing their meaning. Use an existing PO association or review these values natively.");
     const date = purchaseDate.safeParse(e.documentDate === null ? s.defaultIssueDate : e.documentDate);
     if (!date.success) blockers.push("Supply the PO issue date as YYYY-MM-DD.");
-    if (!/^(?:USD|US\$)$/i.test(e.currency ?? "")) blockers.push("Confirm USD purchasing currency; foreign amounts cannot be converted implicitly.");
+    if (currency?.blocker) blockers.push(currency.blocker);
     const tax = purchaseChargeAmount.safeParse(numeric(e.tax)), freight = purchaseChargeAmount.safeParse(numeric(e.freight));
     if (!tax.success || !freight.success) blockers.push(`Confirm ${[!tax.success && "tax", !freight.success && "freight"].filter(Boolean).join(" and ")}, including explicit zero when none. Missing is not zero.`);
     const charges: NonNullable<InsertPurchaseOrder["otherCharges"]> = [];
@@ -379,5 +416,5 @@ export async function resolvePurchasingReview(org: string,e: Evidence,s: Selecti
       target = {kind:"draft",data:{vendorId:vendor.id,issueDate:date.data,lineItems:lines,taxTotal:tax.data,shippingTotal:freight.data,otherCharges:charges}};
     }
   }
-  return {kind, vendor, matches, missingMaterialLines, materialChoices, unitQuestions, dismissedMaterials:s.dismissedMaterials ?? {}, reviewedMaterials, candidateNumbers, targetPending, blockers: Array.from(new Set(blockers)), target:blockers.length ? null : target};
+  return {kind, vendor, currency, matches, missingMaterialLines, materialChoices, unitQuestions, dismissedMaterials:s.dismissedMaterials ?? {}, reviewedMaterials, candidateNumbers, targetPending, blockers: Array.from(new Set(blockers)), target:blockers.length ? null : target};
 }

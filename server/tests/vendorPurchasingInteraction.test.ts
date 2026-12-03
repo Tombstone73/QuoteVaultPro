@@ -8,7 +8,7 @@ const permissions=['assistant.internal_staff','assistant.purchasing.attach_vendo
 const original={attachmentId:sourceAttachmentId,fileRecordId:'file',sha256:'a'.repeat(64),mimeType:'image/png',fileName:'test.png'};
 const evidence:Evidence={documentTitle:'Shopping cart',vendorName:'Paper',documentDate:null,invoiceRef:null,poNumber:null,currency:'USD',subtotal:'10',freight:'0',tax:'0',otherCharges:[],total:'10',lines:[{vendorSku:'DUP',description:'Paper',unit:'case',quantity:'1',unitCost:'10',lineTotal:'10',excerpt:'1 case Paper DUP 10'}]};
 const rows=['a','b','extra'].map(id=>({id,name:`Paper ${id}`,sku:id,vendorSku:'DUP',preferredVendorId:'vendor',type:'sheet',materialForm:'sheet',purchaseUnit:'case',inventoryUnit:'sheet',conversion:'500'}));
-const catalog:Catalog={vendors:async()=>[{id:'vendor',name:'Paper'}],materials:async(_org,_v,_sku,_desc,choice)=>choice?rows.filter(r=>r.id===choice):rows.slice(0,2),orders:async()=>[]};
+const catalog:Catalog={currency:async org=>org===scope.organizationId?'USD':null,vendors:async()=>[{id:'vendor',name:'Paper'}],materials:async(_org,_v,_sku,_desc,choice)=>choice?rows.filter(r=>r.id===choice):rows.slice(0,2),orders:async()=>[]};
 describe('versioned unit decision',()=>{
   function displayed(result:Awaited<ReturnType<typeof runPurchasingReview>>) {
     const card=result.presentation?.cards[0];
@@ -82,35 +82,31 @@ describe('versioned unit decision',()=>{
     const {input,click,state,row}=await setup(source);
     const card=(r:Awaited<ReturnType<typeof click>>)=>r.presentation?.cards[0];
     const first=card(await click({...input,decision:'yes'}));
-    expect(first).toHaveProperty('summary',expect.stringMatching(/Confirmed the purchase unit.*US dollars/));
+    expect(first).toHaveProperty('summary',expect.stringMatching(/Confirmed the purchase unit.*How much tax/));
     const identity={reviewId:'review',sourceAttachmentId,expectedVersion:state().version};
-    expect(purchasingFieldDecisionSchema.parse(first?.kind==='missing_information' && first.details?.fieldDecision)).toMatchObject({...identity,field:'currency'});
+    expect(purchasingFieldDecisionSchema.parse(first?.kind==='missing_information' && first.details?.fieldDecision)).toMatchObject({...identity,field:'tax'});
     const choices=structuredClone(state().selections);
     const yes={...identity,action:'currency' as const,decision:'yes' as const};
-    expect((await click({...identity,action:'tax',amount})).status).toBe('rejected');
-    row.minimum='2'; expect((await click(yes)).status).toBe('rejected'); row.minimum='1';
-    const tax=card(await click(yes));
-    expect(tax).toHaveProperty('summary',expect.stringMatching(/Currency confirmed as USD.*tax/));
-    expect(tax).toHaveProperty('details.fieldDecision.field','tax');
     expect((await click(yes)).status).toBe('rejected');
-    const answer={...identity,expectedVersion:state().version,action:'tax' as const,amount};
+    const answer={...identity,action:'tax' as const,amount};
+    row.minimum='2'; expect((await click(answer)).status).toBe('rejected'); row.minimum='1';
     for(const invalid of ['', '-1','1e1','1.234','100000000','no tax',0]) expect(vendorPurchasingInteractionSchema.safeParse({...answer,amount:invalid}).success).toBe(false);
     expect((await click({...answer,amount:'1.234'})).status).toBe('rejected');
     const next=await click(answer);
     expect(next.pendingQuestion?.question).toMatch(/transcription/);
     expect(card(next)).toHaveProperty('summary',expect.stringContaining(`Tax recorded as ${amount} USD.`));
-    expect(state()).toMatchObject({source,effective:{...source,currency:'USD',tax:amount},selections:choices,original,review:null});
+    expect(state()).toMatchObject({source,effective:{...source,tax:amount},currency:{tenant:'USD',printed:null,basis:'USD (organization default)'},selections:choices,original,review:null});
     expect((await click(answer)).status).toBe('rejected');
   });
-  test('not USD blocks the draft without changing currency or offering tax',async()=>{
-    const source={...document,currency:null,tax:null};
+  test('printed CAD blocks the draft without changing currency or offering tax',async()=>{
+    const source={...document,currency:'CAD',tax:null};
     const {input,click,state}=await setup(source);
-    await click({...input,decision:'yes'});
+    const result=await click({...input,decision:'yes'});
     const answer={action:'currency' as const,decision:'no' as const,reviewId:'review',sourceAttachmentId,expectedVersion:state().version};
-    const result=await click(answer);
-    expect(result.presentation?.cards[0]).toHaveProperty('summary',expect.stringMatching(/not in USD.*No amounts were converted.*existing PO/));
+    expect(result.presentation?.cards[0]).toHaveProperty('summary',expect.stringMatching(/CAD.*No amounts were converted.*existing PO/));
     expect(result.presentation?.cards[0]).not.toHaveProperty('details.fieldDecision');
-    expect(state()).toMatchObject({source,effective:source,nonUsd:true,review:null});
+    expect(state()).toMatchObject({source,effective:source,currency:{tenant:'USD',printed:'CAD',basis:'Not applied'},review:null});
+    expect((await click(answer)).status).toBe('rejected');
     expect((await click({...answer,expectedVersion:state().version,decision:'yes'})).status).toBe('rejected');
   });
 });

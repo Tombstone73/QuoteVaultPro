@@ -7,7 +7,7 @@ async function review(printed:string, unit:string|null="item", description="Film
   const e:Evidence = { documentTitle:"Estimate", invoiceRef:null, poNumber:null, vendorName:"Mill", documentDate:"2026-12-02", currency:"USD", tax:"0", freight:"0", subtotal:"20", total:"20", otherCharges:[],
     lines:[{ description, vendorSku:"F", quantity:"2", unitCost:"10.00", lineTotal:"20", unit, excerpt:`F Film; ${printed}; Qty 2 @ 10.00 = 20` }] };
   return resolvePurchasingReview("org", e, {target:"draft", ...selections}, {
-    vendors:async()=>[{id:"v",name:"Mill"}], materials:async()=>[{...roll,...material},...more], orders:async()=>[],
+    currency:async()=>"USD", vendors:async()=>[{id:"v",name:"Mill"}], materials:async()=>[{...roll,...material},...more], orders:async()=>[],
   });
 }
 

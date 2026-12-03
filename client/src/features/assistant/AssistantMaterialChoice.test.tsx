@@ -4,6 +4,8 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, jest, test } from "@jest/globals";
 import { AssistantMaterialChoice } from "./AssistantMaterialChoice";
 import { ResultCards } from "./AssistantWorkspace";
+import { AssistantPlanCard } from "./AssistantPlanCard";
+import { buildSafeAssistantContext } from "./assistantWorkspaceCore";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { apiRequest } from "@/lib/queryClient";
 import { useVendorPurchasingInteraction } from "@/hooks/useAssistantApi";
@@ -106,6 +108,45 @@ test("native edit opens for the reviewed material, cancellation is inert, and sa
 });
 
 const headerIdentity = {reviewId:unitIdentity.reviewId, sourceAttachmentId:unitIdentity.sourceAttachmentId};
+
+test("a saved review keeps the printed currency separate from the tenant default at the tax question and at GO", () => {
+  const provenance = [
+    {label:"Printed currency", value:"not supplied"},
+    {label:"Applied currency", value:"USD (organization default)"},
+  ];
+  const question = "How much tax did the vendor charge in USD? Enter 0 if none was charged.";
+  const context = buildSafeAssistantContext("/assistant", "Assistant");
+  const onConfirm = jest.fn(async () => undefined);
+  const onAnswer = jest.fn(async () => undefined);
+  const saved = {kind:"missing_information" as const, title:"Vendor document review", summary:question, sourceLinks:[], details:{
+    reviewKind:"vendor_purchasing", sourceAttachmentId:headerIdentity.sourceAttachmentId, question,
+    parameters:[{label:"Original", value:"invoice.pdf"}, ...provenance, {label:"Still needed", value:question}],
+    fieldDecision:{...headerIdentity, expectedVersion:5, field:"tax", question},
+  }};
+  act(() => root.render(<ResultCards cards={[saved]} context={context} executionPlans={{}} conversationId="review-chat" onCancelPlan={async () => undefined} onCreatePlan={async () => undefined} onConfirmPlan={onConfirm} onMaterialChoice={onAnswer} />));
+  expect(host.querySelector("h4")?.textContent).toBe(question);
+  expect(host.querySelector("input")?.value).toBe("");
+  expect(button("Save tax amount").disabled).toBe(true);
+  expect(button("Yes, USD")).toBeUndefined();
+  expect(button("No, another currency")).toBeUndefined();
+  expect(host.querySelector("button[aria-label^='GO:']")).toBeNull();
+  const details = host.querySelector("details")!;
+  act(() => details.querySelector("summary")!.click());
+  const values = (parent: HTMLElement) => Array.from(parent.querySelectorAll("dt"), term => [term.textContent?.trim().replace(/:$/, ""), term.nextElementSibling?.textContent]);
+  const expected = provenance.map(row => [row.label, row.value]);
+  expect(values(details)).toEqual(expect.arrayContaining(expected));
+  expect(onAnswer).not.toHaveBeenCalled();
+
+  const plan = {id:"draft-plan", action:"purchasing.create_draft_from_vendor_document", status:"awaiting_confirmation", planVersion:2, confirmationAvailable:true, confirmationToken:"review-token",
+    preview:{summary:"Review draft purchase order", purchasingReview:[...provenance, {label:"Tax", value:"0.00"}]}};
+  act(() => root.render(<AssistantPlanCard card={{kind:"action_plan", plan}} context={context} allowGenericConfirmation onConfirm={onConfirm} genericActionLabel="Create draft purchase order" />));
+  const go = host.querySelector<HTMLButtonElement>("button[aria-label='GO: Create draft purchase order']")!;
+  expect(values(host)).toEqual(expect.arrayContaining(expected));
+  expect(onConfirm).not.toHaveBeenCalled();
+  act(() => go.click());
+  expect(onConfirm.mock.calls).toEqual([[{planId:"draft-plan", expectedPlanVersion:2, confirmationToken:"review-token", context}]]);
+});
+
 function renderField(field: "currency" | "tax", version: number, acknowledgement: string, overrides: {sourceAttachmentId?: string; disabledReason?: string} = {}) {
   const question = field === "currency" ? "Are the amounts in USD?" : "How much tax did the vendor charge in USD?";
   const details = {reviewKind:"vendor_purchasing", sourceAttachmentId:overrides.sourceAttachmentId ?? headerIdentity.sourceAttachmentId, parameters:[{label:"Original", value:"invoice.pdf"}], acknowledgement, fieldDecision:{...headerIdentity, expectedVersion:version, field, question}};

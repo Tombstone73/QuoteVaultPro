@@ -65,7 +65,8 @@ jest.unstable_mockModule("../services/assistant/vendorPurchasingStore", () => ({
     const state = states.get(key(s));
     return state ? {original:state.original, version:state.version, awaitingInput:!state.review, hasSourceChecks:!!state.sourceChecks, requiresDraftPermission:state.selections.target === 'draft'} : null;
   },
-  purchasingCatalog: { vendors: async (org: string, name: string) => org === scope.organizationId ? [vendor, grimco].filter(v => v.name === name) : [],
+  purchasingCatalog: { currency: async (org: string) => org === scope.organizationId ? 'USD' : null,
+    vendors: async (org: string, name: string) => org === scope.organizationId ? [vendor, grimco].filter(v => v.name === name) : [],
     materials: async (org: string, vendorId: string, sku: string | null, _description: string | null, choice: string | null) => {
       if (org !== scope.organizationId) return [];
       if (vendorId === grimco.id && !choice) return grimcoRolls.filter(m => m.sku === sku || (m.preferredVendorId === vendorId && m.vendorSku === sku));

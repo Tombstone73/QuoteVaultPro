@@ -1,5 +1,5 @@
 import { and, desc, eq, inArray, isNull, or, sql, type SQLWrapper } from "drizzle-orm";
-import { aiMessageAttachments as uploads, aiMessages, fileRecords, aiOperatorTasks as tasks, materials as m, purchaseOrders as po, vendors as v } from "@shared/schema";
+import { aiMessageAttachments as uploads, aiMessages, fileRecords, aiOperatorTasks as tasks, materials as m, organizations, purchaseOrders as po, vendors as v } from "@shared/schema";
 import { db } from "../../db";
 import type { Catalog } from "./vendorPurchasingPreparation";
 import type { PurchasingState, Scope } from "./vendorPurchasingBinding";
@@ -7,6 +7,11 @@ import type { PurchasingState, Scope } from "./vendorPurchasingBinding";
 const same = (col: SQLWrapper, value: string) => sql`lower(trim(${col})) = lower(trim(${value}::text))`;
 type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 export function catalogFor(reader: Tx|typeof db):Catalog {return {
+  async currency(org) {
+    const [row] = await reader.select({code:sql<string|null>`${organizations.settings}->>'currency'`}).from(organizations).where(eq(organizations.id,org)).limit(1);
+    if (!row) throw new Error("Purchasing organization is unavailable.");
+    return row.code == null || row.code === '' ? null : row.code.trim().toUpperCase() || 'INVALID';
+  },
   vendors(org, name) { return reader.select({id:v.id,name:v.name}).from(v).where(and(eq(v.organizationId,org),eq(v.isActive,true),or(same(v.name,name),eq(v.id,name)))).limit(12); },
   async materials(org,vendorId,sku,description,choice) {
     const vendor = eq(m.preferredVendorId, vendorId);
@@ -130,6 +135,8 @@ export async function lockVendorPurchasingProposal(tx:Tx,scope:Scope,proposalId:
   if (!await currentLinkedSource(tx,scope,state.original)) throw new Error('A different purchasing original is current.');
   const [link]=await tx.select({id:uploads.id}).from(uploads).where(and(eq(uploads.id,state.original.attachmentId),eq(uploads.fileRecordId,state.original.fileRecordId),eq(uploads.orgId,scope.organizationId),eq(uploads.uploadedByUserId,scope.userId),eq(uploads.conversationId,scope.conversationId),isNull(uploads.removedAt))).for("share");
   if(!link) throw new Error("Reviewed upload no longer belongs to this conversation.");
+  // Keep the currency used for this draft stable through the native PO write.
+  if (state.review.target.kind === 'draft') await tx.select({id:organizations.id}).from(organizations).where(eq(organizations.id,scope.organizationId)).for('share');
   await tx.select({id:v.id}).from(v).where(and(eq(v.id,state.review.vendorId),eq(v.organizationId,scope.organizationId))).for("update");
   if(state.review.reviewedMaterials.length) {
     const ids=state.review.reviewedMaterials.map(m=>m.id);

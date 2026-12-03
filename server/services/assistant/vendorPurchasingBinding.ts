@@ -6,7 +6,7 @@ import { purchaseChargeAmount } from '@shared/purchaseOrderWorkflow';
 import type { AssistantOperatorTrustedContext } from "./operatorRuntime";
 import type { AssistantOperatorSemanticTool } from "./operatorToolExecutor";
 import { readInputJsonSchema } from "./readToolDescriptor";
-import { confirmPurchasingUnit, correctPurchasingReview, nativeDraftIssueDateDefault, needsPurchasingAttestation, printedPoNumber, purchasingCorrectionSupported, resolvePurchasingReview, verifyPurchasingEvidence, vendorPurchasingRequestSchema,
+import { confirmPurchasingUnit, correctPurchasingReview, nativeDraftIssueDateDefault, needsPurchasingAttestation, currencyInOriginalText, printedForeignCurrency, printedPoNumber, purchasingCorrectionSupported, resolvePurchasingReview, verifyPurchasingEvidence, vendorPurchasingRequestSchema,
   type Catalog, type Evidence, type PurchasingTarget, type ReviewedMaterial, type Selections } from "./vendorPurchasingPreparation";
 
 export type Scope = { organizationId:string; userId:string; conversationId:string };
@@ -14,8 +14,8 @@ type Original = {attachmentId:string;fileRecordId:string;sha256:string;fileName:
 type Review = { vendorId:string; invoiceRef:string|null; documentType:"estimate"|"final"; documentDate:string|null; original:Original; target:PurchasingTarget; reviewedMaterials:ReviewedMaterial[]; separateDraftConfirmed:boolean; summary:string; parameters:{label:string;value:string}[] };
 export type PurchasingState = {version:number;source:Evidence;effective:Evidence;original:Original;selections:Selections;review:Review|null;
   blockers:string[];matches:string[];kind:string;fingerprint:string;visualVerification:string|null;
-  nonUsd?:true;fieldPrompt?:{field:PurchasingFieldDecision['field'];factsFingerprint:string;materialIds:string[]};
-   candidateNumbers?:string[];choiceVendorId?:string;materialChoices?:PurchasingMaterialSelection['lines'];unitPrompt?:{lineIndex:number;materialId:string;vendorId:string;factsFingerprint:string;stage:PurchasingUnitDecision['stage']};sourceChecks?:{needsAttestation:boolean;verbatim:boolean;discount:boolean}};
+   currency?:Awaited<ReturnType<typeof resolvePurchasingReview>>['currency'];nonUsd?:true;fieldPrompt?:{field:PurchasingFieldDecision['field'];factsFingerprint:string;materialIds:string[]};
+    candidateNumbers?:string[];choiceVendorId?:string;materialChoices?:PurchasingMaterialSelection['lines'];unitPrompt?:{lineIndex:number;materialId:string;vendorId:string;factsFingerprint:string;stage:PurchasingUnitDecision['stage']};sourceChecks?:{needsAttestation:boolean;verbatim:boolean;discount:boolean;printedCurrency?:string|null}};
 
 const store = () => import("./vendorPurchasingStore");
 async function originalBytes(scope: Scope,id: string) {
@@ -55,7 +55,9 @@ export async function loadVendorPurchasingProposal(scope: Scope,proposalId:strin
   }
   const {fingerprint,...snapshot}=state;
   if (fingerprint!==digest({scope,...snapshot})) throw new Error("Stored purchasing review no longer matches its fingerprint.");
-   const current = await resolvePurchasingReview(scope.organizationId,state.effective,state.selections,deps.catalog ?? (await store()).purchasingCatalog,state.original.attachmentId);
+   const current = await resolvePurchasingReview(scope.organizationId,state.effective,state.selections,deps.catalog ?? (await store()).purchasingCatalog,state.original.attachmentId,state.sourceChecks?.printedCurrency ?? state.source.currency,state.nonUsd);
+   if (review.target.kind==='draft' && (!state.currency || digest(state.currency)!==digest(current.currency))) throw new Error('Draft currency provenance changed. Review again.');
+   if (review.target.kind==='draft' && state.sourceChecks?.printedCurrency === undefined) throw new Error('Refresh the review to verify the original document currency before GO.');
   if (review.separateDraftConfirmed && (!state.selections.separateFrom?.length || digest(current.candidateNumbers)!==digest(state.selections.separateFrom))) throw new Error("Review the current possible duplicate before choosing a separate draft.");
   if (current.kind !== state.kind || digest(current.target) !== digest(review.target) || current.vendor?.id !== review.vendorId || digest(current.reviewedMaterials)!==digest(review.reviewedMaterials) || digest(current.matches) !== digest(state.matches)) throw new Error("Native purchasing facts changed. Review again.");
   // jsonb round-trips dates as strings; native resolution restores the validated draft Date.
@@ -70,12 +72,11 @@ export function createVendorPurchasingBinding(options: {attachmentIds: readonly 
 }
 
 type ReviewContext = Pick<AssistantOperatorTrustedContext,'scope'|'conversationId'|'permissions'|'goal'|'recoveredStaffInstruction'|'task'>;
-const unsupportedCurrency = 'Native draft POs support USD only. No amounts were converted. Request a USD document from the vendor, or identify an existing PO to review for association.';
 function nextField(blocker:string|undefined,e:Evidence) {
   if (blocker?.startsWith('Confirm USD purchasing currency') && (!e.currency || e.currency.trim()==='$')) return 'currency';
   if (blocker?.startsWith('Confirm tax') && e.tax===null) return 'tax';
 }
-const fieldFacts = (f:Awaited<ReturnType<typeof resolvePurchasingReview>>) => digest([f.vendor,f.matches,f.reviewedMaterials]);
+const fieldFacts = (f:Awaited<ReturnType<typeof resolvePurchasingReview>>) => digest([f.vendor,f.matches,f.reviewedMaterials,f.currency]);
 export type MaterialInteraction = { input:VendorPurchasingInteraction;
   choices:(vendorId:string,line:Evidence['lines'][number],dismissed:string[])=>Promise<PurchasingMaterialSelection['lines'][number]['candidates']> };
 
@@ -99,7 +100,7 @@ export async function runPurchasingReview(options:{attachmentIds:readonly string
         }
         const id = req.mode === "extract" ? req.attachmentId : prior!.state.original.attachmentId;
         if (req.mode !== "extract" && options.attachmentIds.length && !options.attachmentIds.includes(id)) return reject("A different original is selected. Extract it as a new review.");
-        const cached = prior?.state.original.attachmentId === id && prior.state.sourceChecks;
+         const cached = prior?.state.original.attachmentId === id && prior.state.sourceChecks?.printedCurrency!==undefined && prior.state.sourceChecks;
         const extracted = cached ? null : await (deps.readOriginal ?? readOriginal)(scope,id);
         const file = extracted ?? await (deps.readIdentity ?? deps.readOriginal ?? originalBytes)(scope,id);
         const sameSource = !!prior && digest(prior.state.original) === digest(file.original);
@@ -109,7 +110,11 @@ export async function runPurchasingReview(options:{attachmentIds:readonly string
            if (fingerprint !== digest({scope,...snapshot})) return reject("The saved review no longer matches the snapshot shown to staff. Start a new review.");
          }
         if (req.mode === "extract" && sameSource && digest(prior!.state.source) !== digest(req.evidence)) return reject("This source already has a review. Inspect it and patch only explicit corrections.");
-        const source = req.mode === "extract" ? req.evidence : prior!.state.source;
+         const source = req.mode === "extract" ? req.evidence : prior!.state.source;
+          const printedCurrency=cached ? cached.printedCurrency ?? source.currency : printedForeignCurrency(source.currency) ?? currencyInOriginalText(extracted!.text) ?? source.currency;
+         if (req.mode==='correct' && req.changes.header?.currency!==undefined && printedCurrency?.trim() && printedCurrency.trim()!=='$' && req.changes.header.currency!==source.currency) {
+           return reject('A staff correction cannot replace an explicit printed currency. Review the original or supply a corrected vendor document; no amounts were converted.');
+         }
         const base: {effective:Evidence;selections:Selections} = sameSource ? prior!.state : {effective:source,selections:{materials:{}}};
         const initialChoice = req.mode === "extract" && !sameSource && req.target ? { target: req.target } : null;
         const priorInstruction = context.recoveredStaffInstruction;
@@ -117,21 +122,18 @@ export async function runPurchasingReview(options:{attachmentIds:readonly string
          const correctedBase = req.mode === "correct" ? correctPurchasingReview(base.effective,base.selections,req.changes) : supported ? correctPurchasingReview(base.effective,base.selections,initialChoice!) : {...base,selections:{...base.selections,...(initialChoice && {targetPending:true})}};
          let effective=correctedBase.effective;
          const selections=correctedBase.selections;
-         let nonUsd=!!(sameSource && prior?.state.nonUsd && !(req.mode==='correct' && req.changes.header?.currency!==undefined));
+          const nonUsd=!!(sameSource && prior?.state.nonUsd);
          let acknowledgement:string|undefined;
          const catalog = deps.catalog ?? (await store()).purchasingCatalog;
          let searchChoices: PurchasingMaterialSelection['lines'][number]['candidates'] | undefined;
          if (interaction) {
             const input = interaction.input;
            if (req.mode!=='inspect' || !prior || prior.id!==input.reviewId || prior.state.review || prior.state.version!==input.expectedVersion || id!==input.sourceAttachmentId) return reject('Stale review.');
-           const current = await resolvePurchasingReview(scope.organizationId,effective,selections,catalog,id);
+            const current = await resolvePurchasingReview(scope.organizationId,effective,selections,catalog,id,printedCurrency,nonUsd);
             if (input.action==='currency' || input.action==='tax') {
               if (prior.state.fieldPrompt?.field!==input.action || nextField(current.blockers[0],effective)!==input.action || fieldFacts(current)!==prior.state.fieldPrompt.factsFingerprint) return reject('The financial question or material terms changed. Inspect the review again.');
-              if (input.action==='currency') {
-                nonUsd=input.decision==='no';
-                if (!nonUsd) effective={...effective,currency:'USD'};
-                acknowledgement=nonUsd?'Recorded that the document is not in USD.':'Currency confirmed as USD.';
-              } else {
+               if (input.action==='currency') return reject('Inspect the review for the current currency source.');
+               else {
                 const amount=purchaseChargeAmount.safeParse(input.amount);
                 if (!amount.success) return reject('Enter a nonnegative tax amount with at most two decimal places.');
                 effective={...effective,tax:amount.data};
@@ -183,12 +185,11 @@ export async function runPurchasingReview(options:{attachmentIds:readonly string
           if (noun?.[1]) selections.separateFrom = [...prior.state.candidateNumbers];
         }
          if (effective.documentDate === null && !selections.defaultIssueDate && selections.target !== "existing") selections.defaultIssueDate = nativeDraftIssueDateDefault();
-            const facts = await resolvePurchasingReview(scope.organizationId,effective,selections,catalog,id);
-         if (nonUsd || (effective.currency && effective.currency.trim()!=='$')) facts.blockers=facts.blockers.map(b=>b.startsWith('Confirm USD purchasing currency')?unsupportedCurrency:b);
+             const facts = await resolvePurchasingReview(scope.organizationId,effective,selections,catalog,id,printedCurrency,nonUsd);
         if (facts.targetPending) selections.targetPending = true;
         if (facts.target?.kind === "draft" && !context.permissions.includes("assistant.purchasing.create_draft_from_vendor_document")) return {status:"permission_denied"};
         const visualDigest = digest({original:file.original,source,effective});
-        const sourceChecks = cached || {needsAttestation:!extracted!.complete || needsPurchasingAttestation(source,extracted!.text),verbatim:verifyPurchasingEvidence(source,extracted!.text),discount:/\b(?:discount|coupon|rebate|store credit)\b/i.test(extracted!.text)};
+          const sourceChecks = cached || {printedCurrency,needsAttestation:!extracted!.complete || needsPurchasingAttestation(source,extracted!.text),verbatim:verifyPurchasingEvidence(source,extracted!.text),discount:/\b(?:discount|coupon|rebate|store credit)\b/i.test(extracted!.text)};
         const visualNeeded = sourceChecks.needsAttestation || (!effective.subtotal && !effective.total);
          const outstanding = context.task?.missingInformation;
          const answeringVerification = prior && req.mode === "inspect" && prior.state.blockers[0] === verificationQuestion && outstanding?.length === 1 && outstanding[0] === verificationSubject(prior.state)
@@ -206,12 +207,13 @@ export async function runPurchasingReview(options:{attachmentIds:readonly string
           if (identity.status === "duplicate") { duplicate=identity; facts.blockers.unshift(`Already associated with ${identity.poNumber}; no new PO or association is needed.`); }
         }
          const documentLabel = {estimate:"Estimate (not a final invoice)",order_confirmation:"Vendor order confirmation (not proof of payment or receipt of goods)",final:"Final vendor document",unknown:"Unclassified document"}[facts.kind];
-         const summary = `${documentLabel} ${effective.invoiceRef ?? "(reference missing)"} from ${facts.vendor?.name ?? effective.vendorName ?? "unknown vendor"}: ${facts.targetPending ? "PO destination not yet selected" : (facts.target?.kind === "existing" || selections.target === "existing") ? `associate original to ${effective.poNumber ?? "the selected PO"}` : "prepare a draft PO and associate original"}. No receiving or inventory changes.`;
+         const currencyLabel=facts.currency?.label ?? `Document currency: ${source.currency ?? 'not printed'}; existing PO amounts are unchanged.`;
+         const summary = `${documentLabel} ${effective.invoiceRef ?? "(reference missing)"} from ${facts.vendor?.name ?? effective.vendorName ?? "unknown vendor"}: ${facts.targetPending ? "PO destination not yet selected" : (facts.target?.kind === "existing" || selections.target === "existing") ? `associate original to ${effective.poNumber ?? "the selected PO"}` : "prepare a draft PO and associate original"}. ${currencyLabel} No receiving or inventory changes.`;
         const fmt = (s: string|null) => s ?? "not supplied";
         const parameters = [{label:"Original",value:file.original.fileName},{label:"Printed document title / classification",value:`${fmt(source.documentTitle)} / ${facts.kind}`},{label:"Vendor",value:fmt(effective.vendorName)},{label:"Matched vendor",value:fmt(facts.vendor?.name ?? null)},{label:"Vendor reference / PO number",value:`${fmt(effective.invoiceRef)} / ${fmt(effective.poNumber)}`},{label:"Date / currency",value:`${fmt(effective.documentDate)} / ${fmt(effective.currency)}`},
             ...effective.lines.map((l,i)=>({label:`Line ${i+1}`,value:`${fmt(l.vendorSku)} | ${fmt(l.description)} | ${fmt(l.quantity)} ${fmt(l.unit)} @ ${fmt(l.unitCost)}; extended ${fmt(l.lineTotal)}. ${facts.matches.filter(v=>v.startsWith(`Line ${i+1}:`)).join('\n') || "No match"}\nSource excerpt: ${l.excerpt}`})),
           {label:"Totals",value:`Subtotal ${fmt(effective.subtotal)}; tax ${fmt(effective.tax)}; freight ${fmt(effective.freight)}; other ${effective.otherCharges.map(c=>`${c.description}: ${fmt(c.amount)}`).join(", ") || "none listed"}; total ${fmt(effective.total)}`}];
-          parameters.push(...(effective.otherSourceValues ?? []).map(c=>({label:`Additional source value: ${c.description}`,value:fmt(c.amount)})));
+           parameters.push({label:'Printed currency',value:fmt(printedCurrency)},{label:'Applied currency',value:facts.currency?.basis ?? 'Not applied (existing PO)'},{label:'Currency provenance',value:currencyLabel},...(effective.otherSourceValues ?? []).map(c=>({label:`Additional source value: ${c.description}`,value:fmt(c.amount)})));
           if (!effective.documentDate && selections.defaultIssueDate && (selections.target === "draft" || (!effective.poNumber && selections.target !== "existing"))) parameters.push({label:"Draft PO issue date",value:`${selections.defaultIssueDate} (native PO default; not a date printed on the document)`});
          const materialHandoff = !duplicate && facts.missingMaterialLines.length && context.permissions.includes("assistant.materials.create")
            ? `No material matched for ${facts.missingMaterialLines.length === 1 ? "line" : "lines"} ${facts.missingMaterialLines.map(i=>i+1).join(", ")}. You can identify an existing material, or ask to review available Material setup options separately. Nothing will be created from this document.` : null;
@@ -239,11 +241,11 @@ export async function runPurchasingReview(options:{attachmentIds:readonly string
            }
            const field=!review && !duplicate && context.permissions.includes('assistant.purchasing.create_draft_from_vendor_document') ? nextField(facts.blockers[0],effective) : undefined;
            const fieldPrompt:PurchasingState['fieldPrompt']=field && {field,factsFingerprint:fieldFacts(facts),materialIds:facts.reviewedMaterials.map(m=>m.id)};
-           const next = {source,effective,selections,sourceChecks,candidateNumbers:facts.candidateNumbers,...(nonUsd && {nonUsd:true as const}),...(fieldPrompt && {fieldPrompt}),...(materialChoices.length && {materialChoices,choiceVendorId:facts.vendor!.id}),...(unitPrompt && {unitPrompt}),visualVerification,original:file.original,kind:facts.kind,matches:facts.matches,blockers:facts.blockers,review};
+            const next = {source,effective,selections,sourceChecks,currency:facts.currency,candidateNumbers:facts.candidateNumbers,...(nonUsd && {nonUsd:true as const}),...(fieldPrompt && {fieldPrompt}),...(materialChoices.length && {materialChoices,choiceVendorId:facts.vendor!.id}),...(unitPrompt && {unitPrompt}),visualVerification,original:file.original,kind:facts.kind,matches:facts.matches,blockers:facts.blockers,review};
          const unchanged = !interaction && prior && digest({...prior.state,version:0,fingerprint:""}) === digest({...next,version:0,fingerprint:""});
         const state:PurchasingState = unchanged ? prior.state : {...next,version,fingerprint:digest({scope,version,...next})};
         const proposalId = unchanged ? prior.id : await (deps.saveState ?? (await store()).savePurchasingState)(scope,prior?.state.version ?? 0,state);
-          const data = {reviewKind:"vendor_purchasing",version:state.version,kind:facts.kind,source,effective,matches:facts.matches,blockers:facts.blockers,duplicate,response:summary,...(materialHandoff && {materialHandoff}),requiresGo:!!review};
+           const data = {reviewKind:"vendor_purchasing",version:state.version,kind:facts.kind,source,effective,currency:facts.currency,matches:facts.matches,blockers:facts.blockers,duplicate,response:summary,...(materialHandoff && {materialHandoff}),requiresGo:!!review};
          const result = {status:"succeeded" as const,data};
          if (!review) parameters.push(...facts.blockers.map(value => ({label:"Still needed",value})));
           if (!review) {

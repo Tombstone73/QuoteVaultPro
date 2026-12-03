@@ -43,7 +43,8 @@ async function run(provider: "openai" | "deepseek", unavailableAfterReads = fals
   const saveState = jest.fn(async () => "fixture-review");
   const binding = createVendorPurchasingBinding({ attachmentIds: [attachmentId] }, {
     readState: async () => null, saveState, identity: async () => ({ status: "new" }),
-    catalog: { vendors: async (org, name) => org === scope.organizationId && name === evidence.vendorName ? [{ id: "mill", name }] : [],
+    catalog: { currency: async org => org === scope.organizationId ? 'USD' : null,
+      vendors: async (org, name) => org === scope.organizationId && name === evidence.vendorName ? [{ id: "mill", name }] : [],
       materials: async () => [], orders: async (org, vendor, poNumber) => org === scope.organizationId && vendor === "mill" && poNumber === evidence.poNumber ? [{ id: "po-12", poNumber, version: 3 }] : [] },
   });
   const extracted = await extractAssistantAttachment(Buffer.from(text), fileName);

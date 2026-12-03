@@ -12,7 +12,7 @@ const sku="V-002", excerpt="V-002 Film 2.00 roll 1.2345 2.4690";
 const source:Evidence={documentTitle:"Checkout",vendorName:"Acme",invoiceRef:null,documentDate:"2026-11-30",poNumber:null,currency:"USD",subtotal:"2.47",tax:null,freight:"0.00",total:"2.47",otherCharges:[],lines:[{description:"Film",vendorSku:sku,quantity:"2.00",unit:"roll",unitCost:"1.2345",lineTotal:"2.4690",excerpt}]};
 const text="Acme Checkout 2026-11-30 USD 2.47 freight 0.00\n"+excerpt;
 const material={id:"m",name:"Film",sku:"internal",vendorSku:sku,type:"roll",materialForm:"roll",purchaseUnit:"roll",inventoryUnit:"each",conversion:"1"};
-const catalog:Catalog={vendors:async()=>[{id:"v",name:"Acme"}],materials:async()=>[material],orders:async()=>[{id:"po",poNumber:"PO-1",version:7}]};
+const catalog:Catalog={currency:async()=>"USD",vendors:async()=>[{id:"v",name:"Acme"}],materials:async()=>[material],orders:async()=>[{id:"po",poNumber:"PO-1",version:7}]};
 function session(originalText=text, nativeCatalog=catalog) {
   let row:{id:string;state:PurchasingState}|null=null;
   const readOriginal=jest.fn(async (_scope:Scope,id:string)=>({original:{attachmentId:id,fileRecordId:"original-record",fileName:"estimate.txt",mimeType:"text/plain",sha256:"1".repeat(64)},text:originalText,complete:true}));
@@ -25,6 +25,28 @@ function session(originalText=text, nativeCatalog=catalog) {
   return {deps,call,state:()=>row!.state};
 }
 describe("vendor purchasing preparation",()=>{
+  it.each([null,'$'] as const)('preserves ambiguous or missing paper currency %s and revalidates its default before GO',async printed=>{
+    let tenant:string|null='USD';
+    const currency=jest.fn(async (_org:string)=>tenant);
+    const h=session(text.replace('USD',printed ?? '').replace('freight','tax 0.00 freight'),{...catalog,currency});
+    await h.call({mode:'extract',attachmentId,evidence:{...source,currency:printed,tax:'0.00'}});
+    expect(currency).toHaveBeenCalledWith(scope.organizationId);
+    expect(h.state()).toMatchObject({source:{currency:printed},effective:{currency:printed},review:{target:{kind:'draft'}},currency:{basis:'USD (organization default)'}});
+    const old=h.state();tenant=null;
+    await expect(loadVendorPurchasingProposal(scope,'task',old.fingerprint,h.deps)).rejects.toThrow(/currency provenance/i);
+    await h.call({mode:'inspect'},[]);
+    expect(h.state()).toMatchObject({source:old.source,selections:old.selections,currency:{basis:'USD (system default)'},review:{target:{kind:'draft'}}});
+    expect(h.deps.readOriginal).toHaveBeenCalledTimes(1);
+    tenant='CAD';await expect(loadVendorPurchasingProposal(scope,'task',h.state().fingerprint,h.deps)).rejects.toThrow();
+  });
+  it.each([['CAD','USD','CAD'],[null,'USD','CAD'],['USD','EUR','USD']] as const)('blocks paper %s in tenant %s with original text %s, even after USD correction',async (printed,tenant,marker)=>{
+    const h=session(text.replace('USD',marker).replace('freight','tax 0.00 freight'),{...catalog,currency:async()=>tenant});
+    await h.call({mode:'extract',attachmentId,evidence:{...source,currency:printed,tax:'0.00'}});
+    expect(h.state().review).toBeNull();expect(h.state().blockers.join(' ')).toMatch(/no amounts were converted/i);
+    await h.call({mode:'correct',expectedVersion:h.state().version,changes:{header:{currency:'USD'}}},[],undefined,'Currency USD');
+    expect(h.state().review).toBeNull();expect(h.state().source.currency).toBe(printed);
+    expect(h.state().blockers.join(' ')).toMatch(/no amounts were converted/i);
+  });
   it("recognizes the staff purchase preamble without treating it as separate-draft confirmation",async()=>{
     const request="I just purchased this stuff. I need a PO written for it to track it.";
     const h=session(text.replace("freight", "tax 0.00 freight"),{...catalog,similarOrders:async()=>[{poNumber:"PO-7"}]});
@@ -289,9 +311,9 @@ Total 229.00`;
     expect(facts.target).toBeNull();
     expect(facts.blockers.join(" ")).toMatch(new RegExp(field,"i"));
   });
-  it.each([["documentDate",/date/i],["currency",/currency|USD/i]] as const)("still requires %s",async(field,reason)=>{
-    const facts=await resolve({[field]:null});
-    expect(facts.target).toBeNull();expect(facts.blockers.join(" ")).toMatch(reason);
+  it("still requires an issue date",async()=>{
+    const facts=await resolve({documentDate:null});
+    expect(facts.target).toBeNull();expect(facts.blockers.join(" ")).toMatch(/date/i);
   });
   it("does not turn a roll into native items or create an unmatched material",async()=>{
     const mismatch=await resolve({},{...grimco,materials:async()=>[{...material,purchaseUnit:"item",conversion:"50"}]});

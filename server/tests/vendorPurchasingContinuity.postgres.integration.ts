@@ -9,7 +9,7 @@ import { assistantContextEnvelopeSchema, purchasingFieldDecisionSchema, purchasi
 import { db, pool } from "../db";
 import { materialMutationService } from "../services/materialMutation.service";
 import { createVendorPurchasingBinding } from "../services/assistant/vendorPurchasingBinding";
-import { readPurchasingState, recoverPurchasingSource, selectPurchasingSource } from "../services/assistant/vendorPurchasingStore";
+import { readPurchasingState, recoverPurchasingSource, savePurchasingState, selectPurchasingSource } from "../services/assistant/vendorPurchasingStore";
 import { interactWithPurchasingReview } from "../services/assistant/vendorPurchasingInteraction";
 import { activeDocumentContext } from "../services/assistant/activeDocumentContext";
 import type { Evidence } from "../services/assistant/vendorPurchasingPreparation";
@@ -121,23 +121,22 @@ async function resolvedUnits() {
   const resume = await f.click({ ...unitIdentity(correction), action: "unit", decision: "resume" }), fresh = unit(resume.cards);
   const beforeYes = await snapshot(), answered = await f.click({ ...unitIdentity(fresh), action: "unit", decision: "yes" });
   onlyChanged(beforeYes, await snapshot(), interactionWrites);
-  const currency = field(answered.cards); expect(currency.field).toBe("currency");
+  const tax = field(answered.cards); expect(tax.field).toBe("tax");
   const saved = await readPurchasingState(f.owner);
   expect(saved?.state.source).toEqual(f.evidence); expect(saved?.state.original).toMatchObject({ attachmentId: f.attachmentId, fileRecordId: f.fileId, sha256: f.sha256 });
   expect(saved?.state.selections.unitEvidence?.[0]).toMatchObject({ materialId: f.materialId, nativePoUnit: "roll", rollsPerItem: 1, inventoryUnitsPerPurchaseUnit: "675.000000" });
-  return { ...f, currency, answered };
+  return { ...f, tax };
 }
 async function answeredFields() {
   const f = await resolvedUnits(), before = await snapshot();
-  const currency = await f.click({ ...fieldIdentity(f.currency), action: "currency", decision: "yes" }), tax = field(currency.cards);
-  expect(tax.field).toBe("tax"); expect(currency.content).toMatch(/USD/);
-  const done = await f.click({ ...fieldIdentity(tax), action: "tax", amount: "0.00" });
+  const done = await f.click({ ...fieldIdentity(f.tax), action: "tax", amount: "0.00" });
   expect(done.content).toMatch(/0\.00/);
   onlyChanged(before, await snapshot(), interactionWrites);
   const state = await readPurchasingState(f.owner);
-  expect(state?.state.source).toEqual(f.evidence); expect(state?.state.effective).toMatchObject({ currency: "USD", tax: "0.00", freight: "15.00", total: "491.00" });
+  expect(state?.state.source).toEqual(f.evidence); expect(state?.state.effective).toMatchObject({ tax: "0.00", freight: "15.00", total: "491.00" });
+  expect(state?.state.review?.parameters).toContainEqual(expect.objectContaining({ value: expect.stringMatching(/USD from system default/i) }));
   expect(state?.state.original.sha256).toBe(f.sha256);
-  return { ...f, tax, done };
+  return { ...f, done };
 }
 async function purchasingPlan(f: Awaited<ReturnType<typeof fixture>>, cards: AssistantStructuredCard[]) {
   const card = cards.find(c => c.kind === "action_proposal");
@@ -164,14 +163,14 @@ async function replacementSource(f: Awaited<ReturnType<typeof fixture>>, removed
   onlyChanged(beforeSubmission, await snapshot(), [...Object.keys(beforeSubmission).filter(table => table.startsWith("ai_"))]);
 }
 
-test("native save/resume/Yes then currency and tax answers preserve immutable original and create no pre-GO business records", async () => {
+test("native save/resume/Yes uses default USD and asks only for tax, preserving the original without pre-GO business writes", async () => {
   const f = await answeredFields(), saved = await readPurchasingState(f.owner);
   expect(saved?.state.review).not.toBeNull();
   expect((await db.select().from(schema.materials).where(eq(schema.materials.id, f.materialId)))[0]).toMatchObject({ stockQuantity: "37.000000", vendorCostUnit: "roll", inventoryUnitsPerPurchaseUnit: "675.000000" });
   expect(await db.select().from(schema.purchaseOrderVendorDocuments).where(eq(schema.purchaseOrderVendorDocuments.attachmentId, f.attachmentId))).toHaveLength(0);
 });
 
-test("durable recovery survives forty unrelated messages and a native page change, retaining verified source and unit answer through currency/tax, review and GO", async () => {
+test("durable recovery survives forty unrelated messages and a native page change, retaining verified source and unit answer through tax, review and GO", async () => {
   const f = await resolvedUnits(), prior = (await readPurchasingState(f.owner))!.state;
   for (let i = 0; i < 40; i++) await f.publish([], `Synthetic unrelated native page observation ${i}`);
   const shortHistory = await db.select().from(schema.aiMessages).where(eq(schema.aiMessages.conversationId, f.owner.conversationId)).orderBy(desc(schema.aiMessages.sequence)).limit(5);
@@ -187,18 +186,16 @@ test("durable recovery survives forty unrelated messages and a native page chang
   const restored = await createVendorPurchasingBinding({ attachmentIds: active.activeAttachmentIds }).execute({ arguments: { mode: "inspect" }, context: f.context("Create PO", "/dashboard") });
   expect(restored.status).toBe("succeeded");
   expect(await snapshot()).toEqual(beforeRecovery);
-  const cards = restored.presentation?.cards ?? [], currency = field(cards);
-  expect(currency.field).toBe("currency"); expect(currency.expectedVersion).toBe(prior.version);
-  await f.publish(cards, currency.question);
+  const cards = restored.presentation?.cards ?? [], tax = field(cards);
+  expect(tax).toEqual(f.tax); expect(tax.expectedVersion).toBe(prior.version);
+  await f.publish(cards, tax.question);
   const beforeAnswers = await snapshot();
-  const usd = await f.click({ ...fieldIdentity(currency), action: "currency", decision: "yes" }), tax = field(usd.cards);
-  expect(tax.field).toBe("tax");
   const done = await f.click({ ...fieldIdentity(tax), action: "tax", amount: "0.00" });
   onlyChanged(beforeAnswers, await snapshot(), interactionWrites);
   const saved = (await readPurchasingState(f.owner))!.state;
   expect(saved.original).toEqual(prior.original); expect(saved.source).toEqual(prior.source);
   expect(saved.selections.unitEvidence).toEqual(prior.selections.unitEvidence); expect(saved.sourceChecks?.verbatim).toBe(true);
-  expect(saved.effective).toMatchObject({ currency: "USD", tax: "0.00", total: "491.00" });
+  expect(saved.effective).toMatchObject({ tax: "0.00", total: "491.00" });
   const beforeReview = await snapshot(), reviewed = await f.inspect("Review this before GO", "/customers");
   expect(reviewed.status).toBe("succeeded"); expect(await snapshot()).toEqual(beforeReview);
   expect(done.cards.some(c => c.kind === "action_proposal")).toBe(true);
@@ -247,7 +244,7 @@ test("page change and empty attachment turn inspect the same review; 'create PO'
 });
 
 test("stale, grantless, foreign, wrong-user and forged financial answers are write-free", async () => {
-  const f = await resolvedUnits(), input = { ...fieldIdentity(f.currency), action: "currency" as const, decision: "yes" as const }, before = await snapshot();
+  const f = await resolvedUnits(), input = { ...fieldIdentity(f.tax), action: "tax" as const, amount: "0.00" }, before = await snapshot();
   await expect(interactWithPurchasingReview(f.owner, [], input)).rejects.toThrow();
   await expect(interactWithPurchasingReview({ ...f.owner, organizationId: foreignOrg }, permissions, input)).rejects.toThrow();
   await expect(interactWithPurchasingReview({ ...f.owner, userId: otherActor }, permissions, input)).rejects.toThrow();
@@ -261,33 +258,35 @@ test("removed original cannot resume financial continuation or consume a pending
   await db.update(schema.aiMessageAttachments).set({ removedAt: new Date() }).where(eq(schema.aiMessageAttachments.id, f.attachmentId));
   const before = await snapshot();
   expect((await f.inspect("Create PO", "/dashboard")).status).toBe("rejected");
-  await expect(f.click({ ...fieldIdentity(f.currency), action: "currency", decision: "yes" })).rejects.toThrow();
+  await expect(f.click({ ...fieldIdentity(f.tax), action: "tax", amount: "0.00" })).rejects.toThrow();
   expect(await snapshot()).toEqual(before);
 });
 
-test("currency No acknowledges the answer without inferring USD, zero tax, or a purchasing approval", async () => {
-  const f = await resolvedUnits(), before = await snapshot();
-  const response = await f.click({ ...fieldIdentity(f.currency), action: "currency", decision: "no" });
+test("a persisted legacy currency decline prevents the USD default, zero tax, and a purchasing approval", async () => {
+  const f = await resolvedUnits(), { state } = (await readPurchasingState(f.owner))!;
+  // Older reviews could record a staff refusal before currency defaulting existed.
+  await savePurchasingState(f.owner, state.version, { ...state, effective: { ...state.effective, currency: null }, nonUsd: true, fieldPrompt: undefined, version: state.version + 1 });
+  const before = await snapshot(), response = await f.inspect("Review this purchase order", "/purchase-orders");
+  expect(response.status).toBe("succeeded");
   const saved = await readPurchasingState(f.owner);
   expect(saved?.state.effective.currency).not.toBe("USD"); expect(saved?.state.effective.tax).toBeNull(); expect(saved?.state.review).toBeNull();
-  expect(response.cards.some(c => c.kind === "action_proposal")).toBe(false);
-  expect(response.content).toMatch(/currency|USD|native/i);
-  onlyChanged(before, await snapshot(), interactionWrites);
+  expect(saved?.state.nonUsd).toBe(true); expect(saved?.state.blockers.join(" ")).toMatch(/non-USD/i);
+  expect(response.presentation?.cards.some(c => c.kind === "action_proposal")).toBe(false);
+  onlyChanged(before, await snapshot(), ["ai_operator_tasks"]);
 });
 
-test("wrong-field and invalid tax replies cannot consume a scoped currency/tax question", async () => {
+test("currency and invalid tax replies cannot consume a scoped tax question", async () => {
   const f = await resolvedUnits(), before = await snapshot();
-  await expect(f.click({ ...fieldIdentity(f.currency), action: "tax", amount: "0.00" })).rejects.toThrow(); expect(await snapshot()).toEqual(before);
-  const tax = field((await f.click({ ...fieldIdentity(f.currency), action: "currency", decision: "yes" })).cards), pending = await snapshot();
-  for (const amount of ["-1", "NaN", "0.001"]) await expect(f.click({ ...fieldIdentity(tax), action: "tax", amount })).rejects.toThrow();
-  expect(await snapshot()).toEqual(pending);
+  await expect(f.click({ ...fieldIdentity(f.tax), action: "currency", decision: "yes" })).rejects.toThrow();
+  for (const amount of ["-1", "NaN", "0.001"]) await expect(f.click({ ...fieldIdentity(f.tax), action: "tax", amount })).rejects.toThrow();
+  expect(await snapshot()).toEqual(before);
 });
 
-test("two simultaneous currency clicks consume one persisted revision with no business writes", async () => {
-  const f = await resolvedUnits(), before = await snapshot(), input = { ...fieldIdentity(f.currency), action: "currency" as const, decision: "yes" as const };
-  const outcomes = await Promise.allSettled([f.click(input), f.click(input)]);
+test("two equivalent simultaneous tax answers consume one persisted revision with no business writes", async () => {
+  const f = await resolvedUnits(), before = await snapshot();
+  const outcomes = await Promise.allSettled(["0", "0.00"].map(amount => f.click({ ...fieldIdentity(f.tax), action: "tax", amount })));
   expect(outcomes.filter(o => o.status === "fulfilled")).toHaveLength(1); expect(outcomes.filter(o => o.status === "rejected")).toHaveLength(1);
-  expect((await readPurchasingState(f.owner))?.state.version).toBe(f.currency.expectedVersion + 1);
+  expect((await readPurchasingState(f.owner))?.state).toMatchObject({ version: f.tax.expectedVersion + 1, effective: { tax: "0.00" } });
   onlyChanged(before, await snapshot(), interactionWrites);
 });
 

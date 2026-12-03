@@ -9,7 +9,7 @@ const selected:Selections = {materials:{0:'m'},target:'draft'};
 const answer = {nativePoUnit:'each',rollsPerItem:1,inventoryUnitsPerPurchaseUnit:'1'} as const;
 
 function resolve(material:Partial<Material>={}, s=selected, evidence=source, attachment='original') {
-  return resolvePurchasingReview('org',evidence,s,{vendors:async()=>[{id:'v',name:'Mill'}],materials:async()=>[{...stock,...material}],orders:async()=>[]},attachment);
+  return resolvePurchasingReview('org',evidence,s,{currency:async()=>'USD',vendors:async()=>[{id:'v',name:'Mill'}],materials:async()=>[{...stock,...material}],orders:async()=>[]},attachment);
 }
 
 describe('line-scoped staff unit evidence',()=>{

@@ -12,7 +12,7 @@ function session() {
   const original = { attachmentId, fileRecordId:"file", sha256:"1".repeat(64), fileName:"scan.png", mimeType:"image/png" };
   const deps = { readState:async()=>row, saveState:async(_s:unknown,_v:number,state:PurchasingState)=>{ row={id:"review",state}; return row.id; },
     readOriginal:async()=>({original:{...original},text:"",complete:false}), readIdentity:async()=>({original:{...original}}), identity:async()=>({status:"new" as const}),
-    catalog:{vendors:async()=>[{id:"v",name:"Paper Co"}],materials:async()=>[{id:"m",name:"Paper",sku:"P1",vendorSku:"V1",purchaseUnit:"case",conversion:"100",inventoryUnit:"each"}],orders:async()=>[]} };
+    catalog:{currency:async()=>"USD",vendors:async()=>[{id:"v",name:"Paper Co"}],materials:async()=>[{id:"m",name:"Paper",sku:"P1",vendorSku:"V1",purchaseUnit:"case",conversion:"100",inventoryUnit:"each"}],orders:async()=>[]} };
   const call = (args:Record<string,unknown>,goal:string,subjects:string[]=[]) => createVendorPurchasingBinding({attachmentIds:[attachmentId]},deps)
     .execute({arguments:args,context:{ scope, conversationId:scope.conversationId, goal, task:{missingInformation:subjects},
       permissions:["assistant.internal_staff","assistant.purchasing.attach_vendor_document","assistant.purchasing.create_draft_from_vendor_document"] } as unknown as AssistantOperatorTrustedContext});
