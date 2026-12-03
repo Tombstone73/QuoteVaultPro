@@ -240,6 +240,15 @@ Total 229.00`;
     expect(result.presentation?.cards[0]?.kind).toBe("missing_information");
     expect(h.state().review).toBeNull();
   });
+  it("grounds tax corrections in a complete amount, never a prefix or percentage",()=>{
+    const supported=(text:string,tax:string)=>purchasingCorrectionSupported({header:{tax}},text);
+    expect(supported('Tax is $1,000','1')).toBe(false);
+    expect(supported('Tax is $1,000','1000')).toBe(true);
+    expect(supported('Sales tax: $1,000.25','1000.25')).toBe(true);
+    for (const rate of ['7%','7 %','7 percent','7.25%']) expect(supported(`Tax is ${rate}`,rate.startsWith('7.25')?'7.25':'7')).toBe(false);
+    expect(supported('Tax is $7','7')).toBe(true);
+    expect(supported('No tax','0')).toBe(true);
+  });
   it("does not turn a staff pre-tax subtotal into a tax correction",async()=>{
     const h=session(original,grimco);
     await h.call({mode:"extract",attachmentId,evidence:{...confirmation,tax:null},target:"draft"},[attachmentId],undefined,"Prepare a separate new draft purchase order.");

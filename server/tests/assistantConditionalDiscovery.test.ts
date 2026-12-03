@@ -24,6 +24,8 @@ const original = jest.fn(async () => file);
 const extractedFile = jest.fn(async () => ({ attachment: { id: attachmentId, fileName: file.fileName, mimeType: file.mimeType }, extracted: await extractAssistantAttachment(file.buffer, file.fileName) }));
 const applyVendorDocument = jest.fn(async () => { throw new Error("A review must not apply a purchasing change"); });
 const states = new Map<string, PurchasingState>();
+const selected = new Map<string,string[]>();
+const pending = new Set<string>();
 const key = (s: Scope) => JSON.stringify([s.organizationId, s.userId, s.conversationId]);
 const readState = jest.fn(async (s: Scope) => {
   const state = states.get(key(s));
@@ -46,30 +48,46 @@ const grimcoRolls = [
 const nativeWrite = jest.fn(() => { throw new Error("Preparation must not write PO or inventory records"); });
 jest.unstable_mockModule("../db", () => ({ db: { insert: nativeWrite, update: nativeWrite, delete: nativeWrite, transaction: nativeWrite, execute: nativeWrite }, pool: {}, hasQuoteAttachmentPagesTable: () => false, hasPageCountStatusColumn: () => false }));
 jest.unstable_mockModule("../services/assistantImageAttachments", () => ({ assistantImageDto: jest.fn(), readAssistantOriginal: original, readAssistantExtractedFile: extractedFile,
-  getAssistantImageRows: async () => [{ id: attachmentId }], loadAssistantProviderAttachmentContext: async (_scope: unknown, ids: string[]) => ({ images: [],
+  getAssistantImageRows: async (owner: Scope, ids: string[]) => {
+    if (key(owner)!==key({...scope,conversationId})) throw Error('Foreign upload');
+    return ids.map(id=>({id}));
+  }, loadAssistantProviderAttachmentContext: async (_scope: unknown, ids: string[]) => ({ images: [],
     documents: await Promise.all(ids.map(async id => assistantFileModelContext(id, file.fileName, await extractAssistantAttachment(file.buffer, file.fileName), 16000))) }) }));
 jest.unstable_mockModule("../services/purchasing/vendorDocumentService", () => ({ applyVendorDocument, readVendorDocumentIdentity: async () => ({ status: "new" }) }));
 jest.unstable_mockModule("../services/assistant/vendorPurchasingStore", () => ({ readPurchasingState: readState, savePurchasingState: saveState,
+  selectPurchasingSource: async (s: Scope, ids: string[]) => {
+    const k = key(s), prior = states.get(k);
+    selected.set(k,[...ids]); pending.add(k);
+    if (prior && (ids.length !== 1 || prior.original.attachmentId !== ids[0])) states.delete(k);
+  },
+  recoverPurchasingSource: async (s: Scope) => {
+    if (pending.has(key(s))) throw Error('Replacement not yet published');
+    const state = states.get(key(s));
+    return state ? {original:state.original, version:state.version, awaitingInput:!state.review, hasSourceChecks:!!state.sourceChecks, requiresDraftPermission:state.selections.target === 'draft'} : null;
+  },
   purchasingCatalog: { vendors: async (org: string, name: string) => org === scope.organizationId ? [vendor, grimco].filter(v => v.name === name) : [],
     materials: async (org: string, vendorId: string, sku: string | null, _description: string | null, choice: string | null) => {
       if (org !== scope.organizationId) return [];
       if (vendorId === grimco.id && !choice) return grimcoRolls.filter(m => m.sku === sku || (m.preferredVendorId === vendorId && m.vendorSku === sku));
       return vendorId !== vendor.id ? [] : choice === laminate.sku ? [laminate] : (sku === material.vendorSku || choice === material.sku) ? [material] : [];
     }, orders: async () => [] } }));
-beforeEach(() => { jest.clearAllMocks(); states.clear(); file = txt; });
+beforeEach(() => { jest.clearAllMocks(); states.clear(); selected.clear(); pending.clear(); file = txt; });
 
 const list = { toolName: "application.operations", arguments: {} };
 const prepare = { toolName: "application.prepare_change", arguments: { operation: purchasing, arguments: { mode: "extract", attachmentId, evidence } } };
 const context = assistantContextEnvelopeSchema.parse({ contextVersion: "v1", route: "/", pageTitle: "Home", capturedAt: "2026-12-01T00:00:00Z", unsavedChanges: false });
 const resolver = { resolveProvider: async () => ({ enabled: true, provider: "openai", model: "fixture", apiKey: "fixture", endpoint: "https://fixture.invalid" }) };
 
-async function conversation(permissions: string[]) {
+async function conversation(permissions: string[], conversationId = 'fixture-discovery', messages: any[] = []) {
   const { AssistantService } = await import("../services/assistant/assistantService");
-  const messages: any[] = [];
   const row = { ...scope, id: conversationId, status: "active", messages };
   let task: any;
   const repo = { getConversation: async () => structuredClone(row), getLatestAssistantMessage: async () => messages.at(-1) ?? null,
     createFoundationTurn: async (input: any) => {
+      if (input.attachmentIds.length) {
+        expect(selected.get(key({...scope,conversationId}))).toEqual(input.attachmentIds);
+        pending.delete(key({...scope,conversationId}));
+      }
       if (input.materialTaskTransition) {
         expect(input.materialTaskTransition.taskId).toBe(task.id);
         expect(input.materialTaskTransition.expectedQuestion).toBeNull();
@@ -84,7 +102,7 @@ async function conversation(permissions: string[]) {
     } };
   const tasks = { getActive: async () => structuredClone(task?.status === "active" ? task : null), create: async (input: any) => task = { ...input, id: "fixture-task", status: "active", entityReferences: [], semanticChanges: {}, missingInformation: [] },
     update: async ({ patch }: any) => Object.assign(task, patch) };
-  return async (message: string, attachmentIds: string[], calls: { toolName: string; arguments: Record<string, unknown> }[] | AssistantOperatorDecisionProvider) => {
+  return async (message: string, attachmentIds: string[], calls: { toolName: string; arguments: Record<string, unknown> }[] | AssistantOperatorDecisionProvider, page = context) => {
     const observed: AssistantOperatorObservation[] = [];
     const provider: AssistantOperatorDecisionProvider = { decide: async input => {
       const { step, observations } = input;
@@ -94,7 +112,7 @@ async function conversation(permissions: string[]) {
     } };
     const service = new AssistantService(repo as any, { getCapabilities: async () => ({ enabled: true, toolsEnabled: true, providerConfigured: true }) },
       undefined, undefined, undefined, undefined, undefined, () => provider, tasks, undefined, undefined, resolver as any);
-    const result = await service.createTurn(scope, conversationId, { userId: scope.userId, email: null, ipAddress: null, userAgent: null, permissions }, { message, context, attachmentIds });
+    const result = await service.createTurn(scope, conversationId, { userId: scope.userId, email: null, ipAddress: null, userAgent: null, permissions }, { message, context:page, attachmentIds });
     return Object.assign(observed, { turnResult: result });
   };
 }
@@ -116,6 +134,24 @@ test("the same staff conversation discovers upload guidance, then prepares with 
   expect(after.turnResult.assistantMessage.content).toMatch(/existing PO.*new|new.*existing PO/i);
   expect(original).toHaveBeenCalledWith({ ...scope, conversationId }, attachmentId);
   expect(saveState).toHaveBeenCalledWith({ ...scope, conversationId }, 0, expect.objectContaining({ review: null, source: evidence }));
+});
+
+test('a submitted replacement invalidates the review even if its extraction fails before turn persistence', async () => {
+  const turn = await conversation([staff,purchasingGrant,'assistant.purchasing.create_draft_from_vendor_document']);
+  await turn('Review this invoice.',[attachmentId],[prepare]);
+  const ownerKey = key({...scope,conversationId});
+  expect(states.has(ownerKey)).toBe(true);
+  const replacement = '00000000-0000-4000-8000-000000000043';
+  extractAssistantAttachment.mockImplementationOnce(async () => {
+    expect(selected.get(ownerKey)).toEqual([replacement]);
+    expect(states.has(ownerKey)).toBe(false);
+    throw Error('Replacement unreadable');
+  });
+  await expect(turn('Use this instead.',[replacement],[])).rejects.toThrow('Replacement unreadable');
+  extractAssistantAttachment.mockClear();
+  await expect(turn('create the po',[],[])).rejects.toMatchObject({code:'ASSISTANT_DOCUMENT_SOURCE_UNAVAILABLE'});
+  expect(extractAssistantAttachment).not.toHaveBeenCalled();
+  expect(applyVendorDocument).not.toHaveBeenCalled();
 });
 
 test("requesting preparation with an unuploaded ID cannot enter the purchasing binding", async () => {
@@ -259,7 +295,9 @@ test("GRIMCO single-roll items with exact SKUs reach GO review only after missin
     subtotal: "967.94", freight: "0.00", tax: null, total: null, otherSourceValues: [{ description: "Total before tax", amount: "967.94" }] };
   file = { ...txt, fileName: "grimco-confirmation.txt", buffer: Buffer.from(["GRIMCO Order Confirmation CONF-42 2026-11-30 USD", ...lines.map(l => l.excerpt),
     "Merchandise subtotal 967.94", "Shipping 0.00", "Total before tax 967.94"].join("\n")) };
-  const turn = await conversation([staff, purchasingGrant, "assistant.purchasing.create_draft_from_vendor_document"]);
+  const permissions = [staff, purchasingGrant, "assistant.purchasing.create_draft_from_vendor_document"];
+  const messages: any[] = [];
+  const turn = await conversation(permissions,conversationId,messages);
   const state = () => states.get(key({ ...scope, conversationId }))!;
   const operation = (args: Record<string, unknown>) => ({ toolName: prepare.toolName, arguments: { operation: purchasing, arguments: args } });
   const first = await turn("Prepare a new draft PO to track this purchase.", [attachmentId], [operation({ mode: "extract", attachmentId, target: "draft", evidence: source })]);
@@ -267,6 +305,20 @@ test("GRIMCO single-roll items with exact SKUs reach GO review only after missin
   expect(first.turnResult.assistantMessage.content).toMatch(/how much tax/i);
   expect(first.turnResult.assistantMessage.structuredCards).not.toContainEqual(expect.objectContaining({ kind: "action_proposal" }));
   extractAssistantAttachment.mockClear();
+  original.mockClear();
+  const beforeResume = structuredClone(state());
+  messages.push(...Array.from({length:42},(_,i)=>({conversationId,role:i%2?'assistant':'user',provider:'operator_runtime',content:'Unrelated page observation',structuredCards:[]})));
+  permissions.pop();
+  await expect(turn('create the po',[],[])).rejects.toMatchObject({code:'ASSISTANT_DOCUMENT_HISTORY_FORBIDDEN'});
+  permissions.push('assistant.purchasing.create_draft_from_vendor_document');
+  const otherTurn = await conversation(permissions,'different-conversation');
+  const other = await otherTurn('Can I prepare a PO?',[],[list]);
+  expect(other[0]).toMatchObject({result:{data:{operations:expect.arrayContaining([expect.objectContaining({name:purchasing,availability:'needs_input'})])}}});
+  const resumed = await turn('create the po', [], {decide: async () => { throw new Error('A PO resume must not need a provider decision'); }},{...context,route:'/customers',pageTitle:'Customers'});
+  expect(resumed.turnResult.assistantMessage.structuredCards).toMatchObject([{kind:'missing_information', details:{fieldDecision:{field:'tax',expectedVersion:beforeResume.version,sourceAttachmentId:attachmentId}}}]);
+  expect(state()).toEqual(beforeResume);
+  expect(original).not.toHaveBeenCalled();
+  expect(extractAssistantAttachment).not.toHaveBeenCalled();
 
   const corrected = await turn("No tax was charged.", [], await fromPrompt(prompt => {
     if (!prompt.observations.length) return call(prepare.toolName, operation({ mode: "inspect" }).arguments);

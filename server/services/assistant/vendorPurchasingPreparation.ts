@@ -49,6 +49,13 @@ export function purchasingCorrectionSupported(patch: Correction, message: string
     const token = v === null ? "(?:unknown|missing|unspecified)" : escaped(v.trim());
     const positive = new RegExp(`\\b${label}\\s*(?:(?:is|to|as|of|at)\\s+)?[:=$]?\\s*${token}(?![\\w.]\\d|[\\w])`,"i");
     return parts.some(c=>{
+      if (['tax','freight','subtotal','total','unitCost','lineTotal','otherCharge'].includes(key) && v!==null) {
+        if (/^0(?:\.0+)?$/.test(v) && new RegExp(`\\b(?:no|free|zero)\\s+${label}\\b`, 'i').test(c)) return true;
+        const amount=new RegExp(`\\b${label}\\s*(?:(?:is|to|as|of|at)\\s+)?[:=]?\\s*\\$?\\s*((?:\\d{1,3}(?:,\\d{3})+|\\d+)(?:\\.\\d+)?)(?!\\w|[.,]\\d|\\s*(?:%|percent\\b|per\\s+cent\\b))`, 'i').exec(c);
+        if (!amount || /\b(?:before|excluding|pre|without)[\s-]+$/i.test(c.slice(0,amount.index))) return false;
+        const proposed=v.trim().replace(/^\$\s*/, '');
+        return /^(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?$/.test(proposed) && proposed.replace(/,/g,'')===amount[1]!.replace(/,/g,'');
+      }
       const assignment=positive.exec(c);
       return (assignment !== null && !(key === "tax" && /\b(?:before|excluding|pre|without)[\s-]+$/i.test(c.slice(0,assignment.index)))) ||
         (v !== null && /^0(?:\.0+)?$/.test(v) && new RegExp(`\\b(?:no|free|zero)\\s+${label}\\b`,"i").test(c));
@@ -87,7 +94,11 @@ export function purchasingCorrectionSupported(patch: Correction, message: string
   }
   if (patch.otherCharges) {
     if (!patch.otherCharges.length) { if(!clauses.some(c=>/^(?:please\s+)?(?:remove|clear)\s+all\s+other\s+charges[.!]?$/i.test(c))) return false; }
-    else if (!clauses.some(c=>/^(?:please\s+)?replace\s+all\s+other\s+charges\b/i.test(c)) || !patch.otherCharges.every(c=>c.amount!==null && clauses.some(p=>contains(p,c.description)&&contains(p,c.amount!)))) return false;
+    else if (!clauses.some(c=>/^(?:please\s+)?replace\s+all\s+other\s+charges\b/i.test(c)) || !patch.otherCharges.every(c=>{
+      if(c.amount===null) return false;
+      aliases.otherCharge=escaped(c.description.trim());
+      return field('otherCharge',c.amount);
+    })) return false;
   }
   return Object.entries(patch.header ?? {}).every(([k,v])=>field(k,v)) && (patch.lines ?? []).every(l=>{
     const lineClauses=clauses.filter(c=>{const refs=Array.from(c.matchAll(/\bline\s+#?(\d+)\b/ig));return refs.length===1 && Number(refs[0]![1])===l.index+1;});

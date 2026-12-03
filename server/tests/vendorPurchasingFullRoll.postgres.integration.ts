@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, test } from "@jest/globals";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import express from "express";
@@ -87,9 +87,11 @@ async function fixture(conversion: string | null = "675", image = false, waste: 
   const bytes = sharp ? await sharp(Buffer.from(svg)).png().toBuffer() : Buffer.from(JSON.stringify(evidence)), localPath = attachmentId + (image ? ".png" : ".txt"), originalPath = path.join(storageRoot, localPath);
   await writeFile(originalPath, bytes);
   await db.insert(schema.aiConversations).values({ id: conversationId, orgId: org, userId: actor, title: "Synthetic full roll review" });
-  await db.insert(schema.fileRecords).values({ id: fileId, organizationId: org, originalFilename: fileName, mimeType, sizeBytes: bytes.length, lifecycleState: "stored_hot", createdByUserId: actor });
+  const uploadMessageId = randomUUID();
+  await db.insert(schema.aiMessages).values({id:uploadMessageId,orgId:org,conversationId,actorUserId:actor,role:'user',sequence:0,content:'Review this original.'});
+  await db.insert(schema.fileRecords).values({ id: fileId, organizationId: org, originalFilename: fileName, mimeType, sizeBytes: bytes.length, checksum:createHash('sha256').update(bytes).digest('hex'), lifecycleState: "stored_hot", createdByUserId: actor });
   await db.insert(schema.storagePlacements).values({ fileRecordId: fileId, providerConfigId: providerId, localPathRef: localPath, sizeBytes: bytes.length });
-  await db.insert(schema.aiMessageAttachments).values({ id: attachmentId, orgId: org, conversationId, uploadedByUserId: actor, fileRecordId: fileId, originalFilename: fileName, mimeType, sizeBytes: bytes.length });
+  await db.insert(schema.aiMessageAttachments).values({ id: attachmentId, orgId: org, conversationId, messageId:uploadMessageId, uploadedByUserId: actor, fileRecordId: fileId, originalFilename: fileName, mimeType, sizeBytes: bytes.length });
   const context = assistantContextEnvelopeSchema.parse({ contextVersion: "v1", route: "/purchase-orders", pageTitle: "Purchasing", unsavedChanges: false, capturedAt: new Date().toISOString() });
   const owner = { organizationId: org, userId: actor, conversationId };
   const trusted = { scope: { organizationId: org, userId: actor }, actor: { userId: actor, email: null, organizationRole: "owner" }, correlationId: randomUUID(), conversationId, permissions, context, goal: "Prepare a new draft purchase order from this invoice for my confirmation." };

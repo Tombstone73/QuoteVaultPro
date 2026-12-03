@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { purchasingReviewSchema } from "./purchasingAssistantCommands";
+import { purchaseChargeAmount } from './purchaseOrderWorkflow';
 export { productionJobListInputSchema, productionJobListResultSchema } from "./productionJobList";
 export {
   analyticsCustomerBalanceInputSchema,
@@ -1103,7 +1104,11 @@ export const purchasingUnitDecisionSchema = z.object({ ...purchasingUnitIdentity
   stage: z.enum(['question', 'correction']), canConfirm: z.boolean(),
 }).strict();
 export type PurchasingUnitDecision = z.infer<typeof purchasingUnitDecisionSchema>;
+export const purchasingFieldDecisionSchema = z.object({ ...purchasingChoiceIdentity, field:z.enum(['currency','tax']), question:z.string().min(1) }).strict();
+export type PurchasingFieldDecision = z.infer<typeof purchasingFieldDecisionSchema>;
 export const vendorPurchasingInteractionSchema = z.discriminatedUnion('action', [
+  z.object({ ...purchasingChoiceIdentity, action:z.literal('currency'), decision:z.enum(['yes','no']) }).strict(),
+  z.object({ ...purchasingChoiceIdentity, action:z.literal('tax'), amount:z.string().pipe(purchaseChargeAmount) }).strict(),
   z.object({ ...purchasingUnitIdentity, action: z.literal('unit'), decision: z.enum(['yes', 'no', 'correct', 'resume']) }).strict(),
   z.object({ ...purchasingLineIdentity, action: z.literal('select'), materialId: purchasingMaterialChoiceSchema.shape.materialId }).strict(),
   z.object({ ...purchasingLineIdentity, action: z.literal('dismiss'), materialId: purchasingMaterialChoiceSchema.shape.materialId }).strict(),

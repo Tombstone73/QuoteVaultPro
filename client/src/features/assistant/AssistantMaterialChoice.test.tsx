@@ -26,12 +26,12 @@ const button = (label: string) => Array.from(host.querySelectorAll("button")).fi
 
 const unitIdentity = { reviewId: "review-A", expectedVersion: 3, lineIndex: 0, sourceAttachmentId: "12400000-0000-4000-b000-000000000123", materialId: film.materialId };
 const postUnit = jest.fn<NonNullable<React.ComponentProps<typeof ResultCards>["onMaterialChoice"]>>();
-function renderUnit({ stage = "question", canConfirm = true, disabledReason, unverified = false, attachmentId = unitIdentity.sourceAttachmentId, conversion = "1", version = 3, conflict = false }:
-  { stage?: "question" | "correction"; canConfirm?: boolean; disabledReason?: string; unverified?: boolean; attachmentId?: string; conversion?: string; version?: number; conflict?: boolean } = {}) {
+function renderUnit({ stage = "question", canConfirm = true, disabledReason, unverified = false, attachmentId = unitIdentity.sourceAttachmentId, conversion = "1", version = 3, conflict = false, acknowledgement }:
+  { stage?: "question" | "correction"; canConfirm?: boolean; disabledReason?: string; unverified?: boolean; attachmentId?: string; conversion?: string; version?: number; conflict?: boolean; acknowledgement?: string } = {}) {
   postUnit.mockReset().mockResolvedValue(undefined);
   const parameters = [{ label: "Transcription", value: unverified ? "Unverified transcription" : "Checked by staff against complete original; not machine-verified." }, { label: "Line 1", value: "VINYL | Film | 2 EA @ 50; extended 100.\nSource excerpt: 2 EA matte rolls" }];
   parameters.push({label:"Original", value:"invoice.pdf"}, {label:"Matched vendor",value:"Film supplier"}, ...Object.entries({Name:"Matte vinyl", SKU:"MV-54", Form:"roll", Width:"54 in", Length:"150 ft", "Purchase unit":"roll", "Inventory unit":"each", "Inventory units per purchase unit":conversion}).map(([label,value]) => ({label:`Material: ${label}`,value})));
-  const details = { reviewKind: "vendor_purchasing", sourceAttachmentId: attachmentId, parameters, unitDecision: { ...unitIdentity, expectedVersion:version, question: "Does each EA on this line mean one roll?", stage, canConfirm }, ...(conflict && {materialSelection:{reviewId:unitIdentity.reviewId, expectedVersion:version, sourceAttachmentId:attachmentId, lines:[{lineIndex:0,candidates:[{...film, dimensionConflict:true}]}]}}) };
+  const details = { reviewKind: "vendor_purchasing", sourceAttachmentId: attachmentId, parameters, acknowledgement, unitDecision: { ...unitIdentity, expectedVersion:version, question: "Does each EA on this line mean one roll?", stage, canConfirm }, ...(conflict && {materialSelection:{reviewId:unitIdentity.reviewId, expectedVersion:version, sourceAttachmentId:attachmentId, lines:[{lineIndex:0,candidates:[{...film, dimensionConflict:true}]}]}}) };
   act(() => root.render(<article><ResultCards cards={[{kind:"missing_information", title:"Vendor document review", summary:"Review the units", sourceLinks:[], details}]} context={{} as never} executionPlans={{}} conversationId="chat/A" onCancelPlan={async () => {}} onCreatePlan={async () => {}} onConfirmPlan={async () => {}} onMaterialChoice={postUnit} materialDisabledReason={disabledReason} /></article>));
 }
 
@@ -99,6 +99,57 @@ test("native edit opens for the reviewed material, cancellation is inert, and sa
   await act(async () => button("Simulate native save").click());
   expect(postUnit.mock.calls).toEqual([[{...unitIdentity, action:"unit", decision:"resume"}]]);
   expect(host.querySelector('[role="dialog"]')).toBeNull();
+  renderUnit({version:4, acknowledgement:"Reloaded the saved Material terms for line 1."});
+  expect(host.querySelector('[role="status"]')?.textContent).toBe("Reloaded the saved Material terms for line 1.");
+  expect(button("Yes").disabled).toBe(false);
+  expect(postUnit).not.toHaveBeenCalled();
+});
+
+const headerIdentity = {reviewId:unitIdentity.reviewId, sourceAttachmentId:unitIdentity.sourceAttachmentId};
+function renderField(field: "currency" | "tax", version: number, acknowledgement: string, overrides: {sourceAttachmentId?: string; disabledReason?: string} = {}) {
+  const question = field === "currency" ? "Are the amounts in USD?" : "How much tax did the vendor charge in USD?";
+  const details = {reviewKind:"vendor_purchasing", sourceAttachmentId:overrides.sourceAttachmentId ?? headerIdentity.sourceAttachmentId, parameters:[{label:"Original", value:"invoice.pdf"}], acknowledgement, fieldDecision:{...headerIdentity, expectedVersion:version, field, question}};
+  act(() => root.render(<article><ResultCards cards={[{kind:"missing_information", title:"Vendor document review", summary:"Review", sourceLinks:[], details}]} context={{} as never} executionPlans={{}} conversationId="chat/A" onCancelPlan={async () => {}} onCreatePlan={async () => {}} onConfirmPlan={async () => {}} onMaterialChoice={postUnit} materialDisabledReason={overrides.disabledReason} /></article>));
+}
+
+test.each([["Yes, USD", "yes"], ["No, another currency", "no"]])("unit acknowledgement precedes currency question; %s submits one scoped answer", async (label, decision) => {
+  renderUnit();
+  await act(async () => button("Yes").click());
+  expect(host.textContent).not.toContain("Confirmed the purchase unit");
+  renderField("currency", 4, "Confirmed the purchase unit for Matte vinyl on line 1.");
+  expect(host.querySelector('[role="status"]')?.textContent).toBe("Confirmed the purchase unit for Matte vinyl on line 1.");
+  expect(host.querySelector("h4")?.textContent).toBe("Are the amounts in USD?");
+  expect(host.querySelector("input")).toBeNull();
+  await act(async () => { button(label).click(); button(label).click(); });
+  expect(postUnit.mock.calls).toEqual([[{...unitIdentity, action:"unit", decision:"yes"}], [{...headerIdentity, expectedVersion:4, action:"currency", decision}]]);
+  expect(button("GO")).toBeUndefined();
+});
+
+test.each(["0", "12.30"])("tax requires explicit valid decimal input and sends %s exactly", async amount => {
+  postUnit.mockReset().mockResolvedValue(undefined);
+  renderField("tax", 5, "Currency confirmed as USD.");
+  const input = host.querySelector("input")!;
+  expect(input.labels?.[0].textContent).toBe("Tax amount (USD)");
+  const change = (value:string) => act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
+    input.dispatchEvent(new Event("input", {bubbles:true}));
+  });
+  for (const value of ["", "-1", "0.001", "1e2", "100000000"]) {
+    change(value);
+    expect(button("Save tax amount").disabled).toBe(true);
+    act(() => { input.form!.dispatchEvent(new Event("submit", {bubbles:true, cancelable:true})); });
+  }
+  expect(postUnit).not.toHaveBeenCalled();
+  change(amount);
+  await act(async () => button("Save tax amount").click());
+  expect(postUnit.mock.calls).toEqual([[{...headerIdentity, expectedVersion:5, action:"tax", amount}]]);
+});
+
+test("an earlier or mismatched field card cannot answer for another review", () => {
+  renderField("currency", 3, "", {disabledReason:"Earlier review."});
+  expect(button("Yes, USD").disabled).toBe(true);
+  renderField("currency", 3, "", {sourceAttachmentId:"different-source"});
+  expect(button("Yes, USD")).toBeUndefined();
 });
 
 test("a stale recheck never reopens the editor or silently confirms new terms", async () => {

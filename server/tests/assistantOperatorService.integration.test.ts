@@ -76,6 +76,7 @@ describe("AssistantService Operator Runtime integration", () => {
     const replacement = "01000000-0000-4000-8000-000000000002";
     const load = jest.fn(async (_scope: unknown, ids: string[]) => ({ documents: [`current excerpt ${ids.join()}`], images: [] }));
     jest.doMock("../services/assistantImageAttachments", () => ({ getAssistantImageRows: async () => [], loadAssistantProviderAttachmentContext: load }));
+    jest.doMock("../services/assistant/vendorPurchasingStore", () => ({selectPurchasingSource: async () => undefined, recoverPurchasingSource: async () => null}));
     jest.doMock("../services/assistantAttachmentExtraction", () => ({}));
     jest.doMock("../services/assistant/fulfillmentOperationsService", () => ({}));
     const { AssistantService } = await import("../services/assistant/assistantService");
@@ -125,6 +126,7 @@ describe("AssistantService Operator Runtime integration", () => {
       }
     } finally {
       diagnostic.mockRestore();
+      jest.dontMock("../services/assistant/vendorPurchasingStore");
       jest.dontMock("../services/assistantImageAttachments");
       jest.dontMock("../services/assistantAttachmentExtraction");
       jest.dontMock("../services/assistant/fulfillmentOperationsService");
@@ -187,11 +189,13 @@ describe("AssistantService Operator Runtime integration", () => {
     tasks.getActive = jest.fn(async () => tasks.task);
     const resume = jest.spyOn(orderIntakeService, "continuePurchaseOrder").mockResolvedValue({ handled: true, response: "Review the corrected Yard Signs PO proposal.", cards: [{ kind: "missing_information", title: "PO review", summary: "Review", sourceLinks: [] }] });
     const provider = { decide: jest.fn(async () => { throw new Error("must resume the pending PO first"); }) };
+    const repo = repository(), chat = await repo.getConversation();
     try {
       for (const message of ["product should be yard signs", "1. use the product ‘yard signs’ 2. use the PO pricing"]) {
-        const service = new AssistantService(repository() as any, { getCapabilities: async () => ({ enabled: true, toolsEnabled: true, providerConfigured: true }) }, undefined, undefined, undefined, undefined, undefined, () => provider as any, tasks, undefined, semanticOnlyExecutor as any, operatorProviderResolver as any);
+        const service = new AssistantService(repo as any, { getCapabilities: async () => ({ enabled: true, toolsEnabled: true, providerConfigured: true }) }, undefined, undefined, undefined, undefined, undefined, () => provider as any, tasks, undefined, semanticOnlyExecutor as any, operatorProviderResolver as any);
         const result = await service.createTurn(scope, "conversation_1", { ...actor, permissions: ["assistant.internal_staff", "assistant.orders.create"] }, { message, context });
         expect(result.assistantMessage.content).toContain("corrected Yard Signs PO proposal");
+        chat.messages.push(result.userMessage, {...result.assistantMessage, provider:'operator_runtime'});
         expect(resume).toHaveBeenLastCalledWith({ ...scope, conversationId: "conversation_1", message });
         expect(tasks.task.domain).toBe("purchase_orders");
       }

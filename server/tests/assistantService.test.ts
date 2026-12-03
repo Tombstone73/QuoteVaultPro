@@ -1,6 +1,10 @@
 import { beforeAll, beforeEach, describe, expect, jest, test } from "@jest/globals";
 import { assistantContextEnvelopeSchema } from "@shared/assistantContracts";
 
+// This suite supplies its own repository. Importing a native adapter must not
+// require credentials, and an accidental SQL call must not reach a database.
+jest.unstable_mockModule('../db', () => ({db:{}, pool:{}, hasQuoteAttachmentPagesTable:()=>false, hasPageCountStatusColumn:()=>false}));
+
 jest.unstable_mockModule("../services/assistant/assistantCapabilities", () => ({
   OrganizationAssistantCapabilityResolver: class { async isEnabled() { return false; } },
   getAssistantCapabilityProjection: async () => ({

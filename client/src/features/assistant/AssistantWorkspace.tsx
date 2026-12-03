@@ -7,6 +7,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { cn } from "@/lib/utils";
 import { useArchiveAssistantConversations, useAssistantConversation, useAssistantConversationPlans, useAssistantConversations, useCancelAssistantPlan, useCancelAssistantReportResolution, useCanonicalProductIntentInteraction, useConfirmAssistantQuoteInternalNote, useCreateAssistantConversation, useCreateAssistantExecutionPlan, useSelectAssistantReportResolution, useSubmitAssistantOrderOptionSelections, useUpdateAssistantConversation } from "@/hooks/useAssistantApi";
 import { useAssistantWorkspace } from "./AssistantWorkspaceProvider";
+import { useConversationSelection } from "./useConversationSelection";
 import type { AssistantPresentation } from "./types";
 import type { AssistantContextEnvelope } from "./types";
 import type { AssistantStructuredCard } from "@shared/assistantContracts";
@@ -23,9 +24,9 @@ import { useAssistantConversationScroll } from "./useAssistantConversationScroll
 import { AssistantConversationSidebar } from "./AssistantConversationManagement";
 import { AssistantWorkingIndicator, resolveAssistantWorkingState, TurnElapsed } from "./AssistantWorkingIndicator";
 import { AssistantComposerInputs, AssistantImagePreviews } from "./AssistantComposerInputs";
-import { AssistantMaterialChoice, AssistantUnitDecision } from "./AssistantMaterialChoice";
+import { AssistantFieldDecision, AssistantMaterialChoice, AssistantUnitDecision } from "./AssistantMaterialChoice";
 import { useVendorPurchasingInteraction } from "@/hooks/useAssistantApi";
-import { purchasingMaterialSelectionSchema, purchasingUnitDecisionSchema, type VendorPurchasingInteraction } from "@shared/assistantContracts";
+import { purchasingFieldDecisionSchema, purchasingMaterialSelectionSchema, purchasingUnitDecisionSchema, type VendorPurchasingInteraction } from "@shared/assistantContracts";
 import { assistantImageUrl, type AssistantDraftImage } from "./useAssistantDraftImages";
 import { apiFetchBlob } from "@/lib/queryClient";
 import type { AssistantResponseState } from "@shared/assistantContracts";
@@ -595,6 +596,9 @@ export function ResultCards({
       const parsed = purchasingMaterialSelectionSchema.safeParse(card.details?.materialSelection);
       const selection = !incomplete && parsed.success && parsed.data.sourceAttachmentId === attachmentId ? parsed.data : null;
       const parsedUnit = purchasingUnitDecisionSchema.safeParse(card.details?.unitDecision);
+      const parsedField = purchasingFieldDecisionSchema.safeParse(card.details?.fieldDecision);
+      const field = !incomplete && parsedField.success && parsedField.data.sourceAttachmentId === attachmentId ? parsedField.data : null;
+      const acknowledgement = text(card.details?.acknowledgement);
       const conflict = selection?.lines[0]?.candidates.some(option => option.dimensionConflict && parsedUnit.success && option.materialId === parsedUnit.data.materialId);
       const unit = !incomplete && !conflict && parsedUnit.success && parsedUnit.data.sourceAttachmentId === attachmentId ? parsedUnit.data : null;
       const disabledReason = materialDisabledReason ?? (!onMaterialChoice || !conversationId ? "This review is read-only." : unit && !rows.some(row => row.label === `Line ${unit.lineIndex + 1}`) ? "The document line is unavailable. Request a fresh review." : undefined);
@@ -608,13 +612,14 @@ export function ResultCards({
       </div>)}</dl>;
       return <section key={index} className="space-y-2 rounded-xl border border-border/70 bg-card px-3 py-3 text-sm">
         <h3 className="font-semibold">{card.title}</h3>
+        {acknowledgement && <p role="status" className="text-sm">{acknowledgement}</p>}
         {unit ? <AssistantUnitDecision key={`${conversationId}:${unit.reviewId}:${unit.expectedVersion}:${unit.lineIndex}:${unit.materialId}`} unit={unit} disabledReason={disabledReason} onChoice={action => onMaterialChoice!(action)}>
           <div className="grid gap-2 lg:grid-cols-2">
             {[{title:"Document context", entries:contextRows}, {title:"Material catalog", entries:materialRows}].map(({title,entries}) => <div key={title} className="min-w-0 rounded-md border bg-muted/30 p-3"><h5 className="font-semibold">{title}</h5>
               {entries.length ? <dl>{entries.map(({label,value}) => <div key={label} className="mt-1.5"><dt className="text-xs text-muted-foreground">{label}</dt><dd className="whitespace-pre-wrap break-words">{value}</dd></div>)}</dl> : <p>Details unavailable. Request a fresh review.</p>}
             </div>)}
           </div>
-        </AssistantUnitDecision> : selection && line ? <AssistantMaterialChoice key={`${selection.reviewId}:${selection.expectedVersion}:${line.lineIndex}`} line={`Document line ${line.lineIndex + 1}: ${excerpt || "Source wording unavailable. Check the original document."}`} candidates={line.candidates}
+        </AssistantUnitDecision> : field ? <AssistantFieldDecision key={`${conversationId}:${field.reviewId}:${field.expectedVersion}:${field.field}`} field={field} disabledReason={disabledReason} onChoice={action => onMaterialChoice!(action)} /> : selection && line ? <AssistantMaterialChoice key={`${selection.reviewId}:${selection.expectedVersion}:${line.lineIndex}`} line={`Document line ${line.lineIndex + 1}: ${excerpt || "Source wording unavailable. Check the original document."}`} candidates={line.candidates}
           disabledReason={disabledReason}
           onChoice={action => onMaterialChoice!({ ...action, reviewId: selection.reviewId, expectedVersion: selection.expectedVersion, sourceAttachmentId: selection.sourceAttachmentId, lineIndex: line.lineIndex })} />
           : <p>{incomplete ? "The full transcription is unavailable. Request a fresh review before verifying it." : question ?? card.summary}</p>}
@@ -935,9 +940,7 @@ function ConversationContent() {
   }, [executionPlans, persistedPlans.data]);
   const canonicalInteraction = useCanonicalProductIntentInteraction();
   const materialInteraction = useVendorPurchasingInteraction();
-  React.useEffect(() => {
-    if (!activeConversationId && conversations.data?.[0]) setActiveConversationId(conversations.data[0].id);
-  }, [activeConversationId, conversations.data]);
+  useConversationSelection(capabilities?.actorScope, enabled ? conversations.data : undefined, activeConversationId, setActiveConversationId);
 
   const createNew = async () => {
     const conversation = await createConversation.mutateAsync();
@@ -1088,7 +1091,7 @@ function ConversationContent() {
                 const content = clarifications.some(view => view.incomplete || (view.purchasing && message.content === view.question)) ? null : reviewFirst && message.content ? <details className="mt-2 text-sm"><summary className="cursor-pointer font-medium">Full assistant response</summary>{narrative}</details> : narrative;
                 const materialDisabledReason = index !== messages.length - 1 ? "Earlier review. Continue with the latest message."
                   : !toolsEnabled || detail.data?.status !== "active" || message.responseState?.kind === "permission_denied" ? "This review is read-only."
-                  : activeTurn ? "Wait for the current response before choosing a material." : undefined;
+                  : activeTurn ? "Wait for the current response before updating this review." : undefined;
                 return <article key={message.id} className="max-w-3xl">{!reviewFirst && content}<ResultCards cards={message.structuredCards ?? []} presentation={message.presentation} responseState={message.responseState} context={context} conversationId={activeConversationId}
                   materialDisabledReason={materialDisabledReason} onMaterialChoice={activeConversationId && !materialDisabledReason ? interaction => materialInteraction.mutateAsync({ conversationId: activeConversationId, interaction }) : undefined}
                   onCancelPlan={(planId, expectedPlanVersion) => cancelPlan.mutateAsync({ planId, expectedPlanVersion })} onConfirmPlan={confirmQuoteNotePlan} onCreatePlan={createPlanFromProposal} onCanonicalInteraction={applyCanonicalInteraction} executionPlans={restoredExecutionPlans} cancellingPlanId={cancelPlan.isPending ? cancelPlan.variables.planId : undefined} confirmingPlanId={confirmPlan.isPending ? confirmPlan.variables.planId : undefined} diagnosticsEnabled={Boolean(capabilities?.diagnosticsEnabled)} correlationId={message.correlationId} onRetry={previousUserMessage ? () => void retry(previousUserMessage) : undefined} onSubmitSuggestion={(prompt) => void submitSuggestedPrompt(prompt)} />{reviewFirst && content}<time className="mt-2 block text-[11px] text-muted-foreground">{new Date(message.createdAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</time><TurnElapsed timing={turnTimings?.[`${activeConversationId}:${message.id}`]} /></article>;

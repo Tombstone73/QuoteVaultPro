@@ -1,5 +1,5 @@
 import { db } from "../db";
-import { purchasingCatalog } from "../services/assistant/vendorPurchasingStore";
+import { purchasingCatalog, recoverPurchasingSource } from "../services/assistant/vendorPurchasingStore";
 import { PgDialect } from "drizzle-orm/pg-core";
 import type { SQL } from "drizzle-orm";
 import { materials } from "@shared/schema";
@@ -15,6 +15,26 @@ function capture(rows: unknown[] = []) {
 }
 
 beforeEach(() => jest.clearAllMocks());
+
+test.each(['current','foreign review','replaced','removed replacement','multiple','removed','hash','identity','deleted'])('recover purchasing source from scoped persisted metadata: %s', async scenario => {
+  const scope = {organizationId:'tenant',userId:'staff',conversationId:'chat'};
+  const original = {attachmentId:'a',fileRecordId:'f',fileName:'invoice.pdf',mimeType:'application/pdf',sha256:'a'.repeat(64)};
+  const state = {original,version:8,sourceChecks:{},selections:{target:'draft'},review:null};
+  const latest = {sequence:9,upload:{id:['replaced','removed replacement'].includes(scenario)?'new':'a',fileRecordId:scenario==='identity'?'other':'f',originalFilename:original.fileName,mimeType:original.mimeType,removedAt:scenario.includes('removed')?new Date():null},checksum:scenario==='hash'?'b'.repeat(64):original.sha256,lifecycle:scenario==='deleted'?'deleted':'stored_hot'};
+  const predicates: SQL[] = [];
+  function selection(rows: unknown[]) {
+    const query = {from:()=>query,innerJoin:()=>query,leftJoin:()=>query,where:(condition:SQL)=>{predicates.push(condition);return query;},orderBy:()=>query,limit:async()=>rows};
+    return query;
+  }
+  (db.select as jest.Mock).mockReturnValueOnce(selection([])); // No in-flight submission.
+  (db.select as jest.Mock).mockReturnValueOnce(selection(scenario==='foreign review'?[]:[{id:'review',semanticChanges:{vendorPurchasing:state}}]));
+  if (scenario!=='foreign review') (db.select as jest.Mock).mockReturnValueOnce(selection(scenario==='multiple'?[latest,latest]:[latest]));
+  const lookup = recoverPurchasingSource(scope);
+  if (scenario==='current') await expect(lookup).resolves.toMatchObject({original,version:8,awaitingInput:true,requiresDraftPermission:true});
+  else if (['foreign review','replaced','multiple'].includes(scenario)) await expect(lookup).resolves.toBeNull();
+  else await expect(lookup).rejects.toThrow();
+  for (const predicate of predicates) expect(new PgDialect().sqlToQuery(predicate).params).toEqual(expect.arrayContaining(['tenant','staff','chat']));
+});
 
 test("automatic SKU lookup checks both exact fields in active tenant rows without name fallback", async () => {
   const candidates = [{id:"one"}, {id:"two"}];

@@ -2,7 +2,8 @@ import * as React from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { PurchasingMaterialAdjustment } from "@/components/PurchasingMaterialAdjustment";
-import type { PurchasingMaterialSelection, PurchasingUnitDecision, VendorPurchasingInteraction } from "@shared/assistantContracts";
+import type { PurchasingFieldDecision, PurchasingMaterialSelection, PurchasingUnitDecision, VendorPurchasingInteraction } from "@shared/assistantContracts";
+import { purchaseChargeAmount } from "@shared/purchaseOrderWorkflow";
 
 type ChoiceAction = Pick<Extract<VendorPurchasingInteraction, { action: "search" }>, "action" | "query"> | { action: "select" | "dismiss"; materialId: string };
 
@@ -65,6 +66,32 @@ export function AssistantMaterialChoice({ line, candidates, disabledReason, onCh
 }
 
 type UnitAction = Extract<VendorPurchasingInteraction, { action: "unit" }>;
+
+export function AssistantFieldDecision({ field, disabledReason, onChoice }: {
+  field: PurchasingFieldDecision;
+  disabledReason?: string;
+  onChoice: (action: Extract<VendorPurchasingInteraction, { action: "currency" | "tax" }>) => Promise<unknown>;
+}) {
+  const { heading, disabled, status, send } = useReviewAction(onChoice, disabledReason);
+  const [amount, setAmount] = React.useState("");
+  const inputId = React.useId();
+  const parsed = purchaseChargeAmount.safeParse(amount);
+  const { reviewId, expectedVersion, sourceAttachmentId } = field;
+  const identity = { reviewId, expectedVersion, sourceAttachmentId };
+  return <div className="min-w-0 space-y-3">
+    <h4 ref={heading} tabIndex={-1} className="break-words text-base font-semibold">{field.question}</h4>
+    {field.field === "currency" ? <div className="flex flex-wrap gap-2">
+      <Button type="button" size="sm" disabled={disabled} onClick={() => void send({ ...identity, action: "currency", decision: "yes" })}>Yes, USD</Button>
+      <Button type="button" size="sm" variant="outline" disabled={disabled} onClick={() => void send({ ...identity, action: "currency", decision: "no" })}>No, another currency</Button>
+    </div> : <form className="space-y-1.5" onSubmit={event => { event.preventDefault(); if (parsed.success) void send({ ...identity, action: "tax", amount: parsed.data }); }}>
+      <label htmlFor={inputId} className="text-sm font-medium">Tax amount (USD)</label>
+      <div className="flex flex-wrap gap-2"><Input id={inputId} inputMode="decimal" value={amount} aria-describedby={`${inputId}-hint`} disabled={disabled} className="h-9 w-36" onChange={event => setAmount(event.target.value)} />
+        <Button type="submit" size="sm" disabled={disabled || !parsed.success}>Save tax amount</Button></div>
+      <p id={`${inputId}-hint`} className="text-xs text-muted-foreground">Enter a nonnegative amount with up to two decimal places.</p>
+    </form>}
+    <p role="status" className="text-xs leading-5 text-muted-foreground">{status || "Your answer updates the review only. It does not submit a purchase order."}</p>
+  </div>;
+}
 
 export function AssistantUnitDecision({ unit, disabledReason, onChoice, children }: {
   unit: PurchasingUnitDecision;

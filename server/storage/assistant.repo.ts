@@ -260,6 +260,10 @@ export class DrizzleAssistantRepository implements AssistantRepository {
         )).limit(1);
         if (existing) return { existingTurnId: existing.id };
       }
+      if (input.attachmentIds?.length) {
+        const {publishPurchasingSource} = await import('../services/assistant/vendorPurchasingStore');
+        await publishPurchasingSource(tx, input, input.attachmentIds);
+      }
 
       if (input.materialTaskTransition) {
         persistenceStage = "material_task_transition";

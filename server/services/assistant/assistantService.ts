@@ -24,7 +24,7 @@ import { runOperatorAnalysis } from "./operatorAnalysisWorkspace";
 import { createAssistantAttachmentAnalysisTools } from "./attachmentAnalysisTools";
 import { activeDocumentContext } from "./activeDocumentContext";
 import { createPurchaseOrderAttachmentTool } from "./purchaseOrderAttachmentTool";
-import { createVendorPurchasingBinding } from "./vendorPurchasingBinding";
+import { createVendorPurchasingBinding, runPurchasingReview } from "./vendorPurchasingBinding";
 import { createAssistantOperatorToolExecutor, type AssistantOperatorSemanticTool } from "./operatorToolExecutor";
 import { createProductCloneApplicationTool } from "./productCloneApplicationTool";
 import { createApplicationOperationTools } from "./applicationOperationTools";
@@ -897,6 +897,10 @@ export class AssistantService {
     }
 
     const correlationId = options?.correlationId ?? crypto.randomUUID();
+    if (request.attachmentIds.length) {
+      const {selectPurchasingSource} = await import('./vendorPurchasingStore');
+      await selectPurchasingSource({...scope, conversationId}, request.attachmentIds);
+    }
     return this.createOperatorTurn({ scope, conversationId, actor, request, correlationId, signal: options?.signal });
   }
 
@@ -923,9 +927,29 @@ export class AssistantService {
       (card as { details?: { sourceTool?: unknown } } | null)?.details?.sourceTool === "attachments.inspect"))) {
       throw new AssistantServiceError("ASSISTANT_DOCUMENT_HISTORY_FORBIDDEN", "Your current permissions do not allow continuing this attachment conversation.", 403);
     }
-    const attachmentContext = activeDocumentContext(operatorConversationHistory(conversation.messages), request.attachmentIds);
-    const conversationMessages = attachmentContext.history;
     const scopeForImages = { ...scope, conversationId };
+    const reviewCard = conversation.messages.some(message => message.role === 'assistant' && message.structuredCards?.some(card => (card as {details?: {reviewKind?: string}} | null)?.details?.reviewKind === 'vendor_purchasing'));
+    const mayReview = hasPermission(actor, 'assistant.internal_staff') && hasPermission(actor, 'assistant.purchasing.attach_vendor_document');
+    if (reviewCard && !mayReview) throw new AssistantServiceError('ASSISTANT_DOCUMENT_HISTORY_FORBIDDEN', 'Your current permissions do not allow continuing this purchasing conversation.', 403);
+    const unavailable = () => new AssistantServiceError('ASSISTANT_DOCUMENT_SOURCE_UNAVAILABLE', 'The reviewed original can no longer be verified. Attach the current source before continuing.', 409);
+    // getConversation itself returns at most 500 messages. Beyond that bound
+    // absence of an old review card is not proof the conversation is unprotected.
+    const recoverSource = async (owner: typeof scopeForImages) => (await import('./vendorPurchasingStore')).recoverPurchasingSource(owner);
+    const recovered = (!request.attachmentIds.length && mayReview || !mayReview && conversation.messages.length >= 500) ? await recoverSource(scopeForImages).catch(() => { throw unavailable(); }) : null;
+    if (recovered && !mayReview) throw new AssistantServiceError('ASSISTANT_DOCUMENT_HISTORY_FORBIDDEN', 'Your current permissions do not allow continuing this purchasing conversation.', 403);
+    const attachmentContext = activeDocumentContext(operatorConversationHistory(conversation.messages), request.attachmentIds, recovered?.original.attachmentId);
+    const reviewSource = recovered && attachmentContext.activeAttachmentIds.length === 1 && attachmentContext.activeAttachmentIds[0] === recovered.original.attachmentId ? recovered : null;
+    if (reviewSource?.requiresDraftPermission && !hasPermission(actor, 'assistant.purchasing.create_draft_from_vendor_document')) throw new AssistantServiceError('ASSISTANT_DOCUMENT_HISTORY_FORBIDDEN', 'Your current permissions do not allow continuing this PO review.', 403);
+    if (reviewSource && !reviewSource.hasSourceChecks) throw unavailable();
+    const reviewDeps = reviewSource ? {
+      readIdentity: async (lookup: typeof scopeForImages, id: string) => {
+        const fresh = await recoverSource(lookup);
+        if (!fresh || fresh.version !== reviewSource.version || fresh.original.attachmentId !== id || id !== reviewSource.original.attachmentId) throw unavailable();
+        return { original: fresh.original };
+      },
+      readOriginal: async () => { throw unavailable(); },
+    } : undefined;
+    const conversationMessages = attachmentContext.history;
     const attachmentVision = attachmentContext.activeAttachmentIds.length > 0 && await this.operatorProviderResolver.resolveProvider({ orgId: scope.organizationId, feature: "assistant" })
       .then(config => config.enabled && resolveAiProviderCapabilities(config).vision).catch(() => false);
     const currentAttachments = request.attachmentIds.length
@@ -935,11 +959,7 @@ export class AssistantService {
     if (currentImages.length > 4) throw new AssistantServiceError("ASSISTANT_VISUAL_PAGE_LIMIT", "Attach at most four images or scanned PDF pages in one message.", 413);
     let remainingHistoryImages = 4 - currentImages.length;
     const activePriorMessage = [...conversationMessages].reverse().find(item => item.role === "user" && item.attachmentIds?.length);
-    const savedPurchasingReview = !request.attachmentIds.length && activePriorMessage && conversation.messages.some(message => message.role === "assistant" && message.structuredCards?.some(value => {
-      const card = value as { details?: { reviewKind?: string; sourceAttachmentId?: string } };
-      return card.details?.reviewKind === "vendor_purchasing" && attachmentContext.priorAttachmentIds.length === 1 && card.details.sourceAttachmentId === attachmentContext.priorAttachmentIds[0];
-    }));
-    if (activePriorMessage && attachmentContext.priorAttachmentIds.length && !savedPurchasingReview) {
+    if (activePriorMessage && attachmentContext.priorAttachmentIds.length && !reviewSource) {
       const previous = await loadAssistantProviderAttachmentContext(scopeForImages, attachmentContext.priorAttachmentIds, attachmentVision);
       if (previous.documents.length) activePriorMessage.content += `\n\n${previous.documents.join("\n\n")}`;
       activePriorMessage.images = previous.images.slice(0, remainingHistoryImages);
@@ -973,7 +993,20 @@ export class AssistantService {
       if (request.attachmentIds.length) conversationMessages.length = 0;
       task = { ...task, domain: null, goal: request.message, workingSummary: null, entityReferences: [], missingInformation: [], semanticChanges: {}, canonicalProductIntentProposalId: null, lastObservationSummary: null };
     }
-    if (!sourceReplaced && task.domain === "purchase_orders" && hasPermission(actor, "assistant.orders.create") && hasPermission(actor, "assistant.internal_staff")) {
+    // A request for the PO is not an answer to an outstanding financial or
+    // material question. Render the current revision; never infer an answer or GO.
+    if (!sourceReplaced && reviewSource?.awaitingInput && /^(?:please\s+)?(?:create|prepare|resume|continue)\s+(?:the\s+)?(?:draft\s+)?(?:po|purchase order)[.!]?$/i.test(request.message.trim())) {
+      if (!hasPermission(actor, 'assistant.purchasing.create_draft_from_vendor_document')) throw new AssistantServiceError('ASSISTANT_DOCUMENT_HISTORY_FORBIDDEN', 'Your current permissions do not allow preparing this PO.', 403);
+      const result = await runPurchasingReview({attachmentIds: attachmentContext.activeAttachmentIds}, reviewDeps!, {mode: 'inspect'}, { scope, conversationId, permissions: actor.permissions ?? [], goal: request.message });
+      if (result.status !== 'succeeded') throw unavailable();
+      const data = result.result?.data as {blockers: string[]; response: string};
+      const cards = result.presentation?.cards ?? [];
+      const response = result.pendingQuestion?.question ?? data.blockers[0] ?? data.response;
+      return this.persistOperatorResponse(input, {response, cards, status: 'responded', errorCode: null, audits: []}, {
+        taskId: task.id, expectedQuestion: null, patch: {status: 'active', workingSummary: response, missingInformation: result.pendingQuestion ? [result.pendingQuestion.subject] : [], semanticChanges: {...task.semanticChanges, activeDocumentSource}},
+      });
+    }
+    if (!reviewSource && !sourceReplaced && task.domain === "purchase_orders" && hasPermission(actor, "assistant.orders.create") && hasPermission(actor, "assistant.internal_staff")) {
       const continued = await orderIntakeService.continuePurchaseOrder({ organizationId: scope.organizationId, userId: actor.userId, conversationId: conversation.id, message: request.message });
       if (continued.handled) {
         await this.operatorTasks.update({ organizationId: scope.organizationId, userId: actor.userId, taskId: task.id, patch: { domain: "purchase_orders", status: "active", workingSummary: continued.response } });
@@ -1285,8 +1318,22 @@ export class AssistantService {
     const physicalReadinessTools = !staffRoleDiscussion && request.context.entityType === "order" && hasPermission(actor, "assistant.fulfillment.add_note") && hasPermission(actor, "assistant.internal_staff") ? [createPhysicalReadinessTool()] : [];
     const productionCompletionTools = !staffRoleDiscussion && hasPermission(actor, "assistant.production.update_job_status") && hasPermission(actor, "assistant.internal_staff") ? [createProductionCompletionTool()] : [];
     const forEntity = (entityType: string, tools: AssistantOperatorSemanticTool[]) => tools.map(tool => ({ ...tool, entityType }));
+    const purchasingTools: AssistantOperatorSemanticTool[] = [];
+    if (!staffRoleDiscussion && mayReview) {
+      const binding = createVendorPurchasingBinding({attachmentIds: attachmentContext.activeAttachmentIds}, reviewDeps);
+      purchasingTools.push({...binding, execute: async input => {
+        if (!reviewSource && input.arguments.mode !== 'extract') return {status:'rejected', warning:'Select and review the current original first.'};
+        const result = await binding.execute(input);
+        // A model may inspect for the version before applying a staff-supplied
+        // correction. Repeating the same field prompt here would end that turn.
+        if (input.arguments.mode === 'inspect' && result.pendingQuestion &&
+          result.presentation?.cards.some(card => card.kind === 'missing_information' && card.details?.fieldDecision) &&
+          (result.result?.data as {version?: number})?.version === reviewSource?.version) return {status: result.status, result: result.result};
+        return result;
+      }});
+    }
     const applicationOperations = createApplicationOperationTools([
-      ...(!staffRoleDiscussion && hasPermission(actor, "assistant.purchasing.attach_vendor_document") ? [createVendorPurchasingBinding({ attachmentIds: attachmentContext.activeAttachmentIds })] : []),
+      ...purchasingTools,
       ...(!staffRoleDiscussion && hasPermission(actor, "assistant.production.intake_line_items") && hasPermission(actor, "assistant.internal_staff") ? [productionIntakeBinding()] : []),
       ...productionCompletionTools,
       ...physicalReadinessTools,
@@ -1396,7 +1443,7 @@ export class AssistantService {
       goal: [request.message || "Please describe or analyze the attached file.", ...currentAttachments.documents].join("\n\n"),
       conversationMessages, currentImages, taskId: task.id,
       initialWorkingSummary: staffRoleDiscussion || existingProduct ? null : task.workingSummary,
-      trustedContext: { ...trustedContext, ...(recoveredStaffInstruction && { recoveredStaffInstruction }), task: { ...trustedContext.task, businessContext: { ...trustedContext.task.businessContext, ...(recoveredOperationContracts.length ? { recoveredOperationContracts } : {}) } } },
+      trustedContext: { ...trustedContext, ...(recoveredStaffInstruction && { recoveredStaffInstruction }), task: { ...trustedContext.task, businessContext: { ...trustedContext.task.businessContext, ...(!staffRoleDiscussion && reviewSource && {vendorPurchasingReview: {operation: 'purchasing.prepare_vendor_document', sourceAttachmentId: reviewSource.original.attachmentId, expectedVersion: reviewSource.version}}), ...(recoveredOperationContracts.length ? { recoveredOperationContracts } : {}) } } },
     });
     recordOperatorCompletion(run.status === "completed");
     input.signal?.throwIfAborted();

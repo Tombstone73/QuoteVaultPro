@@ -105,9 +105,11 @@ async function attachedReview(evidence: Evidence, file?: { bytes: Buffer; fileNa
   const conversationId = randomUUID(), generated = original(JSON.stringify(evidence)), source = file ? { ...generated, ...file, sha256: sha(file.bytes) } : generated, fileId = randomUUID();
   await writeFile(path.join(storageRoot, source.attachmentId + ".txt"), source.bytes);
   await db.insert(schema.aiConversations).values({ id: conversationId, orgId: org, userId: actor, title: "Synthetic vendor review" });
-  await db.insert(schema.fileRecords).values({ id: fileId, organizationId: org, originalFilename: source.fileName, mimeType: source.mimeType, sizeBytes: source.bytes.length, lifecycleState: "stored_hot", createdByUserId: actor });
+  const messageId = randomUUID();
+  await db.insert(schema.aiMessages).values({id:messageId,orgId:org,conversationId,actorUserId:actor,role:'user',sequence:0,content:'Review this original.'});
+  await db.insert(schema.fileRecords).values({ id: fileId, organizationId: org, originalFilename: source.fileName, mimeType: source.mimeType, sizeBytes: source.bytes.length, checksum:source.sha256, lifecycleState: "stored_hot", createdByUserId: actor });
   await db.insert(schema.storagePlacements).values({ fileRecordId: fileId, providerConfigId: providerId, localPathRef: source.attachmentId + ".txt", sizeBytes: source.bytes.length });
-  await db.insert(schema.aiMessageAttachments).values({ id: source.attachmentId, orgId: org, conversationId, uploadedByUserId: actor, fileRecordId: fileId, originalFilename: source.fileName, mimeType: source.mimeType, sizeBytes: source.bytes.length });
+  await db.insert(schema.aiMessageAttachments).values({ id: source.attachmentId, orgId: org, conversationId, messageId, uploadedByUserId: actor, fileRecordId: fileId, originalFilename: source.fileName, mimeType: source.mimeType, sizeBytes: source.bytes.length });
   const context = assistantContextEnvelopeSchema.parse({ contextVersion: "v1", route: "/purchase-orders", pageTitle: "Purchase orders", unsavedChanges: false, capturedAt: new Date().toISOString() });
   const trusted = { scope: { organizationId: org, userId: actor }, actor: { userId: actor, email: null, organizationRole: "owner" }, correlationId: randomUUID(), conversationId, permissions, context, goal: "Review this vendor document and prepare native purchasing for my confirmation." };
   const binding = createVendorPurchasingBinding({ attachmentIds: [source.attachmentId] });
@@ -136,6 +138,26 @@ async function preparedPlan(evidence = cleanEvidence()) {
   const confirmation = { planId: plan.id, expectedVersion: issued.plan.version, token: issued.token, context: f.context };
   return { ...f, service, plan, confirmation, card };
 }
+
+test('GO holds both source locks through commit; staged alone is inert, submitted replacement fences stale saves and GO', async () => {
+  const {lockVendorPurchasingProposal,selectPurchasingSource,savePurchasingState,publishPurchasingSource} = await import('../services/assistant/vendorPurchasingStore');
+  const f = await preparedPlan(), scope = {...f.trusted.scope, conversationId:f.conversationId};
+  const old = (await readPurchasingState(scope))!, replacement = randomUUID();
+  await db.insert(schema.aiMessageAttachments).values({id:replacement,orgId:org,conversationId:f.conversationId,uploadedByUserId:actor,fileRecordId:old.state.original.fileRecordId,originalFilename:f.source.fileName,mimeType:f.source.mimeType,sizeBytes:f.source.bytes.length});
+  await db.transaction(async tx => {
+    await lockVendorPurchasingProposal(tx,scope,old.id,old.state.fingerprint);
+    // Separate connection, nonblocking probe, no sleeps or scheduler assumptions.
+    const {rows} = await pool.query('select pg_try_advisory_xact_lock(hashtext($1)) as publication, pg_try_advisory_xact_lock(hashtext($2)) as submission',[scope.conversationId,'vendor_purchasing:'+scope.conversationId]);
+    expect(rows[0]).toEqual({publication:false,submission:false});
+  });
+  await selectPurchasingSource(scope,[replacement]); // intentionally never extract or publish it
+  expect(await readPurchasingState(scope)).toBeNull();
+  await expect(savePurchasingState(scope,old.state.version,old.state)).rejects.toThrow();
+  await expect(savePurchasingState(scope,0,old.state)).rejects.toThrow();
+  await expect(db.transaction(tx=>publishPurchasingSource(tx,scope,[old.state.original.attachmentId]))).rejects.toThrow();
+  await expect(db.transaction(tx=>lockVendorPurchasingProposal(tx,scope,old.id,old.state.fingerprint))).rejects.toThrow();
+  expect(await db.select().from(schema.purchaseOrderVendorDocuments).where(eq(schema.purchaseOrderVendorDocuments.attachmentId,f.source.attachmentId))).toHaveLength(0);
+});
 
 test("new document draft has native staff PO economics, preserved units and immutable original; no receiving", async () => {
   const source = original(), input = draft();

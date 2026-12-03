@@ -5,7 +5,8 @@ import { afterEach, jest, test, expect } from "@jest/globals";
 
 const mockSendTurn = jest.fn<(input: { signal: AbortSignal; clientRequestId: string; message: string }) => Promise<unknown>>();
 let mockCapabilitiesData: Record<string, unknown> | undefined;
-jest.mock("react-router-dom", () => ({ useLocation: () => ({ pathname: "/products" }) }));
+let mockPathname = "/products";
+jest.mock("react-router-dom", () => ({ useLocation: () => ({ pathname: mockPathname }) }));
 jest.mock("@/hooks/useAuth", () => ({ useAuth: () => ({ isAuthenticated: true, isPortalCustomer: false }) }));
 jest.mock("@/hooks/use-mobile", () => ({ useIsMobile: () => false }));
 jest.mock("@/lib/apiConfig", () => ({ apiUrl: (path: string) => path, resolveCanonicalApiRequestUrl: (path: string) => path }));
@@ -18,6 +19,7 @@ jest.mock("@/hooks/useAssistantApi", () => ({
 }));
 
 import { AssistantWorkspaceProvider, useAssistantWorkspace } from "./AssistantWorkspaceProvider";
+import { useConversationSelection } from "./useConversationSelection";
 import { ASSISTANT_MESSAGE_MAX_CONTENT_CHARS } from "@shared/assistantContracts";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -62,6 +64,40 @@ function deferred() {
   const promise = new Promise<unknown>((done) => { resolve = done; });
   return { promise, resolve };
 }
+
+test("returning to the staff shell restores the selected active conversation, not the newest chat", async () => {
+  const root = createRoot(document.createElement("div"));
+  let workspace!: ReturnType<typeof useAssistantWorkspace>;
+  let organizationId = "orgA";
+  let list = [{id:"newest"}, {id:"review"}];
+  function Harness() {
+    workspace = useAssistantWorkspace();
+    useConversationSelection({userId:"staff", organizationId}, list, workspace.activeConversationId, workspace.setActiveConversationId);
+    return null;
+  }
+  const render = (key: string) => act(async () => root.render(<AssistantWorkspaceProvider key={key}><Harness /></AssistantWorkspaceProvider>));
+  try {
+    await render("staff");
+    await act(async () => workspace.setActiveConversationId("review"));
+    mockPathname = "/materials";
+    await render("staff");
+    expect(workspace.context.route).toBe("/materials");
+    expect(workspace.activeConversationId).toBe("review");
+    await render("return-to-staff");
+    expect(workspace.activeConversationId).toBe("review");
+    organizationId = "orgB";
+    await render("other-org");
+    expect(workspace.activeConversationId).toBe("newest");
+    organizationId = "orgA";
+    list = [{id:"remaining"}];
+    await render("after-archive");
+    expect(workspace.activeConversationId).toBe("remaining");
+  } finally {
+    mockPathname = "/products";
+    window.sessionStorage.clear();
+    await act(async () => root.unmount());
+  }
+});
 
 afterEach(() => { jest.restoreAllMocks(); });
 
