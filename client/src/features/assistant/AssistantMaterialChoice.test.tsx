@@ -3,13 +3,16 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, jest, test } from "@jest/globals";
 import { AssistantMaterialChoice } from "./AssistantMaterialChoice";
-import { ResultCards } from "./AssistantWorkspace";
+import { AssistantDock, ResultCards } from "./AssistantWorkspace";
+import { useAssistantWorkspace } from "./AssistantWorkspaceProvider";
+import type { AssistantMessage } from "@shared/assistantContracts";
 import { AssistantPlanCard } from "./AssistantPlanCard";
 import { buildSafeAssistantContext } from "./assistantWorkspaceCore";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { apiRequest } from "@/lib/queryClient";
 import { useVendorPurchasingInteraction } from "@/hooks/useAssistantApi";
 jest.mock("@/lib/apiConfig", () => ({ apiUrl: (path: string) => path }));
+jest.mock("./AssistantWorkspaceProvider", () => ({useAssistantWorkspace: jest.fn()}));
 jest.mock("@/lib/queryClient", () => ({ ...jest.requireActual<typeof import("@/lib/queryClient")>("@/lib/queryClient"), apiRequest: jest.fn() }));
 jest.mock("@/components/PurchasingMaterialAdjustment", () => ({ PurchasingMaterialAdjustment: ({materialId, onSaved, onOpenChange}: {materialId:string; onSaved:()=>void; onOpenChange:(open:boolean)=>void}) =>
   <div role="dialog" data-material={materialId}><button onClick={() => onOpenChange(false)}>Cancel native edit</button><button onClick={onSaved}>Simulate native save</button></div> }));
@@ -20,7 +23,7 @@ let host: HTMLElement;
 const film = { materialId: "opaque-A", label: "Matte adhesive vinyl (MV-54), 54 in x 150 ft, roll", dimensionConflict: false };
 const choose = jest.fn<React.ComponentProps<typeof AssistantMaterialChoice>["onChoice"]>();
 beforeEach(() => { host = document.createElement("div"); document.body.appendChild(host); root = createRoot(host); choose.mockReset().mockResolvedValue(undefined); });
-afterEach(() => { act(() => root.unmount()); host.remove(); });
+afterEach(() => { act(() => root.unmount()); host.remove(); jest.restoreAllMocks(); });
 function show(overrides: Partial<React.ComponentProps<typeof AssistantMaterialChoice>> = {}) {
   act(() => root.render(<AssistantMaterialChoice line="Line 2: White vinyl" candidates={[film]} onChoice={choose} {...overrides} />));
 }
@@ -265,12 +268,13 @@ test("the workspace posts revision-bound search, refreshes only that conversatio
   const sourceAttachmentId = "12400000-0000-4000-b000-000000000123";
   const client = new QueryClient();
   const invalidate = jest.spyOn(client, "invalidateQueries");
-  jest.mocked(apiRequest).mockResolvedValue({ ok: true } as Response);
+  jest.mocked(apiRequest).mockResolvedValue(reply({cards: [], content: "Updated"}));
   function Review({ version, withSource }: { version: number; withSource: boolean }) {
     const mutation = useVendorPurchasingInteraction();
     const parameters = [{ label: "Original", value: "sample.pdf" }, ...(withSource ? [{ label: "Line 2", value: "SKU | source fields\nSource excerpt: White adhesive stock" }] : [])];
     const details = { reviewKind: "vendor_purchasing", sourceAttachmentId, parameters, materialSelection: { reviewId: "review-A", expectedVersion: version, sourceAttachmentId, lines: [{ lineIndex: 1, candidates: version === 1 ? [] : [film] }] } };
-    return <article><ResultCards cards={[{kind: "missing_information", title: "Vendor document review", summary: "Choose a material", sourceLinks: [], details}]} context={{} as never} executionPlans={{}} conversationId="chat/A" onCancelPlan={async () => {}} onCreatePlan={async () => {}} onConfirmPlan={async () => {}} onMaterialChoice={interaction => mutation.mutateAsync({conversationId: "chat/A", interaction})} /></article>;
+    const record = message("search", {kind: "missing_information", title: "Vendor document review", summary: "Choose a material", sourceLinks: [], details});
+    return <article><ResultCards cards={record.structuredCards} context={{} as never} executionPlans={{}} conversationId="chat/A" onCancelPlan={async () => {}} onCreatePlan={async () => {}} onConfirmPlan={async () => {}} onMaterialChoice={interaction => mutation.mutateAsync({conversationId: "chat/A", message: record, interaction})} /></article>;
   }
   const renderVersion = (version: number, withSource: boolean) => act(() => root.render(<QueryClientProvider client={client}><Review version={version} withSource={withSource} /></QueryClientProvider>));
   renderVersion(1, false);
@@ -287,5 +291,87 @@ test("the workspace posts revision-bound search, refreshes only that conversatio
   expect(host.querySelector("li")?.textContent).toContain(film.label);
   expect(host.querySelector("details")?.textContent).toContain("sample.pdf");
   expect(Array.from(host.querySelectorAll("button"), b => b.textContent)).not.toContain("GO");
+  client.clear();
+});
+
+function reply(data: unknown) { return {ok:true, json:async () => ({success:true, data})} as Response; }
+function message(id: string, card: AssistantMessage["structuredCards"][number]): AssistantMessage {
+  return {id, role:"assistant", content:"Review", structuredCards:[card], attachments:[], provider:null, model:null, correlationId:null, createdAt:"2026-12-01T00:00:00Z"};
+}
+function deferred<T>() {
+  let resolve!: (value:T) => void, reject!: (error: unknown) => void;
+  const promise = new Promise<T>((yes,no) => {resolve=yes; reject=no;});
+  return {promise, resolve, reject};
+}
+const flush = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+
+test.each(["advance", "conflict", "late success"])('mounted workspace follows the authoritative purchasing record: %s', async scenario => {
+  const key = ["/api/assistant/conversations", "chat"];
+  const parameters = [{label:"Line 1",value:"Film roll"}];
+  const clarification = {kind:"missing_information" as const, title:"Vendor document review", summary:"Review units", sourceLinks:[]};
+  const details = {reviewKind:"vendor_purchasing", sourceAttachmentId:unitIdentity.sourceAttachmentId, parameters};
+  const unit = {...clarification, details:{...details, unitDecision:{...unitIdentity, stage:"question", canConfirm:true, question:"One roll?"}}};
+  const tax = {...clarification, details:{...details, fieldDecision:{...headerIdentity, expectedVersion:4, field:"tax", question:"What was the tax?"}}};
+  const action = "purchasing.create_draft_from_vendor_document";
+  const proposal = {kind:"action_proposal" as const, title:"Prepare draft", summary:"Tax: 0", sourceLinks:[], plan:{action, turnId:"turn", proposalFingerprint:"a".repeat(64), proposalId:"proposal", vendorId:"vendor"}};
+  const plan = {id:"plan",turnId:"turn",action,status:"awaiting_confirmation",planVersion:1,confirmationAvailable:true,preview:{summary:"Draft PO",purchasingReview:[{label:"Tax",value:"0.00"}]}};
+  const unitMessage = message("current",unit);
+  const history = [message("old-question", unit), message("old-proposal",proposal), unitMessage];
+  const detail = {id:"chat",title:"Purchasing",status:"active",messages:history};
+  const client = new QueryClient({defaultOptions:{queries:{staleTime:Infinity, retry:false}}});
+  client.setQueryData(key, detail);
+  client.setQueryData([key[0],"active"],[detail]); client.setQueryData([key[0],"archived"],[]); client.setQueryData([...key,"plans"],[]);
+  jest.mocked(useAssistantWorkspace).mockImplementation(() => {
+    const [executionPlans,setPlans] = React.useState({});
+    return {capabilities:{enabled:true,conversationsEnabled:true,toolsEnabled:true},layout:{dockSize:400}, presentation:"dock_right", context:buildSafeAssistantContext("/assistant","Assistant"),activeConversationId:"chat",draft:"",draftImages:[],executionPlans,
+      saveExecutionPlan:(entry:{turnId:string}) => setPlans({[entry.turnId]:entry})} as unknown as ReturnType<typeof useAssistantWorkspace>;
+  });
+  const yesRequest = deferred<Response>(), refresh = deferred<Response>();
+  const api = jest.mocked(apiRequest).mockReset().mockImplementation(async (method,path,body) => {
+    if (method === "GET") return path.endsWith("/chat") ? refresh.promise : reply([]);
+    if (path.endsWith("/vendor-purchasing-interactions")) return (body as {action:string}).action === "tax" ? reply({cards:[proposal], content:"Tax: 0"}) : yesRequest.promise;
+    if (path.endsWith("/plans")) return reply({plan, confirmationToken:"token"});
+    throw Error(`Unexpected ${method} ${path}`);
+  });
+  const posts = () => api.mock.calls.filter(([method]) => method === "POST");
+  act(() => root.render(<QueryClientProvider client={client}><AssistantDock side="right" /></QueryClientProvider>));
+  const viewport = host.querySelector<HTMLElement>("[data-review-history]")!;
+  jest.spyOn(HTMLElement.prototype,"getBoundingClientRect").mockImplementation(function(this:HTMLElement) {
+    const top = this.matches('[data-review-question],button[aria-label^="GO:"]') ? 500 : 100;
+    return {top,bottom:top+50} as DOMRect;
+  });
+  const yes = button("Yes");
+  expect(host.querySelectorAll('article button')).toHaveLength(3); // only latest Yes/No/Correct
+  act(() => { yes.click(); yes.click(); });
+  await flush();
+  expect(yes.disabled).toBe(true);
+  expect(posts().map(call => call[2])).toEqual([{...unitIdentity, action:"unit",decision:"yes"}]);
+  const next = {...detail,messages:[...history,message("newer",tax)]};
+  if (scenario === "late success") {
+    act(() => {client.setQueryData(key,next);}); await flush();
+    yesRequest.resolve(reply({cards:[proposal],content:"Obsolete proposal"}));
+  } else if (scenario === "conflict") {
+    yesRequest.reject({status:409});
+    refresh.resolve(reply(next));
+  } else {
+    yesRequest.resolve(reply({cards:[tax],content:"What was the tax?"})); // refetch deliberately remains pending
+  }
+  await flush(); await flush();
+  expect(button("Yes")).toBeUndefined();
+  expect(document.activeElement?.textContent).toBe("What was the tax?");
+  if (scenario === "advance") expect(viewport.scrollTop).toBe(400);
+  expect(posts()).toHaveLength(1);
+  if (scenario === "advance") {
+    const input = host.querySelector<HTMLInputElement>('article input')!;
+    act(() => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value")!.set!.call(input,"0"); input.dispatchEvent(new Event("input",{bubbles:true})); });
+    const save = button("Save tax amount");
+    act(() => { save.click(); save.click(); });
+    await flush(); await flush();
+    const go = host.querySelectorAll('button[aria-label^="GO:"]');
+    expect(posts().map(([,path]) => path.split("/").pop())).toEqual(["vendor-purchasing-interactions","vendor-purchasing-interactions","plans"]);
+    expect(go).toHaveLength(1); expect(document.activeElement).toBe(go[0]);
+    expect(viewport.scrollTop).toBe(800);
+    expect(posts()[1][2]).toEqual({...headerIdentity, expectedVersion:4,action:"tax",amount:"0"});
+  }
   client.clear();
 });

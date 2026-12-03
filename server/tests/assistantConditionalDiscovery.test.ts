@@ -276,11 +276,8 @@ test("a corrected GRIMCO-like order confirmation advances through chat to one dr
   const correction = await turn("Tax is 0.00. Line 2 material is LAM.", [], [{ toolName: prepare.toolName, arguments: { operation: purchasing,
     arguments: { mode: "correct", expectedVersion: version, changes: { header: { tax: "0.00" }, lines: [{ index: 1, changes: {}, materialChoice: laminate.sku }] } } } }]);
   expect(state()).toMatchObject({ source: confirmation, effective: { ...confirmation, tax: "0.00" } });
-  expect(state().review).toBeNull();
-  expect(correction.turnResult.assistantMessage.content).toMatch(/transcription.*match\?/i);
-  const final = await turn("Yes, it matches.", [], [inspect]);
-  expect(state().visualVerification).toBeTruthy();
-  expect(final.turnResult.assistantMessage.structuredCards).toEqual([expect.objectContaining({ kind: "action_proposal", plan: expect.objectContaining({ action: "purchasing.create_draft_from_vendor_document", proposalId: "fixture-review" }) })]);
+  expect(state().visualVerification).toBeNull();
+  expect(correction.turnResult.assistantMessage.structuredCards).toEqual([expect.objectContaining({ kind: "action_proposal", plan: expect.objectContaining({ action: "purchasing.create_draft_from_vendor_document", proposalId: "fixture-review" }) })]);
   expect(state().review?.target).not.toHaveProperty("data.expectedTaxProvisional");
   expect(state()).toMatchObject({ blockers: [], review: { target: { kind: "draft", data: { shippingTotal: "0.00", taxTotal: "0.00", otherCharges: [], lineItems: [
     { materialId: material.id, quantityOrdered: "2", unitCost: "238.00" }, { materialId: laminate.id, quantityOrdered: "3", unitCost: "163.98" },
@@ -315,7 +312,9 @@ test("GRIMCO single-roll proposals resume the saved review and reach GO with pro
   expect(state()).toMatchObject({ source, effective: source, selections: { target: "draft", materials: {} }, review: null });
   expect(first.filter(o => o.status === 'rejected').map(o => o.warning)).toEqual([]);
   expect(state().modelProposals?.map(p => p.materialId)).toEqual([grimcoRolls[0].id]);
-  expect(first.turnResult.assistantMessage.content).toMatch(/Line 2: Laminate/i);
+  // A partial proposal must give the remaining verified candidate back to the
+  // operator, rather than ending the investigation with a staff unit question.
+  expect(first.at(-1)?.result?.data).toMatchObject({catalogLines:[expect.objectContaining({lineIndex:1})]});
   expect(first.turnResult.assistantMessage.structuredCards).not.toContainEqual(expect.objectContaining({ kind: "action_proposal" }));
   extractAssistantAttachment.mockClear();
   original.mockClear();

@@ -1,4 +1,4 @@
-import { classifyVendorDocument, correctPurchasingReview, pendingPurchasingAnswer, purchasingCorrectionSupported, resolvePurchasingReview, verifyPurchasingEvidence, vendorPurchasingRequestSchema, type Catalog, type Evidence } from "../services/assistant/vendorPurchasingPreparation";
+import { classifyVendorDocument, correctPurchasingReview, pendingPurchasingAnswer, purchasingAttestationReason, purchasingCorrectionSupported, resolvePurchasingReview, supportsProvisionalTax, verifyPurchasingEvidence, vendorPurchasingRequestSchema, type Catalog, type Evidence } from "../services/assistant/vendorPurchasingPreparation";
 import { createVendorPurchasingBinding, loadVendorPurchasingProposal, type PurchasingState, type Scope } from "../services/assistant/vendorPurchasingBinding";
 import type { AssistantOperatorTrustedContext } from "../services/assistant/operatorRuntime";
 import { jest } from "@jest/globals";
@@ -25,6 +25,22 @@ function session(originalText=text, nativeCatalog=catalog) {
   return {deps,call,state:()=>row!.state};
 }
 describe("vendor purchasing preparation",()=>{
+  describe('structured purchasing original',()=>{
+    const row={description:'Synthetic film 54 in x 150 ft',vendorSku:'CONT-42',quantity:'2',unit:'item',unitCost:'238.00',lineTotal:'476.00',excerpt:'2 item Synthetic film 54 in x 150 ft CONT-42 @ 238.00 = 476.00'};
+    const e={...source,vendorName:'Synthetic continuity supplier',invoiceRef:'CONT-12',documentTitle:'Invoice',documentDate:'2026-12-03',currency:null,subtotal:'476.00',tax:null,freight:'15.00',total:'491.00',lines:[row]};
+    const encoded=JSON.stringify(e);
+    it.each(['','\nInvoice\n'+row.excerpt,'\nTotal USD 491.00','\nCatalog SKU-CAD-123 supplier reference'])('accepts the continuity original and matching printed fields: %s',suffix=>{
+      expect(purchasingAttestationReason(e,encoded+suffix,true)).toBeNull();
+    });
+    it.each([JSON.stringify({...e,tax:e.freight,freight:null}),JSON.stringify({...e,lines:[{...row,quantity:'3'}]}),JSON.stringify({...e,insurance:e.freight}),encoded.replace('"tax":null','"tax":"15.00","tax":null'),encoded+'\nHandling fee: 15.00',encoded+'\nUnknown charge TBD',encoded+'\n2',encoded+'\nTotal 476.00',encoded+'\n'+row.excerpt+'\n'+row.excerpt])('does not silently discard a field, duplicate key or extra document content',original=>{
+      expect(purchasingAttestationReason(e,original,true)).not.toBeNull();
+    });
+    it('uses the exact clean native invoice, not just a matching total',()=>{
+      const invoice={...e,documentTitle:'Invoice',vendorName:'Synthetic Alpha Supply',currency:'USD',subtotal:'25.00',tax:'3.25',freight:'7.00',total:'35.25',lines:[{description:'Alpha stock',vendorSku:'SKU-A',quantity:'2',unit:'pack',unitCost:'12.50',lineTotal:'25.00',excerpt:'2 pack Alpha stock SKU-A 12.50 25.00'}]};
+      expect(purchasingAttestationReason(invoice,JSON.stringify(invoice),true)).toBeNull();
+      expect(purchasingAttestationReason(invoice,JSON.stringify(invoice),false)).toMatch(/complete original/);
+    });
+  });
   it.each([null,'$'] as const)('preserves ambiguous or missing paper currency %s and revalidates its default before GO',async printed=>{
     let tenant:string|null='USD';
     const currency=jest.fn(async (_org:string)=>tenant);
@@ -312,6 +328,43 @@ Total 229.00`;
   });
   const missingTaxOriginal=original.replace('\nSales Tax 17.00\nTotal 229.00','');
   const missingTaxEvidence={...confirmation,tax:null,total:null};
+  it.each([['',null],[' 2 rolls',/quantity/],[' $2.00',/amount/]] as const)('keeps dimensions distinct from unexplained commercial values (%s)',(extra,reason)=>{
+    const old=missingTaxEvidence.lines[0]!, excerpt=`V-002 Film 54 in x 150 ft; 1 roll per item; 2.00 roll @ 100.0000 = 200.0000${extra}`;
+    const paper=missingTaxOriginal.replace(old.excerpt,excerpt);
+    const evidence={...missingTaxEvidence,lines:[{...old,excerpt}]};
+    const actual=purchasingAttestationReason(evidence,paper,true);
+    if(reason) expect(actual).toMatch(reason); else expect(actual).toBeNull();
+    expect(supportsProvisionalTax(evidence,paper)).toBe(reason===null);
+  });
+  it('does not turn an address, postal code or payment identifier into a commercial discrepancy',()=>{
+    const paper=missingTaxOriginal+'\nShip to: 417 Main Street\nRichmond, VA 23220\nCredit card ending in 9876';
+    expect(purchasingAttestationReason(missingTaxEvidence,paper,true)).toBeNull();
+    expect(supportsProvisionalTax(missingTaxEvidence,paper)).toBe(true);
+    expect(purchasingAttestationReason(missingTaxEvidence,paper,false)).toMatch(/complete original/);
+  });
+  it('does not use the pack size as the ordered quantity',()=>{
+    const old=missingTaxEvidence.lines[0]!, excerpt='V-002 Film 2.00 rolls per case @ 100.0000 = 200.0000';
+    const paper=missingTaxOriginal.replace(old.excerpt,excerpt);
+    const e={...missingTaxEvidence,lines:[{...old,excerpt,unit:'case'}]};
+    expect(purchasingAttestationReason(e,paper,true)).toMatch(/ordered quantity/);
+    expect(supportsProvisionalTax(e,paper)).toBe(false);
+  });
+  it.each([
+    ['Environmental fee 2.00',/additional charge/],['Freight 2.00',/freight/],['Tax 2.00',/tax/],['Total 200.00',/total/],
+    ['V-003 Paper 2.00 roll 100.0000 200.0000',/item or quantity/],['Quantity: 2',/item or quantity/],
+    ['Handling Fee 2.00',/additional charge/],['Unidentified $2.00',/monetary amount/],
+  ] as const)('detects uncaptured commercial occurrences even when their digits are already cited: %s',(extra,expected)=>{
+    const paper=missingTaxOriginal+'\n'+extra;
+    expect(purchasingAttestationReason(missingTaxEvidence,paper,true)).toMatch(expected);
+    expect(supportsProvisionalTax(missingTaxEvidence,paper)).toBe(false);
+  });
+  it('checks labeled quantities inside the cited row rather than trusting the whole excerpt',()=>{
+    const old=missingTaxEvidence.lines[0]!, excerpt=old.excerpt+' Quantity: 3';
+    const e={...missingTaxEvidence,lines:[{...old,excerpt}]};
+    const paper=missingTaxOriginal.replace(old.excerpt,excerpt);
+    expect(purchasingAttestationReason(e,paper,true)).toMatch(/line 1.*printed quantity/iu);
+    expect(supportsProvisionalTax(e,paper)).toBe(false);
+  });
   it('keeps source tax absent and proposes only provisional expected tax on a reconciled tracking draft',async()=>{
     const h=session(missingTaxOriginal,grimco);
     await h.call({mode:'extract',attachmentId,evidence:missingTaxEvidence,target:'draft'},[attachmentId],undefined,'Prepare a draft PO to track this purchase.');

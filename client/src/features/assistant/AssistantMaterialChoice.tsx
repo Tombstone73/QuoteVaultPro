@@ -7,18 +7,27 @@ import { purchaseChargeAmount } from "@shared/purchaseOrderWorkflow";
 
 type ChoiceAction = Pick<Extract<VendorPurchasingInteraction, { action: "search" }>, "action" | "query"> | { action: "select" | "dismiss"; materialId: string };
 
+export function focusReviewStep(step?: HTMLElement | null) {
+  if (!step) return;
+  step.focus({preventScroll: true});
+  const history = step.closest<HTMLElement>("[data-review-history]");
+  if (!history) return;
+  const viewport = history.getBoundingClientRect(), target = step.getBoundingClientRect();
+  if (target.top < viewport.top || target.bottom > viewport.bottom) history.scrollTop += target.top - viewport.top;
+}
+
 function useReviewAction<T>(onChoice: (action: T) => Promise<unknown>, disabledReason?: string) {
   const [state, setState] = React.useState<"idle" | "pending" | "saved" | "error" | "stale" | "denied">("idle");
   const inFlight = React.useRef(false);
   const heading = React.useRef<HTMLHeadingElement>(null);
   React.useLayoutEffect(() => {
-    if (heading.current?.closest("article") === document.activeElement) heading.current?.focus({ preventScroll: true });
+    if (heading.current?.closest("article") === document.activeElement) focusReviewStep(heading.current);
   }, []);
   const disabled = Boolean(disabledReason) || ["pending", "saved", "stale", "denied"].includes(state);
   async function send(action: T) {
     if (disabled || inFlight.current) return;
-    const article = document.activeElement?.closest<HTMLElement>("article");
-    if (article) { article.tabIndex = -1; article.focus({ preventScroll: true }); }
+    const article = heading.current?.closest<HTMLElement>("article");
+    if (article) { article.dataset.reviewFocus = ""; article.tabIndex = -1; article.focus({ preventScroll: true }); }
     inFlight.current = true;
     setState("pending");
     try { await onChoice(action); setState("saved"); }
@@ -45,7 +54,7 @@ export function AssistantMaterialChoice({ line, candidates, disabledReason, onCh
   return <div className="min-w-0 space-y-3">
     <div className="space-y-1">
       <p className="break-words text-xs leading-5 text-muted-foreground">{line}</p>
-      <h4 ref={heading} tabIndex={-1} className="text-base font-semibold leading-snug">{single ? "Use this material for the document line?" : "Which material belongs on this line?"}</h4>
+      <h4 data-review-question ref={heading} tabIndex={-1} className="text-base font-semibold leading-snug">{single ? "Use this material for the document line?" : "Which material belongs on this line?"}</h4>
     </div>
     {candidates.length > 0 ? <ul className="divide-y rounded-md border bg-muted/30 px-3">{candidates.map(option => <li key={option.materialId} className="flex flex-wrap items-center justify-between gap-2 py-2.5">
       <div className="min-w-0 break-words"><p className="font-medium">{option.label}</p>{option.dimensionConflict && <p className="text-xs text-destructive">Dimensions conflict with the document line. Choose another material.</p>}</div>
@@ -79,7 +88,7 @@ export function AssistantFieldDecision({ field, disabledReason, onChoice }: {
   const { reviewId, expectedVersion, sourceAttachmentId } = field;
   const identity = { reviewId, expectedVersion, sourceAttachmentId };
   return <div className="min-w-0 space-y-3">
-    <h4 ref={heading} tabIndex={-1} className="break-words text-base font-semibold">{field.question}</h4>
+    <h4 data-review-question ref={heading} tabIndex={-1} className="break-words text-base font-semibold">{field.question}</h4>
     {field.field === "currency" ? <div className="flex flex-wrap gap-2">
       <Button type="button" size="sm" disabled={disabled} onClick={() => void send({ ...identity, action: "currency", decision: "yes" })}>Yes, USD</Button>
       <Button type="button" size="sm" variant="outline" disabled={disabled} onClick={() => void send({ ...identity, action: "currency", decision: "no" })}>No, another currency</Button>
@@ -104,7 +113,7 @@ export function AssistantUnitDecision({ unit, disabledReason, onChoice, children
   const { heading, disabled, status, send } = useReviewAction((decision: UnitAction["decision"]) =>
     onChoice({ action: "unit", decision, reviewId, expectedVersion, lineIndex, sourceAttachmentId, materialId }), disabledReason);
   return <div className="min-w-0 space-y-3">
-    <h4 ref={heading} tabIndex={-1} className="break-words text-base font-semibold">{unit.question}</h4>
+    <h4 data-review-question ref={heading} tabIndex={-1} className="break-words text-base font-semibold">{unit.question}</h4>
     {children}
     {unit.stage === "question" ? <div className="flex flex-wrap gap-2">
       <Button type="button" size="sm" disabled={disabled || !unit.canConfirm} onClick={() => void send("yes")}>Yes</Button>

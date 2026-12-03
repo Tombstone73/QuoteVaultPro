@@ -1,4 +1,4 @@
-import { createVendorPurchasingBinding, loadVendorPurchasingProposal, type PurchasingState } from "../services/assistant/vendorPurchasingBinding";
+import { createVendorPurchasingBinding, loadVendorPurchasingProposal, runPurchasingReview, type MaterialInteraction, type PurchasingState } from "../services/assistant/vendorPurchasingBinding";
 import type { AssistantOperatorTrustedContext } from "../services/assistant/operatorRuntime";
 import {createHash} from 'node:crypto';
 import {resolvePurchasingReview} from '../services/assistant/vendorPurchasingPreparation';
@@ -8,6 +8,7 @@ afterEach(()=>expect(applyVendorDocument).not.toHaveBeenCalled());
 
 const scope = { organizationId:"shop", userId:"staff", conversationId:"conversation" };
 const attachmentId = "aae77222-be94-4773-a5a8-54e2677e5b4a";
+const digest=(v:unknown)=>createHash('sha256').update(JSON.stringify(v,(_k,x)=>x && typeof x==='object' && !Array.isArray(x) ? Object.fromEntries(Object.keys(x).sort().map(k=>[k,x[k]])) : x)).digest('hex');
 const evidence = { documentTitle:"Checkout", vendorName:"Paper Co", invoiceRef:null, currency:"USD", documentDate:null, poNumber:null,
   lines:[{description:"Paper", vendorSku:"V1", quantity:"1", unit:"case", unitCost:"10", lineTotal:"10", excerpt:"V1 Paper 1 case 10"}],
   subtotal:"10", tax:"0", freight:"0", otherCharges:[], total:"10" };
@@ -68,7 +69,6 @@ test.each([true,false])('a signed legacy tax-first question can continue directl
   expect(extracted.pendingQuestion).toBeUndefined();
   // Older releases could show tax first, with no per-field subject or catalog fingerprint.
   const state=h.state(), facts=await resolvePurchasingReview(scope.organizationId,source,state.selections,h.deps.catalog,attachmentId,'USD',false,text);
-  const digest=(v:unknown)=>createHash('sha256').update(JSON.stringify(v,(_k,x)=>x && typeof x==='object' && !Array.isArray(x) ? Object.fromEntries(Object.keys(x).sort().map(k=>[k,x[k]])) : x)).digest('hex');
   const {fingerprint:_,unitPrompt:_prompt,...old}=state;
   const snapshot={...old,blockers:[facts.blockers.find(b=>b.startsWith('Confirm tax'))!],fieldPrompt:{field:'tax' as const,materialIds:['m'],factsFingerprint:digest([facts.vendor,facts.matches,facts.reviewedMaterials,facts.currency])}};
   await h.deps.saveState(scope,1,{...snapshot,fingerprint:digest({scope,...snapshot})});
@@ -86,4 +86,78 @@ test.each([true,false])('a signed legacy tax-first question can continue directl
   if (valid) expect(h.state().review?.target).toMatchObject({kind:'draft',data:{taxTotal:'0.00',lineItems:[{quantityOrdered:'1',unitCost:'10',materialId:'m'}]}});
   else expect(proposed.pendingQuestion?.question).toMatch(/Does one supplier item/);
   expect((await answer()).status).toBe('rejected');
+});
+
+test('recovery offers native investigation before the unit card; scoped Yes and tax form do not attest the document',async()=>{
+  const h=session();
+  const line={...evidence.lines[0]!,unit:'item',description:'Film 54 in x 150 ft',excerpt:'V1 Film 54 in x 150 ft 1 item @ 10 = 10'};
+  const source={...evidence,tax:null,lines:[line]};
+  const text=`Checkout Paper Co USD\n${line.excerpt}\nSubtotal 10 freight 0 total 10\nCard ending 9012`;
+  h.deps.readOriginal=jest.fn(async()=>({original:h.original,text,complete:true}));
+  h.deps.catalog.materials=async()=>[{id:'m',name:'Film',sku:'V1',vendorSku:'V1',preferredVendorId:'v',materialForm:'roll',width:'54',rollLengthFt:'150',purchaseUnit:'roll',conversion:'150',inventoryUnit:'linear_foot'}];
+  await h.call({mode:'extract',attachmentId,evidence:source,target:'draft'},'Create a new draft PO');
+  const {fingerprint:_,...old}=h.state();
+  const legacy={...old,sourceChecks:{printedCurrency:'USD',provisionalTaxEligible:false,verbatim:true,discount:false,needsAttestation:true}};
+  await h.deps.saveState(scope,1,{...legacy,fingerprint:digest({scope,...legacy})});
+  const binding=createVendorPurchasingBinding({attachmentIds:[]},h.deps);
+  const context={scope,conversationId:scope.conversationId,goal:'Yes',permissions:['assistant.internal_staff','assistant.purchasing.attach_vendor_document','assistant.purchasing.create_draft_from_vendor_document']} as unknown as AssistantOperatorTrustedContext;
+  const inspect=()=>binding.execute({arguments:{mode:'inspect'},context});
+  const recovered=await inspect();
+  expect(recovered.pendingQuestion).toBeUndefined();
+  expect(recovered.result?.data).toMatchObject({catalogLines:[{lineIndex:0}],version:2});
+  expect(h.state().sourceChecks).toMatchObject({version:1,complete:true,reason:null});
+  expect((await inspect()).pendingQuestion?.question).toMatch(/Does one supplier item/);
+  const click=(input:MaterialInteraction['input'])=>runPurchasingReview({attachmentIds:[attachmentId]},h.deps,{mode:'inspect'},context,{input,choices:async()=>[]});
+  const yes={action:'unit' as const,decision:'yes' as const,reviewId:'review',expectedVersion:2,sourceAttachmentId:attachmentId,lineIndex:0,materialId:'m'};
+  expect((await click({...yes,expectedVersion:1})).status).toBe('rejected');
+  expect((await click(yes)).pendingQuestion?.question).toMatch(/how much tax/i);
+  expect((await click({action:'tax',reviewId:'review',expectedVersion:3,sourceAttachmentId:attachmentId,amount:'0.00'})).presentation?.cards[0]?.kind).toBe('action_proposal');
+  expect(h.state()).toMatchObject({source:{tax:null},effective:{tax:'0.00'},visualVerification:null,review:{target:{kind:'draft'}}});
+});
+
+test('a printed contradictory tax cannot be cleared by answering Yes',async()=>{
+  const h=session();
+  h.deps.readOriginal=async()=>({original:h.original,complete:true,text:`Checkout Paper Co USD\n${evidence.lines[0]!.excerpt}\nSubtotal 10 tax 7 freight 0 total 10`});
+  const question=(await h.extract()).pendingQuestion!;
+  expect(question.question).toMatch(/printed tax/i);
+  await h.call({mode:'inspect'},'yes',[question.subject]);
+  expect(h.state().review).toBeNull();
+});
+
+test.each(['partial proposal','invalid citation','unit Yes'] as const)('%s leaves a source-backed investigation available for the other line',async(path)=>{
+  const h=session();
+  const lines=['Blue','Red'].map((color,i)=>({vendorSku:`V${i+1}`,description:`${color} film 54 in x 150 ft`,quantity:'1',unit:'item',unitCost:'10',lineTotal:'10',excerpt:`V${i+1} ${color} film 54 in x 150 ft 1 item @ 10 = 10`}));
+  const source={...evidence,subtotal:'20',total:'20',lines};
+  const text=`Checkout Paper Co USD\n${lines.map(l=>l.excerpt).join('\n')}\nSubtotal 20 tax 0 freight 0 total 20`;
+  const deps={...h.deps,readOriginal:async()=>({original:h.original,text,complete:true}),catalog:{...h.deps.catalog,materials:async(_o:string,_v:string,sku:string|null)=>[{id:`m-${sku}`,name:'Film',sku,vendorSku:sku,preferredVendorId:'v',materialForm:'roll',width:'54',rollLengthFt:'150',purchaseUnit:'roll',conversion:'150',inventoryUnit:'linear_foot'}]}};
+  const context={scope,conversationId:scope.conversationId,goal:'Create a new draft PO',permissions:['assistant.internal_staff','assistant.purchasing.attach_vendor_document','assistant.purchasing.create_draft_from_vendor_document']} as unknown as AssistantOperatorTrustedContext;
+  const binding=createVendorPurchasingBinding({attachmentIds:[attachmentId]},deps);
+  const call=(args:Record<string,unknown>)=>binding.execute({arguments:args,context});
+  const propose=(i:number,valid=true)=>call({mode:'propose',expectedVersion:h.state().version,proposals:[{lineIndex:i,sourceAttachmentId:attachmentId,materialId:`m-V${i+1}`,purchaseUnit:'roll',quantity:'1',unitCost:'10',references:[{quote:`V${i+1} ${lines[i]!.description}`},{quote:valid?'1 item @ 10 = 10':'fabricated'}]}]});
+  const extracted=await call({mode:'extract',target:'draft',attachmentId,evidence:source});
+  expect(extracted.result?.data).toMatchObject({catalogLines:[{lineIndex:0},{lineIndex:1}]});
+  if(path==='unit Yes') {
+    expect((await call({mode:'inspect'})).pendingQuestion?.question).toMatch(/Line 1:/);
+    const clicked=await runPurchasingReview({attachmentIds:[attachmentId]},deps,{mode:'inspect'},context,{input:{action:'unit',decision:'yes',reviewId:'review',sourceAttachmentId:attachmentId,expectedVersion:1,lineIndex:0,materialId:'m-V1'},choices:async()=>[]});
+    expect(clicked.pendingQuestion).toBeUndefined();
+    expect(clicked.presentation?.cards).toMatchObject([{kind:'missing_information',summary:expect.stringMatching(/continue preparing this draft/i),details:{continuePreparation:true,reviewId:'review',expectedVersion:2,sourceAttachmentId:attachmentId}}]);
+    const card=clicked.presentation!.cards[0]!;
+    if(card.kind!=='missing_information') throw new Error('Expected a continuation card');
+    expect(card.details).not.toHaveProperty('unitDecision');
+    expect(card.details).not.toHaveProperty('question');
+    expect(h.state().review).toBeNull();
+    expect((await call({mode:'inspect'})).result?.data).toMatchObject({catalogLines:[{lineIndex:1}]});
+  } else {
+    const partial=await propose(0,path==='partial proposal');
+    expect(partial.pendingQuestion).toBeUndefined();
+    expect(partial.result?.data).toMatchObject({catalogLines:[{lineIndex:1}]});
+  }
+  const next=await propose(1);
+  if(path==='invalid citation') {
+    expect(next.pendingQuestion?.question).toMatch(/Line 1:/);
+    expect(h.state().semanticUnitEvidence?.map(e=>e.lineIndex)).toEqual([1]);
+  } else {
+    expect(next.presentation?.cards[0]?.kind).toBe('action_proposal');
+    expect(h.state().semanticUnitEvidence?.map(e=>e.lineIndex)).toEqual(path==='unit Yes'?[1]:[0,1]);
+  }
 });

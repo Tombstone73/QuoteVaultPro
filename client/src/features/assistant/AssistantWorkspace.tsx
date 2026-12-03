@@ -13,6 +13,7 @@ import type { AssistantContextEnvelope } from "./types";
 import type { AssistantStructuredCard } from "@shared/assistantContracts";
 import { formatAssistantDisplayValue } from "@shared/assistantDisplay";
 import { formatCustomerPoReference } from "@shared/quoteProposalPresentation";
+import { isPurchasingCommand } from "@shared/purchasingAssistantCommands";
 import { AssistantPlanCard, AssistantProductDraftProposalCard, AssistantProductPricingProposalCard, AssistantQuoteDraftProposalCard, AssistantQuoteNoteProposalCard, toAssistantPlanCardModel, toAssistantProductDraftProposal, toAssistantProductPricingProposal, toAssistantQuoteDraftProposal, toAssistantQuoteNoteProposal } from "./AssistantPlanCard";
 import { AssistantProductManagementCardView, toAssistantProductManagementCard } from "./AssistantProductManagementCards";
 import { ConfigurableProductConfirmationCardView, toConfigurableProductConfirmation, toConfigurableProductProposal } from "./AssistantConfigurableProductCards";
@@ -24,7 +25,7 @@ import { useAssistantConversationScroll } from "./useAssistantConversationScroll
 import { AssistantConversationSidebar } from "./AssistantConversationManagement";
 import { AssistantWorkingIndicator, resolveAssistantWorkingState, TurnElapsed } from "./AssistantWorkingIndicator";
 import { AssistantComposerInputs, AssistantImagePreviews } from "./AssistantComposerInputs";
-import { AssistantFieldDecision, AssistantMaterialChoice, AssistantUnitDecision } from "./AssistantMaterialChoice";
+import { AssistantFieldDecision, AssistantMaterialChoice, AssistantUnitDecision, focusReviewStep } from "./AssistantMaterialChoice";
 import { useVendorPurchasingInteraction } from "@/hooks/useAssistantApi";
 import { purchasingFieldDecisionSchema, purchasingMaterialSelectionSchema, purchasingUnitDecisionSchema, type VendorPurchasingInteraction } from "@shared/assistantContracts";
 import { assistantImageUrl, type AssistantDraftImage } from "./useAssistantDraftImages";
@@ -487,6 +488,7 @@ export function ResultCards({
   conversationId,
   onMaterialChoice,
   materialDisabledReason,
+  historical = false,
 }: {
   cards: AssistantStructuredCard[];
   context: AssistantContextEnvelope;
@@ -507,6 +509,7 @@ export function ResultCards({
   conversationId?: string | null;
   onMaterialChoice?: (input: VendorPurchasingInteraction) => Promise<unknown>;
   materialDisabledReason?: string;
+  historical?: boolean;
 }) {
   const [diagnosticsOpen, setDiagnosticsOpen] = React.useState(false);
   const [lookupsOpen, setLookupsOpen] = React.useState(false);
@@ -531,6 +534,15 @@ export function ResultCards({
   const presentation = responsePresentationForCards(serverPresentation);
   // Defense in depth for turns persisted before the response-contract fix.
   const visibleCards = cards.filter((card) => (card as { kind: string }).kind !== "response_presentation");
+  const cardList = React.useRef<HTMLDivElement>(null);
+  React.useLayoutEffect(() => {
+    const article = cardList.current?.closest("article");
+    const origin = document.activeElement;
+    if (!historical && article && origin?.matches("article[data-review-focus]") && origin.parentElement === article.parentElement) {
+      const selector = origin === article ? 'button[aria-label^="GO:"]:not(:disabled)' : '[data-review-question],button[aria-label^="GO:"]:not(:disabled)';
+      focusReviewStep(cardList.current?.querySelector<HTMLElement>(selector));
+    }
+  }, [cards, executionPlans, historical]);
   const latestCanonicalRevision = new Map<string, { revision: number; fingerprint: string }>();
   for (const card of visibleCards) {
     const canonical = toCanonicalProductIntentCard(card);
@@ -590,6 +602,7 @@ export function ResultCards({
   const renderCard = (card: AssistantStructuredCard, index: number) => {
     const clarification = clarificationView(card);
     if (clarification && card.kind === "missing_information" && clarification.purchasing) {
+      if (card.details?.continuePreparation === true) return <p key={index} role="status" className="text-sm">{card.summary}</p>;
       const { rows, incomplete, unverified, question } = clarification;
       const original = rows.find(row => row.label === "Original")?.value;
       const attachmentId = text(card.details?.sourceAttachmentId);
@@ -613,7 +626,7 @@ export function ResultCards({
       return <section key={index} className="space-y-2 rounded-xl border border-border/70 bg-card px-3 py-3 text-sm">
         <h3 className="font-semibold">{card.title}</h3>
         {acknowledgement && <p role="status" className="text-sm">{acknowledgement}</p>}
-        {unit ? <AssistantUnitDecision key={`${conversationId}:${unit.reviewId}:${unit.expectedVersion}:${unit.lineIndex}:${unit.materialId}`} unit={unit} disabledReason={disabledReason} onChoice={action => onMaterialChoice!(action)}>
+        {historical ? <p className="text-muted-foreground">Earlier review. Continue with the latest message.</p> : unit ? <AssistantUnitDecision key={`${conversationId}:${unit.reviewId}:${unit.expectedVersion}:${unit.lineIndex}:${unit.materialId}`} unit={unit} disabledReason={disabledReason} onChoice={action => onMaterialChoice!(action)}>
           <div className="grid gap-2 lg:grid-cols-2">
             {[{title:"Document context", entries:contextRows}, {title:"Material catalog", entries:materialRows}].map(({title,entries}) => <div key={title} className="min-w-0 rounded-md border bg-muted/30 p-3"><h5 className="font-semibold">{title}</h5>
               {entries.length ? <dl>{entries.map(({label,value}) => <div key={label} className="mt-1.5"><dt className="text-xs text-muted-foreground">{label}</dt><dd className="whitespace-pre-wrap break-words">{value}</dd></div>)}</dl> : <p>Details unavailable. Request a fresh review.</p>}
@@ -700,11 +713,13 @@ export function ResultCards({
     const genericProposal = toGenericActionProposal(card, visibleCards);
     if (genericProposal) {
       const created = executionPlans[genericProposal.turnId];
+      const retired = historical && isPurchasingCommand(genericProposal.command);
       if (created) {
         const planCard = { kind: "action_plan", title: genericProposal.title, plan: { ...(created.plan as object), confirmationToken: created.confirmationToken } };
         const plan = toAssistantPlanCardModel(planCard);
-        return plan ? <AssistantPlanCard key={`plan-${plan.id}-${index}`} card={planCard} context={context} onCancel={onCancelPlan} onConfirm={confirmGenericPlan} cancelling={cancellingPlanId === plan.id} confirming={confirmingPlanId === plan.id} allowGenericConfirmation genericActionLabel={genericProposal.humanAction} confirmationError={genericConfirmErrors[plan.id]} /> : null;
+        return plan ? <AssistantPlanCard key={`plan-${plan.id}-${index}`} card={planCard} context={context} onCancel={retired ? undefined : onCancelPlan} onConfirm={retired ? undefined : confirmGenericPlan} cancelling={cancellingPlanId === plan.id} confirming={confirmingPlanId === plan.id} allowGenericConfirmation genericActionLabel={genericProposal.humanAction} confirmationError={genericConfirmErrors[plan.id]} /> : null;
       }
+      if (retired) return <p key={index} className="text-sm text-muted-foreground">Earlier review: {genericProposal.title}</p>;
       return <AssistantGenericActionProposalCard key={`proposal-${genericProposal.turnId}-${index}`} proposal={genericProposal} onCreatePlan={createGenericPlan} creating={genericCreatingTurns[genericProposal.turnId]} error={genericCreateErrors[genericProposal.turnId]} />;
     }
     const plan = toAssistantPlanCardModel(card);
@@ -773,7 +788,7 @@ export function ResultCards({
       {card.freshness ? <p className="mt-2 text-xs text-muted-foreground">Updated {new Date(card.freshness).toLocaleString()}</p> : null}
     </section>;
   };
-  return <div className="mt-3 space-y-3">
+  return <div ref={cardList} className="mt-3 space-y-3">
   {visibleCards.map((card, index) => isLookupCard(card) ? null : renderCard(card, index))}
   <SourceActions sources={sources} />
   {lookups.length > 0 && <div>
@@ -940,6 +955,10 @@ function ConversationContent() {
   }, [executionPlans, persistedPlans.data]);
   const canonicalInteraction = useCanonicalProductIntentInteraction();
   const materialInteraction = useVendorPurchasingInteraction();
+  // A pending click does not follow the user to another chat, another turn,
+  // or a remounted workspace. Persisted markers are display-only.
+  const reviewScope = React.useRef(0);
+  React.useLayoutEffect(() => () => { reviewScope.current++; }, [activeConversationId, activeTurn, enabled, toolsEnabled, capabilities?.actorScope]);
   useConversationSelection(capabilities?.actorScope, enabled ? conversations.data : undefined, activeConversationId, setActiveConversationId);
 
   const createNew = async () => {
@@ -1073,7 +1092,7 @@ function ConversationContent() {
           </Button>
         </div>
         <div className="relative flex min-h-0 flex-1 flex-col overflow-clip">
-          <div ref={conversationScroll.containerRef} onScroll={conversationScroll.onScroll} className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain" aria-live="polite" data-testid="assistant-message-history">
+          <div ref={conversationScroll.containerRef} onScroll={conversationScroll.onScroll} className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain" aria-live="polite" data-review-history data-testid="assistant-message-history">
             <div ref={conversationScroll.contentRef} className="flow-root space-y-5 px-4 py-5 sm:px-6">
               {detail.isLoading ? <p className="text-sm text-muted-foreground">Loading conversation…</p> : null}
               {!messages.length && !detail.isLoading ? (
@@ -1093,7 +1112,12 @@ function ConversationContent() {
                   : !toolsEnabled || detail.data?.status !== "active" || message.responseState?.kind === "permission_denied" ? "This review is read-only."
                   : activeTurn ? "Wait for the current response before updating this review." : undefined;
                 return <article key={message.id} className="max-w-3xl">{!reviewFirst && content}<ResultCards cards={message.structuredCards ?? []} presentation={message.presentation} responseState={message.responseState} context={context} conversationId={activeConversationId}
-                  materialDisabledReason={materialDisabledReason} onMaterialChoice={activeConversationId && !materialDisabledReason ? interaction => materialInteraction.mutateAsync({ conversationId: activeConversationId, interaction }) : undefined}
+                  historical={index !== messages.length - 1} materialDisabledReason={materialDisabledReason} onMaterialChoice={activeConversationId && !materialDisabledReason ? interaction => {
+                    const scope = reviewScope.current;
+                    return materialInteraction.mutateAsync({ conversationId: activeConversationId, message, interaction, onContinuePreparation: () => {
+                      if (scope === reviewScope.current) void sendOrdinaryTurn("Continue preparing this draft.", false);
+                    } });
+                  } : undefined}
                   onCancelPlan={(planId, expectedPlanVersion) => cancelPlan.mutateAsync({ planId, expectedPlanVersion })} onConfirmPlan={confirmQuoteNotePlan} onCreatePlan={createPlanFromProposal} onCanonicalInteraction={applyCanonicalInteraction} executionPlans={restoredExecutionPlans} cancellingPlanId={cancelPlan.isPending ? cancelPlan.variables.planId : undefined} confirmingPlanId={confirmPlan.isPending ? confirmPlan.variables.planId : undefined} diagnosticsEnabled={Boolean(capabilities?.diagnosticsEnabled)} correlationId={message.correlationId} onRetry={previousUserMessage ? () => void retry(previousUserMessage) : undefined} onSubmitSuggestion={(prompt) => void submitSuggestedPrompt(prompt)} />{reviewFirst && content}<time className="mt-2 block text-[11px] text-muted-foreground">{new Date(message.createdAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</time><TurnElapsed timing={turnTimings?.[`${activeConversationId}:${message.id}`]} /></article>;
               })}
               <AssistantWorkingIndicator active={assistantWorking.active} label={assistantWorking.label} startedAt={visibleTurn?.startedAt} />

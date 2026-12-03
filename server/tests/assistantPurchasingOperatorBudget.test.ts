@@ -1,13 +1,13 @@
 import { afterEach, expect, jest, test } from '@jest/globals';
 import { PDFDocument } from 'pdf-lib';
 import { createHash } from 'node:crypto';
-import { assistantContextEnvelopeSchema, purchasingFieldDecisionSchema } from '@shared/assistantContracts';
+import { assistantContextEnvelopeSchema, purchasingFieldDecisionSchema, purchasingUnitDecisionSchema } from '@shared/assistantContracts';
 import type { AssistantOperatorTrustedContext } from '../services/assistant/operatorRuntime';
 import { extractAssistantAttachment } from '../services/assistantAttachmentExtraction';
 import { OpenAiCompatibleBugReviewProvider } from '../services/ai/providers/configuredProvider';
 import { createApplicationOperationTools } from '../services/assistant/applicationOperationTools';
 import { createAssistantAttachmentAnalysisTools } from '../services/assistant/attachmentAnalysisTools';
-import { createVendorPurchasingBinding, type PurchasingState } from '../services/assistant/vendorPurchasingBinding';
+import { createVendorPurchasingBinding, runPurchasingReview, type PurchasingState } from '../services/assistant/vendorPurchasingBinding';
 import { resolvePurchasingReview, type Catalog } from '../services/assistant/vendorPurchasingPreparation';
 import type { AssistantOperatorSemanticTool } from '../services/assistant/operatorToolExecutor';
 
@@ -73,6 +73,9 @@ const reported = 'I just purchased this stuff. I need a PO written for it to tra
 test.each([
   ['GRIMCO', reported, 'BL-PP541507030', 'IM2201-54', '', 'fresh'],
   ['Cascade Supply', 'Please turn this confirmation into a draft purchase order.', 'CS-PAPER-7', 'CS-BLUE-4', '', 'fresh'],
+  ['GRIMCO', reported, 'BL-PP541507030', 'IM2201-54', '', 'footer metadata'],
+  ['GRIMCO', reported, 'BL-PP541507030', 'IM2201-54', '', 'footer metadata plus omitted charge'],
+  ['GRIMCO', reported, 'BL-PP541507030', 'IM2201-54', '0', 'footer metadata and unit Yes'],
   ...["It's tax free", '0.00'].flatMap(answer=>['fresh','legacy tax first'].map(order=>['GRIMCO', reported, 'BL-PP541507030', 'IM2201-54', answer, order])),
 ])('%s: %s (%s, %s); staff tax reply: "%s" (%s)', async (vendorName, goal, film, laminate, reply, order) => {
   const lines = [[film, 'Film', '2', '238.00', '476.00'], [laminate, 'Laminate', '3', '163.98', '491.94']].map(([vendorSku, name, quantity, unitCost, lineTotal]) => {
@@ -83,8 +86,9 @@ test.each([
     return { vendorSku, description, quantity, unit, unitCost, lineTotal, excerpt: printed.join(' '), printed };
   });
   const reference = vendorName === 'GRIMCO' ? '36374766' : 'CONF-42';
+  const printedTax=order.startsWith('footer metadata') && !reply; // Isolate completeness from provisional-tax policy.
   const evidence = { documentTitle: 'Order Confirmation', vendorName, invoiceRef: reference, documentDate: '2026-12-01', poNumber: null, currency: null,
-    subtotal: '967.94', tax: null, freight: '0.00', total: null, otherCharges: [], otherSourceValues:reply ? [] : [{description:'Total before tax',amount:'967.94'}],
+    subtotal: '967.94', tax: printedTax?'1.25':null, freight: '0.00', total: printedTax?'969.19':null, otherCharges: [], otherSourceValues:reply ? [] : [{description:'Total before tax',amount:'967.94'}],
     lines:lines.map(({printed, ...line}) => line) };
   // Generated searchable PDF, not a supplier original. Each product occupies
   // several visual rows. Ordinary PDFs are flattened per page by production extraction.
@@ -97,7 +101,11 @@ test.each([
       ...(index === 0 ? ['Bill to: Example Studio, 172 Sample Lane, Reno NV 89502', 'Ship to: Receiving, 63 Fixture Road, Sparks NV 89431',
         'Shipping method: Ground delivery to receiving dock', 'Payment method: VISA **** 4821'] : ['Ship to: Example Studio receiving dock']),
       'Product code / description                 Quantity / price / amount', ...line.printed,
-      ...(index === 0 ? ['Continued on next page'] : ['Merchandise subtotal $967.94', 'Shipping $0.00', ...(reply ? [] : ['Total before tax $967.94'])]), `Page ${index+1} of 2`];
+      ...(index === 0 ? ['Continued on next page'] : ['Merchandise subtotal $967.94', 'Shipping $0.00', ...(reply ? [] : ['Total before tax $967.94'])]),
+      ...(index===1 && printedTax ? ['Sales tax $1.25','Total $969.19'] : []),
+      ...(order.startsWith('footer metadata') ? index===0 ? ['Account number: **** 8174', 'Card ending in 4821', 'Phone: 800.555.0146'] :
+        ['Shipping notice: Ground delivery', 'Tracking number: 785120438691', 'Ship to: Receiving, 63 Fixture Road, Sparks NV 89431',
+          ...(order.endsWith('omitted charge') ? ['Handling fee: $12.80'] : [])] : []), `Page ${index+1} of 2`];
     rows.forEach((row,i) => page.drawText(row,{x:42,y:744-i*31,size:11}));
   });
   const fileName = 'confirmation.pdf', buffer = Buffer.from(await pdf.save());
@@ -106,6 +114,7 @@ test.each([
   const text = extracted.text;
   expect(text).toMatch(/\[PDF page 1\][\s\S]*4821[\s\S]*\[PDF page 2\][\s\S]*Merchandise subtotal \$967.94/);
   expect(text.includes('Total before tax $967.94')).toBe(!reply);
+  if (order.startsWith('footer metadata')) expect(text).toMatch(/476\.00.*Account number: \*\*\*\* 8174.*Card ending in 4821[\s\S]*491\.94.*Shipping notice: Ground delivery.*Tracking number: 785120438691.*89431/);
   expect(text).not.toMatch(/\bTax\s*[:$]?\s*0\.00/i);
   for (const line of lines) expect(text).toContain(line.excerpt);
   original.mockResolvedValue({ fileRecordId: 'fixture-original', fileName, mimeType: 'application/pdf', buffer });
@@ -115,30 +124,75 @@ test.each([
   const catalog:Catalog={ currency: async () => 'USD', vendors: async (org,name) => org === scope.organizationId && name === vendorName ? [{ id: 'vendor', name }] : [], orders: async () => [],
       materials: async (org,vendor,sku) => org === scope.organizationId && vendor === 'vendor' ? lines.filter(l => l.vendorSku === sku).map(l => ({ id: `mat-${l.vendorSku}`, name: l.description,
           sku: `INTERNAL-${l.vendorSku}`, vendorSku: l.vendorSku, skuMatch: 'vendor', preferredVendorId: vendor, ...(vendorName === 'GRIMCO' ? {type:'roll',materialForm:'roll',width:'54',rollLengthFt:'150',purchaseUnit:sku === film ? 'each' : 'roll',inventoryUnit:'square_foot',conversion:'675'} : {type:'sheet',materialForm:'sheet',purchaseUnit:'case',inventoryUnit:'sheet',conversion:'12'}) })) : [] };
-  const binding = createVendorPurchasingBinding({ attachmentIds: [attachmentId] }, { catalog, readState: async reader => {expect(reader).toEqual(scoped);return saved.length ? {id:'fixture-review',state:saved[saved.length-1]!} : null;},
-    saveState: async (writer, version, state) => { expect(writer).toEqual(scoped);expect(version).toBe(saved.length);saved.push(state); return 'fixture-review'; }, identity: async () => ({ status: 'new' }) });
+  const deps:NonNullable<Parameters<typeof createVendorPurchasingBinding>[1]>={ catalog, readState: async reader => {expect(reader).toEqual(scoped);return saved.length ? {id:'fixture-review',state:saved[saved.length-1]!} : null;},
+    saveState: async (writer, version, state) => { expect(writer).toEqual(scoped);expect(version).toBe(saved.length);saved.push(state); return 'fixture-review'; }, identity: async () => ({ status: 'new' }) };
+  const options={ attachmentIds: [attachmentId] };
+  const binding = createVendorPurchasingBinding(options, deps);
   const args = { mode: 'extract', target: 'draft', attachmentId, evidence };
   const steps:Step[] = [{ tool: 'application.operations', args: { operation } }, { tool: 'attachments.inspect', args: { attachmentId } },
     { tool: 'application.prepare_change', args: { operation, arguments: args } }];
   const propose:Step={tool:'application.prepare_change', args: data => ({operation, arguments:{mode:'propose', expectedVersion:data.version,
-    proposals:lines.map((l,i) => {
+     proposals:lines.flatMap((l,i) => {
+       if (order==='footer metadata and unit Yes' && i===0) return [];
       const entry=data.catalogLines.find((row:any)=>row.lineIndex===i);
       expect(entry.candidates).toHaveLength(1);
       const [candidate]=entry.candidates;
-      return {lineIndex:i,materialId:candidate.id,purchaseUnit:candidate.purchaseUnit,quantity:l.quantity,unitCost:l.unitCost,
-        sourceAttachmentId:attachmentId,references:l.printed.map(quote=>({quote}))};
+      return [{lineIndex:i,materialId:candidate.id,purchaseUnit:candidate.purchaseUnit,quantity:l.quantity,unitCost:l.unitCost,
+        sourceAttachmentId:attachmentId,references:l.printed.map(quote=>({quote}))}];
      })}})};
-  if (order !== 'legacy tax first') steps.push(propose);
+  const clickFirst=order==='footer metadata and unit Yes';
+  if (clickFirst) steps.push({tool:'application.prepare_change',args:{operation,arguments:{mode:'inspect'}}});
+  else if (order !== 'legacy tax first') steps.push(propose);
   const tools=[...createApplicationOperationTools([binding]), ...createAssistantAttachmentAnalysisTools({ readFile })];
   const { result, bytes } = await turn(goal, steps, tools, 'Review the purchasing details. Nothing has been applied.');
   expect(readFile).toHaveBeenCalledTimes(1);
   expect(original).toHaveBeenCalledWith({ ...scope, conversationId:'fixture-chat' },attachmentId);
-  expect(saved).toHaveLength(order === 'legacy tax first' ? 1 : 2);
+  if (!clickFirst) expect(saved).toHaveLength(order === 'legacy tax first' ? 1 : 2);
   const state=saved[saved.length-1]!;
   expect(state.source).toMatchObject(evidence);
   expect(result.observations[0]!.result?.data).toMatchObject({ name: operation, inputSchema: expect.any(Object), nextTool: 'application.prepare_change' });
   expect(result.observations[1]!.result?.data).toMatchObject({ text, pageCount:2, visualInspectionPerformed:false, coverage:'partial', omittedAfter:0 });
   expect(saved[0]!.review).toBeNull();
+  if (order.endsWith('omitted charge')) {
+    expect(state.review).toBeNull();
+    expect(state.blockers.join(' ')).toMatch(/amount|charge|fee/i);
+    expect(state.blockers.join(' ')).not.toMatch(/does this transcription match/i);
+    expect(result.observations[3]!.result?.data).toMatchObject({requiresGo:false});
+    expect(result.observations[3]!.presentation?.cards.some(c=>c.kind==='action_proposal')).not.toBe(true);
+    return;
+  }
+  if (clickFirst) {
+    // Inspect exposes the supported legacy unit card, not a provider-supplied Yes.
+    const card=result.observations[3]!.presentation!.cards[0]!;
+    const unit=purchasingUnitDecisionSchema.parse(card.kind==='missing_information' && card.details?.unitDecision);
+    expect(unit).toMatchObject({lineIndex:0,materialId:`mat-${film}`,canConfirm:true,stage:'question',expectedVersion:state.version});
+    const {reviewId,expectedVersion,sourceAttachmentId,lineIndex,materialId}=unit;
+    const clicked=await runPurchasingReview(options,deps,{mode:'inspect'},{scope,conversationId:scoped.conversationId,permissions,goal:''},{
+      input:{action:'unit',decision:'yes',reviewId,expectedVersion,sourceAttachmentId,lineIndex,materialId}, choices:async()=>{throw new Error('Not a material search');}});
+    expect(clicked.status).toBe('succeeded');
+    const afterClick=saved[saved.length-1]!;
+    expect(clicked.pendingQuestion).toBeUndefined();
+    expect(clicked.presentation?.cards).toMatchObject([{kind:'missing_information',details:{continuePreparation:true,reviewId,sourceAttachmentId,expectedVersion:afterClick.version}}]);
+    expect(Object.keys(afterClick.selections.unitEvidence!)).toEqual(['0']);
+    const investigating=await turn('Continue preparing this draft',[{tool:'application.prepare_change',args:{operation,arguments:{mode:'inspect'}}},propose],tools,'');
+    expect(investigating.result.observations[0]).toMatchObject({result:{data:{requiresGo:false,version:afterClick.version,catalogLines:[{lineIndex:1,candidates:[{id:`mat-${laminate}`,purchaseUnit:'roll'}]}]}}});
+    const pending=saved[saved.length-1]!;
+    expect(pending.blockers).toEqual([expect.stringMatching(/^Confirm tax/)]);
+    expect(investigating.result).toMatchObject({status:'awaiting_input',response:expect.stringMatching(/how much tax/i),missingInformation:[`vendor_purchasing.tax:${pending.version}:${pending.fingerprint}`]});
+    const taxCard=investigating.result.observations[1]!.presentation!.cards[0]!;
+    const tax=purchasingFieldDecisionSchema.parse(taxCard.kind==='missing_information' && taxCard.details?.fieldDecision);
+    expect(tax).toMatchObject({field:'tax',expectedVersion:pending.version,reviewId,sourceAttachmentId,question:investigating.result.response});
+    const resumed=await turn(reply,[{tool:'application.prepare_change',args:{operation,arguments:{mode:'correct',expectedVersion:tax.expectedVersion,changes:{header:{tax:'0.00'}}}}}],tools,'Review the draft before GO.',{
+      history:[{role:'user',content:goal},{role:'assistant',content:tax.question},{role:'user',content:reply}],
+      task:{id:'fixture-task',domain:'purchasing',canonicalProductIntentProposalId:null,entityReferences:[],missingInformation:investigating.result.missingInformation}});
+    const final=saved[saved.length-1]!;
+    expect(final).toMatchObject({blockers:[],visualVerification:null,source:{tax:null},effective:{tax:'0.00'},selections:{unitEvidence:afterClick.selections.unitEvidence},
+      semanticUnitEvidence:[{lineIndex:1,materialId:`mat-${laminate}`}],staffTaxAnswer:{utterance:reply},review:{target:{kind:'draft',data:{taxTotal:'0.00',shippingTotal:'0.00',lineItems:lines.map(l=>({materialId:`mat-${l.vendorSku}`,quantityOrdered:l.quantity,unitCost:l.unitCost}))}}}});
+    expect(resumed.result.status).toBe('completed');
+    expect(resumed.result.observations[0]).toMatchObject({result:{data:{requiresGo:true}},presentation:{cards:[{kind:'action_proposal',plan:{action:'purchasing.create_draft_from_vendor_document',proposalFingerprint:final.fingerprint}}]}});
+    expect(applyVendorDocument).not.toHaveBeenCalled();
+    return;
+  }
   if (order === 'legacy tax first') {
     // Rehydrate an older prompt from the actual extracted revision. Fresh extraction
     // offers catalog candidates first; no current or historical model proposal is seeded.
@@ -205,6 +259,11 @@ test.each([
   expect(bytes).toHaveLength(5); // Includes catalog result and final assistant synthesis.
   expect(Math.max(...bytes)).toBeLessThan(80_000); // UTF-8 HTTP request bodies, not model token counts.
   expect(result).toMatchObject({ status: 'completed' });
+  if (printedTax) {
+    expect(state).toMatchObject({source:evidence,effective:evidence,visualVerification:null,review:{target:{kind:'draft',data:{taxTotal:'1.25',shippingTotal:'0.00',otherCharges:[],lineItems:lines.map(l=>({materialId:`mat-${l.vendorSku}`,quantityOrdered:l.quantity,unitCost:l.unitCost}))}}}});
+    expect(result.observations[3]).toMatchObject({presentation:{cards:[{kind:'action_proposal',plan:{action:'purchasing.create_draft_from_vendor_document',proposalFingerprint:state.fingerprint}}]}});
+    return;
+  }
   expect(state).toMatchObject({ source:{tax:null,total:null},effective:{tax:null,total:null}, currency:{tenant:'USD',printed:null}, blockers: [], review: { vendorId:'vendor',
     parameters:expect.arrayContaining([expect.objectContaining({label:'Expected tax (provisional)',value:expect.stringContaining('not verified zero')})]),
     target: { kind:'draft', data: { expectedTaxProvisional:true, taxTotal:'0.00', shippingTotal:'0.00', otherCharges:[], lineItems:

@@ -93,25 +93,26 @@ export function purchasingCorrectionSupported(patch: Correction, message: string
   const escaped=(s:string)=>s.replace(/[.*+?^${}()|[\]\\]/g,"\\$&");
   // Exclude only *complete* sibling assignments grounded in this same patch.
   // Never discard unexplained amounts, competing assignments or retractions.
-  const sibling = (clause:string) => {
+  const sibling = (clause:string, current:string) => {
     if (patch.kind && classifyVendorDocument(clause) === patch.kind && !/\d|\?|\b(?:not|if|unless|but)\b/i.test(clause)) return true;
     const line = /^line\s+#?(\d+)\s+(.+)$/i.exec(clause);
     const matching = line && patch.lines?.find(l => l.index === Number(line[1])-1);
     const values = line ? matching && {...matching.changes,material:matching.materialChoice} : patch.header;
-    return !!values && Object.entries(values).some(([key,val])=>key !== 'tax' && typeof val === 'string' && aliases[key] &&
+    return !!values && Object.entries(values).some(([key,val])=>key !== current && typeof val === 'string' && aliases[key] &&
       new RegExp(`^${aliases[key]}\\b\\s*(?:(?:is|to|as|of|at)\\s+|[:=]\\s*)?${escaped(val.trim())}\\.?$`,'i').test(line?.[2] ?? clause));
   };
   const field = (key:string,v:string|null,parts=clauses) => {
     const label = aliases[key]; if (!label) return false;
-    if (key === 'tax') {
+    if (key === 'tax' || key === 'freight') {
       const parts = message.trim().split(/\.\s+|\s*;\s*|\s+and\s+|,\s+|\n+/i).map(c=>c.trim());
-      const remaining = parts.filter(c=>!sibling(c));
-      return v !== null && remaining.length === 1 && groundedChargeAnswer(label, v, remaining[0]!, false);
+      const remaining = parts.filter(c=>!sibling(c,key));
+      return v !== null && remaining.length === 1 && (groundedChargeAnswer(label, v, remaining[0]!, false) ||
+        (key === 'freight' && /^0(?:\.0+)?$/.test(v) && /^(?:no freight|free shipping)\.?$/i.test(remaining[0]!)));
     }
     const token = v === null ? "(?:unknown|missing|unspecified)" : escaped(v.trim());
     const positive = new RegExp(`\\b${label}\\s*(?:(?:is|to|as|of|at)\\s+)?[:=$]?\\s*${token}(?![\\w.]\\d|[\\w])`,"i");
     return parts.some(c=>{
-      if (['freight','subtotal','total','unitCost','lineTotal','otherCharge'].includes(key) && v!==null) {
+      if (['subtotal','total','unitCost','lineTotal','otherCharge'].includes(key) && v!==null) {
         const amount=new RegExp(`\\b${label}\\s*(?:(?:is|to|as|of|at)\\s+)?[:=]?\\s*\\$?\\s*((?:\\d{1,3}(?:,\\d{3})+|\\d+)(?:\\.\\d+)?)(?!\\w|[.,]\\d|\\s*(?:%|percent\\b|per\\s+cent\\b))`, 'i').exec(c);
         if (!amount || /\b(?:before|excluding|pre|without)[\s-]+$/i.test(c.slice(0,amount.index))) return false;
         const proposed=v.trim().replace(/^\$\s*/, '');
@@ -177,29 +178,96 @@ export function printedPoNumber(number:string,text:string) {
   return new RegExp(`\\b(?:purchase order|p\\.?o\\.?)\\s*(?:(?:number|no\\.?|ref(?:erence)?)\\s*)?[:#=]?\\s*${value}(?![\\w-])`,"i").test(text) ||
     (/^PO-\w/i.test(number) && new RegExp(`\\bfor\\s+${value}(?![\\w-])`,"i").test(text));
 }
-/** A zero elsewhere on the page is not evidence of zero tax or freight. If
- * source structure or numeric coverage is uncertain, require staff verification. */
-export function needsPurchasingAttestation(e:Evidence,text:string,allItemsCited=false) {
-  const numbers=(value:string)=>value.match(/\b\d+(?:[.,]\d+)*\b/g) ?? [];
-  const captured=new Set(numbers(JSON.stringify({...e,lines:e.lines.map(({excerpt:_excerpt,...line})=>line)})));
-  // Addresses, page numbers and payment references are not purchasing amounts.
-  // Restrict the exemption to reconciled, itemized sources; an unexplained
-  // monetary amount or arithmetic expression still requires staff inspection.
-  if(numbers(text).some(token=>!captured.has(token))) {
-    const residual=e.lines.reduce((rest,l)=>rest.replace(l.excerpt,' '),text);
-    if (!allItemsCited || !e.subtotal || e.lines.some(l=>!l.lineTotal) || !verifyPurchasingEvidence(e,text) ||
-        Array.from(residual.matchAll(/(?:[$€£]\s*|\b)(\d[\d,]*\.\d+)|[$€£]\s*(\d+)|(?:@|=)\s*(\d+)/g)).some(m=>!captured.has(m[1] ?? m[2] ?? m[3]!))) return true;
+/** Check occurrences in their commercial role, never globally whitelist a number. */
+export function purchasingAttestationReason(e:Evidence,text:string,complete:boolean):string|null {
+  if (!complete || !text.trim()) return 'The text extraction does not cover the complete original.';
+  const structured=text.trimStart().startsWith('{');
+  let rest=norm(text);
+  if (structured) {
+    const [document,...appendix]=text.trim().split(/\r?\n/);
+    let raw:unknown;
+    try { raw=JSON.parse(document!); } catch { return 'The structured purchasing document could not be read in full.'; }
+    // JSON.parse collapses duplicate keys. Reject a lossy parse, including a
+    // later null overwriting an earlier printed charge in the same object.
+    const compact=document!.replace(/"(?:\\.|[^"\\])*"|\s+/g,token=>token.startsWith('"')?token:'');
+    const parsed=vendorPurchasingEvidenceSchema.safeParse(raw);
+    if (!parsed.success || compact!==JSON.stringify(raw)) return 'The structured purchasing document contains an unknown, ambiguous or repeated field.';
+    const expected=vendorPurchasingEvidenceSchema.parse(e);
+    for (const key of Object.keys(expected) as (keyof Evidence)[]) {
+      if (JSON.stringify(expected[key])!==JSON.stringify(parsed.data[key])) return `The structured document's ${key} differs from the transcription.`;
+    }
+    if (JSON.stringify(expected.otherSourceValues)!==JSON.stringify(parsed.data.otherSourceValues)) return 'The additional source values differ from the structured document.';
+    const repeated=new Set([e.documentTitle,...e.lines.map(l=>l.excerpt)].filter((v):v is string=>!!v).map(norm));
+    for (const extra of appendix.map(norm).filter(Boolean)) {
+      if (repeated.delete(extra) || /^catalog [\w-]+ supplier reference$/.test(extra)) continue;
+      const amount=/^(subtotal|total|tax|freight)\s*[:=]?\s*(?:usd\s*)?\$?\s*(\d[\d,.]*)$/.exec(extra);
+      if (amount && numeric(e[amount[1] as 'subtotal'|'total'|'tax'|'freight'])===numeric(amount[2]!)) continue;
+      return 'The structured document has additional text with an unmatched item, charge or amount.';
+    }
+    // The keyed fields are verified. Check the commercial content inside
+    // each source excerpt as well, without treating field copies as new rows.
+    rest=norm(parsed.data.lines.map(l=>l.excerpt).join('\n'));
   }
-  for(const [label,printed] of [[/\b(?:sales tax|tax|vat|gst)\b/ig,e.tax],[/\b(?:freight|shipping|delivery)\b/ig,e.freight]] as const) {
-    if(printed===null) continue;
-     const raw=printed.replace(/^\s*\$\s*/,"").trim();
-     if(!Array.from(text.matchAll(label)).some(match=>{
-       if (/\b(?:before|excluding|pre|without)[\s-]+$/i.test(text.slice(0,match.index))) return false;
-      const after=text.slice(match.index!+match[0].length).match(/^[\s"':=$|]*(?:USD\s*)?([\d.,]+)/i);
-      return after?.[1]===raw;
-    })) return true;
+  const money=/(?:[$€£]\s*\d|\b\d[\d,]*\.\d+\b)/;
+  const item=/\b(?:qty|quantity|sku)\s*[:#=]?\s*[\w-]*\d|\d\s+(?:items?|rolls?|cases?|sheets?|each|ea|cartons?|units?|pcs)\b|[@=]\s*\$?\s*\d|\b\d+\s+\d+\b/i;
+  const charge=/\b(?:fees?|surcharges?|charges?|duty|duties|handling|adjustments?|levy|deposit|packaging|discount|credit(?! card\b))\s*[:=|]?\s*(?:usd\s*)?[$+-]?\s*\d/i;
+  const numericField=(v:string)=>new RegExp(`(?<![\\w.,-])${rxLiteral(norm(v))}(?![\\w.,-])`);
+  for (let i=0;i<e.lines.length;i++) {
+    const line=e.lines[i]!;
+    const row=norm(line.excerpt);
+    if (!row || !rest.includes(row) || rest.indexOf(row)!==rest.lastIndexOf(row)) return `Line ${i+1} does not identify a unique item row in the original.`;
+    if (!line.quantity || !line.unitCost) return `Line ${i+1} is missing its quantity or unit cost.`;
+    for (const [label,value] of [['quantity',line.quantity],['unit cost',line.unitCost],['line total',line.lineTotal]] as const) {
+      if (!value) continue;
+      const pattern=label==='quantity'?'(?:quantity|qty)':label==='unit cost'?'(?:unit cost|unit price|@)':'(?:line total|extended cost|=)';
+      for (const m of Array.from(row.matchAll(new RegExp(`(?<!\\w)${pattern}\\s*[:|]?\\s*(?:usd\\s*)?\\$?\\s*(\\d[\\d,.]*)`,'gi')))) {
+        if (numeric(value)!==numeric(m[1]!)) return `Line ${i+1}: the printed ${label} differs from the transcription.`;
+      }
+    }
+    let residual=row;
+    for (const value of [line.vendorSku,line.description]) {
+      if (value) residual=residual.replace(numericField(value),' ');
+    }
+    // Product dimensions and pack sizes are verified separately from how many
+    // supplier units were ordered. Keep adjacent unlabeled numbers visible.
+    residual=residual.replace(sizePair,' ').replace(/\b\d+(?:\.\d+)?\s+(?:rolls?|sheets?|pieces?|items?|units?)\s*(?:per\s+|\/\s*)(?:items?|rolls?|cases?|cartons?|packs?|units?)\b/g,' ');
+    if (!numericField(line.quantity).test(residual)) return `Line ${i+1}: the ordered quantity is not printed separately from the item description or packaging.`;
+    if (!numericField(line.unitCost).test(residual)) return `Line ${i+1}: the unit cost is not printed separately from the item description or packaging.`;
+    for (const value of [line.quantity,line.unit,line.unitCost,line.lineTotal]) {
+      if (value) residual=residual.replace(numericField(value),' ');
+    }
+    if (charge.test(row) || /\b(?:subtotal|freight|tax|shipping|grand total)\s*[:=|]?\s*\$?\d/i.test(row)) return `Line ${i+1} includes a separate charge or total in its item excerpt.`;
+    if (money.test(residual) || item.test(residual) || /\b\d+\b/.test(residual)) return `Line ${i+1} has an unaccounted quantity, price or extended amount.`;
+    rest=rest.replace(row,' | ');
   }
-  return new Set(e.lines.map(l=>norm(l.excerpt))).size!==e.lines.length;
+  if (structured) return null;
+  const consume=(label:string,amount:string|null,all=true)=>{
+    if (!amount) return false;
+    const pattern=new RegExp(`\\b(?:${label})\\s*[:=|]?\\s*(?:usd\\s*)?\\$?\\s*${rxLiteral(amount.replace(/^\s*\$\s*/,'').trim())}(?![\\d.,%]|\\s*%)`,all?'gi':'i');
+    const prior=rest; rest=rest.replace(pattern,' | '); return prior!==rest;
+  };
+  for (const c of [...e.otherSourceValues ?? [],...e.otherCharges]) {
+    if (checkpoint(c.description)) continue;
+    if (!consume(rxLiteral(norm(c.description)),c.amount,false)) return 'An additional charge or source value does not match its printed label and amount.';
+  }
+  for (const c of [...e.otherSourceValues ?? [],...e.otherCharges]) if (checkpoint(c.description)==='beforeTax') consume(rxLiteral(norm(c.description)),c.amount);
+  const subtotal=consume('(?:merchandise |items )?subtotal|merchandise total',e.subtotal ?? e.otherSourceValues?.find(c=>checkpoint(c.description)==='merchandise')?.amount ?? null);
+  const freight=consume('(?:shipping\\s*/\\s*freight|shipping|freight|delivery)(?: total)?',e.freight);
+  const tax=consume('(?<!before )(?<!excluding )(?<!without )(?<!pre-)(?:sales tax|tax|vat|gst|hst|pst)',e.tax);
+  const total=consume('(?<!line )(?<!before tax )(?:grand |order )?total',e.total);
+  const unmatched=/\b(total before tax|subtotal|total|tax|freight|shipping|delivery|vat|gst|hst|pst)\s*[:=|]?\s*(?:usd\s*)?[$+-]?\s*\d/i.exec(rest);
+  if (unmatched) return `The printed ${unmatched[1]} amount is missing or differs from the transcription.`;
+  if (e.tax && !tax) return 'The transcribed tax is not supported by a printed tax amount.';
+  if (e.freight && !freight) return 'The transcribed freight is not supported by a printed shipping or freight amount.';
+  if (charge.test(rest)) return 'The original lists an additional charge not accounted for in the transcription.';
+  // Some sources print a header amount without a label. Consume only one such
+  // occurrence per field, not every repetition of its value elsewhere.
+  for (const v of [e.vendorName,e.invoiceRef,e.poNumber,e.documentDate,!subtotal && e.subtotal,!total && e.total]) if (v) rest=rest.replace(numericField(v),' ');
+  rest=rest.replace(/\b(?:phone|tel(?:ephone)?|fax)\s*[:#]?\s*(?:\+?1[. -])?\(?\d{3}\)?[. -]\d{3}[. -]\d{4}(?![\d.])/gi,' ')
+    .replace(/\b(?:credit card|card|visa|mastercard)\s*(?:(?:ending(?: in)?|number|no\.?)\s*)?[:#*x -]*(?:\d{4}(?:[ -]\d{4}){3}|\d{4,19})(?!\d)/gi,' ');
+  if (item.test(rest)) return 'The original contains an item or quantity outside the transcribed item rows.';
+  if (money.test(rest)) return 'The original contains a monetary amount outside the transcribed items and totals.';
+  return null;
 }
 export function classifyVendorDocument(title: string | null): NonNullable<Selections["kind"]> | "unknown" {
   const estimate = /\b(?:estimated?|quotation|quote|checkout|shopping cart|pro[- ]?forma)\b/i.test(title ?? "");
@@ -302,7 +370,7 @@ function purchaseUnitProblem(l:Evidence["lines"][number], m:Material|null) {
  * of any proposed zero or staff edits. A repeated before-tax total is not tax. */
 export function supportsProvisionalTax(source:Evidence, text:string) {
   if (source.tax !== null || classifyVendorDocument(source.documentTitle) !== 'order_confirmation' || !source.freight ||
-      !verifyPurchasingEvidence(source,text)) return false;
+      !verifyPurchasingEvidence(source,text) || purchasingAttestationReason(source,text,true)!==null) return false;
   let rest = norm(text);
   // Never hide contrary financial language inside an excerpt or a charge label.
   if (/\b(?:tax\w*|vat|gst|hst|pst|invoice|receipt|paid|charged|collected|settled|captured|payment received|balance due|amount due|final|discount|rebate|credit(?! card\b)|tbd|unknown|pending|to be determined|surcharges?)\b|%/i.test(rest.replace(/\btotal before tax\b/g,''))) return false;
@@ -335,12 +403,18 @@ export function supportsProvisionalTax(source:Evidence, text:string) {
     if(rest.includes(marker)) return false;
     rest=rest.replace(printed,()=>marker); spans.push(marker);
   }
-  if (/\b(?:fees?|charges?|duty|duties|handling|adjustments?|levy|deposit|total|subtotal|freight|shipping(?! method\b))\b/i.test(rest)) return false;
-  // Do not treat an unclassified footer (even a bare integer or a promise
-  // to bill later) as zero. Ordinary pagination carries no charge evidence.
-  const ends=spans.map(marker=>rest.indexOf(marker)+marker.length);
-  if (ends.includes(-1) || /[^\s.;|:#,\[\]-]/.test(rest.slice(Math.max(...ends)).replace(/\b(?:pdf )?page \d+(?: (?:of|\/) \d+)?\b/g,''))) return false;
-  return !/[$%]|\b\d+\.\d+\b/.test(rest);
+  if (/\b(?:fees?|charges?|duty|duties|handling|adjustments?|levy|deposit|total|subtotal|freight collect|billed|bill later|added at checkout)\b|[$%]/i.test(rest)) return false;
+  // Attestation accounts for monetary amounts. In the footer an unclassified
+  // whole number can also be a price, even without a currency sign.
+  const end=Math.max(...spans.map(marker=>rest.indexOf(marker)+marker.length));
+  const footer=rest.slice(end).replace(/\b(?:pdf )?page \d+(?:\s*(?:of|\/)\s*\d+)?\b/g,' ');
+  const residual=footer
+    .replace(/\b(?:tracking|account|card)(?:\s+(?:number|ending in))?\s*[:#]?\s*\**\s*\d+\b/g,' ')
+    .replace(/\b(?:visa|mastercard)\s*\*+\s*\d{4}\b/g,' ')
+    .replace(/\bphone\s*:\s*\d{3}[.-]\d{3}[.-]\d{4}\b/g,' ')
+    .replace(/\b\d+(?=\s+(?:[a-z.'-]+\s+){1,5}(?:street|st|road|rd|avenue|ave|lane|ln|drive|dr)\b)/g,' ')
+    .replace(/\b(?:street|st|road|rd|avenue|ave|lane|ln|drive|dr)\.?[ ,]+(?:[a-z.'-]+[ ,]+){1,5}[a-z]{2}\s+\d{5}(?:-\d{4})?\b/g,' ');
+  return !/\b\d+\b/.test(residual);
 }
 
 export type PurchasingUnitQuestion = {

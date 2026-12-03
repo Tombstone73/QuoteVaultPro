@@ -1311,6 +1311,9 @@ export class AssistantService {
       purchasingTools.push({...binding, execute: async input => {
         if (!sourceReviewed && input.arguments.mode !== 'extract') return {status:'rejected', warning:'Select and review the current original first.'};
         const result = await binding.execute(input);
+        const evidence = result.result?.data as { catalogLines?: unknown[]; requiresGo?: boolean } | undefined;
+        console.info('[AI_OPERATOR_TRACE]', { stage: 'purchasing_preparation', correlationId,
+          outcome: result.status !== 'succeeded' ? 'rejected' : evidence?.requiresGo ? 'go_review' : result.pendingQuestion ? 'staff_input' : evidence?.catalogLines?.length ? 'catalog_available' : 'observed' });
         if (input.arguments.mode === 'extract' && result.status === 'succeeded' && Number.isInteger((result.result?.data as {version?:number})?.version)) sourceReviewed = true;
         // A model may inspect for the version before applying a staff-supplied
         // correction. Repeating the same field prompt here would end that turn.

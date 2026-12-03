@@ -9,6 +9,7 @@ import type {
   AssistantContextEnvelope,
   AssistantConversationDetail,
   AssistantConversationSummary,
+  AssistantMessage,
   AssistantReportResolutionSelectionResponse,
 } from "@/features/assistant/types";
 
@@ -322,8 +323,23 @@ export function useVendorPurchasingInteraction() {
   const queryClient = useQueryClient();
   return useMutation({
     retry: false,
-    mutationFn: async ({ conversationId, interaction }: { conversationId: string; interaction: VendorPurchasingInteraction }) => {
-      await apiRequest("POST", `/api/assistant/conversations/${encodeURIComponent(conversationId)}/vendor-purchasing-interactions`, interaction);
+    mutationFn: async ({ conversationId, interaction }: { conversationId: string; interaction: VendorPurchasingInteraction; message: AssistantMessage; onContinuePreparation?: () => void }) => {
+      const response = await apiRequest("POST", `/api/assistant/conversations/${encodeURIComponent(conversationId)}/vendor-purchasing-interactions`, interaction);
+      return unwrap<{ cards: AssistantMessage["structuredCards"]; content: string }>(await response.json());
+    },
+    onSuccess: (result, { conversationId, message, interaction, onContinuePreparation }) => {
+      // The endpoint revises the last message in place. Never replace a newer
+      // message or revision delivered while this request was in flight.
+      const key = [...conversationsKey, conversationId];
+      const detail = queryClient.getQueryData<AssistantConversationDetail>(key);
+      if (!detail || detail.messages.at(-1) !== message) return;
+      queryClient.setQueryData<AssistantConversationDetail>(key, { ...detail, messages: [...detail.messages.slice(0, -1), { ...message, structuredCards: result.cards, content: result.content }] });
+      const steps = result.cards.filter(card => card.kind === "missing_information" || card.kind === "action_proposal" || card.kind === "action_plan");
+      const step = steps.length === 1 ? steps[0] : undefined;
+      if (detail.status === "active" && step?.kind === "missing_information" && !step.plan
+        && step.details?.reviewKind === "vendor_purchasing" && step.details.continuePreparation === true
+        && step.details.reviewId === interaction.reviewId && step.details.sourceAttachmentId === interaction.sourceAttachmentId
+        && step.details.expectedVersion === interaction.expectedVersion + 1) onContinuePreparation?.();
     },
     onSettled: (_data, _error, { conversationId }) => queryClient.invalidateQueries({ queryKey: [...conversationsKey, conversationId], exact: true }),
   });

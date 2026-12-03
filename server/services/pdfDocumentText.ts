@@ -1,7 +1,7 @@
 import { inflateSync } from "node:zlib";
 import { pdfDocumentResources } from "./pdfDocumentResources";
 
-export type PdfDocumentText = { text: string; pageCount: number; formPageNumbers?: number[]; scannedPageNumbers: number[]; hasExtractableText: boolean; truncated: boolean };
+export type PdfDocumentText = { text: string; pageCount: number; formPageNumbers?: number[]; rasterPageNumbers?: number[]; scannedPageNumbers: number[]; hasExtractableText: boolean; truncated: boolean };
 export class PdfDocumentLimitError extends Error {}
 const MAX_ATTACHMENT_TEXT_CHARS = 50_000;
 function normalizeWhitespace(value: string): string {
@@ -10,14 +10,14 @@ function normalizeWhitespace(value: string): string {
 
 // Shared extraction preserves page geometry and AcroForm values. It never
 // executes document actions or infers business fields from PDF content.
-export async function extractMachineReadablePdfText(buffer: Buffer | Uint8Array, signal?: AbortSignal, limits = { maxPages: 20, maxChars: 50_000, strict: false }): Promise<PdfDocumentText> {
+export async function extractMachineReadablePdfText(buffer: Buffer | Uint8Array, signal?: AbortSignal, limits: { maxPages: number; maxChars: number; strict: boolean; inspectRaster?: boolean } = { maxPages: 20, maxChars: 50_000, strict: false }): Promise<PdfDocumentText> {
   try {
     const mod = await import("pdfjs-dist/legacy/build/pdf.mjs");
     const pdfjs = (mod as any).default ?? mod;
     const data = buffer instanceof Buffer
       ? new Uint8Array(buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength))
       : buffer;
-    const task = pdfjs.getDocument({ data, disableWorker: true, isEvalSupported: false, ...pdfDocumentResources() });
+    const task = pdfjs.getDocument({ data, disableWorker: true, isEvalSupported: false, ...pdfDocumentResources(), ...(limits.inspectRaster && { maxImageSize: 16_000_000, stopAtErrors: true }) });
     const cancel = () => { void task.destroy().catch(() => undefined); };
     signal?.addEventListener('abort', cancel, {once:true});
     try {
@@ -26,6 +26,9 @@ export async function extractMachineReadablePdfText(buffer: Buffer | Uint8Array,
     if (document.numPages > limits.maxPages) throw new PdfDocumentLimitError(`The PDF has more than ${limits.maxPages} pages.`);
     const pages: string[] = [];
     const scannedPageNumbers: number[] = [];
+    const rasterPageNumbers: number[] = [];
+    const ops = pdfjs.OPS;
+    const imagePaints = limits.inspectRaster && new Set<number>([ops.paintImageXObject, ops.paintInlineImageXObject, ops.paintImageMaskXObject, ops.paintInlineImageXObjectGroup, ops.paintImageMaskXObjectGroup, ops.paintImageXObjectRepeat, ops.paintImageMaskXObjectRepeat]);
     let textCharacters = 0;
     const formPageNumbers: number[] = [];
     for (let pageNumber = 1; pageNumber <= document.numPages; pageNumber += 1) {
@@ -33,6 +36,12 @@ export async function extractMachineReadablePdfText(buffer: Buffer | Uint8Array,
       const page = await document.getPage(pageNumber);
       const content = await page.getTextContent();
       const annotations = await page.getAnnotations();
+      if (imagePaints) {
+        // Inspect painted images, not unused resources, vector paths or solid-color fills.
+        const { fnArray } = await page.getOperatorList();
+        if (fnArray.some((op: number) => imagePaints.has(op))) rasterPageNumbers.push(pageNumber);
+        page.cleanup();
+      }
       const fields = annotations.filter((item: { subtype?: string; fieldType?: string; fieldValue?: unknown }) => item.subtype === 'Widget' && item.fieldType === 'Tx' && typeof item.fieldValue === 'string' && item.fieldValue.trim());
       if (fields.length) formPageNumbers.push(pageNumber);
       const pageText = [...content.items.map((item: { str?: string }) => item.str ?? ''), ...fields.map((item: { fieldValue: string }) => item.fieldValue)].join(' ').trim();
@@ -58,6 +67,7 @@ export async function extractMachineReadablePdfText(buffer: Buffer | Uint8Array,
     return {
       text: normalizeWhitespace(pages.join("\n\n")).slice(0, limits.maxChars),
       scannedPageNumbers,
+      ...(limits.inspectRaster && { rasterPageNumbers }),
       hasExtractableText: textCharacters > 0,
       truncated: pages.join("\n\n").length > limits.maxChars,
       pageCount: document.numPages,

@@ -47,6 +47,37 @@ describe("assistant business attachment extraction", () => {
     const file = await extractAssistantAttachment(bytes, "po.docx");
     expect(file.text).toContain("[Section: Purchase Order]");
     expect(file.text).toContain("PO 00042");
+    expect(file.coverageLimitations).toEqual([]);
+  });
+
+  test.each([
+    ["word/embeddings/quoted-prices.bin", "PRIVATE_PAYLOAD"],
+    ["word/header1.xml", "<w:hdr><w:p><w:r><w:pict><w:binData>PRIVATE_PAYLOAD</w:binData></w:pict></w:r></w:p></w:hdr>"],
+  ])("reports DOCX embedded content in %s without copying its payload or filename", async (name, content) => {
+    const bytes = await officeZip({
+      "[Content_Types].xml": '<Types><Override ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>',
+      "word/document.xml": '<w:document><w:body><w:p><w:r><w:t>Selectable purchase order header</w:t></w:r></w:p></w:body></w:document>',
+      [name]: content,
+    });
+    const file = await extractAssistantAttachment(bytes, "po.docx");
+    expect(file.text).toContain("Selectable purchase order header");
+    expect(file.coverageLimitations).toEqual([{ code: "docx_embedded_object" }]);
+    expect(JSON.stringify(file)).not.toMatch(/PRIVATE_PAYLOAD|quoted-prices/);
+  });
+
+  test("reports the raster page even with selectable text, but not vector rules on another page", async () => {
+    const pdf = await PDFDocument.create();
+    const png = await sharp({ create: { width: 160, height: 60, channels: 3, background: "red" } }).png().toBuffer();
+    const image = await pdf.embedPng(png);
+    for (let i = 0; i < 2; i++) {
+      const page = pdf.addPage([300, 300]);
+      page.drawText("Selectable purchase order header", { x: 10, y: 250, size: 12 });
+      page.drawRectangle({ x: 10, y: 230, width: 260, height: 1 });
+      if (i === 1) page.drawImage(image, { x: 10, y: 100, width: 200, height: 75 });
+    }
+    const file = await extractAssistantAttachment(Buffer.from(await pdf.save()), "mixed.pdf");
+    expect(file.scannedPageNumbers).toEqual([]);
+    expect(file.coverageLimitations).toEqual([{ code: "pdf_raster_content", pageNumber: 2 }]);
   });
 
   test("reads text PDF pages and marks an image-only PDF for visual reading", async () => {
