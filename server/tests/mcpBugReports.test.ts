@@ -10,6 +10,8 @@ const readSharedBugReport = jest.fn<(...args: any[]) => Promise<any>>();
 const jwtVerify = jest.fn<(...args: any[]) => Promise<any>>();
 let orgRole = "admin";
 let active = true;
+let introspectedOrg = "org_1";
+let expiresAt: number;
 const originalFetch = globalThis.fetch;
 
 jest.unstable_mockModule("../storage", () => ({ storage: { getUser } }));
@@ -26,6 +28,7 @@ let app: express.Express;
 let server: Server;
 let baseUrl: string;
 const token = "test.jwt.token";
+const audience = "https://api-dev.printershero.com/mcp";
 
 beforeAll(async () => {
   ({ registerMcpBugReportRoutes, getMcpDevConfig } = await import("../routes/mcpBugReports.routes"));
@@ -57,9 +60,11 @@ beforeEach(() => {
   jest.clearAllMocks();
   orgRole = "admin";
   active = true;
+  introspectedOrg = "org_1";
+  expiresAt = Math.floor(Date.now() / 1000) + 300;
   getUser.mockResolvedValue({ id: "user_1", accountType: "INTERNAL_USER", mustSetPassword: false });
-  jwtVerify.mockResolvedValue({ payload: { sub: "employee_1", ph_user_id: "user_1", ph_org_id: "org_1",
-    scope: "bug_reports:read", exp: Math.floor(Date.now() / 1000) + 300 } });
+  jwtVerify.mockResolvedValue({ payload: { sub: "user_1", ph_user_id: "user_1", ph_org_id: "org_1", aud: audience,
+    client_id: "chatgpt-test", scope: "bug_reports:read", exp: expiresAt } });
   readSharedBugReport.mockResolvedValue({
     report: { referenceNumber: "F-0020", title: "Broken token=secret123", type: "feature", severity: "medium",
       status: "open", createdAt: new Date("2026-12-03T12:00:00Z"), description: "Bearer abc.secret123" },
@@ -68,8 +73,9 @@ beforeEach(() => {
   });
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     if (String(input) === "https://identity.example.com/introspect") {
-      return new Response(JSON.stringify({ active, sub: "employee_1", ph_user_id: "user_1", ph_org_id: "org_1",
-        scope: "bug_reports:read", exp: Math.floor(Date.now() / 1000) + 300 }), { status: 200 });
+      return new Response(JSON.stringify({ active, sub: "user_1", client_id: "chatgpt-test", aud: ["https://api-dev.printershero.com/mcp"],
+        ext: { ph_user_id: "user_1", ph_org_id: introspectedOrg }, scope: "bug_reports:read",
+        exp: expiresAt }), { status: 200 });
     }
     return originalFetch(input, init);
   }) as typeof fetch;
@@ -122,6 +128,20 @@ describe("DEV MCP resource server", () => {
     } finally { await client.close(); }
   });
 
+  it("lets an anonymous MCP client discover the OAuth tool and returns a linking challenge", async () => {
+    const client = new Client({ name: "anonymous-test", version: "1.0.0" });
+    const transport = new StreamableHTTPClientTransport(new URL(`${baseUrl}/mcp`));
+    try {
+      await client.connect(transport);
+      const listed = await client.listTools();
+      expect(listed.tools[0]._meta?.securitySchemes).toEqual([{ type: "oauth2", scopes: ["bug_reports:read"] }]);
+      const result = await client.callTool({ name: "titanos_get_bug_report", arguments: { reference: "F-0020" } });
+      expect(result.isError).toBe(true);
+      expect(result._meta?.["mcp/www_authenticate"]).toBeDefined();
+      expect(readSharedBugReport).not.toHaveBeenCalled();
+    } finally { await client.close(); }
+  });
+
   it("fails closed for revoked tokens, lost roles, and another organization", async () => {
     active = false;
     expect((await request(app).post("/mcp").set("Authorization", `Bearer ${token}`).send({})).status).toBe(401);
@@ -129,16 +149,17 @@ describe("DEV MCP resource server", () => {
     orgRole = "member";
     expect((await request(app).post("/mcp").set("Authorization", `Bearer ${token}`).send({})).status).toBe(403);
     orgRole = "admin";
-    jwtVerify.mockResolvedValue({ payload: { sub: "employee_1", ph_user_id: "user_1", ph_org_id: "org_2", scope: "bug_reports:read", exp: Math.floor(Date.now() / 1000) + 300 } });
+    introspectedOrg = "org_2";
+    jwtVerify.mockResolvedValue({ payload: { sub: "user_1", ph_user_id: "user_1", ph_org_id: "org_2", aud: audience, client_id: "chatgpt-test", scope: "bug_reports:read", exp: expiresAt } });
     expect((await request(app).post("/mcp").set("Authorization", `Bearer ${token}`).send({})).status).toBe(403);
     expect(readSharedBugReport).not.toHaveBeenCalled();
   });
 
   it("rejects expired or incorrectly scoped tokens before report reads", async () => {
-    jwtVerify.mockResolvedValue({ payload: { sub: "employee_1", ph_user_id: "user_1", ph_org_id: "org_1",
+    jwtVerify.mockResolvedValue({ payload: { sub: "user_1", ph_user_id: "user_1", ph_org_id: "org_1", aud: audience, client_id: "chatgpt-test",
       scope: "bug_reports:read", exp: Math.floor(Date.now() / 1000) - 1 } });
     expect((await request(app).post("/mcp").set("Authorization", `Bearer ${token}`).send({})).status).toBe(401);
-    jwtVerify.mockResolvedValue({ payload: { sub: "employee_1", ph_user_id: "user_1", ph_org_id: "org_1",
+    jwtVerify.mockResolvedValue({ payload: { sub: "user_1", ph_user_id: "user_1", ph_org_id: "org_1", aud: audience, client_id: "chatgpt-test",
       scope: "other:read", exp: Math.floor(Date.now() / 1000) + 300 } });
     expect((await request(app).post("/mcp").set("Authorization", `Bearer ${token}`).send({})).status).toBe(401);
     jwtVerify.mockRejectedValue(new Error("Invalid audience or signature"));
@@ -148,6 +169,16 @@ describe("DEV MCP resource server", () => {
 
   it("rejects a portal identity even with a valid bearer token", async () => {
     getUser.mockResolvedValue({ id: "user_1", accountType: "PORTAL_CUSTOMER", mustSetPassword: false });
+    expect((await request(app).post("/mcp").set("Authorization", `Bearer ${token}`).send({})).status).toBe(401);
+    expect(readSharedBugReport).not.toHaveBeenCalled();
+  });
+
+  it("rejects mismatched signed and introspected PH identities", async () => {
+    jwtVerify.mockResolvedValue({ payload: { sub: "employee_1", ph_user_id: "user_2", ph_org_id: "org_1", aud: audience,
+      client_id: "chatgpt-test", scope: "bug_reports:read", exp: expiresAt } });
+    expect((await request(app).post("/mcp").set("Authorization", `Bearer ${token}`).send({})).status).toBe(401);
+    jwtVerify.mockResolvedValue({ payload: { sub: "employee_1", ph_user_id: "user_1", ph_org_id: "org_2", aud: audience,
+      client_id: "chatgpt-test", scope: "bug_reports:read", exp: expiresAt } });
     expect((await request(app).post("/mcp").set("Authorization", `Bearer ${token}`).send({})).status).toBe(401);
     expect(readSharedBugReport).not.toHaveBeenCalled();
   });

@@ -10,6 +10,7 @@ import { mayReadBugReports, readSharedBugReport } from "../services/bugReports/r
 import { redactReportText } from "../lib/bugReportSharing";
 
 const SCOPE = "bug_reports:read";
+const ALLOWED_TOKEN_SCOPES = new Set([SCOPE, "offline_access", "openid", "email", "profile"]);
 type McpConfig = {
   resource: string;
   issuer: string;
@@ -41,8 +42,14 @@ export function getMcpDevConfig(env: NodeJS.ProcessEnv = process.env): McpConfig
     clientSecret: env.MCP_DEV_INTROSPECTION_CLIENT_SECRET };
 }
 
-function unauthorized(res: import("express").Response, resource: string, error = "invalid_token") {
-  res.set("WWW-Authenticate", `Bearer resource_metadata="${new URL("/.well-known/oauth-protected-resource/mcp", resource).href}", error="${error}"`);
+function unauthorized(req: Request, res: import("express").Response, resource: string, error = "invalid_token") {
+  const challenge = `Bearer resource_metadata="${new URL("/.well-known/oauth-protected-resource/mcp", resource).href}", scope="${SCOPE}", error="${error}", error_description="Connect ChatGPT to PrintersHero DEV to continue"`;
+  res.set("WWW-Authenticate", challenge);
+  if (req.body?.method === "tools/call" && (typeof req.body.id === "string" || typeof req.body.id === "number")) {
+    return res.json({ jsonrpc: "2.0", id: req.body.id, result: { isError: true,
+      content: [{ type: "text", text: "ChatGPT authorization is required." }],
+      _meta: { "mcp/www_authenticate": [challenge] } } });
+  }
   return res.status(401).json({ error });
 }
 
@@ -55,20 +62,27 @@ export function registerMcpBugReportRoutes(app: Express, tenantContext: RequestH
     res.set("Cache-Control", "no-store").json({ resource: config.resource,
       authorization_servers: [config.issuer], scopes_supported: [SCOPE], bearer_methods_supported: ["header"] });
   });
+  app.get("/.well-known/oauth-protected-resource", (_req, res) => {
+    res.set("Cache-Control", "no-store").json({ resource: config.resource,
+      authorization_servers: [config.issuer], scopes_supported: [SCOPE], bearer_methods_supported: ["header"] });
+  });
 
   const bearerAuth: RequestHandler = async (req, res, next) => {
     res.set("Cache-Control", "private, no-store");
-    if (req.headers.cookie || req.headers["x-organization-id"]) return unauthorized(res, config.resource);
+    if (req.headers.cookie || req.headers["x-organization-id"]) return unauthorized(req, res, config.resource);
     const match = /^Bearer ([A-Za-z0-9._~+\/-]+={0,2})$/.exec(req.get("authorization") ?? "");
-    if (!match) return unauthorized(res, config.resource);
+    if (!match) return unauthorized(req, res, config.resource);
     try {
       const { payload } = await jwtVerify(match[1], keySet, { issuer: config.issuer, audience: config.resource, algorithms: ["RS256", "ES256"] });
       const userId = payload.ph_user_id;
       const orgId = payload.ph_org_id;
       const scopes = typeof payload.scope === "string" ? payload.scope.split(/\s+/) : Array.isArray(payload.scp) ? payload.scp : [];
-      if (!payload.sub || typeof payload.exp !== "number" || payload.exp <= Date.now() / 1000 ||
-          typeof userId !== "string" || !userId || typeof orgId !== "string" || !orgId || !scopes.includes(SCOPE)) {
-        return unauthorized(res, config.resource, "insufficient_scope");
+      const signedAudiences = Array.isArray(payload.aud) ? payload.aud : typeof payload.aud === "string" ? [payload.aud] : [];
+      if (!payload.sub || payload.sub !== userId || typeof payload.exp !== "number" || payload.exp <= Date.now() / 1000 ||
+          typeof userId !== "string" || !userId || typeof orgId !== "string" || !orgId || !scopes.includes(SCOPE) ||
+          scopes.some((scope) => !ALLOWED_TOKEN_SCOPES.has(scope)) ||
+          signedAudiences.length !== 1 || signedAudiences[0] !== config.resource) {
+        return unauthorized(req, res, config.resource, "insufficient_scope");
       }
       // RFC 7662 check on every call catches revocation and disabled provider sessions.
       const check = await fetch(config.introspection, { method: "POST",
@@ -76,24 +90,40 @@ export function registerMcpBugReportRoutes(app: Express, tenantContext: RequestH
           "Content-Type": "application/x-www-form-urlencoded" },
         body: new URLSearchParams({ token: match[1], token_type_hint: "access_token" }),
         signal: AbortSignal.timeout(5000) });
-      if (!check.ok) return unauthorized(res, config.resource);
+      if (!check.ok) return unauthorized(req, res, config.resource);
       const active = await check.json() as Record<string, unknown>;
-      if (active.active !== true || active.sub !== payload.sub ||
-          typeof active.exp !== "number" || active.exp <= Date.now() / 1000 ||
-          !(typeof active.scope === "string" && active.scope.split(/\s+/).includes(SCOPE))) return unauthorized(res, config.resource);
+      const extra = active.ext && typeof active.ext === "object" && !Array.isArray(active.ext)
+        ? active.ext as Record<string, unknown> : null;
+      const audiences = Array.isArray(active.aud) ? active.aud : typeof active.aud === "string" ? [active.aud] : [];
+      const activeScopes = typeof active.scope === "string" ? active.scope.split(/\s+/).filter(Boolean) : [];
+      if (active.active !== true || active.sub !== payload.sub || active.sub !== userId ||
+          extra?.ph_user_id !== userId || extra?.ph_org_id !== orgId ||
+          audiences.length !== 1 || audiences[0] !== config.resource ||
+          typeof payload.client_id !== "string" || active.client_id !== payload.client_id ||
+          active.exp !== payload.exp || active.exp <= Date.now() / 1000 ||
+          activeScopes.length !== scopes.length || activeScopes.some((scope) => !scopes.includes(scope)) ||
+          !activeScopes.includes(SCOPE)) return unauthorized(req, res, config.resource);
       const user = await storage.getUser(userId);
-      if (!user || user.accountType === "PORTAL_CUSTOMER" || user.mustSetPassword) return unauthorized(res, config.resource);
+      if (!user || user.accountType === "PORTAL_CUSTOMER" || user.mustSetPassword) return unauthorized(req, res, config.resource);
       req.user = user as typeof req.user;
       req.headers["x-organization-id"] = orgId; // Canonical tenantContext rechecks current membership and org state.
       return next();
     } catch {
-      return unauthorized(res, config.resource);
+      return unauthorized(req, res, config.resource);
     }
   };
 
-  app.all("/mcp", bearerAuth, tenantContext, async (req: Request, res) => {
-    if (!mayReadBugReports(req.orgRole)) return res.status(403).json({ error: "forbidden" });
+  const discoveryMethods = new Set(["initialize", "notifications/initialized", "tools/list", "ping"]);
+  const isDiscovery = (req: Request) => req.method === "POST" && discoveryMethods.has(req.body?.method);
+  const authIfTool: RequestHandler = (req, res, next) => {
     if (req.method !== "POST") return res.status(405).set("Allow", "POST").json({ error: "method_not_allowed" });
+    if (isDiscovery(req)) return next();
+    return bearerAuth(req, res, next);
+  };
+  const tenantIfTool: RequestHandler = (req, res, next) => isDiscovery(req) ? next() : tenantContext(req, res, next);
+
+  app.all("/mcp", authIfTool, tenantIfTool, async (req: Request, res) => {
+    if (!isDiscovery(req) && !mayReadBugReports(req.orgRole)) return res.status(403).json({ error: "forbidden" });
     const server = new McpServer({ name: "TitanOS DEV bug reports", version: "1.0.0" });
     server.registerTool("titanos_get_bug_report", {
       title: "Get TitanOS bug report", description: "Read one bug report by reference number in your authorized organization. Screenshots are omitted.",

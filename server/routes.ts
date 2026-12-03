@@ -26,6 +26,7 @@ import {
 import { registerMeRoutes } from "./routes/me";
 import { registerBugReportRoutes } from "./routes/bugReports";
 import { registerMcpBugReportRoutes } from "./routes/mcpBugReports.routes";
+import { registerChatGptConnectionRoutes } from "./routes/chatGptConnection.routes";
 import { registerAiReviewRoutes } from "./routes/aiReviews.routes";
 import { registerAiTriageBriefRoutes } from "./routes/aiTriageBriefs.routes";
 import { registerAiFoundationRoutes } from "./routes/aiFoundation.routes";
@@ -284,6 +285,7 @@ function getUserId(user: any): string | undefined {
 export async function registerRoutes(app: Express): Promise<Server> {
   await setupAuth(app);
   registerMcpBugReportRoutes(app, tenantContext);
+  registerChatGptConnectionRoutes(app, tenantContext);
 
   // Dev-only debug: verify status pills exist per org/state
   if (nodeEnv === 'development') {

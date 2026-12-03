@@ -13,6 +13,19 @@ import { HERO_LOGO_SRC, SHIELD_LOGO_SRC, SPLASH_STATIC_SRC } from "@/lib/brandin
 import { sanitizePortalReturnTarget } from "@shared/portalReturnTarget";
 import { NotificationArea } from "@/components/layout/NotificationArea";
 
+function employeeOAuthReturnTo(value: string | null): string | null {
+  if (!value || !value.startsWith("/api/ai/connections/chatgpt/oauth/")) return null;
+  try {
+    const url = new URL(value, window.location.origin);
+    if (url.origin !== window.location.origin ||
+        !["/api/ai/connections/chatgpt/oauth/login", "/api/ai/connections/chatgpt/oauth/consent"].includes(url.pathname)) return null;
+    const key = url.pathname.endsWith("/login") ? "login_challenge" : "consent_challenge";
+    const challenge = url.searchParams.get(key);
+    return challenge && /^[A-Za-z0-9_-]{8,256}$/.test(challenge) && url.searchParams.size === 1
+      ? `${url.pathname}?${key}=${encodeURIComponent(challenge)}` : null;
+  } catch { return null; }
+}
+
 export default function Login() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -24,13 +37,15 @@ export default function Login() {
   const queryClient = useQueryClient();
   const { isAuthenticated, isLoading: authLoading, isPortalCustomer } = useAuth();
   const returnTo = sanitizePortalReturnTarget(new URLSearchParams(location.search).get("returnTo"));
+  const employeeReturnTo = employeeOAuthReturnTo(new URLSearchParams(location.search).get("returnTo"));
 
   // Redirect if already authenticated
   useEffect(() => {
     if (!authLoading && isAuthenticated) {
-      navigate(isPortalCustomer ? returnTo : "/dashboard", { replace: true });
+      if (employeeReturnTo && !isPortalCustomer) window.location.assign(employeeReturnTo);
+      else navigate(isPortalCustomer ? returnTo : "/dashboard", { replace: true });
     }
-  }, [isAuthenticated, authLoading, navigate, isPortalCustomer, returnTo]);
+  }, [isAuthenticated, authLoading, navigate, isPortalCustomer, returnTo, employeeReturnTo]);
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -67,7 +82,7 @@ export default function Login() {
         // This bypasses React Router and guarantees we enter the app
         const loginUser = sessionData.user;
         const portalLogin = loginUser?.accountType === "PORTAL_CUSTOMER" || loginUser?.role === "customer";
-        window.location.assign(portalLogin ? returnTo : "/dashboard");
+        window.location.assign(portalLogin ? returnTo : employeeReturnTo ?? "/dashboard");
       } else {
         throw new Error("Login failed");
       }
