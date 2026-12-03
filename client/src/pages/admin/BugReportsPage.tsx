@@ -19,6 +19,7 @@ import {
   SheetTitle,
 } from "@/components/ui/sheet";
 import { useToast } from "@/hooks/use-toast";
+import { apiFetch } from "@/lib/queryClient";
 import { useAuth } from "@/hooks/useAuth";
 import { ROUTES } from "@/config/routes";
 import { AiReviewPanel } from "@/components/bug-report/AiReviewPanel";
@@ -704,7 +705,7 @@ export default function BugReportsPage() {
   async function copyReportForChatGPT(id: string) {
     setSharePending("copy");
     try {
-      const response = await fetch(`/api/bug-reports/${encodeURIComponent(id)}/share-text`, { credentials: "include" });
+      const response = await apiFetch(`/api/bug-reports/${encodeURIComponent(id)}/share-text`);
       if (!response.ok) throw new Error((await response.json().catch(() => ({})) as { message?: string }).message ?? "Failed to prepare report");
       await navigator.clipboard.writeText(await response.text());
       toast({ title: "Report copied", description: "Paste it into ChatGPT to share it. Screenshots are available in the report package." });
@@ -718,7 +719,7 @@ export default function BugReportsPage() {
   async function downloadReportPackage(id: string) {
     setSharePending("download");
     try {
-      const response = await fetch(`/api/bug-reports/${encodeURIComponent(id)}/report-package`, { credentials: "include" });
+      const response = await apiFetch(`/api/bug-reports/${encodeURIComponent(id)}/report-package`);
       if (!response.ok) throw new Error((await response.json().catch(() => ({})) as { message?: string }).message ?? "Failed to prepare report package");
       const blob = await response.blob();
       const filename = safeDownloadFilename(parseFilenameFromContentDisposition(response.headers.get("content-disposition")) ?? "titanos-bug-report.zip");

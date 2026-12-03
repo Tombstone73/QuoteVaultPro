@@ -733,6 +733,7 @@ export function registerBugReportRoutes(
         res.destroy(err);
       });
       res.set("Cache-Control", "private, no-store");
+      res.set("Access-Control-Expose-Headers", "Content-Disposition, X-Report-Screenshots-Included, X-Report-Screenshots-Unavailable");
       res.set("X-Report-Screenshots-Included", String(images.length));
       res.set("X-Report-Screenshots-Unavailable", String(unavailable.length));
       const safeReference = shared.report.referenceNumber.replace(/[^a-zA-Z0-9_-]/g, "-");

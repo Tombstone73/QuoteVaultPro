@@ -140,6 +140,7 @@ describe("bug report sharing routes", () => {
     expect(response.headers["content-type"]).toContain("application/zip");
     expect(response.headers["x-report-screenshots-included"]).toBe("2");
     expect(response.headers["x-report-screenshots-unavailable"]).toBe("1");
+    expect(response.headers["access-control-expose-headers"]).toContain("X-Report-Screenshots-Unavailable");
     const entries = zipEntries(response.body as Buffer);
     expect(entries.get("screenshots/screenshot-1.png")).toEqual(png);
     expect(entries.get("screenshots/screenshot-2.jpg")).toEqual(jpeg);
