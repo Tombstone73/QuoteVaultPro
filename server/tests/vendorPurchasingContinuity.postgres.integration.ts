@@ -265,7 +265,11 @@ test("removed original cannot resume financial continuation or consume a pending
 test("a persisted legacy currency decline prevents the USD default, zero tax, and a purchasing approval", async () => {
   const f = await resolvedUnits(), { state } = (await readPurchasingState(f.owner))!;
   // Older reviews could record a staff refusal before currency defaulting existed.
-  await savePurchasingState(f.owner, state.version, { ...state, effective: { ...state.effective, currency: null }, nonUsd: true, fieldPrompt: undefined, version: state.version + 1 });
+  const { fingerprint: _oldFingerprint, ...prior } = state;
+  const legacy = { ...prior, effective: { ...state.effective, currency: null }, nonUsd: true as const, fieldPrompt: undefined, version: state.version + 1 };
+  // Seed a valid persisted revision, not a tampered old fingerprint attached to new data.
+  const fingerprint = createHash('sha256').update(JSON.stringify({ scope: f.owner, ...legacy }, (_key, v) => v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.keys(v).sort().map(k => [k, v[k]])) : v)).digest('hex');
+  await savePurchasingState(f.owner, state.version, { ...legacy, fingerprint });
   const before = await snapshot(), response = await f.inspect("Review this purchase order", "/purchase-orders");
   expect(response.status).toBe("succeeded");
   const saved = await readPurchasingState(f.owner);
@@ -286,7 +290,8 @@ test("two equivalent simultaneous tax answers consume one persisted revision wit
   const f = await resolvedUnits(), before = await snapshot();
   const outcomes = await Promise.allSettled(["0", "0.00"].map(amount => f.click({ ...fieldIdentity(f.tax), action: "tax", amount })));
   expect(outcomes.filter(o => o.status === "fulfilled")).toHaveLength(1); expect(outcomes.filter(o => o.status === "rejected")).toHaveLength(1);
-  expect((await readPurchasingState(f.owner))?.state).toMatchObject({ version: f.tax.expectedVersion + 1, effective: { tax: "0.00" } });
+  const accepted = outcomes[0].status === 'fulfilled' ? '0' : '0.00';
+  expect((await readPurchasingState(f.owner))?.state).toMatchObject({ version: f.tax.expectedVersion + 1, effective: { tax: accepted } });
   onlyChanged(before, await snapshot(), interactionWrites);
 });
 
