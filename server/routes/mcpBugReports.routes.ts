@@ -1,0 +1,140 @@
+/** DEV-only MCP resource server. No employee session or cookie is accepted here. */
+import type { Express, Request, RequestHandler } from "express";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { createRemoteJWKSet, jwtVerify } from "jose";
+import { z } from "zod";
+import { storage } from "../storage";
+import { getRequestOrganizationId } from "../tenantContext";
+import { mayReadBugReports, readSharedBugReport } from "../services/bugReports/readSharedBugReport";
+import { redactReportText } from "../lib/bugReportSharing";
+
+const SCOPE = "bug_reports:read";
+type McpConfig = {
+  resource: string;
+  issuer: string;
+  jwks: string;
+  introspection: string;
+  clientId: string;
+  clientSecret: string;
+};
+
+function httpsUrl(value: string | undefined): URL | null {
+  try {
+    const url = new URL(value ?? "");
+    return url.protocol === "https:" && !url.username && !url.password && !url.hash ? url : null;
+  } catch { return null; }
+}
+
+/** An incomplete configuration fails closed. MAIN and local builds cannot enable this route. */
+export function getMcpDevConfig(env: NodeJS.ProcessEnv = process.env): McpConfig | null {
+  if (env.MCP_DEV_ENABLED !== "true" || !/^(dev|development)$/i.test(env.RAILWAY_ENVIRONMENT_NAME ?? env.RAILWAY_ENVIRONMENT ?? "")) return null;
+  const resource = httpsUrl(env.MCP_DEV_RESOURCE_URL);
+  const issuer = httpsUrl(env.MCP_DEV_ISSUER);
+  const jwks = httpsUrl(env.MCP_DEV_JWKS_URL);
+  const introspection = httpsUrl(env.MCP_DEV_INTROSPECTION_URL);
+  if (!resource || !issuer || !jwks || !introspection || !env.MCP_DEV_INTROSPECTION_CLIENT_ID || !env.MCP_DEV_INTROSPECTION_CLIENT_SECRET) return null;
+  if (resource.pathname !== "/mcp" || resource.search || issuer.search ||
+      !["api-dev.printershero.com", "dev.printershero.com"].includes(resource.hostname)) return null;
+  return { resource: resource.href, issuer: env.MCP_DEV_ISSUER!.trim(), jwks: jwks.href,
+    introspection: introspection.href, clientId: env.MCP_DEV_INTROSPECTION_CLIENT_ID,
+    clientSecret: env.MCP_DEV_INTROSPECTION_CLIENT_SECRET };
+}
+
+function unauthorized(res: import("express").Response, resource: string, error = "invalid_token") {
+  res.set("WWW-Authenticate", `Bearer resource_metadata="${new URL("/.well-known/oauth-protected-resource/mcp", resource).href}", error="${error}"`);
+  return res.status(401).json({ error });
+}
+
+export function registerMcpBugReportRoutes(app: Express, tenantContext: RequestHandler): void {
+  const config = getMcpDevConfig();
+  // Route is absent until a DEV OAuth issuer, audience, JWKS and revocation check are configured.
+  if (!config) return;
+  const keySet = createRemoteJWKSet(new URL(config.jwks));
+  app.get("/.well-known/oauth-protected-resource/mcp", (_req, res) => {
+    res.set("Cache-Control", "no-store").json({ resource: config.resource,
+      authorization_servers: [config.issuer], scopes_supported: [SCOPE], bearer_methods_supported: ["header"] });
+  });
+
+  const bearerAuth: RequestHandler = async (req, res, next) => {
+    res.set("Cache-Control", "private, no-store");
+    if (req.headers.cookie || req.headers["x-organization-id"]) return unauthorized(res, config.resource);
+    const match = /^Bearer ([A-Za-z0-9._~+\/-]+={0,2})$/.exec(req.get("authorization") ?? "");
+    if (!match) return unauthorized(res, config.resource);
+    try {
+      const { payload } = await jwtVerify(match[1], keySet, { issuer: config.issuer, audience: config.resource, algorithms: ["RS256", "ES256"] });
+      const userId = payload.ph_user_id;
+      const orgId = payload.ph_org_id;
+      const scopes = typeof payload.scope === "string" ? payload.scope.split(/\s+/) : Array.isArray(payload.scp) ? payload.scp : [];
+      if (!payload.sub || typeof payload.exp !== "number" || payload.exp <= Date.now() / 1000 ||
+          typeof userId !== "string" || !userId || typeof orgId !== "string" || !orgId || !scopes.includes(SCOPE)) {
+        return unauthorized(res, config.resource, "insufficient_scope");
+      }
+      // RFC 7662 check on every call catches revocation and disabled provider sessions.
+      const check = await fetch(config.introspection, { method: "POST",
+        headers: { Authorization: `Basic ${Buffer.from(`${config.clientId}:${config.clientSecret}`).toString("base64")}`,
+          "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ token: match[1], token_type_hint: "access_token" }),
+        signal: AbortSignal.timeout(5000) });
+      if (!check.ok) return unauthorized(res, config.resource);
+      const active = await check.json() as Record<string, unknown>;
+      if (active.active !== true || active.sub !== payload.sub ||
+          typeof active.exp !== "number" || active.exp <= Date.now() / 1000 ||
+          !(typeof active.scope === "string" && active.scope.split(/\s+/).includes(SCOPE))) return unauthorized(res, config.resource);
+      const user = await storage.getUser(userId);
+      if (!user || user.accountType === "PORTAL_CUSTOMER" || user.mustSetPassword) return unauthorized(res, config.resource);
+      req.user = user as typeof req.user;
+      req.headers["x-organization-id"] = orgId; // Canonical tenantContext rechecks current membership and org state.
+      return next();
+    } catch {
+      return unauthorized(res, config.resource);
+    }
+  };
+
+  app.all("/mcp", bearerAuth, tenantContext, async (req: Request, res) => {
+    if (!mayReadBugReports(req.orgRole)) return res.status(403).json({ error: "forbidden" });
+    if (req.method !== "POST") return res.status(405).set("Allow", "POST").json({ error: "method_not_allowed" });
+    const server = new McpServer({ name: "TitanOS DEV bug reports", version: "1.0.0" });
+    server.registerTool("titanos_get_bug_report", {
+      title: "Get TitanOS bug report", description: "Read one bug report by reference number in your authorized organization. Screenshots are omitted.",
+      inputSchema: { reference: z.string().regex(/^[A-Z]-\d{4,8}$/).max(16) },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      _meta: { securitySchemes: [{ type: "oauth2", scopes: [SCOPE] }] },
+    }, async ({ reference }) => {
+      try {
+        const shared = await readSharedBugReport(getRequestOrganizationId(req), { referenceNumber: reference });
+        if (!shared) return { isError: true, content: [{ type: "text", text: "Bug report not found in your organization." }] };
+        const report = shared.report;
+        const data = {
+          reference: report.referenceNumber, title: redactReportText(report.title).slice(0, 200),
+          type: report.type, severity: report.severity, status: report.status,
+          submittedAt: report.createdAt?.toISOString() ?? null,
+          description: redactReportText(report.description).slice(0, 5000),
+          notes: shared.notes.slice(0, 20).map((note) => ({ createdAt: note.createdAt?.toISOString() ?? null,
+            text: redactReportText(note.note).slice(0, 2000) })),
+          generatedReview: shared.currentReview ? {
+            label: "Generated analysis; verify independently",
+            status: shared.currentReview.status,
+            summary: redactReportText(shared.currentReview.summary).slice(0, 3000),
+          } : null,
+          omittedNotes: Math.max(0, shared.notes.length - 20), screenshotsOmitted: true,
+        };
+        return { content: [{ type: "text", text: JSON.stringify(data) }], structuredContent: data };
+      } catch {
+        console.error("[MCP] Bug-report read failed");
+        return { isError: true, content: [{ type: "text", text: "Bug report could not be retrieved." }] };
+      }
+    });
+    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+    try {
+      await server.connect(transport);
+      await transport.handleRequest(req, res, req.body);
+    } catch (error) {
+      console.error("[MCP] Request failed", error);
+      if (!res.headersSent) res.status(500).json({ error: "mcp_error" });
+    } finally {
+      await transport.close();
+      await server.close();
+    }
+  });
+}

@@ -1,0 +1,154 @@
+import { afterAll, beforeAll, beforeEach, describe, expect, it, jest } from "@jest/globals";
+import express from "express";
+import request from "supertest";
+import { createServer, type Server } from "node:http";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+
+const getUser = jest.fn<(...args: any[]) => Promise<any>>();
+const readSharedBugReport = jest.fn<(...args: any[]) => Promise<any>>();
+const jwtVerify = jest.fn<(...args: any[]) => Promise<any>>();
+let orgRole = "admin";
+let active = true;
+const originalFetch = globalThis.fetch;
+
+jest.unstable_mockModule("../storage", () => ({ storage: { getUser } }));
+jest.unstable_mockModule("../tenantContext", () => ({ getRequestOrganizationId: (req: { organizationId: string }) => req.organizationId }));
+jest.unstable_mockModule("../services/bugReports/readSharedBugReport", () => ({
+  readSharedBugReport,
+  mayReadBugReports: (role: string) => role === "admin" || role === "owner",
+}));
+jest.unstable_mockModule("jose", () => ({ createRemoteJWKSet: () => ({}), jwtVerify }));
+
+let registerMcpBugReportRoutes: typeof import("../routes/mcpBugReports.routes").registerMcpBugReportRoutes;
+let getMcpDevConfig: typeof import("../routes/mcpBugReports.routes").getMcpDevConfig;
+let app: express.Express;
+let server: Server;
+let baseUrl: string;
+const token = "test.jwt.token";
+
+beforeAll(async () => {
+  ({ registerMcpBugReportRoutes, getMcpDevConfig } = await import("../routes/mcpBugReports.routes"));
+  Object.assign(process.env, {
+    MCP_DEV_ENABLED: "true", RAILWAY_ENVIRONMENT_NAME: "dev",
+    MCP_DEV_RESOURCE_URL: "https://api-dev.printershero.com/mcp",
+    MCP_DEV_ISSUER: "https://identity.example.com",
+    MCP_DEV_JWKS_URL: "https://identity.example.com/jwks",
+    MCP_DEV_INTROSPECTION_URL: "https://identity.example.com/introspect",
+    MCP_DEV_INTROSPECTION_CLIENT_ID: "resource-server", MCP_DEV_INTROSPECTION_CLIENT_SECRET: "test-only",
+  });
+  app = express();
+  app.use(express.json());
+  registerMcpBugReportRoutes(app, (req, res, next) => {
+    if (req.headers["x-organization-id"] !== "org_1") return res.status(403).json({ error: "no_membership" });
+    req.organizationId = "org_1";
+    req.orgRole = orgRole;
+    next();
+  });
+  server = createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  baseUrl = `http://127.0.0.1:${(server.address() as import("node:net").AddressInfo).port}`;
+});
+afterAll(async () => {
+  globalThis.fetch = originalFetch;
+  if (server) await new Promise<void>((resolve) => server.close(() => resolve()));
+});
+beforeEach(() => {
+  jest.clearAllMocks();
+  orgRole = "admin";
+  active = true;
+  getUser.mockResolvedValue({ id: "user_1", accountType: "INTERNAL_USER", mustSetPassword: false });
+  jwtVerify.mockResolvedValue({ payload: { sub: "employee_1", ph_user_id: "user_1", ph_org_id: "org_1",
+    scope: "bug_reports:read", exp: Math.floor(Date.now() / 1000) + 300 } });
+  readSharedBugReport.mockResolvedValue({
+    report: { referenceNumber: "F-0020", title: "Broken token=secret123", type: "feature", severity: "medium",
+      status: "open", createdAt: new Date("2026-12-03T12:00:00Z"), description: "Bearer abc.secret123" },
+    notes: [{ note: "password=hunter2", createdAt: new Date("2026-12-03T12:01:00Z") }],
+    currentReview: { status: "completed", summary: "Likely cause" },
+  });
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input) === "https://identity.example.com/introspect") {
+      return new Response(JSON.stringify({ active, sub: "employee_1", ph_user_id: "user_1", ph_org_id: "org_1",
+        scope: "bug_reports:read", exp: Math.floor(Date.now() / 1000) + 300 }), { status: 200 });
+    }
+    return originalFetch(input, init);
+  }) as typeof fetch;
+});
+
+describe("DEV MCP resource server", () => {
+  it("stays absent when disabled, incomplete, or configured for MAIN", () => {
+    expect(getMcpDevConfig({ MCP_DEV_ENABLED: "false" } as NodeJS.ProcessEnv)).toBeNull();
+    expect(getMcpDevConfig({ ...process.env, RAILWAY_ENVIRONMENT_NAME: "production" })).toBeNull();
+    expect(getMcpDevConfig({ ...process.env, MCP_DEV_RESOURCE_URL: "https://api.printershero.com/mcp" })).toBeNull();
+    expect(getMcpDevConfig({ ...process.env, MCP_DEV_INTROSPECTION_CLIENT_SECRET: "" })).toBeNull();
+  });
+
+  it("advertises protected resource metadata but rejects sessions and missing bearer tokens", async () => {
+    const metadata = await request(app).get("/.well-known/oauth-protected-resource/mcp");
+    expect(metadata.body.authorization_servers).toEqual(["https://identity.example.com"]);
+    expect((await request(app).post("/mcp").send({})).status).toBe(401);
+    expect((await request(app).post("/mcp").set("Cookie", "connect.sid=abc").set("Authorization", `Bearer ${token}`).send({})).status).toBe(401);
+    expect(readSharedBugReport).not.toHaveBeenCalled();
+  });
+
+  it("uses a real MCP client for discovery and an org-scoped, redacted read", async () => {
+    const client = new Client({ name: "mcp-test", version: "1.0.0" });
+    const transport = new StreamableHTTPClientTransport(new URL(`${baseUrl}/mcp`), {
+      requestInit: { headers: { Authorization: `Bearer ${token}` } },
+    });
+    try {
+      await client.connect(transport);
+      const listed = await client.listTools();
+      expect(listed.tools.map((tool) => tool.name)).toEqual(["titanos_get_bug_report"]);
+      expect(listed.tools[0]._meta?.securitySchemes).toEqual([{ type: "oauth2", scopes: ["bug_reports:read"] }]);
+      const result = await client.callTool({ name: "titanos_get_bug_report", arguments: { reference: "F-0020" } });
+      const serialized = JSON.stringify(result);
+      expect(serialized).toContain("F-0020");
+      expect(serialized).toContain("Generated analysis; verify independently");
+      expect(serialized).not.toContain("secret123");
+      expect(serialized).not.toContain("hunter2");
+      expect(readSharedBugReport).toHaveBeenCalledWith("org_1", { referenceNumber: "F-0020" });
+      readSharedBugReport.mockClear();
+      const malformed = await client.callTool({ name: "titanos_get_bug_report", arguments: { reference: "../../F-0020" } });
+      expect(malformed.isError).toBe(true);
+      expect(readSharedBugReport).not.toHaveBeenCalled();
+      readSharedBugReport.mockResolvedValue(null);
+      const missing = await client.callTool({ name: "titanos_get_bug_report", arguments: { reference: "F-9999" } });
+      expect(missing.isError).toBe(true);
+      readSharedBugReport.mockRejectedValue(new Error("private SQL error"));
+      const failed = await client.callTool({ name: "titanos_get_bug_report", arguments: { reference: "F-0020" } });
+      expect(failed.isError).toBe(true);
+      expect(JSON.stringify(failed)).not.toContain("private SQL error");
+    } finally { await client.close(); }
+  });
+
+  it("fails closed for revoked tokens, lost roles, and another organization", async () => {
+    active = false;
+    expect((await request(app).post("/mcp").set("Authorization", `Bearer ${token}`).send({})).status).toBe(401);
+    active = true;
+    orgRole = "member";
+    expect((await request(app).post("/mcp").set("Authorization", `Bearer ${token}`).send({})).status).toBe(403);
+    orgRole = "admin";
+    jwtVerify.mockResolvedValue({ payload: { sub: "employee_1", ph_user_id: "user_1", ph_org_id: "org_2", scope: "bug_reports:read", exp: Math.floor(Date.now() / 1000) + 300 } });
+    expect((await request(app).post("/mcp").set("Authorization", `Bearer ${token}`).send({})).status).toBe(403);
+    expect(readSharedBugReport).not.toHaveBeenCalled();
+  });
+
+  it("rejects expired or incorrectly scoped tokens before report reads", async () => {
+    jwtVerify.mockResolvedValue({ payload: { sub: "employee_1", ph_user_id: "user_1", ph_org_id: "org_1",
+      scope: "bug_reports:read", exp: Math.floor(Date.now() / 1000) - 1 } });
+    expect((await request(app).post("/mcp").set("Authorization", `Bearer ${token}`).send({})).status).toBe(401);
+    jwtVerify.mockResolvedValue({ payload: { sub: "employee_1", ph_user_id: "user_1", ph_org_id: "org_1",
+      scope: "other:read", exp: Math.floor(Date.now() / 1000) + 300 } });
+    expect((await request(app).post("/mcp").set("Authorization", `Bearer ${token}`).send({})).status).toBe(401);
+    jwtVerify.mockRejectedValue(new Error("Invalid audience or signature"));
+    expect((await request(app).post("/mcp").set("Authorization", `Bearer ${token}`).send({})).status).toBe(401);
+    expect(readSharedBugReport).not.toHaveBeenCalled();
+  });
+
+  it("rejects a portal identity even with a valid bearer token", async () => {
+    getUser.mockResolvedValue({ id: "user_1", accountType: "PORTAL_CUSTOMER", mustSetPassword: false });
+    expect((await request(app).post("/mcp").set("Authorization", `Bearer ${token}`).send({})).status).toBe(401);
+    expect(readSharedBugReport).not.toHaveBeenCalled();
+  });
+});
