@@ -71,12 +71,12 @@ export function PurchaseOrderSummary({ po }: { po: PurchaseOrder }) {
               <td>{actual && baseline ? signedUsd.format(Number(purchaseVariance(actual.total, baseline.lineTotal, 4))) + (actual.final ? "" : " (provisional)") : "—"}</td>
             </tr>;
           })}
-          {[...chargeRows.values()].filter(charge => Number(charge.amount) > 0 || po.actualCosts[charge.key] || Number(originalCharges.get(charge.key)?.amount) > 0).map(({ key, description, amount }) => {
+          {[...chargeRows.values()].filter(charge => Number(charge.amount) > 0 || po.actualCosts[charge.key] || Number(originalCharges.get(charge.key)?.amount) > 0 || (charge.key === 'tax' && (po.expectedTaxProvisional || po.originalCharges?.expectedTaxProvisional))).map(({ key, description, amount }) => {
             const actual = po.actualCosts[key];
             const originalAmount = po.originalCharges ? originalCharges.get(key)?.amount ?? "0" : null;
             return <tr key={key}>
-              <th scope="row" className="py-2 pr-4 font-medium">{description}</th><td>{originalAmount !== null ? purchaseMoney(originalAmount) : "—"}</td>
-              <td>{purchaseMoney(amount)}</td>
+              <th scope="row" className="py-2 pr-4 font-medium">{description}</th><td>{originalAmount !== null ? purchaseMoney(originalAmount) : "—"}{key === 'tax' && po.originalCharges?.expectedTaxProvisional && ' (provisional)'}</td>
+              <td>{purchaseMoney(amount)}{key === 'tax' && po.expectedTaxProvisional && ' (provisional; supplier confirmation did not state tax)'}</td>
               <td>{actual ? purchaseMoney(actual.total) + (actual.final ? " (final)" : " (provisional)") : "Not recorded"}</td>
               <td>{actual && originalAmount !== null
                 ? signedUsd.format(Number(purchaseVariance(actual.total, originalAmount))) + (actual.final ? "" : " (provisional)") : "—"}</td>

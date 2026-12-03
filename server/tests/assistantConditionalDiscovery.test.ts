@@ -260,7 +260,7 @@ test("a corrected GRIMCO-like order confirmation advances through chat to one dr
   expect(first[0]).toMatchObject({ status: "rejected", failureCategory: "argument_validation", validationIssuePaths: expect.arrayContaining([expect.stringMatching(/lines\.0\.quantity$/)]) });
   expect(saveState).toHaveBeenCalledTimes(1);
   expect(state()).toMatchObject({ kind: "order_confirmation", source: confirmation, effective: confirmation, selections: { target: "draft" }, review: null });
-  expect(state().blockers.join(" ")).toMatch(/tax/i);
+  expect(state().blockers.join(" ")).not.toMatch(/tax/i);
   expect(state().blockers.join(" ")).toMatch(/material/i);
   const { content, structuredCards } = first.turnResult.assistantMessage;
   const question = /which.*material.*line 2/i;
@@ -281,13 +281,14 @@ test("a corrected GRIMCO-like order confirmation advances through chat to one dr
   const final = await turn("Yes, it matches.", [], [inspect]);
   expect(state().visualVerification).toBeTruthy();
   expect(final.turnResult.assistantMessage.structuredCards).toEqual([expect.objectContaining({ kind: "action_proposal", plan: expect.objectContaining({ action: "purchasing.create_draft_from_vendor_document", proposalId: "fixture-review" }) })]);
+  expect(state().review?.target).not.toHaveProperty("data.expectedTaxProvisional");
   expect(state()).toMatchObject({ blockers: [], review: { target: { kind: "draft", data: { shippingTotal: "0.00", taxTotal: "0.00", otherCharges: [], lineItems: [
     { materialId: material.id, quantityOrdered: "2", unitCost: "238.00" }, { materialId: laminate.id, quantityOrdered: "3", unitCost: "163.98" },
   ] } } } });
   expect(applyVendorDocument).not.toHaveBeenCalled();
 });
 
-test("GRIMCO single-roll items with exact SKUs reach GO review only after missing tax and transcription are resolved", async () => {
+test("GRIMCO single-roll proposals resume the saved review and reach GO with provisional tax", async () => {
   const lines = [
     { description: "Film", vendorSku: "BL-PP541507030", quantity: "2", unit: "item", unitCost: "238.00", lineTotal: "476.00", excerpt: "BL-PP541507030 Film 54 in x 150 ft; 1 roll per item; 2 item @ 238.00 = 476.00" },
     { description: "Laminate", vendorSku: "IM2201-54", quantity: "3", unit: "item", unitCost: "163.98", lineTotal: "491.94", excerpt: "IM2201-54 Laminate 54 in x 150 ft; 1 roll per item; 3 item @ 163.98 = 491.94" },
@@ -301,9 +302,20 @@ test("GRIMCO single-roll items with exact SKUs reach GO review only after missin
   const turn = await conversation(permissions,conversationId,messages);
   const state = () => states.get(key({ ...scope, conversationId }))!;
   const operation = (args: Record<string, unknown>) => ({ toolName: prepare.toolName, arguments: { operation: purchasing, arguments: args } });
-  const first = await turn("Prepare a new draft PO to track this purchase.", [attachmentId], [operation({ mode: "extract", attachmentId, target: "draft", evidence: source })]);
+  let proposals: NonNullable<PurchasingState['modelProposals']> = [];
+  const first = await turn("Prepare a new draft PO to track this purchase.", [attachmentId], { decide: async ({ observations }) => {
+    if (!observations.length) return { kind: "call_tools", calls: [operation({ mode: "extract", readCatalog: true, attachmentId, target: "draft", evidence: source })] };
+    const catalog = observations[0].result?.data as { version: number; catalogLines: { lineIndex: number; candidates: { id: string; purchaseUnit: string }[] }[] };
+    proposals = catalog.catalogLines.map(({ lineIndex, candidates: [candidate] }) => ({ lineIndex, sourceAttachmentId: attachmentId,
+      materialId: candidate.id, purchaseUnit: candidate.purchaseUnit, quantity: lines[lineIndex].quantity, unitCost: lines[lineIndex].unitCost,
+      references: lines[lineIndex].excerpt.split('; ').map(quote => ({ quote })) }));
+    return observations.length === 1 ? { kind: "call_tools", calls: [operation({ mode: "propose", expectedVersion: catalog.version, proposals: proposals.slice(0, 1) })] }
+      : { kind: "complete", response: "Review prepared." };
+  } });
   expect(state()).toMatchObject({ source, effective: source, selections: { target: "draft", materials: {} }, review: null });
-  expect(first.turnResult.assistantMessage.content).toMatch(/how much tax/i);
+  expect(first.filter(o => o.status === 'rejected').map(o => o.warning)).toEqual([]);
+  expect(state().modelProposals?.map(p => p.materialId)).toEqual([grimcoRolls[0].id]);
+  expect(first.turnResult.assistantMessage.content).toMatch(/Line 2: Laminate/i);
   expect(first.turnResult.assistantMessage.structuredCards).not.toContainEqual(expect.objectContaining({ kind: "action_proposal" }));
   extractAssistantAttachment.mockClear();
   original.mockClear();
@@ -316,29 +328,22 @@ test("GRIMCO single-roll items with exact SKUs reach GO review only after missin
   const other = await otherTurn('Can I prepare a PO?',[],[list]);
   expect(other[0]).toMatchObject({result:{data:{operations:expect.arrayContaining([expect.objectContaining({name:purchasing,availability:'needs_input'})])}}});
   const resumed = await turn('create the po', [], {decide: async () => { throw new Error('A PO resume must not need a provider decision'); }},{...context,route:'/customers',pageTitle:'Customers'});
-  expect(resumed.turnResult.assistantMessage.structuredCards).toMatchObject([{kind:'missing_information', details:{fieldDecision:{field:'tax',expectedVersion:beforeResume.version,sourceAttachmentId:attachmentId}}}]);
+  expect(resumed.turnResult.assistantMessage.structuredCards).toMatchObject([{kind:'missing_information', details:{unitDecision:{lineIndex:1,materialId:grimcoRolls[1].id,expectedVersion:beforeResume.version,sourceAttachmentId:attachmentId}}}]);
   expect(state()).toEqual(beforeResume);
    // Revalidate the printed roll relationship from the original, without a provider turn or a new upload.
    expect(original).toHaveBeenCalledWith({...scope,conversationId}, attachmentId);
    expect(extractAssistantAttachment).toHaveBeenCalled();
 
-  const corrected = await turn("No tax was charged.", [], await fromPrompt(prompt => {
-    if (!prompt.observations.length) return call(prepare.toolName, operation({ mode: "inspect" }).arguments);
-    if (prompt.observations.length === 1) return call(prepare.toolName, operation({ mode: "correct", expectedVersion: prompt.observations[0].result.version, changes: { header: { tax: "0.00" } } }).arguments);
-    return { kind: "complete", response: "Review updated." };
-  }));
-  expect(state()).toMatchObject({ source, effective: { ...source, tax: "0.00" }, review: null });
-  expect(corrected.turnResult.assistantMessage.content).toMatch(/transcription.*match\?/i);
-  expect(corrected.turnResult.assistantMessage.structuredCards).not.toContainEqual(expect.objectContaining({ kind: "action_proposal" }));
-
-  const final = await turn("Yes, it matches.", [], [operation({ mode: "inspect" })]);
-  expect(state()).toMatchObject({ blockers: [], source, effective: { ...source, tax: "0.00" }, review: { vendorId: grimco.id,
+  const final = await turn("Check line 2 against the original too.", [], [operation({ mode: "propose", expectedVersion: beforeResume.version, proposals })]);
+  expect(state()).toMatchObject({ blockers: [], source, effective: source, review: { vendorId: grimco.id,
     reviewedMaterials: grimcoRolls.map(({ id, purchaseUnit, preferredVendorId }) => ({ id, purchaseUnit, preferredVendorId })),
-    target: { kind: "draft", data: { vendorId: grimco.id, shippingTotal: "0.00", taxTotal: "0.00", otherCharges: [], lineItems: [
+    target: { kind: "draft", data: { vendorId: grimco.id, shippingTotal: "0.00", taxTotal: "0.00", expectedTaxProvisional: true, otherCharges: [], lineItems: [
       { materialId: grimcoRolls[0]!.id, vendorSku: "BL-PP541507030", quantityOrdered: "2", unitCost: "238.00" },
       { materialId: grimcoRolls[1]!.id, vendorSku: "IM2201-54", quantityOrdered: "3", unitCost: "163.98" },
     ] } } } });
-  expect(final.turnResult.assistantMessage.structuredCards).toEqual([expect.objectContaining({ kind: "action_proposal", plan: expect.objectContaining({
+  expect(final.turnResult.assistantMessage.structuredCards).toEqual([expect.objectContaining({ kind: "action_proposal",
+    details: expect.objectContaining({ parameters: expect.arrayContaining([expect.objectContaining({ label: "Expected tax (provisional)", value: expect.stringMatching(/not verified zero/i) })]) }),
+    plan: expect.objectContaining({
     action: "purchasing.create_draft_from_vendor_document", vendorId: grimco.id, proposalId: "fixture-review", proposalFingerprint: state().fingerprint,
   }) })]);
   expect(extractAssistantAttachment).toHaveBeenCalledWith(file.buffer, file.fileName);

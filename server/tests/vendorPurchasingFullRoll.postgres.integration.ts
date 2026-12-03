@@ -6,14 +6,15 @@ import { setTimeout as delay } from "node:timers/promises";
 import express from "express";
 import request from "supertest";
 import { eq } from "drizzle-orm";
+import { z } from "zod";
 import * as schema from "@shared/schema";
 import { calculateUsableRollCapacity } from "@shared/materialUnits";
-import { assistantContextEnvelopeSchema, purchasingUnitDecisionSchema, type AssistantStructuredCard, type PurchasingUnitDecision } from "@shared/assistantContracts";
+import { assistantContextEnvelopeSchema, purchasingFieldDecisionSchema, purchasingUnitDecisionSchema, type AssistantStructuredCard, type PurchasingUnitDecision } from "@shared/assistantContracts";
 import { db, pool } from "../db";
 import { createVendorPurchasingBinding } from "../services/assistant/vendorPurchasingBinding";
 import { readPurchasingState, selectPurchasingSource } from "../services/assistant/vendorPurchasingStore";
 import { interactWithPurchasingReview } from "../services/assistant/vendorPurchasingInteraction";
-import type { Evidence } from "../services/assistant/vendorPurchasingPreparation";
+import { supportsProvisionalTax, type Evidence } from "../services/assistant/vendorPurchasingPreparation";
 import { materialMutationService } from "../services/materialMutation.service";
 import { createPurchasingExecutionCommand } from "../services/assistant/execution/purchasingCommands";
 import { ExecutionPlanningService } from "../services/assistant/execution/executionPlanningService";
@@ -136,19 +137,19 @@ test("structured full-roll Yes preserves supplier item evidence, Material and in
   await expect(f.click(f.question, "yes")).rejects.toThrow(); expect(await snapshot()).toEqual(after);
 });
 
-async function modelFixture(quoteMode: "exact" | "wrong_quote" | "hidden_tail" = "exact") {
+async function modelFixture(quoteMode: "exact" | "wrong_quote" | "changed_quantity" = "exact", options: { multiline?: boolean; flattened?: boolean; carton?: boolean; provisional?: boolean; finalMissingTax?: boolean; explicitZero?: boolean } = {}) {
   const materialId = randomUUID(), vendorId = randomUUID(), conversationId = randomUUID(), attachmentId = randomUUID(), fileId = randomUUID();
   const sku = `MODEL-${materialId}`, vendorName = `Synthetic model supplier ${vendorId}`;
   await db.insert(schema.vendors).values({ id: vendorId, organizationId: org, name: vendorName });
-  await db.insert(schema.materials).values({ id: materialId, organizationId: org, name: "Synthetic film", sku, vendorSku: sku, preferredVendorId: vendorId, type: "roll", materialForm: "roll", inventoryUnit: "square_foot", consumptionUnit: "square_foot", width: "54", rollLengthFt: "150", costPerRoll: "238", vendorCostPerUnit: "238", costPerUnit: "0.3939", vendorCostUnit: "each", inventoryUnitsPerPurchaseUnit: "675", stockQuantity: "37", edgeWasteInPerSide: "2", leadWasteFt: "1", tailWasteFt: "4" });
-  const quote = `2 item Synthetic film 54 in x 150 ft ${sku} @ 238.00 = 476.00`;
-  const sourceEvidence: Evidence = { vendorName, invoiceRef: `MODEL-${randomUUID()}`, documentTitle: "Invoice", documentDate: "2026-12-03", poNumber: null, currency: "USD", subtotal: "476.00", tax: "0.00", freight: "0.00", total: "476.00", otherCharges: [], lines: [{ vendorSku: sku, description: "Synthetic film 54 in x 150 ft", quantity: "2", unit: "item", unitCost: "238.00", lineTotal: "476.00", excerpt: quote }] };
-  // The model claim is NOT copied into the original. Only the actual full row
-  // occurs in these bytes, so a claim cannot manufacture its own evidence.
-  const rawLine = quote + (quoteMode === "hidden_tail" ? " NOT A FULL ROLL" : "");
-  const bytes = Buffer.from(["Invoice", vendorName, `Invoice reference: ${sourceEvidence.invoiceRef}`, "Date: 2026-12-03", "USD", rawLine, "Subtotal: 476.00", "Tax: 0.00", "Freight: 0.00", "Total: 476.00"].join("\n"));
-  expect(bytes.toString()).not.toContain("one_full_roll_per_supplier_unit");
-  const evidence: Evidence = { ...sourceEvidence, lines: [{ ...sourceEvidence.lines[0], unitInterpretation: { meaning: "one_full_roll_per_supplier_unit", sourceQuote: quoteMode === "wrong_quote" ? "An invented unsupported supplier line" : quote } }] };
+  const description = options.carton ? "Synthetic coated sheet" : "Synthetic film 54 in x 150 ft", supplierUnit = options.carton ? "carton" : "item", unitCost = options.carton ? "12.00" : "238.00", extended = options.carton ? "24.00" : "476.00";
+  await db.insert(schema.materials).values({ id: materialId, organizationId: org, name: options.carton ? description : "Synthetic film", sku, vendorSku: sku, preferredVendorId: vendorId, type: options.carton ? "sheet" : "roll", materialForm: options.carton ? "sheet" : "roll", inventoryUnit: options.carton ? "sheet" : "square_foot", consumptionUnit: options.carton ? "sheet" : "square_foot", width: options.carton ? null : "54", rollLengthFt: options.carton ? null : "150", costPerRoll: options.carton ? null : "238", vendorCostPerUnit: unitCost, costPerUnit: options.carton ? "1.00" : "0.3939", vendorCostUnit: options.carton ? "case" : "each", inventoryUnitsPerPurchaseUnit: options.carton ? "12" : "675", stockQuantity: "37", edgeWasteInPerSide: options.carton ? "0" : "2", leadWasteFt: options.carton ? "0" : "1", tailWasteFt: options.carton ? "0" : "4" });
+  const fragments = options.multiline ? [`SKU ${sku}`, description, `Quantity 2 ${supplierUnit}`, `Unit cost USD ${unitCost}`, `Line total USD ${extended}`, ...(options.carton ? ["12 sheets per carton"] : [])] : [`2 ${supplierUnit} ${description} ${sku} @ ${unitCost} = ${extended}`];
+  const provisionalMissing = options.provisional && !options.explicitZero;
+  const evidence: Evidence = { vendorName, invoiceRef: `MODEL-${randomUUID()}`, documentTitle: options.provisional ? "Order confirmation" : "Invoice", documentDate: "2026-12-03", poNumber: null, currency: "USD", subtotal: extended, tax: (options.provisional || options.finalMissingTax) && !options.explicitZero ? null : "0.00", freight: "0.00", total: provisionalMissing ? null : extended, otherCharges: [], ...(provisionalMissing ? { otherSourceValues: [{ description: "Total before tax", amount: extended }] } : {}), lines: [{ vendorSku: sku, description, quantity: "2", unit: supplierUnit, unitCost, lineTotal: extended, excerpt: fragments.join(options.flattened ? " " : "\n") }] };
+  // Native mapping proposals are separate from immutable source extraction;
+  // neither proposal vocabulary nor source claims are manufactured in bytes.
+  const bytes = Buffer.from([evidence.documentTitle, vendorName, `Document reference: ${evidence.invoiceRef}`, "Date: 2026-12-03", "USD", ...fragments, `Subtotal: ${extended}`, ...(evidence.tax === null ? [] : ["Tax: 0.00"]), "Freight: 0.00", `${provisionalMissing ? "Total before tax" : "Total"}: ${extended}`].join(options.flattened ? " " : "\n"));
+  expect(bytes.toString()).not.toMatch(/modelProposals|purchaseUnit|one_full_roll_per_supplier_unit/);
   const sha256 = createHash("sha256").update(bytes).digest("hex"), originalPath = path.join(storageRoot, attachmentId + ".txt");
   await writeFile(originalPath, bytes);
   await db.insert(schema.aiConversations).values({ id: conversationId, orgId: org, userId: actor, title: "Synthetic model unit review" });
@@ -159,22 +160,33 @@ async function modelFixture(quoteMode: "exact" | "wrong_quote" | "hidden_tail" =
   const trusted = { scope: { organizationId: org, userId: actor }, actor: { userId: actor, email: null, organizationRole: "owner" }, correlationId: randomUUID(), conversationId, permissions, context, goal: "Prepare a new draft PO from this original for my review." };
   await selectPurchasingSource(owner, [attachmentId]);
   const before = await snapshot(), binding = createVendorPurchasingBinding({ attachmentIds: [attachmentId] });
-  const response = await binding.execute({ arguments: { mode: "extract", target: "draft", attachmentId, evidence }, context: trusted });
-  expect(response.status).toBe("succeeded"); onlyChanged(before, await snapshot(), ["ai_operator_tasks"]);
+  if (provisionalMissing) expect(supportsProvisionalTax(evidence, bytes.toString())).toBe(true);
+  const extracted = await binding.execute({ arguments: { mode: "extract", readCatalog: true, target: "draft", attachmentId, evidence }, context: trusted });
+  if (extracted.status !== "succeeded") throw new Error(`readCatalog extraction failed: ${JSON.stringify(extracted)}`);
+  expect(extracted.pendingQuestion).toBeUndefined();
+  onlyChanged(before, await snapshot(), ["ai_operator_tasks"]);
+  const catalog = z.object({ version: z.number().int(), catalogLines: z.array(z.object({ lineIndex: z.number().int(), candidates: z.array(z.object({ id: z.string(), purchaseUnit: z.string() })) })) }).parse(extracted.result?.data);
+  const candidate = catalog.catalogLines.find(l => l.lineIndex === 0)?.candidates.find(c => c.id === materialId);
+  expect(candidate).toBeDefined(); if (!candidate) throw new Error("Real scoped catalog omitted the fixture material");
+  const citations = options.multiline ? fragments : [sku, description, `2 ${supplierUnit}`, `@ ${unitCost}`, `= ${extended}`];
+  const proposals = [{ lineIndex: 0, materialId: candidate.id, purchaseUnit: candidate.purchaseUnit, quantity: quoteMode === "changed_quantity" ? "3" : "2", unitCost, sourceAttachmentId: attachmentId, references: (quoteMode === "wrong_quote" ? [sku, "An invented unsupported supplier line"] : citations).map(quote => ({ quote })) }];
+  const beforeProposal = await snapshot();
+  const response = await binding.execute({ arguments: { mode: "propose", expectedVersion: catalog.version, proposals }, context: trusted });
+  onlyChanged(beforeProposal, await snapshot(), ["ai_operator_tasks"]);
   const cards = response.presentation?.cards ?? [];
   const beforePublication = await snapshot();
   expect(await new DrizzleAssistantRepository().createFoundationTurn({ ...owner, actor: { userId: actor, email: null, ipAddress: null, userAgent: null }, message: trusted.goal, attachmentIds: [attachmentId], context, response: "Synthetic model unit review.", correlationId: randomUUID(), status: "responded", structuredCards: cards })).not.toBeNull();
   onlyChanged(beforePublication, await snapshot(), Object.keys(beforePublication).filter(table => table.startsWith("ai_")));
-  return { materialId, vendorId, owner, context, trusted, binding, evidence, bytes, sha256, attachmentId, originalPath, cards };
+  return { materialId, vendorId, owner, context, trusted, binding, evidence, proposals, bytes, sha256, attachmentId, originalPath, cards, response };
 }
 
-test("model interpretation of a complete original line prepares GO without fake staff confirmation; original, duplicates and replay stay safe with no stock", async () => {
+test("model interpretation from extracted source and real catalog prepares GO without fake staff confirmation; original, duplicates and replay stay safe with no stock", async () => {
   const f = await modelFixture(), saved = (await readPurchasingState(f.owner))!.state;
   expect(f.cards.some(c => c.kind === "action_proposal")).toBe(true);
   expect(f.cards.some(c => c.kind === "missing_information" && c.details?.unitDecision)).toBe(false);
   expect(saved.source).toEqual(f.evidence); expect(saved.original.sha256).toBe(f.sha256);
   expect(saved.selections.unitEvidence?.[0]).toBeUndefined();
-  expect(saved.semanticUnitEvidence).toEqual([expect.objectContaining({ lineIndex: 0, materialId: f.materialId, factsFingerprint: expect.any(String) })]);
+  expect(saved.modelProposals).toEqual(f.proposals);
   expect((await db.select().from(schema.materials).where(eq(schema.materials.id, f.materialId)))[0].stockQuantity).toBe("37.000000");
   const p = await planFor(f, f.cards), beforeGo = await snapshot();
   expect((await p.service.confirmAndExecute(executionScope(), p.confirmation)).result?.status).toBe("succeeded");
@@ -190,11 +202,116 @@ test("model interpretation of a complete original line prepares GO without fake 
   expect((await db.select().from(schema.materials).where(eq(schema.materials.id, f.materialId)))[0].stockQuantity).toBe("37.000000");
 });
 
-test.each(["wrong_quote", "hidden_tail"] as const)("model interpretation with %s cannot treat a snippet or invented quote as the complete original line", async mode => {
+test.each(["wrong_quote", "changed_quantity"] as const)("model interpretation with %s cannot invent source support or change the extracted purchase quantity", async mode => {
   const f = await modelFixture(mode), saved = (await readPurchasingState(f.owner))!.state;
   expect(f.cards.some(c => c.kind === "action_proposal")).toBe(false);
-  expect(unitDecision(f.cards).materialId).toBe(f.materialId);
   expect(saved.review).toBeNull(); expect(saved.selections.unitEvidence?.[0]).toBeUndefined();
+});
+
+test("model interpretation uses multiple source fragments across genuine multiline evidence instead of a physical-row template", async () => {
+  const f = await modelFixture("exact", { multiline: true }), saved = (await readPurchasingState(f.owner))!.state;
+  expect(f.response.status).toBe("succeeded"); expect(f.cards.some(c => c.kind === "action_proposal")).toBe(true);
+  expect(f.evidence.lines[0].excerpt.split("\n")).toHaveLength(5);
+  expect(saved.source).toEqual(f.evidence); expect(saved.effective).toEqual(f.evidence); expect(saved.modelProposals).toEqual(f.proposals);
+  expect(saved.selections.unitEvidence?.[0]).toBeUndefined();
+  const p = await planFor(f, f.cards), before = await snapshot();
+  expect((await p.service.confirmAndExecute(executionScope(), p.confirmation)).result?.status).toBe("succeeded");
+  onlyChanged(before, await snapshot(), [...aiWrites, "purchase_orders", "purchase_order_line_items", "purchase_order_vendor_documents", "global_variables", "audit_logs"]);
+  const [doc] = await db.select().from(schema.purchaseOrderVendorDocuments).where(eq(schema.purchaseOrderVendorDocuments.attachmentId, f.attachmentId));
+  expect(doc.originalBytes).toEqual(f.bytes); expect(doc.sha256).toBe(f.sha256);
+});
+
+test("model interpretation maps a flattened carton document to the real native case unit without a roll-only rule", async () => {
+  const f = await modelFixture("exact", { multiline: true, flattened: true, carton: true }), saved = (await readPurchasingState(f.owner))!.state;
+  expect(f.bytes.toString()).not.toContain("\n"); expect(f.proposals[0].references).toHaveLength(6);
+  expect(f.evidence.lines[0].unit).toBe("carton"); expect(f.proposals[0].purchaseUnit).toBe("case");
+  expect(saved.source).toEqual(f.evidence); expect(saved.effective).toEqual(f.evidence); expect(saved.modelProposals).toEqual(f.proposals);
+  const p = await planFor(f, f.cards), before = await snapshot();
+  expect((await p.service.confirmAndExecute(executionScope(), p.confirmation)).result?.status).toBe("succeeded");
+  onlyChanged(before, await snapshot(), [...aiWrites, "purchase_orders", "purchase_order_line_items", "purchase_order_vendor_documents", "global_variables", "audit_logs"]);
+  const [doc] = await db.select().from(schema.purchaseOrderVendorDocuments).where(eq(schema.purchaseOrderVendorDocuments.attachmentId, f.attachmentId));
+  const [line] = await db.select().from(schema.purchaseOrderLineItems).where(eq(schema.purchaseOrderLineItems.purchaseOrderId, doc.purchaseOrderId));
+  expect(line).toMatchObject({ materialId: f.materialId, purchaseUnit: "case", quantityOrdered: "2.00", unitCost: "12.0000", inventoryUnitsPerPurchaseUnit: "12.000000", quantityReceived: "0.00" });
+  expect(doc.originalBytes).toEqual(f.bytes);
+});
+
+function nativePoRead(organizationId = org) {
+  const api = express(); api.use(express.json());
+  registerProcurementRoutes(api, {
+    isAuthenticated: (req: express.Request, _res: express.Response, next: express.NextFunction) => { Object.assign(req, { user: { id: actor, accountType: "STAFF" } }); next(); },
+    tenantContext: (req: express.Request, _res: express.Response, next: express.NextFunction) => { Object.assign(req, { organizationId }); next(); },
+    isAdminOrOwner: (_req: express.Request, _res: express.Response, next: express.NextFunction) => next(),
+  });
+  return request(api);
+}
+
+test("provisional tax absent from an order confirmation persists in native PO, source and audit beyond the AI plan without claiming actual zero", async () => {
+  const f = await modelFixture("exact", { multiline: true, provisional: true }), saved = (await readPurchasingState(f.owner))!.state;
+  expect(f.bytes.toString()).not.toMatch(/(?:^|\n)Tax\s*[:=]?\s*[$\d]/im); expect(saved.source.tax).toBeNull(); expect(saved.effective.tax).toBeNull();
+  expect(saved.review?.target.kind).toBe("draft");
+  if (saved.review?.target.kind !== "draft") throw new Error("Expected a provisional native draft proposal");
+  expect(saved.review.target.data).toMatchObject({ expectedTaxProvisional: true, taxTotal: "0.00" });
+  expect(JSON.stringify(f.cards)).toMatch(/provisional|tax.*not.*printed|unknown.*tax/i);
+  const p = await planFor(f, f.cards), before = await snapshot();
+  expect((await p.service.confirmAndExecute(executionScope(), p.confirmation)).result?.status).toBe("succeeded");
+  onlyChanged(before, await snapshot(), [...aiWrites, "purchase_orders", "purchase_order_line_items", "purchase_order_vendor_documents", "global_variables", "audit_logs"]);
+  const [doc] = await db.select().from(schema.purchaseOrderVendorDocuments).where(eq(schema.purchaseOrderVendorDocuments.attachmentId, f.attachmentId));
+  const [po] = await db.select().from(schema.purchaseOrders).where(eq(schema.purchaseOrders.id, doc.purchaseOrderId));
+  expect(po).toMatchObject({ expectedTaxProvisional: true, taxTotal: "0.00", actualCosts: {}, actualTotal: null, actualProvisional: true, status: "draft" });
+  expect(doc).toMatchObject({ documentType: "order_confirmation", sha256: f.sha256, originalBytes: f.bytes });
+  const read = await nativePoRead().get(`/api/purchase-orders/${po.id}`);
+  expect(read.status).toBe(200); expect(read.body.data).toMatchObject({ expectedTaxProvisional: true, taxTotal: "0.00", actualTotal: null });
+  expect((await nativePoRead(foreignOrg).get(`/api/purchase-orders/${po.id}`)).status).toBe(404);
+  const audit = await db.select().from(schema.auditLogs).where(eq(schema.auditLogs.entityId, po.id));
+  expect(JSON.stringify(audit.map(row => row.newValues))).toContain('"expectedTaxProvisional":true');
+  const applied = await snapshot(); expect((await planner().confirmAndExecute(executionScope(), p.confirmation)).result?.status).toBe("succeeded"); expect(await snapshot()).toEqual(applied);
+  const api = nativePoRead(), url = `/api/purchase-orders/${po.id}`, beforeIssue = await snapshot();
+  const issued = await api.post(url + "/issue").send({ expectedVersion: po.version });
+  expect(issued.status).toBe(200);
+  onlyChanged(beforeIssue, await snapshot(), ["purchase_orders", "purchase_order_revisions", "audit_logs"]);
+  const revisions = await db.select().from(schema.purchaseOrderRevisions).where(eq(schema.purchaseOrderRevisions.purchaseOrderId, po.id));
+  expect(revisions).toHaveLength(1); expect(revisions[0].snapshot.expectedTaxProvisional).toBe(true);
+  const [line] = await db.select().from(schema.purchaseOrderLineItems).where(eq(schema.purchaseOrderLineItems.purchaseOrderId, po.id));
+  const beforeActual = await snapshot();
+  const merchandise = await api.post(url + "/actual-costs").send({ expectedVersion: issued.body.data.version, lineId: line.id, total: "476.00", final: true, reason: "Synthetic merchandise cost only; source tax was not provided", date: "2026-12-03" });
+  expect(merchandise.status).toBe(200);
+  expect(merchandise.body.data).toMatchObject({ actualTotal: "476.00", actualProvisional: true, expectedTaxProvisional: true });
+  expect(merchandise.body.data.actualCosts.tax).toBeUndefined();
+  expect((await api.get(url + "/payments")).body.data.totalPayable).toBeNull();
+  const tax = await api.post(url + "/actual-costs").send({ expectedVersion: merchandise.body.data.version, charge: "tax", total: "0.00", final: true, reason: "Synthetic separate actual-tax confirmation: zero", date: "2026-12-03" });
+  expect(tax.status).toBe(200);
+  expect(tax.body.data).toMatchObject({ actualTotal: "476.00", actualProvisional: false, expectedTaxProvisional: true, actualCosts: { tax: { total: "0.00", final: true } } });
+  onlyChanged(beforeActual, await snapshot(), ["purchase_orders", "audit_logs"]);
+  expect((await db.select().from(schema.materials).where(eq(schema.materials.id, f.materialId)))[0].stockQuantity).toBe("37.000000");
+  expect((await db.select().from(schema.purchaseOrderRevisions).where(eq(schema.purchaseOrderRevisions.purchaseOrderId, po.id)))[0].snapshot.expectedTaxProvisional).toBe(true);
+});
+
+test("provisional tax allowance never makes missing final-invoice tax a silent zero", async () => {
+  const f = await modelFixture("exact", { multiline: true, finalMissingTax: true }), saved = (await readPurchasingState(f.owner))!.state;
+  expect(saved.source.tax).toBeNull(); expect(saved.effective.tax).toBeNull(); expect(saved.review).toBeNull();
+  expect(f.cards.some(c => c.kind === "action_proposal")).toBe(false);
+  const card = f.cards.find(c => c.kind === "missing_information" && c.details?.fieldDecision);
+  if (!card || card.kind !== "missing_information") throw new Error(`Missing final-invoice tax question: ${JSON.stringify(f.cards)}`);
+  expect(purchasingFieldDecisionSchema.parse(card.details?.fieldDecision).field).toBe("tax");
+});
+
+test("provisional tax flag is false when the confirmation explicitly prints zero tax", async () => {
+  const f = await modelFixture("exact", { multiline: true, provisional: true, explicitZero: true }), saved = (await readPurchasingState(f.owner))!.state;
+  expect(saved.source.tax).toBe("0.00"); expect(saved.effective.tax).toBe("0.00");
+  const p = await planFor(f, f.cards), before = await snapshot();
+  expect((await p.service.confirmAndExecute(executionScope(), p.confirmation)).result?.status).toBe("succeeded");
+  onlyChanged(before, await snapshot(), [...aiWrites, "purchase_orders", "purchase_order_line_items", "purchase_order_vendor_documents", "global_variables", "audit_logs"]);
+  const [doc] = await db.select().from(schema.purchaseOrderVendorDocuments).where(eq(schema.purchaseOrderVendorDocuments.attachmentId, f.attachmentId));
+  expect((await db.select().from(schema.purchaseOrders).where(eq(schema.purchaseOrders.id, doc.purchaseOrderId)))[0]).toMatchObject({ expectedTaxProvisional: false, taxTotal: "0.00", actualTotal: null });
+});
+
+test("provisional tax correction changes review authority and rejects the previously confirmed GO", async () => {
+  const f = await modelFixture("exact", { multiline: true, provisional: true }), p = await planFor(f, f.cards), saved = (await readPurchasingState(f.owner))!.state;
+  const corrected = await f.binding.execute({ arguments: { mode: "correct", expectedVersion: saved.version, changes: { header: { tax: "0.00" } } }, context: { ...f.trusted, goal: "Tax is 0.00." } });
+  expect(corrected.status).toBe("succeeded");
+  const before = await snapshot(); await expect(p.service.confirmAndExecute(executionScope(), p.confirmation)).rejects.toMatchObject({ code: "PLAN_STALE" });
+  onlyChanged(before, await snapshot(), aiWrites);
+  expect(await db.select().from(schema.purchaseOrderVendorDocuments).where(eq(schema.purchaseOrderVendorDocuments.attachmentId, f.attachmentId))).toHaveLength(0);
 });
 
 test.each(["conversion", "dimensions"] as const)("model interpretation rejects stale native %s before GO even with an unchanged original", async changed => {

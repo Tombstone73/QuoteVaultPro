@@ -37,7 +37,7 @@ function VendorOriginals({ poId }: { poId: string }) {
           <div className="min-w-0">
             <p className="break-words font-medium">{doc.fileName}</p>
             <p className="break-words text-sm text-muted-foreground">
-              Vendor invoice reference: {doc.invoiceRef} · File type: {doc.mimeType} · Linked {" "}
+              {doc.documentType === 'order_confirmation' ? 'Vendor order confirmation' : 'Vendor document'} reference: {doc.invoiceRef ?? 'Not supplied'} · File type: {doc.mimeType} · Linked {" "}
               <time dateTime={doc.createdAt}>{new Date(doc.createdAt).toLocaleDateString()}</time>
             </p>
           </div>

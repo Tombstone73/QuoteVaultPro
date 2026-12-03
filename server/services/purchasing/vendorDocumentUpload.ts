@@ -2,15 +2,15 @@ import type { IncomingMessage } from 'node:http';
 import { createHash, randomUUID } from 'node:crypto';
 import Busboy from 'busboy';
 import { z } from 'zod';
-import { insertPurchaseOrderSchema } from '@shared/schema';
+import { vendorDocumentDraftSchema } from '@shared/schema';
 import { reviewedPurchaseMaterialSchema } from '@shared/vendorDocumentReview';
 import type { VendorDocumentInput } from './vendorDocumentService';
 
 const reviewSchema = z.object({vendorId: z.string().min(1), invoiceRef: z.string().trim().min(1).max(200).nullable(), separateDraftConfirmed: z.boolean().optional(),
   reviewedMaterials: z.array(reviewedPurchaseMaterialSchema).max(500).default([]),
-  documentType: z.enum(['estimate','final']).optional(), documentDate: z.string().date().nullish(), target: z.discriminatedUnion('kind', [
+  documentType: z.enum(['estimate','order_confirmation','final']).optional(), documentDate: z.string().date().nullish(), target: z.discriminatedUnion('kind', [
   z.object({kind: z.literal('existing'), purchaseOrderId: z.string().min(1), expectedVersion: z.number().int().nonnegative()}).strict(),
-  z.object({kind: z.literal('draft'), data: insertPurchaseOrderSchema}).strict(),
+  z.object({kind: z.literal('draft'), data: vendorDocumentDraftSchema}).strict(),
 ])}).strict();
 
 // A fresh staff upload cannot assert an existing chat attachment's identity.

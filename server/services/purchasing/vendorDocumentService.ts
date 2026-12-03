@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { and, asc, desc, eq, inArray, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
-import { insertPurchaseOrderSchema, materials, purchaseOrders, purchaseOrderVendorDocuments as docs, userOrganizations, users, vendors, type InsertPurchaseOrder } from '@shared/schema';
+import { vendorDocumentDraftSchema, materials, purchaseOrders, purchaseOrderVendorDocuments as docs, userOrganizations, users, vendors, type VendorDocumentDraft } from '@shared/schema';
 import { hasAdminOrOwnerOperationalRole } from '@shared/roleAccess';
 import { reviewedPurchaseMaterialSchema } from '@shared/vendorDocumentReview';
 import { normalizeMaterialUnit } from '@shared/materialUnits';
@@ -19,9 +19,9 @@ type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 export type VendorDocumentTransaction = Tx;
 type Link = { purchaseOrderId: string; poNumber: string; documentId: string };
 type IdentityResult = {status: 'new' | 'conflict'} | ({status: 'duplicate'} & Link);
-export type VendorDocumentTarget = {kind: 'existing'; purchaseOrderId: string; expectedVersion: number} | {kind: 'draft'; data: InsertPurchaseOrder};
+export type VendorDocumentTarget = {kind: 'existing'; purchaseOrderId: string; expectedVersion: number} | {kind: 'draft'; data: VendorDocumentDraft};
 export type VendorDocumentInput = Pick<Identity, 'organizationId'|'vendorId'|'invoiceRef'> & {
-  documentType?: 'estimate'|'final'; documentDate?: string|null;
+  documentType?: 'estimate'|'order_confirmation'|'final'; documentDate?: string|null;
   reviewedMaterials?: z.infer<typeof reviewedPurchaseMaterialSchema>[];
   separateDraftConfirmed?: boolean;
   userId: string; original: {attachmentId: string; sha256: string; fileName: string; mimeType: string; bytes: Buffer}; target: VendorDocumentTarget;
@@ -55,7 +55,7 @@ export function readVendorDocumentIdentity(input: Identity) {
 }
 
 export function listVendorDocuments(organizationId: string, purchaseOrderId: string) {
-  return db.select({documentId: docs.id, invoiceRef: docs.invoiceRef, fileName: docs.fileName, mimeType: docs.mimeType,
+  return db.select({documentId: docs.id, documentType: docs.documentType, invoiceRef: docs.invoiceRef, fileName: docs.fileName, mimeType: docs.mimeType,
     createdAt: docs.createdAt}).from(docs).where(and(eq(docs.organizationId, organizationId), eq(docs.purchaseOrderId, purchaseOrderId))).orderBy(desc(docs.createdAt));
 }
 
@@ -73,7 +73,7 @@ export async function applyVendorDocument(input: VendorDocumentInput, preconditi
   const userId = id.parse(input.userId);
   const fileName = z.string().trim().min(1).max(255).parse(original.fileName);
   const mimeType = z.string().trim().min(1).max(128).parse(original.mimeType);
-  const documentType = z.enum(['estimate','final']).optional().parse(input.documentType);
+  const documentType = z.enum(['estimate','order_confirmation','final']).optional().parse(input.documentType);
   const documentDate = z.string().date().nullish().parse(input.documentDate);
   const invoiceKey = normalizedInvoiceKey(i.invoiceRef);
   if (invoiceKey === null && documentType !== 'estimate') throw conflict('A final vendor document requires a vendor reference.');
@@ -82,8 +82,9 @@ export async function applyVendorDocument(input: VendorDocumentInput, preconditi
   if (!Buffer.isBuffer(original.bytes) || !original.bytes.length || original.bytes.length > 10 * 1024 * 1024) throw conflict('Original document is unavailable or too large.');
   const bytes = Buffer.from(original.bytes);
   if (createHash('sha256').update(bytes).digest('hex') !== i.sha256) throw conflict('Original document no longer matches the reviewed hash.');
-  const draft = target.kind === 'draft' ? insertPurchaseOrderSchema.parse(target.data) : null;
+  const draft = target.kind === 'draft' ? vendorDocumentDraftSchema.parse(target.data) : null;
   if (draft && draft.vendorId !== i.vendorId) throw conflict('Draft and document vendors differ.');
+  if (draft?.expectedTaxProvisional && documentType !== 'order_confirmation') throw conflict('Provisional expected tax requires a supplier order confirmation.');
   const existing = target.kind === 'existing' ? z.object({purchaseOrderId: id, expectedVersion: z.number().int().nonnegative()}).parse(target) : null;
   if (!existing && !draft) throw conflict('An explicit purchasing target is required.');
   return db.transaction(async tx => {

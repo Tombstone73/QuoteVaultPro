@@ -49,6 +49,11 @@ test("formats the historical PO-1004 fixture with exact purchasing values and no
   expect(purchaseOrderPdfFilename(snapshot.poNumber, 0)).toBe("PO-1004-r0.pdf");
 });
 
+test('prints an explicitly provisional zero without claiming the source stated tax', async () => {
+  const [{text}] = await extract(await generatePurchaseOrderPdf({...snapshot,expectedTaxProvisional:true},null,at));
+  expect(text).toMatch(/\$0\.00\s+Expected tax \(not stated; provisional\)/);
+});
+
 test("retains fractional quantities, rounds the stored line amount for display, and prints exact saved totals and charges", async () => {
   const pages = await extract(await generatePurchaseOrderPdf({
     ...snapshot,

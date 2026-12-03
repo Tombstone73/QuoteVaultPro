@@ -1320,9 +1320,11 @@ export class AssistantService {
     const purchasingTools: AssistantOperatorSemanticTool[] = [];
     if (!staffRoleDiscussion && mayReview) {
       const binding = createVendorPurchasingBinding({attachmentIds: attachmentContext.activeAttachmentIds}, reviewDeps);
+      let sourceReviewed = !!reviewSource;
       purchasingTools.push({...binding, execute: async input => {
-        if (!reviewSource && input.arguments.mode !== 'extract') return {status:'rejected', warning:'Select and review the current original first.'};
+        if (!sourceReviewed && input.arguments.mode !== 'extract') return {status:'rejected', warning:'Select and review the current original first.'};
         const result = await binding.execute(input);
+        if (input.arguments.mode === 'extract' && result.status === 'succeeded' && Number.isInteger((result.result?.data as {version?:number})?.version)) sourceReviewed = true;
         // A model may inspect for the version before applying a staff-supplied
         // correction. Repeating the same field prompt here would end that turn.
         if (input.arguments.mode === 'inspect' && result.pendingQuestion &&

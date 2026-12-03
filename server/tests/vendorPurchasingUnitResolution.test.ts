@@ -1,5 +1,5 @@
 import { describe, expect, it } from '@jest/globals';
-import { confirmPurchasingUnit, correctPurchasingReview, resolvePurchasingReview, type Catalog, type Evidence, type Selections } from '../services/assistant/vendorPurchasingPreparation';
+import { confirmPurchasingUnit, correctPurchasingReview, resolvePurchasingReview, type Catalog, type Evidence, type ModelProposal, type Selections } from '../services/assistant/vendorPurchasingPreparation';
 
 type Material = Awaited<ReturnType<Catalog['materials']>>[number];
 const stock: Material = {id:'m',name:'Film',sku:'A',vendorSku:'V',purchaseUnit:'ea',conversion:'1.000000',materialForm:'roll',type:'roll',inventoryUnit:'each',width:'54',rollLengthFt:'150'};
@@ -8,87 +8,94 @@ const source:Evidence = {documentTitle:'Estimate',vendorName:'Mill',documentDate
 const selected:Selections = {materials:{0:'m'},target:'draft'};
 const answer = {nativePoUnit:'each',rollsPerItem:1,inventoryUnitsPerPurchaseUnit:'1'} as const;
 
-function resolve(material:Partial<Material>={}, s=selected, evidence=source, attachment='original', originalText?:string, extra:Material[]=[]) {
-  return resolvePurchasingReview('org',evidence,s,{currency:async()=>'USD',vendors:async()=>[{id:'v',name:'Mill'}],materials:async(_o,_v,_sku,_d,choice)=>[{...stock,...material},...(choice?[]:extra)],orders:async()=>[]},attachment,evidence.currency,false,originalText);
+function resolve(material:Partial<Material>={}, s=selected, evidence=source, attachment='original', originalText?:string, extra:Material[]=[], proposals:ModelProposal[]=[]) {
+  return resolvePurchasingReview('org',evidence,s,{currency:async()=>'USD',vendors:async()=>[{id:'v',name:'Mill'}],materials:async(_o,_v,_sku,_d,choice)=>[{...stock,...material},...(choice?[]:extra)],orders:async()=>[]},attachment,evidence.currency,false,originalText,proposals);
 }
 
 describe('source-backed unit interpretation',()=>{
   const native={preferredVendorId:'v',inventoryUnit:'square_foot',conversion:'675'};
-  const proposed=(row:typeof line):Evidence=>({...source,lines:[{...row,unitInterpretation:{meaning:'one_full_roll_per_supplier_unit',sourceQuote:row.excerpt}}]});
+  const propose=(purchaseUnit:string,refs:string[]=line.excerpt.split('; ')):ModelProposal=>({purchaseUnit,lineIndex:0,materialId:'m',sourceAttachmentId:'original',quantity:'2',unitCost:'5',references:refs.map(quote=>({quote}))});
+  it('cannot book one 200 mL drum as one native milliliter',async()=>{
+    const excerpt='V Ink liquid; contains 200 milliliter; 1 drum @ 5 = 5';
+    const e={...source,total:'5',subtotal:'5',lines:[{...line,unit:'drum',quantity:'1',lineTotal:'5',description:'Ink liquid; contains 200 milliliter',excerpt}]};
+    const p={...propose('milliliter',['V',excerpt.slice(2)]),quantity:'1'};
+    const m={...native,type:'liquid',materialForm:'liquid',inventoryUnit:'milliliter',purchaseUnit:'milliliter',conversion:'1'};
+    expect(await resolve(m,selected,e,'original',excerpt,[],[p])).toMatchObject({target:null,semanticUnitEvidence:[],unitQuestions:[{canConfirm:false}]});
+  });
+  it('rejects an uncited 75 ft/item limit despite 75 also being the printed price',async()=>{
+    const excerpt='V Film 54 in x 150 ft; 2 item @ 75 = 150';
+    const e={...source,subtotal:'150',total:'150',lines:[{...line,unitCost:'75',lineTotal:'150',excerpt}]};
+    const proposals=[{...propose('roll',excerpt.split('; ')),unitCost:'75'}], m={...native,purchaseUnit:'roll'};
+    const check=(text:string,s=selected)=>resolve(m,s,e,'original',text,[],proposals);
+    expect((await check(`${excerpt}\nSupply 50 yd per item.`)).semanticUnitEvidence).toHaveLength(1);
+    const baseline=await resolve(m,selected,e,'original',excerpt);
+    const saved=confirmPurchasingUnit(baseline.unitQuestions[0]!,{purchaseUnitsPerItem:1,nativePoUnit:'roll',inventoryUnitsPerPurchaseUnit:'675'});
+    for(const s of [selected,{...selected,unitEvidence:{0:saved}}]) {
+      expect(await check(`${excerpt}\nSupply 75 ft per item.`,s)).toMatchObject({target:null,semanticUnitEvidence:[],unitQuestions:[{canConfirm:false}]});
+    }
+  });
   it.each(['each','roll'])('removes only the redundant packaging question for a configured %s',async purchaseUnit=>{
     const m={...native,purchaseUnit};
     const before=await resolve(m,selected,source,'original',line.excerpt);
     expect(before.target).toBeNull(); expect(before.unitQuestions).toHaveLength(1);
-    const after=await resolve(m,selected,proposed(line),'original',`Estimate\n${line.excerpt}\nTotal 10`);
+    const after=await resolve(m,selected,source,'original',`Ship to our receiving department\n${line.excerpt}\nTotal 10`,[],[propose(purchaseUnit)]);
     expect(after.blockers).toEqual([]); expect(after.unitQuestions).toEqual([]);
     expect(after.target).toMatchObject({kind:'draft',data:{lineItems:[{materialId:'m',quantityOrdered:'2',unitCost:'5',vendorSku:'V'}]}});
-    expect(after.semanticUnitEvidence).toEqual([{lineIndex:0,materialId:'m',factsFingerprint:expect.any(String)}]);
+    expect(after.semanticUnitEvidence).toMatchObject([{lineIndex:0,materialId:'m',sourceAttachmentId:'original',references:propose(purchaseUnit).references}]);
     expect(after.matches.join(' ')).toContain(`native PO unit ${purchaseUnit}; 675 square_foot`);
   });
-  it.each(['reel','bobina'])('uses the printed single-roll relationship for supplier term %s',async unit=>{
-    const row={...line,unit,excerpt:line.excerpt.replace('2 item',`one full roll per ${unit}; 2 ${unit}`)};
-    expect((await resolve(native,selected,proposed(row),'original',row.excerpt)).semanticUnitEvidence).toHaveLength(1);
-    const unknown={...line,unit,excerpt:line.excerpt.replace('2 item',`2 ${unit}`)};
-    expect((await resolve(native,selected,proposed(unknown),'original',unknown.excerpt)).unitQuestions).toHaveLength(1);
+  it('binds a detached size reference to the same SKU and reads uncited contradictory rows',async()=>{
+    const excerpt='V Film; 2 item @ 5 = 10', e={...source,lines:[{...line,excerpt}]};
+    const ref='V 54 in x 150 ft';
+    const p=propose('ea',[...excerpt.split('; '),ref]);
+    const result=(text:string)=>resolve(native,selected,e,'original',text,[],[p]);
+    expect((await result(`${excerpt}\nDelivery dock details\n${ref}`)).target?.kind).toBe('draft');
+    for(const text of [`${excerpt}\nOTHER 54 in x 150 ft`,`${excerpt}\n${ref}\nV 40 in x 100 ft`,`${excerpt}\n${ref}\nPackaging: 2 rolls per item`]) expect((await result(text)).target).toBeNull();
   });
-  it('requires an original complete unique row, not a copied substring or a fabricated quote',async()=>{
-    const e=proposed(line);
-    for(const text of [undefined,'unrelated',line.excerpt+'; cut length',line.excerpt+'\n'+line.excerpt]) {
-      expect((await resolve(native,selected,e,'original',text)).unitQuestions).toHaveLength(1);
-    }
-    e.lines[0]!.unitInterpretation!.sourceQuote+='; one roll';
-    expect((await resolve(native,selected,e,'original',line.excerpt)).target).toBeNull();
-    expect(correctPurchasingReview(e,selected,{lines:[{index:0,changes:{unit:'roll'}}]}).effective.lines[0]!.unitInterpretation).toBeUndefined();
+  it.each(['12 sheets per carton','6 sheets per carton','not 12 sheets per carton','12 sheets per carton or 6 sheets per carton'])('compares printed package contents to native conversion: %s',async contents=>{
+    const row={...line,unit:'carton',excerpt:`V Film\n${contents}\n2 carton @ 5 = 10`};
+    const material={...native,materialForm:'sheet',type:'sheet',purchaseUnit:'case',inventoryUnit:'sheet',conversion:'12'};
+    const result=await resolve(material,selected,{...source,lines:[row]},'original',row.excerpt,[],[propose('case',row.excerpt.split('\n'))]);
+    expect(!!result.target).toBe(contents==='12 sheets per carton');
   });
-  it.each(['a pair','half','two spindles','2-roll pack','cut to order','1/4 remaining'])('does not discard source qualifier %s',async qualifier=>{
-    const row={...line,excerpt:line.excerpt+'; '+qualifier};
-    expect((await resolve(native,selected,proposed(row),'original',row.excerpt)).unitQuestions).toHaveLength(1);
-  });
-  it.each(['Packaging: 2 rolls per item','Partial roll unless otherwise noted','Only the uncut balance ships','1/2'])('does not ignore a separate contract row: %s',async terms=>{
-    for (const text of [`${terms}\n${line.excerpt}`,`${line.excerpt}\n${terms}`]) {
-      const review=await resolve(native,selected,proposed(line),'original',text);
-      expect(review.target).toBeNull(); expect(review.unitQuestions).toHaveLength(1); expect(review.semanticUnitEvidence).toEqual([]);
-    }
-  });
-  it.each(['single roll','1 roll per item','one full roll for each item'])('requires whole-document proof for printed %s without an optional proposal',async assertion=>{
-    const row={...line,excerpt:`${line.excerpt}; ${assertion}`}, e={...source,lines:[row]};
-    for (const purchaseUnit of ['roll','each']) {
-      const m={...native,purchaseUnit};
-      expect((await resolve(m,selected,e,'original',row.excerpt)).semanticUnitEvidence).toHaveLength(1);
-      for (const original of [undefined,`${row.excerpt}\npartial rolls only`]) {
-        const result=await resolve(m,selected,e,'original',original);
-        expect(result.target).toBeNull(); expect(result.semanticUnitEvidence).toEqual([]); expect(result.unitQuestions).toHaveLength(1);
-      }
-    }
+  it.each(['wrong price','wrong SKU','wrong file','invented citation','missing amount','hidden tail','repeated line'])('rejects %s',async failure=>{
+    const p=propose('ea'); let text=line.excerpt;
+    if(failure==='wrong price') p.unitCost='10';
+    if(failure==='wrong SKU') p.materialId='other';
+    if(failure==='wrong file') p.sourceAttachmentId='other';
+    if(failure==='invented citation') p.references[0]!.quote='Film missing';
+    if(failure==='missing amount') p.references[1]!.quote='2 item';
+    if(failure==='hidden tail') text+=' NOT A FULL ROLL';
+    if(failure==='repeated line') text+='\n'+line.excerpt;
+    expect((await resolve(native,selected,source,'original',text,[],[p])).target).toBeNull();
   });
   it('keeps a refusal ahead of automatic and saved answers even when the source and current native labels agree',async()=>{
     const row={...line,unit:'roll',excerpt:line.excerpt.replace('2 item','2 roll')};
-    const m={...native,purchaseUnit:'roll'}, e=proposed(row);
+    const m={...native,purchaseUnit:'roll'}, e={...source,lines:[row]}, proposals=[propose('roll',row.excerpt.split('; '))];
     const refusal:Selections={...selected,unitInterpretationDeclined:{0:'m'}};
-    const blocked=await resolve(m,refusal,e,'original',row.excerpt);
+    const blocked=await resolve(m,refusal,e,'original',row.excerpt,[],proposals);
     expect(blocked.target).toBeNull(); expect(blocked.unitQuestions).toHaveLength(1); expect(blocked.semanticUnitEvidence).toEqual([]);
     const saved=confirmPurchasingUnit(blocked.unitQuestions[0]!,{nativePoUnit:'roll',rollsPerItem:1,inventoryUnitsPerPurchaseUnit:'675'});
     expect((await resolve(m,{...refusal,unitEvidence:{0:saved}},e,'original',row.excerpt)).target).toBeNull();
     // Dropping the optional proposal cannot route around the saved refusal.
     expect((await resolve(m,refusal,{...source,lines:[row]},'original',row.excerpt)).target).toBeNull();
     for (const outOfScope of [{0:'other'} as Record<string,string>,{1:'m'} as Record<string,string>]) {
-      expect((await resolve(m,{...selected,unitInterpretationDeclined:outOfScope},e,'original',row.excerpt)).semanticUnitEvidence).toHaveLength(1);
+      expect((await resolve(m,{...selected,unitInterpretationDeclined:outOfScope},e,'original',row.excerpt,[],proposals)).semanticUnitEvidence).toHaveLength(1);
     }
   });
   it('requires unique exact SKU even after staff selection, gross capacity, dimensions and independently printed matching costs',async()=>{
     for(const m of [{...native,vendorSku:'other'},{...native,preferredVendorId:'other'},{...native,width:'48'},{...native,conversion:'604.166667'}]) {
-      expect((await resolve(m,selected,proposed(line),'original',line.excerpt)).unitQuestions).toHaveLength(1);
+      expect((await resolve(m,selected,source,'original',line.excerpt,[],[propose('ea')])).unitQuestions).toHaveLength(1);
     }
-    expect((await resolve(native,selected,proposed(line),'original',line.excerpt,[{...stock,id:'duplicate'}])).unitQuestions).toHaveLength(1);
+    expect((await resolve(native,selected,source,'original',line.excerpt,[{...stock,id:'duplicate'}],[propose('ea')])).unitQuestions).toHaveLength(1);
     for(const changes of [{lineTotal:'2'},{quantity:'5'},{unitCost:'10'},{excerpt:line.excerpt.replace('54 in x 150 ft','')},{excerpt:line.excerpt.replace('@ 5','')}]) {
-      const row={...line,...changes}; expect((await resolve(native,selected,proposed(row),'original',row.excerpt)).unitQuestions).toHaveLength(1);
+      const row={...line,...changes}; expect((await resolve(native,selected,{...source,lines:[row]},'original',row.excerpt,[],[propose('ea')])).unitQuestions).toHaveLength(1);
     }
   });
   it('changes the binding fingerprint even if changed catalog terms still validate to an identical PO line',async()=>{
-    const e=proposed(line);
-    const before=await resolve(native,selected,e,'original',line.excerpt);
+    const before=await resolve(native,selected,source,'original',line.excerpt,[],[propose('ea')]);
     for(const change of [{purchaseUnit:'roll'},{conversion:'150',inventoryUnit:'linear_foot'},{minimum:'2'}]) {
-      const after=await resolve({...native,...change},selected,e,'original',line.excerpt);
+      const after=await resolve({...native,...change},selected,source,'original',line.excerpt,[],[propose(change.purchaseUnit ?? 'ea')]);
       expect(after.target).toEqual(before.target);
       expect(after.semanticUnitEvidence).toHaveLength(1);
       expect(after.semanticUnitEvidence).not.toEqual(before.semanticUnitEvidence);
@@ -130,7 +137,7 @@ describe('line-scoped staff unit evidence',()=>{
     const {unitQuestions:[bad]}=await resolve({...terms,conversion:usable});
     expect(bad?.canConfirm).toBe(false);
     const printed={...source,lines:[{...line,excerpt:line.excerpt+'; 1 roll per item'}]};
-    expect((await resolve({...terms,purchaseUnit:'roll',preferredVendorId:'v'},selected,printed,'original',printed.lines[0]!.excerpt)).target).toMatchObject({kind:'draft'});
+    expect((await resolve({...terms,purchaseUnit:'roll',preferredVendorId:'v'},selected,printed,'original',printed.lines[0]!.excerpt)).target).toBeNull(); // No model proposal or staff answer.
     expect((await resolve({...terms,purchaseUnit:'roll',preferredVendorId:'v',conversion:usable},selected,printed,'original',printed.lines[0]!.excerpt)).target).toBeNull();
   });
   it('requires a known raw inventory basis even with exactly matching PO labels',async()=>{

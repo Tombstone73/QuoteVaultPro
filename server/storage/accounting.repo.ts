@@ -331,7 +331,7 @@ export class AccountingRepository {
                 originalTotal: hydrated.originalTotal ?? legacy?.snapshot.grandTotal ?? null,
                 originalLines: originalSnapshot?.lines ?? null,
                 originalCharges: originalSnapshot ? {
-                    shippingTotal: originalSnapshot.shippingTotal, taxTotal: originalSnapshot.taxTotal, otherCharges: originalSnapshot.otherCharges ?? [],
+                    shippingTotal: originalSnapshot.shippingTotal, taxTotal: originalSnapshot.taxTotal, expectedTaxProvisional: originalSnapshot.expectedTaxProvisional, otherCharges: originalSnapshot.otherCharges ?? [],
                 } : null,
                 revisions: revisions.map(({ snapshot, ...revision }) => ({ ...revision, total: snapshot.grandTotal })),
                 timeline: timeline.map(({ ipAddress, userAgent, organizationId, ...event }) => event),
@@ -422,7 +422,7 @@ export class AccountingRepository {
         }
     }
 
-    async createPurchaseOrderInTransaction(tx: PurchaseOrderTransaction, organizationId: string, data: InsertPurchaseOrder & { createdByUserId: string }, actor: PurchaseOrderActor) {
+    async createPurchaseOrderInTransaction(tx: PurchaseOrderTransaction, organizationId: string, data: InsertPurchaseOrder & { createdByUserId: string; expectedTaxProvisional?: boolean }, actor: PurchaseOrderActor) {
         const vendor = await this.requireVendor(tx, organizationId, data.vendorId);
         const relatedOrderId = await this.assertRelatedOrderIsLinkable(organizationId, data.relatedOrderId, tx);
         const poNumber = await this.generateNextPoNumber(organizationId, tx);
@@ -434,6 +434,7 @@ export class AccountingRepository {
         }
         const charges = {
             shippingTotal: data.shippingTotal ?? '0', taxTotal: data.taxTotal ?? '0',
+            expectedTaxProvisional: data.expectedTaxProvisional ?? false,
             otherCharges: this.prepareOtherCharges(data.otherCharges ?? []),
             landedCostAllocation: data.landedCostAllocation ?? defaultPurchaseAllocation,
         };
@@ -470,6 +471,7 @@ export class AccountingRepository {
                 inlineLogo: isInvoiceLogoDataUrl(branding.invoiceLogoUrl) ? branding.invoiceLogoUrl : null,
             } : undefined,
             subtotal: po.subtotal, taxTotal: po.taxTotal, shippingTotal: po.shippingTotal, grandTotal: po.grandTotal,
+            expectedTaxProvisional: po.expectedTaxProvisional,
             otherCharges: po.otherCharges, landedCostAllocation: po.landedCostAllocation,
             expectedLandedCosts: expectedPurchaseLandedCosts(po, lines),
             paymentTerms: po.paymentTerms, paymentMethod: po.paymentMethod, paymentInstructions: po.paymentInstructions, notes: po.notes,
@@ -547,6 +549,7 @@ export class AccountingRepository {
             const charges = {
                 shippingTotal: input.shippingTotal ?? po.shippingTotal,
                 taxTotal: input.taxTotal ?? po.taxTotal,
+                expectedTaxProvisional: po.expectedTaxProvisional && scaledDecimal(input.taxTotal ?? po.taxTotal, 2) === BigInt(0),
                 otherCharges: input.otherCharges ? this.prepareOtherCharges(input.otherCharges) : po.otherCharges,
                 landedCostAllocation: input.landedCostAllocation ?? po.landedCostAllocation,
             };
@@ -736,7 +739,7 @@ export class AccountingRepository {
     private summarizeActualCosts(po: PurchaseOrder, lines: PurchaseOrderLineItem[]) {
         const keys = lines.map(line => line.id);
         for (const charge of purchaseHeaderCharges(po)) {
-            if (po.actualCosts[charge.key] || scaledDecimal(charge.amount, 2) > BigInt(0)) keys.push(charge.key);
+            if (po.actualCosts[charge.key] || scaledDecimal(charge.amount, 2) > BigInt(0) || (charge.key === 'tax' && po.expectedTaxProvisional)) keys.push(charge.key);
         }
         const entries = keys.map(key => po.actualCosts[key]);
         const known = entries.filter(Boolean);
@@ -758,7 +761,7 @@ export class AccountingRepository {
             const otherCharge = po.otherCharges.find(charge => charge.id === data.otherChargeId);
             if (data.otherChargeId && !otherCharge) throw poError('The selected charge does not belong to this purchase order.', 404);
             const key = line?.id ?? (otherCharge ? otherPurchaseChargeKey(otherCharge.id) : data.charge ?? 'freight');
-            if (!line && !otherCharge && !po.actualCosts[key] &&
+            if (!line && !otherCharge && !po.actualCosts[key] && !(key === 'tax' && po.expectedTaxProvisional) &&
                 scaledDecimal(key === 'tax' ? po.taxTotal : po.shippingTotal, 2) <= BigInt(0) && !(data.charge && data.unplannedHeaderCharge)) {
                 throw poError('Confirm this is a separate unplanned header charge, or record the cost on its existing line.');
             }

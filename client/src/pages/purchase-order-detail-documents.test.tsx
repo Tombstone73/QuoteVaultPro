@@ -144,7 +144,7 @@ test("shows retained metadata and downloads through the PO, not storage or recei
   expect(link?.href).toBe("https://api.example.invalid/api/purchase-orders/order%20with%20space/vendor-documents/doc%2F1/original");
   expect(link?.closest("li")?.textContent).toContain("supplier.pdf");
   expect(link?.closest("li")?.textContent).toContain("File type: application/pdf");
-  expect(link?.closest("li")?.textContent).toContain("Vendor invoice reference: REF-008");
+  expect(link?.closest("li")?.textContent).toContain("Vendor document reference: REF-008");
   expect(link?.closest("li")?.querySelector("time")?.dateTime).toBe("2026-11-30T12:00:00Z");
   expect(host.textContent).toContain("They do not record receipt of items.");
   expect(host.innerHTML).not.toContain("storage.invalid");

@@ -271,6 +271,22 @@ Total 229.00`;
     expect(supported('Tax is $7','7')).toBe(true);
     expect(supported('No tax','0')).toBe(true);
   });
+  const missingTaxOriginal=original.replace('\nSales Tax 17.00\nTotal 229.00','');
+  const missingTaxEvidence={...confirmation,tax:null,total:null};
+  it('keeps source tax absent and proposes only provisional expected tax on a reconciled tracking draft',async()=>{
+    const h=session(missingTaxOriginal,grimco);
+    await h.call({mode:'extract',attachmentId,evidence:missingTaxEvidence,target:'draft'},[attachmentId],undefined,'Prepare a draft PO to track this purchase.');
+    const state=h.state();
+    expect(state).toMatchObject({source:{tax:null},effective:{tax:null},blockers:[],review:{documentType:'order_confirmation',target:{kind:'draft',data:{expectedTaxProvisional:true,taxTotal:'0.00'}}}});
+    expect(state.review?.parameters).toContainEqual(expect.objectContaining({value:expect.stringMatching(/not verified zero/)}));
+    expect((await loadVendorPurchasingProposal(scope,'task',state.fingerprint,h.deps)).target).toEqual(state.review?.target);
+    expect(applyVendorDocument).not.toHaveBeenCalled();
+  });
+  it.each(['Sales Tax 0.00','VAT 12','Tax exempt','Card charged 212.00','Final invoice','Total 219.50','Handling fee TBD','Environmental fee 3','Packaging 7','Added at checkout','Credit 2.00'])('never defaults tax if the original also says %s',async(extra)=>{
+    const h=session(missingTaxOriginal+'\n'+extra,grimco);
+    await h.call({mode:'extract',attachmentId,evidence:missingTaxEvidence,target:'draft'},[attachmentId],undefined,'Prepare a draft PO to track this purchase.');
+    expect(h.state().review).toBeNull();expect(h.state().blockers.join(' ')).toMatch(/tax/i);
+  });
   it("does not turn a staff pre-tax subtotal into a tax correction",async()=>{
     const h=session(original,grimco);
     await h.call({mode:"extract",attachmentId,evidence:{...confirmation,tax:null},target:"draft"},[attachmentId],undefined,"Prepare a separate new draft purchase order.");

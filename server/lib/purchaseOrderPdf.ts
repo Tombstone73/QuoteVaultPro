@@ -50,7 +50,7 @@ export async function generatePurchaseOrderPdf(
   const totals = [
     { label: "Subtotal", amount: currency(snapshot.subtotal) },
     ...(scaledDecimal(snapshot.shippingTotal, 2) !== 0n ? [{ label: "Shipping", amount: currency(snapshot.shippingTotal) }] : []),
-    ...(scaledDecimal(snapshot.taxTotal, 2) !== 0n ? [{ label: "Tax", amount: currency(snapshot.taxTotal) }] : []),
+    ...(snapshot.expectedTaxProvisional || scaledDecimal(snapshot.taxTotal, 2) !== 0n ? [{ label: snapshot.expectedTaxProvisional ? "Expected tax (not stated; provisional)" : "Tax", amount: currency(snapshot.taxTotal) }] : []),
     ...(snapshot.otherCharges ?? []).map(charge => ({ label: charge.description, amount: currency(charge.amount) })),
   ];
 

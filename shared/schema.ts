@@ -7495,6 +7495,7 @@ export const purchaseOrders = pgTable('purchase_orders', {
   notes: text('notes'),
   subtotal: decimal('subtotal', { precision: 10, scale: 2 }).notNull().default('0'),
   taxTotal: decimal('tax_total', { precision: 10, scale: 2 }).notNull().default('0'),
+  expectedTaxProvisional: boolean('expected_tax_provisional').notNull().default(false),
   shippingTotal: decimal('shipping_total', { precision: 10, scale: 2 }).notNull().default('0'),
   otherCharges: jsonb('other_charges').$type<PurchaseOtherCharge[]>().notNull().default([]),
   landedCostAllocation: jsonb('landed_cost_allocation').$type<PurchaseAllocation>(),
@@ -7513,6 +7514,7 @@ export const purchaseOrders = pgTable('purchase_orders', {
   updatedAt: timestamp('updated_at').notNull().defaultNow(),
 }, (table) => [
   index('purchase_orders_organization_id_idx').on(table.organizationId),
+  check('purchase_orders_provisional_tax_zero', sql`NOT ${table.expectedTaxProvisional} OR ${table.taxTotal} = 0`),
   index('purchase_orders_vendor_id_idx').on(table.vendorId),
   index('purchase_orders_related_order_id_idx').on(table.relatedOrderId),
   index('purchase_orders_status_idx').on(table.status),
@@ -7620,6 +7622,7 @@ export type PurchaseOrderSnapshot = Pick<PurchaseOrder,
   orderNumber: string | null;
   shipTo: string | null;
   otherCharges?: PurchaseOtherCharge[];
+  expectedTaxProvisional?: boolean;
   landedCostAllocation?: PurchaseAllocation | null;
   expectedLandedCosts?: ReturnType<typeof expectedPurchaseLandedCosts>;
   lines: Pick<PurchaseOrderLineItem, 'id' | 'description' | 'vendorSku' | 'quantityOrdered' | 'unitCost' | 'lineTotal'>[];
@@ -7669,6 +7672,10 @@ export const updatePurchaseOrderSchema = insertPurchaseOrderSchema.partial().ext
   status: z.enum(['cancelled','closed']).optional(),
 });
 export type InsertPurchaseOrder = z.infer<typeof insertPurchaseOrderSchema>;
+// Only a linked vendor-document draft can carry this source-specific provenance.
+export const vendorDocumentDraftSchema = insertPurchaseOrderSchema.extend({ expectedTaxProvisional: z.literal(true).optional() })
+  .refine(data => !data.expectedTaxProvisional || (data.taxTotal != null && Number(data.taxTotal) === 0), 'Provisional expected tax must be zero.');
+export type VendorDocumentDraft = z.infer<typeof vendorDocumentDraftSchema>;
 export type UpdatePurchaseOrder = z.infer<typeof updatePurchaseOrderSchema>;
 
 // Order Material Usage table - tracks which materials were used for each order line item

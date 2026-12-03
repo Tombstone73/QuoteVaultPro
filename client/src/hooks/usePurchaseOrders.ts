@@ -34,6 +34,7 @@ export interface PurchaseOrderListRow {
   notes?: string | null;
   subtotal: string;
   taxTotal: string;
+  expectedTaxProvisional?: boolean;
   shippingTotal: string;
   otherCharges?: PurchaseOtherCharge[];
   grandTotal: string;
@@ -59,7 +60,7 @@ export interface PurchaseOrder extends PurchaseOrderListRow {
   landedCostAllocation?: PurchaseAllocation | null;
   expectedLandedCosts?: ReturnType<typeof expectedPurchaseLandedCosts>;
   actualLandedCosts?: ReturnType<typeof actualPurchaseLandedCosts>;
-  originalCharges?: { shippingTotal: string; taxTotal: string; otherCharges: PurchaseOtherCharge[] } | null;
+  originalCharges?: { shippingTotal: string; taxTotal: string; expectedTaxProvisional?: boolean; otherCharges: PurchaseOtherCharge[] } | null;
   originalLines?: Pick<PurchaseOrderLineItem, "id" | "quantityOrdered" | "unitCost" | "lineTotal">[] | null;
   revisions?: { revision: number; source: string; reason: string | null; actorId: string | null; createdAt: string; total: string }[];
   timeline?: { id: string; actionType: string; description: string; createdAt: string; userId?: string | null; userName?: string | null; oldValues?: unknown; newValues?: unknown }[];
@@ -148,7 +149,8 @@ export interface PurchaseOrderEvidence {
   fileName: string;
   mimeType: string;
   createdAt: string;
-  invoiceRef: string;
+  invoiceRef: string | null;
+  documentType?: string | null;
 }
 
 export function purchaseOrderEvidencePath(id: string) {

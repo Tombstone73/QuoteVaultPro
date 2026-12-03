@@ -1821,6 +1821,13 @@
       "when": 1796342400000,
       "tag": "0266_purchase_order_payments",
       "breakpoints": true
+    },
+    {
+      "idx": 266,
+      "version": "7",
+      "when": 1796428800000,
+      "tag": "0267_purchase_order_provisional_tax",
+      "breakpoints": true
     }
   ]
 }

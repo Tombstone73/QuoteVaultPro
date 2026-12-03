@@ -493,6 +493,7 @@ export function PurchaseOrderForm({ purchaseOrder, initialVendorId, onCancel, on
               </label>
               <label className="space-y-1 text-sm">Tax
                 <Input type="number" min="0" step="0.01" {...form.register("taxTotal")} />
+                {purchaseOrder?.expectedTaxProvisional && Number(charges.taxTotal) === 0 && <span className="text-xs text-muted-foreground">Provisional expected tax. The supplier confirmation did not state an amount.</span>}
                 {errors.taxTotal && <span role="alert" className="text-xs text-destructive">{errors.taxTotal.message}</span>}
               </label>
             </div>
