@@ -86,7 +86,7 @@ function renderInteractive(settings: Record<string, unknown> = {}) {
     );
   });
 
-  return { container, root };
+  return { container, root, queryClient };
 }
 
 function cleanup(root: Root, container: HTMLElement) {
@@ -229,7 +229,31 @@ describe("CompanyInfoInvoiceBrandingCard", () => {
     }
   });
 
-  it("keeps upload preview data out of the company settings save payload", async () => {
+  it("keeps newer edits dirty through an older save response and background refetch", async () => {
+    let finishSave!: (response: any) => void;
+    mockApiRequest.mockImplementation(() => new Promise(resolve => { finishSave = resolve; }));
+    const { container, root, queryClient } = renderInteractive({ id: "settings_1", companyDisplayName: "Original" });
+    try {
+      const input = container.querySelector<HTMLInputElement>("#company-display-name")!;
+      const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+      const type = (value: string) => act(() => { setValue.call(input, value); input.dispatchEvent(new Event("input", { bubbles: true })); });
+      expect(window.dispatchEvent(new Event("beforeunload", { cancelable: true }))).toBe(true);
+      type("First edit");
+      expect(window.dispatchEvent(new Event("beforeunload", { cancelable: true }))).toBe(false);
+      clickSave(container);
+      type("Newer edit");
+      await waitForExpectation(() => expect(finishSave).toBeDefined());
+      await act(async () => finishSave({ json: async () => ({ id: "settings_1", companyDisplayName: "First edit" }) }));
+      await waitForExpectation(() => expect(input.value).toBe("Newer edit"));
+      act(() => queryClient.setQueryData(["/api/company-settings"], { id: "settings_1", companyDisplayName: "Stale server result" }));
+      expect(input.value).toBe("Newer edit");
+      expect(window.dispatchEvent(new Event("beforeunload", { cancelable: true }))).toBe(false);
+    } finally {
+      cleanup(root, container);
+    }
+  });
+
+  it("auto-saves the logo without saving dirty company fields, and manual save excludes the logo", async () => {
     mockApiRequest.mockImplementation(async (method: string, url: string, data?: any) => {
       if (url === "/api/company-settings/invoice-logo") {
         return {
@@ -239,6 +263,7 @@ describe("CompanyInfoInvoiceBrandingCard", () => {
             invoiceLogoAssetId: "asset_1",
             invoiceLogoUrl: "/objects/uploads/org_1/invoice-logo/logo.png",
             previewUrl: logoDataUrl,
+            settings: { id: "settings_1", invoiceLogoAssetId: "asset_1", invoiceLogoUrl: "/objects/uploads/org_1/invoice-logo/logo.png", invoiceLogoOriginalUrl: "/objects/uploads/org_1/invoice-logo/logo.png", companyDisplayName: "Acme Print" },
           }),
         };
       }
@@ -247,6 +272,9 @@ describe("CompanyInfoInvoiceBrandingCard", () => {
       };
     });
     const { container, root } = renderInteractive({ id: "settings_1", companyDisplayName: "Acme Print" });
+    const displayName = container.querySelector<HTMLInputElement>("#company-display-name")!;
+    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    act(() => { setValue.call(displayName, "Unsaved edit"); displayName.dispatchEvent(new Event("input", { bubbles: true })); });
 
     attachLogo(container, file("logo.png", 1000, "image/png"));
     await waitForExpectation(() => {
@@ -255,24 +283,23 @@ describe("CompanyInfoInvoiceBrandingCard", () => {
         "/api/company-settings/invoice-logo",
         expect.objectContaining({ fileName: "logo.png", mimeType: "image/png" }),
       );
-      const preview = container.querySelector("img[alt='Invoice logo preview']") as HTMLImageElement | null;
-      expect(preview?.getAttribute("src")).toBe("blob:logo-preview");
+      expect(container.textContent).toContain("Saved and active");
     });
+    expect(mockApiRequest.mock.calls.filter(call => call[0] === "PATCH")).toHaveLength(0);
+    expect(displayName.value).toBe("Unsaved edit");
 
     clickSave(container);
     await waitForExpectation(() => {
       expect(mockApiRequest).toHaveBeenCalledWith(
         "PATCH",
         "/api/company-settings/settings_1",
-        expect.objectContaining({
-          invoiceLogoAssetId: "asset_1",
-          invoiceLogoUrl: "/objects/uploads/org_1/invoice-logo/logo.png",
-        }),
+        expect.objectContaining({ companyDisplayName: "Unsaved edit" }),
       );
     });
 
     const saveCall = mockApiRequest.mock.calls.find((call) => call[0] === "PATCH") as any[] | undefined;
-    expect(saveCall?.[2]?.invoiceLogoUrl).not.toContain("data:image");
+    expect(saveCall?.[2]).not.toHaveProperty("invoiceLogoUrl");
+    expect(saveCall?.[2]).not.toHaveProperty("invoiceLogoAssetId");
 
     cleanup(root, container);
   });
@@ -368,10 +395,27 @@ describe("CompanyInfoInvoiceBrandingCard", () => {
     mockApiRequest.mockRejectedValue(new Error("503: storage unavailable"));
     const { container, root } = renderInteractive({ id: "settings_1" });
     attachLogo(container, file("logo.png", 178 * 1024, "image/png"));
-    await waitForExpectation(() => expect(container.textContent).toContain("Upload failed"));
-    expect(container.textContent).not.toContain("Uploaded, ready to save");
-    expect(mockToast).toHaveBeenCalledWith(expect.objectContaining({ title: "Logo upload failed", variant: "destructive" }));
-    expect(mockToast).toHaveBeenCalledTimes(1);
+    await waitForExpectation(() => expect(container.textContent).toContain("Could not save logo. Previous logo retained."));
+    expect(container.textContent).not.toContain("Saved and active");
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("storage unavailable");
+    expect(mockToast).not.toHaveBeenCalled();
     cleanup(root, container);
+  });
+
+  it("restores the previously saved preview when a replacement fails", async () => {
+    mockApiRequest.mockRejectedValue(new Error("503: storage unavailable"));
+    const { container, root } = renderInteractive({
+      id: "settings_1", invoiceLogoAssetId: "asset_old",
+      invoiceLogoOriginalUrl: "/objects/old.png", invoiceLogoUrl: "/objects/old.png",
+    });
+    try {
+      await waitForExpectation(() => expect(container.textContent).toContain("Saved and active"));
+      attachLogo(container, file("new.png", 1000, "image/png"));
+      await waitForExpectation(() => expect(container.querySelector('[role="alert"]')?.textContent).toContain("Previous logo retained"));
+      expect(mockApiFetchBlob).toHaveBeenCalledWith("/objects/old.png", expect.objectContaining({ method: "GET" }));
+      expect(container.querySelector("img[alt='Invoice logo preview']")).toBeTruthy();
+    } finally {
+      cleanup(root, container);
+    }
   });
 });

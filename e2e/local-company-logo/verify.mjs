@@ -15,6 +15,7 @@ let uploadCount = 0;
 let objectReads = 0;
 let webObjectReads = 0;
 let imageMode = 'available';
+let failManualSave = false;
 let storedBytes = image;
 let storedMime = 'image/png';
 const previewPath = () => `/objects/org_fixture/logo-preview.${storedMime === 'image/png' ? 'png' : 'jpg'}`;
@@ -24,7 +25,7 @@ const settingsResponse = () => ({ ...saved, invoiceLogoPreviewUrl: saved.invoice
 const apiServer = createHttpServer(async (req, res) => {
   const headers = { 'access-control-allow-origin': `http://127.0.0.1:${webPort}`, 'access-control-allow-credentials': 'true' };
   const respond = (status, data) => { res.writeHead(status, { ...headers, 'content-type': 'application/json' }); res.end(JSON.stringify(data)); };
-  if (req.method === 'OPTIONS') { res.writeHead(204, { ...headers, 'access-control-allow-methods': 'GET,POST,PATCH,OPTIONS', 'access-control-allow-headers': 'content-type' }); return res.end(); }
+  if (req.method === 'OPTIONS') { res.writeHead(204, { ...headers, 'access-control-allow-methods': 'GET,POST,PATCH,DELETE,OPTIONS', 'access-control-allow-headers': 'content-type' }); return res.end(); }
   if (req.url === '/api/company-settings' && req.method === 'GET') return respond(200, settingsResponse());
   if (req.url === '/api/company-settings/invoice-logo' && req.method === 'POST') {
     let body = ''; for await (const chunk of req) body += chunk;
@@ -32,10 +33,18 @@ const apiServer = createHttpServer(async (req, res) => {
     storedBytes = Buffer.from(payload.dataBase64, 'base64');
     storedMime = payload.mimeType;
     uploadCount++;
-    return respond(200, { success: true, invoiceLogoAssetId: `logo-${uploadCount}`, invoiceLogoUrl: originalPath(), originalUrl: originalPath(), previewUrl: previewPath() });
+    saved.invoiceLogoAssetId = `logo-${uploadCount}`;
+    saved.invoiceLogoUrl = originalPath();
+    return respond(200, { success: true, invoiceLogoAssetId: saved.invoiceLogoAssetId, invoiceLogoUrl: originalPath(), originalUrl: originalPath(), previewUrl: previewPath(), settings: settingsResponse() });
+  }
+  if (req.url === '/api/company-settings/invoice-logo' && req.method === 'DELETE') {
+    saved.invoiceLogoAssetId = null;
+    saved.invoiceLogoUrl = null;
+    return respond(200, settingsResponse());
   }
   if (req.url === '/api/company-settings/settings-1' && req.method === 'PATCH') {
     let body = ''; for await (const chunk of req) body += chunk;
+    if (failManualSave) return respond(503, { message: 'Save unavailable' });
     Object.assign(saved, JSON.parse(body));
     return respond(200, settingsResponse());
   }
@@ -71,12 +80,9 @@ try {
   await page.goto(`http://127.0.0.1:${webPort}/`);
   await expect(page.getByText('Company Info & Branding').first()).toBeVisible();
   await page.locator('input[type=file]').setInputFiles({ name: '308x300.png', mimeType: 'image/png', buffer: image });
-  await expect(page.getByRole('status')).toHaveText('Uploaded, ready to save', { timeout: 10000 });
-  await expect(page.getByText('308 × 300 px · 178 KB')).toBeVisible();
+  await expect(page.getByRole('status')).toHaveText('Saved and active', { timeout: 10000 });
   const immediateImage = page.getByAltText('Invoice logo preview');
   await expect(immediateImage).toHaveJSProperty('naturalWidth', 308);
-  await page.getByRole('button', { name: 'Save Company Info' }).click();
-  await expect(page.getByRole('status')).toHaveText('Saved and active', { timeout: 10000 });
   await expect(page.getByAltText('Invoice logo preview')).toHaveJSProperty('naturalWidth', 308);
   await page.reload();
   await expect(page.getByRole('status')).toHaveText('Saved and active', { timeout: 10000 });
@@ -100,12 +106,34 @@ try {
   expect(uploadCount).toBe(1);
   const jpeg = await sharp({ create: { width: 360, height: 240, channels: 3, background: '#224466' } }).jpeg().toBuffer();
   await page.locator('input[type=file]').setInputFiles({ name: 'logo.jpg', mimeType: 'image/jpeg', buffer: jpeg });
-  await expect(page.getByRole('status')).toHaveText('Uploaded, ready to save', { timeout: 10000 });
-  await expect(page.getByAltText('Invoice logo preview')).toHaveJSProperty('naturalWidth', 360);
-  await page.getByRole('button', { name: 'Save Company Info' }).click();
   await expect(page.getByRole('status')).toHaveText('Saved and active', { timeout: 10000 });
+  await expect(page.getByAltText('Invoice logo preview')).toHaveJSProperty('naturalWidth', 360);
   await page.reload();
   await expect(page.getByRole('status')).toHaveText('Saved and active', { timeout: 10000 });
   await expect(page.getByAltText('Invoice logo preview')).toHaveJSProperty('naturalWidth', 360);
-  console.log(JSON.stringify({ passed: true, uploadCount, objectReads, webObjectReads, pngBytes: image.length, pngSize: '308x300', jpegSize: '360x240', checks: ['immediate PNG preview', 'missing derivative fallback', 'save and refresh', 'unauthorized read', 'broken storage response', 'missing original', 'oversized rejection', 'JPEG save and refresh'] }));
+  await page.getByRole('button', { name: 'Remove' }).click();
+  await expect(page.getByRole('status')).toHaveText('Logo removed');
+  await page.reload();
+  await expect(page.getByAltText('Invoice logo preview')).toHaveCount(0);
+  await page.locator('#company-display-name').fill('Unsaved edit');
+  expect(await page.evaluate(() => window.dispatchEvent(new Event('beforeunload', { cancelable: true })))).toBe(false);
+  await page.getByRole('button', { name: 'Leave Company Info' }).click();
+  await expect(page.getByRole('dialog')).toBeVisible();
+  await page.getByRole('button', { name: 'Stay' }).click();
+  await expect(page.locator('#company-display-name')).toHaveValue('Unsaved edit');
+  await page.getByRole('button', { name: 'Leave Company Info' }).click();
+  await page.getByRole('button', { name: 'Save and Leave' }).click();
+  await expect(page.getByText('Other page')).toBeVisible();
+  expect(saved.companyDisplayName).toBe('Unsaved edit');
+  await page.goto(`http://127.0.0.1:${webPort}/`);
+  await page.locator('#company-display-name').fill('Another unsaved edit');
+  failManualSave = true;
+  await page.getByRole('button', { name: 'Leave Company Info' }).click();
+  await page.getByRole('button', { name: 'Save and Leave' }).click();
+  await expect(page.getByRole('dialog')).toBeVisible();
+  await expect(page.locator('#company-display-name')).toHaveValue('Another unsaved edit');
+  await page.getByRole('button', { name: 'Discard Changes' }).click();
+  await expect(page.getByText('Other page')).toBeVisible();
+  expect(saved.companyDisplayName).toBe('Unsaved edit');
+  console.log(JSON.stringify({ passed: true, uploadCount, objectReads, webObjectReads, pngBytes: image.length, pngSize: '308x300', jpegSize: '360x240', checks: ['immediate PNG preview', 'missing derivative fallback', 'auto-save and refresh', 'unauthorized read', 'broken storage response', 'missing original', 'oversized rejection', 'JPEG replace and refresh', 'remove and refresh', 'beforeunload', 'Stay', 'Save and Leave', 'failed save retains draft', 'Discard Changes'] }));
 } finally { await browser.close(); await vite.close(); await new Promise(resolve => apiServer.close(resolve)); }

@@ -4,10 +4,15 @@ import { afterEach, beforeEach, expect, jest, test } from "@jest/globals";
 import { SettingsLayout } from "./SettingsLayout";
 
 let mockLocationPath = "/settings/company";
+let mockGuardedNavigate: ((destination: string) => void) | null = null;
+
+jest.mock("@/contexts/navigationGuardRegistration", () => ({
+  useOptionalNavigationGuard: () => mockGuardedNavigate ? { guardedNavigate: mockGuardedNavigate } : null,
+}));
 
 jest.mock("react-router-dom", () => ({
   Link: ({ to, children, ...props }: Omit<React.AnchorHTMLAttributes<HTMLAnchorElement>, "href"> & { to: string; children?: React.ReactNode }) => <a href={to} {...props}>{children}</a>,
-  NavLink: ({ to, children, ...props }: Omit<React.AnchorHTMLAttributes<HTMLAnchorElement>, "href"> & { to: string; children?: React.ReactNode }) => <a href={to} {...props} onClick={(event) => { event.preventDefault(); mockLocationPath = to; }}>{children}</a>,
+  NavLink: ({ to, children, onClick, ...props }: Omit<React.AnchorHTMLAttributes<HTMLAnchorElement>, "href"> & { to: string; children?: React.ReactNode }) => <a href={to} {...props} onClick={(event) => { onClick?.(event); if (!event.defaultPrevented) mockLocationPath = to; }}>{children}</a>,
   Outlet: () => <div>{
     mockLocationPath === "/settings/customer-portal" ? "Customer Portal route content"
       : mockLocationPath === "/settings/users" ? "Users route content"
@@ -79,6 +84,7 @@ function navigateByLabel(label: string, expectedContent: string) {
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   window.localStorage.clear();
+  mockGuardedNavigate = null;
 });
 
 afterEach(() => {
@@ -124,4 +130,23 @@ test("the desktop collapse control leaves the normal secondary navigation availa
   expect(container.querySelector('[data-testid="settings-secondary-nav"] input[aria-label="Search settings"]')).toBeTruthy();
   expect(container.querySelector('[data-testid="settings-secondary-nav"]')?.className).toContain("lg:p-2");
   expect(container.querySelector('[data-testid="settings-content-grid"]')?.className).toContain("grid-cols-1");
+});
+
+test("sidebar and search destinations pass through the existing navigation guard", () => {
+  const destinations: string[] = [];
+  mockGuardedNavigate = (destination) => { destinations.push(destination); };
+  renderSettings();
+  const sidebarLink = Array.from(container.querySelectorAll("a")).find((candidate) => candidate.textContent === "Users & Roles")!;
+  act(() => sidebarLink.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true })));
+  expect(destinations).toEqual(["/settings/users"]);
+  expect(mockLocationPath).toBe("/settings/company");
+
+  const searchInput = container.querySelector<HTMLInputElement>('input[aria-label="Search settings"]')!;
+  const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+  act(() => { setValue.call(searchInput, "users"); searchInput.dispatchEvent(new Event("input", { bubbles: true })); });
+  const searchResult = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="option"]')).find(button => button.textContent?.includes("Users & Roles"))!;
+  expect(searchResult).toBeTruthy();
+  act(() => searchResult.dispatchEvent(new MouseEvent("click", { bubbles: true })));
+  expect(destinations).toEqual(["/settings/users", "/settings/users"]);
+  expect(mockLocationPath).toBe("/settings/company");
 });

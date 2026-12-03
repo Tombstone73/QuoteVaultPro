@@ -108,6 +108,22 @@ export const NavigationGuardProvider: React.FC<{ children: React.ReactNode }> = 
 
   const guardedNavigate = useCallback(
     (to: NavigationGuardTarget, options?: NavigateOptions, workspaceId?: string, navigation?: WorkspaceNavigation) => {
+      const proceed = () => {
+        if (navigation) { void navigation(to, options); return; }
+        if (typeof to === "number") navigate(to);
+        else {
+          navigate(to, options);
+          notifyBrowserRouterOfCurrentUrlSoon();
+          recoverBrowserRouterMismatchSoon({
+            targetPath: String(to),
+            getReactRouterPath: () => `${locationRef.current.pathname}${locationRef.current.search}${locationRef.current.hash}`,
+          });
+        }
+      };
+      if (registryRef.current.getBlockingEntries(workspaceId).some(entry => entry.save)) {
+        void Promise.resolve(requestExit(workspaceId, to)).then(allowed => { if (allowed) proceed(); });
+        return;
+      }
       const origin = typeof window === "undefined" ? undefined : window.location.origin;
       const decision = registryRef.current.decideNavigation(to, (message) => window.confirm(message), origin, workspaceId);
 
@@ -145,20 +161,9 @@ export const NavigationGuardProvider: React.FC<{ children: React.ReactNode }> = 
         });
       }
 
-      if (navigation) { void navigation(to, options); return; }
-      if (typeof to === "number") {
-        navigate(to);
-      } else {
-        navigate(to, options);
-        notifyBrowserRouterOfCurrentUrlSoon();
-        recoverBrowserRouterMismatchSoon({
-          targetPath: decision.targetPath,
-          getReactRouterPath: () =>
-            `${locationRef.current.pathname}${locationRef.current.search}${locationRef.current.hash}`,
-        });
-      }
+      proceed();
     },
-    [location.pathname, navigate],
+    [location.pathname, navigate, requestExit],
   );
 
   const contextValue = useMemo(
@@ -180,7 +185,7 @@ export const NavigationGuardProvider: React.FC<{ children: React.ReactNode }> = 
       <Dialog open={Boolean(exit)} onOpenChange={open=>{if (!open && !exit?.busy) finishExit(false);}}><DialogContent>
         <DialogHeader><DialogTitle>Unsaved changes</DialogTitle><DialogDescription>Save your changes before leaving, or deliberately discard them.</DialogDescription></DialogHeader>
         {exit?.error && <p role="alert" className="text-sm text-destructive">{exit.error}</p>}
-        <div className="flex flex-wrap justify-end gap-2"><Button variant="outline" disabled={exit?.busy} onClick={()=>finishExit(false)}>Stay</Button><Button variant="destructive" disabled={exit?.busy} onClick={()=>finishExit(true)}>Discard Changes</Button><Button disabled={exit?.busy} onClick={()=>void saveAndContinue()}>{exit?.busy ? 'Saving…' : 'Save and Continue'}</Button></div>
+        <div className="flex flex-wrap justify-end gap-2"><Button variant="outline" disabled={exit?.busy} onClick={()=>finishExit(false)}>Stay</Button><Button variant="destructive" disabled={exit?.busy} onClick={()=>finishExit(true)}>Discard Changes</Button><Button disabled={exit?.busy} onClick={()=>void saveAndContinue()}>{exit?.busy ? 'Saving…' : 'Save and Leave'}</Button></div>
       </DialogContent></Dialog>
     </NavigationGuardContext.Provider>
   );
