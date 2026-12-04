@@ -3,7 +3,7 @@ import { purchasingCommandNames } from "@shared/purchasingAssistantCommands";
 import { reviewedPurchaseMaterialSchema } from "@shared/vendorDocumentReview";
 import type { PurchasingFieldDecision, PurchasingMaterialSelection, PurchasingUnitDecision, VendorPurchasingInteraction } from "@shared/assistantContracts";
 import { purchaseChargeAmount } from '@shared/purchaseOrderWorkflow';
-import { pendingPurchasingAnswer, supportsProvisionalTax } from './vendorPurchasingPreparation';
+import { pendingPurchasingAnswer, readablePdfDiscrepancy, supportsProvisionalTax } from './vendorPurchasingPreparation';
 import type { AssistantOperatorTrustedContext } from "./operatorRuntime";
 import type { AssistantOperatorSemanticTool } from "./operatorToolExecutor";
 import { readInputJsonSchema } from "./readToolDescriptor";
@@ -19,7 +19,7 @@ export type PurchasingState = {version:number;source:Evidence;effective:Evidence
   semanticUnitEvidence?:Awaited<ReturnType<typeof resolvePurchasingReview>>['semanticUnitEvidence'];
   blockers:string[];matches:string[];kind:string;fingerprint:string;visualVerification:string|null;
    currency?:Awaited<ReturnType<typeof resolvePurchasingReview>>['currency'];nonUsd?:true;fieldPrompt?:{field:PurchasingFieldDecision['field'];factsFingerprint:string;materialIds:string[];catalogFingerprint?:string};
-     candidateNumbers?:string[];choiceVendorId?:string;materialChoices?:PurchasingMaterialSelection['lines'];unitPrompt?:{lineIndex:number;materialId:string;vendorId:string;factsFingerprint:string;stage:PurchasingUnitDecision['stage']};sourceChecks?:{version?:1;complete?:boolean;reason?:string|null;needsAttestation?:boolean;verbatim:boolean;discount:boolean;printedCurrency?:string|null;provisionalTaxEligible?:boolean}};
+     candidateNumbers?:string[];choiceVendorId?:string;materialChoices?:PurchasingMaterialSelection['lines'];unitPrompt?:{lineIndex:number;materialId:string;vendorId:string;factsFingerprint:string;stage:PurchasingUnitDecision['stage']};sourceChecks?:{version?:1|2;complete?:boolean;rasterPages?:number[];reason?:string|null;needsAttestation?:boolean;verbatim:boolean;discount:boolean;printedCurrency?:string|null;provisionalTaxEligible?:boolean}};
 
 const store = () => import("./vendorPurchasingStore");
 async function originalBytes(scope: Scope,id: string) {
@@ -27,14 +27,18 @@ async function originalBytes(scope: Scope,id: string) {
   const file = await readAssistantOriginal(scope,id);
   return {file,original:{attachmentId:id,fileRecordId:file.fileRecordId,fileName:file.fileName,mimeType:file.mimeType,sha256:createHash("sha256").update(file.buffer).digest("hex")}};
 }
-async function readOriginal(scope: Scope,id: string):Promise<{original:Original;text:string;complete:boolean}> {
+export function purchasingTextCoverage(extracted: import('../assistantAttachmentExtraction').AssistantExtractedFile) {
+  const limitations=extracted.coverageLimitations;
+  const rasterPages=limitations?.flatMap(l=>l.code==='pdf_raster_content'?[l.pageNumber]:[]) ?? [];
+  const assessed = extracted.mimeType==='application/pdf' ? !!limitations : extracted.mimeType==='application/vnd.openxmlformats-officedocument.wordprocessingml.document' ? limitations?.length===0 : true;
+  return {complete:!!assessed && !extracted.scannedPageNumbers.length && !extracted.mimeType.startsWith('image/') && extracted.tables.every(t=>t.rows.length<=20),rasterPages,pdfRasterPages:extracted.pdfRasterPages};
+}
+async function readOriginal(scope: Scope,id: string):Promise<{original:Original;text:string;complete:boolean;rasterPages?:number[];pdfRasterPages?:import('../pdfDocumentText').PdfRasterPage[]}> {
   const {file,original} = await originalBytes(scope,id);
   const {extractAssistantAttachment} = await import("../assistantAttachmentExtraction");
   const extracted = await extractAssistantAttachment(file.buffer,file.fileName);
   if (file.mimeType !== extracted.mimeType) throw new Error("Attachment changed type.");
-  return {original,
-    text:extracted.text, complete:!extracted.scannedPageNumbers.length && !extracted.mimeType.startsWith("image/") &&
-      (!['application/pdf','application/vnd.openxmlformats-officedocument.wordprocessingml.document'].includes(extracted.mimeType) || extracted.coverageLimitations?.length===0) && extracted.tables.every(t=>t.rows.length <= 20)};
+  return {original,text:extracted.text,...purchasingTextCoverage(extracted)};
 }
 const digest = (input: unknown) => createHash("sha256").update(JSON.stringify(input, (_key,v) => v && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.keys(v).sort().map(k=>[k,v[k]])) : v)).digest("hex");
 const financialFields = (e:Evidence) => [e.documentTitle,e.subtotal,e.tax,e.freight,e.total,e.otherCharges,e.otherSourceValues,e.lines.map(l=>[l.quantity,l.unitCost,l.lineTotal])];
@@ -61,7 +65,7 @@ export async function loadVendorPurchasingProposal(scope: Scope,proposalId:strin
   }
   const {fingerprint,...snapshot}=state;
   if (fingerprint!==digest({scope,...snapshot})) throw new Error("Stored purchasing review no longer matches its fingerprint.");
-  if (state.sourceChecks?.version!==1) throw new Error('Refresh the review to check the original before GO.');
+  if (state.sourceChecks?.version!==2) throw new Error('Refresh the review to check the original before GO.');
     const original = state.semanticUnitEvidence?.length || Object.keys(state.selections.unitEvidence ?? {}).length ? await (deps.readOriginal ?? readOriginal)(scope,state.original.attachmentId) : null;
     if (original && ((state.semanticUnitEvidence?.length && !original.complete) || digest(original.original)!==digest(state.original))) throw new Error('Original unit evidence changed. Review again.');
     if (!vendorPurchasingEvidenceSchema.safeParse(state.source).success || !vendorPurchasingEvidenceSchema.safeParse(state.effective).success) throw new Error('Unsupported saved source evidence. Start a new review.');
@@ -119,7 +123,7 @@ export async function runPurchasingReview(options:{attachmentIds:readonly string
          if (answeringTax && !context.permissions.includes('assistant.purchasing.create_draft_from_vendor_document')) return {status:'permission_denied'};
         const id = req.mode === "extract" ? req.attachmentId : prior!.state.original.attachmentId;
         if (req.mode !== "extract" && options.attachmentIds.length && !options.attachmentIds.includes(id)) return reject("A different original is selected. Extract it as a new review.");
-           const cached = prior?.state.original.attachmentId === id && prior.state.sourceChecks?.version===1 ? prior.state.sourceChecks : undefined;
+            const cached = prior?.state.original.attachmentId === id && prior.state.sourceChecks?.version===2 ? prior.state.sourceChecks : undefined;
             const interpreting = req.mode==='propose' || interaction || answeringTax || !!prior?.state.modelProposals?.length || !!prior?.state.unitPrompt || !!Object.keys(prior?.state.selections.unitEvidence ?? {}).length;
          const extracted = cached && !interpreting ? null : await (deps.readOriginal ?? readOriginal)(scope,id);
         const file = extracted ?? await (deps.readIdentity ?? deps.readOriginal ?? originalBytes)(scope,id);
@@ -232,14 +236,21 @@ export async function runPurchasingReview(options:{attachmentIds:readonly string
           if (noun?.[1]) selections.separateFrom = [...prior.state.candidateNumbers];
         }
          if (effective.documentDate === null && !selections.defaultIssueDate && selections.target !== "existing") selections.defaultIssueDate = nativeDraftIssueDateDefault();
-         const provisionalTaxEligible = cached ? cached.provisionalTaxEligible === true : !!extracted?.complete && supportsProvisionalTax(source,extracted.text);
+          const unchecked = extracted?.rasterPages?.filter(page => {
+            const regions = extracted.pdfRasterPages?.find(p=>p.pageNumber===page)?.regions;
+            return !regions?.length || regions.some(r=>r.kind!=='item_adjacent_candidate' || !source.lines.some(l=>l.vendorSku && r.candidateText.some(t=>t.trim()===l.vendorSku!.trim())));
+          });
+          const conflict = extracted && !extracted.complete && extracted.original.mimeType === 'application/pdf' ? readablePdfDiscrepancy(source,extracted.text) : null;
+          const textReason = extracted ? conflict || purchasingAttestationReason(source,extracted.text,extracted.complete) : null;
+          const visualGap = !textReason && extracted && (unchecked?.length ? `Check the image region on PDF page ${unchecked.join(', ')} for amounts or terms not present in the selectable text.` : purchasingAttestationReason(source,extracted.text,extracted.complete,extracted.rasterPages));
+          const reason = extracted ? textReason || visualGap || null : cached!.reason;
+          const provisionalTaxEligible = !reason && (extracted ? extracted.complete && supportsProvisionalTax(source,extracted.text) : cached!.provisionalTaxEligible === true);
          const facts = await resolvePurchasingReview(scope.organizationId,effective,selections,catalog,id,printedCurrency,nonUsd,extracted?.complete ? extracted.text : undefined,modelProposals,provisionalTaxEligible && unchangedCharges(source,effective));
         if (facts.targetPending) selections.targetPending = true;
         if (facts.target?.kind === "draft" && !context.permissions.includes("assistant.purchasing.create_draft_from_vendor_document")) return {status:"permission_denied"};
         const visualDigest = digest({original:file.original,source,effective});
-         const reason = extracted ? purchasingAttestationReason(source,extracted.text,extracted.complete) : cached!.reason;
-         const sourceChecks = extracted ? {version:1 as const,complete:extracted.complete,printedCurrency,provisionalTaxEligible,reason,needsAttestation:!!reason,verbatim:verifyPurchasingEvidence(source,extracted.text),discount:/\b(?:discount|coupon|rebate|store credit)\b/i.test(extracted.text)} : cached!;
-         const discrepancy = sourceChecks.complete && sourceChecks.reason ? `${sourceChecks.reason} Review the source discrepancy before GO.` : null;
+          const sourceChecks = extracted ? {version:2 as const,complete:extracted.complete && !visualGap,conflict:!!conflict,rasterPages:extracted.rasterPages ?? [],printedCurrency,provisionalTaxEligible,reason,needsAttestation:!!reason,verbatim:verifyPurchasingEvidence(source,extracted.text),discount:/\b(?:discount|coupon|rebate|store credit)\b/i.test(extracted.text)} : cached!;
+          const discrepancy = (sourceChecks.complete || ('conflict' in sourceChecks && sourceChecks.conflict)) && sourceChecks.reason ? `${sourceChecks.reason} Review the source discrepancy before GO.` : null;
          const visualReason = !discrepancy && (sourceChecks.reason ?? (!effective.subtotal && !effective.total ? 'Neither a subtotal nor a total is available.' : null));
          const visualNeeded = !!visualReason;
          const verificationQuestion = visualReason ? `${visualReason} After comparing the transcription with the original, does it match? Tell me what to correct if it doesn't. This check does not approve a PO.` : '';
@@ -267,6 +278,7 @@ export async function runPurchasingReview(options:{attachmentIds:readonly string
         const parameters = [{label:"Original",value:file.original.fileName},{label:"Printed document title / classification",value:`${fmt(source.documentTitle)} / ${facts.kind}`},{label:"Vendor",value:fmt(effective.vendorName)},{label:"Matched vendor",value:fmt(facts.vendor?.name ?? null)},{label:"Vendor reference / PO number",value:`${fmt(effective.invoiceRef)} / ${fmt(effective.poNumber)}`},{label:"Date / currency",value:`${fmt(effective.documentDate)} / ${fmt(effective.currency)}`},
             ...effective.lines.map((l,i)=>({label:`Line ${i+1}`,value:`${fmt(l.vendorSku)} | ${fmt(l.description)} | ${fmt(l.quantity)} ${fmt(l.unit)} @ ${fmt(l.unitCost)}; extended ${fmt(l.lineTotal)}. ${facts.matches.filter(v=>v.startsWith(`Line ${i+1}:`)).join('\n') || "No match"}\nSource excerpt: ${l.excerpt}`})),
           {label:"Totals",value:`Subtotal ${fmt(effective.subtotal)}; tax ${fmt(effective.tax)}; freight ${fmt(effective.freight)}; other ${effective.otherCharges.map(c=>`${c.description}: ${fmt(c.amount)}`).join(", ") || "none listed"}; total ${fmt(effective.total)}`}];
+           if(sourceChecks.rasterPages?.length) parameters.push({label:'PDF evidence',value:`Selectable text checked; image contents on pages ${sourceChecks.rasterPages.join(', ')} were not visually verified.`});
            parameters.push({label:'Printed currency',value:fmt(printedCurrency)},{label:'Applied currency',value:facts.currency?.basis ?? 'Not applied (existing PO)'},{label:'Currency provenance',value:currencyLabel},...(effective.otherSourceValues ?? []).map(c=>({label:`Additional source value: ${c.description}`,value:fmt(c.amount)})));
           if (!effective.documentDate && selections.defaultIssueDate && (selections.target === "draft" || (!effective.poNumber && selections.target !== "existing"))) parameters.push({label:"Draft PO issue date",value:`${selections.defaultIssueDate} (native PO default; not a date printed on the document)`});
          const materialHandoff = !duplicate && facts.missingMaterialLines.length && context.permissions.includes("assistant.materials.create")

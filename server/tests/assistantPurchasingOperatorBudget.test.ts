@@ -1,5 +1,6 @@
 import { afterEach, expect, jest, test } from '@jest/globals';
 import { PDFDocument } from 'pdf-lib';
+import sharp from 'sharp';
 import { createHash } from 'node:crypto';
 import { assistantContextEnvelopeSchema, purchasingFieldDecisionSchema, purchasingUnitDecisionSchema } from '@shared/assistantContracts';
 import type { AssistantOperatorTrustedContext } from '../services/assistant/operatorRuntime';
@@ -7,7 +8,7 @@ import { extractAssistantAttachment } from '../services/assistantAttachmentExtra
 import { OpenAiCompatibleBugReviewProvider } from '../services/ai/providers/configuredProvider';
 import { createApplicationOperationTools } from '../services/assistant/applicationOperationTools';
 import { createAssistantAttachmentAnalysisTools } from '../services/assistant/attachmentAnalysisTools';
-import { createVendorPurchasingBinding, runPurchasingReview, type PurchasingState } from '../services/assistant/vendorPurchasingBinding';
+import { createVendorPurchasingBinding, purchasingTextCoverage, runPurchasingReview, type PurchasingState } from '../services/assistant/vendorPurchasingBinding';
 import { resolvePurchasingReview, type Catalog } from '../services/assistant/vendorPurchasingPreparation';
 import type { AssistantOperatorSemanticTool } from '../services/assistant/operatorToolExecutor';
 
@@ -70,9 +71,15 @@ async function turn(goal: string, steps: Step[], tools: AssistantOperatorSemanti
 }
 
 const reported = 'I just purchased this stuff. I need a PO written for it to track it.';
+// Rasterize locally before embedding: neither SVG markup nor the printed strings
+// in these images enter the PDF text layer.
+function raster(width:number,height:number,content:string) {
+  return sharp(Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}"><rect width="100%" height="100%" fill="white"/>${content}</svg>`)).png().toBuffer();
+}
 test.each([
   ['GRIMCO', reported, 'BL-PP541507030', 'IM2201-54', '', 'fresh'],
   ['Cascade Supply', 'Please turn this confirmation into a draft purchase order.', 'CS-PAPER-7', 'CS-BLUE-4', '', 'fresh'],
+  ...['raster-only total', 'omitted raster closing amount', 'image-only financial footer', 'scanned second page', 'omitted printed tax'].map(layout => ['GRIMCO', reported, 'BL-PP541507030', 'IM2201-54', '', layout]),
   ['GRIMCO', reported, 'BL-PP541507030', 'IM2201-54', '', 'footer metadata'],
   ['GRIMCO', reported, 'BL-PP541507030', 'IM2201-54', '', 'footer metadata plus omitted charge'],
   ['GRIMCO', reported, 'BL-PP541507030', 'IM2201-54', '0', 'footer metadata and unit Yes'],
@@ -90,33 +97,68 @@ test.each([
   const evidence = { documentTitle: 'Order Confirmation', vendorName, invoiceRef: reference, documentDate: '2026-12-01', poNumber: null, currency: null,
     subtotal: '967.94', tax: printedTax?'1.25':null, freight: '0.00', total: printedTax?'969.19':null, otherCharges: [], otherSourceValues:reply ? [] : [{description:'Total before tax',amount:'967.94'}],
     lines:lines.map(({printed, ...line}) => line) };
+  const scanned = order === 'scanned second page', rasterTotal = order === 'raster-only total';
+  const missingClose = order === 'omitted raster closing amount';
+  const hiddenFooter = order === 'image-only financial footer';
+  if (missingClose) evidence.otherSourceValues=[];
+  if (rasterTotal) Object.assign(evidence, { tax:'1.25', total:'969.19' });
   // Generated searchable PDF, not a supplier original. Each product occupies
   // several visual rows. Ordinary PDFs are flattened per page by production extraction.
   const pdf = await PDFDocument.create();
   pdf.setCreationDate(new Date('2026-12-01T00:00:00Z'));
   pdf.setModificationDate(new Date('2026-12-01T00:00:00Z'));
-  lines.forEach((line, index) => {
+  const photo=await pdf.embedPng(await raster(96,64,`<defs><linearGradient id="roll" x2="0" y2="1"><stop stop-color="#586d81"/><stop offset="35%" stop-color="#eef5fa"/><stop offset="100%" stop-color="#526475"/></linearGradient></defs>
+    <rect x="18" y="10" width="60" height="44" fill="url(#roll)"/><ellipse cx="78" cy="32" rx="11" ry="22" fill="#e0d2b9"/><ellipse cx="78" cy="32" rx="5" ry="11" fill="#806749"/>`));
+  for (let index=0;index<lines.length;index++) {
+    const line=lines[index]!;
     const page = pdf.addPage([612,792]);
+    if (!reply) page.drawImage(photo,{x:485,y:540,width:72,height:48});
     const rows = [`${vendorName} | Order Confirmation`, `Confirmation ${reference}    Date: 2026-12-01`,
       ...(index === 0 ? ['Bill to: Example Studio, 172 Sample Lane, Reno NV 89502', 'Ship to: Receiving, 63 Fixture Road, Sparks NV 89431',
         'Shipping method: Ground delivery to receiving dock', 'Payment method: VISA **** 4821'] : ['Ship to: Example Studio receiving dock']),
       'Product code / description                 Quantity / price / amount', ...line.printed,
-      ...(index === 0 ? ['Continued on next page'] : ['Merchandise subtotal $967.94', 'Shipping $0.00', ...(reply ? [] : ['Total before tax $967.94'])]),
+      ...(index === 0 ? ['Continued on next page'] : ['Merchandise subtotal $967.94', 'Shipping $0.00', ...(reply || missingClose ? [] : ['Total before tax $967.94'])]),
       ...(index===1 && printedTax ? ['Sales tax $1.25','Total $969.19'] : []),
+      ...(index===1 && (rasterTotal || order==='omitted printed tax') ? ['Sales tax $1.25'] : []),
       ...(order.startsWith('footer metadata') ? index===0 ? ['Account number: **** 8174', 'Card ending in 4821', 'Phone: 800.555.0146'] :
         ['Shipping notice: Ground delivery', 'Tracking number: 785120438691', 'Ship to: Receiving, 63 Fixture Road, Sparks NV 89431',
           ...(order.endsWith('omitted charge') ? ['Handling fee: $12.80'] : [])] : []), `Page ${index+1} of 2`];
-    rows.forEach((row,i) => page.drawText(row,{x:42,y:744-i*31,size:11}));
-  });
+    if (index===1 && scanned) {
+      const scan=await raster(612,792,rows.map((row,i)=>`<text x="42" y="${48+i*31}" font-size="14">${row}</text>`).join(''));
+      page.drawImage(await pdf.embedPng(scan),{x:0,y:0,width:612,height:792});
+    } else {
+      rows.forEach((row,i) => page.drawText(row,{x:42,y:744-i*31,size:11}));
+      if (index===1 && (rasterTotal || missingClose)) {
+        const strip=await raster(240,32,'<text x="4" y="24" font-size="20">Total $969.19</text>');
+        page.drawImage(await pdf.embedPng(strip),{x:42,y:100,width:180,height:24});
+      }
+      if (index===1 && hiddenFooter) {
+        const strip=await raster(240,64,'<text x="4" y="24" font-size="20">Sales tax $1.25</text><text x="4" y="52" font-size="20">Grand total $969.19</text>');
+        page.drawImage(await pdf.embedPng(strip),{x:42,y:100,width:180,height:48});
+      }
+    }
+  }
   const fileName = 'confirmation.pdf', buffer = Buffer.from(await pdf.save());
   const extracted = await extractAssistantAttachment(buffer, fileName);
-  expect(extracted).toMatchObject({mimeType:'application/pdf',pageCount:2,scannedPageNumbers:[]});
+  expect(extracted).toMatchObject({mimeType:'application/pdf',pageCount:2,scannedPageNumbers:scanned ? [2] : []});
+  const coverage=purchasingTextCoverage(extracted);
+  const imagePages=reply ? [] : [1,2];
+  expect(extracted.coverageLimitations).toEqual(imagePages.map(pageNumber=>({code:'pdf_raster_content',pageNumber})));
+  expect(coverage.rasterPages).toEqual(imagePages);
+  if (scanned) expect(coverage.complete).toBe(false);
   const text = extracted.text;
-  expect(text).toMatch(/\[PDF page 1\][\s\S]*4821[\s\S]*\[PDF page 2\][\s\S]*Merchandise subtotal \$967.94/);
-  expect(text.includes('Total before tax $967.94')).toBe(!reply);
+  expect(text).toMatch(/\[PDF page 1\][\s\S]*4821/);
+  expect(text.includes('Merchandise subtotal $967.94')).toBe(!scanned);
+  expect(text.includes('Total before tax $967.94')).toBe(!reply && !scanned && !missingClose);
+  if (rasterTotal || missingClose) expect(text).not.toContain('969.19');
+  if (order==='omitted printed tax') expect(text).toContain('Sales tax $1.25');
+  if (hiddenFooter) {
+    expect(text).toContain('Merchandise subtotal $967.94 Shipping $0.00 Total before tax $967.94');
+    expect(text).not.toMatch(/sales tax|grand total|1\.25|969\.19/i);
+  }
   if (order.startsWith('footer metadata')) expect(text).toMatch(/476\.00.*Account number: \*\*\*\* 8174.*Card ending in 4821[\s\S]*491\.94.*Shipping notice: Ground delivery.*Tracking number: 785120438691.*89431/);
   expect(text).not.toMatch(/\bTax\s*[:$]?\s*0\.00/i);
-  for (const line of lines) expect(text).toContain(line.excerpt);
+  lines.forEach((line,index)=>expect(text.includes(line.excerpt)).toBe(index===0 || !scanned));
   original.mockResolvedValue({ fileRecordId: 'fixture-original', fileName, mimeType: 'application/pdf', buffer });
   const readFile = jest.fn(async () => ({ extracted, attachment: { id: attachmentId, fileName, mimeType: 'application/pdf' as const, sizeBytes: buffer.length } }));
   const saved: PurchasingState[] = [];
@@ -126,6 +168,11 @@ test.each([
           sku: `INTERNAL-${l.vendorSku}`, vendorSku: l.vendorSku, skuMatch: 'vendor', preferredVendorId: vendor, ...(vendorName === 'GRIMCO' ? {type:'roll',materialForm:'roll',width:'54',rollLengthFt:'150',purchaseUnit:sku === film ? 'each' : 'roll',inventoryUnit:'square_foot',conversion:'675'} : {type:'sheet',materialForm:'sheet',purchaseUnit:'case',inventoryUnit:'sheet',conversion:'12'}) })) : [] };
   const deps:NonNullable<Parameters<typeof createVendorPurchasingBinding>[1]>={ catalog, readState: async reader => {expect(reader).toEqual(scoped);return saved.length ? {id:'fixture-review',state:saved[saved.length-1]!} : null;},
     saveState: async (writer, version, state) => { expect(writer).toEqual(scoped);expect(version).toBe(saved.length);saved.push(state); return 'fixture-review'; }, identity: async () => ({ status: 'new' }) };
+  // Exercise the injected-reader path for the regression; controls retain the production original reader.
+  if (hiddenFooter) deps.readOriginal=async (reader,id)=>{
+    expect(reader).toEqual(scoped); expect(id).toBe(attachmentId);
+    return {original:{attachmentId:id,fileRecordId:'fixture-original',fileName,mimeType:extracted.mimeType,sha256:createHash('sha256').update(buffer).digest('hex')},text,...purchasingTextCoverage(extracted)};
+  };
   const options={ attachmentIds: [attachmentId] };
   const binding = createVendorPurchasingBinding(options, deps);
   const args = { mode: 'extract', target: 'draft', attachmentId, evidence };
@@ -141,18 +188,37 @@ test.each([
         sourceAttachmentId:attachmentId,references:l.printed.map(quote=>({quote}))}];
      })}})};
   const clickFirst=order==='footer metadata and unit Yes';
+  const stopAtExtract=scanned || rasterTotal || missingClose || hiddenFooter || order==='legacy tax first';
   if (clickFirst) steps.push({tool:'application.prepare_change',args:{operation,arguments:{mode:'inspect'}}});
-  else if (order !== 'legacy tax first') steps.push(propose);
+  else if (!stopAtExtract) steps.push(propose);
   const tools=[...createApplicationOperationTools([binding]), ...createAssistantAttachmentAnalysisTools({ readFile })];
   const { result, bytes } = await turn(goal, steps, tools, 'Review the purchasing details. Nothing has been applied.');
   expect(readFile).toHaveBeenCalledTimes(1);
-  expect(original).toHaveBeenCalledWith({ ...scope, conversationId:'fixture-chat' },attachmentId);
-  if (!clickFirst) expect(saved).toHaveLength(order === 'legacy tax first' ? 1 : 2);
+  if (!hiddenFooter) expect(original).toHaveBeenCalledWith({ ...scope, conversationId:'fixture-chat' },attachmentId);
+  if (!clickFirst) expect(saved).toHaveLength(stopAtExtract ? 1 : 2);
   const state=saved[saved.length-1]!;
   expect(state.source).toMatchObject(evidence);
   expect(result.observations[0]!.result?.data).toMatchObject({ name: operation, inputSchema: expect.any(Object), nextTool: 'application.prepare_change' });
   expect(result.observations[1]!.result?.data).toMatchObject({ text, pageCount:2, visualInspectionPerformed:false, coverage:'partial', omittedAfter:0 });
   expect(saved[0]!.review).toBeNull();
+  expect(state.sourceChecks?.rasterPages).toEqual(imagePages);
+  if (scanned || rasterTotal || missingClose || hiddenFooter || order==='omitted printed tax') {
+    expect(state.review).toBeNull();
+    expect(state.sourceChecks?.provisionalTaxEligible).not.toBe(true);
+    const blocker = scanned ? /complete original/i : hiddenFooter || missingClose ? /pages? 2\b/i : rasterTotal ? /verbatim fields were not found|pages? 2\b/i : /tax/i;
+    expect(state.blockers.join(' ')).toMatch(blocker);
+    if (hiddenFooter) {
+      expect(state.visualVerification).toBeNull();
+      expect(state.sourceChecks?.complete).toBe(false);
+      expect(state.blockers.join(' ')).toMatch(/inspect|visual|original/i);
+      expect(state.blockers.join(' ')).not.toMatch(/pages? 1\b/i);
+    }
+    if (rasterTotal) expect(state.sourceChecks?.verbatim).toBe(false);
+    expect(result.observations.at(-1)!.result?.data).toMatchObject({requiresGo:false});
+    expect(result.observations.flatMap(o=>o.presentation?.cards ?? []).some(c=>c.kind==='action_proposal')).toBe(false);
+    return;
+  }
+  for (const revision of saved) expect(revision.blockers.join(' ')).not.toMatch(/after comparing the transcription|does (?:this transcription|it) match/i);
   if (order.endsWith('omitted charge')) {
     expect(state.review).toBeNull();
     expect(state.blockers.join(' ')).toMatch(/amount|charge|fee/i);

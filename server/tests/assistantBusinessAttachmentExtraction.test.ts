@@ -1,7 +1,7 @@
 import { describe, expect, test } from "@jest/globals";
 import { PassThrough } from "node:stream";
 import archiver from "archiver";
-import { PDFDocument, StandardFonts } from "pdf-lib";
+import { degrees, PDFDocument, StandardFonts } from "pdf-lib";
 import sharp from "sharp";
 import { assistantFileModelContext, extractAssistantAttachment } from "../services/assistantAttachmentExtraction";
 import { renderAssistantPdfPages } from "../services/assistantPdfVision";
@@ -78,6 +78,30 @@ describe("assistant business attachment extraction", () => {
     const file = await extractAssistantAttachment(Buffer.from(await pdf.save()), "mixed.pdf");
     expect(file.scannedPageNumbers).toEqual([]);
     expect(file.coverageLimitations).toEqual([{ code: "pdf_raster_content", pageNumber: 2 }]);
+  });
+
+  test("keeps each thumbnail candidate separate from footer paints and unsupported transforms", async () => {
+    const pdf = await PDFDocument.create();
+    const image = await pdf.embedPng(await sharp({ create: {width:96,height:64,channels:3,background:'blue'} }).png().toBuffer());
+    const headers = [558,651,651];
+    for (let index=0; index<headers.length; index++) {
+      const headerY = headers[index];
+      const page = pdf.addPage([612,792]);
+      page.drawImage(image,{x:485,y:540,width:72,height:48,rotate:degrees(index===2?15:0)});
+      ['Product code / description                 Quantity / price / amount',`TEST-${index}`, 'Coated sheet stock', '2 cartons @ 10.00 = 20.00','Merchandise subtotal $20.00'].forEach((row,i)=>page.drawText(row,{x:42,y:headerY-i*31,size:11}));
+      if (index===1) page.drawImage(image,{x:42,y:100,width:72,height:48});
+    }
+    // A form XObject can paint nested images with its own coordinate space.
+    pdf.addPage([612,792]).drawPage(await pdf.embedPage(pdf.getPage(0)));
+    const file=await extractAssistantAttachment(Buffer.from(await pdf.save()),'illustrated.pdf');
+    const candidate=(code:string)=>({kind:'item_adjacent_candidate',bounds:[485,540,557,588],candidateText:[code]});
+    expect(file.pdfRasterPages).toEqual([
+      {pageNumber:1,regions:[candidate('TEST-0')]},
+      {pageNumber:2,regions:[candidate('TEST-1'),{kind:'unknown',bounds:[42,100,114,148]}]},
+      {pageNumber:3,regions:[{kind:'unknown'}]},
+      {pageNumber:4,regions:[{kind:'unknown'}]},
+    ]);
+    expect(file.coverageLimitations).toHaveLength(4);
   });
 
   test("reads text PDF pages and marks an image-only PDF for visual reading", async () => {

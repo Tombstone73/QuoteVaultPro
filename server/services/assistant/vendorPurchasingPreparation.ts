@@ -179,7 +179,7 @@ export function printedPoNumber(number:string,text:string) {
     (/^PO-\w/i.test(number) && new RegExp(`\\bfor\\s+${value}(?![\\w-])`,"i").test(text));
 }
 /** Check occurrences in their commercial role, never globally whitelist a number. */
-export function purchasingAttestationReason(e:Evidence,text:string,complete:boolean):string|null {
+export function purchasingAttestationReason(e:Evidence,text:string,complete:boolean,rasterPages:readonly number[]=[]):string|null {
   if (!complete || !text.trim()) return 'The text extraction does not cover the complete original.';
   const structured=text.trimStart().startsWith('{');
   let rest=norm(text);
@@ -250,7 +250,8 @@ export function purchasingAttestationReason(e:Evidence,text:string,complete:bool
     if (checkpoint(c.description)) continue;
     if (!consume(rxLiteral(norm(c.description)),c.amount,false)) return 'An additional charge or source value does not match its printed label and amount.';
   }
-  for (const c of [...e.otherSourceValues ?? [],...e.otherCharges]) if (checkpoint(c.description)==='beforeTax') consume(rxLiteral(norm(c.description)),c.amount);
+  let beforeTax = false;
+  for (const c of [...e.otherSourceValues ?? [],...e.otherCharges]) if (checkpoint(c.description)==='beforeTax') beforeTax = consume(rxLiteral(norm(c.description)),c.amount) || beforeTax;
   const subtotal=consume('(?:merchandise |items )?subtotal|merchandise total',e.subtotal ?? e.otherSourceValues?.find(c=>checkpoint(c.description)==='merchandise')?.amount ?? null);
   const freight=consume('(?:shipping\\s*/\\s*freight|shipping|freight|delivery)(?: total)?',e.freight);
   const tax=consume('(?<!before )(?<!excluding )(?<!without )(?<!pre-)(?:sales tax|tax|vat|gst|hst|pst)',e.tax);
@@ -260,6 +261,12 @@ export function purchasingAttestationReason(e:Evidence,text:string,complete:bool
   if (e.tax && !tax) return 'The transcribed tax is not supported by a printed tax amount.';
   if (e.freight && !freight) return 'The transcribed freight is not supported by a printed shipping or freight amount.';
   if (charge.test(rest)) return 'The original lists an additional charge not accounted for in the transcription.';
+  if (rasterPages.length) {
+    const where=`PDF page${rasterPages.length===1?'':'s'} ${rasterPages.join(', ')}`;
+    const gap=/\b(?:sales tax|tax|vat|gst|hst|pst|shipping|freight|surcharge|handling fee|grand total|amount due|balance due)\s*[:=|]/i.exec(rest);
+    if(gap) return `Check ${gap[0]} in the original (${where} contains images). Its amount is not established by the selectable text.`;
+    if (!subtotal || !(total || beforeTax)) return `The selectable text does not establish the merchandise and closing totals. Inspect ${where} for the missing amounts.`;
+  }
   // Some sources print a header amount without a label. Consume only one such
   // occurrence per field, not every repetition of its value elsewhere.
   for (const v of [e.vendorName,e.invoiceRef,e.poNumber,e.documentDate,!subtotal && e.subtotal,!total && e.total]) if (v) rest=rest.replace(numericField(v),' ');
@@ -267,6 +274,17 @@ export function purchasingAttestationReason(e:Evidence,text:string,complete:bool
     .replace(/\b(?:credit card|card|visa|mastercard)\s*(?:(?:ending(?: in)?|number|no\.?)\s*)?[:#*x -]*(?:\d{4}(?:[ -]\d{4}){3}|\d{4,19})(?!\d)/gi,' ');
   if (item.test(rest)) return 'The original contains an item or quantity outside the transcribed item rows.';
   if (money.test(rest)) return 'The original contains a monetary amount outside the transcribed items and totals.';
+  return null;
+}
+
+// Even an incompletely extracted PDF can positively establish a conflicting payable amount.
+export function readablePdfDiscrepancy(e:Evidence,text:string):string|null {
+  for (const match of Array.from(text.matchAll(/\b(grand total|amount due|balance due|sales tax|tax|freight)\s*[:=|]?\s*(?:usd\s*)?\$?\s*(\d[\d,]*(?:\.\d+)?)(?![\w.,%]|\s*%)/gi))) {
+    if (/\b(?:before|excluding|without|pre)[\s-]+$/i.test(text.slice(0,match.index))) continue;
+    const key = /tax/i.test(match[1]) ? 'tax' : /freight/i.test(match[1]) ? 'freight' : 'total';
+    const actual=purchaseChargeAmount.safeParse(numeric(match[2])), proposed=purchaseChargeAmount.safeParse(numeric(e[key]));
+    if (!actual.success || !proposed.success || actual.data!==proposed.data) return `The readable ${match[1]} amount differs from the transcription.`;
+  }
   return null;
 }
 export function classifyVendorDocument(title: string | null): NonNullable<Selections["kind"]> | "unknown" {

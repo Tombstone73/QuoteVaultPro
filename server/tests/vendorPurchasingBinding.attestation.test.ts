@@ -105,7 +105,7 @@ test('recovery offers native investigation before the unit card; scoped Yes and 
   const recovered=await inspect();
   expect(recovered.pendingQuestion).toBeUndefined();
   expect(recovered.result?.data).toMatchObject({catalogLines:[{lineIndex:0}],version:2});
-  expect(h.state().sourceChecks).toMatchObject({version:1,complete:true,reason:null});
+  expect(h.state().sourceChecks).toMatchObject({version:2,complete:true,reason:null});
   expect((await inspect()).pendingQuestion?.question).toMatch(/Does one supplier item/);
   const click=(input:MaterialInteraction['input'])=>runPurchasingReview({attachmentIds:[attachmentId]},h.deps,{mode:'inspect'},context,{input,choices:async()=>[]});
   const yes={action:'unit' as const,decision:'yes' as const,reviewId:'review',expectedVersion:2,sourceAttachmentId:attachmentId,lineIndex:0,materialId:'m'};

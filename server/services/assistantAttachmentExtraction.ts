@@ -1,4 +1,4 @@
-import { extractMachineReadablePdfText } from "./pdfDocumentText";
+import { extractMachineReadablePdfText, type PdfRasterPage } from "./pdfDocumentText";
 import { createRequire } from "node:module";
 import { extname } from "node:path";
 import Papa from "papaparse";
@@ -41,6 +41,7 @@ export type AssistantExtractedFile = {
   tables: AssistantTable[];
   pageCount: number | null;
   scannedPageNumbers: number[];
+  pdfRasterPages?: PdfRasterPage[];
   // Absent on legacy extractions; [] means these specific limitations were checked.
   coverageLimitations?: Array<{ code: "pdf_raster_content"; pageNumber: number } | { code: "docx_embedded_object" }>;
   warnings: string[];
@@ -246,6 +247,7 @@ async function extractPdf(buffer: Buffer): Promise<AssistantExtractedFile> {
     if (result.truncated) failLimit("The PDF has more than 300,000 extracted characters.");
     return { mimeType: "application/pdf", text: result.text, tables: [], pageCount: result.pageCount, scannedPageNumbers: result.scannedPageNumbers,
       coverageLimitations: result.rasterPageNumbers?.map(pageNumber => ({ code: "pdf_raster_content", pageNumber })),
+      pdfRasterPages: result.pdfRasterPages,
       warnings: [
         ...(result.rasterPageNumbers?.length ? [`Pages ${result.rasterPageNumbers.join(", ")} contain images that are not covered by extracted text.`] : []),
         ...(result.scannedPageNumbers.length ? [`Pages ${result.scannedPageNumbers.join(", ")} need visual reading; extracted text alone does not cover them.`] : []),
