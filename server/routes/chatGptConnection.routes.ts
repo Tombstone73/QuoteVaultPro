@@ -1,13 +1,13 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import type { Express, Request, RequestHandler } from "express";
-import { z } from "zod";
+import { DEVELOPMENT_API_ORIGIN } from "@shared/deploymentOrigins";
+import { CHATGPT_OAUTH_ROOT, isOryChallenge, parseChatGptOAuthContinuation } from "@shared/chatGptOAuthHandoff";
 import { getRequestOrganizationId, getUserOrganizations } from "../tenantContext";
 import { mayReadBugReports } from "../services/bugReports/readSharedBugReport";
 import { getOryDevConfig, type OryDevConfig } from "../services/mcp/oryDevConfig";
 import { oryDevApi, safeOryRedirect, trustedChatGptClient, validChatGptRequest } from "../services/mcp/oryDevOAuth";
 
 const ROOT = "/api/ai/connections/chatgpt";
-const challengeSchema = z.string().regex(/^[A-Za-z0-9_-]{8,256}$/);
 type ConsentSession = { challenge: string; token: string };
 type PhSession = Request["session"] & { chatgptConsent?: ConsentSession; chatgptRevokeCsrf?: string };
 
@@ -22,15 +22,16 @@ function actorId(req: Request): string | null {
   return user?.id && user.accountType !== "PORTAL_CUSTOMER" && !user.mustSetPassword ? user.id : null;
 }
 function allowedActor(req: Request): boolean { return !!actorId(req) && mayReadBugReports(req.orgRole); }
-function safeChallenge(value: unknown): string | null {
-  const parsed = challengeSchema.safeParse(value);
-  return parsed.success ? parsed.data : null;
+function requestHandoff(req: Request) {
+  try {
+    return parseChatGptOAuthContinuation(new URL(req.originalUrl, DEVELOPMENT_API_ORIGIN).href, DEVELOPMENT_API_ORIGIN);
+  } catch { return null; }
 }
 function sameOrigin(req: Request, config: OryDevConfig): boolean {
   return req.get("origin") === config.webOrigin && req.get("content-type")?.startsWith("application/json") === true;
 }
-function loginRedirect(req: Request, config: OryDevConfig): string {
-  return `${config.webOrigin}/login?returnTo=${encodeURIComponent(req.originalUrl)}`;
+function loginRedirect(handoffHref: string, config: OryDevConfig): string {
+  return `${config.webOrigin}/login?returnTo=${encodeURIComponent(handoffHref)}`;
 }
 
 export function registerChatGptConnectionRoutes(app: Express, tenantContext: RequestHandler): void {
@@ -41,7 +42,11 @@ export function registerChatGptConnectionRoutes(app: Express, tenantContext: Req
   const member: RequestHandler = (req, res, next) => {
     if (req.headers["x-organization-id"]) return res.status(400).json({ error: "organization_header_not_allowed" });
     if (!req.isAuthenticated()) {
-      if (req.method === "GET" && req.path.includes("/oauth/")) return res.redirect(303, loginRedirect(req, config));
+      if (req.method === "GET" && (req.path === `${CHATGPT_OAUTH_ROOT}/login` || req.path === `${CHATGPT_OAUTH_ROOT}/consent`)) {
+        const handoff = requestHandoff(req);
+        if (!handoff) return res.status(400).json({ error: "invalid_oauth_challenge" });
+        return res.redirect(303, loginRedirect(handoff.href, config));
+      }
       return res.status(401).json({ error: "authentication_required" });
     }
     next();
@@ -52,7 +57,8 @@ export function registerChatGptConnectionRoutes(app: Express, tenantContext: Req
   };
 
   app.get(`${ROOT}/oauth/login`, member, tenantContext, ownerAdmin, async (req, res) => {
-    const challenge = safeChallenge(req.query.login_challenge);
+    const handoff = requestHandoff(req);
+    const challenge = handoff?.operation === "login" ? handoff.challenge : null;
     if (!challenge) return res.status(400).json({ error: "invalid_login_challenge" });
     try {
       const { data } = await ory.getOAuth2LoginRequest({ loginChallenge: challenge });
@@ -71,7 +77,8 @@ export function registerChatGptConnectionRoutes(app: Express, tenantContext: Req
   });
 
   app.get(`${ROOT}/oauth/consent`, member, tenantContext, ownerAdmin, async (req, res) => {
-    const challenge = safeChallenge(req.query.consent_challenge);
+    const handoff = requestHandoff(req);
+    const challenge = handoff?.operation === "consent" ? handoff.challenge : null;
     if (!challenge) return res.status(400).json({ error: "invalid_consent_challenge" });
     try {
       const { data } = await ory.getOAuth2ConsentRequest({ consentChallenge: challenge });
@@ -95,7 +102,7 @@ export function registerChatGptConnectionRoutes(app: Express, tenantContext: Req
   });
 
   app.post(`${ROOT}/oauth/consent`, member, tenantContext, ownerAdmin, async (req, res) => {
-    const challenge = safeChallenge(req.body?.consentChallenge);
+    const challenge = isOryChallenge(req.body?.consentChallenge) ? req.body.consentChallenge as string : null;
     const pending = session(req).chatgptConsent;
     if (!sameOrigin(req, config) || !challenge || pending?.challenge !== challenge ||
         !matchingToken(req.get("x-chatgpt-consent-csrf"), pending?.token) || typeof req.body?.approve !== "boolean") {

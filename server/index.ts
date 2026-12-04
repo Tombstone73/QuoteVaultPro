@@ -26,6 +26,7 @@ import { runBulkInvoiceEmailQueueWorker } from "./services/invoiceBulkEmailQueue
 import { reconcilePendingStripeObservations } from "./services/stripePaymentReconciliationService";
 import { runMigrations } from "./runMigrations";
 import { getAllowedCorsOrigins, getRuntimeConfigLogLine } from "./lib/appRuntimeConfig";
+import { API_CORS_ALLOWED_HEADERS } from "./lib/apiCorsHeaders";
 import { getStartupSharedDevDatabaseWarning } from "./lib/runtimeEnvironment";
 import {
   INVOICE_LOGO_JSON_BODY_LIMIT_BYTES,
@@ -65,7 +66,7 @@ const corsOptions = {
   },
   credentials: true,
   methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-  allowedHeaders: ["Content-Type", "Authorization", "X-Requested-With", "Idempotency-Key"],
+  allowedHeaders: API_CORS_ALLOWED_HEADERS,
   exposedHeaders: ["Set-Cookie"],
   maxAge: 86400, // 24 hours
 };

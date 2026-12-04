@@ -12,19 +12,7 @@ import { apiFetch } from "@/lib/queryClient";
 import { HERO_LOGO_SRC, SHIELD_LOGO_SRC, SPLASH_STATIC_SRC } from "@/lib/branding";
 import { sanitizePortalReturnTarget } from "@shared/portalReturnTarget";
 import { NotificationArea } from "@/components/layout/NotificationArea";
-
-function employeeOAuthReturnTo(value: string | null): string | null {
-  if (!value || !value.startsWith("/api/ai/connections/chatgpt/oauth/")) return null;
-  try {
-    const url = new URL(value, window.location.origin);
-    if (url.origin !== window.location.origin ||
-        !["/api/ai/connections/chatgpt/oauth/login", "/api/ai/connections/chatgpt/oauth/consent"].includes(url.pathname)) return null;
-    const key = url.pathname.endsWith("/login") ? "login_challenge" : "consent_challenge";
-    const challenge = url.searchParams.get(key);
-    return challenge && /^[A-Za-z0-9_-]{8,256}$/.test(challenge) && url.searchParams.size === 1
-      ? `${url.pathname}?${key}=${encodeURIComponent(challenge)}` : null;
-  } catch { return null; }
-}
+import { employeeOAuthReturnTo } from "@/lib/chatGptOAuthReturn";
 
 export default function Login() {
   const [email, setEmail] = useState("");

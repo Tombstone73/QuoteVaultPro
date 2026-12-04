@@ -1,4 +1,5 @@
 import { getMcpDevConfig } from "../../routes/mcpBugReports.routes";
+import { DEVELOPMENT_API_ORIGIN } from "@shared/deploymentOrigins";
 
 export type OryDevConfig = {
   apiBaseUrl: string;
@@ -20,6 +21,7 @@ export function getOryDevConfig(env: NodeJS.ProcessEnv = process.env): OryDevCon
     const web = new URL(env.APP_PUBLIC_WEB_ORIGIN ?? "");
     if (apiBase.protocol !== "https:" || apiBase.username || apiBase.password || apiBase.search || apiBase.hash || apiBase.pathname !== "/") return null;
     if (apiBase.origin !== new URL(mcp.issuer).origin || !env.ORY_DEV_API_KEY?.trim()) return null;
+    if (new URL(mcp.resource).origin !== DEVELOPMENT_API_ORIGIN) return null;
     if (redirect.origin !== "https://chatgpt.com" ||
         !/^\/connector\/oauth\/[A-Za-z0-9_-]+$/.test(redirect.pathname) ||
         redirect.search || redirect.hash) return null;
