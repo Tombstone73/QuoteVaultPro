@@ -51,7 +51,7 @@ type Store = {
   getProduct(input: { organizationId: string; productId: string }): Promise<ProductRow | null>;
   getLatestDraft(input: { organizationId: string; productId: string }): Promise<TreeRow | null>;
   getTree(input: { organizationId: string; productId: string; treeId: string }): Promise<TreeRow | null>;
-  saveEditorDraft(input: { organizationId: string; productId: string; actorUserId: string; treeJson: Record<string, any> }): Promise<TreeRow>;
+  saveEditorDraft(input: { organizationId: string; productId: string; actorUserId: string; treeJson: Record<string, any>; draftId?: string; createDraft?: boolean }): Promise<TreeRow>;
   saveOptionMutation(input: { organizationId: string; productId: string; actorUserId: string; source: TreeRow; treeJson: Record<string, any> }): Promise<TreeRow | null>;
 };
 
@@ -71,10 +71,18 @@ const store: Store = {
     const [row] = await db.select().from(pbv2TreeVersions).where(and(eq(pbv2TreeVersions.organizationId, organizationId), eq(pbv2TreeVersions.productId, productId), eq(pbv2TreeVersions.id, treeId))).limit(1);
     return row ?? null;
   },
-  async saveEditorDraft({ organizationId, productId, actorUserId, treeJson }) {
+  async saveEditorDraft({ organizationId, productId, actorUserId, treeJson, draftId, createDraft }) {
     const { db } = await import("../../db");
     return db.transaction(async (tx) => {
-      const [existing] = await tx.select().from(pbv2TreeVersions).where(and(eq(pbv2TreeVersions.organizationId, organizationId), eq(pbv2TreeVersions.productId, productId), eq(pbv2TreeVersions.status, "DRAFT"))).orderBy(desc(pbv2TreeVersions.updatedAt)).limit(1);
+      const [existing] = createDraft ? [] : await tx.select().from(pbv2TreeVersions).where(and(
+        eq(pbv2TreeVersions.organizationId, organizationId),
+        eq(pbv2TreeVersions.productId, productId),
+        eq(pbv2TreeVersions.status, "DRAFT"),
+        draftId ? eq(pbv2TreeVersions.id, draftId) : undefined,
+      )).orderBy(desc(pbv2TreeVersions.updatedAt)).limit(1);
+      if (draftId && !existing) {
+        throw new CanonicalPbv2OptionConfigurationError("PBV2_DRAFT_STALE", "The PBV2 draft is no longer available. Reload before saving.");
+      }
       if (existing) {
         const [updated] = await tx.update(pbv2TreeVersions).set({ treeJson, schemaVersion: Number(treeJson.schemaVersion ?? 2), updatedByUserId: actorUserId, updatedAt: new Date() }).where(and(eq(pbv2TreeVersions.organizationId, organizationId), eq(pbv2TreeVersions.id, existing.id), eq(pbv2TreeVersions.status, "DRAFT"))).returning();
         if (!updated) throw new CanonicalPbv2OptionConfigurationError("PBV2_DRAFT_STALE", "The PBV2 DRAFT changed while it was being saved.");
@@ -318,7 +326,7 @@ export class CanonicalPbv2OptionConfigurationOperations {
     if (!active || active.status !== "ACTIVE") throw new CanonicalPbv2OptionConfigurationError("PBV2_LIFECYCLE_RESTRICTED", "The current active PBV2 configuration is unavailable for draft creation.");
     return { product, tree: active };
   }
-  async saveEditorDraft(input: { organizationId: string; actorUserId: string; productId: string; treeJson: unknown }): Promise<{ draft: TreeRow; sanitizerChanges: readonly unknown[] }> {
+  async saveEditorDraft(input: { organizationId: string; actorUserId: string; productId: string; treeJson: unknown; draftId?: string; createDraft?: boolean }): Promise<{ draft: TreeRow; sanitizerChanges: readonly unknown[] }> {
     if (!input.actorUserId) throw new CanonicalPbv2OptionConfigurationError("ACTOR_REQUIRED", "An authenticated actor is required.");
     if (!await this.repository.getProduct(input)) throw new CanonicalPbv2OptionConfigurationError("PRODUCT_NOT_FOUND", "The product is no longer available.");
     const candidate = cloneTree(input.treeJson);
