@@ -4,10 +4,10 @@
 
 ## Counts
 
-- Registered: 86
-- Read: 27
+- Registered: 90
+- Read: 31
 - Mutation: 48
-- Eligible: 74
+- Eligible: 78
 - Ineligible: 8
 - Hard denied: 4
 
@@ -42,6 +42,10 @@
 | capability.read.analytics.invoice_activity | customers_contacts | read | read_tool | analytics.invoice_activity | finance.read | eligible | — | customers.contacts | wrapped_existing |
 | capability.read.analytics.invoice_filter_total | customers_contacts | read | read_tool | analytics.invoice_filter_total | finance.read | eligible | — | customers.contacts | wrapped_existing |
 | capability.read.analytics.customer_balance | customers_contacts | read | read_tool | analytics.customer_balance | finance.read | eligible | — | customers.contacts | wrapped_existing |
+| capability.read.vendors.search | purchasing | read | read_tool | vendors.search | assistant.internal_staff | eligible | — | purchasing.operations | wrapped_existing |
+| capability.read.vendors.get | purchasing | read | read_tool | vendors.get | assistant.internal_staff | eligible | — | purchasing.operations | wrapped_existing |
+| capability.read.purchase_orders.search | purchasing | read | read_tool | purchase_orders.search | finance.read | eligible | — | purchasing.operations | wrapped_existing |
+| capability.read.purchase_orders.get | purchasing | read | read_tool | purchase_orders.get | finance.read | eligible | — | purchasing.operations | wrapped_existing |
 | capability.command.purchasing.attach_vendor_document | materials | mutation | command | purchasing.attach_vendor_document | assistant.purchasing.attach_vendor_document | eligible | — | materials.operations | shared_canonical |
 | capability.command.purchasing.create_draft_from_vendor_document | materials | mutation | command | purchasing.create_draft_from_vendor_document | assistant.purchasing.create_draft_from_vendor_document | eligible | — | materials.operations | shared_canonical |
 | capability.command.quotes.add_internal_note | quotes | mutation | command | quotes.add_internal_note | assistant.quotes.add_internal_note | eligible | — | quotes.operations | wrapped_existing |

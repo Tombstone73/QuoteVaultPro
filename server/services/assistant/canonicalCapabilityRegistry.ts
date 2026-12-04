@@ -146,6 +146,7 @@ function allowedRolesForTool(policy: string): readonly OrganizationRole[] {
 
 const readCapabilities: readonly CanonicalCapabilityDescriptor[] = Array.from(assistantToolRegistry.values()).map((tool) => {
   const domain: OperatorDomain = tool.name.startsWith("products.") ? (tool.name.includes("pricing") ? "pricing" : "products")
+    : tool.name.startsWith("vendors.") || tool.name.startsWith("purchase_orders.") ? "purchasing"
     : tool.name.startsWith("quotes.") ? "quotes" : tool.name.startsWith("orders.") ? "orders"
     : tool.name.startsWith("investigation.") ? "orders"
     : tool.name.startsWith("customers.") || tool.name.startsWith("analytics.") ? "customers_contacts"

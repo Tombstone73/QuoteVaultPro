@@ -5,7 +5,7 @@
  */
 export const operatorDomainValues = [
   "products", "pricing", "quotes", "orders", "proofing", "prepress", "production",
-  "fulfillment", "invoicing", "payments", "customers_contacts", "materials",
+  "fulfillment", "invoicing", "payments", "customers_contacts", "materials", "purchasing",
   "settings_permissions", "public_research",
 ] as const;
 export type OperatorDomain = (typeof operatorDomainValues)[number];
@@ -37,6 +37,7 @@ export const operatorIndex = Object.freeze([
   { domain: "payments", purpose: "Manual payment recording and payment notes.", selectionHints: ["payment", "paid", "receipt"], relatedDomains: ["invoicing", "customers_contacts"], skillId: "payments.operations", skillVersion: "v1", capabilityCategories: ["mutation", "reporting"] },
   { domain: "customers_contacts", purpose: "Customer profiles, commercial terms, contacts, and customer analysis.", selectionHints: ["customer", "contact", "client"], relatedDomains: ["quotes", "orders", "invoicing", "payments"], skillId: "customers.contacts", skillVersion: "v1", capabilityCategories: ["read", "mutation", "reporting"] },
   { domain: "materials", purpose: "Material selection, inventory, and supplier-related operating context.", selectionHints: ["material", "substrate", "inventory", "stock"], relatedDomains: ["products", "pricing", "production"], skillId: "materials.operations", skillVersion: "v1", capabilityCategories: ["read", "configuration"] },
+  { domain: "purchasing", purpose: "Vendor and Purchase Order records and supplier purchasing context.", selectionHints: ["vendor", "purchase order", "supplier", "po number"], relatedDomains: ["materials", "invoicing"], skillId: "purchasing.operations", skillVersion: "v1", capabilityCategories: ["read"] },
   { domain: "settings_permissions", purpose: "Organization settings and permission concepts; AI policy controls remain unavailable.", selectionHints: ["setting", "permission", "organization"], relatedDomains: ["products"], skillId: "settings.permissions", skillVersion: "v1", capabilityCategories: ["read", "administration"] },
   { domain: "public_research", purpose: "Public research that remains separate from tenant business authority and persistence references.", selectionHints: ["research", "supplier", "public web"], relatedDomains: ["products", "materials"], skillId: "research.public", skillVersion: "v1", capabilityCategories: ["research"] },
 ] as const satisfies readonly OperatorIndexEntry[]);

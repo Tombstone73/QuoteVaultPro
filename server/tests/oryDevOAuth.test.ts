@@ -21,12 +21,15 @@ function challenge(changes: Record<string, unknown> = {}) {
 describe("Ory DEV challenge validation", () => {
   it("accepts only the exact ChatGPT callback, PKCE, resource, and read-only scope", () => {
     expect(validChatGptRequest(challenge(), config)).toEqual({ clientId: "chatgpt-test", scopes: ["bug_reports:read", "offline_access"] });
+    expect(validChatGptRequest(challenge({ requested_scope: ["business:read", "offline_access"] }), config, true))
+      .toEqual({ clientId: "chatgpt-test", scopes: ["business:read", "offline_access"] });
     expect(validChatGptRequest(challenge(), config, true)).not.toBeNull();
     expect(validChatGptRequest(challenge({ requested_resources: [] }), config, true)).toBeNull();
     expect(validChatGptRequest(challenge({ client: { ...client, client_id: "another-public-client" } }), config)).toBeNull();
     expect(trustedChatGptClient({ ...client, redirect_uris: ["https://evil.example.com"] }, config)).toBe(false);
     expect(validChatGptRequest(challenge({ client: { ...client, audience: ["https://api.printershero.com/mcp"] } }), config)).toBeNull();
     expect(validChatGptRequest(challenge({ requested_scope: ["bug_reports:write"] }), config)).toBeNull();
+    expect(validChatGptRequest(challenge({ requested_scope: ["business:read", "orders:write"] }), config)).toBeNull();
     expect(validChatGptRequest(challenge({ requested_access_token_audience: ["https://api.printershero.com/mcp"] }), config)).toBeNull();
     const withoutPkce = new URL(challenge().request_url);
     withoutPkce.searchParams.delete("code_challenge_method");

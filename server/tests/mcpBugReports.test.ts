@@ -11,6 +11,7 @@ const jwtVerify = jest.fn<(...args: any[]) => Promise<any>>();
 let orgRole = "admin";
 let active = true;
 let introspectedOrg = "org_1";
+let tokenScope = "bug_reports:read";
 let expiresAt: number;
 const originalFetch = globalThis.fetch;
 
@@ -21,6 +22,11 @@ jest.unstable_mockModule("../services/bugReports/readSharedBugReport", () => ({
   mayReadBugReports: (role: string) => role === "admin" || role === "owner",
 }));
 jest.unstable_mockModule("jose", () => ({ createRemoteJWKSet: () => ({}), jwtVerify }));
+const discoverReads = jest.fn<(...args: any[]) => any>();
+const invokeRead = jest.fn<(...args: any[]) => Promise<any>>();
+jest.unstable_mockModule("../services/mcp/assistantReadBridge", () => ({
+  createMcpAssistantReadBridge: () => ({ discover: discoverReads, read: invokeRead }),
+}));
 
 let registerMcpBugReportRoutes: typeof import("../routes/mcpBugReports.routes").registerMcpBugReportRoutes;
 let getMcpDevConfig: typeof import("../routes/mcpBugReports.routes").getMcpDevConfig;
@@ -61,10 +67,13 @@ beforeEach(() => {
   orgRole = "admin";
   active = true;
   introspectedOrg = "org_1";
+  tokenScope = "bug_reports:read";
   expiresAt = Math.floor(Date.now() / 1000) + 300;
   getUser.mockResolvedValue({ id: "user_1", accountType: "INTERNAL_USER", mustSetPassword: false });
-  jwtVerify.mockResolvedValue({ payload: { sub: "user_1", ph_user_id: "user_1", ph_org_id: "org_1", aud: audience,
-    client_id: "chatgpt-test", scope: "bug_reports:read", exp: expiresAt } });
+  jwtVerify.mockImplementation(async () => ({ payload: { sub: "user_1", ph_user_id: "user_1", ph_org_id: "org_1", aud: audience,
+    client_id: "chatgpt-test", scope: tokenScope, exp: expiresAt } }));
+  discoverReads.mockReturnValue({ capabilities: [{ name: "orders.search", inputSchema: { type: "object" } }], total: 1, nextOffset: null, resourceTypes: ["order"] });
+  invokeRead.mockResolvedValue({ status: "succeeded", result: { status: "succeeded", data: { orders: [] } } });
   readSharedBugReport.mockResolvedValue({
     report: { referenceNumber: "F-0020", title: "Broken token=secret123", type: "feature", severity: "medium",
       status: "open", createdAt: new Date("2026-12-03T12:00:00Z"), description: "Bearer abc.secret123" },
@@ -77,7 +86,7 @@ beforeEach(() => {
       expect((init?.headers as Record<string, string>)?.Authorization).toBe("Bearer test-only-project-key");
       expect((init?.body as URLSearchParams)?.get("token")).toBe(token);
       return new Response(JSON.stringify({ active, sub: "user_1", client_id: "chatgpt-test", aud: ["https://api-dev.printershero.com/mcp"],
-        ext: { ph_user_id: "user_1", ph_org_id: introspectedOrg }, scope: "bug_reports:read",
+        ext: { ph_user_id: "user_1", ph_org_id: introspectedOrg }, scope: tokenScope,
         exp: expiresAt }), { status: 200 });
     }
     return originalFetch(input, init);
@@ -109,7 +118,7 @@ describe("DEV MCP resource server", () => {
     try {
       await client.connect(transport);
       const listed = await client.listTools();
-      expect(listed.tools.map((tool) => tool.name)).toEqual(["titanos_get_bug_report"]);
+      expect(listed.tools.map((tool) => tool.name)).toEqual(["titanos_get_bug_report", "titanos_discover_reads", "titanos_read"]);
       expect(listed.tools[0]._meta?.securitySchemes).toEqual([{ type: "oauth2", scopes: ["bug_reports:read"] }]);
       const result = await client.callTool({ name: "titanos_get_bug_report", arguments: { reference: "F-0020" } });
       const serialized = JSON.stringify(result);
@@ -129,6 +138,29 @@ describe("DEV MCP resource server", () => {
       const failed = await client.callTool({ name: "titanos_get_bug_report", arguments: { reference: "F-0020" } });
       expect(failed.isError).toBe(true);
       expect(JSON.stringify(failed)).not.toContain("private SQL error");
+    } finally { await client.close(); }
+  });
+
+  it("requires a separate business read scope for discovery and native reads", async () => {
+    const client = new Client({ name: "business-read-test", version: "1.0.0" });
+    const transport = new StreamableHTTPClientTransport(new URL(`${baseUrl}/mcp`), {
+      requestInit: { headers: { Authorization: `Bearer ${token}` } },
+    });
+    try {
+      await client.connect(transport);
+      const denied = await client.callTool({ name: "titanos_discover_reads", arguments: {} });
+      expect(denied.isError).toBe(true);
+      expect(JSON.stringify(denied._meta)).toContain("business:read");
+      expect(discoverReads).not.toHaveBeenCalled();
+      tokenScope = "business:read";
+      const discovery = await client.callTool({ name: "titanos_discover_reads", arguments: { query: "orders", offset: 0, limit: 10 } });
+      expect(discovery.isError).not.toBe(true);
+      expect(discoverReads).toHaveBeenCalledWith(expect.objectContaining({ organizationId: "org_1", organizationRole: "admin" }), "orders", 0, 10);
+      const read = await client.callTool({ name: "titanos_read", arguments: { name: "orders.search", arguments: { status: "open" } } });
+      expect(read.isError).not.toBe(true);
+      expect(invokeRead).toHaveBeenCalledWith(expect.objectContaining({ organizationId: "org_1" }), "orders.search", { status: "open" });
+      const bug = await client.callTool({ name: "titanos_get_bug_report", arguments: { reference: "F-0020" } });
+      expect(bug.isError).toBe(true);
     } finally { await client.close(); }
   });
 

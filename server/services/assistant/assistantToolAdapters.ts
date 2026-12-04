@@ -27,6 +27,7 @@ import { createCurrentOrderStatusTool } from "./currentOrderStatusTool";
 import { createCurrentOrderReadinessTool } from "./currentOrderReadinessTool";
 import { createAssistantCompletedJobReportingToolAdapters } from "./completedJobReportingTools";
 import { createAssistantInvestigationToolAdapters } from "./investigationTools";
+import { createPurchasingReadToolAdapters } from "./purchasingReadTools";
 import type { AssistantToolAdapters, AssistantTrustedToolContext } from "./toolRegistry";
 import { customerPaymentTermsLabel } from "@shared/customerCommercialConfiguration";
 
@@ -106,6 +107,7 @@ export function createStage2AssistantToolAdapters(): AssistantToolAdapters {
     // (notably Product, reporting, and customer commercial summaries) the
     // resource graph intentionally does not expose yet.
     ...createAssistantInvestigationToolAdapters(),
+    ...createPurchasingReadToolAdapters(),
     ...createStage2OrderProductToolAdapters(),
     ...createAssistantProductionReportingToolAdapters(),
     [productionJobListReadDescriptor.name]: productionJobListReadDescriptor.createAdapter(),

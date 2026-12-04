@@ -1,7 +1,7 @@
 import { Configuration, OAuth2Api, type OAuth2Client, type OAuth2ConsentRequest, type OAuth2LoginRequest } from "@ory/client";
 import type { OryDevConfig } from "./oryDevConfig";
 
-const ALLOWED_SCOPES = new Set(["bug_reports:read", "offline_access", "openid", "email", "profile"]);
+const ALLOWED_SCOPES = new Set(["bug_reports:read", "business:read", "offline_access", "openid", "email", "profile"]);
 
 export function oryDevApi(config: OryDevConfig): OAuth2Api {
   return new OAuth2Api(new Configuration({ basePath: config.apiBaseUrl, accessToken: config.apiKey }));
@@ -37,7 +37,8 @@ export function validChatGptRequest(
         audiences.some((audience) => audience !== config.resource) ||
         (resources !== undefined && (resources.length !== 1 || resources[0] !== config.resource)) ||
         (consent && resources?.[0] !== config.resource) ||
-        !scopes.includes("bug_reports:read") || scopes.some((scope) => !ALLOWED_SCOPES.has(scope))) return null;
+        !scopes.some((scope) => scope === "bug_reports:read" || scope === "business:read") ||
+        scopes.some((scope) => !ALLOWED_SCOPES.has(scope))) return null;
     return { clientId: challenge.client!.client_id!, scopes };
   } catch { return null; }
 }

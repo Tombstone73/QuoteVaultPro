@@ -45,7 +45,7 @@ describe("co-located read descriptors", () => {
       expect(entry.readSemantics).toEqual(expect.objectContaining({ classification: "read", sideEffects: ["execution_audit"] }));
       expect(entry.maxResults).toBe(descriptor.maxResults);
     }
-    expect(registry.size).toBe(27);
+    expect(registry.size).toBe(31);
     expect(Array.from(registry.keys())).not.toContain("investigation.get_snapshot");
   });
 
@@ -65,9 +65,13 @@ describe("co-located read descriptors", () => {
   test.each([
     z.object({ query: z.string() }), z.object({ query: z.string().transform((s) => s.length) }).strict(),
     z.object({ query: z.coerce.string() }).strict(), z.object({ query: z.date() }).strict(),
-    z.object({ query: z.string().regex(/test/i) }).strict(),
   ])("fails closed when a runtime input construct cannot be safely projected", (schema) => {
     expect(() => readInputJsonSchema(schema)).toThrow();
+  });
+
+  test("marks runtime-only regex flags and unknown record values without inventing constraints", () => {
+    expect(readInputJsonSchema(z.object({ query: z.string().regex(/test/i), options: z.record(z.unknown()) }).strict()))
+      .toMatchObject({ properties: { query: { "x-runtime-refinement": true }, options: { type: "object", additionalProperties: {} } } });
   });
 
   test("production composition uses descriptor factories rather than independently selected adapters", () => {

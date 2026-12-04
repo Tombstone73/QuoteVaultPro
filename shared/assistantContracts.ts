@@ -85,6 +85,10 @@ export const assistantToolNameValues = [
   "analytics.invoice_activity",
   "analytics.invoice_filter_total",
   "analytics.customer_balance",
+  "vendors.search",
+  "vendors.get",
+  "purchase_orders.search",
+  "purchase_orders.get",
 ] as const;
 export const assistantPlannerIntentValues = ["lookup", "operational_summary", "production_reporting", "analytical_reporting", "navigation", "unsupported_write", "clarification"] as const;
 /** Reporting scope is independent from tool selection. Keeping it typed avoids
@@ -130,7 +134,7 @@ export const assistantCapabilitySchema = z.object({
   /** True only when the configured provider can serve the internal assistant. */
   providerConfigured: z.boolean(),
   readToolsEnabled: z.boolean(),
-  registeredReadTools: z.array(z.enum(assistantToolNameValues)).max(32),
+  registeredReadTools: z.array(z.enum(assistantToolNameValues)).max(128),
   /** Whether the reviewed confirmation framework is available to this organization. */
   writeFrameworkEnabled: z.boolean(),
   // Stage 4 enables a server-owned, explicitly allowlisted write action. The

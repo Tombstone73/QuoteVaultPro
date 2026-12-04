@@ -91,7 +91,7 @@ export class AccountingRepository {
         const page = filters?.page && filters.page > 0 ? filters.page : 1;
         const pageSize = filters?.pageSize && filters.pageSize > 0 ? filters.pageSize : 50;
         const offset = (page - 1) * pageSize;
-        return await this.dbInstance.select().from(vendors).where(and(...conditions)).orderBy(vendors.name).limit(pageSize).offset(offset);
+        return await this.dbInstance.select().from(vendors).where(and(...conditions)).orderBy(vendors.name, vendors.id).limit(pageSize).offset(offset);
     }
 
     async getVendorById(organizationId: string, id: string): Promise<Vendor | undefined> {
@@ -246,7 +246,7 @@ export class AccountingRepository {
         return Array.isArray(result) ? result as PurchaseOrderRelatedOrderSummary[] : (((result as any)?.rows ?? []) as PurchaseOrderRelatedOrderSummary[]);
     }
 
-    async getPurchaseOrders(organizationId: string, filters?: { vendorId?: string; status?: string; search?: string; startDate?: string; endDate?: string }) {
+    async getPurchaseOrders(organizationId: string, filters?: { vendorId?: string; status?: string; search?: string; startDate?: string; endDate?: string; page?: number; pageSize?: number }) {
         const conditions = [eq(purchaseOrders.organizationId, organizationId)];
         if (filters?.vendorId) conditions.push(eq(purchaseOrders.vendorId, filters.vendorId));
         if (filters?.status) conditions.push(eq(purchaseOrders.status, filters.status));
@@ -257,7 +257,7 @@ export class AccountingRepository {
         if (filters?.startDate) conditions.push(gte(purchaseOrders.issueDate, new Date(filters.startDate)));
         if (filters?.endDate) conditions.push(lte(purchaseOrders.issueDate, new Date(filters.endDate)));
         const { actualCosts, ...summaryColumns } = getTableColumns(purchaseOrders);
-        const rows = await this.dbInstance.select({
+        const query = this.dbInstance.select({
             po: summaryColumns,
             vendor: { id: vendors.id, name: vendors.name },
             relatedOrder: { id: orders.id, orderNumber: orders.orderNumber, displayNumber: orders.displayNumber },
@@ -271,7 +271,8 @@ export class AccountingRepository {
         }).from(purchaseOrders)
             .leftJoin(vendors, and(eq(vendors.id, purchaseOrders.vendorId), eq(vendors.organizationId, organizationId)))
             .leftJoin(orders, and(eq(orders.id, purchaseOrders.relatedOrderId), eq(orders.organizationId, organizationId)))
-            .where(and(...conditions)).orderBy(desc(purchaseOrders.createdAt));
+            .where(and(...conditions)).orderBy(desc(purchaseOrders.createdAt), desc(purchaseOrders.id)).$dynamic();
+        const rows = filters?.pageSize ? await query.limit(filters.pageSize).offset((Math.max(1, filters.page ?? 1) - 1) * filters.pageSize) : await query;
         return rows.map(({ po, ...details }) => ({ ...po, ...details }));
     }
 

@@ -12,7 +12,7 @@ import { canonicalCapabilityRegistry, getCanonicalCapabilityForCommand } from ".
 export const capabilityInventoryDomainValues = [
   "products", "pbv2_pricing", "quotes", "orders", "proofing", "prepress",
   "production", "fulfillment", "invoicing", "payments", "customers", "contacts",
-  "materials", "settings_permissions", "public_research",
+  "materials", "purchasing", "settings_permissions", "public_research",
 ] as const;
 export type CapabilityInventoryDomain = (typeof capabilityInventoryDomainValues)[number];
 
@@ -231,7 +231,7 @@ const commandInventory: CapabilityInventoryItem[] = assistantProductionCommandAl
 
 const readToolInventory: CapabilityInventoryItem[] = Array.from(assistantToolRegistry.values()).map((tool) => ({
   id: `ai.read.${tool.name}`,
-  domain: tool.name.startsWith("products.") ? "products" : tool.name.startsWith("quotes.") ? "quotes" : tool.name.startsWith("orders.") ? "orders" : tool.name.startsWith("customers.") || tool.name.startsWith("analytics.") ? "customers" : tool.name.startsWith("production.") ? "production" : "settings_permissions",
+  domain: tool.name.startsWith("products.") ? "products" : tool.name.startsWith("vendors.") || tool.name.startsWith("purchase_orders.") ? "purchasing" : tool.name.startsWith("quotes.") ? "quotes" : tool.name.startsWith("orders.") ? "orders" : tool.name.startsWith("customers.") || tool.name.startsWith("analytics.") ? "customers" : tool.name.startsWith("production.") ? "production" : "settings_permissions",
   operation: tool.name,
   mode: "read",
   uiExposure: "unknown",

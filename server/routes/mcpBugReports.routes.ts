@@ -8,9 +8,11 @@ import { storage } from "../storage";
 import { getRequestOrganizationId } from "../tenantContext";
 import { mayReadBugReports, readSharedBugReport } from "../services/bugReports/readSharedBugReport";
 import { redactReportText } from "../lib/bugReportSharing";
+type AssistantReadBridge = ReturnType<typeof import("../services/mcp/assistantReadBridge").createMcpAssistantReadBridge>;
 
-const SCOPE = "bug_reports:read";
-const ALLOWED_TOKEN_SCOPES = new Set([SCOPE, "offline_access", "openid", "email", "profile"]);
+const BUG_REPORT_SCOPE = "bug_reports:read";
+const BUSINESS_READ_SCOPE = "business:read";
+const ALLOWED_TOKEN_SCOPES = new Set([BUG_REPORT_SCOPE, BUSINESS_READ_SCOPE, "offline_access", "openid", "email", "profile"]);
 export type McpConfig = {
   resource: string;
   issuer: string;
@@ -43,8 +45,16 @@ export function getMcpDevConfig(env: NodeJS.ProcessEnv = process.env): McpConfig
     introspection: introspection.href, clientId: env.ORY_CHATGPT_CLIENT_ID.trim(), oryApiKey: env.ORY_DEV_API_KEY.trim() };
 }
 
+function authChallenge(resource: string, scope: string, error: string) {
+  return `Bearer resource_metadata="${new URL("/.well-known/oauth-protected-resource/mcp", resource).href}", scope="${scope}", error="${error}", error_description="Connect ChatGPT to PrintersHero DEV to continue"`;
+}
+function scopeRequired(resource: string, scope: string) {
+  return { isError: true, content: [{ type: "text" as const, text: "Additional read authorization is required." }],
+    _meta: { "mcp/www_authenticate": [authChallenge(resource, scope, "insufficient_scope")] } };
+}
 function unauthorized(req: Request, res: import("express").Response, resource: string, error = "invalid_token") {
-  const challenge = `Bearer resource_metadata="${new URL("/.well-known/oauth-protected-resource/mcp", resource).href}", scope="${SCOPE}", error="${error}", error_description="Connect ChatGPT to PrintersHero DEV to continue"`;
+  const requestedScope = req.body?.params?.name === "titanos_get_bug_report" ? BUG_REPORT_SCOPE : BUSINESS_READ_SCOPE;
+  const challenge = authChallenge(resource, requestedScope, error);
   res.set("WWW-Authenticate", challenge);
   if (req.body?.method === "tools/call" && (typeof req.body.id === "string" || typeof req.body.id === "number")) {
     return res.json({ jsonrpc: "2.0", id: req.body.id, result: { isError: true,
@@ -59,13 +69,17 @@ export function registerMcpBugReportRoutes(app: Express, tenantContext: RequestH
   // Route is absent until a DEV OAuth issuer, audience, JWKS and revocation check are configured.
   if (!config) return;
   const keySet = createRemoteJWKSet(new URL(config.jwks));
+  let readBridgePromise: Promise<AssistantReadBridge> | undefined;
+  const readBridge = () => readBridgePromise ??= import("../services/mcp/assistantReadBridge")
+    .then((module) => module.createMcpAssistantReadBridge())
+    .catch((error) => { readBridgePromise = undefined; throw error; });
   app.get("/.well-known/oauth-protected-resource/mcp", (_req, res) => {
     res.set("Cache-Control", "no-store").json({ resource: config.resource,
-      authorization_servers: [config.issuer], scopes_supported: [SCOPE], bearer_methods_supported: ["header"] });
+      authorization_servers: [config.issuer], scopes_supported: [BUG_REPORT_SCOPE, BUSINESS_READ_SCOPE], bearer_methods_supported: ["header"] });
   });
   app.get("/.well-known/oauth-protected-resource", (_req, res) => {
     res.set("Cache-Control", "no-store").json({ resource: config.resource,
-      authorization_servers: [config.issuer], scopes_supported: [SCOPE], bearer_methods_supported: ["header"] });
+      authorization_servers: [config.issuer], scopes_supported: [BUG_REPORT_SCOPE, BUSINESS_READ_SCOPE], bearer_methods_supported: ["header"] });
   });
 
   const bearerAuth: RequestHandler = async (req, res, next) => {
@@ -85,7 +99,7 @@ export function registerMcpBugReportRoutes(app: Express, tenantContext: RequestH
           typeof userId !== "string" || !userId || typeof orgId !== "string" || !orgId ||
           (payload.ph_user_id !== undefined && signedExtra?.ph_user_id !== undefined && payload.ph_user_id !== signedExtra.ph_user_id) ||
           (payload.ph_org_id !== undefined && signedExtra?.ph_org_id !== undefined && payload.ph_org_id !== signedExtra.ph_org_id) ||
-          !scopes.includes(SCOPE) ||
+          !scopes.some((scope) => scope === BUG_REPORT_SCOPE || scope === BUSINESS_READ_SCOPE) ||
           scopes.some((scope) => !ALLOWED_TOKEN_SCOPES.has(scope)) ||
           signedAudiences.length !== 1 || signedAudiences[0] !== config.resource) {
         return unauthorized(req, res, config.resource, "insufficient_scope");
@@ -109,10 +123,11 @@ export function registerMcpBugReportRoutes(app: Express, tenantContext: RequestH
           payload.client_id !== config.clientId || active.client_id !== config.clientId ||
           active.exp !== payload.exp || active.exp <= Date.now() / 1000 ||
           activeScopes.length !== scopes.length || activeScopes.some((scope) => !scopes.includes(scope)) ||
-          !activeScopes.includes(SCOPE)) return unauthorized(req, res, config.resource);
+          !activeScopes.some((scope) => scope === BUG_REPORT_SCOPE || scope === BUSINESS_READ_SCOPE)) return unauthorized(req, res, config.resource);
       const user = await storage.getUser(userId);
       if (!user || user.accountType === "PORTAL_CUSTOMER" || user.mustSetPassword) return unauthorized(req, res, config.resource);
       req.user = user as typeof req.user;
+      res.locals.mcpScopes = activeScopes;
       req.headers["x-organization-id"] = orgId; // Canonical tenantContext rechecks current membership and org state.
       return next();
     } catch {
@@ -131,13 +146,14 @@ export function registerMcpBugReportRoutes(app: Express, tenantContext: RequestH
 
   app.all("/mcp", authIfTool, tenantIfTool, async (req: Request, res) => {
     if (!isDiscovery(req) && !mayReadBugReports(req.orgRole)) return res.status(403).json({ error: "forbidden" });
-    const server = new McpServer({ name: "TitanOS DEV bug reports", version: "1.0.0" });
+    const server = new McpServer({ name: "TitanOS DEV", version: "1.0.0" });
     server.registerTool("titanos_get_bug_report", {
       title: "Get TitanOS bug report", description: "Read one bug report by reference number in your authorized organization. Screenshots are omitted.",
       inputSchema: { reference: z.string().regex(/^[A-Z]-\d{4,8}$/).max(16) },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-      _meta: { securitySchemes: [{ type: "oauth2", scopes: [SCOPE] }] },
+      _meta: { securitySchemes: [{ type: "oauth2", scopes: [BUG_REPORT_SCOPE] }] },
     }, async ({ reference }) => {
+      if (!(res.locals.mcpScopes as string[] | undefined)?.includes(BUG_REPORT_SCOPE)) return scopeRequired(config.resource, BUG_REPORT_SCOPE);
       try {
         const shared = await readSharedBugReport(getRequestOrganizationId(req), { referenceNumber: reference });
         if (!shared) return { isError: true, content: [{ type: "text", text: "Bug report not found in your organization." }] };
@@ -160,6 +176,46 @@ export function registerMcpBugReportRoutes(app: Express, tenantContext: RequestH
       } catch {
         console.error("[MCP] Bug-report read failed");
         return { isError: true, content: [{ type: "text", text: "Bug report could not be retrieved." }] };
+      }
+    });
+    server.registerTool("titanos_discover_reads", {
+      title: "Discover PrintersHero reads", description: "Find authorized native read capabilities, their argument schemas, and available investigation resource types. Results are paginated.",
+      inputSchema: { query: z.string().max(80).optional(), offset: z.number().int().min(0).max(10000).optional(),
+        limit: z.number().int().min(1).max(30).optional() },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      _meta: { securitySchemes: [{ type: "oauth2", scopes: [BUSINESS_READ_SCOPE] }] },
+    }, async ({ query, offset, limit }) => {
+      if (!(res.locals.mcpScopes as string[] | undefined)?.includes(BUSINESS_READ_SCOPE)) return scopeRequired(config.resource, BUSINESS_READ_SCOPE);
+      try {
+        const user = req.user as { id: string; email?: string | null };
+        const data = (await readBridge()).discover({ userId: user.id, email: user.email ?? null,
+          organizationId: getRequestOrganizationId(req), organizationRole: req.orgRole }, query, offset, limit);
+        return { content: [{ type: "text" as const, text: JSON.stringify(data) }], structuredContent: data };
+      } catch {
+        console.error("[MCP] Native read discovery unavailable");
+        return { isError: true, content: [{ type: "text" as const, text: "Read discovery is unavailable." }] };
+      }
+    });
+    server.registerTool("titanos_read", {
+      title: "Read PrintersHero capability", description: "Invoke one discovered native read capability with its declared arguments. Only registered read tools can execute; writes and page-context operations are unavailable.",
+      inputSchema: { name: z.string().min(1).max(100), arguments: z.record(z.unknown()).default({}) },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      _meta: { securitySchemes: [{ type: "oauth2", scopes: [BUSINESS_READ_SCOPE] }] },
+    }, async ({ name, arguments: args }) => {
+      if (!(res.locals.mcpScopes as string[] | undefined)?.includes(BUSINESS_READ_SCOPE)) return scopeRequired(config.resource, BUSINESS_READ_SCOPE);
+      if (JSON.stringify(args).length > 12_000) return { isError: true,
+        content: [{ type: "text" as const, text: "Read arguments exceed the request limit." }] };
+      try {
+        const user = req.user as { id: string; email?: string | null };
+        const data = await (await readBridge()).read({ userId: user.id, email: user.email ?? null,
+          organizationId: getRequestOrganizationId(req), organizationRole: req.orgRole }, name, args);
+        const serialized = JSON.stringify(data);
+        if (serialized.length > 200_000) return { isError: true, content: [{ type: "text" as const, text: "Read result exceeds the MCP response limit." }] };
+        return { isError: data.status !== "succeeded" && data.status !== "partial" && data.status !== "not_found",
+          content: [{ type: "text" as const, text: serialized }], structuredContent: data };
+      } catch {
+        console.error("[MCP] Native read unavailable");
+        return { isError: true, content: [{ type: "text" as const, text: "Read could not be completed." }] };
       }
     });
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });

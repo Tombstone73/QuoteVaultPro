@@ -16,6 +16,7 @@ const getUserOrganizations = jest.fn<(...args: any[]) => Promise<any>>();
 let actor: { id: string; accountType: string; email: string } | null;
 let orgRole: string;
 let sessionStore: Record<string, unknown>;
+let requestedScopes: string[];
 let app: express.Express;
 const challenge = `${"Ab9_-".repeat(300)}==`;
 const provider = { getOAuth2LoginRequest, acceptOAuth2LoginRequest, getOAuth2ConsentRequest, acceptOAuth2ConsentRequest,
@@ -24,7 +25,7 @@ const provider = { getOAuth2LoginRequest, acceptOAuth2LoginRequest, getOAuth2Con
 jest.unstable_mockModule("../services/mcp/oryDevConfig", () => ({ getOryDevConfig: () => config }));
 jest.unstable_mockModule("../services/mcp/oryDevOAuth", () => ({
   oryDevApi: () => provider,
-  validChatGptRequest: () => ({ clientId: "chatgpt-test", scopes: ["bug_reports:read", "offline_access"] }),
+  validChatGptRequest: () => ({ clientId: "chatgpt-test", scopes: requestedScopes }),
   trustedChatGptClient: () => true,
   safeOryRedirect: (value: string) => value === "https://ory-dev.example.com/oauth2/auth?resume=1" ? value : null,
 }));
@@ -52,6 +53,7 @@ beforeEach(() => {
   actor = { id: "employee_1", accountType: "INTERNAL_USER", email: "employee@example.com" };
   orgRole = "admin";
   sessionStore = {};
+  requestedScopes = ["bug_reports:read", "offline_access"];
   getUserOrganizations.mockResolvedValue([{ organizationId: "org_1", name: "Test Shop" }]);
   getOAuth2LoginRequest.mockResolvedValue({ data: { subject: "employee_1", skip: false } });
   acceptOAuth2LoginRequest.mockResolvedValue({ data: { redirect_to: "https://ory-dev.example.com/oauth2/auth?resume=1" } });
@@ -139,6 +141,22 @@ describe("PH ChatGPT OAuth login and consent bridge", () => {
       .send({ consentChallenge: challenge, approve: true })).status).toBe(403);
   });
 
+  it("grants business read only through explicit employee consent for the DEV resource", async () => {
+    requestedScopes = ["bug_reports:read", "business:read", "offline_access"];
+    const path = `/api/ai/connections/chatgpt/oauth/consent?consent_challenge=${encodeURIComponent(challenge)}`;
+    const details = await request(app).get(path).set("Accept", "application/json");
+    expect(details.body.data.scopes).toEqual(requestedScopes);
+    const approved = await request(app).post("/api/ai/connections/chatgpt/oauth/consent")
+      .set("Origin", config.webOrigin).set("X-Chatgpt-Consent-Csrf", details.body.data.csrfToken)
+      .send({ consentChallenge: challenge, approve: true });
+    expect(approved.status).toBe(200);
+    expect(acceptOAuth2ConsentRequest).toHaveBeenCalledWith(expect.objectContaining({
+      acceptOAuth2ConsentRequest: expect.objectContaining({ grant_scope: requestedScopes,
+        grant_access_token_audience: [resource], context: { ph_org_id: "org_1", integration: "chatgpt_business_read" },
+        session: expect.objectContaining({ access_token: { ph_user_id: "employee_1", ph_org_id: "org_1" } }) }),
+    }));
+  });
+
   it("shows provider grants separately from plugin installation and revokes the authorized client", async () => {
     listOAuth2ConsentSessions.mockResolvedValue({ data: [{
       consent_request_id: "grant_1", context: { ph_org_id: "org_1", integration: "chatgpt_bug_report" }, grant_scope: ["bug_reports:read"],
@@ -150,5 +168,20 @@ describe("PH ChatGPT OAuth login and consent bridge", () => {
       .set("X-Chatgpt-Revoke-Csrf", status.body.data.csrfToken).send({});
     expect(revoked.status).toBe(200);
     expect(revokeOAuth2ConsentSessions).toHaveBeenCalledWith({ subject: "employee_1", consentRequestId: "grant_1" });
+  });
+
+  it("recognizes and revokes an owner-approved business read grant without losing legacy bug-report grants", async () => {
+    listOAuth2ConsentSessions.mockResolvedValue({ data: [
+      { consent_request_id: "business_grant", context: { ph_org_id: "org_1", integration: "chatgpt_business_read" },
+        grant_scope: ["business:read"], grant_access_token_audience: [resource], consent_request: { client: { client_id: "chatgpt-test" } } },
+      { consent_request_id: "legacy_grant", context: { ph_org_id: "org_1", integration: "chatgpt_bug_report" },
+        grant_scope: ["bug_reports:read"], grant_access_token_audience: [resource], consent_request: { client: { client_id: "chatgpt-test" } } },
+    ] });
+    const status = await request(app).get("/api/ai/connections/chatgpt/status");
+    expect(status.body.data).toMatchObject({ authorizationGranted: true, scope: "business:read" });
+    const revoked = await request(app).post("/api/ai/connections/chatgpt/revoke").set("Origin", config.webOrigin)
+      .set("X-Chatgpt-Revoke-Csrf", status.body.data.csrfToken).send({});
+    expect(revoked.status).toBe(200);
+    expect(revokeOAuth2ConsentSessions).toHaveBeenCalledTimes(2);
   });
 });

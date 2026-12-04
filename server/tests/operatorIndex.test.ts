@@ -5,7 +5,7 @@ import { operatorSkillManifests, validateOperatorSkillManifests } from "../servi
 
 describe("Operator Index and skill manifests", () => {
   it("covers the permanent small domain index and valid skill references", () => {
-    expect(operatorIndex).toHaveLength(14);
+    expect(operatorIndex).toHaveLength(15);
     expect(operatorSkillManifests).toHaveLength(operatorIndex.length);
     expect(() => validateOperatorSkillManifests()).not.toThrow();
   });

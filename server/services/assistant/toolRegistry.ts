@@ -1,4 +1,8 @@
 import { z, type ZodTypeAny } from "zod";
+import {
+  vendorSearchInputSchema, vendorSearchResultSchema, vendorGetInputSchema, vendorGetResultSchema,
+  purchaseOrderSearchInputSchema, purchaseOrderSearchResultSchema, purchaseOrderGetInputSchema, purchaseOrderGetResultSchema,
+} from "@shared/purchasingReadContracts";
 import { productionJobListReadDescriptor } from "./productionJobListReadDescriptor";
 import { customerResolutionReadDescriptor, investigationGetReadDescriptor, orderSearchReadDescriptor } from "./readToolDescriptors";
 import type { AssistantReadSemantics } from "./readToolDescriptor";
@@ -406,6 +410,34 @@ const toolMetadata = {
     sourceLinkBehavior: "required",
     auditCategory: "assistant_analytics_customer_balance",
     modelSummarizationAllowed: true,
+  },
+  "vendors.search": {
+    description: "Search the current organization's Vendors by name or contact information. Returns one bounded native page with vendor IDs for detail reads.",
+    requiredPermission: "internal_staff", requiredContext: ["trusted_actor"] as const,
+    inputSchema: vendorSearchInputSchema, resultSchema: vendorSearchResultSchema,
+    maxResults: 20, timeoutMs: 5_000, dataClassification: "internal", sourceLinkBehavior: "optional",
+    auditCategory: "assistant_vendor_search", modelSummarizationAllowed: true,
+  },
+  "vendors.get": {
+    description: "Read one tenant-scoped Vendor profile by a resolved vendor ID, including purchasing terms and contacts.",
+    requiredPermission: "internal_staff", requiredContext: ["trusted_actor"] as const,
+    inputSchema: vendorGetInputSchema, resultSchema: vendorGetResultSchema,
+    maxResults: 1, timeoutMs: 5_000, dataClassification: "internal", sourceLinkBehavior: "required",
+    auditCategory: "assistant_vendor_detail", modelSummarizationAllowed: true,
+  },
+  "purchase_orders.search": {
+    description: "Search and page native Purchase Orders by vendor ID, saved status, PO number or note text, and issue dates. Use vendors.search to resolve a vendor first; follow a returned PO ID with purchase_orders.get.",
+    requiredPermission: "finance_read", requiredContext: ["trusted_actor"] as const,
+    inputSchema: purchaseOrderSearchInputSchema, resultSchema: purchaseOrderSearchResultSchema,
+    maxResults: 20, timeoutMs: 5_000, dataClassification: "restricted_finance", sourceLinkBehavior: "optional",
+    auditCategory: "assistant_purchase_order_search", modelSummarizationAllowed: true,
+  },
+  "purchase_orders.get": {
+    description: "Read one tenant-scoped Purchase Order with vendor, related Order, charges, received quantities, and line items. Stored payment instructions and raw vendor document bytes are excluded.",
+    requiredPermission: "finance_read", requiredContext: ["trusted_actor"] as const,
+    inputSchema: purchaseOrderGetInputSchema, resultSchema: purchaseOrderGetResultSchema,
+    maxResults: 1, timeoutMs: 5_000, dataClassification: "restricted_finance", sourceLinkBehavior: "required",
+    auditCategory: "assistant_purchase_order_detail", modelSummarizationAllowed: true,
   },
 } satisfies Record<AssistantToolName, Omit<AssistantToolDefinition, "name" | "version" | "readOnly" | "adapter">>;
 

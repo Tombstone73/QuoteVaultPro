@@ -116,7 +116,8 @@ export function registerChatGptConnectionRoutes(app: Express, tenantContext: Req
       const response = req.body.approve
         ? await ory.acceptOAuth2ConsentRequest({ consentChallenge: challenge, acceptOAuth2ConsentRequest: {
             grant_scope: valid.scopes, grant_access_token_audience: [config.resource], remember: false,
-            context: { ph_org_id: getRequestOrganizationId(req), integration: "chatgpt_bug_report" },
+            context: { ph_org_id: getRequestOrganizationId(req),
+              integration: valid.scopes.includes("business:read") ? "chatgpt_business_read" : "chatgpt_bug_report" },
             session: { access_token: { ph_user_id: actorId(req), ph_org_id: getRequestOrganizationId(req) },
               id_token: { email: (req.user as { email?: string }).email, email_verified: false } },
           } })
@@ -134,8 +135,8 @@ export function registerChatGptConnectionRoutes(app: Express, tenantContext: Req
     if (sessions.length === 250) throw new Error("Consent listing requires pagination");
     return sessions.filter((item) => {
       const context = item.context as { ph_org_id?: string; integration?: string } | undefined;
-      return context?.ph_org_id === orgId && context.integration === "chatgpt_bug_report" &&
-        item.grant_scope?.includes("bug_reports:read") && item.grant_access_token_audience?.includes(activeConfig.resource) &&
+      return context?.ph_org_id === orgId && ["chatgpt_bug_report", "chatgpt_business_read"].includes(context.integration ?? "") &&
+        item.grant_scope?.some((scope) => scope === "bug_reports:read" || scope === "business:read") && item.grant_access_token_audience?.includes(activeConfig.resource) &&
         trustedChatGptClient(item.consent_request?.client, activeConfig);
     });
   }
@@ -147,7 +148,8 @@ export function registerChatGptConnectionRoutes(app: Express, tenantContext: Req
       session(req).chatgptRevokeCsrf = csrfToken;
       res.set("Cache-Control", "private, no-store");
       return res.json({ success: true, data: { providerConfigured: true, authorizationGranted: grants.length > 0,
-        pluginInstallation: "unknown", scope: "bug_reports:read", resource: config.resource, csrfToken } });
+        pluginInstallation: "unknown", scope: grants.some((item) => item.grant_scope?.includes("business:read")) ? "business:read" : "bug_reports:read",
+        resource: config.resource, csrfToken } });
     } catch {
       return res.status(503).json({ error: "oauth_provider_unavailable" });
     }

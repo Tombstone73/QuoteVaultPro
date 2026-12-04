@@ -34,6 +34,7 @@ const sourceConfig: Readonly<Record<OperatorDomain, Pick<OperatorSkillManifest, 
   payments: { knowledgeCompleteness: "partial", approvedSources: sources([["invoicing-payments", "invoicing-payments"]]) },
   customers_contacts: { knowledgeCompleteness: "partial", approvedSources: sources([["customer-pricing-tax", "customer-pricing-tax"]]) },
   materials: { knowledgeCompleteness: "partial", approvedSources: sources([["materials-sell-units", "materials-sell-units"]]) },
+  purchasing: { knowledgeCompleteness: "minimal", approvedSources: [], minimalGuidance: "Read vendor and Purchase Order records through registered native reads. Treat saved amounts and statuses as recorded facts; do not infer payment or receipt beyond the returned evidence." },
   settings_permissions: { knowledgeCompleteness: "partial", approvedSources: sources([["permissions-roles", "permissions-roles"], ["customer-pricing-tax", "customer-pricing-tax"]]) },
   public_research: { knowledgeCompleteness: "minimal", approvedSources: [], minimalGuidance: "Public research may inform an explanation or a later proposal, but external findings are not trusted PrintersHero record state. Use authoritative public sources where practical; never place private customer, contact, invoice, token, or internal-note data in a public search." },
 };

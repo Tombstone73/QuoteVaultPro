@@ -16,6 +16,7 @@ export interface AssistantReadSemantics {
  * refinements and normalization remain authoritative and are explicitly marked;
  * JSON Schema cannot encode arbitrary JavaScript predicates or trimming. */
 export function readInputJsonSchema(schema: ZodTypeAny): Record<string, unknown> {
+  if (schema instanceof z.ZodUnknown) return {};
   if (schema instanceof z.ZodUnion || schema instanceof z.ZodDiscriminatedUnion) return { anyOf: schema.options.map(readInputJsonSchema) };
   if (schema instanceof z.ZodLiteral) return { const: schema.value };
   if (schema instanceof z.ZodNull) return { type: "null" };
@@ -43,8 +44,9 @@ export function readInputJsonSchema(schema: ZodTypeAny): Record<string, unknown>
         case "min": result.minLength = Math.max(Number(result.minLength ?? 0), check.value); break;
         case "max": result.maxLength = Math.min(Number(result.maxLength ?? Infinity), check.value); break;
         case "regex":
-          if (check.regex.flags) throw new Error("Flagged regular expressions require an explicit read input projection.");
-          patterns.push(check.regex.source); break;
+          if (check.regex.flags) result["x-runtime-refinement"] = true;
+          else patterns.push(check.regex.source);
+          break;
         case "datetime": result.format = "date-time"; result["x-runtime-datetime"] = { offset: check.offset, local: check.local, precision: check.precision }; break;
         case "trim": result["x-runtime-normalization"] = "trim"; break;
         case "uuid": result.format = "uuid"; break;
@@ -76,6 +78,9 @@ export function readInputJsonSchema(schema: ZodTypeAny): Record<string, unknown>
     return result;
   }
   if (schema instanceof z.ZodEnum) return { type: "string", enum: schema.options };
+  if (schema instanceof z.ZodRecord) return {
+    type: "object", additionalProperties: readInputJsonSchema(schema._def.valueType),
+  };
   if (schema instanceof z.ZodBoolean) {
     if (schema._def.coerce) throw new Error("Coerced read input booleans require an explicit projection.");
     return { type: "boolean" };

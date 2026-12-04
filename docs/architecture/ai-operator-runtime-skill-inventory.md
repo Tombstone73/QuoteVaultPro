@@ -16,5 +16,6 @@
 | payments | payments.operations@v1 | partial | docs/knowledge/invoicing-payments.md | No |
 | customers_contacts | customers.contacts@v1 | partial | docs/knowledge/customer-pricing-tax.md | No |
 | materials | materials.operations@v1 | partial | docs/knowledge/materials-sell-units.md | No |
+| purchasing | purchasing.operations@v1 | minimal | No domain manual | Yes |
 | settings_permissions | settings.permissions@v1 | partial | docs/knowledge/permissions-roles.md<br>docs/knowledge/customer-pricing-tax.md | No |
 | public_research | research.public@v1 | minimal | No domain manual | Yes |

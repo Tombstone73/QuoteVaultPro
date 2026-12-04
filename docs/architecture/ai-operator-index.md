@@ -16,5 +16,6 @@
 | payments | payments.operations@v1 | invoicing, customers_contacts | mutation, reporting | Manual payment recording and payment notes. |
 | customers_contacts | customers.contacts@v1 | quotes, orders, invoicing, payments | read, mutation, reporting | Customer profiles, commercial terms, contacts, and customer analysis. |
 | materials | materials.operations@v1 | products, pricing, production | read, configuration | Material selection, inventory, and supplier-related operating context. |
+| purchasing | purchasing.operations@v1 | materials, invoicing | read | Vendor and Purchase Order records and supplier purchasing context. |
 | settings_permissions | settings.permissions@v1 | products | read, administration | Organization settings and permission concepts; AI policy controls remain unavailable. |
 | public_research | research.public@v1 | products, materials | research | Public research that remains separate from tenant business authority and persistence references. |

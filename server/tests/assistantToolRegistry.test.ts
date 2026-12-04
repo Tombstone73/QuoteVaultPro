@@ -91,6 +91,10 @@ describe("assistant tool registry", () => {
       "analytics.invoice_activity",
       "analytics.invoice_filter_total",
       "analytics.customer_balance",
+      "vendors.search",
+      "vendors.get",
+      "purchase_orders.search",
+      "purchase_orders.get",
     ]);
     for (const tool of registry.values()) {
       expect(tool.readOnly).toBe(true);
