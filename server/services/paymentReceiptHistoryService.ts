@@ -20,7 +20,7 @@ function receiptMembershipSql(organizationId: string) {
       ${payments.method} as method, ${payments.provider} as provider,
       coalesce(${payments.providerTransactionId}, ${payments.quickbooksPaymentReference}, ${payments.metadata}->>'reference') as reference,
       coalesce(${payments.notes}, ${payments.note}) as notes,
-      ${canonicalInvoiceCustomerId} as customer_id,
+      ${customers.id} as customer_id,
       coalesce(${customers.companyName}, nullif(trim(concat_ws(' ', ${customerContacts.firstName}, ${customerContacts.lastName})), ''), ${customerContacts.email}) as customer_name,
       ${invoices.id} as invoice_id, coalesce(nullif(trim(${invoices.displayNumber}), ''), case when ${invoices.numberCore} > 0 then ${invoices.numberCore}::text end, ${invoices.invoiceNumber}::text) as invoice_number,
       ${orders.id} as order_id, ${orders.orderNumber} as order_number, ${orders.label} as job_name

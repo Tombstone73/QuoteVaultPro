@@ -20,7 +20,7 @@ export const orderSearchReadDescriptor = defineAssistantReadTool({
 
 export const investigationGetReadDescriptor = defineAssistantReadTool({
   name: "investigation.get",
-  description: "Return one compact current snapshot for a resolved tenant-scoped investigation resource. For production jobs use resource {type:'production_job',id}; the snapshot includes the owning order, linked line, station, step and persisted status. An Order summary is not proof that related resources lack a fact; follow investigation.related for jobs, fulfillment quantities or pickup activity before drawing an absence conclusion.",
+  description: "Return one compact current snapshot for a resolved tenant-scoped investigation resource. For production jobs use resource {type:'production_job',id}. For payments use type payment with the canonical receipt id (batch-, advance- or payment-prefixed) returned by investigation.search or related. Payment snapshots use the native staff receipt read, actual recorded method and receipt-grain totals, with at most 20 allocation entries and explicit allocationCount/allocationsTruncated. Refund allocations retain originalPaymentId; do not sum entries as new collections, infer settlement or net customer balance. An Order summary is not proof that related resources lack a fact; follow investigation.related before drawing an absence conclusion.",
   requiredPermission: "internal_staff", requiredContext: ["trusted_actor"],
   inputSchema: investigationGetInputSchema, resultSchema: investigationGetResultSchema,
   maxResults: 1, timeoutMs: 5_000, dataClassification: "internal", sourceLinkBehavior: "required",

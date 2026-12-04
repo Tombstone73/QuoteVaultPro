@@ -67,7 +67,7 @@ describe("resource-oriented investigation service", () => {
     }
   });
   test("defines the approved investigation graph without a generic resource type", () => {
-    expect(Object.keys(investigationResourceDescriptors)).toEqual(["order", "customer", "order_line", "production_job", "fulfillment", "pickup_activity", "shipment", "invoice", "contact", "quote", "artwork"]);
+    expect(Object.keys(investigationResourceDescriptors)).toEqual(["order", "customer", "order_line", "production_job", "fulfillment", "pickup_activity", "shipment", "invoice", "contact", "quote", "artwork", "payment"]);
     expect(investigationResourceDescriptors.order.relations).toEqual(expect.arrayContaining(["belongs_to_customer", "contains_line", "has_production_job", "has_fulfillment_workspace", "fulfills_order", "invoices_order", "originated_from_quote", "has_artwork"]));
     expect(investigationResourceDescriptors.fulfillment.relations).toEqual(["has_fulfillment_workspace", "has_pickup_activity", "fulfills_order"]);
     expect(investigationResourceDescriptors.pickup_activity.relations).toEqual(["has_pickup_activity"]);

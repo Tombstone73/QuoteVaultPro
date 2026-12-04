@@ -1,6 +1,7 @@
 import { beforeAll, describe, expect, it, jest } from "@jest/globals";
 
 jest.unstable_mockModule("../services/assistant/assistantToolAdapters", () => ({ createStage2AssistantToolAdapters: () => ({}) }));
+jest.unstable_mockModule("../db", () => ({ db: {} }));
 
 let createMcpAssistantReadBridge: typeof import("../services/mcp/assistantReadBridge").createMcpAssistantReadBridge;
 let assistantToolRegistry: typeof import("../services/assistant/toolRegistry").assistantToolRegistry;
@@ -12,13 +13,15 @@ beforeAll(async () => {
 const owner = { userId: "employee_1", email: "owner@example.com", organizationId: "org_1", organizationRole: "owner" };
 
 describe("canonical MCP read bridge", () => {
-  it("automatically discovers every registered owner read that has an adapter and no page dependency", () => {
+  it("preserves the previously exposed owner reads", () => {
     const adapters = Object.fromEntries(Array.from(assistantToolRegistry.keys()).map((name) =>
       [name, { execute: async () => ({ status: "not_found", data: null }) }])) as any;
     const discovered = createMcpAssistantReadBridge(adapters).discover(owner, "", 0, 30);
-    const expected = Array.from(assistantToolRegistry.values()).filter((tool) => !tool.requiredContext.includes("page_context"));
-    expect(discovered.total).toBe(expected.length);
-    expect(discovered.capabilities.map((item) => item.name)).toEqual(expected.map((tool) => tool.name));
+    expect(discovered.capabilities.map((item) => item.name).sort()).toEqual([
+      "search.global", "investigation.search", "investigation.get", "investigation.related", "investigation.history", "quotes.search", "quotes.get_detail", "customers.get_summary", "orders.get_summary", "orders.search", "products.get_summary", "products.get_pricing", "reports.operational_summary", "production.get_queue_summary", "operations.get_attention_summary", "orders.get_due_summary", "production.get_completed_jobs", "production.list_jobs", "analytics.resolve_customer", "analytics.customer_product_sales", "analytics.customer_uninvoiced_orders", "analytics.invoice_activity", "analytics.invoice_filter_total", "analytics.customer_balance", "vendors.search", "vendors.get", "purchase_orders.search", "purchase_orders.get",
+    ].sort());
+    expect(JSON.stringify(discovered.capabilities.filter((item) => item.name.startsWith("investigation.")))).not.toMatch(/payment|applies_to_invoice/i);
+    expect(discovered.resourceTypes).toEqual(["order", "customer", "order_line", "production_job", "fulfillment", "pickup_activity", "shipment", "invoice", "contact", "quote", "artwork"]);
   });
 
   it("discovers actual registered adapters with schemas, pagination, and native resource types", () => {
@@ -47,6 +50,41 @@ describe("canonical MCP read bridge", () => {
     }));
     expect((await bridge.read(owner, "investigation.search", { query: "Acme", organizationId: "org_2" })).status).toBe("not_found");
     expect(execute).toHaveBeenCalledTimes(2);
+  });
+
+  it("denies receipt selectors before execution, including for owners", async () => {
+    const execute = jest.fn(async () => ({ status: "not_found" as const, data: null }));
+    const bridge = createMcpAssistantReadBridge(Object.fromEntries(["search", "get", "related", "history"].map((op) => [`investigation.${op}`, { execute }])));
+    const resource = { type: "payment", id: "batch-1" };
+    for (const name of ["get", "related", "history"]) expect((await bridge.read(owner, `investigation.${name}`, { resource })).status).toBe("rejected");
+    expect((await bridge.read(owner, "investigation.search", { query: "1", resourceTypes: ["invoice", "payment"] })).status).toBe("rejected");
+    expect((await bridge.read(owner, "investigation.related", { resource: { type: "invoice", id: "i" }, relationships: ["applies_to_invoice"] })).status).toBe("rejected");
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  it("constrains default search and every traversal hop without hiding invoices", async () => {
+    const { InvestigationService } = await import("../services/investigation/investigationService");
+    const { createAssistantInvestigationToolAdapters } = await import("../services/assistant/investigationTools");
+    const order = { type: "order", id: "o", label: "Order", href: "/orders/o" } as const;
+    const invoice = { type: "invoice", id: "i", label: "Invoice", href: "/invoices/i" } as const;
+    const payment = { type: "payment", id: "batch-1", label: "Private receipt", href: "/payments?receipt=batch-1" } as const;
+    const service = new InvestigationService({
+      search: async (_org, _query, types) => {
+        expect(types).toContain("invoice"); expect(types).not.toContain("payment");
+        return [invoice, payment].map((resource) => ({ resource, match: "exact", summary: resource.label }));
+      },
+      get: async () => ({ type: "order", resource: order, current: {}, orderNumber: "1", state: "open", fulfillmentStatus: "waiting" }),
+      related: async (_org, resource, relations) => {
+        expect(relations).toContain("invoices_order"); expect(relations).not.toContain("applies_to_invoice");
+        return resource.type === "order" ? [{ from: order, to: invoice, relationship: "invoices_order" }] : [{ from: invoice, to: payment, relationship: "applies_to_invoice" }];
+      }, history: async () => [],
+    });
+    const bridge = createMcpAssistantReadBridge(createAssistantInvestigationToolAdapters(service));
+    const search = await bridge.read(owner, "investigation.search", { query: "1" });
+    const related = await bridge.read(owner, "investigation.related", { resource: { type: "order", id: "o" }, depth: 2 });
+    expect(search).toMatchObject({ status: "succeeded", result: { data: { matches: [{ resource: invoice }] } } });
+    expect(related).toMatchObject({ status: "succeeded", result: { data: { edges: [{ from: order, to: invoice, depth: 1 }] } } });
+    expect(JSON.stringify([search, related])).not.toMatch(/batch-1|Private receipt|applies_to_invoice/);
   });
 
   it("rejects writes, page-context reads, unsupported arguments, and uncontracted sensitive fields", async () => {
