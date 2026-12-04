@@ -98,14 +98,14 @@ describe('versioned unit decision',()=>{
     expect(state()).toMatchObject({source,effective:{...source,tax:amount},currency:{tenant:'USD',printed:null,basis:'USD (organization default)'},selections:choices,original,review:null});
     expect((await click(answer)).status).toBe('rejected');
   });
-  test('printed CAD blocks the draft without changing currency or offering tax',async()=>{
+  test('transcribed CAD blocks the draft even without readable original currency or a tax prompt',async()=>{
     const source={...document,currency:'CAD',tax:null};
     const {input,click,state}=await setup(source);
     const result=await click({...input,decision:'yes'});
     const answer={action:'currency' as const,decision:'no' as const,reviewId:'review',sourceAttachmentId,expectedVersion:state().version};
     expect(result.presentation?.cards[0]).toHaveProperty('summary',expect.stringMatching(/CAD.*No amounts were converted.*existing PO/));
     expect(result.presentation?.cards[0]).not.toHaveProperty('details.fieldDecision');
-    expect(state()).toMatchObject({source,effective:source,currency:{tenant:'USD',printed:'CAD',basis:'Not applied'},review:null});
+    expect(state()).toMatchObject({source,effective:source,currency:{tenant:'USD',printed:null,basis:'Not applied'},review:null});
     expect((await click(answer)).status).toBe('rejected');
     expect((await click({...answer,expectedVersion:state().version,decision:'yes'})).status).toBe('rejected');
   });

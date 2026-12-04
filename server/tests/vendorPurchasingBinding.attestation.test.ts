@@ -10,7 +10,7 @@ const scope = { organizationId:"shop", userId:"staff", conversationId:"conversat
 const attachmentId = "aae77222-be94-4773-a5a8-54e2677e5b4a";
 const digest=(v:unknown)=>createHash('sha256').update(JSON.stringify(v,(_k,x)=>x && typeof x==='object' && !Array.isArray(x) ? Object.fromEntries(Object.keys(x).sort().map(k=>[k,x[k]])) : x)).digest('hex');
 const evidence = { documentTitle:"Checkout", vendorName:"Paper Co", invoiceRef:null, currency:"USD", documentDate:null, poNumber:null,
-  lines:[{description:"Paper", vendorSku:"V1", quantity:"1", unit:"case", unitCost:"10", lineTotal:"10", excerpt:"V1 Paper 1 case 10"}],
+  lines:[{description:"Paper", vendorSku:"V1", quantity:"1", unit:"case", unitCost:"10", lineTotal:"10", excerpt:"V1 Paper 1 case @ 10 = 10"}],
   subtotal:"10", tax:"0", freight:"0", otherCharges:[], total:"10" };
 
 function session() {

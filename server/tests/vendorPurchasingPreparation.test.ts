@@ -2,6 +2,7 @@ import { classifyVendorDocument, correctPurchasingReview, pendingPurchasingAnswe
 import { createVendorPurchasingBinding, loadVendorPurchasingProposal, type PurchasingState, type Scope } from "../services/assistant/vendorPurchasingBinding";
 import type { AssistantOperatorTrustedContext } from "../services/assistant/operatorRuntime";
 import { jest } from "@jest/globals";
+import { createHash } from 'node:crypto';
 
 const applyVendorDocument=jest.fn();
 jest.unstable_mockModule("../services/purchasing/vendorDocumentService",()=>({applyVendorDocument}));
@@ -41,13 +42,14 @@ describe("vendor purchasing preparation",()=>{
       expect(purchasingAttestationReason(invoice,JSON.stringify(invoice),false)).toMatch(/complete original/);
     });
   });
-  it.each([null,'$'] as const)('preserves ambiguous or missing paper currency %s and revalidates its default before GO',async printed=>{
+  it.each([[null,null],['$','$'],[null,'USD'],['$','USD']] as const)('preserves paper currency %s despite transcription %s and revalidates its default before GO',async (printed,transcribed)=>{
     let tenant:string|null='USD';
     const currency=jest.fn(async (_org:string)=>tenant);
     const h=session(text.replace('USD',printed ?? '').replace('freight','tax 0.00 freight'),{...catalog,currency});
-    await h.call({mode:'extract',attachmentId,evidence:{...source,currency:printed,tax:'0.00'}});
+    await h.call({mode:'extract',attachmentId,evidence:{...source,currency:transcribed,tax:'0.00'}});
     expect(currency).toHaveBeenCalledWith(scope.organizationId);
-    expect(h.state()).toMatchObject({source:{currency:printed},effective:{currency:printed},review:{target:{kind:'draft'}},currency:{basis:'USD (organization default)'}});
+    expect(h.state()).toMatchObject({source:{currency:transcribed},effective:{currency:transcribed},review:{target:{kind:'draft'}},currency:{printed,basis:'USD (organization default)'}});
+    await expect(loadVendorPurchasingProposal(scope,'task',h.state().fingerprint,h.deps)).resolves.toMatchObject({target:{kind:'draft'}});
     const old=h.state();tenant=null;
     await expect(loadVendorPurchasingProposal(scope,'task',old.fingerprint,h.deps)).rejects.toThrow(/currency provenance/i);
     await h.call({mode:'inspect'},[]);
@@ -55,7 +57,31 @@ describe("vendor purchasing preparation",()=>{
     expect(h.deps.readOriginal).toHaveBeenCalledTimes(1);
     tenant='CAD';await expect(loadVendorPurchasingProposal(scope,'task',h.state().fingerprint,h.deps)).rejects.toThrow();
   });
-  it.each([['CAD','USD','CAD'],[null,'USD','CAD'],['USD','EUR','USD']] as const)('blocks paper %s in tenant %s with original text %s, even after USD correction',async (printed,tenant,marker)=>{
+  it('requires a fresh original check before using a legacy draft with model-derived printed currency',async()=>{
+    const h=session(text.replace('USD','$').replace('freight','tax 0.00 freight'));
+    await h.call({mode:'extract',attachmentId,evidence:{...source,tax:'0.00'}});
+    const {fingerprint:_,sourceChecks,...rest}=h.state();
+    const {currencyFromOriginal:_marker,...checks}=sourceChecks!;
+    const legacy={...rest,sourceChecks:{...checks,printedCurrency:'USD'}};
+    const fingerprint=createHash('sha256').update(JSON.stringify({scope,...legacy},(_k,v)=>v && typeof v==='object' && !Array.isArray(v) ? Object.fromEntries(Object.keys(v).sort().map(k=>[k,v[k]])) : v)).digest('hex');
+    await h.deps.saveState(scope,rest.version,{...legacy,fingerprint});
+    await expect(loadVendorPurchasingProposal(scope,'task',fingerprint,h.deps)).rejects.toThrow(/refresh.*currency/i);
+    await h.call({mode:'inspect'},[]);
+    expect(h.deps.readOriginal).toHaveBeenCalledTimes(2);
+    expect(h.state().currency).toMatchObject({printed:'$',basis:'USD (organization default)'});
+    await expect(loadVendorPurchasingProposal(scope,'task',fingerprint,h.deps)).rejects.toThrow(/stale/i);
+    await expect(loadVendorPurchasingProposal(scope,'task',h.state().fingerprint,h.deps)).resolves.toMatchObject({target:{kind:'draft'}});
+  });
+  it('attributes USD to staff only after a supported currency correction, even when the model already asserted USD',async()=>{
+    const h=session(text.replace('USD','$').replace('freight','tax 0.00 freight'));
+    await h.call({mode:'extract',attachmentId,evidence:{...source,tax:'0.00'}});
+    const old=h.state();
+    await h.call({mode:'correct',expectedVersion:old.version,changes:{header:{currency:'USD'}}},[],undefined,'Currency USD');
+    expect(h.state().currency).toMatchObject({printed:'$',basis:'USD (staff confirmation)'});
+    await expect(loadVendorPurchasingProposal(scope,'task',old.fingerprint,h.deps)).rejects.toThrow(/stale/i);
+    await expect(loadVendorPurchasingProposal(scope,'task',h.state().fingerprint,h.deps)).resolves.toMatchObject({target:{kind:'draft'}});
+  });
+  it.each([['CAD','USD','CAD'],[null,'USD','CAD'],['USD','USD','CAD'],['CAD','USD','$'],['USD','EUR','USD']] as const)('blocks paper %s in tenant %s with original text %s, even after USD correction',async (printed,tenant,marker)=>{
     const h=session(text.replace('USD',marker).replace('freight','tax 0.00 freight'),{...catalog,currency:async()=>tenant});
     await h.call({mode:'extract',attachmentId,evidence:{...source,currency:printed,tax:'0.00'}});
     expect(h.state().review).toBeNull();expect(h.state().blockers.join(' ')).toMatch(/no amounts were converted/i);

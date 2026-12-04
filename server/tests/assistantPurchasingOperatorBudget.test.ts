@@ -64,7 +64,12 @@ async function turn(goal: string, steps: Step[], tools: AssistantOperatorSemanti
   const result = await runtime.run({ goal, taskId: 'fixture-task', conversationMessages:prior?.history, trustedContext: { goal, scope, conversationId: 'fixture-chat', correlationId: 'fixture-turn',task:prior?.task,
     actor: { userId: scope.userId, email: null }, permissions, context: assistantContextEnvelopeSchema.parse({ contextVersion: 'v1', route: '/assistant',
       pageTitle: 'Assistant', capturedAt: '2026-12-01T00:00:00Z', unsavedChanges: false }) } });
-  expect(result.observations.map(o => [o.toolName, o.status])).toEqual(steps.filter(s=>s.tool!=='operator_ask_user').map(s => [s.tool, 'succeeded']));
+  const expectedCalls=steps.filter(s=>s.tool!=='operator_ask_user');
+  if (result.observations.length !== expectedCalls.length) {
+    const data=result.observations.at(-1)?.result?.data as {blockers?:string[]}|undefined;
+    throw new Error(`Operator stopped after ${result.observations.length}/${expectedCalls.length} tool calls: ${result.status}: ${result.response}; blockers: ${data?.blockers?.join(' ')}`);
+  }
+  expect(result.observations.map(o => [o.toolName, o.status])).toEqual(expectedCalls.map(s => [s.tool, 'succeeded']));
   console.log('Synthetic native operator', { goal, status: result.status, toolCalls: steps.length, providerCalls: bytes.length, requestBytes: bytes, totalBytes: bytes.reduce((a,b) => a+b,0) });
   expect(applyVendorDocument).not.toHaveBeenCalled();
   return { result, bytes };
@@ -77,6 +82,7 @@ function raster(width:number,height:number,content:string) {
   return sharp(Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}"><rect width="100%" height="100%" fill="white"/>${content}</svg>`)).png().toBuffer();
 }
 test.each([
+  ...['Tax: $0.00', ''].map(reply => ['GRIMCO', reported, 'BL-PP541507030', 'IM2201-54', reply, 'postfixed supplier rows']),
   ['GRIMCO', reported, 'BL-PP541507030', 'IM2201-54', '', 'fresh'],
   ['Cascade Supply', 'Please turn this confirmation into a draft purchase order.', 'CS-PAPER-7', 'CS-BLUE-4', '', 'fresh'],
   ...['raster-only total', 'omitted raster closing amount', 'image-only financial footer', 'scanned second page', 'omitted printed tax'].map(layout => ['GRIMCO', reported, 'BL-PP541507030', 'IM2201-54', '', layout]),
@@ -85,7 +91,13 @@ test.each([
   ['GRIMCO', reported, 'BL-PP541507030', 'IM2201-54', '0', 'footer metadata and unit Yes'],
   ...["It's tax free", '0.00'].flatMap(answer=>['fresh','legacy tax first'].map(order=>['GRIMCO', reported, 'BL-PP541507030', 'IM2201-54', answer, order])),
 ])('%s: %s (%s, %s); staff tax reply: "%s" (%s)', async (vendorName, goal, film, laminate, reply, order) => {
+  const postfixed = order === 'postfixed supplier rows';
   const lines = [[film, 'Film', '2', '238.00', '476.00'], [laminate, 'Laminate', '3', '163.98', '491.94']].map(([vendorSku, name, quantity, unitCost, lineTotal]) => {
+    if (postfixed) {
+      const descriptionRows = name === 'Film' ? ['Briteline 70/30 Precision Perf', `54" x 150'`] : ['Briteline eSeries IM2201/IM2203', '54" x 50 yd'];
+      const printed = [vendorSku, ...descriptionRows, `$${unitCost} /item ${quantity} /qty $${lineTotal} /total`];
+      return {vendorSku, description:descriptionRows.join(' '), quantity, unit:'item', unitCost, lineTotal, excerpt:printed.join(' '), printed};
+    }
     const description = vendorName === 'GRIMCO' ? (name === 'Film' ? 'Briteline 70/30 Precision Perf 54 in x 150 ft' : 'Briteline eSeries IM2201/IM2203 54 in x 50 yd') : `Coated ${name === 'Film' ? 'Ivory' : 'Blue'} Cover`;
     const unit = vendorName === 'GRIMCO' ? 'item' : 'carton';
     const packaging = unit === 'item' ? '' : '12 sheets per carton';
@@ -95,7 +107,7 @@ test.each([
   const reference = vendorName === 'GRIMCO' ? '36374766' : 'CONF-42';
   const printedTax=order.startsWith('footer metadata') && !reply; // Isolate completeness from provisional-tax policy.
   const evidence = { documentTitle: 'Order Confirmation', vendorName, invoiceRef: reference, documentDate: '2026-12-01', poNumber: null, currency: null,
-    subtotal: '967.94', tax: printedTax?'1.25':null, freight: '0.00', total: printedTax?'969.19':null, otherCharges: [], otherSourceValues:reply ? [] : [{description:'Total before tax',amount:'967.94'}],
+    subtotal: '967.94', tax: printedTax?'1.25':null, freight: '0.00', total: printedTax?'969.19':null, otherCharges: [], otherSourceValues:reply && !postfixed ? [] : [{description:'Total before tax',amount:'967.94'}],
     lines:lines.map(({printed, ...line}) => line) };
   const scanned = order === 'scanned second page', rasterTotal = order === 'raster-only total';
   const missingClose = order === 'omitted raster closing amount';
@@ -112,12 +124,12 @@ test.each([
   for (let index=0;index<lines.length;index++) {
     const line=lines[index]!;
     const page = pdf.addPage([612,792]);
-    if (!reply) page.drawImage(photo,{x:485,y:540,width:72,height:48});
+    if (postfixed || !reply) page.drawImage(photo,{x:485,y:postfixed ? (index===0 ? 485 : 570) : 540,width:72,height:48});
     const rows = [`${vendorName} | Order Confirmation`, `Confirmation ${reference}    Date: 2026-12-01`,
       ...(index === 0 ? ['Bill to: Example Studio, 172 Sample Lane, Reno NV 89502', 'Ship to: Receiving, 63 Fixture Road, Sparks NV 89431',
         'Shipping method: Ground delivery to receiving dock', 'Payment method: VISA **** 4821'] : ['Ship to: Example Studio receiving dock']),
       'Product code / description                 Quantity / price / amount', ...line.printed,
-      ...(index === 0 ? ['Continued on next page'] : ['Merchandise subtotal $967.94', 'Shipping $0.00', ...(reply || missingClose ? [] : ['Total before tax $967.94'])]),
+      ...(index === 0 ? ['Continued on next page'] : ['Merchandise subtotal $967.94', 'Shipping $0.00', ...((reply && !postfixed) || missingClose ? [] : ['Total before tax $967.94'])]),
       ...(index===1 && printedTax ? ['Sales tax $1.25','Total $969.19'] : []),
       ...(index===1 && (rasterTotal || order==='omitted printed tax') ? ['Sales tax $1.25'] : []),
       ...(order.startsWith('footer metadata') ? index===0 ? ['Account number: **** 8174', 'Card ending in 4821', 'Phone: 800.555.0146'] :
@@ -142,14 +154,20 @@ test.each([
   const extracted = await extractAssistantAttachment(buffer, fileName);
   expect(extracted).toMatchObject({mimeType:'application/pdf',pageCount:2,scannedPageNumbers:scanned ? [2] : []});
   const coverage=purchasingTextCoverage(extracted);
-  const imagePages=reply ? [] : [1,2];
+  const imagePages=reply && !postfixed ? [] : [1,2];
   expect(extracted.coverageLimitations).toEqual(imagePages.map(pageNumber=>({code:'pdf_raster_content',pageNumber})));
   expect(coverage.rasterPages).toEqual(imagePages);
   if (scanned) expect(coverage.complete).toBe(false);
   const text = extracted.text;
+  if (postfixed) {
+    expect(text).toContain('$238.00 /item 2 /qty $476.00 /total');
+    expect(text).toContain('$163.98 /item 3 /qty $491.94 /total');
+    expect(text).not.toMatch(/\bUSD\b/i);
+    expect(extracted.pdfRasterPages).toMatchObject(lines.map((l,i)=>({pageNumber:i+1,regions:[{kind:'item_adjacent_candidate',candidateText:expect.arrayContaining([l.vendorSku])}]})));
+  }
   expect(text).toMatch(/\[PDF page 1\][\s\S]*4821/);
   expect(text.includes('Merchandise subtotal $967.94')).toBe(!scanned);
-  expect(text.includes('Total before tax $967.94')).toBe(!reply && !scanned && !missingClose);
+  expect(text.includes('Total before tax $967.94')).toBe((postfixed || !reply) && !scanned && !missingClose);
   if (rasterTotal || missingClose) expect(text).not.toContain('969.19');
   if (order==='omitted printed tax') expect(text).toContain('Sales tax $1.25');
   if (hiddenFooter) {
@@ -165,7 +183,16 @@ test.each([
   const scoped = {...scope,conversationId:'fixture-chat'};
   const catalog:Catalog={ currency: async () => 'USD', vendors: async (org,name) => org === scope.organizationId && name === vendorName ? [{ id: 'vendor', name }] : [], orders: async () => [],
       materials: async (org,vendor,sku) => org === scope.organizationId && vendor === 'vendor' ? lines.filter(l => l.vendorSku === sku).map(l => ({ id: `mat-${l.vendorSku}`, name: l.description,
-          sku: `INTERNAL-${l.vendorSku}`, vendorSku: l.vendorSku, skuMatch: 'vendor', preferredVendorId: vendor, ...(vendorName === 'GRIMCO' ? {type:'roll',materialForm:'roll',width:'54',rollLengthFt:'150',purchaseUnit:sku === film ? 'each' : 'roll',inventoryUnit:'square_foot',conversion:'675'} : {type:'sheet',materialForm:'sheet',purchaseUnit:'case',inventoryUnit:'sheet',conversion:'12'}) })) : [] };
+           sku: `INTERNAL-${l.vendorSku}`, vendorSku: l.vendorSku, skuMatch: 'vendor', preferredVendorId: vendor, ...(vendorName === 'GRIMCO' ? {type:'roll',materialForm:'roll',width:'54',rollLengthFt:'150',purchaseUnit:sku === film ? 'each' : 'roll',inventoryUnit:'square_foot',conversion:'675'} : {type:'sheet',materialForm:'sheet',purchaseUnit:'case',inventoryUnit:'sheet',conversion:'12'}) })) : [] };
+  if (postfixed) {
+    // Native catalog records exist independently of the provider's transcription.
+    const rolls = [
+      {id:'mat-BL-PP541507030', name:'Precision perforated film', sku:'PERF-54', vendorSku:'BL-PP541507030', purchaseUnit:'each'},
+      {id:'mat-IM2201-54', name:'Clear laminate', sku:'LAM-54', vendorSku:'IM2201-54', purchaseUnit:'roll'},
+    ];
+    catalog.materials=async (org,vendor,sku) => org===scope.organizationId && vendor==='vendor' ? rolls.filter(r=>r.vendorSku===sku).map(r=>({...r,
+      skuMatch:'vendor', preferredVendorId:'vendor', type:'roll', materialForm:'roll', width:'54', rollLengthFt:'150', inventoryUnit:'square_foot', conversion:'675'})) : [];
+  }
   const deps:NonNullable<Parameters<typeof createVendorPurchasingBinding>[1]>={ catalog, readState: async reader => {expect(reader).toEqual(scoped);return saved.length ? {id:'fixture-review',state:saved[saved.length-1]!} : null;},
     saveState: async (writer, version, state) => { expect(writer).toEqual(scoped);expect(version).toBe(saved.length);saved.push(state); return 'fixture-review'; }, identity: async () => ({ status: 'new' }) };
   // Exercise the injected-reader path for the regression; controls retain the production original reader.
@@ -175,14 +202,14 @@ test.each([
   };
   const options={ attachmentIds: [attachmentId] };
   const binding = createVendorPurchasingBinding(options, deps);
-  const args = { mode: 'extract', target: 'draft', attachmentId, evidence };
+  const args = { mode: 'extract', target:'draft', attachmentId, evidence };
   const steps:Step[] = [{ tool: 'application.operations', args: { operation } }, { tool: 'attachments.inspect', args: { attachmentId } },
     { tool: 'application.prepare_change', args: { operation, arguments: args } }];
   const propose:Step={tool:'application.prepare_change', args: data => ({operation, arguments:{mode:'propose', expectedVersion:data.version,
      proposals:lines.flatMap((l,i) => {
        if (order==='footer metadata and unit Yes' && i===0) return [];
       const entry=data.catalogLines.find((row:any)=>row.lineIndex===i);
-      expect(entry.candidates).toHaveLength(1);
+       expect(entry?.candidates).toMatchObject([{id:`mat-${l.vendorSku}`,vendorSku:l.vendorSku}]);
       const [candidate]=entry.candidates;
       return [{lineIndex:i,materialId:candidate.id,purchaseUnit:candidate.purchaseUnit,quantity:l.quantity,unitCost:l.unitCost,
         sourceAttachmentId:attachmentId,references:l.printed.map(quote=>({quote}))}];
@@ -268,7 +295,7 @@ test.each([
     expect(taxBlocker).toBeDefined();
     const digest=(v:unknown)=>createHash('sha256').update(JSON.stringify(v,(_k,x)=>x && typeof x==='object' && !Array.isArray(x) ? Object.fromEntries(Object.keys(x).sort().map(k=>[k,x[k]])) : x)).digest('hex');
     const {fingerprint:_hash,unitPrompt:_unit,...snapshot}=state;
-    const facts=await resolvePurchasingReview(scoped.organizationId,evidence,state.selections,catalog,attachmentId,null,false,text);
+    const facts=await resolvePurchasingReview(scoped.organizationId,evidence,state.selections,catalog,attachmentId,state.sourceChecks!.printedCurrency!,false,text);
     const legacy={...snapshot,blockers:[taxBlocker!],fieldPrompt:{field:'tax' as const,materialIds:facts.reviewedMaterials.map(m=>m.id),
       factsFingerprint:digest([facts.vendor,facts.matches,facts.reviewedMaterials,facts.currency])}};
     saved[0]={...legacy,fingerprint:digest({scope:scoped,...legacy})};
@@ -291,7 +318,7 @@ test.each([
     expect(readFile).toHaveBeenCalledTimes(1);
     return;
   }
-  if (reply) {
+  if (reply && !postfixed) {
     expect(result).toMatchObject({status:'awaiting_input',clarification:'single_field'});
     expect(result.missingInformation).toEqual([`vendor_purchasing.tax:${state.version}:${state.fingerprint}`]);
     expect(bytes).toHaveLength(4);
@@ -310,7 +337,7 @@ test.each([
     expect(final).toMatchObject({blockers:[],source:evidence,effective:{...evidence,tax:'0.00'},staffTaxAnswer:{utterance:reply,questionVersion:field.expectedVersion,amount:'0.00'},semanticUnitEvidence:state.semanticUnitEvidence,
       review:{target:{kind:'draft',data:{taxTotal:'0.00',lineItems:lines.map(l=>({materialId:`mat-${l.vendorSku}`,quantityOrdered:l.quantity,unitCost:l.unitCost}))}}}});
     expect(final.review?.target.kind==='draft' && final.review.target.data.expectedTaxProvisional).not.toBe(true);
-    expect(resumed.result.observations[0]).toMatchObject({presentation:{cards:[{kind:'action_proposal',plan:{action:'purchasing.create_draft_from_vendor_document',proposalFingerprint:final.fingerprint}}]}});
+    expect(resumed.result.observations[0]).toMatchObject({result:{data:{requiresGo:true}},presentation:{cards:[{kind:'action_proposal',plan:{action:'purchasing.create_draft_from_vendor_document',proposalFingerprint:final.fingerprint}}]}});
     expect(readFile).toHaveBeenCalledTimes(1);
     return;
   }
@@ -330,13 +357,24 @@ test.each([
     expect(result.observations[3]).toMatchObject({presentation:{cards:[{kind:'action_proposal',plan:{action:'purchasing.create_draft_from_vendor_document',proposalFingerprint:state.fingerprint}}]}});
     return;
   }
-  expect(state).toMatchObject({ source:{tax:null,total:null},effective:{tax:null,total:null}, currency:{tenant:'USD',printed:null}, blockers: [], review: { vendorId:'vendor',
+  expect(state).toMatchObject({ source:{tax:null,total:null},effective:{tax:null,total:null}, currency:{tenant:'USD',printed:'$'}, blockers: [], review: { vendorId:'vendor',
     parameters:expect.arrayContaining([expect.objectContaining({label:'Expected tax (provisional)',value:expect.stringContaining('not verified zero')})]),
     target: { kind:'draft', data: { expectedTaxProvisional:true, taxTotal:'0.00', shippingTotal:'0.00', otherCharges:[], lineItems:
     lines.map(l => ({ materialId:`mat-${l.vendorSku}`, quantityOrdered:l.quantity, unitCost:l.unitCost, vendorSku:l.vendorSku })) } } } });
   expect(result.observations[3]).toMatchObject({ result:{ data:{ requiresGo:true } }, presentation:{ cards:[{ kind:'action_proposal', plan:{
     action:'purchasing.create_draft_from_vendor_document', vendorId:'vendor', proposalId:'fixture-review', proposalFingerprint:state.fingerprint } }] } });
   expect(state.fingerprint).toMatch(/^[a-f0-9]{64}$/);
+  if (postfixed && reply) {
+    const corrected=await turn(reply,[{tool:'application.prepare_change',args:{operation,arguments:{mode:'correct',expectedVersion:state.version,changes:{header:{tax:'0.00'}}}}}],tools,'Review the corrected draft before GO.',{
+      history:[{role:'user',content:goal},{role:'assistant',content:result.response},{role:'user',content:reply}],
+      task:{id:'fixture-task',domain:'purchasing',canonicalProductIntentProposalId:null,entityReferences:[],missingInformation:[]}});
+    const final=saved.at(-1)!;
+    expect(final).toMatchObject({version:state.version+1,source:evidence,effective:{...evidence,tax:'0.00'},blockers:[],
+      review:{target:{kind:'draft',data:{taxTotal:'0.00',shippingTotal:'0.00',lineItems:lines.map(l=>({vendorSku:l.vendorSku,quantityOrdered:l.quantity,unitCost:l.unitCost}))}}}});
+    expect(final.review?.target.kind==='draft' && final.review.target.data.expectedTaxProvisional).not.toBe(true);
+    expect(final.fingerprint).not.toBe(state.fingerprint);
+    expect(corrected.result).toMatchObject({status:'completed',observations:[{result:{data:{requiresGo:true}},presentation:{cards:[{kind:'action_proposal',plan:{action:'purchasing.create_draft_from_vendor_document',proposalFingerprint:final.fingerprint}}]}}]});
+  }
 });
 
 test('follows the order customer into the customer-owned terms, through two authorized reads', async () => {

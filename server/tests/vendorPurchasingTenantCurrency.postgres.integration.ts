@@ -126,8 +126,8 @@ test.each(defaultCases)("%s advances to tax without asserting printed or staff-c
   noCurrencyQuestion(f.cards); expect(field(f.cards).field).toBe("tax");
   expect(saved.source).toEqual(f.evidence); expect(saved.effective.currency).toBeNull(); expect(saved.review).toBeNull();
   expect(rows(f.cards).some(r => /staff correction.*currency/i.test(r.label))).toBe(false);
-  expect(saved.currency).toMatchObject({ printed: null, tenant: basis.includes("system") ? null : "USD", basis });
-  expect(rows(f.cards)).toEqual(expect.arrayContaining([{ label: "Printed currency", value: "not supplied" }, { label: "Applied currency", value: basis }]));
+  expect(saved.currency).toMatchObject({ printed: options.dollar ? "$" : null, tenant: basis.includes("system") ? null : "USD", basis });
+  expect(rows(f.cards)).toEqual(expect.arrayContaining([{ label: "Printed currency", value: options.dollar ? "$" : "not supplied" }, { label: "Applied currency", value: basis }]));
   const before = await snapshot(), tax = field(f.cards);
   const done = await interactWithPurchasingReview(f.owner, permissions, { ...fieldIdentity(tax), action: "tax", amount: "0.00" });
   onlyChanged(before, await snapshot(), interactionWrites); noCurrencyQuestion(done.cards);

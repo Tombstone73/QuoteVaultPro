@@ -3,17 +3,20 @@ import { purchasingMaterialCandidate, resolvePurchasingReview, type Catalog, typ
 type Material = Awaited<ReturnType<Catalog["materials"]>>[number];
 const roll: Material = { id:"m", name:"Film", sku:"film", vendorSku:"F", preferredVendorId:'v', type:"roll", materialForm:"roll", purchaseUnit:"roll", inventoryUnit:"each", conversion:"1", width:"54.00", rollLengthFt:"150.00" };
 const size = "54 inches x 50 yards";
-async function review(printed:string, unit:string|null="item", description="Film", material:Partial<Material>={}, selections:Selections={materials:{}}, more:Material[]=[]) {
+async function review(printed:string, unit:string|null="item", description="Film", material:Partial<Material>={}, selections:Selections={materials:{}}, more:Material[]=[], cite=false) {
   const e:Evidence = { documentTitle:"Estimate", invoiceRef:null, poNumber:null, vendorName:"Mill", documentDate:"2026-12-02", currency:"USD", tax:"0", freight:"0", subtotal:"20", total:"20", otherCharges:[],
     lines:[{ description, vendorSku:"F", quantity:"2", unitCost:"10.00", lineTotal:"20", unit, excerpt:`F Film; ${printed}; 2 ${unit} @ 10.00 = 20` }] };
   return resolvePurchasingReview("org", e, {target:"draft", ...selections}, {
     currency:async()=>"USD", vendors:async()=>[{id:"v",name:"Mill"}], materials:async()=>[{...roll,...material},...more], orders:async()=>[],
-  },'original',e.currency,false,e.lines[0]!.excerpt);
+  },'original',e.currency,false,e.lines[0]!.excerpt,cite ? [{lineIndex:0,materialId:'m',sourceAttachmentId:'original',purchaseUnit:'roll',quantity:'2',unitCost:'10.00',references:[{quote:e.lines[0]!.excerpt}]}] : []);
 }
 
 describe("source roll packaging and native dimensions",()=>{
   it.each([[size,"item"],["54\" \u00d7 150'","ea"],["4.5 ft by 1800 in","each"],["1.50 yards x 150.000 feet","item"]])("accepts exactly %s per %s without changing quantities or costs",async (dimensions,unit)=>{
-    const result=await review(`${dimensions}; 1 roll per ${unit}`,unit);
+    const printed=`${dimensions}; 1 roll per ${unit}`;
+    expect(await review(printed,unit)).toMatchObject({target:null,semanticUnitEvidence:[],unitQuestions:[{canConfirm:true}]});
+    const result=await review(printed,unit,'Film',{},{materials:{}},[],true);
+    expect(result.semanticUnitEvidence).toHaveLength(1);
     expect(result.blockers).toEqual([]);
     expect(result.target).toMatchObject({kind:"draft",data:{lineItems:[{quantityOrdered:"2",unitCost:"10.00"}]}});
   });
