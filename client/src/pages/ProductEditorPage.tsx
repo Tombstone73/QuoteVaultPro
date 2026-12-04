@@ -184,6 +184,7 @@ const ProductEditorPage = () => {
   const saveInFlightRef = useRef<boolean>(false);
   // Idempotency: Once product is created, store ID to prevent duplicate creates
   const createdProductIdRef = useRef<string | null>(null);
+  const savedRepairDraftRef = useRef<{ productId: string; draftId: string } | null>(null);
   // One-shot bypass: Allow save-driven navigation without guard prompt
   const allowNextNavRef = useRef<boolean>(false);
   
@@ -610,7 +611,7 @@ const ProductEditorPage = () => {
         };
         // A live Product's normal Save is one server transaction. Its PBV2
         // input comes from ACTIVE; an older unpublished DRAFT stays untouched.
-        if (!effectiveIsNewProduct && product?.isActive) {
+        if (!effectiveIsNewProduct && product?.isActive && !pbv2TreeProviderRef.current?.hasAppliedRepairs()) {
           if (!effectiveProductId || !product.pbv2ActiveTreeVersionId) {
             throw new Error("The live Product version is unavailable. Reload before saving.");
           }
@@ -819,11 +820,21 @@ const ProductEditorPage = () => {
             });
           }
           
+          const savingRepairs = pbv2TreeProviderRef.current?.hasAppliedRepairs() === true;
+          const repairDraftId = requestedDraftTreeVersionId ??
+            (savedRepairDraftRef.current?.productId === targetProductId ? savedRepairDraftRef.current.draftId : null);
           const draftRes = await fetch(`/api/products/${targetProductId}/pbv2/draft`, {
             method: 'PUT',
             credentials: 'include',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ treeJson: normalizedTree, skipAutoActivation: pbv2TreeProviderRef.current?.hasAppliedRepairs() === true }),
+            body: JSON.stringify({
+              treeJson: normalizedTree,
+              skipAutoActivation: savingRepairs,
+              ...(savingRepairs && repairDraftId ? { draftId: repairDraftId } : {}),
+              ...(savingRepairs && product?.isActive && !repairDraftId
+                ? { createDraft: true }
+                : {}),
+            }),
           });
           
           if (!draftRes.ok) {
@@ -842,6 +853,9 @@ const ProductEditorPage = () => {
           
           const draftData = await draftRes.json().catch(() => ({}));
           savedDraftId = typeof draftData?.data?.id === "string" ? draftData.data.id : null;
+          if (savingRepairs && savedDraftId) {
+            savedRepairDraftRef.current = { productId: targetProductId, draftId: savedDraftId };
+          }
           draftAlreadyPublished = draftData?.activationResult?.activated === true;
           if (import.meta.env.DEV) {
             console.log('[PBV2_DRAFT_PUT] ok', { draftId: draftData.data?.id });
@@ -879,7 +893,9 @@ const ProductEditorPage = () => {
         
         // SUCCESS: Both product and its PBV2 configuration saved.
         toast({
-          title: isNewProduct ? "Product Created" : "Product Updated",
+          title: pbv2TreeProviderRef.current?.hasAppliedRepairs() && !deferredLifecycle?.desiredIsActive
+            ? "Product and PBV2 draft saved"
+            : isNewProduct ? "Product Created" : "Product Updated",
           description: isNewProduct
             ? "The product has been created successfully."
             : "The product has been updated successfully."
@@ -1004,15 +1020,6 @@ const ProductEditorPage = () => {
       });
       return;
     }
-    if (pbv2TreeProviderRef.current?.hasAppliedRepairs() &&
-        product && data.isActive !== product.isActive) {
-      toast({
-        title: "Save repairs as a draft first",
-        description: "Review the saved draft before changing product availability.",
-        variant: "destructive",
-      });
-      return;
-    }
     if (import.meta.env.DEV) {
       console.log('[SAVE_PIPELINE] handleSave called', {
         productId: productId || 'new',
@@ -1051,6 +1058,7 @@ const ProductEditorPage = () => {
     }
     // Remount the PBV2 editor from its authoritative server source. Clearing
     // only its dirty flag leaves modified options visible after Discard.
+    savedRepairDraftRef.current = null;
     pbv2TreeProviderRef.current = null;
     pbv2ClearDirtyRef.current = null;
     setPbv2State(null);
@@ -1264,7 +1272,7 @@ const ProductEditorPage = () => {
             ) : null}
             {product?.isActive && requestedDraftTreeVersionId ? (
               <div className="rounded-md border border-amber-500/50 bg-amber-500/10 p-3 text-sm">
-                Reviewing unpublished DRAFT {requestedDraftTreeVersionId}. Save Changes will explicitly publish the configuration shown here as a new live version. The saved DRAFT remains unchanged.
+                Reviewing an unpublished PBV2 draft. Save Changes saves reviewed compatibility repairs to the draft. For ordinary edits, Save Changes asks before publishing a new live version.
               </div>
             ) : null}
             {/* Product sections: Basic Info, Pricing, Materials, Advanced, Images */}

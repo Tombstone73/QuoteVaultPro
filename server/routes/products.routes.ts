@@ -924,6 +924,13 @@ export function registerProductRoutes(
       // A reviewed compatibility repair must remain a DRAFT even for tenants
       // whose ordinary Product Editor saves activate automatically.
       const skipAutoActivation = (req.body as any)?.skipAutoActivation === true;
+      const draftId = typeof req.body?.draftId === "string" ? req.body.draftId : undefined;
+      const createDraft = req.body?.createDraft === true;
+      if ((draftId !== undefined || createDraft) &&
+          (!skipAutoActivation || (draftId !== undefined && (createDraft || !z.string().uuid().safeParse(draftId).success)))) {
+        return res.status(400).json({ success: false, message: "Invalid PBV2 draft target." });
+      }
+
 
       if (!treeJson || typeof treeJson !== "object" || Array.isArray(treeJson)) {
         console.log('[PBV2_DRAFT_PUT] validation failed: treeJson invalid');
@@ -985,7 +992,7 @@ export function registerProductRoutes(
       // option validation and DRAFT persistence are owned by the same
       // transport-independent operation used by confirmed AI edits.
       if (!userId) return res.status(401).json({ success: false, code: "ACTOR_REQUIRED", message: "An authenticated actor is required." });
-      const canonicalSave = await canonicalPbv2OptionConfigurationOperations.saveEditorDraft({ organizationId, actorUserId: userId, productId, treeJson });
+      const canonicalSave = await canonicalPbv2OptionConfigurationOperations.saveEditorDraft({ organizationId, actorUserId: userId, productId, treeJson, draftId, createDraft });
       const draft = canonicalSave.draft;
       if (canonicalSave.sanitizerChanges.length > 0) {
         console.warn('[PBV2_MATRIX_SANITIZER] draft save removed stale matrix references', { productId, orgId: organizationId, changes: canonicalSave.sanitizerChanges });

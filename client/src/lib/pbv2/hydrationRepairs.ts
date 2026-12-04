@@ -15,6 +15,35 @@ function sameValue(left: unknown, right: unknown): boolean {
     keys.every((key) => Object.prototype.hasOwnProperty.call(rightRecord, key) && sameValue(leftRecord[key], rightRecord[key]));
 }
 
+// Older editors seeded optionless products with a zero-valued placeholder.
+const legacyBaseEntry = {
+  id: "node_base_entry",
+  kind: "computed",
+  type: "COMPUTE",
+  status: "ENABLED",
+  key: "base",
+  label: "Base Entry",
+  description: "Base entry node",
+  compute: {
+    expression: { op: "literal", value: 0 },
+    outputs: { value: { type: "number" } },
+  },
+};
+
+export function removeLegacyOptionlessBaseEntry(tree: unknown): unknown {
+  if (!tree || typeof tree !== "object" || Array.isArray(tree)) return tree;
+  const record = tree as Record<string, unknown>;
+  const nodes = record.nodes;
+  if (!nodes || typeof nodes !== "object") return tree;
+  const entries = Object.values(nodes);
+  if (entries.length !== 1 || !sameValue(entries[0], legacyBaseEntry) ||
+      !sameValue(record.edges, []) ||
+      (!sameValue(record.rootNodeIds, [legacyBaseEntry.id]) && !sameValue(record.rootNodeIds, []))) {
+    return tree;
+  }
+  return { ...record, nodes: Array.isArray(nodes) ? [] : {}, rootNodeIds: [] };
+}
+
 export function describeHydrationRepairs(before: unknown, after: unknown): HydrationRepair[] {
   const repairs: HydrationRepair[] = [];
   const visit = (left: unknown, right: unknown, path: string) => {
@@ -53,7 +82,7 @@ export function planPbv2Hydration(
   normalizedTree: unknown,
   repairedFromActive = false,
 ): { tree: unknown; repairs: HydrationRepair[]; hasUserChanges: false } {
-  const repairs = describeHydrationRepairs(persistedTree, normalizedTree);
+  const repairs = describeHydrationRepairs(removeLegacyOptionlessBaseEntry(persistedTree), normalizedTree);
   if (repairedFromActive) {
     repairs.unshift({ path: "draft.treeJson", before: "Unusable DRAFT tree", after: "ACTIVE tree fallback" });
   }

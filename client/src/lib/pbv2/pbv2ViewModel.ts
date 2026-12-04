@@ -14,6 +14,7 @@
 
 import { isEnabledRuntimeOptionNodeV2, type ChoiceMaterialOverride, type ChoicePricingOverride, type OptionNodeV2, type PricingImpact, type VisibilityRule } from '@shared/optionTreeV2';
 import { synchronizeChoiceInventoryConsumptionMaterial } from '@shared/pbv2/materialAuthority';
+import { removeLegacyOptionlessBaseEntry } from './hydrationRepairs';
 import { normalizeLegacyPricingImpact } from './pricing/pricingImpact';
 
 /**
@@ -136,6 +137,7 @@ export function ensureRootNodeIds(treeJson: any): any {
  */
 export function normalizeTreeJson(treeJson: any): any {
   if (!treeJson || typeof treeJson !== 'object') return treeJson;
+  treeJson = removeLegacyOptionlessBaseEntry(treeJson);
 
   const nodesRaw = treeJson.nodes || {};
   const nodes = Array.isArray(nodesRaw) ? nodesRaw : Object.values(nodesRaw);
