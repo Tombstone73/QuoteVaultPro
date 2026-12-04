@@ -79,7 +79,7 @@ type UnitAction = Extract<VendorPurchasingInteraction, { action: "unit" }>;
 export function AssistantFieldDecision({ field, disabledReason, onChoice }: {
   field: PurchasingFieldDecision;
   disabledReason?: string;
-  onChoice: (action: Extract<VendorPurchasingInteraction, { action: "currency" | "tax" }>) => Promise<unknown>;
+  onChoice: (action: Extract<VendorPurchasingInteraction, { action: "currency" | "tax" | "separate" }>) => Promise<unknown>;
 }) {
   const { heading, disabled, status, send } = useReviewAction(onChoice, disabledReason);
   const [amount, setAmount] = React.useState("");
@@ -89,7 +89,7 @@ export function AssistantFieldDecision({ field, disabledReason, onChoice }: {
   const identity = { reviewId, expectedVersion, sourceAttachmentId };
   return <div className="min-w-0 space-y-3">
     <h4 data-review-question ref={heading} tabIndex={-1} className="break-words text-base font-semibold">{field.question}</h4>
-    {field.field === "currency" ? <div className="flex flex-wrap gap-2">
+    {field.field === "separate" ? <Button type="button" size="sm" disabled={disabled} onClick={() => void send({ ...identity, action: "separate" })}>Prepare a separate draft for review</Button> : field.field === "currency" ? <div className="flex flex-wrap gap-2">
       <Button type="button" size="sm" disabled={disabled} onClick={() => void send({ ...identity, action: "currency", decision: "yes" })}>Yes, USD</Button>
       <Button type="button" size="sm" variant="outline" disabled={disabled} onClick={() => void send({ ...identity, action: "currency", decision: "no" })}>No, another currency</Button>
     </div> : <form className="space-y-1.5" onSubmit={event => { event.preventDefault(); if (parsed.success) void send({ ...identity, action: "tax", amount: parsed.data }); }}>

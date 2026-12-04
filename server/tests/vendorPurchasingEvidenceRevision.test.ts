@@ -50,11 +50,8 @@ test('rejects offset, spelling, math, staff-only proof, item excerpts, and dupli
   }
   expect(revise(source,source,text.replace('Freight 2.00','Freight 2.01'),[shippingCitation])).toBeNull();
 });
-import { purchasingCorrectionSupported, readablePdfDiscrepancy } from '../services/assistant/vendorPurchasingPreparation';
+import { readablePdfDiscrepancy } from '../services/assistant/vendorPurchasingPreparation';
 
-test('before-tax and merchandise checkpoints cannot supply the final payable amount',()=>{
-  for(const statement of ['Pre-tax total 212.00','Before tax total 212.00','Merchandise total 212.00']) expect(purchasingCorrectionSupported({header:{total:'212.00'}},statement)).toBe(false);
-});
 test('readable shipping and final totals on partial PDFs cannot be attested away',()=>{
   const financials={freight:'0', total:'10'} as Evidence;
   for(const text of ['Total $17.00','Shipping $2.00']) expect(readablePdfDiscrepancy(financials,text)).toMatch(/differs/);

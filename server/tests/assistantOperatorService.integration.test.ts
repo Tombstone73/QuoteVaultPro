@@ -3,6 +3,11 @@ import { assistantContextEnvelopeSchema } from "@shared/assistantContracts";
 import type { AssistantOperatorTaskStore } from "../services/assistant/operatorTaskContext";
 
 process.env.DATABASE_URL ??= "postgresql://readonly:readonly@127.0.0.1:1/quotevault_test";
+const load = jest.fn(async (_scope: unknown, ids: string[], _vision: boolean) => ({ documents: [`current excerpt ${ids.join()}`], images: [] }));
+const persistence = jest.fn<typeof import("../services/aiDiagnosticsService").persistAiDiagnostic>().mockResolvedValue(null);
+jest.unstable_mockModule("../services/aiDiagnosticsService", () => ({ persistAiDiagnostic: persistence }));
+jest.unstable_mockModule("../services/assistantImageAttachments", () => ({ getAssistantImageRows: async () => [], loadAssistantProviderAttachmentContext: load, assistantImageDto: jest.fn() }));
+jest.unstable_mockModule("../services/assistant/vendorPurchasingStore", () => ({ selectPurchasingSource: async () => undefined, recoverPurchasingSource: async () => null, catalogFor: jest.fn() }));
 
 const context = assistantContextEnvelopeSchema.parse({ contextVersion: "v1", route: "/products", pageTitle: "Products", selectedRecordIds: [], activeFilters: [], capturedAt: "2026-08-07T12:00:00.000Z", unsavedChanges: false });
 const scope = { organizationId: "org_1", userId: "user_1" };
@@ -14,7 +19,14 @@ function repository() {
   return {
     listConversations: jest.fn(), createConversation: jest.fn(), updateConversation: jest.fn(), getConversation: jest.fn(async () => conversation),
     getLatestAssistantMessage: jest.fn(async () => [...conversation.messages].reverse().find((message: any) => message.role === "assistant") ?? null),
-    createFoundationTurn: jest.fn(async (input: any) => ({ turnId: "turn_1", correlationId: input.correlationId, status: input.status, conversation, userMessage: { id: "u", conversationId: conversation.id, turnId: "turn_1", role: "user", content: input.message, createdAt: new Date() }, assistantMessage: { id: "a", conversationId: conversation.id, turnId: "turn_1", role: "assistant", content: input.response, structuredCards: input.structuredCards, createdAt: new Date() } })),
+    createFoundationTurn: jest.fn(async (input: any) => {
+      const turnId = `turn_${conversation.messages.length / 2 + 1}`;
+      const common = { conversationId: conversation.id, turnId, correlationId: input.correlationId, createdAt: new Date() };
+      const userMessage = { ...common, id: `u_${turnId}`, role: "user", content: input.message, attachments: input.attachmentIds.map((id: string) => ({ id })) };
+      const assistantMessage = { ...common, id: `a_${turnId}`, role: "assistant", provider: input.provider, content: input.response, structuredCards: input.structuredCards };
+      conversation.messages.push(userMessage, assistantMessage);
+      return { turnId, correlationId: input.correlationId, status: input.status, conversation, userMessage, assistantMessage };
+    }),
   };
 }
 
@@ -71,24 +83,17 @@ function digitechCandidate(details: string) {
 }
 
 describe("AssistantService Operator Runtime integration", () => {
-  test.each(["retry", "unique list match", "multiple sources", "unrelated request", "stale turn", "grant revoked", "staff revoked", "replacement", "source removed"])("rebuilds only currently authorized preparation context: %s", scenario => jest.isolateModulesAsync(async () => {
+  test.each(["retry", "unique list match", "multiple sources", "unrelated request", "stale turn", "grant revoked", "staff revoked", "replacement", "source removed"])("rebuilds only currently authorized preparation context: %s", async scenario => {
     const source = "01000000-0000-4000-8000-000000000001";
     const replacement = "01000000-0000-4000-8000-000000000002";
-    const load = jest.fn(async (_scope: unknown, ids: string[]) => ({ documents: [`current excerpt ${ids.join()}`], images: [] }));
-    jest.doMock("../services/assistantImageAttachments", () => ({ getAssistantImageRows: async () => [], loadAssistantProviderAttachmentContext: load }));
-    jest.doMock("../services/assistant/vendorPurchasingStore", () => ({selectPurchasingSource: async () => undefined, recoverPurchasingSource: async () => null}));
-    jest.doMock("../services/assistantAttachmentExtraction", () => ({}));
-    jest.doMock("../services/assistant/fulfillmentOperationsService", () => ({}));
+    load.mockClear();
     const { AssistantService } = await import("../services/assistant/assistantService");
-    const diagnostics = await import("../services/aiDiagnosticsService");
-    const diagnostic = jest.spyOn(diagnostics, "persistAiDiagnostic").mockResolvedValue(null);
-    try {
       const repo = repository(), tasks = continuingTaskStore(), chat = await repo.getConversation();
       const decisions: any[] = [];
       const operation = "orders.prepare_create";
       const provider = { decide: async (input: any) => {
         decisions.push(input);
-        if (decisions.length === 1) return { kind: "call_tools", calls: [{ toolName: "application.operations", arguments: scenario === "unique list match" ? { query: operation } : { operation } }, { toolName: "attachments.inspect", arguments: { attachmentId: source } }] };
+        if (decisions.length === 1) return { kind: "call_tools", calls: [{ toolName: "application.operations", arguments: scenario === "unique list match" ? { query: "expectedIntakeVersion", entityType: "order" } : { operation } }, { toolName: "attachments.inspect", arguments: { attachmentId: source } }] };
         if (decisions.length === 2) throw new Error("Provider unavailable");
         return { kind: "complete", response: "No changes made." };
       } };
@@ -106,7 +111,8 @@ describe("AssistantService Operator Runtime integration", () => {
       expect(tasks.task.status).toBe("active");
       expect(tasks.task.semanticChanges.inspectedOperationNames).toEqual([operation]);
       expect(JSON.stringify([tasks.task.semanticChanges, first.assistantMessage.structuredCards])).not.toMatch(/inputSchema|private extracted content/);
-      chat.messages.push({ ...first.userMessage, correlationId: first.correlationId, attachments: scenario === "source removed" ? [] : ids.map(id => ({ id })) }, { ...first.assistantMessage, correlationId: scenario === "stale turn" ? "other-turn" : first.correlationId, provider: "operator_runtime" });
+      if (scenario === "source removed") chat.messages[0].attachments = [];
+      if (scenario === "stale turn") chat.messages[1].correlationId = "other-turn";
       const next = service.createTurn(scope, chat.id, scenario === "grant revoked" ? { ...staff, permissions: ["assistant.internal_staff"] } : scenario === "staff revoked" ? actor : staff, { message: scenario === "unrelated request" ? "Continue with a different operation" : "Please continue.", context, attachmentIds: scenario === "replacement" ? [replacement] : [] });
       if (scenario === "source removed" || scenario === "staff revoked") {
         await expect(next).rejects.toMatchObject({ code: scenario === "source removed" ? "ASSISTANT_DOCUMENT_SOURCE_UNAVAILABLE" : "ASSISTANT_DOCUMENT_HISTORY_FORBIDDEN" });
@@ -124,21 +130,11 @@ describe("AssistantService Operator Runtime integration", () => {
         expect(load).toHaveBeenLastCalledWith({ ...scope, conversationId: chat.id }, scenario === "replacement" ? [replacement] : ids, false);
         expect(tasks.task.semanticChanges.inspectedOperationNames).toEqual([]);
       }
-    } finally {
-      diagnostic.mockRestore();
-      jest.dontMock("../services/assistant/vendorPurchasingStore");
-      jest.dontMock("../services/assistantImageAttachments");
-      jest.dontMock("../services/assistantAttachmentExtraction");
-      jest.dontMock("../services/assistant/fulfillmentOperationsService");
-    }
-  }));
-  test("a failed continuation records the terminal decision separately from earlier authorized results", () => jest.isolateModulesAsync(async () => {
-    jest.doMock("../services/assistantAttachmentExtraction", () => ({})); // No documents in this turn.
-    jest.doMock("../services/assistant/fulfillmentOperationsService", () => ({}));
+  });
+  test("a failed continuation records the terminal decision separately from earlier authorized results", async () => {
     const { AssistantService } = await import("../services/assistant/assistantService");
-    const diagnostics = await import("../services/aiDiagnosticsService");
     const { sanitizeAiDiagnosticEnvelope } = await import("@shared/aiDiagnostics");
-    const persistence = jest.spyOn(diagnostics, "persistAiDiagnostic").mockImplementation(async envelope => sanitizeAiDiagnosticEnvelope(envelope));
+    persistence.mockClear().mockImplementationOnce(async envelope => sanitizeAiDiagnosticEnvelope(envelope));
     const info = jest.spyOn(console, "info").mockImplementation(() => {});
     const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
     try {
@@ -160,11 +156,8 @@ describe("AssistantService Operator Runtime integration", () => {
       expect(JSON.stringify([persistence.mock.calls, info.mock.calls, warn.mock.calls])).not.toContain(sentinel);
     } finally {
       info.mockRestore(); warn.mockRestore();
-      persistence.mockRestore();
-      jest.dontMock("../services/assistantAttachmentExtraction");
-      jest.dontMock("../services/assistant/fulfillmentOperationsService");
     }
-  }));
+  });
   test("ordinary free text discovers and invokes the restored conversational intake without an attachment", async () => {
     const { AssistantService } = await import("../services/assistant/assistantService");
     const { orderIntakeService } = await import("../services/assistant/orderIntakeService");
@@ -182,25 +175,37 @@ describe("AssistantService Operator Runtime integration", () => {
       expect(tasks.task.domain).toBe("orders");
     } finally { prepare.mockRestore(); }
   });
-  test("PO corrections resume the durable Order intake before Product topic routing", async () => {
+  test("an active PO intake does not intercept a detour; a later model-selected correction uses its version", async () => {
     const { AssistantService } = await import("../services/assistant/assistantService");
     const { orderIntakeService } = await import("../services/assistant/orderIntakeService");
     const tasks = continuingTaskStore(); tasks.task.domain = "purchase_orders";
     tasks.getActive = jest.fn(async () => tasks.task);
-    const resume = jest.spyOn(orderIntakeService, "continuePurchaseOrder").mockResolvedValue({ handled: true, response: "Review the corrected Yard Signs PO proposal.", cards: [{ kind: "missing_information", title: "PO review", summary: "Review", sourceLinks: [] }] });
-    const provider = { decide: jest.fn(async () => { throw new Error("must resume the pending PO first"); }) };
-    const repo = repository(), chat = await repo.getConversation();
+    const resume = jest.spyOn(orderIntakeService, "continuePurchaseOrder");
+    const version = "a".repeat(64);
+    const inspect = jest.spyOn(orderIntakeService, "inspectPreparation").mockResolvedValue({sessionId: "intake", expectedIntakeVersion: version} as any);
+    const prepare = jest.spyOn(orderIntakeService, "prepareStructuredOrder").mockResolvedValue({handled: true, response: "Corrected PO ready for review.", cards: []});
+    const provider = { decide: jest.fn(async ({ goal, observations }: any) => {
+      if (goal === "What does GO mean?") return {kind: "complete", response: "GO confirms a specific reviewed proposal."};
+      if (!observations.length) return {kind: "call_tools", calls: [{toolName: "orders.inspect_preparation", arguments: {}}]};
+      if (observations.length === 1) return {kind: "call_tools", calls: [{toolName: "orders.prepare_create", arguments: {...observations[0].result.data, lines: {update: [{index: 0, changes: {quantity: 20}}]}}}]};
+      return {kind: "complete", response: "Ready for review."};
+    }) };
+    const repo = repository();
     try {
-      for (const message of ["product should be yard signs", "1. use the product ‘yard signs’ 2. use the PO pricing"]) {
+      for (const message of ["What does GO mean?", "Back to the PO: change the first line to 20."]) {
         const service = new AssistantService(repo as any, { getCapabilities: async () => ({ enabled: true, toolsEnabled: true, providerConfigured: true }) }, undefined, undefined, undefined, undefined, undefined, () => provider as any, tasks, undefined, semanticOnlyExecutor as any, operatorProviderResolver as any);
         const result = await service.createTurn(scope, "conversation_1", { ...actor, permissions: ["assistant.internal_staff", "assistant.orders.create"] }, { message, context });
-        expect(result.assistantMessage.content).toContain("corrected Yard Signs PO proposal");
-        chat.messages.push(result.userMessage, {...result.assistantMessage, provider:'operator_runtime'});
-        expect(resume).toHaveBeenLastCalledWith({ ...scope, conversationId: "conversation_1", message });
-        expect(tasks.task.domain).toBe("purchase_orders");
+        if (message === "What does GO mean?") {
+          expect(result.assistantMessage.content).toContain("GO confirms");
+          expect(inspect).not.toHaveBeenCalled();
+          expect(prepare).not.toHaveBeenCalled();
+        } else {
+          expect(result.assistantMessage.content).toBe("Corrected PO ready for review.");
+          expect(prepare).toHaveBeenCalledWith({...scope, conversationId: "conversation_1", request: {sessionId: "intake", expectedIntakeVersion: version, lines: {update: [{index: 0, changes: {quantity: 20}}]}}});
+        }
       }
-      expect(provider.decide).not.toHaveBeenCalled();
-    } finally { resume.mockRestore(); }
+      expect(resume).not.toHaveBeenCalled();
+    } finally { resume.mockRestore(); inspect.mockRestore(); prepare.mockRestore(); }
   });
   test.each(["chat", "responses"])("service sends persisted topic switches and read follow-ups through the actual %s provider request", async (surface) => {
     const { AssistantService } = await import("../services/assistant/assistantService");
@@ -219,7 +224,7 @@ describe("AssistantService Operator Runtime integration", () => {
     repo.createFoundationTurn.mockImplementation(async (input: any) => {
       const turnId = `turn_${conversation.messages.length / 2}`;
       const userMessage = { role: "user", content: input.message, createdAt: new Date("2026-01-01") };
-      const assistantMessage = { role: "assistant", content: input.response, structuredCards: input.structuredCards, createdAt: userMessage.createdAt };
+      const assistantMessage = { role: "assistant", provider: input.provider, content: input.response, structuredCards: input.structuredCards, createdAt: userMessage.createdAt };
       conversation.messages.push(userMessage, assistantMessage);
       return { turnId, correlationId: input.correlationId, status: input.status, conversation, userMessage, assistantMessage };
     });
@@ -239,9 +244,11 @@ describe("AssistantService Operator Runtime integration", () => {
       if (turn >= 5) {
         expect(current.activeTask.domain).toBe("staff_roles");
         expect(current.activeTask.entityReferences).toEqual([]);
-        expect(current.tools.map((tool: any) => tool.name)).not.toContain("products.apply_existing_operations");
+        const names = (surface === "responses" ? body.tools : current.tools).map((tool: any) => tool.name);
+        expect(names).not.toEqual(expect.arrayContaining([expect.stringMatching(/^products[._]+apply_existing_operations$/)]));
       }
-      const answer = JSON.stringify({ kind: "complete", response: exchanges[turn++][1] });
+      const response = exchanges[turn++][1];
+      const answer = surface === "responses" ? response : JSON.stringify({ kind: "complete", response });
       return new Response(JSON.stringify(surface === "responses"
         ? { status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: answer }] }] }
         : { choices: [{ message: { content: answer }, finish_reason: "stop" }] }), { status: 200, headers: { "content-type": "application/json" } });
@@ -266,10 +273,10 @@ describe("AssistantService Operator Runtime integration", () => {
     const { AssistantService } = await import("../services/assistant/assistantService");
     const repo = repository(); const conversation = await repo.getConversation();
     const old = limit === "messages" ? "Earlier unrelated topic" : "x".repeat(32_000);
-    for (let index = 0; index < 80; index++) conversation.messages.push({ role: index % 2 ? "assistant" : "user", content: old });
+    for (let index = 0; index < 80; index++) conversation.messages.push({ role: index % 2 ? "assistant" : "user", provider: index % 2 ? "operator_runtime" : null, content: old });
     conversation.messages.push({ role: "system", content: "Never forward stored system records as provider instructions." });
     const recent = [{ role: "user", content: "Promote user Zayne to owner permissions." }, { role: "assistant", content: "Staff role changes are deliberately AI-ineligible." }];
-    conversation.messages.push(...recent);
+    conversation.messages.push(recent[0], { ...recent[1], provider: "operator_runtime" });
     const provider = { decide: jest.fn(async (input: any) => {
       expect(input.conversationMessages.length).toBeLessThanOrEqual(40);
       expect(input.conversationMessages.reduce((sum: number, item: any) => sum + item.content.length, 0)).toBeLessThanOrEqual(64_000);
@@ -293,8 +300,8 @@ describe("AssistantService Operator Runtime integration", () => {
     let count = 0;
     repo.createFoundationTurn.mockImplementation(async (input: any) => {
       const turnId = `turn_${++count}`;
-      const userMessage = { id: `u_${count}`, conversationId: conversation.id, turnId, role: "user", content: input.message, createdAt: new Date("2026-08-07T12:00:00Z") };
-      const assistantMessage = { id: `a_${count}`, conversationId: conversation.id, turnId, role: "assistant", content: input.response, structuredCards: input.structuredCards, createdAt: userMessage.createdAt };
+      const userMessage = { id: `u_${count}`, conversationId: conversation.id, turnId, correlationId: input.correlationId, role: "user", content: input.message, attachments: input.attachmentIds.map((id: string) => ({ id })), createdAt: new Date("2026-08-07T12:00:00Z") };
+      const assistantMessage = { id: `a_${count}`, conversationId: conversation.id, turnId, correlationId: input.correlationId, role: "assistant", provider: input.provider, content: input.response, structuredCards: input.structuredCards, createdAt: userMessage.createdAt };
       conversation.messages.push(userMessage, assistantMessage);
       return { turnId, correlationId: input.correlationId, status: input.status, conversation, userMessage, assistantMessage };
     });
@@ -347,7 +354,7 @@ describe("AssistantService Operator Runtime integration", () => {
     const { AssistantService } = await import("../services/assistant/assistantService");
     const { existingProductEditService } = await import("../services/assistant/existingProductEditService");
     const repo = repository(); const tasks = continuingTaskStore(); const conversation = await repo.getConversation();
-    conversation.messages.push({ role: "user", content: "Promote user Zayne to owner permissions." }, { role: "assistant", content: "Staff role changes are intentionally AI-ineligible." });
+    conversation.messages.push({ role: "user", content: "Promote user Zayne to owner permissions." }, { role: "assistant", provider: "operator_runtime", content: "Staff role changes are intentionally AI-ineligible." });
     tasks.task.entityReferences = [{ type: "product", id: "coroplast" }];
     const build = jest.spyOn(existingProductEditService, "buildProposal");
     const provider = { decide: jest.fn(async ({ observations }: any) => observations.length ? { kind: "complete", response: "Staff roles are AI-ineligible. Nothing was prepared." } : { kind: "call_tools", calls: [{ toolName: "products.apply_existing_operations", arguments: { operations: [{ op: "set_product_name", name: "Wrong target" }] } }] }) };
@@ -378,8 +385,8 @@ describe("AssistantService Operator Runtime integration", () => {
         Object.assign(tasks.task, patch);
       }
       const turnId = `turn_${++persistedTurns}`;
-      const userMessage = { id: `user_${persistedTurns}`, conversationId: conversation.id, turnId, role: "user", content: input.message, correlationId: input.correlationId, createdAt: new Date() };
-      const assistantMessage = { id: `assistant_${persistedTurns}`, conversationId: conversation.id, turnId, role: "assistant", content: input.response, structuredCards: input.structuredCards, correlationId: input.correlationId, createdAt: new Date() };
+      const userMessage = { id: `user_${persistedTurns}`, conversationId: conversation.id, turnId, role: "user", content: input.message, attachments: input.attachmentIds.map((id: string) => ({ id })), correlationId: input.correlationId, createdAt: new Date() };
+      const assistantMessage = { id: `assistant_${persistedTurns}`, conversationId: conversation.id, turnId, role: "assistant", provider: input.provider, content: input.response, structuredCards: input.structuredCards, correlationId: input.correlationId, createdAt: new Date() };
       conversation.messages.push(userMessage, assistantMessage);
       return { turnId, correlationId: input.correlationId, status: input.status, conversation, userMessage, assistantMessage };
     });
@@ -513,8 +520,8 @@ describe("AssistantService Operator Runtime integration", () => {
         Object.assign(tasks.task, patch);
       }
       const turnId = `turn_${++persistedTurns}`;
-      const userMessage = { id: `user_${persistedTurns}`, conversationId: persistedConversation.id, turnId, role: "user", content: input.message, correlationId: input.correlationId, createdAt: new Date() };
-      const assistantMessage = { id: `assistant_${persistedTurns}`, conversationId: persistedConversation.id, turnId, role: "assistant", content: input.response, structuredCards: input.structuredCards, correlationId: input.correlationId, createdAt: new Date() };
+      const userMessage = { id: `user_${persistedTurns}`, conversationId: persistedConversation.id, turnId, role: "user", content: input.message, attachments: input.attachmentIds.map((id: string) => ({ id })), correlationId: input.correlationId, createdAt: new Date() };
+      const assistantMessage = { id: `assistant_${persistedTurns}`, conversationId: persistedConversation.id, turnId, role: "assistant", provider: input.provider, content: input.response, structuredCards: input.structuredCards, correlationId: input.correlationId, createdAt: new Date() };
       persistedConversation.messages.push(userMessage, assistantMessage);
       return { turnId, correlationId: input.correlationId, status: input.status, conversation: persistedConversation, userMessage, assistantMessage };
     });
@@ -618,16 +625,16 @@ describe("AssistantService Operator Runtime integration", () => {
       }
       expect(goal).toBe("yes");
       expect(task.pendingAction).toMatchObject({ order: expect.objectContaining({ type: order.type, id: order.id }), orderLine: expect.objectContaining({ type: line.type, id: line.id }), quantity: 500, timing: "today", confirmation: "confirmed" });
-      return { kind: "complete", response: "The 500-piece pickup is prepared for Order 9001; recording it remains unavailable until that protected capability exists." };
+      return { kind: "complete", response: "You confirmed 500 pieces for Order 9001. No pickup preview was prepared or recorded." };
     }) };
     const contextExecutor = (_audit: unknown, semanticTools: readonly any[]) => {
       const semantic = semanticOnlyExecutor(_audit, semanticTools);
       return {
         catalog: () => [{ name: "investigation.get", description: "Read one resolved resource." }, { name: "investigation.related", description: "Read canonical relationships." }, ...semantic.catalog()],
         execute: async ({ toolName, arguments: args, context: trusted }: any) => toolName === "investigation.get"
-          ? { toolName, status: "succeeded", result: { status: "succeeded", data: { snapshot: { resource: order } }, provenance: { sourceLinks: [order], freshness: { capturedAt: "2026-09-30T12:00:00.000Z" } } } }
+          ? { toolName, status: "succeeded", result: { status: "succeeded", data: { snapshot: { type: "order", resource: order, current: {}, orderNumber: "9001", state: "open", fulfillmentStatus: "pending" } }, provenance: { sourceLinks: [order], freshness: { capturedAt: "2026-09-30T12:00:00.000Z" } } } }
           : toolName === "investigation.related"
-            ? { toolName, status: "succeeded", result: { status: "succeeded", data: { root: order, edges: [{ from: order, to: line, relationship: "contains_line" }, { from: order, to: fulfillment, relationship: "has_fulfillment_workspace" }], returnedDepth: 1, truncated: false }, provenance: { sourceLinks: [order, line, fulfillment], freshness: { capturedAt: "2026-09-30T12:00:00.000Z" } } } }
+            ? { toolName, status: "succeeded", result: { status: "succeeded", data: { root: order, edges: [{ from: order, to: line, relationship: "contains_line", depth: 1 }, { from: order, to: fulfillment, relationship: "has_fulfillment_workspace", depth: 1 }], returnedDepth: 1, truncated: false }, provenance: { sourceLinks: [order, line, fulfillment], freshness: { capturedAt: "2026-09-30T12:00:00.000Z" } } } }
             : semantic.execute({ toolName, arguments: args, context: trusted }),
       };
     };
@@ -635,7 +642,8 @@ describe("AssistantService Operator Runtime integration", () => {
 
     await service.createTurn(scope, "conversation_1", { ...actor, permissions: ["assistant.internal_staff"] }, { message: "Find the fixture job for the 5000 signs.", context });
     await service.createTurn(scope, "conversation_1", { ...actor, permissions: ["assistant.internal_staff"] }, { message: "Add another pickup of 500 pieces today.", context });
-    await service.createTurn(scope, "conversation_1", { ...actor, permissions: ["assistant.internal_staff"] }, { message: "yes", context });
+    const confirmation = await service.createTurn(scope, "conversation_1", { ...actor, permissions: ["assistant.internal_staff"] }, { message: "yes", context });
+    expect(confirmation.assistantMessage.structuredCards).toEqual([]);
 
     expect(provider.decide).toHaveBeenCalledTimes(5);
     expect(tasks.updates.at(-1)?.patch.semanticChanges.pendingActionContext).toMatchObject({ confirmation: "confirmed", quantity: 500, timing: "today" });
@@ -846,6 +854,8 @@ describe("AssistantService Operator Runtime integration", () => {
   });
 
   test("keeps an active product task after a provider failure", async () => {
+    const { sanitizeAiDiagnosticEnvelope } = await import("@shared/aiDiagnostics");
+    persistence.mockImplementationOnce(async envelope => sanitizeAiDiagnosticEnvelope(envelope));
     const { AssistantService } = await import("../services/assistant/assistantService");
     const repo = repository(); const tasks = taskStore("proposal_1");
     const provider = { decide: jest.fn(async () => ({ kind: "fail", response: "The AI provider returned an unusable investigation result." })) };
@@ -923,7 +933,11 @@ describe("AssistantService Operator Runtime integration", () => {
       ? ({ kind: "complete", response: "I made 5 Layer the default." })
       : ({ kind: "call_tools", calls: [{ toolName: "products.apply_operations", arguments: { operations: [{ op: "set_option_default", optionGroup: "Layers", value: "5 Layer" }] } }] })) };
     const correction = new AssistantService(repo as any, { getCapabilities: jest.fn(async () => ({ enabled: true, toolsEnabled: true, providerConfigured: true })) }, undefined, undefined, undefined, undefined, product as any, () => correctionProvider, tasks, undefined, semanticOnlyExecutor as any, operatorProviderResolver as any);
-    await correction.createTurn(scope, "conversation_1", { ...actor, permissions: ["assistant.products.update_inactive_draft"] }, { message: "Actually make 5 layer the default instead.", context });
+    const followUp = { message: "Actually make 5 layer the default instead.", context, attachmentIds: [] };
+    // Editing a draft alone is not permission to replay an unclassified pricing card.
+    await expect(correction.createTurn(scope, "conversation_1", { ...actor, permissions: ["assistant.products.update_inactive_draft"] }, followUp)).rejects.toMatchObject({ code: "ASSISTANT_READ_HISTORY_FORBIDDEN" });
+    expect(correctionProvider.decide).not.toHaveBeenCalled();
+    await correction.createTurn(scope, "conversation_1", { ...actor, permissions: ["assistant.products.update_inactive_draft", "assistant.internal_staff", "catalog.read", "finance.read"] }, followUp);
     expect(product.applyCanonicalProductOperations).toHaveBeenCalledWith(expect.objectContaining({ message: "Actually make 5 layer the default instead.", operations: [{ op: "set_option_default", optionGroup: "Layers", value: "5 Layer" }] }));
   });
 
@@ -1159,10 +1173,11 @@ describe("AssistantService Operator Runtime integration", () => {
     }) };
     const service = new AssistantService(repo as any, { getCapabilities: jest.fn(async () => ({ enabled: true, toolsEnabled: true, providerConfigured: true })) }, undefined, undefined, undefined, undefined, undefined, () => provider, tasks, undefined, () => executor as any, operatorProviderResolver as any);
 
-    await service.createTurn(scope, "conversation_1", { ...actor, permissions: ["assistant.internal_staff", "assistant.finance.read"] }, { message: "Look up the Translucent Vinyl - backlit with multilayer printing product we just created and show me its current pricing, defaults, and option dependencies.", context });
+    const productReader = { ...actor, permissions: ["assistant.internal_staff", "catalog.read", "finance.read"] };
+    await service.createTurn(scope, "conversation_1", productReader, { message: "Look up the Translucent Vinyl - backlit with multilayer printing product we just created and show me its current pricing, defaults, and option dependencies.", context });
     expect(tasks.updates.at(-1).patch).toEqual(expect.objectContaining({ domain: "products", status: "active", entityReferences: expect.arrayContaining([expect.objectContaining({ type: "product", id: productId })]) }));
 
-    await service.createTurn(scope, "conversation_1", { ...actor, permissions: ["assistant.internal_staff", "assistant.finance.read"] }, { message: "That's the product I'm talking about. Show me its pricing.", context });
+    await service.createTurn(scope, "conversation_1", productReader, { message: "That's the product I'm talking about. Show me its pricing.", context });
     expect(executor.execute.mock.calls.map(([call]: any[]) => call.toolName)).toEqual(["search.global", "products.get_summary", "products.get_pricing", "products.get_pricing"]);
     expect(repo.createFoundationTurn).toHaveBeenLastCalledWith(expect.objectContaining({ response: "The same product uses the trusted current PBV2 pricing configuration.", mode: "ai_operator_runtime" }));
   });

@@ -23,12 +23,12 @@ describe('versioned unit decision',()=>{
     const deps={catalog:{...catalog,materials:async(_org:string,_vendor:string,sku:string|null)=>[row,laminate].filter(m=>m.vendorSku===sku)},readOriginal:async()=>({original,text:'',complete:false}),readIdentity:async()=>({original}),identity:async()=>({status:'new' as const}),readState:async()=>saved,
       saveState:async(_s:unknown,_previous:number,state:PurchasingState)=>{saved={id:'review',state};return 'review';}};
     const options={attachmentIds:[sourceAttachmentId]},context={scope,conversationId:scope.conversationId,permissions,goal:'Create a new draft PO'};
-    const result=await runPurchasingReview(options,deps,{mode:'extract',evidence:source,target:'draft',attachmentId:sourceAttachmentId},context);
+    const result=await runPurchasingReview(options,deps,{mode:'extract',evidence:source,target:'draft',staffQuote:context.goal,attachmentId:sourceAttachmentId},context);
     const unit=displayed(result);
     const state=()=>saved!.state;
     const input={action:'unit' as const,reviewId:unit.reviewId,expectedVersion:unit.expectedVersion,sourceAttachmentId,lineIndex:0,materialId:row.id};
-    const click=(input:VendorPurchasingInteraction)=>runPurchasingReview(options,deps,{mode:'inspect'},{...context,goal:''},{input,choices:async()=>{throw Error('Not a material search');}});
-    const attest=(subject:string)=>runPurchasingReview(options,deps,{mode:'inspect'},{...context,goal:'It matches the original.',task:{id:'review',domain:'purchasing',canonicalProductIntentProposalId:null,entityReferences:[],missingInformation:[subject]}});
+    const click=(input:VendorPurchasingInteraction)=>runPurchasingReview(options,deps,{mode:'resume_review'},{...context,goal:''},{input,choices:async()=>{throw Error('Not a material search');}});
+    const attest=(subject:string)=>runPurchasingReview(options,deps,{mode:'resume_review'},{...context,goal:'It matches the original.',task:{id:'review',domain:'purchasing',canonicalProductIntentProposalId:null,entityReferences:[],missingInformation:[subject]}});
     return {row,input,click,state,unit,attest};
   }
   test('confirms film and laminate independently before offering one unchanged draft',async()=>{
@@ -126,9 +126,9 @@ test('typed actions only amend a fresh displayed choice; dismissal, search and r
   const deps={catalog,readOriginal:async()=>({original,text:'',complete:false}),readIdentity:async()=>({original}),identity:async()=>({status:'new' as const}),readState:async()=>saved,
     saveState:async(_s:unknown,previous:number,state:PurchasingState)=>{expect(previous).toBe(saved?.state.version??0); saved={id:'review',state}; return saved.id;}};
   const options={attachmentIds:[sourceAttachmentId]}, context={scope,conversationId:scope.conversationId,permissions,goal:'Create a new draft PO'};
-  await runPurchasingReview(options,deps,{mode:'extract',evidence,target:'draft',attachmentId:sourceAttachmentId},context);
+  await runPurchasingReview(options,deps,{mode:'extract',evidence,target:'draft',staffQuote:context.goal,attachmentId:sourceAttachmentId},context);
   const identity={reviewId:'review',sourceAttachmentId,lineIndex:0};
-  const click=(input:VendorPurchasingInteraction)=>runPurchasingReview(options,deps,{mode:'inspect'},{...context,goal:''},{input,choices:async(vendor,line,dismissed)=>rows.filter(r=>!dismissed.includes(r.id) && (input.action==='search' || ('materialId' in input && r.id===input.materialId))).map(r=>purchasingMaterialCandidate(line,r,vendor))});
+  const click=(input:VendorPurchasingInteraction)=>runPurchasingReview(options,deps,{mode:'resume_review'},{...context,goal:''},{input,choices:async(vendor,line,dismissed)=>rows.filter(r=>!dismissed.includes(r.id) && (input.action==='search' || ('materialId' in input && r.id===input.materialId))).map(r=>purchasingMaterialCandidate(line,r,vendor))});
   const initial=state().version;
   expect((await click({...identity,expectedVersion:initial,action:'select',materialId:'extra'})).status).toBe('rejected');
   expect((await click({...identity,expectedVersion:initial,action:'dismiss',materialId:'a'})).status).toBe('succeeded');

@@ -96,13 +96,14 @@ async function fixture(options: FixtureOptions = {}) {
   const context = (goal: string, route = "/purchase-orders") => ({ scope: { organizationId: org, userId: actor }, actor: { userId: actor, email: null, organizationRole: "owner" }, correlationId: randomUUID(), conversationId, permissions, context: page(route), goal });
   await selectPurchasingSource(owner, [attachmentId]);
   const before = await snapshot();
-  const response = await createVendorPurchasingBinding({ attachmentIds: [attachmentId] }).execute({ arguments: { mode: "extract", target: "draft", attachmentId, evidence }, context: context("Prepare a new draft purchase order for my review.") });
+  const staffQuote="Prepare a new draft purchase order for my review.";
+  const response = await createVendorPurchasingBinding({ attachmentIds: [attachmentId] }).execute({ arguments: { mode: "extract", target: "draft",staffQuote, attachmentId, evidence }, context: context(staffQuote) });
   expect(response.status).toBe("succeeded"); onlyChanged(before, await snapshot(), ["ai_operator_tasks"]);
   const cards = response.presentation?.cards ?? [], content = cards.find(c => c.kind === "missing_information")?.kind === "missing_information" ? "Synthetic currency review awaiting staff" : "Synthetic currency review ready";
   const beforePublication = await snapshot();
   expect(await new DrizzleAssistantRepository().createFoundationTurn({ ...owner, actor: { userId: actor, email: null, ipAddress: null, userAgent: null }, message: "Prepare a new draft purchase order from this uploaded invoice.", attachmentIds: [attachmentId], context: page("/purchase-orders"), response: content, correlationId: randomUUID(), status: "responded", structuredCards: cards })).not.toBeNull();
   onlyChanged(beforePublication, await snapshot(), Object.keys(beforePublication).filter(table => table.startsWith("ai_")));
-  const inspect = (route = "/customers") => createVendorPurchasingBinding({ attachmentIds: [] }).execute({ arguments: { mode: "inspect" }, context: context("Review this before creating a PO", route) });
+  const inspect = (route = "/customers") => createVendorPurchasingBinding({ attachmentIds: [] }).execute({ arguments: { mode: "resume_review" }, context: context("Review this before creating a PO", route) });
   return { org, vendorId, materialId, owner, scope, context, inspect, evidence, bytes, sha256, attachmentId, fileId, cards };
 }
 async function readState(f: Awaited<ReturnType<typeof fixture>>) { const saved = await readPurchasingState(f.owner); if (!saved) throw new Error("Synthetic review state missing"); return saved.state; }
@@ -183,7 +184,7 @@ test("page and truncated-history resume retain the same tenant USD basis; only p
   const before = await snapshot(), source = await recoverPurchasingSource(f.owner);
   expect(source?.original).toEqual(initial.original);
   const active = activeDocumentContext(history.slice().reverse(), [], source!.original.attachmentId);
-  const resumed = await createVendorPurchasingBinding({ attachmentIds: active.activeAttachmentIds }).execute({ arguments: { mode: "inspect" }, context: f.context("Create PO", "/dashboard") });
+  const resumed = await createVendorPurchasingBinding({ attachmentIds: active.activeAttachmentIds }).execute({ arguments: { mode: "resume_review" }, context: f.context("Create PO", "/dashboard") });
   expect(resumed.status).toBe("succeeded"); expect(await snapshot()).toEqual(before);
   expect(await readState(f)).toEqual(initial); noCurrencyQuestion(resumed.presentation?.cards ?? []);
   const p = await planFor(f, resumed.presentation?.cards), beforeGo = await snapshot();

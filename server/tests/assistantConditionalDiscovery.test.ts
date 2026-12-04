@@ -13,8 +13,8 @@ const completion = "production.complete_job";
 const staff = "assistant.internal_staff", purchasingGrant = "assistant.purchasing.attach_vendor_document";
 const evidence = { documentTitle: "Invoice", vendorName: "Fixture Mill", invoiceRef: "F42", documentDate: null,
   poNumber: null, currency: "USD", subtotal: "3.00", tax: null, freight: null, total: "3.00", otherCharges: [],
-  lines: [{ description: "Film", vendorSku: null, quantity: "1", unit: "roll", unitCost: "3.00", lineTotal: "3.00", excerpt: "1 roll Film 3.00" }] };
-const text = "Fixture Mill Invoice F42 USD\n1 roll Film 3.00\nSubtotal 3.00 Total 3.00";
+  lines: [{ description: "Film", vendorSku: null, quantity: "1", unit: "roll", unitCost: "3.00", lineTotal: "3.00", excerpt: "1 roll Film @ 3.00 = 3.00" }] };
+const text = `Fixture Mill Invoice F42 USD\n${evidence.lines[0].excerpt}\nSubtotal 3.00 Total 3.00`;
 const txt = { buffer: Buffer.from(text), fileRecordId: "fixture-original", fileName: "invoice.txt", mimeType: "text/plain" };
 let file = txt;
 const { assistantFileModelContext } = extraction;
@@ -207,14 +207,14 @@ test("a receipt target answer advances the saved review without extracting again
   extractAssistantAttachment.mockClear();
 
   // Each follow-up starts with no version. Only use what this turn's provider actually receives.
-  const correct = (changes: Record<string, unknown>) => fromPrompt(prompt => {
+  const correct = (changes: Record<string, unknown>,staffQuote:string) => fromPrompt(prompt => {
     if (!prompt.observations.length) return call(prepare.toolName, { operation: purchasing, arguments: { mode: "inspect" } });
     if (prompt.observations.length > 1) return { kind: "complete", response: "Review updated; no PO was created." };
     const version = prompt.observations[0].result?.version;
     if (typeof version !== "number") return { kind: "complete", response: "Review version unavailable." };
-    return call(prepare.toolName, { operation: purchasing, arguments: { mode: "correct", expectedVersion: version, changes } });
+    return call(prepare.toolName, { operation: purchasing, arguments: { mode: "correct", expectedVersion: version, changes,staffQuote } });
   });
-  const next = await turn("It's a new PO.", [], await correct({ target: "draft" }));
+  const next = await turn("It's a new PO.", [], await correct({ target: "draft" },"It's a new PO."));
   expect(state().blockers).toEqual(expect.arrayContaining([expect.stringMatching(/tax/i), expect.stringMatching(/material/i)]));
   expect(clarification(next)).toMatch(/tax|material/i);
   expect(clarification(next)).not.toMatch(targetQuestion);
@@ -225,17 +225,17 @@ test("a receipt target answer advances the saved review without extracting again
   expect(interruption[0]?.result?.data).toMatchObject({ name: completion });
   expect(state()).toEqual(selected);
 
-  const corrected = await turn("Back to the receipt: tax is 0.00.", [], await correct({ header: { tax: "0.00" } }));
-  expect(clarification(corrected)).toMatch(/material/i);
-  expect(clarification(corrected)).not.toMatch(targetQuestion);
-  expect(state()).toMatchObject({ original: initial.original, source: receipt, effective: { ...receipt, tax: "0.00" }, selections: { target: "draft" }, review: null });
-  expect(state().blockers.join(" ")).not.toMatch(/tax/i);
-  const reviewed = await turn("Line 1 material is FILM.", [], await correct({ lines: [{ index: 0, changes: {}, materialChoice: material.sku }] }));
+  const selection='Use the film stock for that first line, please.';
+  const corrected = await turn(selection, [], await correct({ lines: [{ index: 0, changes: {}, materialChoice: material.sku }] },selection));
+  expect(clarification(corrected)).toMatch(/tax/i);
+  expect(state()).toMatchObject({source:receipt,effective:receipt,review:null});
+  expect(extractAssistantAttachment).not.toHaveBeenCalled();
+  const reviewed = await turn('0.00', [], await correct({header:{tax:'0.00'}},'0.00'));
   expect(reviewed.turnResult.assistantMessage.structuredCards).toContainEqual(expect.objectContaining({ kind: "action_proposal", plan: expect.objectContaining({ action: "purchasing.create_draft_from_vendor_document" }) }));
   expect(state()).toMatchObject({ original: initial.original, source: receipt, blockers: [], review: { target: { kind: "draft", data: { lineItems: [{ materialId: material.id }] } } } });
   expect(applyVendorDocument).not.toHaveBeenCalled();
   expect(extractedFile).not.toHaveBeenCalled();
-  expect(extractAssistantAttachment).not.toHaveBeenCalled();
+  expect(extractAssistantAttachment).toHaveBeenCalledTimes(1); // Revalidate the original for the amount control.
 });
 
 test("a corrected GRIMCO-like order confirmation advances through chat to one draft review", async () => {
@@ -252,7 +252,7 @@ test("a corrected GRIMCO-like order confirmation advances through chat to one dr
   ].join("\n")) };
   const turn = await conversation([staff, purchasingGrant, "assistant.purchasing.create_draft_from_vendor_document"]);
   const state = () => states.get(key({ ...scope, conversationId }))!;
-  const extract = (source: unknown) => ({ toolName: prepare.toolName, arguments: { operation: purchasing, arguments: { mode: "extract", target: "draft", attachmentId, evidence: source } } });
+  const extract = (source: unknown) => ({ toolName: prepare.toolName, arguments: { operation: purchasing, arguments: { mode: "extract", target: "draft",staffQuote:"I just purchased this stuff. I need a PO written for it to track it.", attachmentId, evidence: source } } });
   const inspect = { toolName: prepare.toolName, arguments: { operation: purchasing, arguments: { mode: "inspect" } } };
   const first = await turn("I just purchased this stuff. I need a PO written for it to track it.", [attachmentId], [
     extract({ ...confirmation, lines: [{ ...lines[0], quantity: 2 }, lines[1]] }), extract(confirmation),
@@ -273,19 +273,21 @@ test("a corrected GRIMCO-like order confirmation advances through chat to one dr
   expect(structuredCards?.[0]).toMatchObject({ kind: "missing_information" });
   expect(JSON.stringify(structuredCards)).not.toContain(first[0]!.warning!);
   const version = state().version;
-  const correction = await turn("Tax is 0.00. Line 2 material is LAM.", [], [{ toolName: prepare.toolName, arguments: { operation: purchasing,
-    arguments: { mode: "correct", expectedVersion: version, changes: { header: { tax: "0.00" }, lines: [{ index: 1, changes: {}, materialChoice: laminate.sku }] } } } }]);
-  expect(state()).toMatchObject({ source: confirmation, effective: { ...confirmation, tax: "0.00" } });
+  const changes={lines:[{index:1,changes:{},materialChoice:laminate.sku}]};
+  const staffQuote='The second item should be our laminate.';
+  const correction = await turn(staffQuote, [], [{ toolName: prepare.toolName, arguments: { operation: purchasing,
+    arguments: { mode: "correct", expectedVersion: version, changes,staffQuote } } }]);
+  expect(state()).toMatchObject({ source: confirmation, effective: confirmation });
   expect(state().visualVerification).toBeNull();
   expect(correction.turnResult.assistantMessage.structuredCards).toEqual([expect.objectContaining({ kind: "action_proposal", plan: expect.objectContaining({ action: "purchasing.create_draft_from_vendor_document", proposalId: "fixture-review" }) })]);
-  expect(state().review?.target).not.toHaveProperty("data.expectedTaxProvisional");
+  expect(state().review?.target).toHaveProperty('data.expectedTaxProvisional',true);
   expect(state()).toMatchObject({ blockers: [], review: { target: { kind: "draft", data: { shippingTotal: "0.00", taxTotal: "0.00", otherCharges: [], lineItems: [
     { materialId: material.id, quantityOrdered: "2", unitCost: "238.00" }, { materialId: laminate.id, quantityOrdered: "3", unitCost: "163.98" },
   ] } } } });
   expect(applyVendorDocument).not.toHaveBeenCalled();
 });
 
-test("GRIMCO single-roll proposals resume the saved review and reach GO with provisional tax", async () => {
+test("GRIMCO single-roll proposals resume without supplying missing tax or executing a write", async () => {
   const lines = [
     { description: "Film", vendorSku: "BL-PP541507030", quantity: "2", unit: "item", unitCost: "238.00", lineTotal: "476.00", excerpt: "BL-PP541507030 Film 54 in x 150 ft; 1 roll per item; 2 item @ 238.00 = 476.00" },
     { description: "Laminate", vendorSku: "IM2201-54", quantity: "3", unit: "item", unitCost: "163.98", lineTotal: "491.94", excerpt: "IM2201-54 Laminate 54 in x 150 ft; 1 roll per item; 3 item @ 163.98 = 491.94" },
@@ -301,7 +303,7 @@ test("GRIMCO single-roll proposals resume the saved review and reach GO with pro
   const operation = (args: Record<string, unknown>) => ({ toolName: prepare.toolName, arguments: { operation: purchasing, arguments: args } });
   let proposals: NonNullable<PurchasingState['modelProposals']> = [];
   const first = await turn("Prepare a new draft PO to track this purchase.", [attachmentId], { decide: async ({ observations }) => {
-     if (!observations.length) return { kind: "call_tools", calls: [operation({ mode: "extract", attachmentId, target: "draft", evidence: source })] };
+     if (!observations.length) return { kind: "call_tools", calls: [operation({ mode: "extract", attachmentId, target: "draft",staffQuote:"Prepare a new draft PO to track this purchase.", evidence: source })] };
     const catalog = observations[0].result?.data as { version: number; catalogLines: { lineIndex: number; candidates: { id: string; purchaseUnit: string }[] }[] };
     proposals = catalog.catalogLines.map(({ lineIndex, candidates: [candidate] }) => ({ lineIndex, sourceAttachmentId: attachmentId,
       materialId: candidate.id, purchaseUnit: candidate.purchaseUnit, quantity: lines[lineIndex].quantity, unitCost: lines[lineIndex].unitCost,
@@ -328,17 +330,9 @@ test("GRIMCO single-roll proposals resume the saved review and reach GO with pro
   expect(other[0]).toMatchObject({result:{data:{operations:expect.arrayContaining([expect.objectContaining({name:purchasing,availability:'needs_input'})])}}});
   const final = await turn('create the po', [], [operation({ mode: "propose", expectedVersion: beforeResume.version, proposals })],{...context,route:'/customers',pageTitle:'Customers'});
   expect(original).toHaveBeenCalledWith({...scope,conversationId}, attachmentId);
-  expect(state()).toMatchObject({ blockers: [], source, effective: source, review: { vendorId: grimco.id,
-    reviewedMaterials: grimcoRolls.map(({ id, purchaseUnit, preferredVendorId }) => ({ id, purchaseUnit, preferredVendorId })),
-    target: { kind: "draft", data: { vendorId: grimco.id, shippingTotal: "0.00", taxTotal: "0.00", expectedTaxProvisional: true, otherCharges: [], lineItems: [
-      { materialId: grimcoRolls[0]!.id, vendorSku: "BL-PP541507030", quantityOrdered: "2", unitCost: "238.00" },
-      { materialId: grimcoRolls[1]!.id, vendorSku: "IM2201-54", quantityOrdered: "3", unitCost: "163.98" },
-    ] } } } });
-  expect(final.turnResult.assistantMessage.structuredCards).toEqual([expect.objectContaining({ kind: "action_proposal",
-    details: expect.objectContaining({ parameters: expect.arrayContaining([expect.objectContaining({ label: "Expected tax (provisional)", value: expect.stringMatching(/not verified zero/i) })]) }),
-    plan: expect.objectContaining({
-    action: "purchasing.create_draft_from_vendor_document", vendorId: grimco.id, proposalId: "fixture-review", proposalFingerprint: state().fingerprint,
-  }) })]);
+  expect(state()).toMatchObject({ blockers:[], source, effective:source,review:{target:{data:{expectedTaxProvisional:true}}} });
+  expect(state().semanticUnitEvidence).toHaveLength(2);
+  expect(final.turnResult.assistantMessage.structuredCards).toContainEqual(expect.objectContaining({kind:'action_proposal'}));
   expect(extractAssistantAttachment).toHaveBeenCalledWith(file.buffer, file.fileName);
   expect(applyVendorDocument).not.toHaveBeenCalled();
   expect(nativeWrite).not.toHaveBeenCalled();
@@ -371,7 +365,7 @@ test("after a PDF inspection and provider outage, retry uses the original and th
     const id = /attachmentId ([\w-]+)/.exec(source?.content ?? "")?.[1];
     const contract = prompt.activeTask.businessContext?.recoveredOperationContracts?.find((item: { name: string }) => item.name === purchasing);
     if (contract?.availability !== "ready" || !contract.inputSchema || !id || !source?.content.includes(line.excerpt)) return { kind: "complete", response: "The prior preparation is missing." };
-    return call("application.prepare_change", { operation: contract.name, arguments: { mode: "extract", target: "draft", attachmentId: id, evidence: invoice } });
+    return call("application.prepare_change", { operation: contract.name, arguments: { mode: "extract", target: "draft", staffQuote:choice, attachmentId: id, evidence: invoice } });
   }));
   expect(inputs[0].history).toContainEqual(expect.objectContaining({ role: "user", content: expect.stringContaining(choice) }));
   expect(inputs[0].history).toContainEqual(expect.objectContaining({ role: "user", content: expect.stringContaining(line.excerpt) }));

@@ -992,13 +992,6 @@ export class AssistantService {
       if (request.attachmentIds.length) conversationMessages.length = 0;
       task = { ...task, domain: null, goal: request.message, workingSummary: null, entityReferences: [], missingInformation: [], semanticChanges: {}, canonicalProductIntentProposalId: null, lastObservationSummary: null };
     }
-    if (!reviewSource && !sourceReplaced && task.domain === "purchase_orders" && hasPermission(actor, "assistant.orders.create") && hasPermission(actor, "assistant.internal_staff")) {
-      const continued = await orderIntakeService.continuePurchaseOrder({ organizationId: scope.organizationId, userId: actor.userId, conversationId: conversation.id, message: request.message });
-      if (continued.handled) {
-        await this.operatorTasks.update({ organizationId: scope.organizationId, userId: actor.userId, taskId: task.id, patch: { domain: "purchase_orders", status: "active", workingSummary: continued.response } });
-        return this.persistOperatorResponse(input, { response: continued.response, status: "responded", errorCode: null, cards: continued.cards as AssistantStructuredCard[], audits: [] });
-      }
-    }
     const explicitCreationEntity = resolveExplicitCreationEntity(request.message);
     const resumesProductDraft = Boolean(task.canonicalProductIntentProposalId)
       && /^(?:please\s+)?(?:continue|resume|update|edit)\s+(?:(?:the|this|my|our|current|existing)\s+){0,2}(?:product\s+draft|draft\s+product)\b/i.test(request.message.trim());
@@ -1315,11 +1308,6 @@ export class AssistantService {
         console.info('[AI_OPERATOR_TRACE]', { stage: 'purchasing_preparation', correlationId,
           outcome: result.status !== 'succeeded' ? 'rejected' : evidence?.requiresGo ? 'go_review' : result.pendingQuestion ? 'staff_input' : evidence?.catalogLines?.length ? 'catalog_available' : 'observed' });
         if (input.arguments.mode === 'extract' && result.status === 'succeeded' && Number.isInteger((result.result?.data as {version?:number})?.version)) sourceReviewed = true;
-        // A model may inspect for the version before applying a staff-supplied
-        // correction. Repeating the same field prompt here would end that turn.
-        if (input.arguments.mode === 'inspect' && result.pendingQuestion &&
-          result.presentation?.cards.some(card => card.kind === 'missing_information' && card.details?.fieldDecision) &&
-          (result.result?.data as {version?: number})?.version === reviewSource?.version) return {status: result.status, result: result.result};
         return result;
       }});
     }

@@ -150,11 +150,20 @@ test("a saved review keeps the printed currency separate from the tenant default
   expect(onConfirm.mock.calls).toEqual([[{planId:"draft-plan", expectedPlanVersion:2, confirmationToken:"review-token", context}]]);
 });
 
-function renderField(field: "currency" | "tax", version: number, acknowledgement: string, overrides: {sourceAttachmentId?: string; disabledReason?: string} = {}) {
-  const question = field === "currency" ? "Are the amounts in USD?" : "How much tax did the vendor charge in USD?";
+function renderField(field: "currency" | "tax" | "separate", version: number, acknowledgement: string, overrides: {sourceAttachmentId?: string; disabledReason?: string} = {}) {
+  const question = field==='separate' ? 'Possible existing PO-7. Prepare a separate draft?' : field === "currency" ? "Are the amounts in USD?" : "How much tax did the vendor charge in USD?";
   const details = {reviewKind:"vendor_purchasing", sourceAttachmentId:overrides.sourceAttachmentId ?? headerIdentity.sourceAttachmentId, parameters:[{label:"Original", value:"invoice.pdf"}], acknowledgement, fieldDecision:{...headerIdentity, expectedVersion:version, field, question}};
   act(() => root.render(<article><ResultCards cards={[{kind:"missing_information", title:"Vendor document review", summary:"Review", sourceLinks:[], details}]} context={{} as never} executionPlans={{}} conversationId="chat/A" onCancelPlan={async () => {}} onCreatePlan={async () => {}} onConfirmPlan={async () => {}} onMaterialChoice={postUnit} materialDisabledReason={overrides.disabledReason} /></article>));
 }
+
+test('a separate draft requires a scoped click, not a chat command or GO',async()=>{
+  postUnit.mockReset().mockResolvedValue(undefined);
+  renderField('separate',7,'');
+  expect(host.textContent).toContain('PO-7');
+  await act(async()=>button('Prepare a separate draft for review').click());
+  expect(postUnit.mock.calls).toEqual([[{...headerIdentity,expectedVersion:7,action:'separate'}]]);
+  expect(button('GO')).toBeUndefined();
+});
 
 test.each([["Yes, USD", "yes"], ["No, another currency", "no"]])("unit acknowledgement precedes currency question; %s submits one scoped answer", async (label, decision) => {
   renderUnit();

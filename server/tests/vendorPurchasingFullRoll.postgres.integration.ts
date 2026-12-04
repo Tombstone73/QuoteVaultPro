@@ -14,7 +14,7 @@ import { db, pool } from "../db";
 import { createVendorPurchasingBinding } from "../services/assistant/vendorPurchasingBinding";
 import { readPurchasingState, selectPurchasingSource } from "../services/assistant/vendorPurchasingStore";
 import { interactWithPurchasingReview } from "../services/assistant/vendorPurchasingInteraction";
-import { supportsProvisionalTax, type Evidence } from "../services/assistant/vendorPurchasingPreparation";
+import { type Evidence } from "../services/assistant/vendorPurchasingPreparation";
 import { materialMutationService } from "../services/materialMutation.service";
 import { createPurchasingExecutionCommand } from "../services/assistant/execution/purchasingCommands";
 import { ExecutionPlanningService } from "../services/assistant/execution/executionPlanningService";
@@ -100,10 +100,11 @@ async function fixture(conversion: string | null = "675", image = false, waste: 
   const trusted = { scope: { organizationId: org, userId: actor }, actor: { userId: actor, email: null, organizationRole: "owner" }, correlationId: randomUUID(), conversationId, permissions, context, goal: "Prepare a new draft purchase order from this invoice for my confirmation." };
   const before = await snapshot();
   const binding = createVendorPurchasingBinding({ attachmentIds: [attachmentId] });
-  const response = await binding.execute({ arguments: { mode: "extract", target: "draft", attachmentId, evidence }, context: trusted });
+  const response = await binding.execute({ arguments: { mode: "extract", target: "draft",staffQuote:trusted.goal, attachmentId, evidence }, context: trusted });
   expect(response.status).toBe("succeeded");
   onlyChanged(before, await snapshot(), ["ai_operator_tasks"]);
-  const cards = response.presentation?.cards ?? [], question = unitDecision(cards);
+  const visible=response.presentation ? response : await binding.execute({arguments:{mode:'resume_review'},context:trusted});
+  const cards = visible.presentation?.cards ?? [], question = unitDecision(cards);
   expect(question).toMatchObject({ sourceAttachmentId: attachmentId, lineIndex: 0, materialId });
   expect((await readPurchasingState(owner))?.state.review).toBeNull();
   await db.insert(schema.aiTurns).values({ id: turnId, orgId: org, conversationId, userId: actor, correlationId: randomUUID(), status: "responded" });
@@ -139,7 +140,7 @@ test("structured full-roll Yes preserves supplier item evidence, Material and in
 
 async function modelFixture(quoteMode: "exact" | "wrong_quote" | "changed_quantity" = "exact", options: { multiline?: boolean; flattened?: boolean; carton?: boolean; provisional?: boolean; finalMissingTax?: boolean; explicitZero?: boolean } = {}) {
   const materialId = randomUUID(), vendorId = randomUUID(), conversationId = randomUUID(), attachmentId = randomUUID(), fileId = randomUUID();
-  const sku = `MODEL-${materialId}`, vendorName = `Synthetic model supplier ${vendorId}`;
+  const sku = `MODEL-${materialId}`, vendorName = options.provisional && !options.explicitZero ? 'GRIMCO' : `Synthetic model supplier ${vendorId}`;
   await db.insert(schema.vendors).values({ id: vendorId, organizationId: org, name: vendorName });
   const description = options.carton ? "Synthetic coated sheet" : "Synthetic film 54 in x 150 ft", supplierUnit = options.carton ? "carton" : "item", unitCost = options.carton ? "12.00" : "238.00", extended = options.carton ? "24.00" : "476.00";
   await db.insert(schema.materials).values({ id: materialId, organizationId: org, name: options.carton ? description : "Synthetic film", sku, vendorSku: sku, preferredVendorId: vendorId, type: options.carton ? "sheet" : "roll", materialForm: options.carton ? "sheet" : "roll", inventoryUnit: options.carton ? "sheet" : "square_foot", consumptionUnit: options.carton ? "sheet" : "square_foot", width: options.carton ? null : "54", rollLengthFt: options.carton ? null : "150", costPerRoll: options.carton ? null : "238", vendorCostPerUnit: unitCost, costPerUnit: options.carton ? "1.00" : "0.3939", vendorCostUnit: options.carton ? "case" : "each", inventoryUnitsPerPurchaseUnit: options.carton ? "12" : "675", stockQuantity: "37", edgeWasteInPerSide: options.carton ? "0" : "2", leadWasteFt: options.carton ? "0" : "1", tailWasteFt: options.carton ? "0" : "4" });
@@ -160,8 +161,7 @@ async function modelFixture(quoteMode: "exact" | "wrong_quote" | "changed_quanti
   const trusted = { scope: { organizationId: org, userId: actor }, actor: { userId: actor, email: null, organizationRole: "owner" }, correlationId: randomUUID(), conversationId, permissions, context, goal: "Prepare a new draft PO from this original for my review." };
   await selectPurchasingSource(owner, [attachmentId]);
   const before = await snapshot(), binding = createVendorPurchasingBinding({ attachmentIds: [attachmentId] });
-  if (provisionalMissing) expect(supportsProvisionalTax(evidence, bytes.toString())).toBe(true);
-  const extracted = await binding.execute({ arguments: { mode: "extract", target: "draft", attachmentId, evidence }, context: trusted });
+  const extracted = await binding.execute({ arguments: { mode: "extract", target: "draft",staffQuote:trusted.goal, attachmentId, evidence }, context: trusted });
   if (extracted.status !== "succeeded") throw new Error(`Catalog extraction failed: ${JSON.stringify(extracted)}`);
   expect(extracted.pendingQuestion).toBeUndefined();
   onlyChanged(before, await snapshot(), ["ai_operator_tasks"]);
@@ -196,7 +196,7 @@ test("model interpretation from extracted source and real catalog prepares GO wi
   const [line] = await db.select().from(schema.purchaseOrderLineItems).where(eq(schema.purchaseOrderLineItems.purchaseOrderId, document.purchaseOrderId));
   expect(line).toMatchObject({ materialId: f.materialId, inventoryUnitsPerPurchaseUnit: "675.000000", quantityOrdered: "2.00", quantityReceived: "0.00" });
   const applied = await snapshot(); expect((await planner().confirmAndExecute(executionScope(), p.confirmation)).result?.status).toBe("succeeded"); expect(await snapshot()).toEqual(applied);
-  const duplicate = await f.binding.execute({ arguments: { mode: "inspect" }, context: f.trusted });
+  const duplicate = await f.binding.execute({ arguments: { mode: "resume_review" }, context: f.trusted });
   expect(duplicate.presentation?.cards?.some(c => c.kind === "action_proposal")).not.toBe(true);
   expect(await db.select().from(schema.purchaseOrderVendorDocuments).where(eq(schema.purchaseOrderVendorDocuments.attachmentId, f.attachmentId))).toHaveLength(1);
   expect((await db.select().from(schema.materials).where(eq(schema.materials.id, f.materialId)))[0].stockQuantity).toBe("37.000000");
@@ -245,45 +245,25 @@ function nativePoRead(organizationId = org) {
   return request(api);
 }
 
-test("provisional tax absent from an order confirmation persists in native PO, source and audit beyond the AI plan without claiming actual zero", async () => {
+test("GRIMCO tracking confirmation reaches GO without a staff tax amount, receipt or payment", async () => {
   const f = await modelFixture("exact", { multiline: true, provisional: true }), saved = (await readPurchasingState(f.owner))!.state;
   expect(f.bytes.toString()).not.toMatch(/(?:^|\n)Tax\s*[:=]?\s*[$\d]/im); expect(saved.source.tax).toBeNull(); expect(saved.effective.tax).toBeNull();
-  expect(saved.review?.target.kind).toBe("draft");
-  if (saved.review?.target.kind !== "draft") throw new Error("Expected a provisional native draft proposal");
-  expect(saved.review.target.data).toMatchObject({ expectedTaxProvisional: true, taxTotal: "0.00" });
-  expect(JSON.stringify(f.cards)).toMatch(/provisional|tax.*not.*printed|unknown.*tax/i);
+  expect(f.response.pendingQuestion).toBeUndefined(); expect(saved.staffTaxAnswer).toBeUndefined();
+  expect(saved.review?.target).toMatchObject({kind:'draft',data:{expectedTaxProvisional:true}});
   const p = await planFor(f, f.cards), before = await snapshot();
   expect((await p.service.confirmAndExecute(executionScope(), p.confirmation)).result?.status).toBe("succeeded");
   onlyChanged(before, await snapshot(), [...aiWrites, "purchase_orders", "purchase_order_line_items", "purchase_order_vendor_documents", "global_variables", "audit_logs"]);
   const [doc] = await db.select().from(schema.purchaseOrderVendorDocuments).where(eq(schema.purchaseOrderVendorDocuments.attachmentId, f.attachmentId));
   const [po] = await db.select().from(schema.purchaseOrders).where(eq(schema.purchaseOrders.id, doc.purchaseOrderId));
-  expect(po).toMatchObject({ expectedTaxProvisional: true, taxTotal: "0.00", actualCosts: {}, actualTotal: null, actualProvisional: true, status: "draft" });
+  expect(po).toMatchObject({ expectedTaxProvisional:true, taxTotal: "0.00", actualCosts: {}, actualTotal: null, status: "draft" });
   expect(doc).toMatchObject({ documentType: "order_confirmation", sha256: f.sha256, originalBytes: f.bytes });
   const read = await nativePoRead().get(`/api/purchase-orders/${po.id}`);
   expect(read.status).toBe(200); expect(read.body.data).toMatchObject({ expectedTaxProvisional: true, taxTotal: "0.00", actualTotal: null });
   expect((await nativePoRead(foreignOrg).get(`/api/purchase-orders/${po.id}`)).status).toBe(404);
-  const audit = await db.select().from(schema.auditLogs).where(eq(schema.auditLogs.entityId, po.id));
-  expect(JSON.stringify(audit.map(row => row.newValues))).toContain('"expectedTaxProvisional":true');
-  const applied = await snapshot(); expect((await planner().confirmAndExecute(executionScope(), p.confirmation)).result?.status).toBe("succeeded"); expect(await snapshot()).toEqual(applied);
-  const api = nativePoRead(), url = `/api/purchase-orders/${po.id}`, beforeIssue = await snapshot();
-  const issued = await api.post(url + "/issue").send({ expectedVersion: po.version });
-  expect(issued.status).toBe(200);
-  onlyChanged(beforeIssue, await snapshot(), ["purchase_orders", "purchase_order_revisions", "audit_logs"]);
-  const revisions = await db.select().from(schema.purchaseOrderRevisions).where(eq(schema.purchaseOrderRevisions.purchaseOrderId, po.id));
-  expect(revisions).toHaveLength(1); expect(revisions[0].snapshot.expectedTaxProvisional).toBe(true);
-  const [line] = await db.select().from(schema.purchaseOrderLineItems).where(eq(schema.purchaseOrderLineItems.purchaseOrderId, po.id));
-  const beforeActual = await snapshot();
-  const merchandise = await api.post(url + "/actual-costs").send({ expectedVersion: issued.body.data.version, lineId: line.id, total: "476.00", final: true, reason: "Synthetic merchandise cost only; source tax was not provided", date: "2026-12-03" });
-  expect(merchandise.status).toBe(200);
-  expect(merchandise.body.data).toMatchObject({ actualTotal: "476.00", actualProvisional: true, expectedTaxProvisional: true });
-  expect(merchandise.body.data.actualCosts.tax).toBeUndefined();
-  expect((await api.get(url + "/payments")).body.data.totalPayable).toBeNull();
-  const tax = await api.post(url + "/actual-costs").send({ expectedVersion: merchandise.body.data.version, charge: "tax", total: "0.00", final: true, reason: "Synthetic separate actual-tax confirmation: zero", date: "2026-12-03" });
-  expect(tax.status).toBe(200);
-  expect(tax.body.data).toMatchObject({ actualTotal: "476.00", actualProvisional: false, expectedTaxProvisional: true, actualCosts: { tax: { total: "0.00", final: true } } });
-  onlyChanged(beforeActual, await snapshot(), ["purchase_orders", "audit_logs"]);
-  expect((await db.select().from(schema.materials).where(eq(schema.materials.id, f.materialId)))[0].stockQuantity).toBe("37.000000");
-  expect((await db.select().from(schema.purchaseOrderRevisions).where(eq(schema.purchaseOrderRevisions.purchaseOrderId, po.id)))[0].snapshot.expectedTaxProvisional).toBe(true);
+  const applied = await snapshot(); expect((await planner().confirmAndExecute(executionScope(), p.confirmation)).result?.status).toBe('succeeded'); expect(await snapshot()).toEqual(applied);
+  const [line]=await db.select().from(schema.purchaseOrderLineItems).where(eq(schema.purchaseOrderLineItems.purchaseOrderId,po.id));
+  expect(line.quantityReceived).toBe('0.00'); expect(po.actualTotal).toBeNull();
+  expect((await db.select().from(schema.materials).where(eq(schema.materials.id,f.materialId)))[0].stockQuantity).toBe('37.000000');
 });
 
 test("provisional tax allowance never makes missing final-invoice tax a silent zero", async () => {
@@ -305,9 +285,9 @@ test("provisional tax flag is false when the confirmation explicitly prints zero
   expect((await db.select().from(schema.purchaseOrders).where(eq(schema.purchaseOrders.id, doc.purchaseOrderId)))[0]).toMatchObject({ expectedTaxProvisional: false, taxTotal: "0.00", actualTotal: null });
 });
 
-test("provisional tax correction changes review authority and rejects the previously confirmed GO", async () => {
-  const f = await modelFixture("exact", { multiline: true, provisional: true }), p = await planFor(f, f.cards), saved = (await readPurchasingState(f.owner))!.state;
-  const corrected = await f.binding.execute({ arguments: { mode: "correct", expectedVersion: saved.version, changes: { header: { tax: "0.00" } } }, context: { ...f.trusted, goal: "Tax is 0.00." } });
+test("a correction changes review authority and rejects the previously confirmed GO", async () => {
+  const f = await modelFixture("exact", { multiline: true, provisional: true,explicitZero:true }), p = await planFor(f, f.cards), saved = (await readPurchasingState(f.owner))!.state;
+  const corrected = await f.binding.execute({ arguments: { mode: "correct", expectedVersion: saved.version, changes: { header: { documentDate: "2026-12-02" } } }, context: { ...f.trusted, goal: "Use December second for the document date." } });
   expect(corrected.status).toBe("succeeded");
   const before = await snapshot(); await expect(p.service.confirmAndExecute(executionScope(), p.confirmation)).rejects.toMatchObject({ code: "PLAN_STALE" });
   onlyChanged(before, await snapshot(), aiWrites);

@@ -488,15 +488,10 @@ export class AssistantOperatorRuntime {
             observations.push({ step, toolName: "operator.replan_required", status: "partial", warning: "The user's reply exactly matches an allowed answer to the outstanding question. Reconcile that supplied choice against current task state before asking again; do not infer any other answers.", failureCategory: "clarification_reconciliation", failureCode: "supplied_choice_requires_replan" });
             continue;
           }
-          if (input.trustedContext.task?.pendingAction?.confirmation === "confirmed") {
-            return {
-              status: "completed",
-              response: "Your confirmation applies to the prepared fulfillment pickup. Review and use the protected GO control for that exact preview.",
-              observations,
-              safeWorkingSummary,
-              missingInformation: [],
-              diagnostics: runtimeDiagnostics({ configuredMaxSteps: boundedSteps, stepsConsumed: step, providerDecisionCount, printersHeroToolDecisionCount, continuationCount, finalSynthesisUsed: false }),
-            };
+          if (!clarifiedChoiceReplanUsed && step < boundedSteps && input.trustedContext.task?.pendingAction?.confirmation === "confirmed" && decision.clarification?.kind === "binary_confirmation") {
+            clarifiedChoiceReplanUsed = true;
+            observations.push({ step, toolName: "operator.replan_required", status: "partial", warning: "The pending pickup already has a conversational confirmation, not a protected preview. Resolve any missing target or field before preparing a review. Do not claim a GO control exists without a returned proposal.", failureCategory: "clarification_reconciliation", failureCode: "confirmed_pickup_requires_replan" });
+            continue;
           }
           if (input.trustedContext.task?.activeSemanticProductDraft) {
             return {

@@ -9,7 +9,8 @@ import { OpenAiCompatibleBugReviewProvider } from "../services/ai/providers/conf
 const scope = { organizationId: "fixture-shop", userId: "fixture-staff" }, conversationId = "fixture-conversation";
 const attachmentId = "00000000-0000-4000-8000-000000000042";
 const fileName = "fixture-invoice.txt", mimeType = "text/plain";
-const text = "Fixture Mill Invoice F42 for PO-12 USD\n1 roll Film 3.00\nSubtotal 3.00 Total 3.00";
+const lineExcerpt = "1 roll Film @ 3.00 = 3.00";
+const text = `Fixture Mill Invoice F42 for PO-12 USD\n${lineExcerpt}\nSubtotal 3.00 Total 3.00`;
 const original = jest.fn(async () => ({ fileRecordId: "fixture-original", fileName, mimeType, buffer: Buffer.from(text) }));
 const applyVendorDocument = jest.fn(async () => { throw new Error("GO disabled"); });
 jest.unstable_mockModule("../db", () => ({ db: {}, pool: {}, hasQuoteAttachmentPagesTable: () => false, hasPageCountStatusColumn: () => false }));
@@ -19,15 +20,15 @@ jest.unstable_mockModule("../services/purchasing/vendorDocumentService", () => (
 const operation = "purchasing.prepare_vendor_document";
 const evidence = { documentTitle: "Invoice", vendorName: "Fixture Mill", invoiceRef: "F42", poNumber: "PO-12", currency: "USD",
   documentDate: null, subtotal: "3.00", total: "3.00", tax: null, freight: null, otherCharges: [],
-  lines: [{ description: "Film", vendorSku: null, quantity: "1", unit: "roll", unitCost: "3.00", lineTotal: "3.00", excerpt: "1 roll Film 3.00" }] };
+  lines: [{ description: "Film", vendorSku: null, quantity: "1", unit: "roll", unitCost: "3.00", lineTotal: "3.00", excerpt: lineExcerpt }] };
+const goal = `Review the vendor invoice (attachmentId ${attachmentId}) for attachment to its existing PO.`;
 const calls = [
   { tool: "application.operations", args: { entityType: "purchase_order" } },
   { tool: "application.capabilities", args: { query: "attachments.inspect" } },
   { tool: "application.operations", args: { operation } },
   { tool: "attachments.inspect", args: { attachmentId } },
-  { tool: "application.prepare_change", args: { operation, arguments: { mode: "extract", attachmentId, evidence } } },
+  { tool: "application.prepare_change", args: { operation, arguments: { mode: "extract", attachmentId, evidence, target:'existing', staffQuote:goal } } },
 ];
-const goal = `Review the vendor invoice (attachmentId ${attachmentId}) for attachment to its existing PO.`;
 const finish = "The invoice is ready for review. No change has been applied.";
 
 async function run(provider: "openai" | "deepseek", unavailableAfterReads = false) {
@@ -106,7 +107,7 @@ async function run(provider: "openai" | "deepseek", unavailableAfterReads = fals
       if (step === 4) fourReads = outputs;
     }
     expect(fourReads).toMatchObject([{ data: { operations: [{ name: operation, availability: "ready" }] } },
-      { data: { capabilities: [{ name: "attachments.inspect" }] } }, { data: { name: operation, inputSchema: expect.any(Object), nextTool: "application.prepare_change" } },
+      { data: { capabilities: expect.arrayContaining([expect.objectContaining({ name: "attachments.inspect" })]) } }, { data: { name: operation, inputSchema: expect.any(Object), nextTool: "application.prepare_change" } },
       { data: { fileName, text } }]);
     const prepared = result.observations[4]!;
     expect(prepared).toMatchObject({ result: { data: { requiresGo: true, blockers: [], source: evidence } }, presentation: { cards: [{ kind: "action_proposal",

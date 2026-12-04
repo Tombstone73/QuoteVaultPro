@@ -98,7 +98,8 @@ async function fixture() {
   const binding = createVendorPurchasingBinding({ attachmentIds: [attachmentId] });
   await selectPurchasingSource(owner, [attachmentId]);
   const before = await snapshot();
-  const extracted = await binding.execute({ arguments: { mode: "extract", target: "draft", attachmentId, evidence }, context: context("Prepare a new draft purchase order from this invoice for review.") });
+  const staffQuote="Prepare a new draft purchase order from this invoice for review.";
+  const extracted = await binding.execute({ arguments: { mode: "extract", target: "draft",staffQuote, attachmentId, evidence }, context: context(staffQuote) });
   expect(extracted.status).toBe("succeeded");
   onlyChanged(before, await snapshot(), ["ai_operator_tasks"]);
   const cards = extracted.presentation?.cards ?? [], question = unit(cards);
@@ -107,7 +108,7 @@ async function fixture() {
   expect(published).not.toBeNull();
   onlyChanged(beforePublication, await snapshot(), Object.keys(beforePublication).filter(table => table.startsWith("ai_")));
   const click = (input: VendorPurchasingInteraction) => interactWithPurchasingReview(owner, permissions, input);
-  const inspect = (goal: string, route: string) => createVendorPurchasingBinding({ attachmentIds: [] }).execute({ arguments: { mode: "inspect" }, context: context(goal, route) });
+  const inspect = (goal: string, route: string) => createVendorPurchasingBinding({ attachmentIds: [] }).execute({ arguments: { mode: "resume_review" }, context: context(goal, route) });
   return { materialId, vendorId, owner, context, publish, click, inspect, question, evidence, attachmentId, fileId, originalPath, bytes, sha256 };
 }
 async function resolvedUnits() {
@@ -183,7 +184,7 @@ test("durable recovery survives forty unrelated messages and a native page chang
   const active = activeDocumentContext(shortHistory.slice().reverse(), [], recovered.original.attachmentId);
   expect(active.activeAttachmentIds).toEqual([f.attachmentId]); expect(active.priorAttachmentIds).toEqual([]);
   expect(active.history).toHaveLength(5); expect(activeDocumentContext([], [], recovered.original.attachmentId).activeAttachmentIds).toEqual([f.attachmentId]);
-  const restored = await createVendorPurchasingBinding({ attachmentIds: active.activeAttachmentIds }).execute({ arguments: { mode: "inspect" }, context: f.context("Create PO", "/dashboard") });
+  const restored = await createVendorPurchasingBinding({ attachmentIds: active.activeAttachmentIds }).execute({ arguments: { mode: "resume_review" }, context: f.context("Create PO", "/dashboard") });
   expect(restored.status).toBe("succeeded");
   expect(await snapshot()).toEqual(beforeRecovery);
   const cards = restored.presentation?.cards ?? [], tax = field(cards);

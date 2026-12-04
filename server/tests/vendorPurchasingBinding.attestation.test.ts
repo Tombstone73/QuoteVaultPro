@@ -20,38 +20,77 @@ function session() {
     readOriginal:async()=>({original:{...original},text:"",complete:false}), readIdentity:async()=>({original:{...original}}), identity:async()=>({status:"new" as const}),
     catalog:{currency:async()=>"USD",vendors:async()=>[{id:"v",name:"Paper Co"}],materials:async()=>[{id:"m",name:"Paper",sku:"P1",vendorSku:"V1",purchaseUnit:"case",conversion:"100",inventoryUnit:"each"}],orders:async()=>[]} };
   const call = (args:Record<string,unknown>,goal:string,subjects:string[]=[]) => createVendorPurchasingBinding({attachmentIds:[attachmentId]},deps)
-    .execute({arguments:args,context:{ scope, conversationId:scope.conversationId, goal, task:{missingInformation:subjects},
+    .execute({arguments:{...((args.mode==='extract' || args.mode==='correct') && {staffQuote:goal}),...args},context:{ scope, conversationId:scope.conversationId, goal, task:{missingInformation:subjects},
       permissions:["assistant.internal_staff","assistant.purchasing.attach_vendor_document","assistant.purchasing.create_draft_from_vendor_document"] } as unknown as AssistantOperatorTrustedContext});
   return { original, call, state:()=>row!.state, deps, extract:(tax:string|null="0")=>call({mode:"extract",attachmentId,evidence:{...evidence,tax},target:"draft"},"Create a new draft PO") };
 }
+
+test('reads scoped material candidates without changing the saved review or accepting a selection',async()=>{
+  const h=session(); await h.extract(); const before=h.state();
+  const read={mode:'read_material_evidence',lineIndex:0,expectedVersion:before.version};
+  const lookup=jest.spyOn(h.deps.catalog,'materials');
+  const result=await h.call(read,'Compare the material terms');
+  expect(result.result?.data).toMatchObject({original:{attachmentId,sha256:h.original.sha256},lineIndex:0,source:evidence.lines[0],vendor:{id:'v'},candidates:[{id:'m',conversion:'100',purchaseUnit:'case'}],selectedMaterial:null,requiresGo:false});
+  expect(result.presentation).toBeUndefined();
+  expect(lookup).toHaveBeenCalledWith(scope.organizationId,'v','V1','Paper',null);
+  lookup.mockClear();
+  for(const args of [{...read,materialId:'other'},{...read,expectedVersion:99},{...read,lineIndex:1}]) expect((await h.call(args,'Inspect')).status).toBe('rejected');
+  const denied=await runPurchasingReview({attachmentIds:[attachmentId]},h.deps,read,{scope,conversationId:scope.conversationId,goal:'Inspect',permissions:['assistant.internal_staff','assistant.purchasing.attach_vendor_document']});
+  expect(denied.status).toBe('permission_denied');
+  h.original.sha256='0'.repeat(64);
+  expect((await h.call(read,'Inspect')).status).toBe('rejected');
+  expect(lookup).not.toHaveBeenCalled(); expect(h.state()).toBe(before);
+});
 
 test("answers only the one current verification question, never GO or combined approval",async()=>{
   const h=session(); const prompt=(await h.extract()).pendingQuestion!;
   expect(prompt.question).toMatch(/compare|comparing/i);
   for (const [reply, subjects] of [ ["yes",[]], ["yes",["vendor_purchasing.review"]], ["yes",[prompt.subject,"other"]],
     ["GO",[prompt.subject]], ["Yes, create the PO",[prompt.subject]], ["Yes, but the quantity is wrong",[prompt.subject]], ["Does it match?",[prompt.subject]] ] as const) {
-    await h.call({mode:"inspect"},reply,[...subjects]); expect(h.state().visualVerification).toBeNull(); expect(h.state().review).toBeNull();
+    await h.call({mode:"resume_review"},reply,[...subjects]); expect(h.state().visualVerification).toBeNull(); expect(h.state().review).toBeNull();
   }
-  const result=await h.call({mode:"inspect"},"Yes, everything matches the original.",[prompt.subject]);
+  const result=await h.call({mode:"resume_review"},"Yes, everything matches the original.",[prompt.subject]);
   expect(result.presentation?.cards[0]?.kind).toBe("action_proposal");
   const pinned=h.state().selections.defaultIssueDate!;
   expect(pinned).toMatch(/^\d{4}-\d{2}-\d{2}$/); expect(h.state().review?.documentDate).toBeNull();
   expect(await loadVendorPurchasingProposal(scope,"review",h.state().fingerprint,h.deps)).toMatchObject({target:{data:{issueDate:new Date(`${pinned}T00:00:00Z`)}}});
-  const corrected=await h.call({mode:"correct",expectedVersion:h.state().version,changes:{header:{documentDate:"2026-01-01"}}},"Date 2026-01-01",[prompt.subject]);
+  const corrected=await h.call({mode:"correct",expectedVersion:h.state().version,changes:{header:{documentDate:"2026-01-01"}}},"2026-01-01",[prompt.subject]);
   expect(h.state().visualVerification).toBeNull(); expect(corrected.pendingQuestion!.subject).not.toBe(prompt.subject);
-  await h.call({mode:"inspect"},"yes",[prompt.subject]); expect(h.state().review).toBeNull();
-  await h.call({mode:"inspect"},"yes",[corrected.pendingQuestion!.subject]); expect(h.state().review?.documentDate).toBe("2026-01-01");
+  await h.call({mode:"resume_review"},"yes",[prompt.subject]); expect(h.state().review).toBeNull();
+  await h.call({mode:"resume_review"},"yes",[corrected.pendingQuestion!.subject]); expect(h.state().review?.documentDate).toBe("2026-01-01");
+});
+
+test('legacy selections and GO are unavailable until explicit same-version reprepare from original bytes', async()=>{
+  const h=session(), prompt=(await h.extract()).pendingQuestion!;
+  await h.call({mode:'resume_review'},'yes',[prompt.subject]);
+  const {selectionContract:_,fingerprint:__,...snapshot}=h.state();
+  const legacy={...snapshot,fingerprint:digest({scope,...snapshot})}; await h.deps.saveState(scope,legacy.version,legacy);
+  await expect(loadVendorPurchasingProposal(scope,'review',legacy.fingerprint,h.deps)).rejects.toThrow(/legacy/i);
+  expect((await h.call({mode:'resume_review'},'continue')).status).toBe('rejected');
+  const refresh={mode:'extract',attachmentId,evidence,target:'draft',reprepareVersion:legacy.version};
+  expect((await h.call({...refresh,reprepareVersion:legacy.version-1},'reprepare')).status).toBe('rejected');
+  const result=await h.call(refresh,'reprepare'); expect(result.status).toBe('succeeded');
+  expect(h.state()).toMatchObject({version:legacy.version+1,selectionContract:4,review:null,visualVerification:null});
+  expect(h.state().fingerprint).not.toBe(legacy.fingerprint);
 });
 
 test("a tax question cannot be answered with an attestation; replacement bytes invalidate a fresh prompt",async()=>{
   const h=session(); const tax=(await h.extract(null)).pendingQuestion!;
   expect(tax.question).toMatch(/how much tax/i);
-  await h.call({mode:"inspect"},"I verified the complete vendor document transcription",[tax.subject]);
+  await h.call({mode:"resume_review"},"I verified the complete vendor document transcription",[tax.subject]);
   expect(h.state().visualVerification).toBeNull();
-  const prompt=(await h.call({mode:"correct",expectedVersion:h.state().version,changes:{header:{tax:"0"}}},"no tax",[tax.subject])).pendingQuestion!;
-  expect(h.state()).toMatchObject({source:{tax:null},effective:{tax:'0'},staffTaxAnswer:{basis:'interpretation',utterance:'no tax'}});
+  const answer={mode:"correct",expectedVersion:h.state().version,changes:{header:{tax:"0"}}};
+  const before=h.state();
+  for (const subjects of [[],['vendor_purchasing.review'],[tax.subject,'another question'],[`${tax.subject}:stale`]]) {
+    expect((await h.call(answer,'0',subjects)).status).toBe('rejected');
+    expect(h.state()).toBe(before);
+  }
+  expect((await h.call(answer,"no tax",[tax.subject])).status).toBe('rejected');
+  expect(h.state()).toMatchObject({effective:{tax:null},review:null});
+  const prompt=(await h.call(answer,"0",[tax.subject])).pendingQuestion!;
+  expect(h.state()).toMatchObject({source:{tax:null},effective:{tax:'0'},staffTaxAnswer:{basis:'numeric',utterance:'0'}});
   h.original.sha256="2".repeat(64);
-  expect((await h.call({mode:"inspect"},"yes",[prompt.subject])).status).toBe("rejected");
+  expect((await h.call({mode:"resume_review"},"yes",[prompt.subject])).status).toBe("rejected");
   expect(h.state().visualVerification).toBeNull();
 });
 
@@ -95,7 +134,7 @@ test.each([true,false])('a signed legacy tax-first question can continue directl
   const snapshot={...old,blockers:[facts.blockers.find(b=>b.startsWith('Confirm tax'))!],fieldPrompt:{field:'tax' as const,materialIds:['m'],factsFingerprint:digest([facts.vendor,facts.matches,facts.reviewedMaterials,facts.currency])}};
   await h.deps.saveState(scope,1,{...snapshot,fingerprint:digest({scope,...snapshot})});
   const correct={mode:'correct',expectedVersion:1,changes:{header:{tax:'0.00'}}};
-  const answer=(args:Record<string,unknown>=correct,subjects=['vendor_purchasing.review'])=>call(args,'0.00',subjects);
+  const answer=(args:Record<string,unknown>=correct,subjects=[`vendor_purchasing.tax:1:${h.state().fingerprint}`])=>call(args,'0.00',subjects);
   expect((await answer({...correct,expectedVersion:2})).status).toBe('rejected');
   expect((await answer(correct,['wrong'])).status).toBe('rejected');
   material.conversion='140';expect((await answer()).status).toBe('rejected');material.conversion='150';
@@ -123,13 +162,13 @@ test('recovery offers native investigation before the unit card; scoped Yes and 
   await h.deps.saveState(scope,1,{...legacy,fingerprint:digest({scope,...legacy})});
   const binding=createVendorPurchasingBinding({attachmentIds:[]},h.deps);
   const context={scope,conversationId:scope.conversationId,goal:'Yes',permissions:['assistant.internal_staff','assistant.purchasing.attach_vendor_document','assistant.purchasing.create_draft_from_vendor_document']} as unknown as AssistantOperatorTrustedContext;
-  const inspect=()=>binding.execute({arguments:{mode:'inspect'},context});
+  const inspect=()=>binding.execute({arguments:{mode:'resume_review'},context});
   const recovered=await inspect();
   expect(recovered.pendingQuestion).toBeUndefined();
   expect(recovered.result?.data).toMatchObject({catalogLines:[{lineIndex:0}],version:2});
   expect(h.state().sourceChecks).toMatchObject({version:2,complete:true,reason:null});
   expect((await inspect()).pendingQuestion?.question).toMatch(/Does one supplier item/);
-  const click=(input:MaterialInteraction['input'])=>runPurchasingReview({attachmentIds:[attachmentId]},h.deps,{mode:'inspect'},context,{input,choices:async()=>[]});
+  const click=(input:MaterialInteraction['input'])=>runPurchasingReview({attachmentIds:[attachmentId]},h.deps,{mode:'resume_review'},context,{input,choices:async()=>[]});
   const yes={action:'unit' as const,decision:'yes' as const,reviewId:'review',expectedVersion:2,sourceAttachmentId:attachmentId,lineIndex:0,materialId:'m'};
   expect((await click({...yes,expectedVersion:1})).status).toBe('rejected');
   expect((await click(yes)).pendingQuestion?.question).toMatch(/how much tax/i);
@@ -142,7 +181,7 @@ test('a printed contradictory tax cannot be cleared by answering Yes',async()=>{
   h.deps.readOriginal=async()=>({original:h.original,complete:true,text:`Checkout Paper Co USD\n${evidence.lines[0]!.excerpt}\nSubtotal 10 tax 7 freight 0 total 10`});
   const question=(await h.extract()).pendingQuestion!;
   expect(question.question).toMatch(/printed tax/i);
-  await h.call({mode:'inspect'},'yes',[question.subject]);
+  await h.call({mode:'resume_review'},'yes',[question.subject]);
   expect(h.state().review).toBeNull();
 });
 
@@ -156,11 +195,11 @@ test.each(['partial proposal','invalid citation','unit Yes'] as const)('%s leave
   const binding=createVendorPurchasingBinding({attachmentIds:[attachmentId]},deps);
   const call=(args:Record<string,unknown>)=>binding.execute({arguments:args,context});
   const propose=(i:number,valid=true)=>call({mode:'propose',expectedVersion:h.state().version,proposals:[{lineIndex:i,sourceAttachmentId:attachmentId,materialId:`m-V${i+1}`,purchaseUnit:'roll',quantity:'1',unitCost:'10',references:[{quote:`V${i+1} ${lines[i]!.description}`},{quote:valid?'1 item @ 10 = 10':'fabricated'}]}]});
-  const extracted=await call({mode:'extract',target:'draft',attachmentId,evidence:source});
+  const extracted=await call({mode:'extract',target:'draft',staffQuote:context.goal,attachmentId,evidence:source});
   expect(extracted.result?.data).toMatchObject({catalogLines:[{lineIndex:0},{lineIndex:1}]});
   if(path==='unit Yes') {
-    expect((await call({mode:'inspect'})).pendingQuestion?.question).toMatch(/Line 1:/);
-    const clicked=await runPurchasingReview({attachmentIds:[attachmentId]},deps,{mode:'inspect'},context,{input:{action:'unit',decision:'yes',reviewId:'review',sourceAttachmentId:attachmentId,expectedVersion:1,lineIndex:0,materialId:'m-V1'},choices:async()=>[]});
+    expect((await call({mode:'resume_review'})).pendingQuestion?.question).toMatch(/Line 1:/);
+    const clicked=await runPurchasingReview({attachmentIds:[attachmentId]},deps,{mode:'resume_review'},context,{input:{action:'unit',decision:'yes',reviewId:'review',sourceAttachmentId:attachmentId,expectedVersion:1,lineIndex:0,materialId:'m-V1'},choices:async()=>[]});
     expect(clicked.pendingQuestion).toBeUndefined();
     expect(clicked.presentation?.cards).toMatchObject([{kind:'missing_information',summary:expect.stringMatching(/continue preparing this draft/i),details:{continuePreparation:true,reviewId:'review',expectedVersion:2,sourceAttachmentId:attachmentId}}]);
     const card=clicked.presentation!.cards[0]!;
@@ -168,7 +207,7 @@ test.each(['partial proposal','invalid citation','unit Yes'] as const)('%s leave
     expect(card.details).not.toHaveProperty('unitDecision');
     expect(card.details).not.toHaveProperty('question');
     expect(h.state().review).toBeNull();
-    expect((await call({mode:'inspect'})).result?.data).toMatchObject({catalogLines:[{lineIndex:1}]});
+    expect((await call({mode:'resume_review'})).result?.data).toMatchObject({catalogLines:[{lineIndex:1}]});
   } else {
     const partial=await propose(0,path==='partial proposal');
     expect(partial.pendingQuestion).toBeUndefined();

@@ -133,6 +133,26 @@ describe("CanonicalPbv2OptionConfigurationOperations", () => {
     await expect(state.service.propose({ organizationId: "org_1", productId: "product_1", mutations })).rejects.toMatchObject({ code: "PBV2_CONFIGURATION_INVALID" });
   });
 
+  it("reviews an existing option's stored selling rate and pins its native draft edit to tenant, actor and version", async () => {
+    const state = fixture({ activeOnly: true });
+    const original = state.active().treeJson;
+    original.nodes.input_grommets.choices[1].pricingOverride = { mode: "set_base_rate", unit: "perSqft", appliesTo: "area", amount: 125, label: "Custom" };
+    state.setActiveTree(original);
+    const request = { organizationId: "org_1", productId: "product_1", mutations: [{ kind: "update_choice_selling_rate", input: "Grommets", choice: "Custom", priceCents: 300, basis: "per_square_foot" }] };
+    await expect(state.service.propose({ ...request, organizationId: "org_2" })).rejects.toMatchObject({ code: "PRODUCT_NOT_FOUND" });
+    const proposal = await state.service.propose(request);
+    expect(proposal.changes).toEqual([{ field: "Grommets / Custom selling base rate", before: "$1.25 per square foot", after: "$3.00 per square foot" }]);
+    const confirmed = { ...request, actorUserId: "user_1", expectedTreeId: proposal.sourceTreeId, expectedTreeUpdatedAt: proposal.expectedTreeUpdatedAt };
+    await expect(state.service.execute({ ...confirmed, expectedTreeId: "old" })).rejects.toMatchObject({ code: "PBV2_DRAFT_STALE" });
+    await expect(state.service.execute({ ...confirmed, actorUserId: "" })).rejects.toMatchObject({ code: "ACTOR_REQUIRED" });
+    expect(state.current()).toBeNull();
+    await state.service.execute(confirmed);
+    expect(state.current().treeJson.nodes.input_grommets.choices[1]).toEqual({ ...original.nodes.input_grommets.choices[1], pricingOverride: { ...original.nodes.input_grommets.choices[1].pricingOverride, amount: 300 } });
+    expect(state.active().treeJson).toEqual(original);
+    original.nodes.input_grommets.choices[1].pricingOverride.mode = "add_base_rate";
+    expect(() => applyPbv2OptionConfigurationMutations(original, request.mutations)).toThrow(expect.objectContaining({ code: "PBV2_UNSUPPORTED_MODEL" }));
+  });
+
   it("rejects a priced choice when current options use a surcharge or have no established rate model", () => {
     const request = [{ kind: "add_priced_choice", input: "Grommets", label: "15oz Flex Face", priceCents: 400, basis: "per_square_foot" }];
     expect(() => applyPbv2OptionConfigurationMutations(tree(), request)).toThrow(expect.objectContaining({ code: "PBV2_UNSUPPORTED_MODEL" }));

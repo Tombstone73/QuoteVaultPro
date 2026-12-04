@@ -14,6 +14,7 @@ const lineFields = { description: nullable, vendorSku: nullable, quantity: nulla
 const excerpt = z.string().min(1).max(1600);
 const line = z.object({ ...lineFields, excerpt }).strict();
 const modelProposal = z.object({lineIndex:z.number().int().min(0).max(99), materialId:value, purchaseUnit:value, quantity:value, unitCost:value,
+  unitBasis:z.object({purchaseUnitsPerItem:z.literal(1), inventoryUnit:value, inventoryUnitsPerPurchaseUnit:value, capacityQuote:excerpt.optional()}).strict().optional(),
   sourceAttachmentId:value, references:z.array(z.object({quote:excerpt}).strict()).min(2).max(16)}).strict();
 export type ModelProposal = z.infer<typeof modelProposal>;
 const charge = z.object({ description: value, amount: nullable }).strict();
@@ -26,11 +27,13 @@ const correction = z.object({ header: z.object(fields).strict().partial().option
     materialChoice: nullable.optional() }).strict()).max(100).optional(),
   kind: z.enum(["estimate", "order_confirmation", "final"]).optional(), vendorChoice: value.optional(), target: z.enum(["draft", "existing"]).optional() }).strict();
 export const vendorPurchasingRequestSchema = z.discriminatedUnion("mode", [
-  z.object({ mode: z.literal("extract"), attachmentId: z.string().uuid(), evidence: vendorPurchasingEvidenceSchema, target: correction.shape.target }).strict(),
+  z.object({ mode: z.literal("extract"), attachmentId: z.string().uuid(), evidence: vendorPurchasingEvidenceSchema, target: correction.shape.target, staffQuote:excerpt.optional(), reprepareVersion:z.number().int().positive().optional() }).strict(),
   z.object({ mode: z.literal("inspect") }).strict(),
+  z.object({ mode: z.literal("resume_review") }).strict(),
+  z.object({ mode: z.literal('read_material_evidence'), expectedVersion:z.number().int().positive(), lineIndex:z.number().int().min(0).max(99) }).strict(),
   z.object({ mode:z.literal('revise_evidence'), expectedVersion:z.number().int().positive(), attachmentId:z.string().uuid(), additions:revisionAdditions }).strict(),
   z.object({ mode:z.literal('propose'),expectedVersion:z.number().int().positive(),proposals:z.array(modelProposal).min(1).max(100) }).strict(),
-  z.object({ mode: z.literal("correct"), expectedVersion: z.number().int().positive(), changes: correction }).strict(),
+  z.object({ mode: z.literal("correct"), expectedVersion: z.number().int().positive(), changes: correction, staffQuote:excerpt.optional() }).strict(),
 ]);
 export type Evidence = z.infer<typeof vendorPurchasingEvidenceSchema>;
 export type Correction = z.infer<typeof correction>;
@@ -117,127 +120,19 @@ function contains(haystack: string, needle: string) {
   const escaped = norm(needle).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   return new RegExp(`(?<![\\p{L}\\p{N}])${escaped}(?![\\p{L}\\p{N}])`, "u").test(norm(haystack));
 }
-// Compare the entire answer, not a matching substring of a rate, malformed
-// amount, different field or alternative. Grouping is presentation only.
-function groundedChargeAnswer(label: string, proposed: string, message: string, allowBare: boolean) {
-  const value = purchaseChargeAmount.safeParse(proposed);
-  if (!value.success) return false;
-  const assignment = `(?:(?:please\\s+)?(?:change|set|use)\\s+)?${label}\\b\\s*(?:(?:is|to)\\s+|[:=]\\s*)?`;
-  // A document topic before ':' is not part of the assignment. Do not strip
-  // arbitrary preambles (e.g. a condition, question or hypothetical example).
-  const answer = message.trim().replace(/^(?:back to|for|regarding) (?:the |this )?(?:receipt|invoice|order confirmation|document):\s*/i, '');
-  const match = new RegExp(`^(?:${assignment})${allowBare && answer === message.trim() ? '?' : ''}\\$?\\s*((?:\\d{1,3}(?:,\\d{3})+|\\d+)(?:\\.\\d+)?)\\.?$`, 'i').exec(answer);
-  const supplied = purchaseChargeAmount.safeParse(match?.[1]?.replace(/,/g, ''));
-  return supplied.success && scaledDecimal(supplied.data, 2) === scaledDecimal(value.data, 2);
-}
-
 /** The caller obtains pendingField from the current, scoped saved prompt, never the model. */
-export function pendingPurchasingAnswer(patch: Correction, message: string, pendingField: 'tax'|'currency'|undefined): 'supported'|'confirm'|'unsupported' {
+export function pendingPurchasingAnswer(patch: Correction, message: string, pendingField: 'tax'|'currency'|undefined): 'supported'|'unsupported' {
   if (!pendingField || Object.keys(patch).length !== 1 || !patch.header || Object.keys(patch.header).length !== 1) return 'unsupported';
   const proposed = patch.header[pendingField];
   if (typeof proposed !== 'string') return 'unsupported';
   if (pendingField === 'currency') return proposed === 'USD' && message.trim().toUpperCase() === proposed ? 'supported' : 'unsupported';
-  if (groundedChargeAnswer('(?:sales )?tax', proposed, message, true)) return 'supported';
-
-  // A pending field supplies the label. In prose, require a single explicit USD
-  // amount; don't attribute a rate, another field or a choice of amounts to tax.
-  const dollars = message.match(/\$\s*((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)/);
-  if (dollars && !/[?%]|n['’]t\b|\b(?:or|if|maybe|not|but|unknown|percent|freight|shipping|total|subtotal|paid)\b/i.test(message)) {
-    const rest = message.replace(dollars[0], '');
-    const amount = purchaseChargeAmount.safeParse(dollars[1].replace(/,/g,''));
-    const target = purchaseChargeAmount.safeParse(proposed);
-    if (!/[\d$+\-]/.test(rest) && amount.success && target.success && scaledDecimal(amount.data,2)===scaledDecimal(target.data,2)) return 'confirm';
-  }
-
-  // Without a stated amount, zero is a model interpretation displayed with
-  // the staff reply for explicit GO, not a numeric fact printed on the source.
-  const value = purchaseChargeAmount.safeParse(proposed);
-  const statement = message.trim().replace(/[.!]$/, '');
-  if (!value.success || scaledDecimal(value.data, 2) !== BigInt(0) || !new RegExp("^\\p{L}[\\p{L} '\u2019,-]*$", 'u').test(statement) ||
-      /\b(?:or|if|maybe|unsure|uncertain|unknown|whether|unless|percent|percentage|but)\b|^(?:is|are|was|were|can|could|should|what|why|how|did|does|do)\b/i.test(statement)) return 'unsupported';
-  return 'confirm';
+  // A reply to a field question is not itself a monetary amount. Keep the
+  // existing numeric control available rather than attributing prose to tax.
+  if (!/^\$?\s*(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d{1,2})?$/.test(message.trim())) return 'unsupported';
+  const supplied=purchaseChargeAmount.safeParse(numeric(message)), target=purchaseChargeAmount.safeParse(proposed);
+  return supplied.success && target.success && scaledDecimal(supplied.data,2)===scaledDecimal(target.data,2) ? 'supported' : 'unsupported';
 }
 
-/** The provider may interpret a correction, but its invented values are not staff input. */
-export function purchasingCorrectionSupported(patch: Correction, message: string, pendingTarget = false): boolean {
-  const clauses = message.split(/[;\n]|,(?!\d)|\b(?:and|but)\b/i).map(c=>c.trim()).filter(c=>!/[?]|\b(?:not|never|if|unless|instead of|without|avoid|rather than|don't|do not)\b/i.test(c.replace(/[’]/g,"'")));
-  const aliases:Record<string,string> = {vendorName:"vendor(?: name)?", invoiceRef:"(?:invoice|document|confirmation)(?: ref(?:erence)?| number)?", documentDate:"(?:document |issue )?date", poNumber:"(?:po|purchase order)(?: number)?", currency:"currency", subtotal:"subtotal",tax:"(?:sales )?tax",freight:"(?:freight|shipping)", total:"(?:grand )?total",description:"description",vendorSku:"(?:vendor )?sku",quantity:"(?:quantity|qty)",unit:"(?:purchase )?unit",unitCost:"(?:unit cost|unit price)",lineTotal:"(?:line total|extended cost)",material:"material",vendorChoice:"vendor"};
-  const escaped=(s:string)=>s.replace(/[.*+?^${}()|[\]\\]/g,"\\$&");
-  // Exclude only *complete* sibling assignments grounded in this same patch.
-  // Never discard unexplained amounts, competing assignments or retractions.
-  const sibling = (clause:string, current:string) => {
-    if (patch.kind && classifyVendorDocument(clause) === patch.kind && !/\d|\?|\b(?:not|if|unless|but)\b/i.test(clause)) return true;
-    const line = /^line\s+#?(\d+)\s+(.+)$/i.exec(clause);
-    const matching = line && patch.lines?.find(l => l.index === Number(line[1])-1);
-    const values = line ? matching && {...matching.changes,material:matching.materialChoice} : patch.header;
-    return !!values && Object.entries(values).some(([key,val])=>key !== current && typeof val === 'string' && aliases[key] &&
-      new RegExp(`^${aliases[key]}\\b\\s*(?:(?:is|to|as|of|at)\\s+|[:=]\\s*)?${escaped(val.trim())}\\.?$`,'i').test(line?.[2] ?? clause));
-  };
-  const field = (key:string,v:string|null,parts=clauses) => {
-    const label = aliases[key]; if (!label) return false;
-    if (key === 'tax' || key === 'freight' || key === 'total') {
-      const parts = message.trim().split(/\.\s+|\s*;\s*|\s+and\s+|,\s+|\n+/i).map(c=>c.trim());
-      const remaining = parts.filter(c=>!sibling(c,key));
-      return v !== null && remaining.length === 1 && (groundedChargeAnswer(label, v, remaining[0]!, false) ||
-        (key === 'freight' && /^0(?:\.0+)?$/.test(v) && /^(?:no freight|free shipping)\.?$/i.test(remaining[0]!)));
-    }
-    const token = v === null ? "(?:unknown|missing|unspecified)" : escaped(v.trim());
-    const positive = new RegExp(`\\b${label}\\s*(?:(?:is|to|as|of|at)\\s+)?[:=$]?\\s*${token}(?![\\w.]\\d|[\\w])`,"i");
-    return parts.some(c=>{
-      if (['subtotal','unitCost','lineTotal','otherCharge'].includes(key) && v!==null) {
-        const amount=new RegExp(`\\b${label}\\s*(?:(?:is|to|as|of|at)\\s+)?[:=]?\\s*\\$?\\s*((?:\\d{1,3}(?:,\\d{3})+|\\d+)(?:\\.\\d+)?)(?!\\w|[.,]\\d|\\s*(?:%|percent\\b|per\\s+cent\\b))`, 'i').exec(c);
-        if (!amount || /\b(?:before|excluding|pre|without)[\s-]+$/i.test(c.slice(0,amount.index))) return false;
-        const proposed=v.trim().replace(/^\$\s*/, '');
-        return /^(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?$/.test(proposed) && proposed.replace(/,/g,'')===amount[1]!.replace(/,/g,'');
-      }
-      const assignment=positive.exec(c);
-      return assignment !== null;
-    });
-  };
-  if (patch.target) {
-    // Validate the proposed destination, not the document's topic. The PO must
-    // be the requested object/result, or a choice in the current review.
-    const instruction = message.replace(/’/g,"'").trim();
-    // Do not cherry-pick a positive clause from an alternative or retraction.
-    // An explicit prohibition on the opposite destination is not a retraction.
-    const affirmative = patch.target === "draft" ? instruction.replace(/[;,]\s*do not (?:attach|link|associate)\b[^.;!?]*\bexisting (?:po|purchase order)[.!]?$/i,"") : instruction;
-    if (/[?]|\b(?:or|if|unless|maybe|whether|instead|rather than|not|never|don't|without|avoid|cancel|wait|already)\b/i.test(affirmative)) return false;
-    // Only strip a factual purchase preamble, never an arbitrary earlier instruction.
-    const statement = norm(affirmative).replace(/^i (?:just )?(?:purchased|bought) (?:this(?: stuff)?|these (?:items|materials))\.\s+(?=i (?:need|want) a (?:po|purchase order) written\b)/,"").replace(/^please\s+/,"").replace(/[.!]$/,"");
-    if (/[.;!?]|\b(?:how|show|find|check|look up|whether|status|number of)\b/.test(statement)) return false;
-    let nouns = Array.from(statement.matchAll(/\b(?:purchase order|po)\b/g));
-    if (!nouns.length && pendingTarget) nouns = Array.from(statement.matchAll(/\bdraft\b/g));
-    if (nouns.length !== 1) return false;
-    const noun = nouns[0]!, before = statement.slice(0,noun.index).trim(), after = statement.slice(noun.index!+noun[0].length).trim();
-    const association = /\b(?:existing|attach|associate|link|update)\b/.test(statement);
-    if (patch.target === "existing") {
-      if (!association || /\b(?:new|draft)\s*$/.test(before) || !/^(?:attach|associate|link|use|select|choose|(?:an? |the )?existing)\b/.test(statement)) return false;
-    } else {
-      const writtenRequest = /^i (?:need|want) a$/.test(before) && /^written for (?:it|this)(?: to track (?:it|this purchase))?$/.test(after);
-      if (association || (after && !writtenRequest && !/^(?:for|from|created to|to track)\b/.test(after))) return false;
-      // Strip noun modifiers. What remains must request the PO itself, name
-      // it as the result of conversion, or answer the server's pending choice.
-      const head = before.replace(/(?:\b(?:a|an|the|separate|new|draft)\s*)+$/,"").trim();
-      const requested = /^i (?:need|want)\b/.test(head);
-      const direct = /^(?:create|prepare|make|start)$/.test(head) || (/^i (?:need|want)$/.test(head) && (/\b(?:new|draft)\b/.test(before) || (/\ba$/.test(before) && /^for\b/.test(after))));
-      const result = /\b(?:as|into)$/.test(head) && (/^(?:enter|record|turn|convert|put|make|add)\b/.test(head) || (requested && /\b(?:entered|recorded|converted)\b/.test(head)));
-      const choice = /\b(?:new|draft)\b/.test(before) && (!head || (pendingTarget && /^(?:this|it)(?: is|'s)$/.test(head)));
-      if (!direct && !result && !choice && !writtenRequest) return false;
-    }
-  }
-  if (patch.otherCharges) {
-    if (!patch.otherCharges.length) { if(!clauses.some(c=>/^(?:please\s+)?(?:remove|clear)\s+all\s+other\s+charges[.!]?$/i.test(c))) return false; }
-    else if (!clauses.some(c=>/^(?:please\s+)?replace\s+all\s+other\s+charges\b/i.test(c)) || !patch.otherCharges.every(c=>{
-      if(c.amount===null) return false;
-      aliases.otherCharge=escaped(c.description.trim());
-      return field('otherCharge',c.amount);
-    })) return false;
-  }
-  return Object.entries(patch.header ?? {}).every(([k,v])=>field(k,v)) && (patch.lines ?? []).every(l=>{
-    const lineClauses=clauses.filter(c=>{const refs=Array.from(c.matchAll(/\bline\s+#?(\d+)\b/ig));return refs.length===1 && Number(refs[0]![1])===l.index+1;});
-    return lineClauses.length>0 && Object.entries(l.changes).every(([k,v])=>field(k,v,lineClauses)) && (l.materialChoice===undefined || field("material",l.materialChoice,lineClauses));
-  }) && (!patch.vendorChoice || field("vendorChoice",patch.vendorChoice)) && (!patch.kind || clauses.some(c=>patch.kind === "order_confirmation" ? /\b(?:order|purchase) confirmation\b/i.test(c) : contains(c,patch.kind!)));
-}
 export function verifyPurchasingEvidence(e: Evidence, text: string) {
   if (!text.trim()) return false;
   const { lines, otherCharges, otherSourceValues=[], currency, ...header } = e;
@@ -483,53 +378,6 @@ function purchaseUnitProblem(l:Evidence["lines"][number], m:Material|null) {
   return unknown;
 }
 
-/** Ground the narrow missing-tax policy in the complete original, independently
- * of any proposed zero or staff edits. A repeated before-tax total is not tax. */
-export function supportsProvisionalTax(source:Evidence, text:string) {
-  if (source.tax !== null || classifyVendorDocument(source.documentTitle) !== 'order_confirmation' || !source.freight ||
-      !verifyPurchasingEvidence(source,text) || purchasingAttestationReason(source,text,true)!==null) return false;
-  let rest = norm(text);
-  // Never hide contrary financial language inside an excerpt or a charge label.
-  if (/\b(?:tax\w*|vat|gst|hst|pst|invoice|receipt|paid|charged|collected|settled|captured|payment received|balance due|amount due|final|discount|rebate|credit(?! card\b)|tbd|unknown|pending|to be determined|surcharges?)\b|%/i.test(rest.replace(/\btotal before tax\b/g,''))) return false;
-  // Attestation already reconciled each amount on its unique row. Remove rows
-  // before matching headers so an item's /total never consumes a header field.
-  const spans:string[]=[];
-  for (const line of source.lines) {
-    const printed=norm(line.excerpt);
-    if (!line.lineTotal || !rest.includes(printed) || /\b(?:fees?|charges?|duty|duties|handling|adjustments?|levy|deposit|subtotal|freight|shipping)\b/i.test(printed)) return false;
-    const marker=`\u0000${spans.length}\u0000`;
-    if(rest.includes(marker)) return false;
-    rest=rest.replace(printed,()=>marker); spans.push(marker);
-  }
-  function consume(label:string, printed:string|null) {
-    if (!printed) return false;
-    const amount=rxLiteral(printed.replace(/^\s*\$\s*/, '').trim());
-    const pattern=new RegExp(`\\b(?:${label})\\s*[:=|]?\\s*(?:usd\\s*)?\\$?\\s*${amount}(?![\\d.,%])`,'gi');
-    const prior=rest; rest=rest.replace(pattern,' '); return prior!==rest;
-  }
-  // Match long labels first so a bare "total" cannot consume a checkpoint.
-  for (const c of [...(source.otherSourceValues ?? []), ...source.otherCharges]) {
-    if (!consume(rxLiteral(norm(c.description)),c.amount)) return false;
-  }
-  if (source.subtotal && !consume('(?:merchandise\\s+|items\\s+)?subtotal|merchandise total',source.subtotal) &&
-      !source.otherSourceValues?.some(c=>checkpoint(c.description)==='merchandise' && c.amount===source.subtotal)) return false;
-  if (!consume('shipping(?: total)?|freight(?: total)?',source.freight) &&
-      !source.otherSourceValues?.some(c=>checkpoint(c.description)==='freight' && c.amount===source.freight)) return false;
-  if (source.total && !consume('(?:grand |order )?total',source.total)) return false;
-  if (/\b(?:fees?|charges?|duty|duties|handling|adjustments?|levy|deposit|total|subtotal|freight collect|billed|bill later|added at checkout)\b|[$%]/i.test(rest)) return false;
-  // Attestation accounts for monetary amounts. In the footer an unclassified
-  // whole number can also be a price, even without a currency sign.
-  const end=Math.max(...spans.map(marker=>rest.indexOf(marker)+marker.length));
-  const footer=rest.slice(end).replace(/\b(?:pdf )?page \d+(?:\s*(?:of|\/)\s*\d+)?\b/g,' ');
-  const residual=footer
-    .replace(/\b(?:tracking|account|card)(?:\s+(?:number|ending in))?\s*[:#]?\s*\**\s*\d+\b/g,' ')
-    .replace(/\b(?:visa|mastercard)\s*\*+\s*\d{4}\b/g,' ')
-    .replace(/\bphone\s*:\s*\d{3}[.-]\d{3}[.-]\d{4}\b/g,' ')
-    .replace(/\b\d+(?=\s+(?:[a-z.'-]+\s+){1,5}(?:street|st|road|rd|avenue|ave|lane|ln|drive|dr)\b)/g,' ')
-    .replace(/\b(?:street|st|road|rd|avenue|ave|lane|ln|drive|dr)\.?[ ,]+(?:[a-z.'-]+[ ,]+){1,5}[a-z]{2}\s+\d{5}(?:-\d{4})?\b/g,' ');
-  return !/\b\d+\b/.test(residual);
-}
-
 export type PurchasingUnitQuestion = {
   lineIndex:number; materialId:string; materialName:string; supplierUnit:string|null; purchaseUnit:string|null;
   nativePoUnit:ReturnType<typeof normalizeMaterialPurchaseUnit>; materialForm:string|null; inventoryUnit:string|null; conversion:string|null;
@@ -546,6 +394,8 @@ function positiveConversion(text:string|null|undefined):text is string {
  * Detached detail rows need their own SKU anchor; commercial amounts must be on the item. */
 function citedFacts(e:Evidence,p:ModelProposal,m:Material,original:string|undefined,attachment:string|undefined) {
   const l=e.lines[p.lineIndex];
+  const basis=p.unitBasis;
+  if (basis && (basis.inventoryUnit!==m.inventoryUnit || !positiveConversion(basis.inventoryUnitsPerPurchaseUnit) || !positiveConversion(m.conversion) || scaledDecimal(basis.inventoryUnitsPerPurchaseUnit,6)!==scaledDecimal(m.conversion,6))) return null;
   if (!original || !l?.vendorSku || !l.description || !l.unit || !l.lineTotal || p.sourceAttachmentId!==attachment || p.materialId!==m.id ||
       p.purchaseUnit!==m.purchaseUnit || p.quantity!==l.quantity || p.unitCost!==l.unitCost) return null;
   const start=original.indexOf(l.excerpt), end=start+l.excerpt.length;
@@ -592,15 +442,8 @@ function citedFacts(e:Evidence,p:ModelProposal,m:Material,original:string|undefi
     if (!countOfCatalogItem) {
       // An otherwise unknown unit needs a one-to-one statement on the cited
       // item, not merely a mention of the material form somewhere in the file.
-      const basis=(roll && nativeUnit==='each' ? m.materialForm : nativeUnit);
       const counts=sourceCapacity(context,l.unit,m);
-      if (counts.length) {
-        if (!counts.every(c=>references.some(r=>r.quote.includes(c[0])))) return null;
-      } else {
-        if (!basis || sourceUnit) return null;
-        const ratio=rowToken(`(?:1|one|single)\\s+(?:full\\s+)?${rxLiteral(basis)}\\s*(?:per|/)\\s*${rxLiteral(l.unit)}`);
-        if (!references.some(r=>ratio.test(r.quote))) return null;
-      }
+      if (!counts.length || !counts.every(c=>references.some(r=>r.quote.includes(c[0])))) return null;
     }
   }
   return references;
@@ -676,7 +519,7 @@ function draftCurrency(tenant:string|null, printed:string|null, reviewed:string|
   const blocker=blocked ? `${label} Native draft POs support USD only. No amounts were converted. Review the original against an existing PO instead.` : null;
   return {tenant,printed,basis,label,blocker};
 }
-export async function resolvePurchasingReview(org: string,e: Evidence,s: Selections,catalog: Catalog,sourceAttachmentId?:string,printed:string|null=null,nonUsd=false,originalText?:string,proposals:ModelProposal[]=[],provisionalSource=false) {
+export async function resolvePurchasingReview(org: string,e: Evidence,s: Selections,catalog: Catalog,sourceAttachmentId?:string,printed:string|null=null,nonUsd=false,originalText?:string,proposals:ModelProposal[]=[]) {
   const blockers: string[] = [], matches: string[] = [];
   const missingMaterialLines: number[] = [];
   const materialChoices:PurchasingMaterialSelection["lines"] = [];
@@ -723,7 +566,7 @@ export async function resolvePurchasingReview(org: string,e: Evidence,s: Selecti
     }
     if (!m) blockers.push(`${prefix}: identify one existing material${candidates.length ? `: ${candidates.map(c=>c.sku ? `${c.name} (${c.sku})` : c.name).join(", ")}` : "; no unique vendor match"}.`);
     else {
-      matches.push(`${prefix}: ${m.name}${m.sku ? ` (${m.sku})` : ""}; purchase unit ${m.purchaseUnit ?? "not configured"}; inventory units per purchase unit ${m.conversion ?? "not configured"}${s.materials[i] ? "; selected by staff" : ""}`);
+      matches.push(`${prefix}: ${m.name}${m.sku ? ` (${m.sku})` : ""}; purchase unit ${m.purchaseUnit ?? "not configured"}; inventory units per purchase unit ${m.conversion ?? "not configured"}${s.materials[i] ? "; selected for review" : ""}`);
       if(!reviewedMaterials.some(r=>r.id===m.id)) reviewedMaterials.push({id:m.id,purchaseUnit:m.purchaseUnit,inventoryUnit:m.inventoryUnit ?? null,conversion:m.conversion ?? null,minimum:m.minimum ?? null,preferredVendorId:m.preferredVendorId ?? null});
     }
     if (destination === "existing") continue; // Evidence only; never rewrite existing PO values.
@@ -757,7 +600,7 @@ export async function resolvePurchasingReview(org: string,e: Evidence,s: Selecti
         }
         if (references && sourceAttachmentId) {
           semanticUnitEvidence.push({lineIndex:i,materialId:q.materialId,factsFingerprint:q.factsFingerprint,sourceAttachmentId,references}); unitProblem=null;
-          matches.push(`${prefix}: source-backed supplier ${q.supplierUnit}; native PO unit ${q.nativePoUnit}; ${q.conversion} ${q.inventoryUnit} per purchase unit. Cited: ${references.map(r=>r.quote).join(' | ')}`);
+          matches.push(`${prefix}: model-proposed packaging awaiting GO: 1 supplier ${q.supplierUnit} as 1 native PO unit ${q.nativePoUnit}; ${q.conversion} ${q.inventoryUnit} per purchase unit. Cited: ${references.map(r=>r.quote).join(' | ')}`);
         } else { unitQuestions.push(q); unitProblem ??= 'confirm supplier packaging and configured native purchase terms.'; }
       }
     }
@@ -787,12 +630,11 @@ export async function resolvePurchasingReview(org: string,e: Evidence,s: Selecti
     // Printed checkpoints validate native amounts; they never become PO charges.
     const allLines = sourceLines.length === e.lines.length;
     const totals = checkpointTotals(sourceLines,allLines,freight.success ? freight.data : null,charges.length === extraCharges.length ? charges : null);
-    const { merchandise, beforeTax } = totals;
-    const printedTotal = e.total ?? e.otherSourceValues?.find(v => checkpoint(v.description) === 'beforeTax')?.amount;
-    const checkpointAmount = printedTotal && purchaseChargeAmount.safeParse(numeric(printedTotal));
-    const provisional = provisionalSource && kind === 'order_confirmation' && e.tax === null && s.target === 'draft' && beforeTax !== null &&
-      !!checkpointAmount && checkpointAmount.success && scaledDecimal(checkpointAmount.data,2) === scaledDecimal(beforeTax,2);
-    const tax = purchaseChargeAmount.safeParse(provisional ? '0.00' : numeric(e.tax));
+    const { merchandise } = totals;
+    // The native confirmation draft represents unstated expected tax with a
+    // flagged zero for arithmetic. Neither the transcription nor actual costs change.
+    const provisionalTax = kind === 'order_confirmation' && classifyVendorDocument(e.documentTitle)==='order_confirmation' && e.tax === null;
+    const tax = purchaseChargeAmount.safeParse(provisionalTax ? '0.00' : numeric(e.tax));
     if (!tax.success || !freight.success) blockers.push(`Confirm ${[!tax.success && "tax", !freight.success && "freight"].filter(Boolean).join(" and ")}, including explicit zero when none. Missing is not zero.`);
     const grand = allLines && tax.success && freight.success && charges.length === extraCharges.length
       ? purchaseTotals(sourceLines, tax.data, freight.data, charges).grandTotal : null;
@@ -818,7 +660,7 @@ export async function resolvePurchasingReview(org: string,e: Evidence,s: Selecti
       const exact = poNumber ? await catalog.orders(org,vendor.id,poNumber) : [];
       candidateNumbers = Array.from(new Set([...exact,...candidates].map(c=>c.poNumber))).sort();
       if(candidateNumbers.length && JSON.stringify(candidateNumbers)!==JSON.stringify(s.separateFrom)) blockers.push(`A native PO may already represent this purchase: ${candidateNumbers.join(", ")}. Select its PO number or explicitly choose a separate new draft.`);
-      target = {kind:"draft",data:{vendorId:vendor.id,issueDate:date.data,lineItems:lines,taxTotal:tax.data,...(provisional && {expectedTaxProvisional:true as const}),shippingTotal:freight.data,otherCharges:charges}};
+      target = {kind:"draft",data:{vendorId:vendor.id,issueDate:date.data,lineItems:lines,taxTotal:tax.data,...(provisionalTax && {expectedTaxProvisional:true as const}),shippingTotal:freight.data,otherCharges:charges}};
     }
   }
   return {kind, vendor, currency, matches, missingMaterialLines, materialChoices, catalogLines, unitQuestions, semanticUnitEvidence, dismissedMaterials:s.dismissedMaterials ?? {}, reviewedMaterials, candidateNumbers, targetPending, blockers: Array.from(new Set(blockers)), target:blockers.length ? null : target};

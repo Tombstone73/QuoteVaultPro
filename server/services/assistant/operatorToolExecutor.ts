@@ -13,6 +13,9 @@ export type AssistantOperatorSemanticTool = {
    * business operation contract without internal persistence fields. */
   inputSchema?: Record<string, unknown>;
   entityType?: string;
+  /** Direct preparation tools already registered in the shared gateway. */
+  directPreparationOperation?(tool: AssistantOperatorSemanticTool): string | undefined;
+  matchesDiscovery?(terms: string[], context: AssistantOperatorTrustedContext): boolean;
   conditionalPreparation?: { requiredPermissions: readonly string[]; missingInput(context: AssistantOperatorTrustedContext): string | null };
   verifiedTargetArguments?(context: AssistantOperatorTrustedContext, args: Record<string, unknown>): Record<string, unknown> | null;
   /** The same preparation binding supplies discovery and invocation; not another command registry. */
@@ -33,7 +36,19 @@ export function createAssistantOperatorToolExecutor(
   semanticTools: readonly AssistantOperatorSemanticTool[] = [],
 ): AssistantOperatorToolExecutor {
   const orchestration = new AssistantOrchestrationService(createStage2AssistantToolAdapters(), writeAudit);
-  const semantic = new Map(semanticTools.map((tool) => [tool.name, tool]));
+  const preparation = semanticTools.find(tool => tool.name === "application.prepare_change");
+  const semantic = new Map(semanticTools.map(tool => {
+    // The service still supplies direct names used by existing operator turns.
+    // Only fold an alias when it is the very same preparation handler.
+    const operation = preparation?.directPreparationOperation?.(tool);
+    if (!preparation || !operation) return [tool.name, tool] as const;
+    const envelope = (args: Record<string, unknown>) => ({ operation, arguments: args });
+    const alias: AssistantOperatorSemanticTool = { ...tool,
+      execute: ({ arguments: args, context }) => preparation.execute({ arguments: envelope(args), context }),
+      verifiedTargetArguments: (context, args) => preparation.verifiedTargetArguments?.(context, envelope(args)) ?? null,
+    };
+    return [tool.name, alias] as const;
+  }));
   const discoveryTool = { name: "application.capabilities", description: "Discover the application operations available in this session, with their argument schemas. Filter by a domain or operation word. Discovery does not execute an operation or grant permission.",
     inputSchema: { type: "object", additionalProperties: false, properties: { query: { type: "string", maxLength: 80 }, offset: { type: "integer", minimum: 0 }, limit: { type: "integer", minimum: 1, maximum: 30 } } } };
   const available = (context?: AssistantOperatorTrustedContext) => [
@@ -56,7 +71,7 @@ export function createAssistantOperatorToolExecutor(
         const terms = query.split(/[\s._/-]+/).filter(Boolean);
         const matches = available(context).filter((tool) => {
           const searchable = `${tool.name} ${tool.description}`.toLowerCase();
-          return terms.every(term => searchable.includes(term));
+          return terms.every(term => searchable.includes(term)) || semantic.get(tool.name)?.matchesDiscovery?.(terms, context);
         });
         return { toolName, status: "succeeded" as const, result: { status: "succeeded" as const,
           data: { capabilities: matches.slice(offset, offset + limit), total: matches.length, nextOffset: offset + limit < matches.length ? offset + limit : null,

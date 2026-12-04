@@ -2,7 +2,7 @@ import { and, eq } from "drizzle-orm";
 import { materials, pbv2TreeVersions, products } from "@shared/schema";
 import { loadCurrentPbv2DraftTreeVersion } from "../pricing/PricingService";
 import { CanonicalProductConfigurationError, canonicalProductConfigurationOperations, type ProductConfigurationChanges } from "../products/canonicalProductConfigurationOperations";
-import { CanonicalPbv2OptionConfigurationError, canonicalPbv2OptionConfigurationOperations, type Pbv2OptionConfigurationMutations } from "../products/canonicalPbv2OptionConfigurationOperations";
+import { CanonicalPbv2OptionConfigurationError, canonicalPbv2OptionConfigurationOperations, readChoiceAreaSellingRate, type Pbv2OptionConfigurationMutations } from "../products/canonicalPbv2OptionConfigurationOperations";
 import { existingProductEditOperationsSchema, type ExistingProductEditOperations } from "./existingProductEditContract";
 import { CanonicalProductMaterialError, canonicalProductMaterialOperations, canonicalProductMaterialProposalFromReference, resolveCanonicalProductMaterialProposal, type CanonicalProductMaterialProposal } from "../products/canonicalProductMaterialOperations";
 import { CanonicalProductLifecycleError, canonicalProductLifecycleOperations } from "../products/canonicalProductLifecycleOperations";
@@ -40,7 +40,7 @@ export type TrustedExistingProductEditContext = {
   pricingLifecycle: "DRAFT" | "ACTIVE" | "UNAVAILABLE";
   primaryMaterial: { label: string; active: boolean } | null;
   availableMaterials: string[];
-  optionGroups: Array<{ label: string; selectionKey?: string; inputType?: string; required?: boolean; defaultValue: string | null; values: string[]; choices?: Array<{ value: string; label: string }> }>;
+  optionGroups: Array<{ label: string; selectionKey?: string; inputType?: string; required?: boolean; defaultValue: string | null; values: string[]; choices?: Array<{ value: string; label: string; sellingBaseRatePerSqftCents?: number }> }>;
   blankCoroplastPricing?: BlankCoroplastPricing | null;
 };
 
@@ -74,7 +74,7 @@ export class ExistingProductEditService {
     if (draft) return draft;
     if (!input.product.pbv2ActiveTreeVersionId) return null;
     const [active] = await db.select().from(pbv2TreeVersions).where(and(
-      eq(pbv2TreeVersions.organizationId, input.organizationId), eq(pbv2TreeVersions.productId, input.product.id), eq(pbv2TreeVersions.id, input.product.pbv2ActiveTreeVersionId),
+      eq(pbv2TreeVersions.organizationId, input.organizationId), eq(pbv2TreeVersions.productId, input.product.id), eq(pbv2TreeVersions.id, input.product.pbv2ActiveTreeVersionId), eq(pbv2TreeVersions.status, "ACTIVE"),
     )).limit(1);
     return active ?? null;
   }
@@ -90,10 +90,14 @@ export class ExistingProductEditService {
     ]);
     const tree = await this.editableTree({ organizationId: input.organizationId, product });
     const optionGroups = !tree || !tree.treeJson || typeof tree.treeJson !== "object" || Array.isArray(tree.treeJson) ? [] : asNodes(tree.treeJson as Record<string, any>).flatMap((node) => {
-      if (node.kind === "group") return [];
+      if (node.kind === "group" || String(node.status).toUpperCase() === "DELETED") return [];
       const label = typeof node.label === "string" && node.label.trim() ? node.label : node.input?.selectionKey;
       if (typeof label !== "string" || !label.trim() || !Array.isArray(node.choices)) return [];
-      const choices = node.choices.flatMap((choice: any) => typeof choice?.value === "string" && choice.value.trim() ? [{ value: choice.value, label: typeof choice?.label === "string" && choice.label.trim() ? choice.label : choice.value }] : []);
+      const choices = node.choices.flatMap((choice: any) => {
+        if (typeof choice?.value !== "string" || !choice.value.trim()) return [];
+        const rate = readChoiceAreaSellingRate(choice);
+        return [{ value: choice.value, label: typeof choice.label === "string" && choice.label.trim() ? choice.label : choice.value, ...(rate !== null ? { sellingBaseRatePerSqftCents: rate } : {}) }];
+      });
       return [{ label, selectionKey: String(node.input?.selectionKey ?? node.key ?? node.id), inputType: String(node.input?.type ?? "unknown"), required: Boolean(node.input?.required), defaultValue: displayDefault(node) === "(none)" ? null : displayDefault(node), values: choices.map((choice: any) => choice.label), choices }];
     }).slice(0, 24);
     return { name: product.name, lifecycle: product.isActive ? "active" : "inactive", pricingLifecycle: tree?.status === "DRAFT" ? "DRAFT" : tree?.status === "ACTIVE" ? "ACTIVE" : "UNAVAILABLE", primaryMaterial: currentMaterialRows[0] ? { label: currentMaterialRows[0].name, active: currentMaterialRows[0].isActive } : null, availableMaterials: materialRows.map((row) => row.name), optionGroups, blankCoroplastPricing: tree ? readBlankCoroplastPricing(tree.treeJson) : null };

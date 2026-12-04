@@ -6,6 +6,8 @@ import type { AssistantOperatorTaskStore } from "../services/assistant/operatorT
 // assertions below intentionally cover the operator runtime that replaced the
 // retired AI-first planner/specialist path.
 process.env.DATABASE_URL ??= "postgresql://readonly:readonly@127.0.0.1:1/quotevault_test";
+const persistDiagnostic = jest.fn(async (_envelope: unknown) => null);
+jest.unstable_mockModule("../services/aiDiagnosticsService", () => ({ persistAiDiagnostic: persistDiagnostic }));
 
 const context = assistantContextEnvelopeSchema.parse({
   contextVersion: "v1", route: "/products", pageTitle: "Products", selectedRecordIds: [], activeFilters: [], capturedAt: "2026-08-07T12:00:00.000Z", unsavedChanges: false,
@@ -123,6 +125,34 @@ describe("AI Operator routing (replacement for retired AI-first planner coverage
     contextSpy.mockRestore(); proposalSpy.mockRestore();
   });
 
+  test("shared preparation of an existing option selling rate returns only a fingerprinted GO card", async () => {
+    const { AssistantService } = await import("../services/assistant/assistantService");
+    const { existingProductEditService } = await import("../services/assistant/existingProductEditService");
+    const { canonicalPbv2OptionConfigurationOperations: native } = await import("../services/products/canonicalPbv2OptionConfigurationOperations");
+    const operations = [{ op: "update_pbv2_option_configuration", mutations: [{ kind: "update_choice_selling_rate", input: "Finish", choice: "Matte", priceCents: 225, basis: "per_square_foot" }] }];
+    const repo = repository();
+    const contextOnProduct = assistantContextEnvelopeSchema.parse({ ...context, route: "/products/product_1/edit", entityType: "product", entityId: "product_1" });
+    const read = jest.spyOn(existingProductEditService, "trustedContext").mockResolvedValue({ name: "Vinyl", lifecycle: "active", pricingLifecycle: "DRAFT", primaryMaterial: null, availableMaterials: [], optionGroups: [] });
+    const propose = jest.spyOn(native, "propose").mockResolvedValue({ productId: "product_1", productName: "Vinyl", productActive: true, sourceTreeId: "draft_1", sourceTreeStatus: "DRAFT", expectedTreeUpdatedAt: "2026-08-10T00:00:00.000Z", operationReference: "products.update_option_configuration.v1", changes: [{ field: "Finish / Matte selling base rate", before: "$2.00 per square foot", after: "$2.25 per square foot" }], fingerprint: "a".repeat(64) });
+    const write = jest.spyOn(native, "execute");
+    try {
+      const provider = { decide: jest.fn(async ({ observations }: any) => {
+        if (!observations.length) return { kind: "call_tools", calls: [{ toolName: "application.operations", arguments: { query: "update_choice_selling_rate" } }] };
+        if (observations.length === 1) {
+          const operation = observations[0].result.data.operations.find((item: any) => item.name === "products.apply_existing_operations");
+          expect(operation.confirmation).toBe("GO after review");
+          return { kind: "call_tools", calls: [{ toolName: "application.prepare_change", arguments: { operation: operation.name, arguments: { operations } } }] };
+        }
+        return { kind: "complete", response: "Review the change before GO." };
+      }) };
+      const service = new AssistantService(repo as any, { getCapabilities: jest.fn(async () => ({ enabled: true, toolsEnabled: true, providerConfigured: true })) }, undefined, undefined, undefined, undefined, undefined, () => provider, tasks(), undefined, undefined, operatorProviderResolver() as any);
+      await service.createTurn(scope, "conversation_1", { ...actor, permissions: ["assistant.products.update_existing_product"] }, { message: "Set the Matte selling rate to $2.25 per square foot", context: contextOnProduct, attachmentIds: [] });
+      expect(propose).toHaveBeenCalledWith({ organizationId: scope.organizationId, productId: "product_1", mutations: operations[0].mutations });
+      expect(repo.createFoundationTurn).toHaveBeenCalledWith(expect.objectContaining({ structuredCards: expect.arrayContaining([expect.objectContaining({ kind: "action_proposal", plan: expect.objectContaining({ productId: "product_1", operations, proposalFingerprint: "a".repeat(64) }) })]) }));
+      expect(write).not.toHaveBeenCalled();
+    } finally { write.mockRestore(); propose.mockRestore(); read.mockRestore(); }
+  });
+
   test("natural language conditional text-input work plans canonical PBV2 structures without a phrase handler", async () => {
     const { AssistantService } = await import("../services/assistant/assistantService");
     const { existingProductEditService } = await import("../services/assistant/existingProductEditService");
@@ -217,6 +247,7 @@ describe("AI Operator routing (replacement for retired AI-first planner coverage
     await service.createTurn(scope, "conversation_1", actor, { message: "Change a product.", context });
 
     expect(product.respondPlannedCanonicalProductIntent).not.toHaveBeenCalled();
-    expect(repo.createFoundationTurn).toHaveBeenCalledWith(expect.objectContaining({ status: "failed", errorCode: expect.stringMatching(/^operator_failed(?:_diagnostic_unavailable)?$/), response: "I couldn't complete the request because the AI Operator could not complete its investigation." }));
+    expect(persistDiagnostic).toHaveBeenCalledWith(expect.objectContaining({ errorCode: "operator_decision_schema_rejected" }));
+    expect(repo.createFoundationTurn).toHaveBeenCalledWith(expect.objectContaining({ status: "failed", errorCode: "operator_failed_diagnostic_unavailable", toolExecutions: [], structuredCards: [], response: "The Assistant produced an invalid decision. No tool was run for that decision. Diagnostic persistence failed; no lookup record is available. Check completed operation results before retrying." }));
   });
 });

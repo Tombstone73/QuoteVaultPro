@@ -31,6 +31,7 @@ export const pbv2OptionConfigurationMutationSchema = z.discriminatedUnion("kind"
   /** Business-level priced choice. The canonical tree supplies the existing
    * pricing model; callers cannot choose a PBV2 override mode or node shape. */
   z.object({ kind: z.literal("add_priced_choice"), input: referenceSchema, label: referenceSchema, priceCents: z.number().int().positive(), basis: z.literal("per_square_foot") }).strict(),
+  z.object({ kind: z.literal("update_choice_selling_rate"), input: referenceSchema, choice: referenceSchema, priceCents: z.number().int().positive().safe(), basis: z.literal("per_square_foot") }).strict(),
   z.object({ kind: z.literal("update_choice"), input: referenceSchema, choice: referenceSchema, changes: choiceChangesSchema }).strict(),
   z.object({ kind: z.literal("reorder_groups"), orderedGroups: z.array(referenceSchema).min(1).max(100) }).strict(),
   z.object({ kind: z.literal("reorder_choices"), input: referenceSchema, orderedValues: z.array(referenceSchema).min(1).max(100) }).strict(),
@@ -162,6 +163,12 @@ function change(changes: Array<{ field: string; before: string; after: string }>
   if (left !== right) changes.push({ field, before: left, after: right });
 }
 
+/** Only report a selling rate for this editor override, never for a surcharge. */
+export function readChoiceAreaSellingRate(choice: any): number | null {
+  const rate = choice?.pricingOverride;
+  return rate?.mode === "set_base_rate" && rate.unit === "perSqft" && rate.appliesTo === "area" && Number.isSafeInteger(rate.amount) && rate.amount >= 0 ? rate.amount : null;
+}
+
 export function applyPbv2OptionConfigurationMutations(treeValue: unknown, rawMutations: unknown): { tree: Record<string, any>; changes: Array<{ field: string; before: string; after: string }> } {
   const mutations = pbv2OptionConfigurationMutationsSchema.parse(rawMutations);
   const tree = cloneTree(treeValue); const changes: Array<{ field: string; before: string; after: string }> = [];
@@ -198,6 +205,17 @@ export function applyPbv2OptionConfigurationMutations(treeValue: unknown, rawMut
       changes.push({ field: `Input ${mutation.input.label}`, before: "(missing)", after: `${mutation.input.type} created` }); continue;
     }
     const input = uniqueNode(tree, mutation.input, "INPUT"); const label = input.label ?? mutation.input;
+    if (mutation.kind === "update_choice_selling_rate") {
+      const choice = uniqueChoice(input, mutation.choice);
+      const before = readChoiceAreaSellingRate(choice);
+      if (input.input?.type !== "select" || before === null || !Number.isFinite(tree.meta?.pricingV2?.base?.perSqftCents)) {
+        throw new CanonicalPbv2OptionConfigurationError("PBV2_UNSUPPORTED_MODEL", "The selected choice does not use an established per-square-foot selling base rate.");
+      }
+      const rateLabel = (cents: number) => `$${(cents / 100).toFixed(2)} per square foot`;
+      change(changes, `${label} / ${choice.label ?? choice.value} selling base rate`, rateLabel(before), rateLabel(mutation.priceCents));
+      choice.pricingOverride.amount = mutation.priceCents;
+      continue;
+    }
     if (mutation.kind === "add_priced_choice") {
       if (input.input?.type !== "select") throw new CanonicalPbv2OptionConfigurationError("PBV2_UNSUPPORTED_MODEL", `The '${label}' option does not use single-select choices.`);
       const existing = Array.isArray(input.choices) ? input.choices : [];

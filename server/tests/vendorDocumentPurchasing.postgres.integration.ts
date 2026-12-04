@@ -12,7 +12,7 @@ import { registerProcurementRoutes } from "../routes/procurement.routes";
 import { applyVendorDocument, readVendorDocumentIdentity } from "../services/purchasing/vendorDocumentService";
 import { purchasingCatalog } from "../services/assistant/vendorPurchasingStore";
 import { resolvePurchasingReview, type Evidence } from "../services/assistant/vendorPurchasingPreparation";
-import { createVendorPurchasingBinding } from "../services/assistant/vendorPurchasingBinding";
+import { createVendorPurchasingBinding, runPurchasingReview } from "../services/assistant/vendorPurchasingBinding";
 import { readPurchasingState } from "../services/assistant/vendorPurchasingStore";
 import { createPurchasingExecutionCommand } from "../services/assistant/execution/purchasingCommands";
 import { ExecutionPlanningService } from "../services/assistant/execution/executionPlanningService";
@@ -102,7 +102,8 @@ function planner() {
   return new ExecutionPlanningService(new DrizzleAssistantExecutionRepository(), { get: name => commands.find(c => c.name === name), list: () => commands }, { allowProductionExecution: true });
 }
 async function attachedReview(evidence: Evidence, file?: { bytes: Buffer; fileName: string; mimeType: string }) {
-  const conversationId = randomUUID(), generated = original(JSON.stringify(evidence)), source = file ? { ...generated, ...file, sha256: sha(file.bytes) } : generated, fileId = randomUUID();
+  const printed=[evidence.documentTitle,evidence.vendorName,evidence.invoiceRef,evidence.poNumber,evidence.documentDate,evidence.currency,...evidence.lines.map(l=>l.excerpt),...(['subtotal','tax','freight','total'] as const).filter(k=>evidence[k]!==null).map(k=>`${k}: ${evidence[k]}`),...evidence.otherCharges.map(c=>`${c.description}: ${c.amount}`)].filter(Boolean).join('\n');
+  const conversationId = randomUUID(), generated = original(printed), source = file ? { ...generated, ...file, sha256: sha(file.bytes) } : generated, fileId = randomUUID();
   await writeFile(path.join(storageRoot, source.attachmentId + ".txt"), source.bytes);
   await db.insert(schema.aiConversations).values({ id: conversationId, orgId: org, userId: actor, title: "Synthetic vendor review" });
   const messageId = randomUUID();
@@ -113,7 +114,7 @@ async function attachedReview(evidence: Evidence, file?: { bytes: Buffer; fileNa
   const context = assistantContextEnvelopeSchema.parse({ contextVersion: "v1", route: "/purchase-orders", pageTitle: "Purchase orders", unsavedChanges: false, capturedAt: new Date().toISOString() });
   const trusted = { scope: { organizationId: org, userId: actor }, actor: { userId: actor, email: null, organizationRole: "owner" }, correlationId: randomUUID(), conversationId, permissions, context, goal: "Review this vendor document and prepare native purchasing for my confirmation." };
   const binding = createVendorPurchasingBinding({ attachmentIds: [source.attachmentId] });
-  const execute = (args: Record<string, unknown>, goal = trusted.goal, pendingSubject?: string) => binding.execute({ arguments: args, context: { ...trusted, goal, ...(pendingSubject ? { task: { id: randomUUID(), domain: "vendor_purchasing", canonicalProductIntentProposalId: null, entityReferences: [], missingInformation: [pendingSubject] } } : {}) } });
+  const execute = (args: Record<string, unknown>, goal = trusted.goal, pendingSubject?: string) => binding.execute({ arguments: {...(args.mode==='correct' && {staffQuote:goal}),...args}, context: { ...trusted, goal, ...(pendingSubject ? { task: { id: randomUUID(), domain: "vendor_purchasing", canonicalProductIntentProposalId: null, entityReferences: [], missingInformation: [pendingSubject] } } : {}) } });
   return { conversationId, source, context, trusted, execute };
 }
 function cleanEvidence(vendorName = "Synthetic Alpha Supply", vendorSku = "SKU-A"): Evidence {
@@ -121,12 +122,18 @@ function cleanEvidence(vendorName = "Synthetic Alpha Supply", vendorSku = "SKU-A
   return { vendorName, invoiceRef: "QA-" + randomUUID(), documentDate: "2026-12-01", poNumber: null, currency: "USD", subtotal: "25.00", tax: "3.25", freight: "7.00", total: "35.25", documentTitle: "Invoice", otherCharges: [],
     lines: [{ description, vendorSku, quantity: "2", unit: "pack", unitCost: "12.50", lineTotal: "25.00", excerpt: `2 pack ${description} ${vendorSku} 12.50 25.00` }] };
 }
+async function chooseDraft(f:Awaited<ReturnType<typeof attachedReview>>,version:number) {
+  const proposal=await f.execute({mode:'correct',expectedVersion:version,changes:{target:'draft'}},'Prepare a draft for review.');
+  const saved=await readPurchasingState({...f.trusted.scope,conversationId:f.conversationId});
+  if (proposal.status!=='succeeded' || saved?.state.fieldPrompt?.field!=='separate') return proposal;
+  return runPurchasingReview({attachmentIds:[f.source.attachmentId]}, {}, {mode:'resume_review'}, f.trusted, {input:{action:'separate',reviewId:saved.id,expectedVersion:saved.state.version,sourceAttachmentId:f.source.attachmentId},choices:async()=>[]});
+}
 async function preparedPlan(evidence = cleanEvidence()) {
   const f = await attachedReview(evidence);
   const extracted = await f.execute({ mode: "extract", attachmentId: f.source.attachmentId, evidence });
   expect(extracted.status).toBe("succeeded");
   const pending = await readPurchasingState({ ...f.trusted.scope, conversationId: f.conversationId });
-  const response = await f.execute({ mode: "correct", expectedVersion: pending!.state.version, changes: { target: "draft" } }, "Prepare a separate new draft purchase order for this document; do not attach it to any existing PO.");
+  const response = await chooseDraft(f,pending!.state.version);
   expect(response.status).toBe("succeeded");
   const card = response.presentation?.cards?.find(c => c.kind === "action_proposal");
   if (!card || card.kind !== "action_proposal" || !card.plan) throw new Error(`No executable purchasing review: ${JSON.stringify(response)}`);
@@ -265,7 +272,7 @@ test("foreign PO/vendor and current native employee role cannot apply document o
 });
 
 test("real original extraction and durable review correction retain source and untouched fields, then protected GO executes once", async () => {
-  const evidence = { ...cleanEvidence(), documentTitle: "Checkout", tax: null, freight: null, total: null,
+  const evidence = { ...cleanEvidence(), documentTitle: "Checkout",
     lines: [{ ...cleanEvidence().lines[0], vendorSku: "UNMATCHED-SKU", excerpt: "2 pack Alpha stock UNMATCHED-SKU 12.50 25.00" }] };
   const f = await attachedReview(evidence), before = await snapshot();
   const first = await f.execute({ mode: "extract", attachmentId: f.source.attachmentId, evidence });
@@ -273,14 +280,15 @@ test("real original extraction and durable review correction retain source and u
   const scope = { ...f.trusted.scope, conversationId: f.conversationId };
   const pending = await readPurchasingState(scope); expect(pending?.state.review).toBeNull();
   onlyChanged(before, await snapshot(), ["ai_operator_tasks"]);
-  expect((await f.execute({ mode: "correct", expectedVersion: pending!.state.version, changes: { target: "draft" } }, "Prepare a separate new draft PO.")).status).toBe("succeeded");
+  expect((await chooseDraft(f,pending!.state.version)).status).toBe("succeeded");
   const selected = await readPurchasingState(scope);
-  let corrected = await f.execute({ mode: "correct", expectedVersion: selected!.state.version, changes: { kind: "estimate", header: { tax: "3.25", freight: "7.00", total: "35.25" }, lines: [{ index: 0, changes: {}, materialChoice: stockA }] } }, `This is an estimate; tax 3.25; freight 7.00; total 35.25; line 1 material ${stockA}.`);
+  const changes={kind:'estimate',lines:[{index:0,changes:{},materialChoice:stockA}]};
+  let corrected = await f.execute({ mode: "correct", expectedVersion: selected!.state.version, changes },'Treat this as an estimate and use Alpha stock for the first line.');
   expect(corrected.status).toBe("succeeded");
   const financiallyResolved = await readPurchasingState(scope);
   // Changed commercial facts require a new explicit choice against the current
   // duplicate candidates, rather than carrying an earlier approval forward.
-  corrected = await f.execute({ mode: "correct", expectedVersion: financiallyResolved!.state.version, changes: { target: "draft" } }, "Prepare a separate new draft PO.");
+  corrected = await chooseDraft(f,financiallyResolved!.state.version);
   const state = await readPurchasingState(scope);
   expect(state?.state.source).toEqual(evidence);
   expect(state?.state.effective.lines[0]).toEqual(evidence.lines[0]);
@@ -313,7 +321,7 @@ test("final second-vendor invoice uses persisted native GO and duplicate referen
   const [record] = await db.select().from(schema.purchaseOrderVendorDocuments).where(eq(schema.purchaseOrderVendorDocuments.attachmentId, f.source.attachmentId));
   expect(record.vendorId).toBe(vendorB); expect((await readPo(record.purchaseOrderId)).lineItems[0].materialId).toBe(stockB);
   onlyChanged(before, await snapshot(), ["purchase_orders", "purchase_order_line_items", "purchase_order_vendor_documents", "global_variables", "audit_logs", "ai_execution_plans", "ai_confirmations", "ai_execution_steps", "ai_idempotency_records", "ai_audit_events"]);
-  const duplicate = await f.execute({ mode: "inspect" });
+  const duplicate = await f.execute({ mode: "resume_review" });
   expect(duplicate.status).toBe("succeeded"); expect(duplicate.presentation?.cards?.some(c => c.kind === "action_proposal")).not.toBe(true);
   expect(await db.select().from(schema.purchaseOrderVendorDocuments).where(and(eq(schema.purchaseOrderVendorDocuments.vendorId, vendorB), eq(schema.purchaseOrderVendorDocuments.invoiceRef, evidence.invoiceRef!)))).toHaveLength(1);
 });
@@ -327,7 +335,7 @@ test("existing-PO protected GO attaches unmatched invoice evidence without rewri
   try {
     await f.execute({ mode: "extract", attachmentId: f.source.attachmentId, evidence });
     const pending = (await readPurchasingState({ ...f.trusted.scope, conversationId: f.conversationId }))!.state;
-    expect((await f.execute({ mode: "correct", expectedVersion: pending.version, changes: { header: { poNumber: historical.poNumber } } }, `PO number is ${historical.poNumber}.`)).status).toBe("succeeded");
+    expect((await f.execute({ mode: "correct", expectedVersion: pending.version, changes: { header: { poNumber: historical.poNumber } } },historical.poNumber)).status).toBe("succeeded");
     const referenced = (await readPurchasingState({ ...f.trusted.scope, conversationId: f.conversationId }))!.state;
     const response = await f.execute({ mode: "correct", expectedVersion: referenced.version, changes: { target: "existing" } }, "Use existing PO.");
     const card = response.presentation?.cards?.find(c => c.kind === "action_proposal");
@@ -395,11 +403,11 @@ test("synthetic checkout PNG cannot silently trust model transcription; separate
   let state = await readPurchasingState({ ...f.trusted.scope, conversationId: f.conversationId });
   expect(state?.state.review).toBeNull(); expect(state?.state.blockers.join(" ")).toMatch(/complete|transcription|verified/i);
   const before = await snapshot();
-  const selected = await f.execute({ mode: "correct", expectedVersion: state!.state.version, changes: { target: "draft" } }, "Prepare a separate new draft PO for this checkout.");
+  const selected = await chooseDraft(f,state!.state.version);
   expect(selected.status).toBe("succeeded");
   const subject = selected.pendingQuestion?.subject;
   if (!subject?.startsWith("vendor_purchasing.verify:")) throw new Error(`Expected an authoritative transcription question: ${JSON.stringify(selected)}`);
-  const corrected = await f.execute({ mode: "inspect" }, "Yes, it matches.", subject);
+  const corrected = await f.execute({ mode: "resume_review" }, "Yes, it matches.", subject);
   onlyChanged(before, await snapshot(), ["ai_operator_tasks"]);
   const card = corrected.presentation?.cards?.find(c => c.kind === "action_proposal");
   if (!card || card.kind !== "action_proposal" || !card.plan) throw new Error(`Image checkout did not yield a verified review: ${JSON.stringify(corrected)}`);
@@ -416,7 +424,8 @@ test.each(["review", "conversion", "inventory_unit", "removed_original", "change
   const f = await preparedPlan();
   if (changed === "review") {
     const state = await readPurchasingState({ ...f.trusted.scope, conversationId: f.conversationId });
-    expect((await f.execute({ mode: "correct", expectedVersion: state!.state.version, changes: { header: { freight: "8.00", total: "36.25" } } }, "Change freight to 8.00 and total to 36.25.")).status).toBe("succeeded");
+    const changes={header:{documentDate:'2026-12-02'}};
+    expect((await f.execute({ mode: "correct", expectedVersion: state!.state.version, changes },'Please use December second as the document date.')).status).toBe("succeeded");
   } else if (changed === "conversion") await db.update(schema.materials).set({ inventoryUnitsPerPurchaseUnit: "20" }).where(eq(schema.materials.id, stockA));
   else if (changed === "inventory_unit") await db.update(schema.materials).set({ inventoryUnit:"square_foot" }).where(eq(schema.materials.id, stockA));
   else if (changed === "removed_original") await db.update(schema.aiMessageAttachments).set({ removedAt: new Date() }).where(eq(schema.aiMessageAttachments.id, f.source.attachmentId));
@@ -464,7 +473,8 @@ test("correction committed while real GO is blocked on a PG vendor lock invalida
     }
     expect(blocked).toBe(true);
     const state = await readPurchasingState({ ...f.trusted.scope, conversationId: f.conversationId });
-    const correction = await f.execute({ mode: "correct", expectedVersion: state!.state.version, changes: { header: { freight: "8.00", total: "36.25" } } }, "Change freight to 8.00 and total to 36.25.");
+    const changes={header:{documentDate:'2026-12-02'}};
+    const correction = await f.execute({ mode: "correct", expectedVersion: state!.state.version, changes },'The document date should be December second.');
     expect(correction.status).toBe("succeeded");
     const before = await snapshot();
     await blocker.query("COMMIT");

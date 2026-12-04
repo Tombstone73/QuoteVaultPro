@@ -1,6 +1,8 @@
 import { describe, expect, jest, test } from "@jest/globals";
 import { createApplicationOperationTools } from "../services/assistant/applicationOperationTools";
 import type { AssistantOperatorSemanticTool } from "../services/assistant/operatorToolExecutor";
+import { createAssistantOperatorToolExecutor } from "../services/assistant/operatorToolExecutor";
+import { existingProductEditOperationsSchema, existingProductEditProviderInputSchema, existingProductEditValidationDetails } from "../services/assistant/existingProductEditContract";
 import { AssistantOperatorRuntime } from "../services/assistant/operatorRuntime";
 import type { AssistantOperatorTrustedContext } from "../services/assistant/operatorRuntime";
 import { createProductionCompletionTool } from "../services/assistant/productionCompletionTool";
@@ -11,6 +13,42 @@ const context = { scope: { organizationId: "org", userId: "user" }, conversation
   actor: { userId: "user", email: null }, permissions: [], context: assistantContextEnvelopeSchema.parse({ contextVersion: "v1", route: "/orders", pageTitle: "Orders", capturedAt: new Date().toISOString(), unsavedChanges: false }), correlationId: "correlation", goal: "Update this Product" } as AssistantOperatorTrustedContext;
 
 describe("shared application change operations", () => {
+  test("discovers a Product configuration field, reports its validation path and prepares a corrected change", async () => {
+    const execute = jest.fn<AssistantOperatorSemanticTool["execute"]>(async ({ arguments: args }) => {
+      const parsed = existingProductEditOperationsSchema.safeParse(args);
+      if (!parsed.success) {
+        const details = existingProductEditValidationDetails(parsed.error);
+        return { status: "rejected", failureCategory: "argument_validation", validationIssuePaths: details.paths };
+      }
+      return { status: "succeeded", result: { status: "succeeded", data: parsed.data } };
+    });
+    const product = { name: "products.apply_existing_operations", entityType: "product", description: "Prepare an existing Product edit.", inputSchema: existingProductEditProviderInputSchema, execute };
+    const executor = createAssistantOperatorToolExecutor(undefined, [product, ...createApplicationOperationTools([product])]);
+    const call = (toolName: string, args: Record<string, unknown>) => executor.execute({ toolName, arguments: args, context });
+    const discovery = await call("application.capabilities", { query: "product.workflowIntent" });
+    expect(discovery.result?.data).toMatchObject({ capabilities: [expect.objectContaining({ name: "application.operations" })] });
+    const listed = await call("application.operations", { query: "product.workflowIntent" });
+    expect(listed.result?.data).toMatchObject({ operations: [{ name: product.name, preparation: { operation: product.name } }] });
+    expect(execute).not.toHaveBeenCalled();
+    const args = (workflowIntent: string) => ({ operations: [{ op: "update_product_configuration", changes: { workflowIntent } }] });
+    const bad = await call(product.name, args("not-a-workflow"));
+    expect(bad.warning).toContain("operations.0.changes.workflowIntent");
+    expect(bad.warning).not.toContain("not-a-workflow");
+    const corrected = await call("application.prepare_change", { operation: product.name, arguments: args("standard_production") });
+    expect(corrected.result?.data).toEqual(args("standard_production"));
+    expect(execute).toHaveBeenCalledTimes(2);
+  });
+
+  test("a directly registered fulfillment alias cannot bypass shared field validation", async () => {
+    const tool = createPhysicalReadinessTool();
+    const execute = jest.fn<typeof tool.execute>();
+    const adapter = { ...tool, execute };
+    const executor = createAssistantOperatorToolExecutor(undefined, [adapter, ...createApplicationOperationTools([adapter])]);
+    const ctx = { ...context, permissions: [...tool.action!.requiredPermissions], context: { ...context.context, entityType: "order" as const, entityId: "one" } };
+    const result = await executor.execute({ toolName: tool.name, arguments: { mode: "unknown", quantity: 1, lineNumber: 1 }, context: ctx });
+    expect(result).toMatchObject({ status: "rejected", validationIssuePaths: ["mode"], warning: expect.stringContaining("target, delta") });
+    expect(execute).not.toHaveBeenCalled();
+  });
   test("inspection and preparation share the descriptor contract even if tool hints drift", async () => {
     const adapter = createPhysicalReadinessTool();
     const execute = jest.fn<typeof adapter.execute>();

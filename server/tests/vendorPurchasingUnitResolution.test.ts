@@ -22,6 +22,19 @@ describe('source-backed unit interpretation',()=>{
     const m={...native,type:'liquid',materialForm:'liquid',inventoryUnit:'milliliter',purchaseUnit:'milliliter',conversion:'1'};
     expect(await resolve(m,selected,e,'original',excerpt,[],[p])).toMatchObject({target:null,semanticUnitEvidence:[],unitQuestions:[{canConfirm:false}]});
   });
+  it.each(['drum | 200 milliliter','drum sample size: 200 milliliter'])('requires a staff unit decision for capacity co-occurrence: %s',async capacity=>{
+    const description=`Ink ${capacity}`, excerpt=`V ${description}; 2 drum @ 5 = 10`;
+    const e={...source,lines:[{...line,unit:'drum',description,excerpt}]};
+    const native={preferredVendorId:'v',type:'liquid',materialForm:'liquid',inventoryUnit:'milliliter',purchaseUnit:'case',conversion:'200'};
+    const refs=['V',description,capacity,'2 drum @ 5 = 10'];
+    const p={...propose('case',refs),unitBasis:{purchaseUnitsPerItem:1 as const,inventoryUnit:'milliliter',inventoryUnitsPerPurchaseUnit:'200',capacityQuote:capacity}};
+    const unresolved=await resolve(native,selected,e,'original',excerpt,[],[p]);
+    expect(unresolved).toMatchObject({target:null,semanticUnitEvidence:[],unitQuestions:[{canConfirm:true}]});
+    const staff=confirmPurchasingUnit(unresolved.unitQuestions[0]!,{nativePoUnit:'case',purchaseUnitsPerItem:1,inventoryUnitsPerPurchaseUnit:'200'});
+    expect((await resolve(native,{...selected,unitEvidence:{0:staff}},e,'original',excerpt,[],[p])).target).toMatchObject({kind:'draft',data:{lineItems:[{quantityOrdered:'2',unitCost:'5'}]}});
+    for(const changes of [{conversion:'20'},{inventoryUnit:'liter'}]) expect((await resolve({...native,...changes},selected,e,'original',excerpt,[],[p])).target).toBeNull();
+    expect((await resolve(native,selected,e,'original',excerpt,[],[{...p,unitBasis:{...p.unitBasis,capacityQuote:'2 drum @ 5 = 10'}}])).target).toBeNull();
+  });
   it('rejects an uncited 75 ft/item limit despite 75 also being the printed price',async()=>{
     const excerpt='V Film 54 in x 150 ft; 2 item @ 75 = 150';
     const e={...source,subtotal:'150',total:'150',lines:[{...line,unitCost:'75',lineTotal:'150',excerpt}]};

@@ -178,12 +178,15 @@ async function sourceReview(sku: string) {
   // Exercise the same native resolution directly too: an existing PO should
   // produce a duplicate-choice blocker, never an exception hidden by the UI.
   await resolvePurchasingReview(org, source, { target: "draft", materials: {} }, purchasingCatalog);
-  let response = await binding.execute({ arguments: { mode: "extract", target: "draft", attachmentId, evidence: source }, context: trusted });
+  let response = await binding.execute({ arguments: { mode: "extract", target: "draft",staffQuote:trusted.goal, attachmentId, evidence: source }, context: trusted });
   if (response.status !== "succeeded") throw new Error(`Initial extraction failed: ${JSON.stringify(response)}`);
   const saved = await readPurchasingState({ ...trusted.scope, conversationId });
-  if (saved?.state.candidateNumbers?.length) response = await binding.execute({ arguments: { mode: "correct", expectedVersion: saved.state.version, changes: { target: "draft" } }, context: { ...trusted, goal: "Prepare a separate new draft PO." } });
+  if (saved?.state.candidateNumbers?.length) {
+    const {runPurchasingReview}=await import('../services/assistant/vendorPurchasingBinding');
+    response = await runPurchasingReview({attachmentIds:[attachmentId]}, {}, {mode:'resume_review'},trusted,{input:{action:'separate',reviewId:saved.id,expectedVersion:saved.state.version,sourceAttachmentId:attachmentId},choices:async()=>[]});
+  }
   const verification = response.pendingQuestion;
-  if (verification?.subject.startsWith("vendor_purchasing.verify:")) response = await binding.execute({ arguments: { mode: "inspect" }, context: { ...trusted, goal: "Yes, it matches.", task: { id: randomUUID(), domain: "vendor_purchasing", canonicalProductIntentProposalId: null, entityReferences: [], missingInformation: [verification.subject] } } });
+  if (verification?.subject.startsWith("vendor_purchasing.verify:")) response = await binding.execute({ arguments: { mode: "resume_review" }, context: { ...trusted, goal: "Yes, it matches.", task: { id: randomUUID(), domain: "vendor_purchasing", canonicalProductIntentProposalId: null, entityReferences: [], missingInformation: [verification.subject] } } });
   onlyChanged(before, await snapshot(), ["ai_operator_tasks"]);
   return { source, conversationId, attachmentId, bytes, context, response };
 }

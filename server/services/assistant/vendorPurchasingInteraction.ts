@@ -27,7 +27,7 @@ export async function interactWithPurchasingReview(scope:Scope,permissions:reado
     if (!message?.turnId || message.role!=='assistant') throw stale();
     const index=message.structuredCards.findIndex(card=>{
       if (card.kind!=='missing_information' || card.details?.reviewKind!=='vendor_purchasing') return false;
-      if (input.action==='currency' || input.action==='tax') {
+      if (input.action==='currency' || input.action==='tax' || input.action==='separate') {
         const parsed=purchasingFieldDecisionSchema.safeParse(card.details.fieldDecision);
         return parsed.success && parsed.data.field===input.action && parsed.data.reviewId===task.id && parsed.data.expectedVersion===input.expectedVersion && parsed.data.sourceAttachmentId===upload.id;
       }
@@ -39,7 +39,7 @@ export async function interactWithPurchasingReview(scope:Scope,permissions:reado
       return parsed.success && parsed.data.reviewId===task.id && parsed.data.expectedVersion===input.expectedVersion && parsed.data.sourceAttachmentId===upload.id && parsed.data.lines.some(l=>l.lineIndex===input.lineIndex && (input.action==='search' || l.candidates.some(c=>c.materialId===input.materialId)));
     });
     if (index<0) throw stale();
-    if (input.action==='currency' || input.action==='tax') {
+    if (input.action==='currency' || input.action==='tax' || input.action==='separate') {
       const prompt=state.fieldPrompt;
       if (prompt?.field!==input.action) throw stale();
       if (prompt.materialIds.length) {
@@ -58,7 +58,7 @@ export async function interactWithPurchasingReview(scope:Scope,permissions:reado
         await tx.update(aiOperatorTasks).set({semanticChanges:{...task.semanticChanges,vendorPurchasing:next},status:next.review?'awaiting_confirmation':'awaiting_input',updatedAt:new Date()}).where(and(taskScope,eq(aiOperatorTasks.id,task.id)));
         return task.id;
       },
-    }, {mode:'inspect'}, {scope,conversationId,permissions,goal:''}, {input,choices:async(vendorId,line,dismissed)=>{
+    }, {mode:'resume_review'}, {scope,conversationId,permissions,goal:''}, {input,choices:async(vendorId,line,dismissed)=>{
       if (input.action!=='select' && input.action!=='dismiss' && input.action!=='search') throw stale();
       const literal = (column:typeof materials.name|typeof materials.sku|typeof materials.vendorSku,term:string)=>sql`strpos(lower(${column}),lower(${term}::text)) > 0`;
       const filter=input.action==='search' ? or(literal(materials.name,input.query),literal(materials.sku,input.query),and(eq(materials.preferredVendorId,vendorId),literal(materials.vendorSku,input.query))) : eq(materials.id,input.materialId);
