@@ -3,6 +3,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { RedoOrderAction, RedoOrderIdentification } from './RedoOrder';
 import { apiFetch } from '@/lib/queryClient';
+import { WorkspaceBoundary } from '@/contexts/WorkspaceContext';
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 const navigate=jest.fn();
 jest.mock('react-router-dom',()=>({useNavigate:()=>navigate,Link:({to,children,...props}:any)=><a href={to} {...props}>{children}</a>}));
@@ -42,7 +43,7 @@ test('entry creates only selected partial work, confirms persisted data, and nav
  await act(async()=>{button('Confirm Create Redo Order').click();});
  expect((apiFetch as jest.Mock).mock.calls[0][0]).toBe('/api/orders/original/redo');
  const payload=JSON.parse((apiFetch as jest.Mock).mock.calls[0][1].body);expect(payload.lines).toEqual([{sourceLineItemId:'line-a',quantity:2,expectedUpdatedAt:source.updatedAt}]);expect(payload.disposition).toBe('no_customer_charge');expect(payload.confirmed).toBe(true);
- expect(navigate).toHaveBeenCalledWith('/orders/redo');
+ expect(navigate).toHaveBeenCalledWith('/orders/redo', undefined);
 });
 test('uncertain response retries the same durable request and does not navigate on unconfirmed readback',async()=>{
  (apiFetch as jest.Mock).mockRejectedValueOnce(new Error('Lost response')).mockResolvedValueOnce({ok:true,status:201,json:async()=>({order:{id:'redo'}})}).mockResolvedValueOnce({ok:true,json:async()=>({id:'redo',total:'999'})});
@@ -116,7 +117,7 @@ test('paid create uses reviewed explicit totals and persisted readback before na
  (apiFetch as jest.Mock).mockResolvedValueOnce({ok:true,json:async()=>({preview:reviewed})}).mockResolvedValueOnce({ok:true,status:201,json:async()=>({order:{id:'paid-redo'}})}).mockResolvedValueOnce({ok:true,json:async()=>saved});
  paidFill();await reviewPaid();click(document.querySelector('#redo-confirm')!);await act(async()=>{button('Confirm Create Redo Order').click();});
  const preview=JSON.parse((apiFetch as jest.Mock).mock.calls[0][1].body),created=JSON.parse((apiFetch as jest.Mock).mock.calls[1][1].body);
- expect((apiFetch as jest.Mock).mock.calls[0][0]).toBe('/api/orders/original/redo/preview');expect(created).toEqual({...preview,confirmed:true,pricingReview:reviewed.reviewKey});expect(created.lines[0]).toMatchObject({quantity:2,priceOverrideTotalCents:3500});expect(created.shipping).toEqual({decision:'manual',amountCents:500});expect(navigate).toHaveBeenCalledWith('/orders/paid-redo');
+ expect((apiFetch as jest.Mock).mock.calls[0][0]).toBe('/api/orders/original/redo/preview');expect(created).toEqual({...preview,confirmed:true,pricingReview:reviewed.reviewKey});expect(created.lines[0]).toMatchObject({quantity:2,priceOverrideTotalCents:3500});expect(created.shipping).toEqual({decision:'manual',amountCents:500});expect(navigate).toHaveBeenCalledWith('/orders/paid-redo', undefined);
 });
 test('uncertain paid create retries the identical reviewed request and rejects incorrect financial readback',async()=>{
  (apiFetch as jest.Mock).mockResolvedValueOnce({ok:true,json:async()=>({preview:reviewed})}).mockRejectedValueOnce(new Error('Lost response')).mockResolvedValueOnce({ok:true,status:201,json:async()=>({order:{id:'paid-redo'}})}).mockResolvedValueOnce({ok:true,json:async()=>({id:'paid-redo',redoSourceOrderId:source.id,redoDisposition:'charge_customer',subtotal:'35',tax:'2.45',total:'42.45',shippingCents:0,promisedDate:'2026-11-04',lineItems:[{redoSourceLineItemId:'line-a',quantity:2,overridePriceCents:3500}]})});
@@ -135,11 +136,37 @@ test('operational assembly permits explicit backer reuse, shows size/artwork and
  click(Array.from(document.querySelectorAll('button')).find(item=>item.textContent?.includes('Vinyl.pdf'))!);expect(document.body.textContent).toContain('Source preview: file-1');
  (apiFetch as jest.Mock).mockResolvedValueOnce({ok:true,json:async()=>({order:{id:'replacement'}})}).mockResolvedValueOnce({ok:true,json:async()=>({id:'replacement',redoSourceOrderId:'original',redoDisposition:'no_customer_charge',total:'0',promisedDate:'2026-11-04',lineItems:[{redoSourceLineItemId:'line-a',quantity:1}]})});
  await act(async()=>{button('Confirm Create Redo Order').click();});
- const payload=JSON.parse((apiFetch as jest.Mock).mock.calls[0][1].body);expect(payload.lines.map((line:any)=>line.quantity)).toEqual([1,0]);expect(payload.reason).toBe('Shipping damage');expect(navigate).toHaveBeenCalledWith('/orders/replacement');
+ const payload=JSON.parse((apiFetch as jest.Mock).mock.calls[0][1].body);expect(payload.lines.map((line:any)=>line.quantity)).toEqual([1,0]);expect(payload.reason).toBe('Shipping damage');expect(navigate).toHaveBeenCalledWith('/orders/replacement', undefined);
 });
 test('reused components do not need selling prices, and unresolved blank component decisions retain edits',async()=>{
  render(<RedoOrderAction order={{...source,lineItems:[source.lineItems[0],{...source.lineItems[1],parentLineItemId:'line-a'}]}} authorized/>);fill();
  await act(async()=>{button('Confirm Create Redo Order').click();});expect(apiFetch).not.toHaveBeenCalled();expect(document.querySelector('[role=alert]')?.textContent).toContain('Stakes');expect((document.querySelector('[aria-label="Replacement quantity: Signs"]') as HTMLInputElement).value).toBe('2');
  set(document.querySelector('[aria-label="Replacement quantity: Stakes"]')!,'0');set(document.querySelector('#redo-disposition')!,'charge_customer');
  expect(document.querySelector('[aria-label="Replacement selling total: Signs"]')).not.toBeNull();expect(document.querySelector('[aria-label="Replacement selling total: Stakes"]')).toBeNull();
+});
+
+test('paid authorization stays checked in a workspace and resets when shipping changes', async () => {
+  (apiFetch as jest.Mock).mockResolvedValueOnce({ ok: true, json: async () => ({ preview: reviewed }) });
+  render(<WorkspaceBoundary workspaceId="order-tab"><RedoOrderAction order={paidSource} authorized /></WorkspaceBoundary>);
+  const scopedField = (id: string) => document.getElementById(`ws-order-tab--${id}`)!;
+  click(button('Create Redo Order'));
+  click(document.querySelector<HTMLElement>('fieldset input[type=checkbox]')!);
+  set(document.querySelector<HTMLInputElement>('[aria-label="Replacement quantity: Signs"]')!, '2');
+  set(scopedField('redo-reason') as HTMLSelectElement, 'Print quality');
+  set(scopedField('redo-date') as HTMLInputElement, '2026-11-04');
+  set(scopedField('redo-disposition') as HTMLSelectElement, 'charge_customer');
+  set(document.querySelector<HTMLInputElement>('[aria-label="Replacement selling total: Signs"]')!, '35.00');
+  set(scopedField('redo-shipping') as HTMLSelectElement, 'manual');
+  const shipping = document.querySelector<HTMLInputElement>('[aria-label="Replacement shipping charge"]')!;
+  set(shipping, '5.00');
+  await act(async () => { button('Review customer total').click(); });
+
+  const confirmation = scopedField('redo-confirm') as HTMLInputElement;
+  click(confirmation);
+  expect(confirmation.checked).toBe(true);
+  expect(button('Confirm Create Redo Order').disabled).toBe(false);
+
+  set(shipping, '6.00');
+  expect(confirmation.checked).toBe(false);
+  expect(button('Confirm Create Redo Order').disabled).toBe(true);
 });
