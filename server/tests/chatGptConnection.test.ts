@@ -1,5 +1,6 @@
-import { beforeAll, beforeEach, describe, expect, it, jest } from "@jest/globals";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, jest } from "@jest/globals";
 import express from "express";
+import expressSession from "express-session";
 import request from "supertest";
 
 const resource = "https://api-dev.printershero.com/mcp";
@@ -16,6 +17,8 @@ const getUserOrganizations = jest.fn<(...args: any[]) => Promise<any>>();
 let actor: { id: string; accountType: string; email: string } | null;
 let orgRole: string;
 let sessionStore: Record<string, unknown>;
+let sessionId: string;
+const previousSecret = process.env.SESSION_SECRET;
 let requestedScopes: string[];
 let app: express.Express;
 const challenge = `${"Ab9_-".repeat(300)}==`;
@@ -36,23 +39,30 @@ jest.unstable_mockModule("../services/bugReports/readSharedBugReport", () => ({
 }));
 
 beforeAll(async () => {
+  process.env.SESSION_SECRET = "local-test-session-secret";
   const { registerChatGptConnectionRoutes } = await import("../routes/chatGptConnection.routes");
   app = express();
   app.use(express.json());
   app.use((req, _res, next) => {
     req.user = actor as typeof req.user;
     req.session = sessionStore as unknown as typeof req.session;
+    req.sessionID = sessionId;
     req.isAuthenticated = (() => !!actor) as typeof req.isAuthenticated;
     req.orgRole = orgRole;
     next();
   });
   registerChatGptConnectionRoutes(app, (_req, _res, next) => next());
 });
+afterAll(() => {
+  if (previousSecret === undefined) delete process.env.SESSION_SECRET;
+  else process.env.SESSION_SECRET = previousSecret;
+});
 beforeEach(() => {
   jest.clearAllMocks();
   actor = { id: "employee_1", accountType: "INTERNAL_USER", email: "employee@example.com" };
   orgRole = "admin";
   sessionStore = {};
+  sessionId = "local-session-1";
   requestedScopes = ["bug_reports:read", "offline_access"];
   getUserOrganizations.mockResolvedValue([{ organizationId: "org_1", name: "Test Shop" }]);
   getOAuth2LoginRequest.mockResolvedValue({ data: { subject: "employee_1", skip: false } });
@@ -65,6 +75,50 @@ beforeEach(() => {
 });
 
 describe("PH ChatGPT OAuth login and consent bridge", () => {
+  it("accepts consent when a concurrent status request finishes last on the same session cookie", async () => {
+    const { registerChatGptConnectionRoutes } = await import("../routes/chatGptConnection.routes");
+    const concurrentApp = express();
+    concurrentApp.use(express.json());
+    // MemoryStore serializes the full session on set, like connect-pg-simple.
+    concurrentApp.use(expressSession({ secret: "local-test-session-secret", resave: false, saveUninitialized: false }));
+    concurrentApp.get("/test-login", (req, res) => {
+      Object.assign(req.session, { employee: true });
+      res.sendStatus(204);
+    });
+    concurrentApp.use((req, _res, next) => {
+      if ("employee" in req.session) req.user = actor as typeof req.user;
+      req.isAuthenticated = (() => !!req.user) as typeof req.isAuthenticated;
+      req.orgRole = "owner";
+      next();
+    });
+    registerChatGptConnectionRoutes(concurrentApp, (_req, _res, next) => next());
+    const browser = request.agent(concurrentApp);
+    await browser.get("/test-login").expect(204);
+    let statusLoaded!: () => void;
+    let finishStatus!: () => void;
+    const started = new Promise<void>((resolve) => { statusLoaded = resolve; });
+    const finish = new Promise<void>((resolve) => { finishStatus = resolve; });
+    listOAuth2ConsentSessions.mockImplementationOnce(async () => {
+      statusLoaded();
+      await finish;
+      return { data: [{ consent_request_id: "prior_grant", context: { ph_org_id: "org_1", integration: "chatgpt_bug_report" },
+        grant_scope: ["bug_reports:read"], grant_access_token_audience: [resource], consent_request: { client: { client_id: "chatgpt-test" } } }] };
+    });
+    const root = "/api/ai/connections/chatgpt";
+    const status = browser.get(root + "/status").then((response) => response.status);
+    await started;
+    const consent = await browser.get(root + "/oauth/consent")
+      .query({ consent_challenge: challenge }).set("Accept", "application/json");
+    finishStatus();
+    expect(await status).toBe(200);
+    expect(consent.status).toBe(200);
+    const submit = await browser.post(root + "/oauth/consent")
+      .set("Origin", config.webOrigin).set("X-Chatgpt-Consent-Csrf", consent.body.data.csrfToken)
+      .send({ consentChallenge: challenge, approve: true });
+    expect({ status: submit.status, error: submit.body.error }).toEqual({ status: 200, error: undefined });
+    expect(acceptOAuth2ConsentRequest).toHaveBeenCalledTimes(1);
+  });
+
   it("requires the existing employee session and owner/admin role", async () => {
     actor = null;
     const redirected = await request(app).get(`/api/ai/connections/chatgpt/oauth/login?login_challenge=${encodeURIComponent(challenge)}`);
@@ -164,6 +218,14 @@ describe("PH ChatGPT OAuth login and consent bridge", () => {
     }] });
     const status = await request(app).get("/api/ai/connections/chatgpt/status");
     expect(status.body.data).toEqual(expect.objectContaining({ authorizationGranted: true, pluginInstallation: "unknown" }));
+    sessionId = "different-session";
+    expect((await request(app).post("/api/ai/connections/chatgpt/revoke").set("Origin", config.webOrigin)
+      .set("X-Chatgpt-Revoke-Csrf", status.body.data.csrfToken).send({})).status).toBe(403);
+    sessionId = "local-session-1";
+    listOAuth2ConsentSessions.mockResolvedValueOnce({ data: [] });
+    expect((await request(app).post("/api/ai/connections/chatgpt/revoke").set("Origin", config.webOrigin)
+      .set("X-Chatgpt-Revoke-Csrf", status.body.data.csrfToken).send({})).status).toBe(403);
+    expect(revokeOAuth2ConsentSessions).not.toHaveBeenCalled();
     const revoked = await request(app).post("/api/ai/connections/chatgpt/revoke").set("Origin", config.webOrigin)
       .set("X-Chatgpt-Revoke-Csrf", status.body.data.csrfToken).send({});
     expect(revoked.status).toBe(200);

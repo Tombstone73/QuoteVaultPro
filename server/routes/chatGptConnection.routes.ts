@@ -1,4 +1,4 @@
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type { Express, Request, RequestHandler } from "express";
 import { DEVELOPMENT_API_ORIGIN } from "@shared/deploymentOrigins";
 import { CHATGPT_OAUTH_ROOT, isOryChallenge, parseChatGptOAuthContinuation } from "@shared/chatGptOAuthHandoff";
@@ -9,13 +9,25 @@ import { oryDevApi, safeOryRedirect, trustedChatGptClient, validChatGptRequest }
 
 const ROOT = "/api/ai/connections/chatgpt";
 type ConsentSession = { challenge: string; token: string };
-type PhSession = Request["session"] & { chatgptConsent?: ConsentSession; chatgptRevokeCsrf?: string };
+type PhSession = Request["session"] & { chatgptConsent?: ConsentSession };
 
 function session(req: Request): PhSession { return req.session as PhSession; }
 function token(): string { return randomBytes(24).toString("base64url"); }
 function matchingToken(actual: string | undefined, expected: string | undefined): boolean {
-  if (!actual || !expected || actual.length !== expected.length) return false;
-  return timingSafeEqual(Buffer.from(actual), Buffer.from(expected));
+  if (!actual || !expected) return false;
+  const supplied = Buffer.from(actual);
+  const required = Buffer.from(expected);
+  return supplied.length === required.length && timingSafeEqual(supplied, required);
+}
+// A status GET can overlap a consent GET. Signing the displayed grant set
+// avoids saving a stale copy of the PH session over the pending consent.
+function revokeToken(req: Request, grants: { consent_request_id?: string }[]): string | undefined {
+  if (!grants.length || grants.some((grant) => !grant.consent_request_id)) return undefined;
+  if (!req.sessionID || !process.env.SESSION_SECRET) throw new Error("Missing session configuration");
+  const grantIds = grants.map((grant) => grant.consent_request_id).sort();
+  return createHmac("sha256", process.env.SESSION_SECRET)
+    .update(JSON.stringify(["chatgpt-revoke-v1", req.sessionID, actorId(req), getRequestOrganizationId(req), grantIds]))
+    .digest("base64url");
 }
 function actorId(req: Request): string | null {
   const user = req.user as { id?: string; accountType?: string; mustSetPassword?: boolean } | undefined;
@@ -144,8 +156,7 @@ export function registerChatGptConnectionRoutes(app: Express, tenantContext: Req
   app.get(`${ROOT}/status`, member, tenantContext, ownerAdmin, async (req, res) => {
     try {
       const grants = await currentGrants(actorId(req)!, getRequestOrganizationId(req));
-      const csrfToken = token();
-      session(req).chatgptRevokeCsrf = csrfToken;
+      const csrfToken = revokeToken(req, grants);
       res.set("Cache-Control", "private, no-store");
       return res.json({ success: true, data: { providerConfigured: true, authorizationGranted: grants.length > 0,
         pluginInstallation: "unknown", scope: grants.some((item) => item.grant_scope?.includes("business:read")) ? "business:read" : "bug_reports:read",
@@ -156,13 +167,15 @@ export function registerChatGptConnectionRoutes(app: Express, tenantContext: Req
   });
 
   app.post(`${ROOT}/revoke`, member, tenantContext, ownerAdmin, async (req, res) => {
-    if (!sameOrigin(req, config) || !matchingToken(req.get("x-chatgpt-revoke-csrf"), session(req).chatgptRevokeCsrf)) {
+    const supplied = req.get("x-chatgpt-revoke-csrf");
+    if (!sameOrigin(req, config) || !supplied) {
       return res.status(403).json({ error: "invalid_revoke_submission" });
     }
-    delete session(req).chatgptRevokeCsrf;
     try {
       const grants = await currentGrants(actorId(req)!, getRequestOrganizationId(req));
-      if (grants.some((item) => !item.consent_request_id)) throw new Error("Provider did not return grant IDs");
+      if (!matchingToken(supplied, revokeToken(req, grants))) {
+        return res.status(403).json({ error: "invalid_revoke_submission" });
+      }
       for (const grant of grants) {
         await ory.revokeOAuth2ConsentSessions({ subject: actorId(req)!, consentRequestId: grant.consent_request_id });
       }
