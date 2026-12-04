@@ -6,6 +6,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { useToast } from "@/hooks/use-toast";
+import { apiFetch, apiRequest } from "@/lib/queryClient";
 
 const ROOT = "/api/ai/connections/chatgpt";
 type Status = { providerConfigured: boolean; authorizationGranted: boolean; pluginInstallation: "unknown";
@@ -24,25 +25,24 @@ export function ChatGptExternalConnectionCard() {
   const { toast } = useToast();
   const queryClient = useQueryClient();
   const status = useQuery({ queryKey: [ROOT, "status"], queryFn: async (): Promise<Status> => {
-    const response = await fetch(`${ROOT}/status`, { credentials: "include", headers: { Accept: "application/json" } });
+    const response = await apiFetch(`${ROOT}/status`, { headers: { Accept: "application/json" } });
     if (response.status === 404) return { providerConfigured: false, authorizationGranted: false, pluginInstallation: "unknown" };
     return readJson<Status>(response);
   } });
   const consent = useQuery({ queryKey: [ROOT, "consent", challenge], enabled: !!challenge,
-    queryFn: async (): Promise<Consent> => readJson<Consent>(await fetch(`${ROOT}/oauth/consent?consent_challenge=${encodeURIComponent(challenge!)}`,
-      { credentials: "include", headers: { Accept: "application/json" } })) });
+    queryFn: async (): Promise<Consent> => readJson<Consent>(await apiFetch(`${ROOT}/oauth/consent?consent_challenge=${encodeURIComponent(challenge!)}`,
+      { headers: { Accept: "application/json" } })) });
   const decide = useMutation({ mutationFn: async (approve: boolean) => {
-    const response = await fetch(`${ROOT}/oauth/consent`, { method: "POST", credentials: "include",
-      headers: { "Content-Type": "application/json", "X-Chatgpt-Consent-Csrf": consent.data!.csrfToken },
-      body: JSON.stringify({ consentChallenge: challenge, approve }) });
+    const response = await apiRequest("POST", `${ROOT}/oauth/consent`, { consentChallenge: challenge, approve },
+      { headers: { "X-Chatgpt-Consent-Csrf": consent.data!.csrfToken } });
     const body = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error((body as { error?: string }).error ?? "Consent could not be completed");
     const redirectTo = (body as { redirectTo: string }).redirectTo;
     window.location.assign(redirectTo);
   }, onError: (error: Error) => toast({ title: "ChatGPT authorization failed", description: error.message, variant: "destructive" }) });
   const revoke = useMutation({ mutationFn: async () => {
-    await readJson(await fetch(`${ROOT}/revoke`, { method: "POST", credentials: "include",
-      headers: { "Content-Type": "application/json", "X-Chatgpt-Revoke-Csrf": status.data!.csrfToken! }, body: "{}" }));
+    await readJson(await apiRequest("POST", `${ROOT}/revoke`, {},
+      { headers: { "X-Chatgpt-Revoke-Csrf": status.data!.csrfToken! } }));
   }, onSuccess: () => { void queryClient.invalidateQueries({ queryKey: [ROOT, "status"] });
     toast({ title: "ChatGPT authorization revoked" }); },
   onError: (error: Error) => toast({ title: "Revocation failed", description: error.message, variant: "destructive" }) });

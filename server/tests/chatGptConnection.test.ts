@@ -17,7 +17,7 @@ let actor: { id: string; accountType: string; email: string } | null;
 let orgRole: string;
 let sessionStore: Record<string, unknown>;
 let app: express.Express;
-const challenge = "challenge_12345678";
+const challenge = `${"Ab9_-".repeat(300)}==`;
 const provider = { getOAuth2LoginRequest, acceptOAuth2LoginRequest, getOAuth2ConsentRequest, acceptOAuth2ConsentRequest,
   rejectOAuth2ConsentRequest, listOAuth2ConsentSessions, revokeOAuth2ConsentSessions };
 
@@ -65,7 +65,12 @@ beforeEach(() => {
 describe("PH ChatGPT OAuth login and consent bridge", () => {
   it("requires the existing employee session and owner/admin role", async () => {
     actor = null;
-    expect((await request(app).get(`/api/ai/connections/chatgpt/oauth/login?login_challenge=${challenge}`)).status).toBe(303);
+    const redirected = await request(app).get(`/api/ai/connections/chatgpt/oauth/login?login_challenge=${encodeURIComponent(challenge)}`);
+    expect(redirected.status).toBe(303);
+    const loginUrl = new URL(redirected.headers.location);
+    expect(loginUrl.origin).toBe(config.webOrigin);
+    expect(loginUrl.pathname).toBe("/login");
+    expect(loginUrl.searchParams.get("returnTo")).toBe(`${new URL(resource).origin}/api/ai/connections/chatgpt/oauth/login?login_challenge=${encodeURIComponent(challenge)}`);
     actor = { id: "employee_1", accountType: "PORTAL_CUSTOMER", email: "portal@example.com" };
     expect((await request(app).get(`/api/ai/connections/chatgpt/oauth/login?login_challenge=${challenge}`)).status).toBe(403);
     actor.accountType = "INTERNAL_USER";
@@ -75,9 +80,10 @@ describe("PH ChatGPT OAuth login and consent bridge", () => {
   });
 
   it("accepts Ory login with the PH user as subject, never a caller org", async () => {
-    const response = await request(app).get(`/api/ai/connections/chatgpt/oauth/login?login_challenge=${challenge}`);
+    const response = await request(app).get(`/api/ai/connections/chatgpt/oauth/login?login_challenge=${encodeURIComponent(challenge)}`);
     expect(response.status).toBe(303);
     expect(acceptOAuth2LoginRequest).toHaveBeenCalledWith(expect.objectContaining({
+      loginChallenge: challenge,
       acceptOAuth2LoginRequest: { subject: "employee_1", remember: false },
     }));
     expect((await request(app).get(`/api/ai/connections/chatgpt/oauth/login?login_challenge=${challenge}`)
@@ -86,8 +92,32 @@ describe("PH ChatGPT OAuth login and consent bridge", () => {
     expect((await request(app).get(`/api/ai/connections/chatgpt/oauth/login?login_challenge=${challenge}`)).status).toBe(403);
   });
 
+  it("validates an unauthenticated consent handoff before sending the employee to PH login", async () => {
+    actor = null;
+    const path = `/api/ai/connections/chatgpt/oauth/consent?consent_challenge=${encodeURIComponent(challenge)}`;
+    const response = await request(app).get(path);
+    expect(response.status).toBe(303);
+    expect(new URL(response.headers.location).searchParams.get("returnTo")).toBe(`${new URL(resource).origin}${path}`);
+    expect(getOAuth2ConsentRequest).not.toHaveBeenCalled();
+  });
+
+  it("rejects malformed and excessive challenges before login or provider calls", async () => {
+    actor = null;
+    for (const suffix of ["bad%0A", "abc+defghi", "abcdefghi===", "a".repeat(4097), "abcdefgh&login_challenge=ijklmnop", "abcdefgh&next=evil"]) {
+      expect((await request(app).get(`/api/ai/connections/chatgpt/oauth/login?login_challenge=${suffix}`)).status).toBe(400);
+    }
+    actor = { id: "employee_1", accountType: "INTERNAL_USER", email: "employee@example.com" };
+    expect((await request(app).get("/api/ai/connections/chatgpt/oauth/consent?consent_challenge=abcdefghi===")).status).toBe(400);
+    expect(getOAuth2LoginRequest).not.toHaveBeenCalled();
+    expect(getOAuth2ConsentRequest).not.toHaveBeenCalled();
+  });
+
   it("requires explicit CSRF-protected consent and grants only the current PH organization and DEV resource", async () => {
-    const path = `/api/ai/connections/chatgpt/oauth/consent?consent_challenge=${challenge}`;
+    const path = `/api/ai/connections/chatgpt/oauth/consent?consent_challenge=${encodeURIComponent(challenge)}`;
+    const browserPage = await request(app).get(path).set("Accept", "text/html");
+    expect(browserPage.status).toBe(303);
+    expect(new URL(browserPage.headers.location).origin).toBe(config.webOrigin);
+    expect(new URL(browserPage.headers.location).searchParams.get("chatgpt_consent")).toBe(challenge);
     const details = await request(app).get(path).set("Accept", "application/json");
     expect(details.status).toBe(200);
     expect(details.body.data.organizationName).toBe("Test Shop");
