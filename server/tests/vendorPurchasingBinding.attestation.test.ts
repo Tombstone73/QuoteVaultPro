@@ -22,7 +22,7 @@ function session() {
   const call = (args:Record<string,unknown>,goal:string,subjects:string[]=[]) => createVendorPurchasingBinding({attachmentIds:[attachmentId]},deps)
     .execute({arguments:{...((args.mode==='extract' || args.mode==='correct') && {staffQuote:goal}),...args},context:{ scope, conversationId:scope.conversationId, goal, task:{missingInformation:subjects},
       permissions:["assistant.internal_staff","assistant.purchasing.attach_vendor_document","assistant.purchasing.create_draft_from_vendor_document"] } as unknown as AssistantOperatorTrustedContext});
-  return { original, call, state:()=>row!.state, deps, extract:(tax:string|null="0")=>call({mode:"extract",attachmentId,evidence:{...evidence,tax},target:"draft"},"Create a new draft PO") };
+  return { original, call, state:()=>row!.state, deps, extract:(tax:string|null="0")=>call({mode:"prepare",attachmentId,evidence:{...evidence,tax},target:"draft"},"Create a new draft PO") };
 }
 
 test('reads scoped material candidates without changing the saved review or accepting a selection',async()=>{
@@ -67,7 +67,7 @@ test('legacy selections and GO are unavailable until explicit same-version repre
   const legacy={...snapshot,fingerprint:digest({scope,...snapshot})}; await h.deps.saveState(scope,legacy.version,legacy);
   await expect(loadVendorPurchasingProposal(scope,'review',legacy.fingerprint,h.deps)).rejects.toThrow(/legacy/i);
   expect((await h.call({mode:'resume_review'},'continue')).status).toBe('rejected');
-  const refresh={mode:'extract',attachmentId,evidence,target:'draft',reprepareVersion:legacy.version};
+  const refresh={mode:'prepare',attachmentId,evidence,target:'draft',reprepareVersion:legacy.version};
   expect((await h.call({...refresh,reprepareVersion:legacy.version-1},'reprepare')).status).toBe('rejected');
   const result=await h.call(refresh,'reprepare'); expect(result.status).toBe('succeeded');
   expect(h.state()).toMatchObject({version:legacy.version+1,selectionContract:4,review:null,visualVerification:null});
@@ -100,9 +100,9 @@ test("a source repair requires the same review version, original bytes, access a
   const text=`Checkout Paper Co USD\n${evidence.lines[0]!.excerpt}\nSubtotal 10\nfreight 0\ntax 0\n${quote}`;
   let complete=true;
   h.deps.readOriginal=async()=>({original:{...h.original},text,complete});
-  await h.call({mode:'extract',attachmentId,target:'draft',evidence:{...evidence,total:null}},'Create a new draft PO');
+  await h.call({mode:'prepare',attachmentId,target:'draft',evidence:{...evidence,total:null}},'Create a new draft PO');
   const before=h.state(); expect(before.review).toBeNull();
-  const revision={mode:'revise_evidence',attachmentId,expectedVersion:before.version,additions:[{description:'Total before tax',amount:'10.00',quote,offset:text.indexOf(quote)}]};
+  const revision={mode:'revise_evidence',attachmentId,expectedVersion:before.version,additions:[{description:'Total before tax',amount:'10.00',quote,offset:0}]};
   const apply=(input=revision)=>h.call(input,'Continue the review');
   expect((await apply({...revision,expectedVersion:before.version+1})).status).toBe('rejected');
   expect((await apply({...revision,attachmentId:'00000000-0000-4000-8000-000000000123'})).status).toBe('rejected');
@@ -111,7 +111,11 @@ test("a source repair requires the same review version, original bytes, access a
   complete=false; expect((await apply()).status).toBe('rejected'); complete=true;
   const sha=h.original.sha256; h.original.sha256='2'.repeat(64); expect((await apply()).status).toBe('rejected'); h.original.sha256=sha;
   expect(h.state()).toBe(before);
+  const bad=await apply({...revision,additions:[{...revision.additions[0]!,quote:'Total before tax $11.00'}]});
+  expect(bad).toMatchObject({status:'rejected',failureCategory:'business_validation',failureCode:expect.any(String),warning:expect.stringContaining('additions.0.')});
+  expect(h.state()).toBe(before);
   expect((await apply()).status).toBe('succeeded');
+  expect(h.state().sourceRevisions?.[0]?.additions[0]).toMatchObject({quote,offset:text.indexOf(quote)});
   expect(h.state().version).toBe(before.version+1);
   expect((await apply()).status).toBe('rejected'); expect(h.state().version).toBe(before.version+1);
 });
@@ -125,7 +129,7 @@ test.each([true,false])('a signed legacy tax-first question can continue directl
   h.deps.catalog.materials=async()=>[material];
   h.deps.readOriginal=async()=>({original:h.original,text,complete:true});
   const call=(args:Record<string,unknown>,goal:string,subjects:string[]=[])=>h.call(args,goal,subjects);
-  const extracted=await call({mode:'extract',attachmentId,evidence:source,target:'draft'},'Create a new draft PO');
+  const extracted=await call({mode:'prepare',attachmentId,evidence:source,target:'draft'},'Create a new draft PO');
   expect(extracted.result?.data).toMatchObject({catalogLines:[{lineIndex:0,candidates:[material]}],version:1});
   expect(extracted.pendingQuestion).toBeUndefined();
   // Older releases could show tax first, with no per-field subject or catalog fingerprint.
@@ -156,7 +160,7 @@ test('recovery offers native investigation before the unit card; scoped Yes and 
   const text=`Checkout Paper Co USD\n${line.excerpt}\nSubtotal 10 freight 0 total 10\nCard ending 9012`;
   h.deps.readOriginal=jest.fn(async()=>({original:h.original,text,complete:true}));
   h.deps.catalog.materials=async()=>[{id:'m',name:'Film',sku:'V1',vendorSku:'V1',preferredVendorId:'v',materialForm:'roll',width:'54',rollLengthFt:'150',purchaseUnit:'roll',conversion:'150',inventoryUnit:'linear_foot'}];
-  await h.call({mode:'extract',attachmentId,evidence:source,target:'draft'},'Create a new draft PO');
+  await h.call({mode:'prepare',attachmentId,evidence:source,target:'draft'},'Create a new draft PO');
   const {fingerprint:_,...old}=h.state();
   const legacy={...old,sourceChecks:{printedCurrency:'USD',provisionalTaxEligible:false,verbatim:true,discount:false,needsAttestation:true}};
   await h.deps.saveState(scope,1,{...legacy,fingerprint:digest({scope,...legacy})});
@@ -195,7 +199,7 @@ test.each(['partial proposal','invalid citation','unit Yes'] as const)('%s leave
   const binding=createVendorPurchasingBinding({attachmentIds:[attachmentId]},deps);
   const call=(args:Record<string,unknown>)=>binding.execute({arguments:args,context});
   const propose=(i:number,valid=true)=>call({mode:'propose',expectedVersion:h.state().version,proposals:[{lineIndex:i,sourceAttachmentId:attachmentId,materialId:`m-V${i+1}`,purchaseUnit:'roll',quantity:'1',unitCost:'10',references:[{quote:`V${i+1} ${lines[i]!.description}`},{quote:valid?'1 item @ 10 = 10':'fabricated'}]}]});
-  const extracted=await call({mode:'extract',target:'draft',staffQuote:context.goal,attachmentId,evidence:source});
+  const extracted=await call({mode:'prepare',target:'draft',staffQuote:context.goal,attachmentId,evidence:source});
   expect(extracted.result?.data).toMatchObject({catalogLines:[{lineIndex:0},{lineIndex:1}]});
   if(path==='unit Yes') {
     expect((await call({mode:'resume_review'})).pendingQuestion?.question).toMatch(/Line 1:/);

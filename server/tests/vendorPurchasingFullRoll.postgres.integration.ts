@@ -100,7 +100,7 @@ async function fixture(conversion: string | null = "675", image = false, waste: 
   const trusted = { scope: { organizationId: org, userId: actor }, actor: { userId: actor, email: null, organizationRole: "owner" }, correlationId: randomUUID(), conversationId, permissions, context, goal: "Prepare a new draft purchase order from this invoice for my confirmation." };
   const before = await snapshot();
   const binding = createVendorPurchasingBinding({ attachmentIds: [attachmentId] });
-  const response = await binding.execute({ arguments: { mode: "extract", target: "draft",staffQuote:trusted.goal, attachmentId, evidence }, context: trusted });
+  const response = await binding.execute({ arguments: { mode: "prepare", target: "draft",staffQuote:trusted.goal, attachmentId, evidence }, context: trusted });
   expect(response.status).toBe("succeeded");
   onlyChanged(before, await snapshot(), ["ai_operator_tasks"]);
   const visible=response.presentation ? response : await binding.execute({arguments:{mode:'resume_review'},context:trusted});
@@ -161,7 +161,7 @@ async function modelFixture(quoteMode: "exact" | "wrong_quote" | "changed_quanti
   const trusted = { scope: { organizationId: org, userId: actor }, actor: { userId: actor, email: null, organizationRole: "owner" }, correlationId: randomUUID(), conversationId, permissions, context, goal: "Prepare a new draft PO from this original for my review." };
   await selectPurchasingSource(owner, [attachmentId]);
   const before = await snapshot(), binding = createVendorPurchasingBinding({ attachmentIds: [attachmentId] });
-  const extracted = await binding.execute({ arguments: { mode: "extract", target: "draft",staffQuote:trusted.goal, attachmentId, evidence }, context: trusted });
+  const extracted = await binding.execute({ arguments: { mode: "prepare", target: "draft",staffQuote:trusted.goal, attachmentId, evidence }, context: trusted });
   if (extracted.status !== "succeeded") throw new Error(`Catalog extraction failed: ${JSON.stringify(extracted)}`);
   expect(extracted.pendingQuestion).toBeUndefined();
   onlyChanged(before, await snapshot(), ["ai_operator_tasks"]);
@@ -304,7 +304,7 @@ test.each(["conversion", "dimensions"] as const)("model interpretation rejects s
 
 test("model interpretation is hash-bound and cannot survive changed original bytes or cross-tenant scope", async () => {
   const f = await modelFixture(), p = await planFor(f, f.cards), beforeForeign = await snapshot();
-  const foreign = await f.binding.execute({ arguments: { mode: "extract", target: "draft", attachmentId: f.attachmentId, evidence: f.evidence }, context: { ...f.trusted, scope: { organizationId: foreignOrg, userId: actor } } });
+  const foreign = await f.binding.execute({ arguments: { mode: "prepare", target: "draft", attachmentId: f.attachmentId, evidence: f.evidence }, context: { ...f.trusted, scope: { organizationId: foreignOrg, userId: actor } } });
   expect(foreign.status).not.toBe("succeeded"); expect(await snapshot()).toEqual(beforeForeign);
   await writeFile(f.originalPath, "Changed synthetic original after model interpretation");
   const before = await snapshot(); await expect(p.service.confirmAndExecute(executionScope(), p.confirmation)).rejects.toMatchObject({ code: "PLAN_STALE" });

@@ -15,6 +15,9 @@ export type AssistantOperatorSemanticTool = {
   entityType?: string;
   /** Direct preparation tools already registered in the shared gateway. */
   directPreparationOperation?(tool: AssistantOperatorSemanticTool): string | undefined;
+  /** Pure comparison projection only; never dispatch, grant access or alter execution inputs. */
+  canonicalReplayArguments?(args: Record<string, unknown>): Record<string, unknown>;
+  preparationReplayIdentity?(args: Record<string, unknown>): { name: string; arguments: Record<string, unknown> } | undefined;
   matchesDiscovery?(terms: string[], context: AssistantOperatorTrustedContext): boolean;
   conditionalPreparation?: { requiredPermissions: readonly string[]; missingInput(context: AssistantOperatorTrustedContext): string | null };
   verifiedTargetArguments?(context: AssistantOperatorTrustedContext, args: Record<string, unknown>): Record<string, unknown> | null;
@@ -44,6 +47,7 @@ export function createAssistantOperatorToolExecutor(
     if (!preparation || !operation) return [tool.name, tool] as const;
     const envelope = (args: Record<string, unknown>) => ({ operation, arguments: args });
     const alias: AssistantOperatorSemanticTool = { ...tool,
+      preparationReplayIdentity: args => preparation.preparationReplayIdentity?.(envelope(args)),
       execute: ({ arguments: args, context }) => preparation.execute({ arguments: envelope(args), context }),
       verifiedTargetArguments: (context, args) => preparation.verifiedTargetArguments?.(context, envelope(args)) ?? null,
     };
@@ -55,6 +59,11 @@ export function createAssistantOperatorToolExecutor(
     ...orchestration.catalog(context), ...semanticTools.map((tool) => ({ name: tool.name, description: tool.description, ...(tool.inputSchema ? { inputSchema: tool.inputSchema } : {}) })),
   ];
   return {
+    replayIdentity: ({ toolName, arguments: args }) => {
+      const tool = semantic.get(toolName);
+      const binding = tool?.preparationReplayIdentity?.(args);
+      return binding ? { kind: "preparation", ...binding } : { kind: "tool", name: toolName, arguments: tool?.canonicalReplayArguments?.(args) ?? args };
+    },
     verifiedTargetArguments: ({ toolName, arguments: args, context }) => semantic.get(toolName)?.verifiedTargetArguments?.(context, args) ?? null,
     catalog: (context) => [...available(context), discoveryTool],
     async execute({ toolName, arguments: args, context }) {

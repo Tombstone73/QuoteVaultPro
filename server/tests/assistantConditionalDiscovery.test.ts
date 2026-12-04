@@ -132,7 +132,7 @@ test("the same staff conversation discovers upload guidance, then prepares with 
 
   const after = await turn("Review this uploaded vendor invoice.", [attachmentId], [list, prepare]);
   expect(after[0]).toMatchObject({ result: { data: { operations: expect.arrayContaining([expect.objectContaining({ name: purchasing, availability: "ready" })]) } } });
-  expect(after.turnResult.assistantMessage.content).toMatch(/existing PO.*new|new.*existing PO/i);
+  expect(after[1]?.result?.data).toMatchObject({target:null,requiresGo:false});
   expect(original).toHaveBeenCalledWith({ ...scope, conversationId }, attachmentId);
   expect(saveState).toHaveBeenCalledWith({ ...scope, conversationId }, 0, expect.objectContaining({ review: null, source: evidence }));
 });
@@ -157,7 +157,8 @@ test('a submitted replacement invalidates the review even if its extraction fail
 
 test("requesting preparation with an unuploaded ID cannot enter the purchasing binding", async () => {
   const turn = await conversation([staff, purchasingGrant]);
-  const blocked = await turn("Prepare a purchasing review.", [], [prepare]);
+  const blocked = await turn("Prepare a draft purchasing review.", [], [{ ...prepare, arguments: { operation: purchasing,
+    arguments: { ...prepare.arguments.arguments, mode: 'prepare', target: 'draft' } } }]);
   // Missing input can end the runtime immediately, before another provider observation.
   expect(blocked.turnResult.assistantMessage.content).toMatch(/upload|attach/i);
   expect(readState).not.toHaveBeenCalled();
@@ -165,13 +166,15 @@ test("requesting preparation with an unuploaded ID cannot enter the purchasing b
   expect(saveState).not.toHaveBeenCalled();
 });
 
-test("the model cannot choose a new draft merely because staff uploaded an invoice", async () => {
+test("a later preparation uses the staff upload text, not extracted content or a model-supplied quote", async () => {
   const turn = await conversation([staff, purchasingGrant, "assistant.purchasing.create_draft_from_vendor_document"]);
-  await turn("Inspect this invoice.", [attachmentId], [{ ...prepare, arguments: { operation: purchasing,
-    arguments: { ...prepare.arguments.arguments, target: "draft" } } }]);
+  const objective='Prepare a tracking PO for this shipment.';
+  await turn(objective,[attachmentId],[list]);
+  expect(saveState).not.toHaveBeenCalled();
+  await turn("Where did we leave things?", [], [{ ...prepare, arguments: { operation: purchasing,
+    arguments: { ...prepare.arguments.arguments, mode:'prepare',target: "draft" } } }]);
   const saved = states.get(key({ ...scope, conversationId }));
-  expect(saved).toMatchObject({ source: evidence, review: null, selections: { targetPending: true } });
-  expect(saved?.selections.target).toBeUndefined();
+  expect(saved).toMatchObject({ source: evidence, review: null, originalObjective:objective, selections: { target:'draft' },selectionHistory:[{basis:'model',quote:objective}] });
   expect(applyVendorDocument).not.toHaveBeenCalled();
 });
 
@@ -199,7 +202,7 @@ test("a receipt target answer advances the saved review without extracting again
     const { content, structuredCards } = result.turnResult.assistantMessage;
     return [content, ...(structuredCards ?? []).map(c => c && typeof c === "object" && "summary" in c ? c.summary : "")].join("\n");
   };
-  expect(clarification(first)).toMatch(targetQuestion);
+  expect(clarification(first)).not.toMatch(targetQuestion);
   expect(state().selections.target).toBeUndefined();
   const initial = state();
   expect(initial.source).toEqual(receipt);
@@ -252,7 +255,7 @@ test("a corrected GRIMCO-like order confirmation advances through chat to one dr
   ].join("\n")) };
   const turn = await conversation([staff, purchasingGrant, "assistant.purchasing.create_draft_from_vendor_document"]);
   const state = () => states.get(key({ ...scope, conversationId }))!;
-  const extract = (source: unknown) => ({ toolName: prepare.toolName, arguments: { operation: purchasing, arguments: { mode: "extract", target: "draft",staffQuote:"I just purchased this stuff. I need a PO written for it to track it.", attachmentId, evidence: source } } });
+  const extract = (source: unknown) => ({ toolName: prepare.toolName, arguments: { operation: purchasing, arguments: { mode: "prepare", target: "draft",staffQuote:"I just purchased this stuff. I need a PO written for it to track it.", attachmentId, evidence: source } } });
   const inspect = { toolName: prepare.toolName, arguments: { operation: purchasing, arguments: { mode: "inspect" } } };
   const first = await turn("I just purchased this stuff. I need a PO written for it to track it.", [attachmentId], [
     extract({ ...confirmation, lines: [{ ...lines[0], quantity: 2 }, lines[1]] }), extract(confirmation),
@@ -303,7 +306,7 @@ test("GRIMCO single-roll proposals resume without supplying missing tax or execu
   const operation = (args: Record<string, unknown>) => ({ toolName: prepare.toolName, arguments: { operation: purchasing, arguments: args } });
   let proposals: NonNullable<PurchasingState['modelProposals']> = [];
   const first = await turn("Prepare a new draft PO to track this purchase.", [attachmentId], { decide: async ({ observations }) => {
-     if (!observations.length) return { kind: "call_tools", calls: [operation({ mode: "extract", attachmentId, target: "draft",staffQuote:"Prepare a new draft PO to track this purchase.", evidence: source })] };
+     if (!observations.length) return { kind: "call_tools", calls: [operation({ mode: "prepare", attachmentId, target: "draft",staffQuote:"Prepare a new draft PO to track this purchase.", evidence: source })] };
     const catalog = observations[0].result?.data as { version: number; catalogLines: { lineIndex: number; candidates: { id: string; purchaseUnit: string }[] }[] };
     proposals = catalog.catalogLines.map(({ lineIndex, candidates: [candidate] }) => ({ lineIndex, sourceAttachmentId: attachmentId,
       materialId: candidate.id, purchaseUnit: candidate.purchaseUnit, quantity: lines[lineIndex].quantity, unitCost: lines[lineIndex].unitCost,
@@ -365,7 +368,7 @@ test("after a PDF inspection and provider outage, retry uses the original and th
     const id = /attachmentId ([\w-]+)/.exec(source?.content ?? "")?.[1];
     const contract = prompt.activeTask.businessContext?.recoveredOperationContracts?.find((item: { name: string }) => item.name === purchasing);
     if (contract?.availability !== "ready" || !contract.inputSchema || !id || !source?.content.includes(line.excerpt)) return { kind: "complete", response: "The prior preparation is missing." };
-    return call("application.prepare_change", { operation: contract.name, arguments: { mode: "extract", target: "draft", staffQuote:choice, attachmentId: id, evidence: invoice } });
+    return call("application.prepare_change", { operation: contract.name, arguments: { mode: "prepare", target: "draft", attachmentId: id, evidence: invoice } });
   }));
   expect(inputs[0].history).toContainEqual(expect.objectContaining({ role: "user", content: expect.stringContaining(choice) }));
   expect(inputs[0].history).toContainEqual(expect.objectContaining({ role: "user", content: expect.stringContaining(line.excerpt) }));

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { resolveSourceCitation } from './sourceCitation';
 import { createHash } from "node:crypto";
 import { normalizeMaterialPurchaseUnit } from "@shared/materialVendorCost";
 import { grossInventoryPerRoll, normalizeMaterialUnit, type RollGeometryInput } from "@shared/materialUnits";
@@ -18,7 +19,7 @@ const modelProposal = z.object({lineIndex:z.number().int().min(0).max(99), mater
   sourceAttachmentId:value, references:z.array(z.object({quote:excerpt}).strict()).min(2).max(16)}).strict();
 export type ModelProposal = z.infer<typeof modelProposal>;
 const charge = z.object({ description: value, amount: nullable }).strict();
-const revisionAddition = z.object({ description:value, amount:value, offset:z.number().int().nonnegative().safe(), quote:excerpt }).strict();
+const revisionAddition = z.object({ description:value, amount:value, offset:z.number().int().nonnegative().safe().optional(), quote:excerpt }).strict();
 const revisionAdditions = z.array(revisionAddition).min(1).max(50);
 export type EvidenceRevisionAddition = z.infer<typeof revisionAddition>;
 export const vendorPurchasingEvidenceSchema = z.object({ ...fields, documentTitle: nullable, otherCharges: z.array(charge).max(50), otherSourceValues:z.array(charge).max(50).optional(), lines: z.array(line).min(1).max(100) }).strict();
@@ -26,14 +27,16 @@ const correction = z.object({ header: z.object(fields).strict().partial().option
   lines: z.array(z.object({ index: z.number().int().min(0), changes: z.object(lineFields).strict().partial(),
     materialChoice: nullable.optional() }).strict()).max(100).optional(),
   kind: z.enum(["estimate", "order_confirmation", "final"]).optional(), vendorChoice: value.optional(), target: z.enum(["draft", "existing"]).optional() }).strict();
+const transcription={attachmentId:z.string().uuid(), evidence:vendorPurchasingEvidenceSchema, reprepareVersion:z.number().int().positive().optional()};
 export const vendorPurchasingRequestSchema = z.discriminatedUnion("mode", [
-  z.object({ mode: z.literal("extract"), attachmentId: z.string().uuid(), evidence: vendorPurchasingEvidenceSchema, target: correction.shape.target, staffQuote:excerpt.optional(), reprepareVersion:z.number().int().positive().optional() }).strict(),
+  z.object({mode:z.literal('extract'), ...transcription}).strict(),
+  z.object({mode:z.literal('prepare'), ...transcription, target:correction.shape.target.unwrap()}).strict(),
   z.object({ mode: z.literal("inspect") }).strict(),
   z.object({ mode: z.literal("resume_review") }).strict(),
   z.object({ mode: z.literal('read_material_evidence'), expectedVersion:z.number().int().positive(), lineIndex:z.number().int().min(0).max(99) }).strict(),
-  z.object({ mode:z.literal('revise_evidence'), expectedVersion:z.number().int().positive(), attachmentId:z.string().uuid(), additions:revisionAdditions }).strict(),
+  z.object({ mode:z.literal('revise_evidence'), expectedVersion:z.number().int().positive(), attachmentId:z.string().uuid(), additions:z.array(revisionAddition.omit({offset:true})).min(1).max(50) }).strict(),
   z.object({ mode:z.literal('propose'),expectedVersion:z.number().int().positive(),proposals:z.array(modelProposal).min(1).max(100) }).strict(),
-  z.object({ mode: z.literal("correct"), expectedVersion: z.number().int().positive(), changes: correction, staffQuote:excerpt.optional() }).strict(),
+  z.object({ mode: z.literal("correct"), expectedVersion: z.number().int().positive(), changes: correction }).strict(),
 ]);
 export type Evidence = z.infer<typeof vendorPurchasingEvidenceSchema>;
 export type Correction = z.infer<typeof correction>;
@@ -66,16 +69,22 @@ function checkpointTotals(lines:{lineTotal:string}[], allLines:boolean, freight:
     beforeTax:allLines && freight !== null && charges !== null ? purchaseTotals(lines,'0',freight,charges).grandTotal : null };
 }
 
+type RevisionReason = 'invalid_additions'|'source_conflict'|'unsupported_checkpoint'|'checkpoint_already_recorded'|'amount_mismatch'|
+  'citation_not_found'|'citation_mismatch'|'citation_ambiguous'|'citation_not_independent';
+const revisionRejected=(reason:RevisionReason,path:string,message:string)=>({ok:false as const,reason,path,message});
 /** Only a cited printed checkpoint may be appended; corrections are never a source of proof. */
 export function revisePurchasingEvidence(source:Evidence,effective:Evidence,text:string,additions:EvidenceRevisionAddition[]) {
   const src = source.otherSourceValues ?? [], eff = effective.otherSourceValues ?? [];
-  if (!revisionAdditions.safeParse(additions).success || Math.max(src.length,eff.length)+additions.length>50 || text.trimStart().startsWith('{')) return null;
+  const parsed=revisionAdditions.safeParse(additions);
+  if (!parsed.success) { const issue=parsed.error.issues[0]!; return revisionRejected('invalid_additions',['additions',...issue.path].join('.'),issue.message); }
+  if (Math.max(src.length,eff.length)+additions.length>50) return revisionRejected('invalid_additions','additions','The revised review cannot exceed 50 source values.');
+  if (text.trimStart().startsWith('{')) return revisionRejected('source_conflict','attachmentId','Inspect the original document rather than a serialized transcription.');
   const lines:{lineTotal:string}[]=[];
   for (const line of source.lines) {
     const qty=purchaseQuantity.safeParse(numeric(line.quantity)), cost=purchaseUnitCost.safeParse(numeric(line.unitCost));
     if (!qty.success || !cost.success) continue;
     const lineTotal=purchaseLineTotal(qty.data,cost.data), printed=numeric(line.lineTotal);
-    if (line.lineTotal!==null && (!printed || !/^\d{1,8}(\.\d{1,4})?$/.test(printed) || scaledDecimal(printed,4)!==scaledDecimal(lineTotal,4))) return null;
+    if (line.lineTotal!==null && (!printed || !/^\d{1,8}(\.\d{1,4})?$/.test(printed) || scaledDecimal(printed,4)!==scaledDecimal(lineTotal,4))) return revisionRejected('source_conflict','attachmentId','Review the original line totals; they do not reconcile.');
     lines.push({lineTotal});
   }
   const freight=purchaseChargeAmount.safeParse(numeric(source.freight));
@@ -85,36 +94,48 @@ export function revisePurchasingEvidence(source:Evidence,effective:Evidence,text
     return a.success && !checkpoint(c.description) && !/\b(?:shipping|freight|discounts?|coupons?|credits?|rebates?)\b/i.test(c.description) ? [{amount:a.data}] : [];
   });
   const totals=checkpointTotals(lines,lines.length===source.lines.length,freight.success ? freight.data : null,charges.length===extra.length ? charges : null);
-  if (source.subtotal!==null && !checkpointMatches(source.subtotal,totals.merchandise)) return null;
+  if (source.subtotal!==null && !checkpointMatches(source.subtotal,totals.merchandise)) return revisionRejected('source_conflict','attachmentId','Review the original merchandise subtotal; it does not reconcile.');
   const prior=[...src,...source.otherCharges,...eff,...effective.otherCharges];
   const used=new Set(prior.map(v=>labelKey(v.description)));
   // Parse the original once, longest label first. Horizontal separators only:
   // a field or page break cannot attach an orphan amount to the previous label.
   const labels=Object.values(checkpointLabels).flat().sort((a,b)=>b.length-a.length).map(s=>rxLiteral(s).replace(/ /g,'[ \\t]+')).join('|');
   const field=new RegExp(`\\b(${labels})(?:[ \\t]+|[ \\t]*[:=|][ \\t]*)(?:USD[ \\t]+)?([+(-]?\\$?[ \\t]*[+-]?\\d[\\d,.]*\\)?%?)`,'gi');
-  const fields=Array.from(text.matchAll(field));
-  const appended=additions.map(({description,amount})=>({description,amount}));
-  for (const {description,amount,offset,quote} of additions) {
+  // Substitution is length-preserving: offsets always index the unmodified original.
+  // Downstream transcription checks flatten whitespace. Count split copies as
+  // competing evidence, but never treat a field spanning lines as proof.
+  const candidates=Array.from(text.replace(/[\r\n\f\u00a0\u2028\u2029]/g,' ').matchAll(field),m=>({offset:m.index!,quote:text.slice(m.index!,m.index!+m[0].length),label:text.slice(m.index!,m.index!+m[1]!.length),amount:m[2]!.trim()}));
+  const fields=candidates.filter(f=>!/[\r\n\f\u2028\u2029]/.test(f.quote));
+  const resolvedAdditions:Required<EvidenceRevisionAddition>[]=[];
+  for (let index=0;index<additions.length;index++) {
+    const {description,amount,quote:proposedQuote}=additions[index]!;
+    const path=`additions.${index}`;
     const key=labelKey(description), role=checkpoint(description);
-    if (!role || used.has(key) || !checkpointMatches(amount,totals[role])) return null;
+    if (!role) return revisionRejected('unsupported_checkpoint',path+'.description','Use the printed merchandise, freight, or before-tax checkpoint label.');
+    if (used.has(key)) return revisionRejected('checkpoint_already_recorded',path+'.description','Omit this checkpoint; its label is already recorded.');
     used.add(key);
-    if (prior.some(v=>checkpoint(v.description)===role && !checkpointMatches(v.amount,totals[role]))) return null;
-    const same=fields.filter(m=>labelKey(m[1]!)===key);
-    const m=same[0];
-    if (same.length!==1 || !m || m.index!==offset || m[0]!==quote || m[1]!==description ||
-        !(amount===m[2]!.trim() || amount===m[2]!.replace(/^\$[ \t]*/, '').trim())) return null;
-    if (fields.some(f=>checkpoint(f[1]!)===role && !checkpointMatches(f[2]!,totals[role]))) return null;
+    const matches=candidates.filter(f=>labelKey(f.label)===key);
+    const citation=resolveSourceCitation(matches,proposedQuote);
+    if (!citation.ok) return revisionRejected(citation.reason,path+'.quote',citation.reason==='citation_ambiguous'?'Multiple printed fields have this label; do not choose one by offset.':'Inspect the original and cite the complete printed label and its own amount.');
+    const {quote,offset,label,amount:printedAmount}=citation.field;
+    if (!fields.includes(citation.field)) return revisionRejected('citation_not_independent',path+'.quote','The label and amount span lines; verify them against the original document.');
+    if (numeric(amount)!==numeric(printedAmount) || !checkpointMatches(amount,totals[role])) return revisionRejected('amount_mismatch',path+'.amount','Use the printed amount and decimal digits; report a discrepancy if the source totals do not reconcile.');
+    if (prior.some(v=>checkpoint(v.description)===role && !checkpointMatches(v.amount,totals[role])) || candidates.some(f=>checkpoint(f.label)===role && !checkpointMatches(f.amount,totals[role]))) return revisionRejected('source_conflict',path+'.amount','Review conflicting amounts for this checkpoint; do not revise the source.');
     const before=text.slice(0,offset), after=text.slice(offset+quote.length);
     // Flattened PDFs can place adjacent financial fields on one line. A word
     // qualifier, percentage, longer number or unit is not a field boundary.
-    const prefix=before.replace(/[ \t]+$/, ''), suffix=after.replace(/^[ \t]+/, '');
+    const prefix=before.replace(/[ \t\u00a0]+$/, ''), suffix=after.replace(/^[ \t\u00a0]+/, '');
     if (!/(?:^|[\r\n\f]|\[PDF page \d+\])$/i.test(prefix) && !(before!==prefix &&
-        (fields.some(f=>f.index!+f[0].length===prefix.length) || source.lines.some(l=>prefix.endsWith(l.excerpt))))) return null;
-    if (!/^(?:$|[\r\n\f])/.test(suffix) && !(after!==suffix && (fields.some(f=>f.index===text.length-suffix.length) ||
-        /^(?:(?:grand total|total|sales tax|tax)[ \t]*[:=|]?[ \t]*\$?\d|(?:shipping notice|tracking number)[ \t]*:|page \d+ of \d+\b|\[PDF page \d+\])/i.test(suffix)))) return null;
-    if (source.lines.some(l=>norm(l.excerpt).includes(norm(quote)))) return null;
+         (fields.some(f=>f.offset+f.quote.length===prefix.length) || source.lines.some(l=>prefix.endsWith(l.excerpt))))) return revisionRejected('citation_not_independent',path+'.quote','Cite a separate printed checkpoint, not a qualified phrase.');
+    if (!/^(?:$|[\r\n\f])/.test(suffix) && !(after!==suffix && (fields.some(f=>f.offset===text.length-suffix.length) ||
+         /^(?:(?:grand total|total|sales tax|tax)[ \t]*[:=|]?[ \t]*\$?\d|(?:shipping notice|tracking number)[ \t]*:|page \d+ of \d+\b|\[PDF page \d+\])/i.test(suffix)))) return revisionRejected('citation_not_independent',path+'.quote','Cite a complete standalone financial field, not a price, percentage, or partial number.');
+    if (source.lines.some(l=>norm(l.excerpt).includes(norm(quote)))) return revisionRejected('citation_not_independent',path+'.quote','Use a separate footer amount, not an item amount.');
+    const resolved={description:label,amount:printedAmount.replace(/^\$[ \t]*/,''),offset,quote};
+    if (!revisionAddition.safeParse(resolved).success) return revisionRejected('invalid_additions',path+'.quote','The original field exceeds the citation size limit; verify it manually.');
+    resolvedAdditions.push(resolved);
   }
-  return {sourceOtherSourceValues:[...src,...appended],effectiveOtherSourceValues:[...eff,...appended.map(v=>({...v}))]};
+  const appended=resolvedAdditions.map(({description,amount})=>({description,amount}));
+  return {ok:true as const,resolvedAdditions,sourceOtherSourceValues:[...src,...appended],effectiveOtherSourceValues:[...eff,...appended.map(v=>({...v}))]};
 }
 function contains(haystack: string, needle: string) {
   const escaped = norm(needle).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");

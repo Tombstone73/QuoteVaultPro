@@ -78,6 +78,14 @@ export function createApplicationOperationTools(adapters: readonly AssistantOper
   };
   const prepare: AssistantOperatorSemanticTool = {
     name: "application.prepare_change",
+    preparationReplayIdentity(args) {
+      // A malformed envelope must not poison a corrected request or a same-named read.
+      if (Object.keys(args).length !== 2 || typeof args.operation !== "string" || !args.arguments || typeof args.arguments !== "object" || Array.isArray(args.arguments)) return undefined;
+      const binding = operations.get(args.operation);
+      if (!binding) return undefined;
+      const inputs = args.arguments as Record<string, unknown>;
+      return { name: binding.action?.operation ?? binding.name, arguments: binding.canonicalReplayArguments?.(inputs) ?? inputs };
+    },
     directPreparationOperation(tool) {
       const binding = operations.get(tool.name);
       return binding && binding.execute === tool.execute ? binding.action?.operation ?? binding.name : undefined;

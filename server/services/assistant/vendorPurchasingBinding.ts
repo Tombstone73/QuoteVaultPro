@@ -14,6 +14,7 @@ export type Scope = { organizationId:string; userId:string; conversationId:strin
 type Original = {attachmentId:string;fileRecordId:string;sha256:string;fileName:string;mimeType:string};
 type Review = { vendorId:string; invoiceRef:string|null; documentType:"estimate"|"order_confirmation"|"final"; documentDate:string|null; original:Original; target:PurchasingTarget; reviewedMaterials:ReviewedMaterial[]; separateDraftConfirmed:boolean; summary:string; parameters:{label:string;value:string}[] };
 export type PurchasingState = {version:number;source:Evidence;effective:Evidence;original:Original;selections:Selections;review:Review|null;
+  originalObjective?:string;
   selectionContract?:1|2|3|4; selectionHistory?:{basis:'model'|'staff';fromVersion:number;quote:string;changes:import('./vendorPurchasingPreparation').Correction}[];
   sourceRevisions?: {fromVersion:number; additions:EvidenceRevisionAddition[]}[];
   staffTaxAnswer?:{questionVersion:number;utterance:string;amount:string;basis:'numeric'|'interpretation'};
@@ -79,10 +80,24 @@ export async function loadVendorPurchasingProposal(scope: Scope,proposalId:strin
   // jsonb round-trips dates as strings; native resolution restores the validated draft Date.
   return {...review,target:current.target!,reviewedMaterials:review.reviewedMaterials.map(terms=>reviewedPurchaseMaterialSchema.parse(terms))};
 }
-export function createVendorPurchasingBinding(options: {attachmentIds: readonly string[]},deps:Dependencies = {}): AssistantOperatorSemanticTool {
+type BindingOptions = {attachmentIds:readonly string[]; attachedInstruction?:{attachmentId:string;message:string}};
+// Old clients may still echo these fields. Ignore only formerly valid values;
+// malformed or unknown inputs still fail the published strict schema.
+function canonicalPurchasingArguments(input:Record<string,unknown>) {
+  const args={...input};
+  if ((args.mode==='correct' || args.mode==='extract' || args.mode==='prepare') && (args.staffQuote===undefined || typeof args.staffQuote==='string' && args.staffQuote.length>0 && args.staffQuote.length<=1600)) delete args.staffQuote;
+  if (args.mode==='extract' && (args.target==='draft' || args.target==='existing')) delete args.target;
+  if (args.mode==='revise_evidence' && Array.isArray(args.additions)) args.additions=args.additions.map(item=>{
+    if (!item || typeof item!=='object' || Array.isArray(item) || !Number.isSafeInteger(item.offset) || item.offset<0) return item;
+    const {offset,...addition}=item; return addition;
+  });
+  return args;
+}
+export function createVendorPurchasingBinding(options: BindingOptions,deps:Dependencies = {}): AssistantOperatorSemanticTool {
   // Only preparation continuations may offer another review decision.
   const offered = new Set<string>();
-  return {name:"purchasing.prepare_vendor_document",description:"For requests to inspect, use attachments.inspect for the original or mode inspect for a saved transcription. Mode inspect is read-only: it never updates the review or returns an action card. Use resume_review only to continue requested preparation. Extract verbatim title, vendor, references, date, currency, items, units, quantities, prices, freight, charges and totals. Preserve decimal digits. Missing tax is null even if a before-tax total reconciles. A vendor reference is not a native PO number. Pair a proposed target with the complete staffQuote; extraction without a target cannot stage an action. For material terms use read_material_evidence(expectedVersion,lineIndex), then propose original identity and commercial citations without changing quantity or price. Capacity alone does not establish packaging. Interpret staff corrections as typed changes with expectedVersion. Use displayed decisions or native purchasing for financial overrides. Only separate staff GO executes a proposal.",
+  return {name:"purchasing.prepare_vendor_document",description:"Inspect the original with attachments.inspect; inspect reads a saved transcription. Extract records evidence only, never a purchasing destination. Use prepare with the original evidence and proposed target only for requested purchasing preparation. Use resume_review to continue it. Transcribe the printed title, vendor, references, date, currency, lines, units, quantities, prices, freight, charges and totals, preserving decimal digits. Missing tax is null. A vendor reference is not a native PO number. Use read_material_evidence then propose supported material terms; capacity alone does not establish packaging. Use correct with expectedVersion for requested changes. Use displayed decisions or native purchasing for financial overrides. Only separate staff GO executes a proposal.",
+    canonicalReplayArguments:canonicalPurchasingArguments,
     inputSchema:readInputJsonSchema(vendorPurchasingRequestSchema),
     entityType:"purchase_order", conditionalPreparation:{requiredPermissions:["assistant.internal_staff","assistant.purchasing.attach_vendor_document"],missingInput:()=>options.attachmentIds.length ? null : "Upload the vendor PDF or original document in this conversation to prepare a draft purchase order or attach it to an existing PO. You will review it before GO."},
     execute: ({arguments:args,context}) => runPurchasingReview({...options,offered},deps,args,context),
@@ -110,43 +125,50 @@ export type MaterialInteraction = { input:VendorPurchasingInteraction;
   choices:(vendorId:string,line:Evidence['lines'][number],dismissed:string[])=>Promise<PurchasingMaterialSelection['lines'][number]['candidates']> };
 
 /** The typed interaction is supplied only by the authenticated HTTP boundary, never tool arguments. */
-export async function runPurchasingReview(options:{attachmentIds:readonly string[];offered?:Set<string>},deps:Dependencies,args:Record<string,unknown>,context:ReviewContext,interaction?:MaterialInteraction):Promise<Awaited<ReturnType<AssistantOperatorSemanticTool['execute']>>> {
+export async function runPurchasingReview(options:BindingOptions & {offered?:Set<string>},deps:Dependencies,args:Record<string,unknown>,context:ReviewContext,interaction?:MaterialInteraction):Promise<Awaited<ReturnType<AssistantOperatorSemanticTool['execute']>>> {
       const reject = (warning:string) => ({status:"rejected" as const, failureCategory:"business_validation",warning});
       if (!["assistant.internal_staff","assistant.purchasing.attach_vendor_document"].every(p=>context.permissions.includes(p))) return {status:"permission_denied"};
       if (interaction && !context.permissions.includes('assistant.purchasing.create_draft_from_vendor_document')) return {status:'permission_denied'};
-      const parsed = vendorPurchasingRequestSchema.safeParse(args);
+       const parsed = vendorPurchasingRequestSchema.safeParse(canonicalPurchasingArguments(args));
       if (!parsed.success) return {status:"rejected",failureCategory:"argument_validation",validationIssuePaths:parsed.error.issues.map(i=>i.path.join(".")),warning:"Use the published vendor-document fields; no purchasing records were changed."};
-      const req = parsed.data, scope = {...context.scope,conversationId:context.conversationId};
+       const req = parsed.data, scope = {...context.scope,conversationId:context.conversationId};
+       const transcribing=req.mode==='extract' || req.mode==='prepare';
       try {
-        if (req.mode === "extract" && !options.attachmentIds.includes(req.attachmentId)) return reject("Select an uploaded original available on this conversation turn.");
+         if (transcribing && !options.attachmentIds.includes(req.attachmentId)) return reject("Select an uploaded original available on this conversation turn.");
          const prior = await (deps.readState ?? (await store()).readPurchasingState)(scope);
             const legacy=!!prior && prior.state.selectionContract!==4;
-         if (legacy && !(req.mode==='extract' && req.attachmentId===prior!.state.original.attachmentId && req.reprepareVersion===prior!.state.version)) return reject(`Legacy purchasing review. Explicitly extract the original again with reprepareVersion ${prior!.state.version}; its prior selections cannot authorize GO.`);
-         if (req.mode==='extract' && req.reprepareVersion!==undefined && !legacy) return reject('Only a current legacy review can be reprepared this way.');
-        if (req.mode !== "extract" && !prior) return reject("No vendor document review exists in this conversation.");
+          if (legacy && !(transcribing && req.attachmentId===prior!.state.original.attachmentId && req.reprepareVersion===prior!.state.version)) return reject(`Legacy purchasing review. Explicitly transcribe the original again with reprepareVersion ${prior!.state.version}; its prior selections cannot authorize GO.`);
+          if (transcribing && req.reprepareVersion!==undefined && !legacy) return reject('Only a current legacy review can be reprepared this way.');
+         if (!transcribing && !prior) return reject("No vendor document review exists in this conversation.");
          if ('expectedVersion' in req && req.expectedVersion !== prior!.state.version) return reject('Inspect the current review version first.');
          if (req.mode==='revise_evidence' && (req.attachmentId!==prior!.state.original.attachmentId || !options.attachmentIds.includes(req.attachmentId) || prior!.state.review)) return reject('Reinspect this unresolved review and its current original.');
           if ((req.mode==='propose' || req.mode==='read_material_evidence') && !context.permissions.includes('assistant.purchasing.create_draft_from_vendor_document')) return {status:'permission_denied'};
         if (req.mode==='propose' && (new Set(req.proposals.map(p=>p.lineIndex)).size!==req.proposals.length || req.proposals.some(p=>!prior!.state.source.lines[p.lineIndex] || p.sourceAttachmentId!==prior!.state.original.attachmentId))) return reject('Cite each original document line at most once.');
          const answeringTax = req.mode==='correct' && req.changes.header?.tax!==undefined && prior!.state.fieldPrompt?.field==='tax';
          if (answeringTax && !context.permissions.includes('assistant.purchasing.create_draft_from_vendor_document')) return {status:'permission_denied'};
-        const id = req.mode === "extract" ? req.attachmentId : prior!.state.original.attachmentId;
-        if (req.mode !== "extract" && options.attachmentIds.length && !options.attachmentIds.includes(id)) return reject("A different original is selected. Extract it as a new review.");
+         const id = transcribing ? req.attachmentId : prior!.state.original.attachmentId;
+         if (!transcribing && options.attachmentIds.length && !options.attachmentIds.includes(id)) return reject("A different original is selected. Extract it as a new review.");
               const cached = !legacy && prior?.state.original.attachmentId === id && prior.state.sourceChecks?.version===2 && prior.state.sourceChecks.currencyFromOriginal && prior.state.sourceChecks.printedCurrency!==undefined ? prior.state.sourceChecks : undefined;
              const interpreting = req.mode==='revise_evidence' || req.mode==='propose' || interaction || answeringTax || !!prior?.state.modelProposals?.length || !!prior?.state.unitPrompt || !!Object.keys(prior?.state.selections.unitEvidence ?? {}).length;
          const extracted = cached && !interpreting ? null : await (deps.readOriginal ?? readOriginal)(scope,id);
         const file = extracted ?? await (deps.readIdentity ?? deps.readOriginal ?? originalBytes)(scope,id);
          let sameSource = !!prior && digest(prior.state.original) === digest(file.original);
-          if ((prior?.state.original.attachmentId===id || req.mode !== "extract") && !sameSource) return reject("The reviewed original changed. Select its replacement as a new original.");
+           if ((prior?.state.original.attachmentId===id || !transcribing) && !sameSource) return reject("The reviewed original changed. Select its replacement as a new original.");
           if (sameSource) {
             const {fingerprint,...snapshot} = prior!.state;
             if (fingerprint !== digest({scope,...snapshot})) return reject("The saved review no longer matches the snapshot shown to staff. Start a new review.");
           }
-           if (legacy) sameSource=false; // Version and bytes were checked; start without any legacy decisions.
-           if (req.mode==='inspect' || (req.mode==='extract' && !req.target && sameSource)) {
+            if (legacy) sameSource=false; // Version and bytes were checked; start without any legacy decisions.
+            const currentMessage=context.goal.trim();
+            const recovered=context.recoveredStaffInstruction;
+            const originalObjective=(sameSource ? prior!.state.originalObjective : undefined)
+              || (options.attachedInstruction?.attachmentId===id ? options.attachedInstruction.message.trim() : undefined)
+              || (recovered?.operation==='purchasing.prepare_vendor_document' && recovered.attachmentId===id ? recovered.message.trim() : undefined)
+              || (transcribing && currentMessage.toUpperCase()!=='GO' ? currentMessage : undefined);
+            if (req.mode==='inspect' || (req.mode==='extract' && sameSource)) {
              const {version,source,effective,original,sourceChecks}=prior!.state;
              if (interaction || (req.mode==='extract' && digest(req.evidence)!==digest(source))) return reject('The saved transcription cannot be changed by inspection.');
-             return {status:'succeeded',result:{status:'succeeded',data:{reviewKind:'vendor_purchasing',version,source,effective,original,coverage:sourceChecks,requiresGo:false}},presentation:{cards:[{kind:'partial_result',title:'Vendor document inspection',summary:`Read the saved transcription of ${original.fileName}.`,sourceLinks:[],details:{reviewKind:'vendor_purchasing',sourceAttachmentId:id}}]}};
+              return {status:'succeeded',result:{status:'succeeded',data:{reviewKind:'vendor_purchasing',version,source,effective,original,originalObjective,target:prior!.state.selections.target ?? null,coverage:sourceChecks,requiresGo:false}},presentation:{cards:[{kind:'partial_result',title:'Vendor document inspection',summary:`Read the saved transcription of ${original.fileName}.`,sourceLinks:[],details:{reviewKind:'vendor_purchasing',sourceAttachmentId:id}}]}};
            }
           if (req.mode==='read_material_evidence') {
             const state=prior!.state, index=req.lineIndex;
@@ -161,13 +183,15 @@ export async function runPurchasingReview(options:{attachmentIds:readonly string
               vendor,candidates:candidates.slice(0,12),candidateLimit:12,selectedMaterial:state.selections.materials[index] ?? null,dismissedMaterials:state.selections.dismissedMaterials?.[index] ?? [],
               reviewedCitations:state.semanticUnitEvidence?.find(e=>e.lineIndex===index)?.references ?? [],requiresGo:false}}};
           }
-         if (req.mode === "extract" && sameSource && digest(prior!.state.source) !== digest(req.evidence)) return reject("Inspect the saved review. Use revise_evidence for omitted printed checkpoints or correct for staff changes; do not replace the transcription.");
-           let source = req.mode === "extract" ? req.evidence : prior!.state.source;
-           let effectiveRevision:Evidence|undefined;
+          if (transcribing && sameSource && digest(prior!.state.source) !== digest(req.evidence)) return reject("Inspect the saved review. Use revise_evidence for omitted printed checkpoints or correct for staff changes; do not replace the transcription.");
+            let source = transcribing ? req.evidence : prior!.state.source;
+            let effectiveRevision:Evidence|undefined;
+            let resolvedAdditions:EvidenceRevisionAddition[]|undefined;
            if (req.mode==='revise_evidence') {
              if (!extracted?.complete) return reject('The original text is incomplete. Verify the missing amount against the original.');
              const revised=revisePurchasingEvidence(source,prior!.state.effective,extracted.text,req.additions);
-             if (!revised) return reject('The cited checkpoint could not be verified against this review and original. No evidence was changed.');
+              if (!revised.ok) return {...reject(`${revised.path}: ${revised.message}`),failureCode:revised.reason};
+              resolvedAdditions=revised.resolvedAdditions;
              source={...source,otherSourceValues:revised.sourceOtherSourceValues};
              effectiveRevision={...prior!.state.effective,otherSourceValues:revised.effectiveOtherSourceValues};
            }
@@ -183,7 +207,7 @@ export async function runPurchasingReview(options:{attachmentIds:readonly string
          if (req.mode==='correct') {
            const state=prior!.state;
             const message=context.goal.trim(), patch=req.changes;
-             if (!message || message.toUpperCase()==='GO' || (req.staffQuote!==undefined && req.staffQuote!==message)) return reject('Use only the current staff turn for a proposed correction.');
+              if (!message || message.toUpperCase()==='GO') return reject('Use only the current staff turn for a proposed correction.');
              const choice=destinationChoice(message);
              if (choice && patch.target!==choice) return reject('Use the destination selected on this turn.');
              const currencyOnly=Object.keys(patch).length===1 && Object.keys(patch.header ?? {}).length===1 && patch.header?.currency==='USD' && message==='USD';
@@ -210,15 +234,14 @@ export async function runPurchasingReview(options:{attachmentIds:readonly string
            if (req.changes.header?.tax!==undefined && staffTaxAnswer?.amount!==req.changes.header.tax) staffTaxAnswer=undefined;
          }
         const explicitDestination=destinationChoice(context.goal.trim());
-        if (req.mode==='extract' && !sameSource && (explicitDestination==='existing' || explicitDestination==='draft') && req.target!==explicitDestination) return reject('Use the destination selected on this turn.');
-        const initialChoice = req.mode === "extract" && !sameSource && req.target ? { target: req.target } : null;
-        const priorInstruction = context.recoveredStaffInstruction;
-         const supported = initialChoice && req.mode==='extract' && !!req.staffQuote && req.staffQuote.toUpperCase()!=='GO' && [context.goal, priorInstruction?.operation === "purchasing.prepare_vendor_document" && priorInstruction.attachmentId === id ? priorInstruction.message : ""].some(message => req.staffQuote===message.trim());
-          if (supported && req.mode==='extract') {
-            const choice=destinationChoice(context.goal.trim()) ?? destinationChoice(req.staffQuote!);
-            if (choice!==undefined && choice!==req.target) return reject('The proposed destination differs from the selected destination.');
-            modelInterpreted=choice===undefined;
-          }
+         if (req.mode==='prepare' && sameSource && base.selections.target && req.target!==base.selections.target) return reject('The saved destination differs. Inspect the review and use a versioned correction to change it.');
+         const initialChoice = req.mode === 'prepare' && !base.selections.target ? {target:req.target} : null;
+         const supported = initialChoice && originalObjective && currentMessage.toUpperCase()!=='GO' && originalObjective.toUpperCase()!=='GO';
+         if (supported) {
+           const choice=explicitDestination ?? destinationChoice(originalObjective);
+           if (choice && choice!==initialChoice.target) return reject('The proposed destination differs from the selected destination.');
+           modelInterpreted=!choice;
+         }
            const correctedBase = req.mode === "correct" ? correctPurchasingReview(base.effective,base.selections,req.changes) : supported ? correctPurchasingReview(base.effective,base.selections,initialChoice!) : {...base,selections:{...base.selections,...(!base.selections.target && {targetPending:true})}};
          let effective=correctedBase.effective;
           const selections=correctedBase.selections;
@@ -287,7 +310,7 @@ export async function runPurchasingReview(options:{attachmentIds:readonly string
           }
          }
          if (!sameSource && extracted && source.poNumber && !printedPoNumber(source.poNumber,extracted.text)) selections.unconfirmedPoNumber = true;
-         if (effective.documentDate === null && !selections.defaultIssueDate && selections.target !== "existing") selections.defaultIssueDate = nativeDraftIssueDateDefault();
+          if (effective.documentDate === null && !selections.defaultIssueDate && selections.target === 'draft') selections.defaultIssueDate = nativeDraftIssueDateDefault();
           const unchecked = extracted?.rasterPages?.filter(page => {
             const regions = extracted.pdfRasterPages?.find(p=>p.pageNumber===page)?.regions;
             return !regions?.length || regions.some(r=>r.kind!=='item_adjacent_candidate' || !source.lines.some(l=>l.vendorSku && r.candidateText.some(t=>t.trim()===l.vendorSku!.trim())));
@@ -328,7 +351,7 @@ export async function runPurchasingReview(options:{attachmentIds:readonly string
            const patch=req.mode==='correct' ? req.changes : supported ? initialChoice : null;
            if (patch) {
              if(selectionHistory.length>=100) return reject('Start a new review to record further selections.');
-             selectionHistory.push({basis:modelInterpreted?'model':'staff',fromVersion:prior?.state.version ?? 0,quote:('staffQuote' in req && req.staffQuote) || context.goal.trim(),changes:patch});
+              selectionHistory.push({basis:modelInterpreted?'model':'staff',fromVersion:prior?.state.version ?? 0,quote:initialChoice && !explicitDestination ? originalObjective! : currentMessage,changes:patch});
            }
            const destinationBasis=selectionHistory.filter(h=>h.changes.target).at(-1)?.basis;
            const summary = `${documentLabel} ${effective.invoiceRef ?? "(reference missing)"} from ${facts.vendor?.name ?? effective.vendorName ?? "unknown vendor"}: ${facts.targetPending ? "PO destination not yet selected" : `${destinationBasis==='staff'?'Staff-selected destination':'Proposed destination awaiting GO'}: ${(facts.target?.kind === "existing" || selections.target === "existing") ? `associate original to ${effective.poNumber ?? "the selected PO"}` : "prepare a draft PO and associate original"}`}. ${currencyLabel} No receiving or inventory changes.${taxInterpretation ? ` ${taxInterpretation}` : ''}`;
@@ -354,8 +377,9 @@ export async function runPurchasingReview(options:{attachmentIds:readonly string
          const documentType: Review["documentType"] = facts.kind === 'order_confirmation' ? 'order_confirmation' : facts.kind === "estimate" ? "estimate" : "final";
           const review = facts.target && facts.vendor && facts.kind !== "unknown" && !facts.blockers.length ? {vendorId:facts.vendor.id,invoiceRef:effective.invoiceRef,documentType,documentDate:/^\d{4}-\d{2}-\d{2}$/.test(effective.documentDate ?? "") ? effective.documentDate : null,original:file.original,target:facts.target,reviewedMaterials:facts.reviewedMaterials,separateDraftConfirmed:!!facts.candidateNumbers.length && !!selections.separateFrom?.length,summary,parameters} : null;
         const version = (prior?.state.version ?? 0)+1;
-          const materialChoices = !duplicate && !review && context.permissions.includes('assistant.purchasing.create_draft_from_vendor_document') ? facts.materialChoices.map(line=>searchChoices && interaction?.input.action==='search' && line.lineIndex===interaction.input.lineIndex ? {...line,candidates:searchChoices} : line) : [];
-           const unit = !review && !duplicate && context.permissions.includes('assistant.purchasing.create_draft_from_vendor_document') ? facts.unitQuestions.find(q=>facts.blockers[0]?.startsWith(`Line ${q.lineIndex+1}:`) && !facts.materialChoices.some(choice=>choice.lineIndex===q.lineIndex)) : undefined;
+           const offerDecision = req.mode!=='extract' && !duplicate && !review && context.permissions.includes('assistant.purchasing.create_draft_from_vendor_document');
+           const materialChoices = offerDecision ? facts.materialChoices.map(line=>searchChoices && interaction?.input.action==='search' && line.lineIndex===interaction.input.lineIndex ? {...line,candidates:searchChoices} : line) : [];
+            const unit = offerDecision ? facts.unitQuestions.find(q=>facts.blockers[0]?.startsWith(`Line ${q.lineIndex+1}:`) && !facts.materialChoices.some(choice=>choice.lineIndex===q.lineIndex)) : undefined;
           const decision=interaction?.input.action==='unit' ? interaction.input.decision : undefined;
           const stage:PurchasingUnitDecision['stage'] = decision==='no' || decision==='correct' || (!decision && prior?.state.unitPrompt?.stage==='correction' && unit && prior.state.unitPrompt.factsFingerprint===unit.factsFingerprint) ? 'correction' : 'question';
            const unitPrompt=unit && {lineIndex:unit.lineIndex,materialId:unit.materialId,vendorId:facts.vendor!.id,factsFingerprint:unit.factsFingerprint,stage};
@@ -365,29 +389,30 @@ export async function runPurchasingReview(options:{attachmentIds:readonly string
                parameters.push({label:`Material: ${field}`,value:label(value)});
              }
            }
-            const field=!review && !duplicate && context.permissions.includes('assistant.purchasing.create_draft_from_vendor_document') ? (facts.blockers[0]?.startsWith('A native PO may') ? 'separate' : nextField(facts.blockers[0],effective)) : undefined;
+             const field=offerDecision ? (facts.blockers[0]?.startsWith('A native PO may') ? 'separate' : nextField(facts.blockers[0],effective)) : undefined;
             const fieldPrompt:PurchasingState['fieldPrompt']=field && {field,factsFingerprint:fieldFacts(facts),catalogFingerprint:digest(facts.catalogLines),materialIds:facts.reviewedMaterials.map(m=>m.id)};
             const next = {source,effective,selections,sourceChecks,currency:facts.currency,candidateNumbers:facts.candidateNumbers,...(nonUsd && {nonUsd:true as const}),...(fieldPrompt && {fieldPrompt}),...(materialChoices.length && {materialChoices,choiceVendorId:facts.vendor!.id}),...(unitPrompt && {unitPrompt}),visualVerification,original:file.original,kind:facts.kind,matches:facts.matches,blockers:facts.blockers,review};
              const sourceRevisions=sameSource ? [...prior!.state.sourceRevisions ?? []] : [];
-             if(req.mode==='revise_evidence') sourceRevisions.push({fromVersion:req.expectedVersion,additions:req.additions});
+              if(req.mode==='revise_evidence' && resolvedAdditions) sourceRevisions.push({fromVersion:req.expectedVersion,additions:resolvedAdditions});
                for(const entry of selectionHistory) parameters.push({label:entry.basis==='staff'?'Staff selection':'Model proposal awaiting GO',value:`${entry.quote} | ${JSON.stringify(entry.changes)}`});
-                const snapshot = {...next,selectionContract:4 as const,...(selectionHistory.length && {selectionHistory}),...(sourceRevisions.length && {sourceRevisions}),...(staffTaxAnswer && {staffTaxAnswer}),...(modelProposals.length && {modelProposals}),...(facts.semanticUnitEvidence.length && {semanticUnitEvidence:facts.semanticUnitEvidence})};
+                 const snapshot = {...next,...(originalObjective && {originalObjective}),selectionContract:4 as const,...(selectionHistory.length && {selectionHistory}),...(sourceRevisions.length && {sourceRevisions}),...(staffTaxAnswer && {staffTaxAnswer}),...(modelProposals.length && {modelProposals}),...(facts.semanticUnitEvidence.length && {semanticUnitEvidence:facts.semanticUnitEvidence})};
           const unchanged = !interaction && prior && digest({...prior.state,version:0,fingerprint:""}) === digest({...snapshot,version:0,fingerprint:""});
          const state:PurchasingState = unchanged ? prior.state : {...snapshot,version,fingerprint:digest({scope,version,...snapshot})};
-        const proposalId = unchanged ? prior.id : await (deps.saveState ?? (await store()).savePurchasingState)(scope,prior?.state.version ?? 0,state);
+         const proposalId = unchanged ? prior.id : await (deps.saveState ?? (await store()).savePurchasingState)(scope,prior?.state.version ?? 0,state);
+         if (req.mode==='extract') return {status:'succeeded',result:{status:'succeeded',data:{reviewKind:'vendor_purchasing',version:state.version,source,effective,original:file.original,originalObjective,target:null,coverage:sourceChecks,requiresGo:false}}};
             // Report provenance separately from the transcription and the native proposal.
             // None of these fields are accepted back as proof of a write or staff decision.
             const provenance = {
               original: {attachmentId:id, sha256:file.original.sha256, fileName:file.original.fileName},
               coverage: {complete:sourceChecks.complete === true, rasterPages:sourceChecks.rasterPages ?? [], reason:sourceChecks.reason ?? null, staffVerified:!!visualVerification},
-              printedCurrency, sourceRevisions, staffTaxAnswer:staffTaxAnswer ?? null, selectionHistory,
+               originalObjective, printedCurrency, sourceRevisions, staffTaxAnswer:staffTaxAnswer ?? null, selectionHistory,
               ...(context.permissions.includes('assistant.purchasing.create_draft_from_vendor_document') && {materialUnits:{sourceCitations:facts.semanticUnitEvidence, recordedStaffConfirmations:selections.unitEvidence ?? {}}}),
             };
             const data = {reviewKind:"vendor_purchasing",version:state.version,kind:facts.kind,source,effective,provenance,currency:facts.currency,matches:facts.matches,blockers:facts.blockers,duplicate,response:summary,...(materialHandoff && {materialHandoff}),requiresGo:!!review};
            const result = {status:"succeeded" as const,data};
           if (!interaction && !duplicate && !review && sourceChecks.complete && missingSourceCheckpoint(source,reason) && !options.offered?.has(`source:${state.fingerprint}`)) {
             options.offered?.add(`source:${state.fingerprint}`);
-            return {status:"succeeded",result:{status:"succeeded",data:{...data,evidenceRevision:{mode:'revise_evidence',expectedVersion:state.version,attachmentId:id,reason},next:'Inspect the original for the printed checkpoint. If omitted, submit its exact label, amount and original quote/offset via revise_evidence. A before-tax checkpoint is not a final total. If the figures conflict, report the discrepancy.'}}};
+             return {status:"succeeded",result:{status:"succeeded",data:{...data,evidenceRevision:{mode:'revise_evidence',expectedVersion:state.version,attachmentId:id,reason},next:'Inspect the original for the printed checkpoint. If omitted, submit its label, amount and a distinguishing original excerpt via revise_evidence. A before-tax checkpoint is not a final total. If the figures conflict, report the discrepancy.'}}};
           }
              // A failed citation is a human fallback for that line, not a veto on investigating other lines.
              const catalogLines = sourceChecks.complete && stage==='question' && !review && !duplicate && /^Line \d+:/.test(facts.blockers[0] ?? '') &&

@@ -958,6 +958,9 @@ export class AssistantService {
     if (currentImages.length > 4) throw new AssistantServiceError("ASSISTANT_VISUAL_PAGE_LIMIT", "Attach at most four images or scanned PDF pages in one message.", 413);
     let remainingHistoryImages = 4 - currentImages.length;
     const activePriorMessage = [...conversationMessages].reverse().find(item => item.role === "user" && item.attachmentIds?.length);
+    // Capture the staff's upload turn before extracted document text is appended for the model.
+    const attachedInstruction = !request.attachmentIds.length && activePriorMessage?.attachmentIds?.length===1
+      ? {attachmentId:activePriorMessage.attachmentIds[0]!, message:activePriorMessage.content} : undefined;
     if (activePriorMessage && attachmentContext.priorAttachmentIds.length && !reviewSource) {
       const previous = await loadAssistantProviderAttachmentContext(scopeForImages, attachmentContext.priorAttachmentIds, attachmentVision);
       if (previous.documents.length) activePriorMessage.content += `\n\n${previous.documents.join("\n\n")}`;
@@ -1299,15 +1302,16 @@ export class AssistantService {
     const forEntity = (entityType: string, tools: AssistantOperatorSemanticTool[]) => tools.map(tool => ({ ...tool, entityType }));
     const purchasingTools: AssistantOperatorSemanticTool[] = [];
     if (!staffRoleDiscussion && mayReview) {
-      const binding = createVendorPurchasingBinding({attachmentIds: attachmentContext.activeAttachmentIds}, reviewDeps);
+      const binding = createVendorPurchasingBinding({attachmentIds: attachmentContext.activeAttachmentIds, attachedInstruction}, reviewDeps);
       let sourceReviewed = !!reviewSource;
       purchasingTools.push({...binding, execute: async input => {
-        if (!sourceReviewed && input.arguments.mode !== 'extract') return {status:'rejected', warning:'Select and review the current original first.'};
+        const transcribing=input.arguments.mode==='extract' || input.arguments.mode==='prepare';
+        if (!sourceReviewed && !transcribing) return {status:'rejected', warning:'Select and review the current original first.'};
         const result = await binding.execute(input);
         const evidence = result.result?.data as { catalogLines?: unknown[]; requiresGo?: boolean } | undefined;
         console.info('[AI_OPERATOR_TRACE]', { stage: 'purchasing_preparation', correlationId,
           outcome: result.status !== 'succeeded' ? 'rejected' : evidence?.requiresGo ? 'go_review' : result.pendingQuestion ? 'staff_input' : evidence?.catalogLines?.length ? 'catalog_available' : 'observed' });
-        if (input.arguments.mode === 'extract' && result.status === 'succeeded' && Number.isInteger((result.result?.data as {version?:number})?.version)) sourceReviewed = true;
+        if (transcribing && result.status === 'succeeded' && Number.isInteger((result.result?.data as {version?:number})?.version)) sourceReviewed = true;
         return result;
       }});
     }

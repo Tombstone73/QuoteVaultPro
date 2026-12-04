@@ -3,9 +3,14 @@ import { AssistantOperatorRuntime, ASSISTANT_OPERATOR_MAX_STEPS, parseAssistantO
 import { assistantContextEnvelopeSchema } from "@shared/assistantContracts";
 import { currentTurnProductResolution, existingProductIdForMutation } from "../services/assistant/trustedProductState";
 import { bindOrderLineTarget, TARGET_BINDING_REJECTED } from "../services/assistant/gatewayTargetBinding";
+import type { AssistantOperatorSemanticTool } from "../services/assistant/operatorToolExecutor";
+
+jest.unstable_mockModule("../services/assistant/assistantToolAdapters", () => ({ createStage2AssistantToolAdapters: () => [] }));
+const mockDecision = jest.fn<AssistantOperatorDecisionProvider["decide"]>;
+const mockExecution = jest.fn<AssistantOperatorToolExecutor["execute"]>;
 
 const context = assistantContextEnvelopeSchema.parse({ contextVersion: "v1", route: "/orders", pageTitle: "Orders", selectedRecordIds: [], activeFilters: [], capturedAt: "2026-08-07T12:00:00.000Z", unsavedChanges: false });
-const trustedContext = { scope: { organizationId: "org_1", userId: "user_1" }, actor: { userId: "user_1", email: "user@example.test" }, permissions: ["assistant.internal_staff"], context, correlationId: "correlation_1", goal: "test goal" };
+const trustedContext = { scope: { organizationId: "org_1", userId: "user_1" }, actor: { userId: "user_1", email: "user@example.test" }, permissions: ["assistant.internal_staff"], context, conversationId: "conversation_1", correlationId: "correlation_1", goal: "test goal" };
 
 describe("AssistantOperatorRuntime", () => {
   test("a trusted operation question pauses the turn without another decision or batch action", async () => {
@@ -196,7 +201,7 @@ describe("AssistantOperatorRuntime", () => {
 
   test("continues after provider-native web activity that has no final content yet", async () => {
     const provider: AssistantOperatorDecisionProvider = {
-      decide: jest.fn(async ({ step }) => step === 1
+      decide: mockDecision(async ({ step }) => step === 1
         ? { kind: "continue", workingSummary: "Continuing public research." }
         : { kind: "complete", response: "I found current public product information with sources." }),
     };
@@ -210,7 +215,7 @@ describe("AssistantOperatorRuntime", () => {
 
   test("allows multiple provider-native web continuations before a final answer", async () => {
     const provider: AssistantOperatorDecisionProvider = {
-      decide: jest.fn(async ({ step }) => step < 3
+      decide: mockDecision(async ({ step }) => step < 3
         ? { kind: "continue", workingSummary: "Continuing public research." }
         : { kind: "complete", response: "I completed the multi-source public research." }),
     };
@@ -223,12 +228,12 @@ describe("AssistantOperatorRuntime", () => {
   });
 
   test("completes a realistic investigation that exceeds the legacy eight-decision limit", async () => {
-    const provider: AssistantOperatorDecisionProvider = { decide: jest.fn(async ({ step }) => step < 11
+    const provider: AssistantOperatorDecisionProvider = { decide: mockDecision(async ({ step }) => step < 11
       ? step % 2 === 0
         ? { kind: "call_tools", calls: [{ toolName: step === 2 ? "search.global" : step === 4 ? "products.get_summary" : step === 6 ? "products.get_pricing" : step === 8 ? "analysis.run" : "web.open", arguments: {} }] }
         : { kind: "continue", workingSummary: "Continuing the authorized investigation." }
       : { kind: "complete", response: "I completed the internal and public comparison from the gathered evidence." }), };
-    const execute = jest.fn(async ({ toolName }) => ({ toolName, status: "succeeded" as const, result: { status: "succeeded" as const, data: { verified: true }, provenance: { sourceLinks: [], freshness: { capturedAt: "2026-08-08T12:00:00.000Z" } } } as any }));
+    const execute = mockExecution(async ({ toolName }) => ({ toolName, status: "succeeded", result: { status: "succeeded", data: { verified: true }, provenance: { sourceLinks: [], freshness: { capturedAt: "2026-08-08T12:00:00.000Z" } } } }));
     const result = await new AssistantOperatorRuntime(provider, { catalog: () => [], execute }).run({ goal: "Compare banner pricing with current public options.", taskId: "task_long", trustedContext });
 
     expect(result).toMatchObject({ status: "completed", response: expect.stringContaining("completed") });
@@ -237,7 +242,7 @@ describe("AssistantOperatorRuntime", () => {
   });
 
   test("uses one evidence-only final synthesis instead of asking the user to retry at the safety limit", async () => {
-    const provider: AssistantOperatorDecisionProvider = { decide: jest.fn(async ({ step, finalSynthesis, toolCatalog, observations }) => {
+    const provider: AssistantOperatorDecisionProvider = { decide: mockDecision(async ({ step, finalSynthesis, toolCatalog, observations }) => {
       if (finalSynthesis) {
         expect(step).toBe(3);
         expect(toolCatalog).toEqual([]);
@@ -255,7 +260,7 @@ describe("AssistantOperatorRuntime", () => {
 
   test("keeps a mixed catalog, pricing, and native-web investigation inside the Operator loop", async () => {
     const provider: AssistantOperatorDecisionProvider = {
-      decide: jest.fn(async ({ step }) => {
+      decide: mockDecision(async ({ step }) => {
         if (step === 1) return { kind: "continue", workingSummary: "Searching the catalog for a trusted banner reference." };
         if (step === 2) return { kind: "call_tools", calls: [{ toolName: "search.global", arguments: { query: "13 oz banner", limit: 5 } }], workingSummary: "Found candidate products and am confirming the pricing input." };
         if (step === 3) return { kind: "call_tools", calls: [{ toolName: "products.get_pricing", arguments: { productId: "banner_13oz", quantity: 1 } }], workingSummary: "Comparing authorized internal pricing with public evidence." };
@@ -263,7 +268,7 @@ describe("AssistantOperatorRuntime", () => {
         return { kind: "complete", response: "Our authorized 13 oz banner price is competitive with the Indianapolis evidence I found." };
       }),
     };
-    const execute = jest.fn(async ({ toolName }) => ({
+    const execute = mockExecution(async ({ toolName }) => ({
       toolName,
       status: "succeeded" as const,
       result: { status: "succeeded" as const, data: toolName === "search.global" ? { matches: [{ id: "banner_13oz" }] } : { totalCents: 12500 }, provenance: { sourceLinks: [], freshness: { capturedAt: "2026-08-08T12:00:00.000Z" } } } as any,
@@ -317,7 +322,7 @@ describe("AssistantOperatorRuntime", () => {
 
   test("normalizes lifecycle defaults and stops a repeated rejected existing-product proposal", async () => {
     const execute = jest.fn(async ({ toolName }: any) => ({ toolName, status: "rejected" as const, warning: "Resolve exactly one existing product before preparing an edit.", failureCategory: "entity_resolution", failureCode: "existing_product_target_unresolved", failingStep: "existing_product_resolution", operationType: "update_product_lifecycle" }));
-    const provider: AssistantOperatorDecisionProvider = { decide: jest.fn(async ({ observations }) => observations.length === 0
+    const provider: AssistantOperatorDecisionProvider = { decide: mockDecision(async ({ observations }) => observations.length === 0
       ? { kind: "call_tools", calls: [{ toolName: "products.apply_existing_operations", arguments: { operations: [{ op: "update_product_lifecycle", isActive: false }] } }] }
       : { kind: "call_tools", calls: [{ toolName: "products.apply_existing_operations", arguments: { operations: [{ isActive: false, confirmPublishWarnings: false, op: "update_product_lifecycle" }] } }] }) };
 
@@ -328,6 +333,7 @@ describe("AssistantOperatorRuntime", () => {
     expect(result.observations).toEqual([
       expect.objectContaining({ status: "rejected", failureCode: "existing_product_target_unresolved" }),
       expect.objectContaining({ status: "rejected", warning: expect.stringContaining("not attempted again") }),
+      expect.objectContaining({ status: "rejected", warning: expect.stringContaining("not attempted again") }),
     ]);
   });
 
@@ -335,7 +341,7 @@ describe("AssistantOperatorRuntime", () => {
     const execute = jest.fn(async ({ toolName, arguments: args }: any) => args.operations[0].isActive === false
       ? { toolName, status: "rejected" as const, warning: "No lifecycle change is available.", failureCategory: "business_validation", failureCode: "NO_PRODUCT_LIFECYCLE_CHANGES", operationType: "update_product_lifecycle" }
       : { toolName, status: "succeeded" as const, result: { status: "succeeded" as const, data: { response: "Prepared one protected lifecycle proposal." }, provenance: { sourceLinks: [], freshness: { capturedAt: "2026-08-10T00:00:00.000Z" } } } as any });
-    const provider: AssistantOperatorDecisionProvider = { decide: jest.fn(async ({ observations }) => observations.length === 0
+    const provider: AssistantOperatorDecisionProvider = { decide: mockDecision(async ({ observations }) => observations.length === 0
       ? { kind: "call_tools", calls: [{ toolName: "products.apply_existing_operations", arguments: { operations: [{ op: "update_product_lifecycle", isActive: false }] } }] }
       : observations.length === 1
         ? { kind: "call_tools", calls: [{ toolName: "products.apply_existing_operations", arguments: { operations: [{ op: "update_product_lifecycle", isActive: true }] } }] }
@@ -349,6 +355,68 @@ describe("AssistantOperatorRuntime", () => {
   });
 
   describe("evidence-scoped suppression", () => {
+    test("a concrete corrected proposal supersedes only its own argument errors, including its blocked alias replay", async () => {
+      const { createApplicationOperationTools } = await import("../services/assistant/applicationOperationTools");
+      const { createAssistantOperatorToolExecutor } = await import("../services/assistant/operatorToolExecutor");
+      const operation = "fixture.prepare_document";
+      const args = { mode: "prepare", target: "draft", attachmentId: "file-a", quantity: "bad" };
+      const proposal = { kind: "action_proposal" as const, title: "Review draft", summary: "Ready for review only.", sourceLinks: [], details: { sourceAttachmentId: "file-a" }, plan: { action: "fixture.draft" } };
+      const execute = jest.fn<AssistantOperatorSemanticTool["execute"]>(async ({ arguments: input }) => input.quantity === 1 ? { status: "succeeded", presentation: { cards: [proposal] } }
+        : input.quantity === "denied" ? { status: "permission_denied" } : { status: "rejected", failureCategory: "argument_validation", warning: "Correct the quantity." });
+      const adapter = { name: operation, description: "Prepare review", execute };
+      const tools = createAssistantOperatorToolExecutor(undefined, [adapter, ...createApplicationOperationTools([adapter])]);
+      const direct = (overrides: Record<string, unknown> = {}) => ({ toolName: operation, arguments: { ...args, ...overrides } });
+      const calls = [direct(), { toolName: "application.prepare_change", arguments: { operation, arguments: args } }, direct({ mode: "extract" }),
+        direct({ target: "existing" }), direct({ attachmentId: "file-b" }), direct({ quantity: "denied" }), direct({ quantity: 1 })];
+      const decide: AssistantOperatorDecisionProvider["decide"] = async ({ step }) => step === 1 ? { kind: "call_tools", calls } : { kind: "complete", response: "Review prepared." };
+      const result = await new AssistantOperatorRuntime({ decide }, tools).run({ goal: "Prepare a document review", taskId: "correction", trustedContext });
+      expect(execute).toHaveBeenCalledTimes(calls.length - 1);
+      expect(result.observations.map(o => o.toolName)).toEqual(calls.map(c => c.toolName));
+      expect(result.observations.map(o => [o.status, !!o.recoveredInputError])).toEqual([
+        ["rejected", true], ["rejected", true], ["rejected", false], ["rejected", false], ["rejected", false], ["permission_denied", false], ["succeeded", false],
+      ]);
+      expect(result.observations.at(-1)?.presentation?.cards).toEqual([proposal]);
+    });
+    test.each<[string, Record<string, unknown>, Record<string, unknown>, Record<string, unknown>]>([
+      ["production.intake_line_items", { line: { number: 2, label: "Banner" } }, { line: { label: "Banner", number: 2 } }, { line: { number: 3, label: "Banner" } }],
+      ["purchasing.prepare_vendor_document", { mode: "extract", attachmentId: "file-a" }, { attachmentId: "file-a", mode: "extract" }, { mode: "extract", attachmentId: "file-b" }],
+    ])("%s suppresses only registered aliases, even with ignored compatibility inputs", async (operation, args, reordered, revised) => {
+      const { createApplicationOperationTools } = await import("../services/assistant/applicationOperationTools");
+      const { createAssistantOperatorToolExecutor } = await import("../services/assistant/operatorToolExecutor");
+      const direct = { toolName: operation, arguments: { ...args, legacyHint: "original" } };
+      const gateway = { toolName: "application.prepare_change", arguments: { operation, arguments: { legacyHint: "changed", ...reordered } } };
+      const read = { toolName: "orders.get_summary", arguments: {} };
+      const misdirectedRead = { toolName: gateway.toolName, arguments: { operation: read.toolName, arguments: {} } };
+      const rounds = [[direct], [gateway, misdirectedRead, read, read], [{ ...direct, arguments: revised }]];
+      const decide: AssistantOperatorDecisionProvider["decide"] = async ({ step }) => rounds[step - 1]
+        ? { kind: "call_tools", calls: rounds[step - 1] } : { kind: "complete", response: "Review only." };
+      const execute = jest.fn<AssistantOperatorSemanticTool["execute"]>().mockResolvedValueOnce({ status: "rejected", warning: "Select a different source.", validationIssuePaths: ["source"] }).mockResolvedValue({ status: "succeeded" });
+      const adapter: AssistantOperatorSemanticTool = { name: operation, description: operation, execute, canonicalReplayArguments: ({ legacyHint, ...business }) => business };
+      const readExecute = jest.fn<AssistantOperatorSemanticTool["execute"]>(async () => ({ status: "succeeded" }));
+      const tools = createAssistantOperatorToolExecutor(undefined, [adapter, ...createApplicationOperationTools([adapter]), { name: read.toolName, description: "Read", execute: readExecute }]);
+      const result = await new AssistantOperatorRuntime({ decide }, tools).run({ goal: "Prepare a review", taskId: "alias", trustedContext });
+      expect(execute.mock.calls.map(([call]) => call.arguments)).toEqual([direct.arguments, revised]);
+      expect(readExecute).toHaveBeenCalledTimes(2);
+      expect(result.observations.map(o => o.toolName)).toEqual([operation, gateway.toolName, gateway.toolName, read.toolName, read.toolName, operation]);
+      expect(result.observations.map(o => o.status)).toEqual(["rejected", "rejected", "rejected", "succeeded", "succeeded", "succeeded"]);
+      expect(result.observations[0]).toMatchObject({ status: "rejected", validationIssuePaths: ["source"] });
+      expect(result.observations[1].warning).toContain("correct the inputs");
+      expect(result.status).toBe("completed");
+    });
+    test("a same-named direct tool with a different handler is not a gateway alias", async () => {
+      const { createApplicationOperationTools } = await import("../services/assistant/applicationOperationTools");
+      const { createAssistantOperatorToolExecutor } = await import("../services/assistant/operatorToolExecutor");
+      const operation = "test.review";
+      const binding: AssistantOperatorSemanticTool = { name: operation, description: "Prepare", execute: async () => ({ status: "rejected" }) };
+      const direct = { ...binding, execute: jest.fn<AssistantOperatorSemanticTool["execute"]>().mockResolvedValue({ status: "succeeded" }) };
+      const tools = createAssistantOperatorToolExecutor(undefined, [direct, ...createApplicationOperationTools([binding])]);
+      const decide: AssistantOperatorDecisionProvider["decide"] = async ({ step }) => step === 1 ? { kind: "call_tools", calls: [
+        { toolName: "application.prepare_change", arguments: { operation, arguments: {} } }, { toolName: operation, arguments: {} },
+      ] } : { kind: "complete", response: "No change prepared." };
+      const result = await new AssistantOperatorRuntime({ decide }, tools).run({ goal: "Check review", taskId: "distinct", trustedContext });
+      expect(result.observations.map(o => o.status)).toEqual(["rejected", "succeeded"]);
+      expect(direct.execute).toHaveBeenCalledTimes(1);
+    });
     const prepare = { toolName: "application.prepare_change", arguments: { operation: "products.apply_existing_operations", arguments: { operations: [{ op: "update_product_lifecycle", isActive: false }] } } };
     const product = { toolName: "products.get_summary", arguments: {} };
     const order = { toolName: "orders.get_summary", arguments: {} };
@@ -486,7 +554,7 @@ describe("AssistantOperatorRuntime", () => {
   });
 
   test("treats authoritative no-related-order as a completed quote investigation without an order or production lookup", async () => {
-    const execute = jest.fn(async ({ toolName }: any) => ({ toolName, status: "succeeded", result: { status: "succeeded", data: { relatedOrder: { state: "none" }, lineItems: [{ description: "Decals" }] }, provenance: { sourceLinks: [], freshness: { capturedAt: "2026-08-07T12:00:00.000Z" } } } }));
+    const execute = mockExecution(async ({ toolName }) => ({ toolName, status: "succeeded", result: { status: "succeeded", data: { relatedOrder: { state: "none" }, lineItems: [{ description: "Decals" }] }, provenance: { sourceLinks: [], freshness: { capturedAt: "2026-08-07T12:00:00.000Z" } } } }));
     const provider: AssistantOperatorDecisionProvider = { decide: async ({ observations }) => observations.length ? { kind: "complete", response: "The quote has no related order, so there is no order production activity to inspect." } : { kind: "call_tools", calls: [{ toolName: "quotes.get_detail", arguments: { quoteId: "quote_no_order" } }] } };
     const result = await new AssistantOperatorRuntime(provider, { catalog: () => [{ name: "quotes.get_detail", description: "Quote details including relationship state." }], execute }).run({ goal: "Investigate this quote.", taskId: "task_none", trustedContext });
     expect(result.status).toBe("completed");
@@ -531,7 +599,7 @@ describe("AssistantOperatorRuntime", () => {
   });
 
   test("fresh Product pricing evidence clears an unrelated outstanding clarification before continuation", async () => {
-    const provider: AssistantOperatorDecisionProvider = { decide: jest.fn(async ({ observations, task }) => {
+    const provider: AssistantOperatorDecisionProvider = { decide: mockDecision(async ({ observations, task }) => {
       if (!observations.length) return { kind: "call_tools", calls: [{ toolName: "products.get_pricing", arguments: { query: "Banner" } }] };
       expect(task?.entityReferences).toEqual([{ type: "product", id: "banner_1" }]);
       expect(task?.missingInformation).toEqual([]);
@@ -544,7 +612,7 @@ describe("AssistantOperatorRuntime", () => {
   });
 
   test("an exact supplied answer to a recorded choice gets one bounded reconciliation step", async () => {
-    const provider: AssistantOperatorDecisionProvider = { decide: jest.fn(async ({ observations }) => observations.some((observation) => observation.failureCode === "supplied_choice_requires_replan")
+    const provider: AssistantOperatorDecisionProvider = { decide: mockDecision(async ({ observations }) => observations.some((observation) => observation.failureCode === "supplied_choice_requires_replan")
       ? { kind: "complete", response: "I used 3 Layer from your reply." }
       : { kind: "ask_user", question: "Which Layers option should be the default?", missingInformation: ["Layers default"] }) };
     const result = await new AssistantOperatorRuntime(provider, { catalog: () => [], execute: async () => { throw new Error("not called"); } }).run({ goal: "3 Layer", taskId: "task_choice", trustedContext: { ...trustedContext, task: { id: "task_choice", domain: "products", canonicalProductIntentProposalId: null, entityReferences: [], missingInformation: ["Layers default"], businessContext: { taskType: "product_draft", businessStateSummary: null, unresolvedDecisions: [{ item: "Layers default", choices: ["3 Layer", "5 Layer"] }], recentOperations: [], trustedSelections: [], readiness: "needs_input", constraints: [], capabilities: [] } } } });
@@ -553,7 +621,7 @@ describe("AssistantOperatorRuntime", () => {
   });
 
   test("an unsupported Product pricing model is explained instead of triggering a generic clarification failure", async () => {
-    const provider: AssistantOperatorDecisionProvider = { decide: jest.fn(async ({ observations }) => observations.length
+    const provider: AssistantOperatorDecisionProvider = { decide: mockDecision(async ({ observations }) => observations.length
       ? { kind: "ask_user", question: "What is the rate?", missingInformation: ["rate"] }
       : { kind: "call_tools", calls: [{ toolName: "application.prepare_change", arguments: {} }] }) };
     const execute = jest.fn(async () => ({ toolName: "application.prepare_change", status: "rejected" as const, warning: "The choice rates use a matrix that this Assistant adapter cannot update.", failureCode: "PBV2_UNSUPPORTED_MODEL" }));
@@ -565,7 +633,7 @@ describe("AssistantOperatorRuntime", () => {
 
   test("a supplied priced-choice request proceeds from Product reads to the protected proposal", async () => {
     const proposalArguments = { operation: "products.apply_existing_operations", arguments: { operations: [{ op: "update_pbv2_option_configuration", mutations: [{ kind: "add_priced_choice", input: "Banner Weight", label: "15oz Flex Face", priceCents: 400, basis: "per_square_foot" }] }] } };
-    const provider: AssistantOperatorDecisionProvider = { decide: jest.fn(async ({ observations, task }) => {
+    const provider: AssistantOperatorDecisionProvider = { decide: mockDecision(async ({ observations, task }) => {
       if (!observations.length) return { kind: "call_tools", calls: [{ toolName: "search.global", arguments: { query: "Banner", entityType: "product" } }] };
       if (observations.length === 1) return { kind: "call_tools", calls: [{ toolName: "products.get_pricing", arguments: { query: "Banner" } }] };
       if (observations.length === 2) {
@@ -574,7 +642,7 @@ describe("AssistantOperatorRuntime", () => {
       }
       return { kind: "complete", response: "The 15oz Flex Face draft preview is ready for GO." };
     }) };
-    const execute = jest.fn(async ({ toolName }: { toolName: string }) => toolName === "search.global"
+    const execute = mockExecution(async ({ toolName }) => toolName === "search.global"
       ? { toolName, status: "succeeded" as const, result: { status: "succeeded", data: { matches: [{ entityType: "product", recordId: "banner_1", label: "Banner" }, { entityType: "product", recordId: "ultraflexx_1", label: "Ultraflexx Banner" }, { entityType: "product", recordId: "retractable_1", label: "Retractable Banner" }] } } as any }
       : toolName === "products.get_pricing"
       ? { toolName, status: "succeeded" as const, result: { status: "succeeded", data: { product: { id: "banner_1", name: "Banner", active: true } } } as any }
@@ -596,9 +664,10 @@ describe("AssistantOperatorRuntime", () => {
         task: {
           id: "task_product_recovery", domain: "products", canonicalProductIntentProposalId: "proposal_1", entityReferences: [], trustedObservations: [], missingInformation: ["Layers default"],
           activeSemanticProductDraft: {
-            name: "Translucent Vinyl", category: { state: "unresolved", label: "Product category" }, measurementMode: "dimensions_required",
+            material: { state: "unresolved", label: null, provenance: "unresolved" }, unsupportedDetails: [], recentBusinessOperations: [], trustedSelections: [],
+            name: "Translucent Vinyl", category: { state: "unresolved", label: "Product category", provenance: "unresolved" }, measurementMode: "dimensions_required",
             pricing: { model: "one_dimensional_matrix", basis: "per_square_foot", optionGroup: "Layers", rates: [{ option: "3 Layer", priceCents: 400 }] },
-            optionGroups: [{ label: "Layers", required: true, selectionMode: "single", defaultValue: null, values: ["3 Layer", "5 Layer"], availableWhen: null }],
+            optionGroups: [{ label: "Layers", required: true, selectionMode: "single", defaultValue: null, values: ["3 Layer", "5 Layer"].map(label => ({ label, priceImpactPercent: null, totalPercentWhenEnabled: null })), availableWhen: null }],
             outstandingDecisions: [{ path: "optionGroups.layers.default", question: "Which Layers option should be the default?", choices: ["3 Layer", "5 Layer"] }], readyForReview: false,
           },
         },
@@ -628,7 +697,8 @@ describe("AssistantOperatorRuntime", () => {
         task: {
           id: "task_product_yes", domain: "products", canonicalProductIntentProposalId: "proposal_1", entityReferences: [], trustedObservations: [], missingInformation: ["proof approval"],
           activeSemanticProductDraft: {
-            name: "Translucent Vinyl", category: { state: "unresolved", label: "Product category" }, measurementMode: "dimensions_required",
+            material: { state: "unresolved", label: null, provenance: "unresolved" }, unsupportedDetails: [], recentBusinessOperations: [], trustedSelections: [],
+            name: "Translucent Vinyl", category: { state: "unresolved", label: "Product category", provenance: "unresolved" }, measurementMode: "dimensions_required",
             pricing: { model: "one_dimensional_matrix", basis: "per_square_foot", optionGroup: "Layers", rates: [{ option: "3 Layer", priceCents: 400 }] },
             optionGroups: [], outstandingDecisions: [{ path: "workflow.requiresProofApproval", question: "Require proof approval?", choices: ["Yes", "No"] }], readyForReview: false,
           },
@@ -642,7 +712,7 @@ describe("AssistantOperatorRuntime", () => {
   test("requires a revised product plan after recoverable canonical validation instead of accepting a premature failure", async () => {
     const first = { operations: [{ op: "set_option_rate", optionGroup: "Finish", value: "Gloss", priceCents: 500, basis: "per_square_foot" }] };
     const revised = { operations: [{ op: "add_option_value", optionGroup: "Finish", value: "Gloss" }, { op: "set_option_rate", optionGroup: "Finish", value: "Gloss", priceCents: 500, basis: "per_square_foot" }] };
-    const provider: AssistantOperatorDecisionProvider = { decide: jest.fn(async ({ observations }) => {
+    const provider: AssistantOperatorDecisionProvider = { decide: mockDecision(async ({ observations }) => {
       if (!observations.length) return { kind: "call_tools", calls: [{ toolName: "products.apply_operations", arguments: first }] };
       if (observations.length === 1) return { kind: "fail", response: "Canonical validation failed." };
       if (observations.some((observation) => observation.toolName === "products.apply_operations" && observation.status === "succeeded")) return { kind: "complete", response: "I added Gloss and its per-square-foot price to the active draft." };

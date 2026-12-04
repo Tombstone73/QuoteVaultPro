@@ -97,7 +97,7 @@ async function fixture(options: FixtureOptions = {}) {
   await selectPurchasingSource(owner, [attachmentId]);
   const before = await snapshot();
   const staffQuote="Prepare a new draft purchase order for my review.";
-  const response = await createVendorPurchasingBinding({ attachmentIds: [attachmentId] }).execute({ arguments: { mode: "extract", target: "draft",staffQuote, attachmentId, evidence }, context: context(staffQuote) });
+  const response = await createVendorPurchasingBinding({ attachmentIds: [attachmentId] }).execute({ arguments: { mode: "prepare", target: "draft",staffQuote, attachmentId, evidence }, context: context(staffQuote) });
   expect(response.status).toBe("succeeded"); onlyChanged(before, await snapshot(), ["ai_operator_tasks"]);
   const cards = response.presentation?.cards ?? [], content = cards.find(c => c.kind === "missing_information")?.kind === "missing_information" ? "Synthetic currency review awaiting staff" : "Synthetic currency review ready";
   const beforePublication = await snapshot();

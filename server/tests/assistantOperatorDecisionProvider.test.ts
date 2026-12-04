@@ -4,11 +4,11 @@ import { AiProviderResponseError } from "../services/ai/providers/AiProviderAdap
 process.env.DATABASE_URL ??= "postgresql://readonly:readonly@127.0.0.1:1/quotevault_test";
 
 describe("ConfiguredAssistantOperatorDecisionProvider", () => {
-  test.each([
+  test.each<[AiProviderResponseError["kind"], number | null, string]>([
     ["network_failure", null, "unknown"], ["internal_error", null, "unknown"], ["malformed_response_json", null, "parse_failed"],
     ["http_failure", 503, "received"], ["authentication_failure", 401, "received"], ["rate_limit", 429, "received"],
     ["empty_response", null, "empty"], ["truncated_output", null, "received"], ["malformed_response", null, "parse_failed"],
-  ] as const)("reports the adapter's %s without exposing its message", async (kind, status, responseState) => {
+  ])("reports the adapter's %s without exposing its message", async (kind, status, responseState) => {
     const { ConfiguredAssistantOperatorDecisionProvider } = await import("../services/assistant/operatorDecisionProvider");
     const provider = new ConfiguredAssistantOperatorDecisionProvider("org", { generateJson: async () => { throw new AiProviderResponseError({ kind, status, message: "private error content" }); } } as any,
       { resolveProvider: async () => ({ enabled: true, provider: "openai_compatible", endpoint: "https://provider.test", apiKey: "fixture", model: "test" }) } as any);
@@ -29,7 +29,7 @@ describe("ConfiguredAssistantOperatorDecisionProvider", () => {
   });
   test("accepts an ordinary provider answer without interpreting malformed control JSON as prose", async () => {
     const { ConfiguredAssistantOperatorDecisionProvider } = await import("../services/assistant/operatorDecisionProvider");
-    const generateJson = jest.fn().mockResolvedValueOnce({ rawText: "The five Quotes total $125.00." })
+    const generateJson = jest.fn<() => Promise<{ rawText: string }>>().mockResolvedValueOnce({ rawText: "The five Quotes total $125.00." })
       .mockResolvedValueOnce({ rawText: '{"kind":"complete","response":' })
       .mockResolvedValueOnce({ rawText: '```json\n{"kind":"complete","response":"Only the returned page was inspected."}\n```' });
     const provider = new ConfiguredAssistantOperatorDecisionProvider("org_1", { generateJson } as any,
@@ -186,7 +186,7 @@ describe("ConfiguredAssistantOperatorDecisionProvider", () => {
 
   test("uses the native DeepSeek Responses path and carries only function output between decisions", async () => {
     const { ConfiguredAssistantOperatorDecisionProvider } = await import("../services/assistant/operatorDecisionProvider");
-    const generateOperatorDecision = jest.fn()
+    const generateOperatorDecision = jest.fn<(request: { system: string; operatorRequestSequence: number; timeoutMs: number; responseContinuation: unknown[] }) => Promise<unknown>>()
       .mockResolvedValueOnce({ rawText: JSON.stringify({ kind: "call_tools", calls: [{ toolName: "quotes.search", arguments: { status: "open" } }] }), requestMetadata: {}, operatorContinuation: { items: [{ type: "reasoning", content: [{ type: "reasoning_text", text: "hidden" }] }, { type: "function_call", call_id: "call_1", name: "quotes.search", arguments: '{"status":"open"}' }], functionCalls: [{ callId: "call_1", toolName: "quotes.search" }] } })
       .mockResolvedValueOnce({ rawText: JSON.stringify({ kind: "complete", response: "Five open quotes found." }), requestMetadata: { nativeWebSources: [{ title: "Market reference", url: "https://example.com/market", domain: "example.com" }] } });
     const provider = new ConfiguredAssistantOperatorDecisionProvider(
@@ -210,9 +210,33 @@ describe("ConfiguredAssistantOperatorDecisionProvider", () => {
     expect(generateOperatorDecision).toHaveBeenCalledTimes(2);
   });
 
+  test("pairs rejection details and a blocked replay with their separate native call IDs", async () => {
+    const { ConfiguredAssistantOperatorDecisionProvider } = await import("../services/assistant/operatorDecisionProvider");
+    const toolName = "application.prepare_change";
+    const functionCalls = ["first", "repeat"].map(callId => ({ callId, toolName }));
+    const args = { operation: "production.intake_line_items", arguments: {} };
+    const generateOperatorDecision = jest.fn<(input: { responseContinuation: { type: string; call_id: string; output: string }[] }) => Promise<unknown>>().mockResolvedValueOnce({ requestMetadata: {},
+      rawText: JSON.stringify({ kind: "call_tools", calls: functionCalls.map(() => ({ toolName, arguments: args })) }),
+      operatorContinuation: { functionCalls, items: functionCalls.map(c => ({ type: "function_call", call_id: c.callId, name: toolName, arguments: JSON.stringify(args) })) },
+    }).mockResolvedValueOnce({ rawText: "No change was prepared.", requestMetadata: {} });
+    const provider = new ConfiguredAssistantOperatorDecisionProvider("org", { generateOperatorDecision } as any,
+      { resolveProvider: async () => ({ enabled: true, provider: "openai_compatible", endpoint: "https://api.deepseek.com/chat/completions", apiKey: "test", model: "deepseek-v4-flash" }) } as any);
+    const base = { goal: "Prepare a review", taskId: "pair", remainingSteps: 2, toolCatalog: [{ name: toolName, description: "Prepare" }], safeWorkingSummary: null };
+    await provider.decide({ ...base, step: 1, observations: [] });
+    await provider.decide({ ...base, step: 2, observations: [
+      { step: 1, toolName, status: "rejected", warning: "Choose a line.", validationIssuePaths: ["line"] },
+      { step: 1, toolName, status: "rejected", warning: "Not attempted again." },
+    ] });
+    const outputs = generateOperatorDecision.mock.calls[1][0].responseContinuation.filter(item => item.type === "function_call_output");
+    expect(outputs.map(item => [item.call_id, JSON.parse(item.output)])).toEqual([
+      ["first", expect.objectContaining({ status: "rejected", warning: "Choose a line.", validationIssuePaths: ["line"] })],
+      ["repeat", expect.objectContaining({ status: "rejected", warning: "Not attempted again." })],
+    ]);
+  });
+
   test("injects only selected bounded operating knowledge into the normal decision context", async () => {
     const { ConfiguredAssistantOperatorDecisionProvider } = await import("../services/assistant/operatorDecisionProvider");
-    const generateJson = jest.fn(async () => ({ rawText: JSON.stringify({ kind: "complete", response: "Ready." }) }));
+    const generateJson = jest.fn(async (_request: { system: string }) => ({ rawText: JSON.stringify({ kind: "complete", response: "Ready." }) }));
     const provider = new ConfiguredAssistantOperatorDecisionProvider("org_1", { generateJson } as any, { resolveProvider: jest.fn(async () => ({ enabled: true, provider: "openai_compatible", endpoint: "https://provider.test", apiKey: "test", model: "test" })) } as any);
     await provider.decide({ goal: "Why can't this order ship?", taskId: "task_skills", step: 1, remainingSteps: 2, toolCatalog: [], observations: [], safeWorkingSummary: null, task: { id: "task_skills", domain: "orders", canonicalProductIntentProposalId: null, entityReferences: [], missingInformation: [] } });
     const system = generateJson.mock.calls[0]?.[0].system as string;
@@ -260,7 +284,7 @@ describe("ConfiguredAssistantOperatorDecisionProvider", () => {
 
   test("retries one DeepSeek transport-protocol failure without exposing its control text", async () => {
     const { ConfiguredAssistantOperatorDecisionProvider } = await import("../services/assistant/operatorDecisionProvider");
-    const generateOperatorDecision = jest.fn()
+    const generateOperatorDecision = jest.fn<(request: { operatorRequestSequence: number; repairAttempt: boolean }) => Promise<unknown>>()
       .mockRejectedValueOnce(new AiProviderResponseError({ kind: "provider_protocol_failure", message: "hidden DSML transport" }))
       .mockResolvedValueOnce({ rawText: JSON.stringify({ kind: "complete", response: "Banner results are ready." }), requestMetadata: {}, operatorContinuation: { items: [], functionCalls: [] } });
     const provider = new ConfiguredAssistantOperatorDecisionProvider(

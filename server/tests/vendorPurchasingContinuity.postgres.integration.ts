@@ -99,7 +99,7 @@ async function fixture() {
   await selectPurchasingSource(owner, [attachmentId]);
   const before = await snapshot();
   const staffQuote="Prepare a new draft purchase order from this invoice for review.";
-  const extracted = await binding.execute({ arguments: { mode: "extract", target: "draft",staffQuote, attachmentId, evidence }, context: context(staffQuote) });
+  const extracted = await binding.execute({ arguments: { mode: "prepare", target: "draft",staffQuote, attachmentId, evidence }, context: context(staffQuote) });
   expect(extracted.status).toBe("succeeded");
   onlyChanged(before, await snapshot(), ["ai_operator_tasks"]);
   const cards = extracted.presentation?.cards ?? [], question = unit(cards);

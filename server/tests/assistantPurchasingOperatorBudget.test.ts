@@ -34,7 +34,7 @@ jest.unstable_mockModule('../storage/assistantSearchCustomer.repo', () => ({ ASS
   DrizzleAssistantSearchCustomerRepository:class { getCustomerSummary = getCustomerSummary; } }));
 afterEach(() => { jest.restoreAllMocks(); jest.clearAllMocks(); });
 
-type Step = { tool: string; args: Record<string, unknown> | ((previous: any) => Record<string, unknown>) };
+type Step = { tool: string; status?: 'rejected'; args: Record<string, unknown> | ((previous: any) => Record<string, unknown>) };
 // Only provider decisions and repository IO are scripted. Replay outputs must be
 // from the real registered tools, not hand-written tool-result messages.
 type Continuation = {task:NonNullable<AssistantOperatorTrustedContext['task']>; history:{role:'user'|'assistant';content:string}[]};
@@ -56,7 +56,7 @@ async function turn(goal: string, steps: Step[], tools: AssistantOperatorSemanti
     if (prior && i === 0) for (const message of prior.history) expect(raw).toContain(message.content);
     const outputs = body.messages.filter((m: any) => m.role === 'tool');
     expect(outputs.map((m: any) => m.tool_call_id)).toEqual(steps.slice(0, i).map((_, j) => `call_${j}`));
-    for (const output of outputs) expect(JSON.parse(output.content).status).toBe('succeeded');
+    outputs.forEach((output:any,j:number) => expect(JSON.parse(output.content).status).toBe(steps[j]!.status ?? 'succeeded'));
     const step = steps[i], args = typeof step?.args === 'function' ? step.args(JSON.parse(outputs.at(-1).content).data) : step?.args;
     const fn = step && body.tools.find((t: any) => t.function.name === step.tool || t.function.description.startsWith(`${step.tool}:`))?.function;
     if (step) expect(fn).toBeDefined();
@@ -72,7 +72,7 @@ async function turn(goal: string, steps: Step[], tools: AssistantOperatorSemanti
     const data=result.observations.at(-1)?.result?.data as {blockers?:string[]}|undefined;
     throw new Error(`Operator stopped after ${result.observations.length}/${expectedCalls.length} tool calls: ${result.status}: ${result.response}; blockers: ${data?.blockers?.join(' ')}`);
   }
-  expect(result.observations.map(o => [o.toolName, o.status])).toEqual(expectedCalls.map(s => [s.tool, 'succeeded']));
+  expect(result.observations.map(o => [o.toolName, o.status])).toEqual(expectedCalls.map(s => [s.tool, s.status ?? 'succeeded']));
   console.log('Synthetic native operator', { goal, status: result.status, toolCalls: steps.length, providerCalls: bytes.length, requestBytes: bytes, totalBytes: bytes.reduce((a,b) => a+b,0) });
   expect(applyVendorDocument).not.toHaveBeenCalled();
   return { result, bytes };
@@ -85,6 +85,7 @@ function raster(width:number,height:number,content:string) {
   return sharp(Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}"><rect width="100%" height="100%" fill="white"/>${content}</svg>`)).png().toBuffer();
 }
 test.each([
+  ['GRIMCO', reported, 'BL-PP541507030', 'IM2201-54', '', 'rejected correction then read original'],
   ...['0.00', ''].map(reply => ['GRIMCO', reported, 'BL-PP541507030', 'IM2201-54', reply, 'postfixed omitted checkpoint']),
   ...['0.00', ''].map(reply => ['GRIMCO', reported, 'BL-PP541507030', 'IM2201-54', reply, 'postfixed supplier rows']),
   ['GRIMCO', reported, 'BL-PP541507030', 'IM2201-54', '', 'fresh'],
@@ -95,7 +96,8 @@ test.each([
   ['GRIMCO', reported, 'BL-PP541507030', 'IM2201-54', '0', 'footer metadata and unit Yes'],
   ...["It's tax free", '0.00'].flatMap(answer=>['fresh','legacy tax first'].map(order=>['GRIMCO', reported, 'BL-PP541507030', 'IM2201-54', answer, order])),
 ])('%s: %s (%s, %s); staff tax reply: "%s" (%s)', async (vendorName, goal, film, laminate, reply, order) => {
-  const revise = order === 'postfixed omitted checkpoint';
+  const rejectFirst = order === 'rejected correction then read original';
+  const revise = rejectFirst || order === 'postfixed omitted checkpoint';
   const postfixed = revise || order === 'postfixed supplier rows';
   const lines = [[film, 'Film', '2', '238.00', '476.00'], [laminate, 'Laminate', '3', '163.98', '491.94']].map(([vendorSku, name, quantity, unitCost, lineTotal]) => {
     if (postfixed) {
@@ -208,7 +210,7 @@ test.each([
   };
   const options={ attachmentIds: [attachmentId], ...(revise && {offered:new Set<string>()}) };
   const binding = createVendorPurchasingBinding(options, deps);
-  const args = { mode: 'extract', target:'draft', staffQuote:goal, attachmentId, evidence };
+  const args = { mode: 'prepare', target:'draft', staffQuote:goal, attachmentId, evidence };
   const steps:Step[] = [{ tool: 'application.operations', args: { operation } }, { tool: 'attachments.inspect', args: { attachmentId } },
     { tool: 'application.prepare_change', args: { operation, arguments: args } }];
   const propose:Step={tool:'application.prepare_change', args: data => ({operation, arguments:{mode:'propose', expectedVersion:data.version,
@@ -231,12 +233,20 @@ test.each([
       expect(secondPage).toBeGreaterThan(inspection.startCharacter);
       return {operation,arguments:args};
     };
-    const reread:Step={tool:'attachments.inspect',args:data=>{
+    const captureHandoff=(data:any)=>{
       expect(data).toMatchObject({requiresGo:false,source:{tax:null,otherSourceValues:[]},version:expect.any(Number)});
       expect(data.evidenceRevision).toMatchObject({mode:'revise_evidence',expectedVersion:data.version,attachmentId,reason:expect.stringMatching(/before tax/i)});
       const {mode,expectedVersion,attachmentId:id}=data.evidenceRevision;
       handoff={mode,expectedVersion,attachmentId:id};
-      return {attachmentId:id,startCharacter:secondPage};
+    };
+    const badCorrection:Step={tool:'application.prepare_change',status:'rejected',args:data=>{
+      captureHandoff(data);
+      return {operation,arguments:{...handoff,additions:[{description:'Total before tax',amount:'976.94',quote:'Total before tax $976.94'}]}};
+    }};
+    const reread:Step={tool:'attachments.inspect',args:data=>{
+      if (!rejectFirst) captureHandoff(data);
+      else expect(saved).toHaveLength(1);
+      return {attachmentId:handoff.attachmentId,startCharacter:secondPage};
     }};
     const revision:Step={tool:'application.prepare_change',args:inspection=>{
       expect(inspection).toMatchObject({startCharacter:secondPage,omittedAfter:0,visualInspectionPerformed:false});
@@ -254,7 +264,8 @@ test.each([
     const priorData=first?.result.observations.at(-1)?.result?.data as {version:number}|undefined;
     const prepare:Step[]=priorData ? [{tool:'application.prepare_change',args:{operation,arguments:{mode:'resume_review'}}}] : steps;
     const resumedTools=first ? [...createApplicationOperationTools([createVendorPurchasingBinding(options,deps)]),...createAssistantAttachmentAnalysisTools({readFile})] : tools;
-    const resumed=await turn(reply || goal,[...prepare,reread,revision,...(first ? [] : [propose])],resumedTools,'Review the draft before GO.',continuation ?? undefined);
+    const resumed=await turn(reply || goal,[...prepare,...(rejectFirst ? [badCorrection] : []),reread,revision,...(first ? [] : [propose])],resumedTools,'Review the draft before GO.',continuation ?? undefined);
+    if (rejectFirst) expect(resumed.result.observations[prepare.length]).toMatchObject({status:'rejected',failureCategory:'business_validation',warning:expect.stringContaining('additions.0.')});
     const final=saved.at(-1)!;
     expect(saved.find(s=>s.version===handoff!.expectedVersion)).toMatchObject({source:{tax:null,otherSourceValues:[]},effective:{tax:null,otherSourceValues:[]},review:null});
     expect(final.sourceRevisions).toEqual([{fromVersion:handoff!.expectedVersion,additions:[{description:'Total before tax',amount:'967.94',quote:'Total before tax $967.94',offset:text.indexOf('Total before tax $967.94')}]}]);

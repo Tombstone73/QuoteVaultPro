@@ -178,7 +178,7 @@ async function sourceReview(sku: string) {
   // Exercise the same native resolution directly too: an existing PO should
   // produce a duplicate-choice blocker, never an exception hidden by the UI.
   await resolvePurchasingReview(org, source, { target: "draft", materials: {} }, purchasingCatalog);
-  let response = await binding.execute({ arguments: { mode: "extract", target: "draft",staffQuote:trusted.goal, attachmentId, evidence: source }, context: trusted });
+  let response = await binding.execute({ arguments: { mode: "prepare", target: "draft",staffQuote:trusted.goal, attachmentId, evidence: source }, context: trusted });
   if (response.status !== "succeeded") throw new Error(`Initial extraction failed: ${JSON.stringify(response)}`);
   const saved = await readPurchasingState({ ...trusted.scope, conversationId });
   if (saved?.state.candidateNumbers?.length) {

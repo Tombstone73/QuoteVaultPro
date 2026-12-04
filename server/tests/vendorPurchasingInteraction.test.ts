@@ -23,7 +23,7 @@ describe('versioned unit decision',()=>{
     const deps={catalog:{...catalog,materials:async(_org:string,_vendor:string,sku:string|null)=>[row,laminate].filter(m=>m.vendorSku===sku)},readOriginal:async()=>({original,text:'',complete:false}),readIdentity:async()=>({original}),identity:async()=>({status:'new' as const}),readState:async()=>saved,
       saveState:async(_s:unknown,_previous:number,state:PurchasingState)=>{saved={id:'review',state};return 'review';}};
     const options={attachmentIds:[sourceAttachmentId]},context={scope,conversationId:scope.conversationId,permissions,goal:'Create a new draft PO'};
-    const result=await runPurchasingReview(options,deps,{mode:'extract',evidence:source,target:'draft',staffQuote:context.goal,attachmentId:sourceAttachmentId},context);
+    const result=await runPurchasingReview(options,deps,{mode:'prepare',evidence:source,target:'draft',staffQuote:context.goal,attachmentId:sourceAttachmentId},context);
     const unit=displayed(result);
     const state=()=>saved!.state;
     const input={action:'unit' as const,reviewId:unit.reviewId,expectedVersion:unit.expectedVersion,sourceAttachmentId,lineIndex:0,materialId:row.id};
@@ -110,15 +110,16 @@ describe('versioned unit decision',()=>{
     expect((await click({...answer,expectedVersion:state().version,decision:'yes'})).status).toBe('rejected');
   });
 });
-test('an unresolved PO target takes precedence over a later ambiguous material', async () => {
+test('transcription does not present a purchasing question or material choice', async () => {
   let saved: PurchasingState | undefined;
   const result = await runPurchasingReview({attachmentIds:[sourceAttachmentId]}, {
     catalog, readOriginal:async()=>({original,text:'',complete:false}), identity:async()=>({status:'new' as const}), readState:async()=>null,
     saveState:async(_scope,_version,state)=>{ saved=state; return 'review'; },
   }, {mode:'extract',attachmentId:sourceAttachmentId,evidence:{...evidence,documentTitle:'Invoice',invoiceRef:'F1'}}, {scope,conversationId:scope.conversationId,permissions,goal:'Review my invoice'});
-  expect(result.pendingQuestion?.question).toMatch(/existing PO/i);
-  expect(result.presentation?.cards[0]).not.toHaveProperty('details.materialSelection');
-  expect(saved?.materialChoices?.[0]?.candidates).toHaveLength(2);
+  expect(result.pendingQuestion).toBeUndefined();
+  expect(result.result?.data).toMatchObject({requiresGo:false,target:null});
+  expect(result.presentation).toBeUndefined();
+  expect(saved?.materialChoices).toBeUndefined();
 });
 test('typed actions only amend a fresh displayed choice; dismissal, search and replay respect the stored revision',async()=>{
   let saved:{id:string,state:PurchasingState}|null=null;
@@ -126,7 +127,7 @@ test('typed actions only amend a fresh displayed choice; dismissal, search and r
   const deps={catalog,readOriginal:async()=>({original,text:'',complete:false}),readIdentity:async()=>({original}),identity:async()=>({status:'new' as const}),readState:async()=>saved,
     saveState:async(_s:unknown,previous:number,state:PurchasingState)=>{expect(previous).toBe(saved?.state.version??0); saved={id:'review',state}; return saved.id;}};
   const options={attachmentIds:[sourceAttachmentId]}, context={scope,conversationId:scope.conversationId,permissions,goal:'Create a new draft PO'};
-  await runPurchasingReview(options,deps,{mode:'extract',evidence,target:'draft',staffQuote:context.goal,attachmentId:sourceAttachmentId},context);
+  await runPurchasingReview(options,deps,{mode:'prepare',evidence,target:'draft',staffQuote:context.goal,attachmentId:sourceAttachmentId},context);
   const identity={reviewId:'review',sourceAttachmentId,lineIndex:0};
   const click=(input:VendorPurchasingInteraction)=>runPurchasingReview(options,deps,{mode:'resume_review'},{...context,goal:''},{input,choices:async(vendor,line,dismissed)=>rows.filter(r=>!dismissed.includes(r.id) && (input.action==='search' || ('materialId' in input && r.id===input.materialId))).map(r=>purchasingMaterialCandidate(line,r,vendor))});
   const initial=state().version;

@@ -27,7 +27,7 @@ const calls = [
   { tool: "application.capabilities", args: { query: "attachments.inspect" } },
   { tool: "application.operations", args: { operation } },
   { tool: "attachments.inspect", args: { attachmentId } },
-  { tool: "application.prepare_change", args: { operation, arguments: { mode: "extract", attachmentId, evidence, target:'existing', staffQuote:goal } } },
+  { tool: "application.prepare_change", args: { operation, arguments: { mode: "prepare", attachmentId, evidence, target:'existing' } } },
 ];
 const finish = "The invoice is ready for review. No change has been applied.";
 

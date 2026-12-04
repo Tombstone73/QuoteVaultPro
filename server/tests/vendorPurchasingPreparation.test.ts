@@ -1,5 +1,5 @@
 import { classifyVendorDocument, correctPurchasingReview, pendingPurchasingAnswer, purchasingAttestationReason, resolvePurchasingReview, verifyPurchasingEvidence, vendorPurchasingRequestSchema, type Catalog, type Evidence } from "../services/assistant/vendorPurchasingPreparation";
-import { createVendorPurchasingBinding, loadVendorPurchasingProposal, type PurchasingState, type Scope } from "../services/assistant/vendorPurchasingBinding";
+import { createVendorPurchasingBinding, loadVendorPurchasingProposal, runPurchasingReview, type PurchasingState, type Scope } from "../services/assistant/vendorPurchasingBinding";
 import type { AssistantOperatorTrustedContext } from "../services/assistant/operatorRuntime";
 import { jest } from "@jest/globals";
 import { createHash } from 'node:crypto';
@@ -22,7 +22,7 @@ function session(originalText=text, nativeCatalog=catalog) {
       expect(version).toBe(row?.state.version ?? 0);row={id:"task",state};return row.id;
     })};
   const call=(args:Record<string,unknown>,ids:readonly string[]=[attachmentId],permissions=["assistant.internal_staff","assistant.purchasing.attach_vendor_document","assistant.purchasing.create_draft_from_vendor_document"],goal="0.00",subject?:string)=>createVendorPurchasingBinding({attachmentIds:ids},deps)
-    .execute({arguments:{...((args.mode==='extract' || args.mode==='correct') && {staffQuote:goal}),...args},context:{scope,conversationId:scope.conversationId,permissions,goal,...(subject && {task:{missingInformation:[subject]}})} as unknown as AssistantOperatorTrustedContext});
+    .execute({arguments:args,context:{scope,conversationId:scope.conversationId,permissions,goal,...(subject && {task:{missingInformation:[subject]}})} as unknown as AssistantOperatorTrustedContext});
   return {deps,call,state:()=>row!.state};
 }
 describe("vendor purchasing preparation",()=>{
@@ -46,7 +46,7 @@ describe("vendor purchasing preparation",()=>{
     let tenant:string|null='USD';
     const currency=jest.fn(async (_org:string)=>tenant);
     const h=session(text.replace('USD',printed ?? '').replace('freight','tax 0.00 freight'),{...catalog,currency});
-    await h.call({mode:'extract',target:'draft',attachmentId,evidence:{...source,currency:transcribed,tax:'0.00'}},undefined,undefined,'Prepare a draft');
+    await h.call({mode:'prepare',target:'draft',attachmentId,evidence:{...source,currency:transcribed,tax:'0.00'}},undefined,undefined,'Prepare a draft');
     expect(currency).toHaveBeenCalledWith(scope.organizationId);
     expect(h.state()).toMatchObject({source:{currency:transcribed},effective:{currency:transcribed},review:{target:{kind:'draft'}},currency:{printed,basis:'USD (organization default)'}});
     await expect(loadVendorPurchasingProposal(scope,'task',h.state().fingerprint,h.deps)).resolves.toMatchObject({target:{kind:'draft'}});
@@ -59,7 +59,7 @@ describe("vendor purchasing preparation",()=>{
   });
   it('requires a fresh original check before using a legacy draft with model-derived printed currency',async()=>{
     const h=session(text.replace('USD','$').replace('freight','tax 0.00 freight'));
-    await h.call({mode:'extract',target:'draft',attachmentId,evidence:{...source,tax:'0.00'}},undefined,undefined,'Prepare a draft');
+    await h.call({mode:'prepare',target:'draft',attachmentId,evidence:{...source,tax:'0.00'}},undefined,undefined,'Prepare a draft');
     const {fingerprint:_,sourceChecks,...rest}=h.state();
     const {currencyFromOriginal:_marker,...checks}=sourceChecks!;
     const legacy={...rest,sourceChecks:{...checks,printedCurrency:'USD'}};
@@ -74,7 +74,7 @@ describe("vendor purchasing preparation",()=>{
   });
   it('attributes USD to staff only after a supported currency correction, even when the model already asserted USD',async()=>{
     const h=session(text.replace('USD','$').replace('freight','tax 0.00 freight'));
-    await h.call({mode:'extract',target:'draft',attachmentId,evidence:{...source,tax:'0.00'}},undefined,undefined,'Prepare a draft');
+    await h.call({mode:'prepare',target:'draft',attachmentId,evidence:{...source,tax:'0.00'}},undefined,undefined,'Prepare a draft');
     const old=h.state();
     await h.call({mode:'correct',expectedVersion:old.version,changes:{header:{currency:'USD'}}},[],undefined,'USD');
     expect(h.state().currency).toMatchObject({printed:'$',basis:'USD (staff confirmation)'});
@@ -83,7 +83,8 @@ describe("vendor purchasing preparation",()=>{
   });
   it.each([['CAD','USD','CAD'],[null,'USD','CAD'],['USD','USD','CAD'],['CAD','USD','$'],['USD','EUR','USD']] as const)('blocks paper %s in tenant %s with original text %s, even after USD correction',async (printed,tenant,marker)=>{
     const h=session(text.replace('USD',marker).replace('freight','tax 0.00 freight'),{...catalog,currency:async()=>tenant});
-    await h.call({mode:'extract',attachmentId,evidence:{...source,currency:printed,tax:'0.00'}});
+    await h.call({mode:'prepare',target:'draft',attachmentId,evidence:{...source,currency:printed,tax:'0.00'}},undefined,undefined,'Prepare a draft');
+    expect(h.state().selections.target).toBe('draft');
     expect(h.state().review).toBeNull();expect(h.state().blockers.join(' ')).toMatch(/no amounts were converted/i);
     await h.call({mode:'correct',expectedVersion:h.state().version,changes:{header:{currency:'USD'}}},[],undefined,'USD');
     expect(h.state().review).toBeNull();expect(h.state().source.currency).toBe(printed);
@@ -92,17 +93,19 @@ describe("vendor purchasing preparation",()=>{
   it("recognizes the staff purchase preamble without treating it as separate-draft confirmation",async()=>{
     const request="I just purchased this stuff. I need a PO written for it to track it.";
     const h=session(text.replace("freight", "tax 0.00 freight"),{...catalog,similarOrders:async()=>[{poNumber:"PO-7"}]});
-    await h.call({mode:"extract",attachmentId,evidence:{...source,tax:"0.00"},target:"draft"},undefined,undefined,request);
+    await h.call({mode:"prepare",attachmentId,evidence:{...source,tax:"0.00"},target:"draft"},undefined,undefined,request);
     expect(h.state()).toMatchObject({selections:{target:"draft"},candidateNumbers:["PO-7"],review:null});
   });
   it.each(["Create a new draft purchase order", "Enter this receipt as a purchase order", "Create a PO from this invoice", "I need a PO for these materials", "Add this purchase to purchasing as a PO", "Record this vendor purchase as a draft PO", "I need the following receipt entered into the system as a purchase order.", "I need a new purchase order created to track this material purchase."])("grounds the proposed draft in the requested destination: %s",async goal=>{
-    const h=session();await h.call({mode:"extract",attachmentId,evidence:source,target:"draft"},undefined,undefined,goal);
+    const h=session();await h.call({mode:"prepare",attachmentId,evidence:source,target:"draft"},undefined,undefined,goal);
     expect(h.state().selections.target).toBe("draft");expect(h.state().blockers).toEqual([expect.stringMatching(/confirm tax/i)]);
   });
   it('cannot stage a draft from extraction alone or return an existing action card from inspection',async()=>{
     const h=session(text.replace('freight','tax 0.00 freight'));
     const extract={mode:'extract',attachmentId,evidence:{...source,tax:'0.00'}};
-    await h.call(extract,undefined,undefined,'What was the vendor subtotal?');
+    const first=await h.call({...extract,target:'draft',staffQuote:'What was the vendor subtotal?'},undefined,undefined,'What was the vendor subtotal?');
+    expect(first.result?.data).toMatchObject({requiresGo:false});
+    expect(h.state().selections.target).toBeUndefined();
     expect(h.state()).toMatchObject({review:null,selections:{targetPending:true}});
     await expect(loadVendorPurchasingProposal(scope,'task',h.state().fingerprint,h.deps)).rejects.toThrow();
     await h.call({mode:'correct',expectedVersion:h.state().version,changes:{target:'draft'}},[],undefined,'Prepare a draft for review.');
@@ -115,11 +118,11 @@ describe("vendor purchasing preparation",()=>{
   });
   it('distinguishes a model-proposed destination from a staff selection and GO',async()=>{
     const h=session(text.replace('freight','tax 0.00 freight'));
-    const req={mode:'extract',attachmentId,evidence:{...source,tax:'0.00'},target:'draft'};
+    const req={mode:'prepare',attachmentId,evidence:{...source,tax:'0.00'},target:'draft'};
     expect((await h.call(req,undefined,undefined,'existing')).status).toBe('rejected');
-    const response=await h.call(req,undefined,undefined,'Inspect the invoice');
+    const response=await h.call(req,undefined,undefined,'Prepare the invoice for purchasing');
     expect(response.presentation?.cards[0]).toMatchObject({summary: expect.stringMatching(/proposed destination awaiting GO/i)});
-    expect(h.state().selectionHistory).toMatchObject([{basis:'model',quote:'Inspect the invoice'}]);
+    expect(h.state().selectionHistory).toMatchObject([{basis:'model',quote:'Prepare the invoice for purchasing'}]);
     const correct={mode:'correct',expectedVersion:h.state().version,changes:{target:'draft'}};
     expect((await h.call(correct,[],undefined,'existing')).status).toBe('rejected');
     await h.call(correct,[],undefined,'draft');
@@ -128,7 +131,7 @@ describe("vendor purchasing preparation",()=>{
   });
   it('does not infer missing freight or replace commercial facts, even with a consistent new total',async()=>{
     const h=session(text.replace('freight 0.00','tax 0.00'));
-    const pending=await h.call({mode:'extract',attachmentId,target:'draft',evidence:{...source,freight:null,tax:'0.00'}},undefined,undefined,'draft');
+    const pending=await h.call({mode:'prepare',attachmentId,target:'draft',evidence:{...source,freight:null,tax:'0.00'}},undefined,undefined,'draft');
     expect(pending.pendingQuestion?.question).toContain('native purchasing');
     const before=h.state();
     for (const changes of [{header:{freight:'0'}},{header:{total:'7.47',freight:'5.00'}},{header:{total:null}},{lines:[{index:0,changes:{quantity:'1',unitCost:'2.4690'}}]}]) {
@@ -136,22 +139,54 @@ describe("vendor purchasing preparation",()=>{
       expect(h.state()).toBe(before);
     }
   });
-  it('does not accept a missing or fabricated current-turn citation',async()=>{
+  it('records the current request, never a model-supplied quote, for a proposed destination',async()=>{
     for(const staffQuote of [undefined,'invented']) {
-      const h=session(); await h.call({mode:'extract',attachmentId,evidence:source,target:'draft',staffQuote},undefined,undefined,'My requested destination');
-      expect(h.state()).toMatchObject({selections:{targetPending:true},review:null});
+      const h=session(); await h.call({mode:'prepare',attachmentId,evidence:source,target:'draft',staffQuote},undefined,undefined,'My requested destination');
+      expect(h.state()).toMatchObject({selections:{target:'draft'},review:null,originalObjective:'My requested destination',selectionHistory:[{basis:'model',quote:'My requested destination'}]});
     }
   });
+  it('publishes separate evidence and preparation contracts; replay ignores only retired valid metadata',()=>{
+    const binding=createVendorPurchasingBinding({attachmentIds:[attachmentId]},session().deps);
+    const contract=JSON.stringify(binding.inputSchema);
+    expect(contract).not.toMatch(/"staffQuote"|"offset"/);
+    const extract={mode:'extract',attachmentId,evidence:source};
+    expect(vendorPurchasingRequestSchema.safeParse({...extract,target:'draft'}).success).toBe(false);
+    expect(vendorPurchasingRequestSchema.safeParse({...extract,mode:'prepare'}).success).toBe(false);
+    expect(binding.canonicalReplayArguments!({...extract,target:'draft',staffQuote:'untrusted'})).toEqual(extract);
+    const revision={mode:'revise_evidence',additions:[{description:'Subtotal',amount:'3.00',quote:'Subtotal $3.00'}]};
+    expect(binding.canonicalReplayArguments!({...revision,additions:[{...revision.additions[0],offset:9}]})).toEqual(revision);
+    expect(binding.canonicalReplayArguments!({...revision,additions:[{...revision.additions[0],offset:-1}]})).not.toEqual(revision);
+  });
+  it('retains the attachment objective through inspection, late destination proposal and replay',async()=>{
+    const h=session(), extract={mode:'extract',attachmentId,evidence:source};
+    const originalObjective='I need a tracking order for this shipment.';
+    const options={attachmentIds:[attachmentId],attachedInstruction:{attachmentId,message:originalObjective}};
+    await runPurchasingReview(options,h.deps,extract,{scope,conversationId:scope.conversationId,permissions:['assistant.internal_staff','assistant.purchasing.attach_vendor_document','assistant.purchasing.create_draft_from_vendor_document'],goal:'Pick up where we left off.'});
+    const pending=h.state();
+    expect((await h.call({mode:'inspect'},[],undefined,'Check progress')).result?.data).toMatchObject({originalObjective,target:null,requiresGo:false});
+    expect(h.state()).toBe(pending);
+    const proposal={...extract,mode:'prepare',target:'draft'};
+    await h.call(proposal,undefined,undefined,'Continue');
+    const prepared=h.state();
+    expect(prepared).toMatchObject({originalObjective,selectionHistory:[{basis:'model',quote:originalObjective,changes:{target:'draft'}}]});
+    await h.call(proposal,undefined,undefined,'Try again');
+    expect((await h.call({...proposal,target:'existing'},undefined,undefined,'Try again')).status).toBe('rejected');
+    expect(h.state()).toBe(prepared);
+    const replacement='00000000-0000-4000-8000-000000000123';
+    expect((await h.call({mode:'inspect'},[replacement])).status).toBe('rejected');
+    await h.call({...proposal,attachmentId:replacement,target:'existing'},[replacement],undefined,'Different source and task');
+    expect(h.state()).toMatchObject({originalObjective:'Different source and task',original:{attachmentId:replacement},selectionHistory:[{quote:'Different source and task'}]});
+  });
   it("resumes an interrupted choice without re-extracting or losing earlier corrections",async()=>{
-    const h=session(text.replace('freight','tax 0.00 freight'));await h.call({mode:"extract",attachmentId,evidence:{...source,tax:'0.00'},target:"existing",staffQuote:undefined},undefined,undefined,"Review my receipt");
+    const h=session(text.replace('freight','tax 0.00 freight'));await h.call({mode:"prepare",attachmentId,evidence:{...source,tax:'0.00'},target:"existing",staffQuote:undefined},undefined,undefined,"Review my receipt");
     const goal='Use December first instead of November thirtieth for the document date.';
     await h.call({mode:"correct",expectedVersion:1,changes:{header:{documentDate:'2026-12-01'}}},[],undefined,goal);
     const readsAfterCorrection=h.deps.readOriginal.mock.calls.length;
     await h.call({mode:"resume_review"},[],undefined,"What is the quantity?");
     expect(h.state().review).toBeNull();
     const choice={mode:"correct",expectedVersion:h.state().version,changes:{target:"draft"}};
-    expect((await h.call({...choice,staffQuote:"other turn"},[],undefined,"Yes")).status).toBe("rejected");
-    await h.call(choice,[],undefined,"It's a new PO.");
+    await h.call({...choice,staffQuote:'other turn'},[],undefined,"It's a new PO.");
+    expect(h.state().selectionHistory?.at(-1)?.quote).toBe("It's a new PO.");
     expect(h.state()).toMatchObject({source:{documentDate:'2026-11-30'},effective:{documentDate:'2026-12-01'},selections:{target:"draft"},review:{separateDraftConfirmed:false}});
     expect(h.state().review?.parameters).toContainEqual({label:'Model proposal awaiting GO',value:expect.stringContaining(goal)});
     expect(h.state().review?.parameters).toContainEqual({label:'Correction: documentDate',value:'Source: 2026-11-30; reviewed: 2026-12-01'});
@@ -159,11 +194,11 @@ describe("vendor purchasing preparation",()=>{
   });
   it("does not use a related vendor order reference as an existing native PO even on an identifier collision",async()=>{
     const orders=jest.fn(catalog.orders), h=session(`${text}\nRelated vendor order number: 5544`,{...catalog,orders});
-    await h.call({mode:"extract",attachmentId,evidence:{...source,poNumber:"5544"},target:"existing"},undefined,undefined,"Attach this to an existing PO");
+    await h.call({mode:"prepare",attachmentId,evidence:{...source,poNumber:"5544"},target:"existing"},undefined,undefined,"Attach this to an existing PO");
     expect(h.state().source.poNumber).toBe("5544");expect(orders).not.toHaveBeenCalled();expect(h.state().review).toBeNull();
   });
   it("reconfirms the same draft without changing the review and refuses a replaced original",async()=>{
-    const h=session();await h.call({mode:"extract",attachmentId,evidence:source,target:"draft"},undefined,undefined,"Enter this receipt as a purchase order");
+    const h=session();await h.call({mode:"prepare",attachmentId,evidence:source,target:"draft"},undefined,undefined,"Enter this receipt as a purchase order");
     const previous=h.state();const response=await h.call({mode:"correct",expectedVersion:previous.version,changes:{target:"draft"}},[],undefined,"It's a new PO.");
     expect(response.status).toBe("succeeded");expect(h.state().source).toEqual(previous.source);expect(h.state().blockers).toEqual([expect.stringMatching(/tax/i)]);
     h.deps.readIdentity.mockResolvedValueOnce({original:{...previous.original,sha256:"0".repeat(64)}});
@@ -171,7 +206,7 @@ describe("vendor purchasing preparation",()=>{
   });
   it("requires a separate choice for the displayed duplicate candidates and rechecks them at GO",async()=>{
     const candidates=[{poNumber:"PO-7"}], h=session(text.replace("freight", "tax 0.00 freight"),{...catalog,similarOrders:async()=>candidates});
-    await h.call({mode:"extract",attachmentId,evidence:{...source,tax:"0.00"},target:"draft"},undefined,undefined,"Create a new draft purchase order");
+    await h.call({mode:"prepare",attachmentId,evidence:{...source,tax:"0.00"},target:"draft"},undefined,undefined,"Create a new draft purchase order");
     expect(h.state().review).toBeNull();expect(h.state().candidateNumbers).toEqual(["PO-7"]);
     const choice=()=>({mode:"correct",expectedVersion:h.state().version,changes:{target:"draft"}});
     await h.call(choice(),[],undefined,"Create a new draft purchase order");expect(h.state().review).toBeNull();
@@ -212,7 +247,7 @@ describe("vendor purchasing preparation",()=>{
   });
   it("refuses model-only corrections, inspect after replacement, and unverified image transcriptions",async()=>{
     const h=session();h.deps.readOriginal.mockImplementation(async (_s,id)=>({original:{attachmentId:id,fileRecordId:"original-record",fileName:"cart.png",mimeType:"image/png",sha256:"2".repeat(64)},text:"",complete:false}));
-    await h.call({mode:"extract",target:'draft',attachmentId,evidence:{...source,tax:"0.00"}},undefined,undefined,'Prepare a draft');expect(h.state().review).toBeNull();
+    await h.call({mode:"prepare",target:'draft',attachmentId,evidence:{...source,tax:"0.00"}},undefined,undefined,'Prepare a draft');expect(h.state().review).toBeNull();
     expect((await h.call({mode:"correct",expectedVersion:1,changes:{header:{unitCost:"100"}}})).status).toBe("rejected");
     expect((await h.call({mode:"correct",expectedVersion:1,changes:{header:{tax:"100"}}})).status).toBe("rejected");
     expect((await h.call({mode:"resume_review"},["another-original"])).status).toBe("rejected");
@@ -222,7 +257,7 @@ describe("vendor purchasing preparation",()=>{
     await h.call({mode:"correct",expectedVersion:2,changes:{header:{documentDate:"2026-12-01"}}},[],undefined,"2026-12-01");expect(h.state().review).toBeNull();
   });
   it("retains a non-executable estimate, issues a versioned review after correction, and invalidates a superseded GO",async()=>{
-    const h=session(); const initial=await h.call({mode:"extract",target:'draft',attachmentId,evidence:source},undefined,undefined,'Prepare a draft');
+    const h=session(); const initial=await h.call({mode:"prepare",target:'draft',attachmentId,evidence:source},undefined,undefined,'Prepare a draft');
     expect(initial.presentation?.cards[0]?.kind).toBe("missing_information"); expect(h.state().source.tax).toBeNull();
     expect(h.state().blockers).toEqual(["Confirm tax, including explicit zero when none. Missing is not zero."]);
     expect(h.deps.readOriginal).toHaveBeenCalledWith(expect.objectContaining(scope),attachmentId);
@@ -272,7 +307,7 @@ Total 229.00`;
     const shipping={description:"Shipping",amount:"$10.00"};
     const evidence={...confirmation,vendorName:"Acme",otherSourceValues:[merchandise,beforeTax,shipping],otherCharges:[fee,{description:"Freight",amount:"10.00"}]};
     const h=session(original.replace("GRIMCO","Acme")+"\nShipping $10.00");
-    await h.call({mode:"extract",attachmentId,evidence,target:"draft"},undefined,undefined,"Create a draft PO");
+    await h.call({mode:"prepare",attachmentId,evidence,target:"draft"},undefined,undefined,"Create a draft PO");
     expect(h.state().source).toEqual(evidence);
     expect((await loadVendorPurchasingProposal(scope,"task",h.state().fingerprint,h.deps)).target).toMatchObject({kind:"draft",data:{shippingTotal:"10.00",otherCharges:[{...fee,allocatable:true}]}});
   });
@@ -301,7 +336,7 @@ Total 229.00`;
     jest.useFakeTimers().setSystemTime(new Date("2026-12-02T23:59:59Z"));
     try {
       const h=session(original.replace("2026-11-30 ",""),grimco);
-      await h.call({mode:"extract",attachmentId,evidence:{...confirmation,documentDate:null},target:"draft"},undefined,undefined,"Create a draft PO");
+      await h.call({mode:"prepare",attachmentId,evidence:{...confirmation,documentDate:null},target:"draft"},undefined,undefined,"Create a draft PO");
       const reviewed=h.state();
       expect(reviewed).toMatchObject({source:{documentDate:null},effective:{documentDate:null},selections:{defaultIssueDate:"2026-12-02"},review:{documentDate:null}});
       jest.setSystemTime(new Date("2026-12-03T00:00:01Z"));
@@ -313,7 +348,7 @@ Total 229.00`;
 
   it("keeps both printed totals as evidence and prepares only the reconciled native draft proposal",async()=>{
     const h=session(original,grimco);
-    const result=await h.call({mode:"extract",attachmentId,evidence:confirmation,target:"draft"},[attachmentId],undefined,"Prepare a separate new draft purchase order.");
+    const result=await h.call({mode:"prepare",attachmentId,evidence:confirmation,target:"draft"},[attachmentId],undefined,"Prepare a separate new draft purchase order.");
     expect(h.state().blockers).toEqual([]);
     expect(result.presentation?.cards).toEqual([expect.objectContaining({kind:"action_proposal",plan:expect.objectContaining({action:"purchasing.create_draft_from_vendor_document",proposalId:"task",proposalFingerprint:h.state().fingerprint})})]);
     expect(h.state().source).toEqual(confirmation);
@@ -330,7 +365,7 @@ Total 229.00`;
   });
   it("does not use the tax word in Total Before Tax as evidence of an actual tax charge",async()=>{
     const h=session(original.replace("\nSales Tax 17.00\nTotal 229.00",""),grimco);
-    const result=await h.call({mode:"extract",attachmentId,evidence:{...confirmation,tax:"212.00",total:null},target:"draft"},[attachmentId],undefined,"Prepare a separate new draft purchase order.");
+    const result=await h.call({mode:"prepare",attachmentId,evidence:{...confirmation,tax:"212.00",total:null},target:"draft"},[attachmentId],undefined,"Prepare a separate new draft purchase order.");
     expect(result.presentation?.cards[0]?.kind).toBe("missing_information");
     expect(h.state().review).toBeNull();
   });
@@ -396,7 +431,7 @@ Total 229.00`;
   });
   it('loads a reconciled tracking draft for GO without an explicit tax amount',async()=>{
     const h=session(missingTaxOriginal,grimco);
-    await h.call({mode:'extract',attachmentId,evidence:missingTaxEvidence,target:'draft'},[attachmentId],undefined,'Prepare a draft PO to track this purchase.');
+    await h.call({mode:'prepare',attachmentId,evidence:missingTaxEvidence,target:'draft'},[attachmentId],undefined,'Prepare a draft PO to track this purchase.');
     const state=h.state();
     expect(state).toMatchObject({source:{tax:null},effective:{tax:null},blockers:[]});
     await expect(loadVendorPurchasingProposal(scope,'task',state.fingerprint,h.deps)).resolves.toMatchObject({target:{data:{expectedTaxProvisional:true}}});
@@ -404,12 +439,12 @@ Total 229.00`;
   });
   it.each(['Sales Tax 0.00','VAT 12','Card charged 212.00','Total 219.50','Environmental fee 3','Packaging 7','Credit 2.00'])('blocks omitted printed amounts independently of provisional tax: %s',async(extra)=>{
     const h=session(missingTaxOriginal+'\n'+extra,grimco);
-    await h.call({mode:'extract',attachmentId,evidence:missingTaxEvidence,target:'draft'},[attachmentId],undefined,'Prepare a draft PO to track this purchase.');
+    await h.call({mode:'prepare',attachmentId,evidence:missingTaxEvidence,target:'draft'},[attachmentId],undefined,'Prepare a draft PO to track this purchase.');
     expect(h.state().review).toBeNull();expect(h.state().blockers.join(' ')).toMatch(/discrepancy/i);
   });
   it("does not turn a staff pre-tax subtotal into a tax correction",async()=>{
     const h=session(original,grimco);
-    await h.call({mode:"extract",attachmentId,evidence:{...confirmation,tax:null},target:"draft"},[attachmentId],undefined,"Prepare a separate new draft purchase order.");
+    await h.call({mode:"prepare",attachmentId,evidence:{...confirmation,tax:null},target:"draft"},[attachmentId],undefined,"Prepare a separate new draft purchase order.");
     const result=await h.call({mode:"correct",expectedVersion:h.state().version,changes:{header:{tax:"212.00"}}},[attachmentId],undefined,"Total before tax 212.00");
     expect(result.status).toBe("rejected");expect(h.state().effective.tax).toBeNull();expect(h.state().review).toBeNull();
   });
@@ -466,7 +501,7 @@ Total 229.00`;
     const h=session(original,{...grimco,materials:async()=>[]});
     const permissions=["assistant.internal_staff","assistant.purchasing.attach_vendor_document","assistant.purchasing.create_draft_from_vendor_document"];
     if(canCreate) permissions.push("assistant.materials.create");
-    const result=await h.call({mode:"extract",attachmentId,evidence:confirmation,target:"draft"},[attachmentId],permissions,"Prepare a separate new draft purchase order.");
+    const result=await h.call({mode:"prepare",attachmentId,evidence:confirmation,target:"draft"},[attachmentId],permissions,"Prepare a separate new draft purchase order.");
     expect(result.presentation?.cards).toEqual([expect.objectContaining({kind:"missing_information"})]);
     expect(h.state().review).toBeNull();
     expect(h.state().blockers.join(" ")).toMatch(/line 1.*material/i);
