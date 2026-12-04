@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { Client } from "@neondatabase/serverless";
+import { isPooledNeonDatabaseUrl } from "../lib/migrationRuntimeConfig";
 import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { db } from "../db";
 import {
@@ -37,6 +39,7 @@ function toConversation(row: typeof aiConversations.$inferSelect): AssistantConv
     userId: row.userId,
     title: row.title,
     status: row.status,
+    ...(row.operatorMode != null ? { operatorMode: row.operatorMode } : {}),
     lastMessagePreview: row.lastMessagePreview,
     lastActivityAt: row.lastActivityAt,
     createdAt: row.createdAt,
@@ -53,6 +56,7 @@ function toMessage(row: typeof aiMessages.$inferSelect, attachments: AssistantMe
     content: row.content,
     attachments,
     structuredCards: row.structuredCards,
+    cleanEvidence: row.operatorEvidence ?? undefined,
     provider: row.provider,
     model: row.model,
     correlationId: row.correlationId,
@@ -68,7 +72,38 @@ function conversationPredicate(scope: AssistantScope, conversationId: string) {
   );
 }
 
+// Dedicated sessions never borrow from the application pool. Cap even the
+// connecting sessions; a burst must not queue behind long provider calls.
+let activeReservationSessions = 0;
 export class DrizzleAssistantRepository implements AssistantRepository {
+  async withTurnReservation<T>(input: AssistantScope & { conversationId: string }, run: (signal: AbortSignal) => Promise<T>): Promise<T | null> {
+    if (activeReservationSessions >= 4) return null;
+    const direct = process.env.DIRECT_DATABASE_URL;
+    const connectionString = direct || process.env.DATABASE_URL;
+    // For arbitrary proxies the hostname does not establish session affinity.
+    // Accept a non-Neon endpoint only when explicitly configured as direct.
+    if (!connectionString || isPooledNeonDatabaseUrl(connectionString) || (!direct && !new URL(connectionString).hostname.endsWith(".neon.tech"))) {
+      throw new Error("A direct database session is required for turn reservations.");
+    }
+    const client = new Client({ connectionString, connectionTimeoutMillis: 5000 });
+    const lost = new AbortController();
+    client.on("error", () => lost.abort());
+    client.on("end", () => lost.abort());
+    activeReservationSessions++;
+    try {
+      await client.connect();
+      // Two-int key space is distinct from the bigint transaction sequence lock.
+      const lock = await client.query("select pg_try_advisory_lock(1364476754, hashtext($1)) as acquired", [input.conversationId]);
+      if (lock.rows[0]?.acquired !== true) return null;
+      const result = await run(lost.signal);
+      lost.signal.throwIfAborted();
+      return result;
+    } finally {
+      // Closing (never pooling) the session releases its lock, even on failure.
+      try { await client.end(); } finally { activeReservationSessions--; }
+    }
+  }
+
   async getTurnByClientRequestId(input: AssistantScope & { conversationId: string; clientRequestId: string }): Promise<AssistantTurnResult | null> {
     const [row] = await db.select({ turn: aiTurns }).from(aiTurns)
       .innerJoin(aiConversations, eq(aiTurns.conversationId, aiConversations.id))
@@ -110,13 +145,14 @@ export class DrizzleAssistantRepository implements AssistantRepository {
     return rows.map(toConversation);
   }
 
-  async createConversation(input: AssistantScope & { title?: string | null }): Promise<AssistantConversationRecord> {
+  async createConversation(input: AssistantScope & { title?: string | null; operatorMode?: "model_driven_v1" | null }): Promise<AssistantConversationRecord> {
     const [row] = await db
       .insert(aiConversations)
       .values({
         orgId: input.organizationId,
         userId: input.userId,
         ...(input.title ? { title: input.title } : {}),
+        ...(input.operatorMode ? { operatorMode: input.operatorMode } : {}),
       })
       .returning();
     if (!row) throw new Error("Failed to create assistant conversation.");
@@ -218,6 +254,7 @@ export class DrizzleAssistantRepository implements AssistantRepository {
     correlationId: string;
     status?: "responded" | "failed";
     structuredCards?: AssistantStructuredCard[];
+    cleanEvidence?: AssistantMessageRecord["cleanEvidence"];
     initialTitle?: string;
     provider?: string | null;
     model?: string | null;
@@ -260,7 +297,7 @@ export class DrizzleAssistantRepository implements AssistantRepository {
         )).limit(1);
         if (existing) return { existingTurnId: existing.id };
       }
-      if (input.attachmentIds?.length) {
+      if (input.mode !== "model_driven_v1" && input.attachmentIds?.length) {
         const {publishPurchasingSource} = await import('../services/assistant/vendorPurchasingStore');
         await publishPurchasingSource(tx, input, input.attachmentIds);
       }
@@ -350,6 +387,7 @@ export class DrizzleAssistantRepository implements AssistantRepository {
           sequence: nextSequence + 1,
           content: input.response,
           structuredCards: input.structuredCards ?? [],
+          operatorEvidence: input.cleanEvidence,
           provider: input.provider ?? null,
           model: input.model ?? null,
           correlationId: input.correlationId,
@@ -389,7 +427,7 @@ export class DrizzleAssistantRepository implements AssistantRepository {
           ...(nextSequence === 1 && conversation.title === "New conversation" && input.initialTitle
             ? { title: input.initialTitle }
             : {}),
-          lastMessagePreview: input.response.slice(0, 240),
+          lastMessagePreview: conversation.operatorMode ? null : input.response.slice(0, 240),
           lastActivityAt: now,
           updatedAt: now,
         })

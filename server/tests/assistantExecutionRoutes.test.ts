@@ -189,6 +189,18 @@ describe("assistant execution-plan routes", () => {
     expect(fake.confirmAndExecute).not.toHaveBeenCalled();
   });
 
+  test("a model-driven turn cannot create a plan by reinterpreting old staff text", async () => {
+    const fake = service({ createPlan: jest.fn(async () => plan) });
+    const conversationRepository = { getConversation: async () => ({ operatorMode: "model_driven_v1", messages: [
+      { turnId: "turn", role: "user", content: "Add an internal note to this quote: call before delivery" },
+      { turnId: "turn", role: "assistant", content: "No proposal.", structuredCards: [] },
+    ] }) };
+    const response = await request(app(fake, { conversationRepository })).post("/api/assistant/conversations/conversation_1/plans").send({ turnId: "turn", context });
+    expect(response.status).toBe(409);
+    expect(response.body.error).toMatchObject({ code: "plan_transition_invalid", message: "This turn has no supported stored proposal." });
+    expect(fake.createPlan).not.toHaveBeenCalled();
+  });
+
   test("rehydrates an existing-Product lifecycle proposal into one reusable protected plan", async () => {
     const lifecyclePlan = { ...plan, commandName: "products.update_existing_product", normalizedAction: "products.update_existing_product", status: "preview_ready", version: 1 };
     const confirmedPlan = { ...lifecyclePlan, status: "awaiting_confirmation", version: 2 };

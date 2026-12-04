@@ -96,6 +96,8 @@ function sourceObservations(context: AssistantOperatorTrustedContext, source: "c
 
 /** A non-Turing-complete analysis workspace. The model supplies declarative
  * transformations; no model code is evaluated and it receives no ambient I/O. */
+export { inputSchema as operatorAnalysisInputSchema };
+
 export function runOperatorAnalysis(rawInput: unknown, context: AssistantOperatorTrustedContext) {
   const input = inputSchema.parse(rawInput);
   const observations = sourceObservations(context, input.dataset.source);

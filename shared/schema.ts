@@ -8859,6 +8859,7 @@ export const aiConversations = pgTable("ai_conversations", {
   orgId: varchar("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
   userId: varchar("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
   title: varchar("title", { length: 240 }).notNull().default("New conversation"),
+  operatorMode: text("operator_mode").$type<"model_driven_v1">(),
   status: text("status").$type<AssistantConversationStatus>().notNull().default("active"),
   lastMessagePreview: varchar("last_message_preview", { length: 240 }),
   lastActivityAt: timestamp("last_activity_at", { withTimezone: true }).defaultNow().notNull(),
@@ -8868,6 +8869,7 @@ export const aiConversations = pgTable("ai_conversations", {
 }, (table) => [
   index("ai_conversations_org_user_activity_idx").on(table.orgId, table.userId, table.lastActivityAt),
   index("ai_conversations_org_status_activity_idx").on(table.orgId, table.status, table.lastActivityAt),
+  check("ai_conversations_operator_mode_check", sql`${table.operatorMode} IS NULL OR ${table.operatorMode} = 'model_driven_v1'`),
 ]);
 
 export const aiTurns = pgTable("ai_turns", {
@@ -8904,6 +8906,7 @@ export const aiMessages = pgTable("ai_messages", {
   sequence: integer("sequence").notNull(),
   content: text("content").notNull(),
   contentFormat: varchar("content_format", { length: 32 }).notNull().default("plain_text"),
+  operatorEvidence: jsonb("operator_evidence").$type<import("./assistantOperatorEvidence").AssistantOperatorEvidence>(),
   structuredCards: jsonb("structured_cards").$type<AssistantStructuredCard[]>().notNull().default(sql.raw("'[]'::jsonb")),
   provider: varchar("provider", { length: 80 }),
   model: varchar("model", { length: 160 }),

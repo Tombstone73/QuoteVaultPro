@@ -68,12 +68,17 @@ export const assistantOperatorDecisionSchema = z.discriminatedUnion("kind", [
 ]);
 export type AssistantOperatorDecision = z.infer<typeof assistantOperatorDecisionSchema>;
 
+const [callTools, continuation, clarification, complete, failure] = assistantOperatorDecisionSchema.options;
+export const cleanOperatorDecisionSchema = z.discriminatedUnion("kind", [
+  callTools, continuation, clarification.pick({ kind: true, question: true, missingInformation: true, workingSummary: true, clarification: true }), complete, failure,
+]);
+
 /**
  * Parse only a complete, schema-valid Operator control message.  This is
  * intentionally narrow: ordinary JSON remains an ordinary user-facing
  * response, while a known control shape can stay inside the Operator loop.
  */
-export function parseAssistantOperatorDecisionText(value: string): AssistantOperatorDecision | null {
+export function parseAssistantOperatorDecisionText(value: string, schema: typeof assistantOperatorDecisionSchema | typeof cleanOperatorDecisionSchema = assistantOperatorDecisionSchema): AssistantOperatorDecision | null {
   const trimmed = value.trim();
   if (!trimmed) return null;
   try {
@@ -82,7 +87,7 @@ export function parseAssistantOperatorDecisionText(value: string): AssistantOper
     // string value. Accept exactly one additional layer, never an unbounded
     // recursive decoder, and only consume a schema-valid control message.
     const normalized = typeof first === "string" ? JSON.parse(first) : first;
-    const parsed = assistantOperatorDecisionSchema.safeParse(normalized);
+    const parsed = schema.safeParse(normalized);
     return parsed.success ? parsed.data : null;
   } catch {
     return null;
@@ -93,6 +98,8 @@ export type AssistantOperatorObservation = {
   step: number;
   toolName: string;
   diagnosticToolName?: string;
+  gatewayToolName?: string;
+  durationMs?: number;
   recoveredInputError?: boolean;
   status: "succeeded" | "not_found" | "permission_denied" | "partial" | "failed" | "rejected" | "timed_out";
   result?: AssistantToolResultEnvelope;
@@ -149,6 +156,7 @@ export interface AssistantOperatorToolExecutor {
 }
 
 export interface AssistantOperatorTrustedContext {
+  activeAttachmentIds?: readonly string[];
   /** Scoped staff text from the interrupted request, for preparing (never executing) the same operation. */
   recoveredStaffInstruction?: { operation: string; attachmentId: string; message: string };
   scope: { organizationId: string; userId: string };
@@ -201,6 +209,10 @@ export type OperatorDecisionFailure = {
 
 export interface AssistantOperatorDecisionProvider {
   decide(input: {
+    activeAttachmentIds?: readonly string[];
+    pageContext?: AssistantContextEnvelope;
+    correlationId?: string;
+    trustedObservations?: readonly AssistantOperatorTrustedObservation[];
     // Server adapter callback, intentionally outside the model's decision schema.
     onTerminalFailure?: (failure: OperatorDecisionFailure) => void;
     signal?: AbortSignal;

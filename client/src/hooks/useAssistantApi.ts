@@ -3,7 +3,7 @@ import { isPurchasingCommand } from "@shared/purchasingAssistantCommands";
 import { apiRequest, ApiRequestError } from "@/lib/queryClient";
 import { invalidateFulfillment } from "./useFulfillment";
 import { ASSISTANT_MESSAGE_MAX_CONTENT_CHARS, ASSISTANT_MESSAGE_TOO_LONG_MESSAGE } from "@shared/assistantContracts";
-import type { AssistantExecutionPlan, VendorPurchasingInteraction } from "@shared/assistantContracts";
+import type { AssistantCreateConversationRequest, AssistantExecutionPlan, VendorPurchasingInteraction } from "@shared/assistantContracts";
 import type {
   AssistantCapabilities,
   AssistantContextEnvelope,
@@ -25,6 +25,7 @@ export function assistantTurnFailureMessage(error: unknown): string {
     if (error.code === "conversation_not_found") return `This conversation is no longer available. Your message is preserved; retry to start a new conversation.${reference}`;
     if (error.code === "request_id_conflict") return `This request was already used for another message. Your draft is preserved; refresh the conversation before retrying.${reference}`;
     if (error.code === "context_invalid") return `The page context was rejected. Refresh the page and try again.${reference}`;
+    if (error.code === "operator_mode_unavailable") return `The model-driven operator is unavailable for this chat. Your draft was kept; no other operator was used.${reference}`;
     if (error.status === 401 || error.status === 403) return `Your session cannot send this turn. Sign in again or check access.${reference}`;
     if (error.status >= 500) return `The assistant request failed on the server. Retry after checking the conversation.${reference}`;
     return `The assistant rejected this request (HTTP ${error.status}).${reference}`;
@@ -78,6 +79,8 @@ export function useAssistantConversation(conversationId: string | null, enabled:
   return useQuery({
     queryKey: [...conversationsKey, conversationId],
     enabled: enabled && Boolean(conversationId),
+    staleTime: query => query.state.data?.operatorMode ? 0 : Infinity,
+    refetchOnWindowFocus: query => Boolean(query.state.data?.operatorMode),
     retry: false,
     queryFn: async (): Promise<AssistantConversationDetail> => {
       const response = await apiRequest("GET", `/api/assistant/conversations/${conversationId}`);
@@ -102,9 +105,11 @@ export function useAssistantConversationPlans(conversationId: string | null, ena
 export function useCreateAssistantConversation() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: async (): Promise<AssistantConversationDetail> => {
-      const response = await apiRequest("POST", "/api/assistant/conversations", {});
-      return unwrap<AssistantConversationDetail>(await response.json());
+    mutationFn: async (input: AssistantCreateConversationRequest | void): Promise<AssistantConversationDetail> => {
+      const response = await apiRequest("POST", "/api/assistant/conversations", input ?? {});
+      const conversation = unwrap<AssistantConversationDetail>(await response.json());
+      if (input?.operatorMode && conversation.operatorMode !== input.operatorMode) throw new Error("The server did not confirm the requested operator mode.");
+      return conversation;
     },
     onSuccess: () => queryClient.invalidateQueries({ queryKey: conversationsKey }),
   });

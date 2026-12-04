@@ -51,6 +51,7 @@ export interface AiProviderResponse {
 }
 
 export interface AiProviderOperatorRequest extends AiProviderRequest {
+  genericClarification?: boolean;
   /** Original goal for source-span validation. Omitted for final synthesis. */
   clarificationSource?: string;
   toolCatalog: ReadonlyArray<{ name: string; description: string; inputSchema?: Record<string, unknown> }>;

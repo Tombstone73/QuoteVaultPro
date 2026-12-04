@@ -12,27 +12,27 @@ import {
   type AssistantReportResolutionCancelRequest,
 } from "@shared/assistantContracts";
 import { formatAssistantDisplayValue } from "@shared/assistantDisplay";
+import type { AssistantOperatorEvidence } from "@shared/assistantOperatorEvidence";
+import { createHash } from "node:crypto";
+import { createCleanCapabilityGateway } from "./cleanCapabilityGateway";
+import { CleanAssistantOperatorRuntime } from "./cleanOperatorRuntime";
+import { isModelDrivenOperatorDevEnabled } from "./modelDrivenAdmission";
 import { assistantReportResolutionCancelRequestSchema, assistantReportResolutionSelectionRequestSchema, assistantTurnRequestSchema } from "@shared/assistantContracts";
 import { AssistantOrchestrationService, type AssistantToolExecutionAudit } from "./orchestration";
 import { ConfiguredAssistantPlanner, type AssistantPlanner } from "./providerPlanning";
 import { createStage2AssistantToolAdapters } from "./assistantToolAdapters";
 import { AssistantOperatorRuntime, parseAssistantOperatorDecisionText, type AssistantOperatorBusinessContext, type AssistantOperatorDecisionProvider, type AssistantOperatorObservation, type AssistantOperatorTrustedObservation } from "./operatorRuntime";
-import { ConfiguredAssistantOperatorDecisionProvider } from "./operatorDecisionProvider";
+import { CleanAssistantOperatorDecisionProvider, ConfiguredAssistantOperatorDecisionProvider } from "./operatorDecisionProvider";
 import { containsOrderReadEvidence, displayedOrderGroup, mayReadOrderEvidence } from "./displayedOrderGroup";
 import { mayReplayRegisteredReads } from "./historicalReadAuthority";
-import { runOperatorAnalysis } from "./operatorAnalysisWorkspace";
-import { createAssistantAttachmentAnalysisTools } from "./attachmentAnalysisTools";
 import { activeDocumentContext } from "./activeDocumentContext";
-import { createPurchaseOrderAttachmentTool } from "./purchaseOrderAttachmentTool";
 import { createVendorPurchasingBinding } from "./vendorPurchasingBinding";
 import { createAssistantOperatorToolExecutor, type AssistantOperatorSemanticTool } from "./operatorToolExecutor";
-import { createProductCloneApplicationTool } from "./productCloneApplicationTool";
 import { createApplicationOperationTools } from "./applicationOperationTools";
 import type { AssistantOperatorToolExecutor } from "./operatorRuntime";
 import { AssistantOperatorTaskPersistenceError, DrizzleAssistantOperatorTaskStore, type AssistantOperatorTaskStore, type MaterialTaskTransition } from "./operatorTaskContext";
 import { createQuoteInternalNoteCompositeSemanticTool } from "./execution/quoteInternalNoteCompositeTool";
 import { resolveExplicitCreationEntity } from "./materialEntityIntent";
-import { assistantMaterialActionService, AssistantMaterialActionError } from "./materialActionService";
 import { MATERIAL_REVIEW_KEY, handleMaterialReply, isAffirmativeMaterialReply, materialConfirmationQuestion, materialSkuQuestion, readMaterialPendingReview, startMaterialPendingReview } from "./materialPendingReview";
 import { availablePublicWebResearchTools } from "./publicWebResearch";
 import { OpenAiCompatibleBugReviewProvider } from "../ai/providers/configuredProvider";
@@ -42,8 +42,7 @@ import type { AssistantImageAttachment } from "@shared/assistantContracts";
 import { aiProviderResolver } from "../ai/aiProviderResolver";
 import { resolveAiProviderCapabilities } from "../ai/providers/providerCapabilities";
 import { productManagementSkillService, type ActiveSemanticProductDraftContext } from "./productManagementSkill";
-import { ExistingProductEditError, existingProductEditOperationsSchema, existingProductEditService, type TrustedExistingProductEditContext } from "./existingProductEditService";
-import { existingProductEditProviderInputSchema, existingProductEditValidationDetails } from "./existingProductEditContract";
+import { existingProductEditService, type TrustedExistingProductEditContext } from "./existingProductEditService";
 import { currentTurnProductResolution, existingProductIdForMutation, isProductResolutionObservation } from "./trustedProductState";
 import {
   derivePendingOperatorActionContext,
@@ -54,16 +53,11 @@ import {
   type PendingOperatorActionContext,
 } from "./operatorConversationContext";
 import { quoteDraftIntakeService } from "./quoteDraftIntakeService";
-import { createQuoteApplicationTools, createQuoteEditorApplicationTools } from "./quoteApplicationTools";
 import { describeCurrentReadiness } from "./currentOrderReadinessTool";
 import { getOperatorTransportAttempts, recordOperatorCompletion } from "./operatorTurnMetrics";
-import { createPhysicalReadinessTool } from "./physicalReadinessTool";
-import { createProductionCompletionTool } from "./productionCompletionTool";
 import { orderIntakeService } from "./orderIntakeService";
-import { createOrderPreparationTools } from "./orderPreparationTools";
 import { crmManagementService } from "./crmManagementService";
 import { productionOperationsService } from "./productionOperationsService";
-import { productionIntakeBinding } from "./productionIntakeBinding";
 import { fulfillmentOperationsService } from "./fulfillmentOperationsService";
 import { billingInvoiceOperationsService } from "./billingInvoiceOperationsService";
 import { paymentOperationsService } from "./paymentOperationsService";
@@ -111,6 +105,7 @@ export interface AssistantScope {
 }
 
 export interface AssistantConversationRecord {
+  operatorMode?: "model_driven_v1" | null;
   id: string;
   organizationId: string;
   userId: string;
@@ -123,6 +118,7 @@ export interface AssistantConversationRecord {
 }
 
 export interface AssistantMessageRecord {
+  cleanEvidence?: AssistantOperatorEvidence;
   id: string;
   conversationId: string;
   turnId: string | null;
@@ -150,9 +146,11 @@ export interface AssistantTurnResult {
   assistantMessage: AssistantMessageRecord;
 }
 
+const testTurnReservations = new Set<string>();
 export interface AssistantRepository {
+  withTurnReservation?<T>(input: AssistantScope & { conversationId: string }, run: (signal: AbortSignal) => Promise<T>): Promise<T | null>;
   listConversations(scope: AssistantScope, status?: "active" | "archived"): Promise<AssistantConversationRecord[]>;
-  createConversation(input: AssistantScope & { title?: string | null }): Promise<AssistantConversationRecord>;
+  createConversation(input: AssistantScope & { title?: string | null; operatorMode?: "model_driven_v1" | null }): Promise<AssistantConversationRecord>;
   getConversation(scope: AssistantScope & { conversationId: string }): Promise<AssistantConversationDetailRecord | null>;
   getLatestAssistantMessage(scope: AssistantScope & { conversationId: string }): Promise<AssistantMessageRecord | null>;
   getTurnByClientRequestId?(input: AssistantScope & { conversationId: string; clientRequestId: string }): Promise<AssistantTurnResult | null>;
@@ -179,6 +177,7 @@ export interface AssistantRepository {
     status?: "responded" | "failed";
     structuredCards?: AssistantStructuredCard[];
     presentation?: AssistantResponsePresentation;
+    cleanEvidence?: AssistantOperatorEvidence;
     /** A deterministic title applied only by the repository to an untouched
      * fallback conversation. User-provided titles always remain authoritative. */
     initialTitle?: string;
@@ -638,8 +637,10 @@ export class AssistantService {
     private readonly productIntentDispatcher: Pick<typeof productManagementSkillService, "respondPlannedCanonicalProductIntent" | "applyCanonicalProductOperations" | "beginCanonicalProductDraft"> & Partial<Pick<typeof productManagementSkillService, "getActiveSemanticProductDraftContext" | "previewActiveSemanticProductDraftPricing">> = productManagementSkillService,
     /** Ordinary free text always enters this provider/runtime path. Tests can
      * supply deterministic decisions without initializing a real provider. */
-    private readonly operatorDecisionProvider: (organizationId: string) => AssistantOperatorDecisionProvider =
-      (organizationId) => new ConfiguredAssistantOperatorDecisionProvider(organizationId, new OpenAiCompatibleBugReviewProvider()),
+    private readonly operatorDecisionProvider: (organizationId: string, cleanResolver?: Pick<typeof aiProviderResolver, "resolveProvider">) => AssistantOperatorDecisionProvider =
+      (organizationId, cleanResolver) => cleanResolver
+        ? new CleanAssistantOperatorDecisionProvider(organizationId, new OpenAiCompatibleBugReviewProvider(), cleanResolver)
+        : new ConfiguredAssistantOperatorDecisionProvider(organizationId, new OpenAiCompatibleBugReviewProvider()),
     private readonly operatorTasks: AssistantOperatorTaskStore = new DrizzleAssistantOperatorTaskStore(),
     /** Composite semantic tools are separately injectable so the free-text
      * integration path can be tested without a database. */
@@ -741,12 +742,13 @@ export class AssistantService {
   }
 
   async createConversation(scope: AssistantScope, data: AssistantCreateConversationRequest) {
-    return this.repo.createConversation({ ...scope, title: data.title ?? null });
+    return this.repo.createConversation({ ...scope, title: data.title ?? null, ...(data.operatorMode && { operatorMode: data.operatorMode }) });
   }
 
-  async getConversation(scope: AssistantScope, conversationId: string) {
+  async getConversation(scope: AssistantScope, conversationId: string, actor?: AssistantActor) {
     const conversation = await this.repo.getConversation({ ...scope, conversationId });
     if (!conversation) throw this.notFound();
+    if (actor && conversation.operatorMode === "model_driven_v1") this.cleanHistoryAuthority(conversation, actor);
     return conversation;
   }
 
@@ -876,32 +878,132 @@ export class AssistantService {
     // Routes validate this too; retain a service boundary so future callers
     // cannot persist arbitrary context, form data, or identity fields.
     const request = assistantTurnRequestSchema.parse(data);
-    const capability = await this.getCapabilities(scope, actor);
-    if (!capability.conversationsEnabled) {
-      throw new AssistantServiceError(
-        "ASSISTANT_DISABLED",
-        capability.unavailableReason ?? "The assistant is unavailable.",
-        503,
-      );
-    }
-    if (request.attachmentIds.length) await getAssistantImageRows({ ...scope, conversationId }, request.attachmentIds);
-    if (request.clientRequestId && this.repo.getTurnByClientRequestId) {
+    const requireCapability = async () => {
+      const capability = await this.getCapabilities(scope, actor);
+      if (!capability.conversationsEnabled) {
+        throw new AssistantServiceError("ASSISTANT_DISABLED", capability.unavailableReason ?? "The assistant is unavailable.", 503);
+      }
+      return capability;
+    };
+    const replay = async () => {
+      if (request.attachmentIds.length) await getAssistantImageRows({ ...scope, conversationId }, request.attachmentIds);
+      if (!request.clientRequestId || !this.repo.getTurnByClientRequestId) return null;
       const existing = await this.repo.getTurnByClientRequestId({ ...scope, conversationId, clientRequestId: request.clientRequestId });
       if (existing) {
+        if (existing.conversation.operatorMode === "model_driven_v1") this.cleanHistoryAuthority(existing.conversation, actor, existing.assistantMessage);
         if (existing.userMessage.content !== request.message ||
           JSON.stringify((existing.userMessage.attachments ?? []).map(item => item.id).sort()) !== JSON.stringify([...request.attachmentIds].sort())) {
           throw new AssistantServiceError("ASSISTANT_REQUEST_ID_CONFLICT", "This request ID belongs to a different message. Refresh the conversation.", 409);
         }
         return existing;
       }
-    }
+      return null;
+    };
 
     const correlationId = options?.correlationId ?? crypto.randomUUID();
+    const conversation = await this.getConversation(scope, conversationId, actor);
+    if (conversation.operatorMode === "model_driven_v1") {
+      if (!isModelDrivenOperatorDevEnabled()) throw new AssistantServiceError("ASSISTANT_MODE_UNAVAILABLE", "This conversation requires the DEV operator.", 403);
+      const observedHead = conversation.messages.at(-1)?.id;
+      const run = async (reservationSignal: AbortSignal) => {
+        const signal = options?.signal ? AbortSignal.any([options.signal, reservationSignal]) : reservationSignal;
+        signal.throwIfAborted();
+        const capability = await requireCapability();
+        if (request.clientRequestId && !this.repo.getTurnByClientRequestId) throw new AssistantServiceError("ASSISTANT_REPLAY_UNAVAILABLE", "Cannot verify this request ID.", 503);
+        const existing = await replay();
+        if (existing) return existing;
+        const current = await this.getConversation(scope, conversationId, actor);
+        if (current.operatorMode !== conversation.operatorMode || current.messages.at(-1)?.id !== observedHead) {
+          throw new AssistantServiceError("ASSISTANT_TURN_STALE", "The conversation changed. Refresh before sending another turn.", 409);
+        }
+        signal.throwIfAborted();
+        return this.createModelDrivenTurn({ scope, conversationId, actor, request, correlationId, signal }, current, capability.toolsEnabled);
+      };
+      if (this.repo.withTurnReservation) {
+        const result = await this.repo.withTurnReservation({ ...scope, conversationId }, run);
+        if (result) return result;
+      } else if (process.env.NODE_ENV === "test") {
+        const key = JSON.stringify([scope.organizationId, scope.userId, conversationId]);
+        if (!testTurnReservations.has(key)) {
+          testTurnReservations.add(key);
+          try { return await run(new AbortController().signal); } finally { testTurnReservations.delete(key); }
+        }
+      } else throw new AssistantServiceError("ASSISTANT_RESERVATION_UNAVAILABLE", "Turn reservations are unavailable.", 503);
+      throw new AssistantServiceError("ASSISTANT_TURN_BUSY", "A turn is in progress. Retry after it finishes.", 409);
+    }
+    await requireCapability();
+    const existing = await replay();
+    if (existing) return existing;
     if (request.attachmentIds.length) {
       const {selectPurchasingSource} = await import('./vendorPurchasingStore');
       await selectPurchasingSource({...scope, conversationId}, request.attachmentIds);
     }
-    return this.createOperatorTurn({ scope, conversationId, actor, request, correlationId, signal: options?.signal });
+    return this.createOperatorTurn({ scope, conversationId, actor, request, correlationId, signal: options?.signal }, conversation);
+  }
+
+  private cleanHistoryAuthority(conversation: AssistantConversationDetailRecord, actor: AssistantActor, replay?: AssistantMessageRecord) {
+    // Prose on later turns can repeat facts from earlier, more privileged reads.
+    // A change of effective grants or role starts a new evidence lineage.
+    const authority = createHash("sha256").update(JSON.stringify([conversation.organizationId, actor.userId,
+      actor.organizationRole ?? null, Array.from(new Set(actor.permissions)).sort()])).digest("hex");
+    if (!hasPermission(actor, "assistant.internal_staff") || [...conversation.messages, ...(replay ? [replay] : [])].some(message =>
+      message.role === "assistant" && (message.cleanEvidence?.version !== 1 || message.cleanEvidence.authority !== authority))) {
+      throw new AssistantServiceError("ASSISTANT_READ_HISTORY_FORBIDDEN", "Your current access does not match this conversation. Start a new conversation.", 403);
+    }
+    return authority;
+  }
+
+  private async createModelDrivenTurn(input: { scope: AssistantScope; conversationId: string; actor: AssistantActor; request: AssistantTurnRequest; correlationId: string; signal?: AbortSignal }, conversation: AssistantConversationDetailRecord, toolsEnabled: boolean) {
+    const { scope, actor, request, conversationId, correlationId, signal } = input;
+    const authority = this.cleanHistoryAuthority(conversation, actor);
+    const documents = activeDocumentContext(operatorConversationHistory(conversation.messages), request.attachmentIds);
+    const lastEvidence = conversation.messages.filter(message => message.role === "assistant").at(-1)?.cleanEvidence;
+    // The bounded prose suffix may no longer contain the upload turn.
+    const attachmentIds = request.attachmentIds.length ? request.attachmentIds : lastEvidence?.attachmentIds ?? documents.activeAttachmentIds;
+    if (!request.attachmentIds.length && attachmentIds.length) await getAssistantImageRows({ ...scope, conversationId }, attachmentIds);
+    const evidence: AssistantOperatorEvidence = { version: 1, authority, attachmentIds, observations: [] };
+    const config = toolsEnabled ? await this.operatorProviderResolver.resolveProvider({ orgId: scope.organizationId, feature: "assistant" }).catch(() => null) : null;
+    const resolved = { provider: config?.provider ?? null, model: config?.model ?? null, evidence };
+    if (!config?.enabled) return this.persistOperatorResponse(input, { response: ASSISTANT_UNAVAILABLE_REPLY, status: "failed", errorCode: "operator_unavailable", cards: [], audits: [] }, undefined, resolved);
+    const audits: AssistantToolExecutionAudit[] = [];
+    const gateway = createCleanCapabilityGateway({ vision: resolveAiProviderCapabilities(config).vision, writeAudit: audit => { audits.push(audit); } });
+    const runtime = new CleanAssistantOperatorRuntime(this.operatorDecisionProvider(scope.organizationId, { resolveProvider: async () => config }), gateway);
+    const sourceKey = (ids: readonly string[]) => JSON.stringify([...ids].sort());
+    const sourceChanged = lastEvidence && sourceKey(attachmentIds) !== sourceKey(lastEvidence.attachmentIds);
+    const trustedObservations = sourceChanged ? [] : conversation.messages.flatMap(message => message.cleanEvidence && sourceKey(message.cleanEvidence.attachmentIds) === sourceKey(attachmentIds) ? message.cleanEvidence.observations : []).slice(-MAX_TRUSTED_OPERATOR_OBSERVATIONS);
+    const run = await runtime.run({ goal: request.message, taskId: correlationId, signal,
+      conversationMessages: sourceChanged ? [] : documents.history, initialWorkingSummary: null,
+      trustedContext: { scope, conversationId, actor, permissions: actor.permissions ?? [], context: request.context,
+        correlationId, goal: request.message, activeAttachmentIds: attachmentIds,
+        task: { id: conversationId, domain: null, canonicalProductIntentProposalId: null, entityReferences: [], trustedObservations } } });
+    signal?.throwIfAborted();
+    const cards = run.observations.flatMap(observation => observation.presentation?.cards ?? []);
+    for (const observation of run.observations) {
+      const result = observation.result;
+      const review = observation.presentation?.cards.filter(card => "summary" in card)
+        .map(card => ({ title: card.title, summary: card.summary, sourceLinks: card.sourceLinks }));
+      if (review?.length) {
+        // Replay only staff-facing descriptions, never plan arguments, tokens or fingerprints.
+        evidence.observations.push({ toolName: observation.toolName, data: { review }, capturedAt: new Date().toISOString() });
+      }
+      if (!result?.provenance || observation.presentation?.cards.length || observation.status !== "succeeded" && observation.status !== "partial") continue;
+      const links = result.provenance.sourceLinks.slice(0, 10);
+      if (links.length) cards.push({ kind: "partial_result", title: observation.toolName, summary: "Sources used in this response.", sourceLinks: links });
+      if (registeredReadToolNames.has(observation.toolName) && mayPersistTrustedObservation(observation.toolName) && Buffer.byteLength(JSON.stringify(result.data) ?? "") <= MAX_TRUSTED_OPERATOR_OBSERVATION_BYTES) {
+        evidence.observations.push({ toolName: observation.toolName, data: result.data, capturedAt: result.provenance.freshness.capturedAt });
+      }
+    }
+    evidence.observations = evidence.observations.slice(-MAX_TRUSTED_OPERATOR_OBSERVATIONS);
+    const failed = run.status === "failed" || run.status === "step_limit";
+    if (failed) cards.push({ kind: "tool_warning", title: "Operator did not finish", summary: run.response.slice(0, 2000), sourceLinks: [], toolStatus: "failed" });
+    recordOperatorCompletion(!failed);
+    const saved = await this.persistOperatorResponse(input, { response: run.response, status: failed ? "failed" : "responded",
+      errorCode: failed ? run.diagnostics.terminalFailure ?? run.status : null, audits, cards }, undefined, { ...resolved, observations: run.observations });
+    console.info("[ASSISTANT_OPERATOR_RUNTIME] Model-driven turn saved.", { conversationId, turnId: saved.turnId, correlationId,
+      provider: resolved.provider, model: resolved.model, outcome: run.status, ...run.diagnostics,
+      calls: run.observations.map(o => ({ step: o.step, gateway: o.gatewayToolName, tool: o.diagnosticToolName ?? o.toolName, status: o.status, code: o.failureCode })),
+      savedCards: saved.assistantMessage.structuredCards?.length ?? 0 });
+    return saved;
   }
 
   /** Primary ordinary free-text path. Exact structured routes never call
@@ -909,15 +1011,13 @@ export class AssistantService {
    * specialist path remains below solely as an isolated compatibility path. */
   private async createOperatorTurn(input: {
     scope: AssistantScope; conversationId: string; actor: AssistantActor; request: AssistantTurnRequest; correlationId: string; signal?: AbortSignal;
-  }): Promise<AssistantTurnResult> {
+  }, conversation: AssistantConversationDetailRecord): Promise<AssistantTurnResult> {
     const { scope, conversationId, actor, request, correlationId } = input;
     input.signal?.throwIfAborted();
     const capability = await this.getCapabilities(scope, actor);
     if (!capability.toolsEnabled) {
       return this.persistOperatorResponse(input, { response: capability.unavailableReason ?? ASSISTANT_UNAVAILABLE_REPLY, status: "failed", cards: [{ kind: "provider_unavailable", title: "AI Operator unavailable", summary: capability.unavailableReason ?? ASSISTANT_UNAVAILABLE_REPLY, sourceLinks: [], toolStatus: "failed" }], errorCode: "operator_unavailable", audits: [] });
     }
-    const conversation = await this.repo.getConversation({ ...scope, conversationId });
-    if (!conversation) throw this.notFound();
     // Later free text and task summaries can echo an earlier protected read.
     // Removing only its card or structured identity group is not sufficient.
     if (!mayReadOrderEvidence(actor.permissions ?? []) && containsOrderReadEvidence(conversation)) {
@@ -1166,47 +1266,13 @@ export class AssistantService {
         } catch (error) { return { status: "rejected" as const, warning: error instanceof Error ? error.message : "The active product draft could not be priced." }; }
       },
     }] : [];
-    const existingProductEditTools: AssistantOperatorSemanticTool[] = mayEditExistingProduct ? [{
-      name: "products.apply_existing_operations",
-      description: "Prepare a protected edit to one trusted existing persisted Product. To add a choice with a requested selling rate to an existing single-select option whose choices all use per-square-foot set-base-rate pricing, use update_pbv2_option_configuration with one add_priced_choice mutation: input is the actual option label or selection key, label is the new choice, priceCents is the total selling rate in cents, and basis is per_square_foot. The canonical Product operation derives the PBV2 representation from the current tree; it rejects duplicate choices and incompatible pricing models. Do not use an additive surcharge for a requested selling rate. For unprinted substrate option rates, use configure_product_option_rates with context unprinted_substrate, owner selling prices in integer cents, and an explicit minimum (zero means none). Discover the Product's actual option selectionKey and choices, then include every choice and its own rateCents; never represent option choices as quantityTiers or silently omit a requested price. Quantity tiers vary only by quantity within one rate or choice. The current unprinted substrate adapter supports Coroplast Product configuration. Only the user's GO on the concrete preview executes a draft edit; publication is separate and the server revalidates at GO.",
-      inputSchema: existingProductEditProviderInputSchema,
-      execute: async ({ arguments: args, context }) => {
-        if (isStaffRoleDiscussion(context.goal, conversationMessages)) return { status: "rejected" as const, warning: "A staff-role discussion cannot prepare a Product edit.", failureCategory: "intent_mismatch", failureCode: "unrelated_product_preview", failingStep: "existing_product_intent" };
-        const parsed = existingProductEditOperationsSchema.safeParse({ operations: args.operations });
-        if (!parsed.success) {
-          const validation = existingProductEditValidationDetails(parsed.error);
-          const operation = Array.isArray(args.operations) && args.operations[0] && typeof args.operations[0] === "object" && !Array.isArray(args.operations[0])
-            ? (args.operations[0] as { op?: unknown }).op
-            : null;
-          return {
-            status: "rejected" as const,
-            warning: "Existing-product edits require one or more supported business operations.",
-            failureCategory: "argument_validation",
-            failureCode: "invalid_arguments",
-            failingStep: "ExistingProductEditOperations",
-            validationSchema: "ExistingProductEditOperations",
-            validationIssuePaths: validation.paths,
-            validationIssueCodes: validation.codes,
-            ...(typeof operation === "string" && /^[a-z][a-z0-9_]{0,79}$/.test(operation) ? { operationType: operation } : {}),
-          };
-        }
-        try {
-          const resolvedExistingProductId = existingProductIdForMutation(context);
-          const operationType = parsed.data.operations[0]?.op;
-          if (!resolvedExistingProductId) return { status: "rejected" as const, warning: "Resolve exactly one existing product before preparing an edit.", failureCategory: "entity_resolution", failureCode: "existing_product_target_unresolved", failingStep: "existing_product_resolution", ...(operationType ? { operationType } : {}) };
-          const resolvedExistingProduct = await existingProductEditService.trustedContext({ organizationId: context.scope.organizationId, productId: resolvedExistingProductId });
-          if (!resolvedExistingProduct) return { status: "rejected" as const, warning: "The resolved existing product is no longer available for editing.", failureCategory: "entity_resolution", failureCode: "existing_product_not_found", failingStep: "existing_product_resolution", ...(operationType ? { operationType } : {}) };
-          const proposal = await existingProductEditService.buildProposal({ organizationId: context.scope.organizationId, productId: resolvedExistingProductId, operations: parsed.data });
-          const summary = proposal.changes.map((change) => `${change.field}: ${change.before} → ${change.after}`).join("; ");
-          return { status: "succeeded" as const, result: { status: "succeeded", data: { response: `Prepared protected existing-product edit: ${summary}. GO is required before any change.`, taskDomain: "products", targetType: "existing_product" }, provenance: { sourceLinks: [{ label: proposal.productName, href: `/products/${encodeURIComponent(proposal.productId)}/edit`, entityType: "product", entityId: proposal.productId }], freshness: { capturedAt: new Date().toISOString() } } } as any, presentation: { cards: [{ kind: "action_proposal", title: `Review existing product edit: ${proposal.productName}`, summary: `${summary}. No change has been made; GO is required.`, sourceLinks: [{ label: `Open ${proposal.productName}`, href: `/products/${encodeURIComponent(proposal.productId)}/edit`, entityType: "product", entityId: proposal.productId }], plan: { action: "products.update_existing_product", productId: proposal.productId, operations: parsed.data.operations, proposalFingerprint: proposal.fingerprint } } as any] } };
-        } catch (error) {
-          const operationType = parsed.data.operations[0]?.op;
-          return { status: "rejected" as const, warning: error instanceof ExistingProductEditError ? error.message : "The existing product could not be prepared for editing.", failureCategory: error instanceof ExistingProductEditError ? "business_validation" : "operation_preparation", failureCode: error instanceof ExistingProductEditError ? error.code : "existing_product_preparation_failed", failingStep: "existing_product_proposal", ...(operationType ? { operationType } : {}) };
-        }
-      },
-    }] : [];
-    const productCloneTools = !staffRoleDiscussion && hasPermission(actor, "assistant.products.clone_to_inactive_draft") ? [createProductCloneApplicationTool()] : [];
-    const productIntentTools: AssistantOperatorSemanticTool[] = [...beginProductIntentTools, ...applyProductIntentTools, ...previewProductIntentTools, ...existingProductEditTools];
+    const { createOperatorCapabilityBindings } = await import('./operatorCapabilityBindings');
+    const portable = createOperatorCapabilityBindings({ vision: attachmentVision, message: request.message }).filter(({ tool, permits }) =>
+      (permits(actor.permissions ?? []) || tool.name.startsWith('attachments.')) && (!staffRoleDiscussion || tool.name.startsWith('attachments.') || tool.name === 'analysis.run' || tool.name === 'orders.prepare_from_attachment' || tool.name === 'materials.lookup') &&
+      (tool.name !== 'fulfillment.prepare_physical_readiness' || request.context.entityType === 'order') &&
+      (tool.name !== 'products.apply_existing_operations' || mayEditExistingProduct));
+    const productCloneTools = portable.filter(({ tool }) => tool.name === 'products.clone_to_inactive_draft');
+    const productIntentTools: AssistantOperatorSemanticTool[] = [...beginProductIntentTools, ...applyProductIntentTools, ...previewProductIntentTools];
     const prepareFulfillmentPickupTools: AssistantOperatorSemanticTool[] = hasPermission(actor, "assistant.fulfillment.record_pickup") ? [{
       name: "fulfillment.prepare_pickup",
       description: "Turn the current complete pending fulfillment pickup intent into one protected canonical pickup preview. Use only when activeTask.pendingAction has one resolved order-keyed fulfillment workspace, order line, and positive quantity. The workspace key resolves to its canonical Order target; it is not a persisted fulfillment-record id. It never records a pickup: it returns the existing action-plan card for GO confirmation. Do not ask for known targets or quantities again.",
@@ -1253,52 +1319,6 @@ export class AssistantService {
         }
       },
     }] : [];
-    const materialProposalTools: AssistantOperatorSemanticTool[] = hasPermission(actor, "assistant.materials.create") ? [{
-      name: "materials.lookup",
-      description: "Resolve an exact current-tenant Material and/or Material Family before preparing a Material action. Use this for an existing Family variant or assignment. It is read-only and returns only canonical identifiers, active state, dimensions, and concrete variant labels.",
-      inputSchema: { type: "object", additionalProperties: false, properties: { materialName: { type: "string" }, familyName: { type: "string" } } },
-      execute: async ({ arguments: args, context }) => ({ status: "succeeded" as const, result: { status: "succeeded", data: await assistantMaterialActionService.lookup(context.scope.organizationId, { materialName: typeof args.materialName === "string" ? args.materialName : undefined, familyName: typeof args.familyName === "string" ? args.familyName : undefined }) } as any }),
-    }, {
-      name: "materials.prepare_action",
-      description: "Prepare one review-only Material action. Use only for an explicit Material, Material Family, variant, or Family-assignment request. Supply a complete canonical Material payload, never product fields, database IDs except existing Material/Family/dimension IDs returned by trusted Material reads, SQL, or routes. This prepares a protected GO plan and never writes a Material.",
-      inputSchema: { type: "object", additionalProperties: false, required: ["action"], properties: {
-        action: { enum: ["materials.create", "materials.create_family", "materials.create_variant", "materials.assign_family"] },
-        material: {
-          type: "object",
-          description: "Canonical Material fields. Include name and all fields the normal Material form requires. For liquid purchase language such as '$130 per liter', use materialForm 'liquid', purchaseUnit 'liter', and costPerPurchaseUnit 130; this is normalized to the existing milliliter model before review.",
-          properties: { name: { type: "string" }, sku: { type: "string" }, materialForm: { enum: ["sheet", "roll", "liquid", "each", "bulk_weight"] }, inventoryUnit: { type: "string" }, consumptionUnit: { type: "string" }, vendorCostPerUnit: { type: "number" }, purchaseUnit: { type: "string" }, costPerPurchaseUnit: { type: "number" }, preferredVendorName: { type: "string" } },
-        },
-        family: { type: "object", properties: { name: { type: "string" }, description: { type: "string" }, dimensions: { type: "array", description: "Dynamic Family dimensions as { key, displayName }; do not hard-code a fixed set." } } }, familyId: { type: "string" }, materialId: { type: "string" }, values: { type: "array" }, variants: { type: "array", description: "For family creation, each item has canonical material fields plus values keyed by the submitted Family dimension key." },
-      } },
-      execute: async ({ arguments: args, context }) => {
-        if (isStaffRoleDiscussion(context.goal, conversationMessages)) return { status: "rejected" as const, warning: "A staff-role discussion cannot prepare an unrelated Material change.", failureCategory: "intent_mismatch", failureCode: "unrelated_material_preview" };
-        try {
-          const prepared = await assistantMaterialActionService.prepare(context.scope.organizationId, args);
-          const fingerprint = assistantMaterialActionService.fingerprint(prepared);
-          const name = prepared.action === "materials.create" ? String((prepared.material as any).name) : prepared.action === "materials.create_family" ? prepared.family.name : prepared.action === "materials.create_variant" ? String((prepared.material as any).name) : "existing Material";
-          const title = ({ "materials.create": `Create Material: ${name}`, "materials.create_family": `Create Material Family: ${name}`, "materials.create_variant": `Create Material variant: ${name}`, "materials.assign_family": "Assign Material to Family" } as const)[prepared.action];
-          const summary = prepared.action === "materials.create_family"
-            ? `Review creating ${prepared.family.name} with ${prepared.variants.length} concrete Material variant${prepared.variants.length === 1 ? "" : "s"}. The Family has no inventory.`
-            : `Review ${title.toLocaleLowerCase()}. No Product Builder draft will be created.`;
-          return { status: "succeeded" as const, result: { status: "succeeded", data: { response: `${summary} GO is required before any Material mutation.`, taskDomain: "materials" } } as any, presentation: { cards: [{ kind: "action_proposal", title, summary, sourceLinks: [{ label: "Open Material Inventory", href: "/settings/inventory", entityType: "material" }], plan: { action: prepared.action, arguments: prepared, proposalFingerprint: fingerprint } } as any] } };
-        } catch (error) {
-          const message = error instanceof Error ? error.message : "The Material action could not be prepared.";
-          return { status: "rejected" as const, failureCategory: "business_validation", failureCode: error instanceof AssistantMaterialActionError ? error.code : "material_action_invalid", warning: `${message} No Product Builder draft was created.` };
-        }
-      },
-    }] : [];
-    const purchaseOrderTools = hasPermission(actor, "assistant.orders.create") && hasPermission(actor, "assistant.internal_staff")
-      ? [createPurchaseOrderAttachmentTool(request.message)] : [];
-    const orderPreparationTools = !staffRoleDiscussion && hasPermission(actor, "assistant.orders.create") && hasPermission(actor, "assistant.internal_staff")
-      ? createOrderPreparationTools() : [];
-    const mayCreateQuote = hasPermission(actor, "assistant.quotes.create_draft");
-    const mayEditQuote = hasPermission(actor, "assistant.quotes.update_draft");
-    const quoteApplicationTools = !staffRoleDiscussion && hasPermission(actor, "assistant.internal_staff") && (mayCreateQuote || mayEditQuote)
-      ? createQuoteApplicationTools().filter((tool) => mayCreateQuote || tool.name === "quotes.inspect_configuration") : [];
-    const quoteEditorTools = !staffRoleDiscussion && mayEditQuote && hasPermission(actor, "assistant.internal_staff")
-      ? createQuoteEditorApplicationTools() : [];
-    const physicalReadinessTools = !staffRoleDiscussion && request.context.entityType === "order" && hasPermission(actor, "assistant.fulfillment.add_note") && hasPermission(actor, "assistant.internal_staff") ? [createPhysicalReadinessTool()] : [];
-    const productionCompletionTools = !staffRoleDiscussion && hasPermission(actor, "assistant.production.update_job_status") && hasPermission(actor, "assistant.internal_staff") ? [createProductionCompletionTool()] : [];
     const forEntity = (entityType: string, tools: AssistantOperatorSemanticTool[]) => tools.map(tool => ({ ...tool, entityType }));
     const purchasingTools: AssistantOperatorSemanticTool[] = [];
     if (!staffRoleDiscussion && mayReview) {
@@ -1317,26 +1337,10 @@ export class AssistantService {
     }
     const applicationOperations = createApplicationOperationTools([
       ...purchasingTools,
-      ...(!staffRoleDiscussion && hasPermission(actor, "assistant.production.intake_line_items") && hasPermission(actor, "assistant.internal_staff") ? [productionIntakeBinding()] : []),
-      ...productionCompletionTools,
-      ...physicalReadinessTools,
-      ...forEntity("product", [...existingProductEditTools, ...productCloneTools]), ...forEntity("order", prepareFulfillmentPickupTools),
-      ...forEntity("purchase_order", purchaseOrderTools), ...forEntity("order", orderPreparationTools.filter(tool => tool.name === "orders.prepare_create")),
-      ...forEntity("quote", [...quoteApplicationTools.filter(tool => tool.name === "quotes.prepare_create"), ...quoteEditorTools.filter(tool => tool.name === "quotes.editor_save")]),
-      ...forEntity("material", materialProposalTools.filter(tool => tool.name === "materials.prepare_action")),
+      ...portable.filter(b => b.kind === 'preparation').map(b => b.tool),
+      ...forEntity("order", prepareFulfillmentPickupTools),
     ]);
-    const semanticTools: AssistantOperatorSemanticTool[] = [...createAssistantAttachmentAnalysisTools({ vision: attachmentVision }), ...purchaseOrderTools, ...orderPreparationTools, ...quoteApplicationTools, ...quoteEditorTools, ...applicationOperations, ...materialProposalTools, ...productIntentTools, ...prepareFulfillmentPickupTools, {
-      name: "analysis.run",
-      description: "Safely calculate over an already-authorized observation only. Arguments: purpose, dataset {source current_turn|trusted_task, toolName, optional array path}, and a declarative program. Available operations are filter, classify_range (AI-selected inclusive start/exclusive end labels), project, group, pivot, calculate (add/subtract/multiply/divide/average/percent_change), sort, limit, and summarize. Use classify_range + group + pivot + calculate for comparable-period analysis. It cannot run code, SQL, network, filesystem, or application-service access.",
-      execute: async ({ arguments: args, context }) => {
-        try {
-          const data = runOperatorAnalysis(args, context);
-          return { status: "succeeded", result: { status: "succeeded", data, provenance: { sourceLinks: [], freshness: { capturedAt: new Date().toISOString() } } } as any };
-        } catch (error) {
-          return { status: "rejected", warning: error instanceof Error ? error.message : "The requested analysis could not be run safely." };
-        }
-      },
-    }, ...fallbackWebTools, this.operatorCompositeTool()];
+    const semanticTools: AssistantOperatorSemanticTool[] = [...portable.filter(b => b.legacyDirect).map(b => b.tool), ...applicationOperations, ...productIntentTools, ...prepareFulfillmentPickupTools, ...fallbackWebTools, this.operatorCompositeTool()];
     const latestAssistantQuestion = pendingMaterialReview
       ? await this.repo.getLatestAssistantMessage({ ...scope, conversationId: conversation.id }) : null;
     const currentMaterialQuestion = Boolean(pendingMaterialReview && latestAssistantQuestion?.content === pendingMaterialReview.question
@@ -1737,6 +1741,7 @@ export class AssistantService {
     input: { scope: AssistantScope; conversationId: string; actor: AssistantActor; request: AssistantTurnRequest; correlationId: string; signal?: AbortSignal },
     result: { response: string; status: "responded" | "failed"; errorCode: string | null; cards: AssistantStructuredCard[]; audits: AssistantToolExecutionAudit[] },
     materialTaskTransition?: MaterialTaskTransition,
+    clean?: { provider: string | null; model: string | null; evidence: AssistantOperatorEvidence; observations?: readonly AssistantOperatorObservation[] },
   ): Promise<AssistantTurnResult> {
     input.signal?.throwIfAborted();
     // Defense in depth: a known raw control decision is never a presentable
@@ -1758,10 +1763,18 @@ export class AssistantService {
     const persisted = await this.persistFoundationTurn({
       ...input.scope, conversationId: input.conversationId, actor: input.actor, message: input.request.message, context: input.request.context,
       clientRequestId: input.request.clientRequestId, attachmentIds: input.request.attachmentIds, response: result.response, correlationId: input.correlationId, status: result.status,
-      structuredCards: result.cards, initialTitle: titleFromMessage(input.request.message), provider: "operator_runtime", model: null,
-      mode: "ai_operator_runtime", promptVersion: "ai-operator-runtime-v1", errorCode: result.errorCode,
+      structuredCards: result.cards, initialTitle: clean ? input.request.message.trim().slice(0, 96) : titleFromMessage(input.request.message),
+      provider: clean ? clean.provider : "operator_runtime", model: clean?.model ?? null,
+      mode: clean ? "model_driven_v1" : "ai_operator_runtime", promptVersion: clean ? "model-driven-v1" : "ai-operator-runtime-v1", errorCode: result.errorCode,
+      ...(clean && { cleanEvidence: clean.evidence }),
       errorMessage: result.status === "failed" ? result.response : null,
-      toolExecutions: result.audits.map((audit) => ({
+      toolExecutions: clean?.observations ? clean.observations.map(observation => ({
+        toolName: observation.toolName, toolVersion: "v1", auditStatus: observation.status,
+        status: ["succeeded", "partial", "not_found"].includes(observation.status) ? "succeeded" : observation.status === "rejected" ? "disabled" : "failed",
+        errorCode: observation.failureCode, failureCategory: observation.failureCategory, failingStep: observation.failingStep,
+        durationMs: observation.durationMs ?? 0,
+        operationalMetadata: result.audits.find(a => a.toolName === observation.toolName && a.status === observation.status)?.operationalMetadata,
+      })) : result.audits.map((audit) => ({
         toolName: audit.failureCode === "unknown_tool" ? "unknown_tool" : audit.toolName, toolVersion: audit.toolVersion,
         status: audit.status === "succeeded" || audit.status === "not_found" || audit.status === "partial" ? "succeeded" : audit.status === "rejected" ? "disabled" : "failed",
         errorCode: audit.failureCode, auditStatus: audit.status, durationMs: audit.durationMs,

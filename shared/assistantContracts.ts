@@ -161,6 +161,7 @@ export const assistantCapabilitySchema = z.object({
   activeProductEditingEnabled: z.boolean(),
   /** Enables expandable implementation details for authorized staff only. */
   diagnosticsEnabled: z.boolean(),
+  modelDrivenChatAvailable: z.literal(true).optional(),
   /** Presentation text derived from this exact server object. */
   composerHelperText: z.string().trim().min(1).max(240),
   assistantVersion: z.string().trim().min(1).max(64),
@@ -1237,6 +1238,7 @@ export const assistantReportResolutionSelectionResponseSchema = z.object({
 export type AssistantReportResolutionSelectionResponse = z.infer<typeof assistantReportResolutionSelectionResponseSchema>;
 
 export const assistantConversationSummarySchema = z.object({
+  operatorMode: z.literal("model_driven_v1").optional(),
   id: assistantSafeIdentifierSchema,
   title: z.string().trim().min(1).max(240),
   status: z.enum(assistantConversationStatusValues),
@@ -1253,6 +1255,7 @@ export const assistantConversationDetailSchema = assistantConversationSummarySch
 export type AssistantConversationDetail = z.infer<typeof assistantConversationDetailSchema>;
 
 export const assistantCreateConversationRequestSchema = z.object({
+  operatorMode: z.literal("model_driven_v1").optional(),
   title: z.string().trim().min(1).max(240).optional(),
 }).strict();
 export type AssistantCreateConversationRequest = z.infer<typeof assistantCreateConversationRequestSchema>;

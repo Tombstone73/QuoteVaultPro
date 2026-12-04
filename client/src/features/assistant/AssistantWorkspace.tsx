@@ -961,8 +961,16 @@ function ConversationContent() {
   React.useLayoutEffect(() => () => { reviewScope.current++; }, [activeConversationId, activeTurn, enabled, toolsEnabled, capabilities?.actorScope]);
   useConversationSelection(capabilities?.actorScope, enabled ? conversations.data : undefined, activeConversationId, setActiveConversationId);
 
-  const createNew = async () => {
-    const conversation = await createConversation.mutateAsync();
+  const [createError, setCreateError] = React.useState("");
+  const createNew = async (operatorMode?: "model_driven_v1") => {
+    setCreateError("");
+    let conversation;
+    try {
+      conversation = await createConversation.mutateAsync(operatorMode ? { operatorMode } : undefined);
+    } catch {
+      setCreateError(operatorMode ? "Could not start a model-driven chat. Your current chat has not changed." : "Could not start a new chat.");
+      return;
+    }
     setActiveConversationId(conversation.id);
     setDraft("");
     clearDraftImages();
@@ -972,7 +980,7 @@ function ConversationContent() {
     const message = draft;
     const attachmentIds = draftImages.filter(image => image.state === "ready" && image.attachment).map(image => image.attachment!.id);
     if ((!message.trim() && !attachmentIds.length) || message.length > ASSISTANT_MESSAGE_MAX_CONTENT_CHARS || draftImages.some(image => image.state !== "ready") || activeTurn || !toolsEnabled) return;
-    const pickupConfirmation = pendingPickupConfirmationForReply(message, executionPlans, persistedMessages[persistedMessages.length-1]?.structuredCards ?? []);
+    const pickupConfirmation = detail.data?.operatorMode === "model_driven_v1" ? null : pendingPickupConfirmationForReply(message, executionPlans, persistedMessages[persistedMessages.length-1]?.structuredCards ?? []);
     if (pickupConfirmation && !attachmentIds.length) {
       try {
         await confirmQuoteNotePlan({ ...pickupConfirmation, context });
@@ -1023,7 +1031,8 @@ function ConversationContent() {
     if (!activeConversationId || activeTurn) return;
     await sendOrdinaryTurn(message, false);
   };
-  const persistedMessages = detail.data?.messages ?? [];
+  const recheckingPinnedHistory = detail.data?.operatorMode && (detail.isFetching || detail.isError || detail.isPaused);
+  const persistedMessages = recheckingPinnedHistory ? [] : detail.data?.messages ?? [];
   const visibleTurnNotice = turnNotice?.conversationId === activeConversationId ? turnNotice?.message : null;
   const visibleOptimisticMessage = optimisticConversationId === activeConversationId ? optimisticUserMessage : null;
   const optimisticMessagePersisted = Boolean(visibleOptimisticMessage && persistedMessages.some((message) => message.role === "user"
@@ -1085,6 +1094,11 @@ function ConversationContent() {
         </div>
       */}
       <section className="flex min-h-0 min-w-0 flex-1 flex-col overflow-clip">
+        {capabilities?.modelDrivenChatAvailable || detail.data?.operatorMode ? <div className="flex shrink-0 flex-wrap items-center justify-between gap-1 border-b px-3 py-1 text-xs">
+          {detail.data?.operatorMode === "model_driven_v1" ? <span>Model-driven chat (DEV)</span> : null}
+          {capabilities?.modelDrivenChatAvailable ? <Button type="button" variant="outline" size="sm" disabled={createConversation.isPending || Boolean(activeTurn)} onClick={() => void createNew("model_driven_v1")}>New model-driven chat (DEV)</Button> : null}
+        </div> : null}
+        {createError ? <p role="alert" className="px-3 py-1 text-sm text-destructive">{createError}</p> : null}
         <div className="flex shrink-0 items-center justify-between border-b px-3 py-2 text-xs text-muted-foreground">
           <span className="truncate">Context: {context.pageTitle}{context.entityType ? ` · ${context.entityType}${context.entityId ? ` ${context.entityId}` : ""}` : ""}</span>
           <Button type="button" variant="ghost" size="sm" className="h-7 gap-1 px-2" onClick={refreshContext} title="Refresh page context">
@@ -1095,7 +1109,8 @@ function ConversationContent() {
           <div ref={conversationScroll.containerRef} onScroll={conversationScroll.onScroll} className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain" aria-live="polite" data-review-history data-testid="assistant-message-history">
             <div ref={conversationScroll.contentRef} className="flow-root space-y-5 px-4 py-5 sm:px-6">
               {detail.isLoading ? <p className="text-sm text-muted-foreground">Loading conversation…</p> : null}
-              {!messages.length && !detail.isLoading ? (
+              {recheckingPinnedHistory ? <p role="status" className="text-sm text-muted-foreground">{detail.isFetching ? "Checking access to chat history..." : "Chat history is unavailable."}</p> : null}
+              {!messages.length && !detail.isLoading && !recheckingPinnedHistory ? (
                 <div className="mx-auto mt-8 max-w-sm text-center">
                   <Bot className="mx-auto mb-3 h-8 w-8 text-primary" />
                   <h3 className="text-sm font-medium">PrintersHero assistant</h3>

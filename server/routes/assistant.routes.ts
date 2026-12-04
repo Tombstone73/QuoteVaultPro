@@ -26,6 +26,7 @@ import {
 } from "../services/assistant/assistantService";
 import { OrganizationAssistantCapabilityResolver } from "../services/assistant/assistantCapabilities";
 import { requireAssistantEnabled } from "./assistantEnablement";
+import { canCreateModelDrivenConversation } from "../services/assistant/modelDrivenAdmission";
 import { measureOperatorTurn } from "../services/assistant/operatorTurnMetrics";
 import { DrizzleAssistantRepository } from "../storage/assistant.repo";
 import { AnalyticalCustomerResolutionService } from "../services/assistant/analyticalCustomerResolution";
@@ -77,7 +78,10 @@ function conversationSummary(row: any) {
     id: row.id,
     title: row.title,
     status: row.status,
-    lastMessagePreview: row.lastMessagePreview ?? null,
+    ...(row.operatorMode ? { operatorMode: row.operatorMode } : {}),
+    // A generated answer may use grants the actor no longer holds. Summary
+    // endpoints do not load/re-authorize the evidence behind that answer.
+    lastMessagePreview: row.operatorMode ? null : row.lastMessagePreview ?? null,
     lastActivityAt: row.lastActivityAt instanceof Date ? row.lastActivityAt.toISOString() : row.lastActivityAt,
     createdAt: row.createdAt instanceof Date ? row.createdAt.toISOString() : row.createdAt,
     updatedAt: row.updatedAt instanceof Date ? row.updatedAt.toISOString() : row.updatedAt,
@@ -124,6 +128,7 @@ function withTurnBoundProposals(cards: unknown, turnId: string | null) {
 function sendError(res: Response, error: unknown) {
   if (error instanceof AssistantImageError) return res.status(error.statusCode).json({ error: { code: "assistant_image_error", message: error.message, retryable: error.statusCode >= 500 } });
   if (error instanceof AssistantServiceError) {
+    if (error.code === "ASSISTANT_MODE_UNAVAILABLE") return res.status(error.statusCode).json({ error: { code: "operator_mode_unavailable", message: error.message, retryable: false } });
     const code = error.code === "ASSISTANT_CONVERSATION_NOT_FOUND"
       ? "conversation_not_found"
         : error.code === "ASSISTANT_REQUEST_ID_CONFLICT"
@@ -324,8 +329,10 @@ export function registerAssistantRoutes(
   app.get("/api/assistant/capabilities", ...scoped, async (req, res) => {
     try {
       const resolvedScope = resolveScope(req);
-      const data = await service.getCapabilities(resolvedScope, buildActor(req, resolvedScope.userId));
-      return res.json({ success: true, data });
+      const actor = buildActor(req, resolvedScope.userId);
+      const data = await service.getCapabilities(resolvedScope, actor);
+      return res.json({ success: true, data: data.enabled && data.conversationsEnabled && canCreateModelDrivenConversation(actor.permissions)
+        ? { ...data, modelDrivenChatAvailable: true } : data });
     } catch (error) {
       return sendError(res, error);
     }
@@ -344,7 +351,14 @@ export function registerAssistantRoutes(
   app.post("/api/assistant/conversations", ...guarded, async (req, res) => {
     try {
       const data = assistantCreateConversationRequestSchema.parse(withoutUntrustedIdentity(req.body ?? {}));
-      const conversation = await service.createConversation(resolveScope(req), data);
+      const scope = resolveScope(req);
+      if (data.operatorMode && !canCreateModelDrivenConversation(buildActor(req, scope.userId).permissions)) {
+        return res.status(403).json({ error: { code: "operator_mode_unavailable", message: "New model-driven chats are not available.", retryable: false } });
+      }
+      const conversation = await service.createConversation(scope, data);
+      if (data.operatorMode && conversation.operatorMode !== data.operatorMode) {
+        return res.status(503).json({ error: { code: "operator_pin_unconfirmed", message: "The requested chat mode could not be confirmed.", retryable: false } });
+      }
       return res.status(201).json({ success: true, data: conversationDetail({ ...conversation, messages: [] }) });
     } catch (error) {
       return sendError(res, error);
@@ -364,7 +378,7 @@ export function registerAssistantRoutes(
   app.get("/api/assistant/conversations/:conversationId", ...guarded, async (req, res) => {
     try {
       const scope = resolveScope(req);
-      const conversation = await service.getConversation(scope, req.params.conversationId);
+      const conversation = await service.getConversation(scope, req.params.conversationId, buildActor(req, scope.userId));
       const detail = conversationDetail(conversation);
       // A confirmed plan's in-memory result disappears on refresh. Resolve saved
       // Quotes from server-owned intake sessions under the same user and tenant.
@@ -446,8 +460,8 @@ export function registerAssistantRoutes(
             correlationId: result.correlationId,
             conversationId: result.conversation.id,
             turnId: result.turnId,
-            provider: null,
-            model: null,
+            provider: result.conversation.operatorMode === "model_driven_v1" ? result.assistantMessage.provider ?? null : null,
+            model: result.conversation.operatorMode === "model_driven_v1" ? result.assistantMessage.model ?? null : null,
           },
         },
       });

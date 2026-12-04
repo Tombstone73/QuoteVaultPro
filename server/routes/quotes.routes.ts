@@ -100,6 +100,7 @@ import { parentBundlePricingUpdate } from "../services/lineItemBundles";
 import { assertValidParentLink } from "../services/lineItemParentLinking";
 import { canonicalQuoteOperations, CanonicalQuoteOperationError } from "../services/quotes/canonicalQuoteOperations";
 import { snapshotCustomerData } from "../services/quotes/quoteCustomerSnapshot";
+import { normalizeDeadlineFields } from "../services/orderDeadlineService";
 
 function getUserId(user: any): string | undefined {
   return user?.claims?.sub || user?.id;
@@ -246,22 +247,22 @@ async function refreshQuoteAggregateTotals(organizationId: string, quoteId: stri
   return updated ?? null;
 }
 
+/** The same persistence projection is used by editor review and native save. */
+export function quoteBundleParentPersistencePatch(parent: Parameters<typeof parentBundlePricingUpdate>[0], children: Parameters<typeof parentBundlePricingUpdate>[1]) {
+  const pricing = parentBundlePricingUpdate(parent, children);
+  return {
+    childCalculatedTotalCents: pricing.childCalculatedTotalCents,
+    linePrice: pricing.totalPrice.toFixed(2),
+    formulaLinePrice: pricing.totalPrice.toFixed(2),
+    priceBreakdown: { basePrice: pricing.totalPrice, optionsPrice: 0, total: pricing.totalPrice, formula: "bundle" },
+  };
+}
+
 async function recalculateQuoteBundleParent(parentLineItemId: string, executor: Pick<typeof db, "select" | "update"> = db) {
   const [parent] = await executor.select().from(quoteLineItems).where(eq(quoteLineItems.id, parentLineItemId)).limit(1);
   if (!parent || parent.lineItemRole !== "parent") return null;
   const children = await executor.select().from(quoteLineItems).where(eq(quoteLineItems.parentLineItemId, parent.id));
-  const pricing = parentBundlePricingUpdate(parent as any, children as any);
-  const [updated] = await executor.update(quoteLineItems).set({
-    childCalculatedTotalCents: pricing.childCalculatedTotalCents,
-    linePrice: pricing.totalPrice.toFixed(2),
-    formulaLinePrice: pricing.totalPrice.toFixed(2),
-    priceBreakdown: {
-      basePrice: pricing.totalPrice,
-      optionsPrice: 0,
-      total: pricing.totalPrice,
-      formula: "bundle",
-    },
-  }).where(eq(quoteLineItems.id, parent.id)).returning();
+  const [updated] = await executor.update(quoteLineItems).set(quoteBundleParentPersistencePatch(parent, children)).where(eq(quoteLineItems.id, parent.id)).returning();
   return updated ?? null;
 }
 
@@ -472,6 +473,26 @@ export const quoteEditorSaveBodySchema = z.object({
   }).strict(),
 }).strict();
 
+/** Native customer/destination snapshot semantics, shared with proposal review. */
+export async function projectQuoteEditorHeader(organizationId: string, existing: typeof quotes.$inferSelect, header: z.infer<typeof quoteEditorHeaderSchema>, executor: Pick<typeof db, "select"> = db) {
+  const ownerChanged = (header.customerId !== undefined && header.customerId !== existing.customerId) ||
+    (header.contactId !== undefined && header.contactId !== existing.contactId);
+  const { tags: _tags, ...headerFields } = header;
+  if (!ownerChanged) delete headerFields.customerName;
+  const nextHeader: Record<string, unknown> = {};
+  if (ownerChanged && (header.customerId ?? existing.customerId)) {
+    Object.assign(nextHeader, await snapshotCustomerData(organizationId, header.customerId ?? existing.customerId!, header.contactId ?? existing.contactId, header.shippingMethod ?? existing.shippingMethod, existing.shippingMode, executor));
+    if (quoteShipToFields.some((field) => Boolean(existing[field]))) {
+      for (const field of quoteShipToFields) nextHeader[field] = existing[field];
+    }
+  }
+  Object.assign(nextHeader, headerFields, explicitQuoteShipTo(header));
+  if (header.deadlineJson !== undefined || header.requestedDueDate !== undefined) {
+    Object.assign(nextHeader, await normalizeDeadlineFields(organizationId, header, existing, executor, true));
+  }
+  return nextHeader;
+}
+
 export async function saveQuoteEditor(input: { organizationId: string; actorUserId: string; quoteId: string; body: z.infer<typeof quoteEditorSaveBodySchema>; onSaved?: (tx: Parameters<Parameters<typeof db.transaction>[0]>[0], result: { quote: typeof quotes.$inferSelect; created: Array<{ clientKey: string; id: string }>; changed: boolean }) => Promise<void> }) {
   const { organizationId, actorUserId, quoteId } = input;
   const { header, lines, expectedRevision } = input.body;
@@ -495,21 +516,8 @@ export async function saveQuoteEditor(input: { organizationId: string; actorUser
       const ownerChanged = (header.customerId !== undefined && header.customerId !== existing.customerId) ||
         (header.contactId !== undefined && header.contactId !== existing.contactId);
       if (ownerChanged) await validateQuoteIdentity(organizationId, header.customerId ?? existing.customerId, header.contactId ?? existing.contactId, tx);
-      const { tags, ...headerFields } = header;
-      if (!ownerChanged) delete headerFields.customerName;
-      const nextHeader: Record<string, unknown> = {};
-      if (ownerChanged && (header.customerId ?? existing.customerId)) {
-        const snapshot = await snapshotCustomerData(organizationId, header.customerId ?? existing.customerId!, header.contactId ?? existing.contactId, header.shippingMethod ?? existing.shippingMethod, existing.shippingMode, tx);
-        Object.assign(nextHeader, snapshot);
-        if (quoteShipToFields.some((field) => Boolean(existing[field]))) {
-          // A saved destination is one snapshot; never mix its components
-          // with a newly selected customer's defaults.
-          for (const field of quoteShipToFields) nextHeader[field] = existing[field];
-        }
-      }
-      Object.assign(nextHeader, headerFields);
-      // Submitted destination values always win over a refreshed customer snapshot.
-      Object.assign(nextHeader, explicitQuoteShipTo(header));
+      const { tags } = header;
+      const nextHeader = await projectQuoteEditorHeader(organizationId, existing, header, tx);
       const changes: Record<string, unknown> = {};
       for (const [key, value] of Object.entries(nextHeader)) {
         if (value === undefined) continue;
@@ -542,7 +550,7 @@ export async function saveQuoteEditor(input: { organizationId: string; actorUser
           description: incoming.description, productionNotes: incoming.productionNotes,
           status: incoming.status, requiresDesign: incoming.requiresDesign,
           requiresPrepress: incoming.requiresPrepress, requiresProofApproval: incoming.requiresProofApproval,
-          overrideReason: incoming.overrideReason,
+          overrideReason: incoming.overrideReason, displayOrder: incoming.displayOrder,
         };
         if (pricingChanged) {
           const product = await storage.getProductById(organizationId, incoming.productId);
@@ -597,6 +605,9 @@ export async function saveQuoteEditor(input: { organizationId: string; actorUser
           : null;
         const selectedOptions = Array.isArray(priced.pbv2SnapshotJson.selectedOptions) ? priced.pbv2SnapshotJson.selectedOptions : [];
           const createdLine = await repo.addLineItem(quoteId, { productId: incoming.productId, productName: incoming.productName || product.name, variantId: incoming.variantId ?? null, variantName: incoming.variantName ?? null, productType: incoming.productType || "wide_roll", width: incoming.width, height: incoming.height, quantity: incoming.quantity, specsJson: (overridePatch?.specsJson ?? incoming.specsJson ?? {}) as Parameters<typeof repo.addLineItem>[1]["specsJson"], optionSelectionsJson: (incoming.optionSelectionsJson ?? null) as Parameters<typeof repo.addLineItem>[1]["optionSelectionsJson"], selectedOptions: selectedOptions as Parameters<typeof repo.addLineItem>[1]["selectedOptions"], linePrice: overridePatch?.linePrice ?? priced.lineTotalCents / 100, priceBreakdown: (overridePatch?.priceBreakdown ?? baseBreakdown) as Parameters<typeof repo.addLineItem>[1]["priceBreakdown"], isTaxableSnapshot: product.isTaxable ?? true, overridePriceCents: overridePatch?.overridePriceCents ?? null, overrideReason: incoming.overrideReason ?? null, displayOrder: incoming.displayOrder ?? 0, pbv2TreeVersionId: priced.pbv2TreeVersionId, pbv2SnapshotJson: priced.pbv2SnapshotJson, pricedAt: new Date(), status: incoming.status ?? "active", description: incoming.description ?? null, requiresDesign: incoming.requiresDesign ?? false, requiresPrepress: incoming.requiresPrepress ?? null, requiresProofApproval: incoming.requiresProofApproval ?? null });
+        // addLineItem's legacy insert omits productionNotes. Persist this editor
+        // field here in the same native transaction, without a second workflow refresh.
+        if (incoming.productionNotes !== undefined) await tx.update(quoteLineItems).set({ productionNotes: incoming.productionNotes }).where(and(eq(quoteLineItems.id, createdLine.id), eq(quoteLineItems.quoteId, quoteId)));
         created.push({ clientKey: item.clientKey, id: createdLine.id });
         changed = true;
       }

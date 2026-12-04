@@ -1828,6 +1828,13 @@
       "when": 1796428800000,
       "tag": "0267_purchase_order_provisional_tax",
       "breakpoints": true
+    },
+    {
+      "idx": 267,
+      "version": "7",
+      "when": 1796515200000,
+      "tag": "0268_assistant_conversation_operator_mode",
+      "breakpoints": true
     }
   ]
 }

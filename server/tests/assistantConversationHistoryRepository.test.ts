@@ -2,11 +2,25 @@ import { describe, expect, jest, test } from "@jest/globals";
 import { PgDialect } from "drizzle-orm/pg-core";
 
 const select = jest.fn();
-jest.unstable_mockModule("../db", () => ({ db: { select } }));
+const insert = jest.fn();
+jest.unstable_mockModule("../db", () => ({ db: { select, insert }, pool: {}, hasQuoteAttachmentPagesTable: () => false, hasPageCountStatusColumn: () => false, probeDatabaseSchema: async () => {} }));
 const { DrizzleAssistantRepository } = await import("../storage/assistant.repo");
 const dialect = new PgDialect();
 
 describe("persisted Assistant conversation history", () => {
+  test.each([undefined, "model_driven_v1"] as const)("writes mode %s only on explicit creation and reads the owned pin", async operatorMode => {
+    const scope = { organizationId: "org_1", userId: "user_1" };
+    const row = { id: "conversation_1", orgId: scope.organizationId, userId: scope.userId, operatorMode: operatorMode ?? null };
+    const values = jest.fn(() => ({ returning: async () => [row] }));
+    insert.mockReturnValueOnce({ values });
+    const repo = new DrizzleAssistantRepository();
+    expect((await repo.createConversation({ ...scope, operatorMode })).operatorMode).toBe(operatorMode);
+    expect(values).toHaveBeenCalledWith({ orgId: scope.organizationId, userId: scope.userId, ...(operatorMode ? { operatorMode } : {}) });
+    const where = jest.fn(() => ({ limit: async () => [row] }));
+    select.mockReturnValueOnce({ from: () => ({ where }) }).mockReturnValueOnce({ from: () => ({ where: () => ({ orderBy: () => ({ limit: async () => [] }) }) }) });
+    expect((await repo.getConversation({ ...scope, conversationId: row.id }))?.operatorMode).toBe(operatorMode);
+    expect(dialect.sqlToQuery((where.mock.calls as any)[0][0]).params).toEqual([row.id, scope.organizationId, scope.userId]);
+  });
   test("selects the newest 500 messages in tenant/actor scope and returns chronological roles", async () => {
     const conversation = { id: "conversation_1", orgId: "org_1", userId: "user_1" };
     const messages = Array.from({ length: 510 }, (_, index) => ({
@@ -25,7 +39,7 @@ describe("persisted Assistant conversation history", () => {
         messageOrder(order);
         return { limit: async (limit: number) => [...messages].reverse().slice(0, limit) };
       } };
-    } }) });
+    } }) }).mockReturnValueOnce({ from: () => ({ where: async () => [] }) });
     const result = await new DrizzleAssistantRepository().getConversation({ organizationId: "org_1", userId: "user_1", conversationId: conversation.id });
     expect(dialect.sqlToQuery(conversationWhere.mock.calls[0][0] as any).params).toEqual(["conversation_1", "org_1", "user_1"]);
     expect(dialect.sqlToQuery(messageWhere.mock.calls[0][0] as any).params).toEqual(["org_1", "conversation_1"]);

@@ -68,7 +68,7 @@ const conversation = {
   userId: "user_1",
   title: "New conversation",
   status: "active",
-  lastMessagePreview: null,
+  lastMessagePreview: null as string | null,
   lastActivityAt: new Date(NOW),
   createdAt: new Date(NOW),
   updatedAt: new Date(NOW),
@@ -102,7 +102,7 @@ function buildService() {
   };
 }
 
-function buildApp(service: any, options: { authenticated?: boolean; withTenant?: boolean; admin?: boolean; orgId?: string; reportResolutionService?: any; repository?: any; canonicalProductIntentRouter?: any } = {}) {
+function buildApp(service: any, options: { authenticated?: boolean; withTenant?: boolean; admin?: boolean; orgRole?: string; orgId?: string; reportResolutionService?: any; repository?: any; canonicalProductIntentRouter?: any } = {}) {
   const app = express();
   app.use(express.json({ limit: INVOICE_LOGO_JSON_BODY_LIMIT_BYTES, verify: (req, _res, body) => { (req as express.Request & { rawBody?: Buffer }).rawBody = body; } }));
   const authenticated = jest.fn((req: any, res: any, next: any) => {
@@ -113,6 +113,7 @@ function buildApp(service: any, options: { authenticated?: boolean; withTenant?:
   const tenantContext = jest.fn((req: any, res: any, next: any) => {
     if (options.withTenant === false) return res.status(409).json({ error: { code: "assistant_unavailable", message: "Organization required", retryable: false } });
     req.organizationId = options.orgId ?? "org_1";
+    req.orgRole = options.orgRole;
     next();
   });
   const isAdmin = jest.fn((req: any, res: any, next: any) => {
@@ -149,6 +150,49 @@ function turnBody(extra: Record<string, unknown> = {}) {
 
 describe("assistant routes", () => {
   beforeEach(() => jest.clearAllMocks());
+
+  test("pinned conversation summaries omit stored answer excerpts even if the actor can list the chat", async () => {
+    const service = buildService(), { app } = buildApp(service);
+    const pinned = { ...conversation, operatorMode: "model_driven_v1", title: "Staff title", lastMessagePreview: "restricted amount" };
+    const ordinary = { ...conversation, id: "ordinary", lastMessagePreview: "legacy excerpt" };
+    service.listConversations.mockResolvedValueOnce([pinned, ordinary]);
+    const listed = (await request(app).get("/api/assistant/conversations").expect(200)).body.data;
+    expect(listed[0]).toMatchObject({ title: "Staff title", operatorMode: "model_driven_v1", lastMessagePreview: null });
+    expect(listed[1].lastMessagePreview).toBe("legacy excerpt");
+  });
+
+  test("model-driven opt-in requires DEV, rollout, and trusted staff; neither updates nor turns can set a pin", async () => {
+    const env = jest.replaceProperty(process, "env", { ...process.env, APP_ENV: "development", RAILWAY_ENVIRONMENT: "dev", RAILWAY_ENVIRONMENT_NAME: "dev", APP_PUBLIC_WEB_ORIGIN: "https://dev.printershero.com", AI_MODEL_DRIVEN_OPERATOR_ENABLED: "true" });
+    try {
+      const service = buildService(), { app } = buildApp(service, { orgRole: "employee" });
+      const url = "/api/assistant/conversations", pin = { operatorMode: "model_driven_v1" };
+      const capabilities = async () => (await request(app).get("/api/assistant/capabilities").expect(200)).body.data;
+      expect((await capabilities()).modelDrivenChatAvailable).toBe(true);
+      service.createConversation.mockResolvedValueOnce({ ...conversation, ...pin });
+      expect((await request(app).post(url).send(pin).expect(201)).body.data.operatorMode).toBe(pin.operatorMode);
+      expect(service.createConversation).toHaveBeenCalledWith({ organizationId: "org_1", userId: "user_1" }, pin);
+      await request(app).post(url).send(pin).expect(503);
+      await request(app).patch(`${url}/conversation_1`).send(pin).expect(400);
+      await request(app).post(`${url}/conversation_1/turns`).send({ ...turnBody(), ...pin }).expect(400);
+      await request(app).post(url).send({ operatorMode: "unknown" }).expect(400);
+      expect(service.updateConversation).not.toHaveBeenCalled();
+      expect(service.createTurn).not.toHaveBeenCalled();
+      await request(buildApp(service).app).post(url).send(pin).expect(403);
+      process.env.AI_MODEL_DRIVEN_OPERATOR_ENABLED = "false";
+      await request(app).post(url).send(pin).expect(403);
+      expect((await capabilities()).modelDrivenChatAvailable).toBeUndefined();
+      process.env.AI_MODEL_DRIVEN_OPERATOR_ENABLED = "true";
+      process.env.DB_ENV = "production";
+      await request(app).post(url).send(pin).expect(403);
+      delete process.env.DB_ENV;
+      process.env.RAILWAY_ENVIRONMENT_NAME = "production";
+      await request(app).post(url).set("Host", "dev.printershero.com").send(pin).expect(403);
+      delete process.env.RAILWAY_ENVIRONMENT_NAME;
+      await request(app).post(url).send(pin).expect(403);
+      expect(service.createConversation).toHaveBeenCalledTimes(2);
+      expect((await request(app).post(url).send({}).expect(201)).body.data.operatorMode).toBeUndefined();
+    } finally { env.restore(); }
+  });
 
   test.each([13, 100])("forwards the complete %i-line Order and all attachment references through the real bounded JSON parser", async lineCount => {
     const service = buildService(), { app } = buildApp(service);
@@ -279,7 +323,7 @@ describe("assistant routes", () => {
 
     expect(otherUser.body).toEqual(otherOrg.body);
     expect(otherUser.body.error.code).toBe("conversation_not_found");
-    expect(service.getConversation).toHaveBeenCalledWith({ organizationId: "org_1", userId: "user_1" }, "conversation_other_user");
+    expect(service.getConversation).toHaveBeenCalledWith({ organizationId: "org_1", userId: "user_1" }, "conversation_other_user", expect.objectContaining({ userId: "user_1", permissions: [] }));
   });
 
   test("archives selected conversations through a single tenant-scoped batch request", async () => {

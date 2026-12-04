@@ -501,6 +501,7 @@ export function registerAssistantExecutionRoutes(app: Express, middleware: { isA
         const confirmation = await service.issueConfirmation(actor, plan.id, plan.version);
         return res.status(201).json({ success: true, data: { plan: planDto(confirmation.plan), confirmationToken: confirmation.token } });
       }
+      if (conversation?.operatorMode === "model_driven_v1") throw new ExecutionPlanError("PLAN_PROPOSAL_NOT_FOUND", "This turn has no supported stored proposal.");
       const intent = resolveQuoteInternalNoteIntent(userMessage.content, input.context);
       if (intent.kind !== "resolved") throw new ExecutionPlanError("PLAN_CLARIFICATION_REQUIRED", "The quote note needs clarification before a plan can be created.");
       const resolved = await quoteInternalNotesService.resolveQuoteReference({

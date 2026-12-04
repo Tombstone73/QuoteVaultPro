@@ -1,4 +1,4 @@
-import { beforeAll, beforeEach, describe, expect, jest, test } from "@jest/globals";
+import { afterEach, beforeAll, beforeEach, describe, expect, jest, test } from "@jest/globals";
 import express from "express";
 import request from "supertest";
 import { getTableColumns, type SQL } from "drizzle-orm";
@@ -11,6 +11,8 @@ import { createQuoteDraftUpdateExecutionCommand } from "../services/assistant/ex
 import { createQuoteDraftUpdateCommandDefinition } from "../services/assistant/execution/quoteDraftUpdateCommand";
 import type { ExecutionActorScope, ExecutionCommandResult, ExecutionConfirmationRecord, ExecutionPlanRecord, ExecutionPlanRepository } from "../services/assistant/execution/types";
 import type { AssistantOperatorTrustedContext } from "../services/assistant/operatorRuntime";
+import type { AssistantConversationDetailRecord, AssistantRepository } from "../services/assistant/assistantService";
+import type { AssistantOperatorDecisionProvider } from "../services/assistant/operatorRuntime";
 
 // Unit/contract test, NOT a PostgreSQL rehearsal: only persistence is synthetic.
 // The tool, proposal builder, intake dispatcher, GO executor, native editor save,
@@ -110,12 +112,13 @@ const updateQuote = jest.fn(async (organizationId: string, quoteId: string, chan
 const priceLineItem = jest.fn(async () => { throw new Error("A label edit must not reprice historical lines"); });
 
 jest.unstable_mockModule("../db", () => ({ db: fakeDb, hasQuoteAttachmentPagesTable: () => false, hasPageCountStatusColumn: () => false }));
-jest.unstable_mockModule("../storage", () => ({ storage: { getQuoteById: jest.fn(async (org: string, id: string) => readQuote(org, id)) } }));
+const getQuoteById = jest.fn(async (org: string, id: string) => readQuote(org, id));
+jest.unstable_mockModule("../storage", () => ({ storage: { getQuoteById } }));
 jest.unstable_mockModule("../storage/quotes.repo", () => ({ QuotesRepository: class {
   updateQuote = updateQuote;
   getQuoteById = async (org: string, id: string) => readQuote(org, id);
 } }));
-jest.unstable_mockModule("../services/pricing/PricingService", () => ({ priceLineItem, inspectProductPricing: priceLineItem }));
+jest.unstable_mockModule("../services/pricing/PricingService", () => ({ priceLineItem, inspectProductPricing: priceLineItem, evaluatePricingPreviewFromTree: priceLineItem, getPbv2PricingVariableDefinitions: priceLineItem, loadCurrentPbv2DraftTreeVersion: priceLineItem, readablePbv2TreeVersionId: priceLineItem, ProductPricingReadError: Error }));
 jest.unstable_mockModule("../tenantContext", () => ({ DEFAULT_ORGANIZATION_ID: "org_synthetic", getRequestOrganizationId: (req: { organizationId: string }) => req.organizationId }));
 
 let createTools: typeof import("../services/assistant/quoteApplicationTools").createQuoteEditorApplicationTools;
@@ -201,6 +204,87 @@ function nativeApp(role = "employee", organizationId = scope.organizationId, aut
   });
   return app;
 }
+
+describe("ordinary model-driven turns through the real Quote dispatcher", () => {
+  beforeEach(() => { jest.replaceProperty(process, "env", { ...process.env, APP_ENV: "development", RAILWAY_ENVIRONMENT_NAME: "development", RAILWAY_ENVIRONMENT: "development", APP_PUBLIC_WEB_ORIGIN: "https://dev.printershero.com" }); });
+  afterEach(() => { jest.restoreAllMocks(); });
+  const owner = { organizationId: scope.organizationId, userId: scope.userId };
+  const conversationId = "conversation_synthetic";
+  const staff = { userId: owner.userId, email: null, ipAddress: null, userAgent: null, permissions: scope.permissions };
+  const dispatch = (operation: string, args: Record<string, unknown>) => ({ kind: "call_tools" as const, calls: [{ toolName: "application.dispatch", arguments: { operation, arguments: args } }] });
+
+  async function ordinaryService(decide: AssistantOperatorDecisionProvider["decide"]) {
+    const { AssistantService } = await import("../services/assistant/assistantService");
+    const initial = { ...owner, id: conversationId, title: "Synthetic quote", status: "active", operatorMode: "model_driven_v1", lastActivityAt: now, createdAt: now, updatedAt: now, messages: [] };
+    // Serialize at the storage boundary so reloading cannot read the provider's
+    // in-process card or the original response object by reference.
+    let saved = JSON.stringify(initial);
+    const load = (): AssistantConversationDetailRecord => JSON.parse(saved);
+    const repo = {
+      getConversation: async (key) => key.organizationId === owner.organizationId && key.userId === owner.userId && key.conversationId === conversationId ? load() : null,
+      createFoundationTurn: jest.fn<AssistantRepository["createFoundationTurn"]>(async input => {
+        const conversation = load();
+        const common = { conversationId, turnId: "synthetic_turn", createdAt: now };
+        const userMessage = { ...common, id: "synthetic_user_message", role: "user" as const, content: input.message };
+        const assistantMessage = { ...common, id: "synthetic_response", role: "assistant" as const, content: input.response, structuredCards: input.structuredCards, cleanEvidence: input.cleanEvidence };
+        conversation.messages.push(userMessage, assistantMessage);
+        saved = JSON.stringify(conversation);
+        return { turnId: common.turnId, correlationId: input.correlationId, status: input.status ?? "responded", conversation, userMessage, assistantMessage };
+      }),
+    } satisfies Pick<AssistantRepository, "getConversation" | "createFoundationTurn">;
+    const service = new AssistantService(repo as AssistantRepository,
+      { getCapabilities: async () => ({ enabled: true, toolsEnabled: true, providerConfigured: true }) },
+      undefined, undefined, undefined, undefined, undefined, () => ({ decide }),
+      undefined,
+      undefined, undefined, { resolveProvider: async () => ({ enabled: true, provider: "openai", endpoint: "https://provider.invalid", apiKey: "synthetic", model: "gpt-4o-mini", providerMode: "printershero_managed" }) } as any);
+    return { service, repo };
+  }
+
+  test("reads the scoped editor, prepares the requested change, and reloads the bound GO card without editing the quote", async () => {
+    const original = clone(rows(quotes));
+    const lines = clone(rows(quoteLineItems));
+    const { service, repo } = await ordinaryService(async ({ observations, toolCatalog }) => {
+      expect(toolCatalog.map(tool => tool.name).sort()).toEqual(["application.discover", "application.dispatch", "application.inspect"]);
+      if (!observations.length) return dispatch("quotes.inspect_editor", { quoteId: edit.quoteId });
+      expect(observations[0]).toMatchObject({ toolName: "quotes.inspect_editor", status: "succeeded", result: { data: { id: edit.quoteId, revision: 7, label: original[0].label } } });
+      return dispatch("quotes.editor_save", edit);
+    });
+    const turn = await service.createTurn(owner, conversationId, staff, { message: `Review this quote and change its label to ${edit.header.label}.`, context, attachmentIds: [] });
+    expect(getQuoteById).toHaveBeenCalledWith(owner.organizationId, edit.quoteId);
+    expect(repo.createFoundationTurn).toHaveBeenCalledWith(expect.objectContaining({ ...owner, conversationId, mode: "model_driven_v1" }));
+    expect(rows(assistantQuoteIntakeSessions)).toEqual([expect.objectContaining({ ...owner, conversationId, quoteId: edit.quoteId, status: "preview_ready", intakeJson: expect.objectContaining({ kind: "editor_save", request: expect.objectContaining({ header: edit.header }), expectedRevision: 7 }) })]);
+    const session = rows(assistantQuoteIntakeSessions)[0];
+    const reloaded = await service.getConversation(owner, conversationId, staff);
+    const stored = reloaded.messages.find(message => message.role === "assistant" && message.turnId === turn.turnId);
+    expect(stored?.structuredCards).toEqual(turn.assistantMessage.structuredCards);
+    expect(stored?.structuredCards).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: "action_proposal", plan: expect.objectContaining({ action: "quotes.update_draft", quoteId: edit.quoteId, quoteIntakeSessionId: session.id, proposalFingerprint: session.proposalFingerprint, expectedQuoteFingerprint: expect.stringMatching(/^[a-f0-9]{64}$/) }) }),
+    ]));
+    expect(rows(quotes)).toEqual(original);
+    expect(rows(quoteLineItems)).toEqual(lines);
+    expect(rows(auditLogs)).toEqual([]);
+    expect(updateQuote).not.toHaveBeenCalled();
+    expect(priceLineItem).not.toHaveBeenCalled();
+  });
+
+  test("a valid foreign quote ID cannot disclose the other tenant's editor", async () => {
+    const foreign = { ...rows(quotes)[0], id: "quote_foreign", organizationId: "org_foreign", label: "Foreign-only quote label" };
+    rows(quotes).push(foreign);
+    const decide = jest.fn<AssistantOperatorDecisionProvider["decide"]>(async ({ observations }) => {
+      if (!observations.length) return dispatch("quotes.inspect_editor", { quoteId: foreign.id });
+      expect(observations[0]).toMatchObject({ toolName: "quotes.inspect_editor", status: "rejected" });
+      expect(JSON.stringify(observations)).not.toContain(foreign.label);
+      return { kind: "complete", response: "That quote was not available." };
+    });
+    const { service } = await ordinaryService(decide);
+    const turn = await service.createTurn(owner, conversationId, staff, { message: `Read quote ${foreign.id}.`, context, attachmentIds: [] });
+    expect(getQuoteById).toHaveBeenCalledWith(owner.organizationId, foreign.id);
+    expect(turn.assistantMessage.content).toBe("That quote was not available.");
+    expect(JSON.stringify(turn)).not.toContain(foreign.label);
+    expect(rows(assistantQuoteIntakeSessions)).toEqual([]);
+    expect(updateQuote).not.toHaveBeenCalled();
+  });
+});
 
 describe("native Quote label edit through quotes.editor_save and protected quotes.update_draft", () => {
   test("matches the ordinary editor route after GO, preserves historical lines, and replays without a second write", async () => {
