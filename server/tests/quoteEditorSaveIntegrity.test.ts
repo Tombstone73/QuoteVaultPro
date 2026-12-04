@@ -176,6 +176,31 @@ describe("canonical Quote proposal-to-save integrity", () => {
     expect(rows(auditLogs)).toHaveLength(0);
   });
 
+  test("does not mistake PostgreSQL JSONB object-key reordering for a pricing change", async () => {
+    const preview = await prepare({ lines: { update: [{ id: "child", changes: { quantity: 2 } }] } });
+    workflowCorrection = { pbv2SnapshotJson: { totalCents: 5000, selectedOptions: [] } };
+    expect((await execute(preview)).quote.totalCents).toBe(5000);
+  });
+
+  test("reviews native customer billing snapshot effects without replacing a saved destination", async () => {
+    rows(customers).push({ id: "customer", organizationId: "org", companyName: "Synthetic customer", billingStreet1: "123 Billing", billingCountry: "US", alwaysRequireProof: false });
+    Object.assign(rows(quotes)[0], { shipToName: "Saved receiving", shipToAddress1: "456 Destination", shipToCountry: "US" });
+    const preview = await prepare({ header: { customerId: "customer", taxRate: 0 } });
+    expect(preview.changes.find((change) => change.field === "billToAddress1")?.after).toBe("123 Billing");
+    expect(preview.changes.find((change) => change.field === "shipToAddress1")?.after).toBe("456 Destination");
+    await execute(preview);
+    expect(rows(quotes)[0]).toMatchObject({ customerId: "customer", billToAddress1: "123 Billing", shipToAddress1: "456 Destination" });
+  });
+
+  test("includes the shared native deadline projection in before/after review", async () => {
+    Object.assign(rows(quotes)[0], { requestedDueDate: "2026-12-05T00:00:00.000Z", deadlineJson: { requested: { date: "2026-12-05", kind: "date_only", localTime: null, timezone: "America/New_York", instant: null, sourceText: null }, accepted: null } });
+    const preview = await prepare({ header: { requestedDueDate: "2026-12-08T00:00:00.000Z" } });
+    expect(preview.changes.find((change) => change.field === "requestedDueDate")).toMatchObject({ before: "2026-12-05", after: "2026-12-08" });
+    expect(String(preview.changes.find((change) => change.field === "deadlineJson")?.after)).toContain("2026-12-08");
+    await execute(preview);
+    expect(rows(quotes)[0].deadlineJson.requested.date).toBe("2026-12-08");
+  });
+
   test("rejects a review exceeding 200 complete parts instead of presenting truncated changes", async () => {
     const changes = Array.from({ length: 100 }, (_, index) => ({ id: `line_${index}`, changes: { description: "D".repeat(2000), productionNotes: "N".repeat(2000) } }));
     tables.set(quoteLineItems, changes.map((change) => line(change.id)));

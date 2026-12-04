@@ -3,6 +3,7 @@ import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import { assistantQuoteIntakeSessions, customerContacts, customers, organizations, products, quoteListNotes, type AssistantQuoteIntakeSessionRow } from "@shared/schema";
 import { dimensionsForProductPricing } from "@shared/productMeasurementMode";
+import { normalizeLineItemPriceOverride } from "@shared/lineItemPriceOverrides";
 import { db } from "../../db";
 import { storage } from "../../storage";
 import { calculateQuoteAggregateTotals } from "../../routes/helpers/quoteTotals.helpers";
@@ -56,7 +57,10 @@ export const quoteEditorRequestSchema = z.object({
 }).strict().refine((request) => Object.keys(request.header).length > 0 || request.lines.update.length + request.lines.create.length + request.lines.delete.length > 0, "At least one Quote change is required.");
 export type QuoteEditorRequest = z.infer<typeof quoteEditorRequestSchema>;
 type EditorIntake = { kind: "editor_save"; request: QuoteEditorRequest; expectedRevision: number };
-const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+// JSONB does not preserve object-key insertion order. Preserve array order and
+// values, but compare/fingerprint objects independently of serialization order.
+const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value ?? null, (_key, item) => item && typeof item === "object" && !Array.isArray(item)
+  ? Object.fromEntries(Object.keys(item).sort().map((key) => [key, item[key]])) : item)).digest("hex");
 const cents = (value: unknown) => Math.round(Number(value ?? 0) * 100);
 const asDate = (value: unknown) => value ? new Date(String(value)).toISOString().slice(0, 10) : null;
 
@@ -72,13 +76,14 @@ export function quoteEditorReviewedLine(line: any) {
     productId: line.productId, product: line.productName ?? null, variantId: line.variantId ?? null, variantName: line.variantName ?? null,
     productType: line.productType ?? "wide_roll", quantity: Number(line.quantity), width: Number(line.width), height: Number(line.height),
     options: (line.optionSelectionsJson as any)?.selected ?? {},
-    optionLabels: presentQuoteOptionSelections((line.optionSelectionsJson as any)?.selected ?? {}, line.pbv2SnapshotJson).map((option) => `${option.label}: ${option.choice}`),
+    optionLabels: presentQuoteOptionSelections((line.optionSelectionsJson as any)?.selected ?? {}, line.pbv2SnapshotJson).map((option) => `${option.label}: ${option.choice}`).sort(),
     description: line.description ?? null, productionNotes: line.productionNotes ?? null, status: line.status ?? "active",
     requiresDesign: line.requiresDesign ?? false, requiresPrepress: line.requiresPrepress ?? null, requiresProofApproval: line.requiresProofApproval ?? null,
     designSnapshot: Object.fromEntries(designSnapshotFields.map((field) => [field, line[field] ?? null])),
     displayOrder: line.displayOrder ?? 0, parentLineItemId: line.parentLineItemId ?? null, lineItemRole: line.lineItemRole ?? "standalone",
     parentPriceMode: line.parentPriceMode ?? null, childCalculatedTotalCents: line.childCalculatedTotalCents ?? null,
-    manualPriceReason: line.overrideReason ?? null, totalCents: cents(line.linePrice), isTaxable: line.isTaxableSnapshot ?? null,
+    priceOverride: normalizeLineItemPriceOverride(line.specsJson?.priceOverride ?? line.priceOverride, line.overridePriceCents).override,
+    manualPriceReason: line.overrideReason ?? null, pricingVersion: line.pbv2TreeVersionId ?? null, totalCents: cents(line.linePrice), isTaxable: line.isTaxableSnapshot ?? null,
   };
 }
 
@@ -98,7 +103,7 @@ export function completeQuoteEditorChanges(changes: QuoteDraftUpdatePreview["cha
 const reviewHeaderValue = (field: string, value: unknown) => value == null ? null : field === "requestedDueDate" ? asDate(value) : ["taxRate", "discountAmount", "shippingCents"].includes(field) ? Number(value) : value;
 type ReviewedSave = { header: Record<string, unknown>; lines: any[]; totals: ReturnType<typeof calculateQuoteAggregateTotals> };
 export function assertQuoteEditorReviewMatches(expected: ReviewedSave, actual: any, created: Array<{ clientKey: string; id: string }>) {
-  const matchesHeader = Object.entries(expected.header).every(([field, value]) => JSON.stringify(reviewHeaderValue(field, actual[field])) === JSON.stringify(reviewHeaderValue(field, value)));
+  const matchesHeader = Object.entries(expected.header).every(([field, value]) => hash(reviewHeaderValue(field, actual[field])) === hash(reviewHeaderValue(field, value)));
   const actualLines = new Map<string, any>((actual.lineItems ?? []).map((line: any) => [line.id, line]));
   const createdIds = new Map(created.map((line) => [line.clientKey, line.id]));
   const matchesLines = actualLines.size === expected.lines.length && expected.lines.every((line) => {
@@ -280,8 +285,8 @@ export class QuoteEditorOperationService {
     const [listNote] = request.header.tags !== undefined ? await db.select({ listLabel: quoteListNotes.listLabel }).from(quoteListNotes).where(and(eq(quoteListNotes.organizationId, organizationId), eq(quoteListNotes.quoteId, quote.id))).limit(1) : [];
     const [priorContact] = request.header.contactId !== undefined && quote.contactId ? await db.select({ firstName: customerContacts.firstName, lastName: customerContacts.lastName }).from(customerContacts).where(and(eq(customerContacts.organizationId, organizationId), eq(customerContacts.id, quote.contactId))).limit(1) : [];
     const headerBefore = (field: string) => field === "tags" ? listNote?.listLabel ?? null : (quote as any)[field];
-    const headerAfter = (field: string, value: unknown) => field === "customerId" ? targetCustomer?.companyName ?? null : field === "contactId" ? targetContact ? `${targetContact.firstName ?? ""} ${targetContact.lastName ?? ""}`.trim() : null : field === "requestedDueDate" ? asDate(value) : value;
-    const headerBeforeLabel = (field: string) => field === "customerId" ? quote.customerName ?? null : field === "contactId" ? priorContact ? `${priorContact.firstName ?? ""} ${priorContact.lastName ?? ""}`.trim() : quote.contactId ?? null : headerBefore(field);
+    const headerAfter = (field: string, value: unknown) => field === "customerId" ? targetCustomer?.companyName ?? null : field === "contactId" ? targetContact ? `${targetContact.firstName ?? ""} ${targetContact.lastName ?? ""}`.trim() : null : field === "requestedDueDate" ? asDate(value) : field === "tags" && Array.isArray(value) ? value.map((tag) => String(tag).trim()).filter(Boolean).join(", ") || null : value;
+    const headerBeforeLabel = (field: string) => field === "customerId" ? quote.customerName ?? null : field === "contactId" ? priorContact ? `${priorContact.firstName ?? ""} ${priorContact.lastName ?? ""}`.trim() : quote.contactId ?? null : field === "requestedDueDate" ? asDate(headerBefore(field)) : headerBefore(field);
     const payload = quoteEditorSaveBodySchema.parse({ expectedRevision: quote.revision, header, lines: { update: updates, create: creates, delete: request.lines.delete } });
     const projectedHeader = await projectQuoteEditorHeader(organizationId, quote, payload.header);
     const changes = completeQuoteEditorChanges([...Object.entries({ ...projectedHeader, ...(request.header.tags === undefined ? {} : { tags: request.header.tags }) }).map(([field, after]) => ({ field, before: display(headerBeforeLabel(field)), after: display(headerAfter(field, after)) })), ...lineChanges]);
