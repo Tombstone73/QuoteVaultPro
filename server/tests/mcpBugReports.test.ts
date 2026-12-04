@@ -36,9 +36,9 @@ beforeAll(async () => {
     MCP_DEV_ENABLED: "true", RAILWAY_ENVIRONMENT_NAME: "dev",
     MCP_DEV_RESOURCE_URL: "https://api-dev.printershero.com/mcp",
     MCP_DEV_ISSUER: "https://identity.example.com",
-    MCP_DEV_JWKS_URL: "https://identity.example.com/jwks",
-    MCP_DEV_INTROSPECTION_URL: "https://identity.example.com/introspect",
-    MCP_DEV_INTROSPECTION_CLIENT_ID: "resource-server", MCP_DEV_INTROSPECTION_CLIENT_SECRET: "test-only",
+    MCP_DEV_JWKS_URL: "https://identity.example.com/.well-known/jwks.json",
+    MCP_DEV_INTROSPECTION_URL: "https://identity.example.com/admin/oauth2/introspect",
+    ORY_CHATGPT_CLIENT_ID: "chatgpt-test", ORY_DEV_API_KEY: "test-only-project-key",
   });
   app = express();
   app.use(express.json());
@@ -72,7 +72,10 @@ beforeEach(() => {
     currentReview: { status: "completed", summary: "Likely cause" },
   });
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-    if (String(input) === "https://identity.example.com/introspect") {
+    if (String(input) === "https://identity.example.com/admin/oauth2/introspect") {
+      expect(init?.method).toBe("POST");
+      expect((init?.headers as Record<string, string>)?.Authorization).toBe("Bearer test-only-project-key");
+      expect((init?.body as URLSearchParams)?.get("token")).toBe(token);
       return new Response(JSON.stringify({ active, sub: "user_1", client_id: "chatgpt-test", aud: ["https://api-dev.printershero.com/mcp"],
         ext: { ph_user_id: "user_1", ph_org_id: introspectedOrg }, scope: "bug_reports:read",
         exp: expiresAt }), { status: 200 });
@@ -86,7 +89,8 @@ describe("DEV MCP resource server", () => {
     expect(getMcpDevConfig({ MCP_DEV_ENABLED: "false" } as NodeJS.ProcessEnv)).toBeNull();
     expect(getMcpDevConfig({ ...process.env, RAILWAY_ENVIRONMENT_NAME: "production" })).toBeNull();
     expect(getMcpDevConfig({ ...process.env, MCP_DEV_RESOURCE_URL: "https://api.printershero.com/mcp" })).toBeNull();
-    expect(getMcpDevConfig({ ...process.env, MCP_DEV_INTROSPECTION_CLIENT_SECRET: "" })).toBeNull();
+    expect(getMcpDevConfig({ ...process.env, ORY_DEV_API_KEY: "" })).toBeNull();
+    expect(getMcpDevConfig({ ...process.env, MCP_DEV_INTROSPECTION_URL: "https://identity.example.com/oauth2/introspect" })).toBeNull();
   });
 
   it("advertises protected resource metadata but rejects sessions and missing bearer tokens", async () => {
@@ -179,6 +183,13 @@ describe("DEV MCP resource server", () => {
     expect((await request(app).post("/mcp").set("Authorization", `Bearer ${token}`).send({})).status).toBe(401);
     jwtVerify.mockResolvedValue({ payload: { sub: "employee_1", ph_user_id: "user_1", ph_org_id: "org_2", aud: audience,
       client_id: "chatgpt-test", scope: "bug_reports:read", exp: expiresAt } });
+    expect((await request(app).post("/mcp").set("Authorization", `Bearer ${token}`).send({})).status).toBe(401);
+    expect(readSharedBugReport).not.toHaveBeenCalled();
+  });
+
+  it("rejects a valid token issued to another OAuth client", async () => {
+    jwtVerify.mockResolvedValue({ payload: { sub: "user_1", ph_user_id: "user_1", ph_org_id: "org_1", aud: audience,
+      client_id: "different-client", scope: "bug_reports:read", exp: expiresAt } });
     expect((await request(app).post("/mcp").set("Authorization", `Bearer ${token}`).send({})).status).toBe(401);
     expect(readSharedBugReport).not.toHaveBeenCalled();
   });

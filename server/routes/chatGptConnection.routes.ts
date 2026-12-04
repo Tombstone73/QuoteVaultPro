@@ -75,7 +75,7 @@ export function registerChatGptConnectionRoutes(app: Express, tenantContext: Req
     if (!challenge) return res.status(400).json({ error: "invalid_consent_challenge" });
     try {
       const { data } = await ory.getOAuth2ConsentRequest({ consentChallenge: challenge });
-      const valid = validChatGptRequest(data, config);
+      const valid = validChatGptRequest(data, config, true);
       if (!valid || data.skip === true || data.subject !== actorId(req)) return res.status(403).json({ error: "untrusted_oauth_request" });
       if (req.get("accept")?.includes("text/html")) {
         return res.redirect(303, `${config.webOrigin}/settings/ai?chatgpt_consent=${encodeURIComponent(challenge)}`);
@@ -104,7 +104,7 @@ export function registerChatGptConnectionRoutes(app: Express, tenantContext: Req
     delete session(req).chatgptConsent;
     try {
       const { data } = await ory.getOAuth2ConsentRequest({ consentChallenge: challenge });
-      const valid = validChatGptRequest(data, config);
+      const valid = validChatGptRequest(data, config, true);
       if (!valid || data.skip === true || data.subject !== actorId(req)) return res.status(403).json({ error: "untrusted_oauth_request" });
       const response = req.body.approve
         ? await ory.acceptOAuth2ConsentRequest({ consentChallenge: challenge, acceptOAuth2ConsentRequest: {

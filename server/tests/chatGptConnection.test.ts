@@ -4,7 +4,7 @@ import request from "supertest";
 
 const resource = "https://api-dev.printershero.com/mcp";
 const config = { apiBaseUrl: "https://ory-dev.example.com", apiKey: "test", redirectUri: "https://chatgpt.com/connector/oauth/test",
-  resource, issuer: "https://ory-dev.example.com", webOrigin: "https://dev.printershero.com" };
+  clientId: "chatgpt-test", resource, issuer: "https://ory-dev.example.com", webOrigin: "https://dev.printershero.com" };
 const getOAuth2LoginRequest = jest.fn<(...args: any[]) => Promise<any>>();
 const acceptOAuth2LoginRequest = jest.fn<(...args: any[]) => Promise<any>>();
 const getOAuth2ConsentRequest = jest.fn<(...args: any[]) => Promise<any>>();

@@ -4,6 +4,7 @@ export type OryDevConfig = {
   apiBaseUrl: string;
   apiKey: string;
   redirectUri: string;
+  clientId: string;
   resource: string;
   issuer: string;
   webOrigin: string;
@@ -23,7 +24,7 @@ export function getOryDevConfig(env: NodeJS.ProcessEnv = process.env): OryDevCon
         !/^\/connector\/oauth\/[A-Za-z0-9_-]+$/.test(redirect.pathname) ||
         redirect.search || redirect.hash) return null;
     if (web.origin !== "https://dev.printershero.com") return null;
-    return { apiBaseUrl: apiBase.origin, apiKey: env.ORY_DEV_API_KEY, redirectUri: redirect.href,
+    return { apiBaseUrl: apiBase.origin, apiKey: env.ORY_DEV_API_KEY, redirectUri: redirect.href, clientId: mcp.clientId,
       resource: mcp.resource, issuer: mcp.issuer, webOrigin: web.origin };
   } catch { return null; }
 }

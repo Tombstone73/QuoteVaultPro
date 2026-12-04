@@ -11,13 +11,13 @@ import { redactReportText } from "../lib/bugReportSharing";
 
 const SCOPE = "bug_reports:read";
 const ALLOWED_TOKEN_SCOPES = new Set([SCOPE, "offline_access", "openid", "email", "profile"]);
-type McpConfig = {
+export type McpConfig = {
   resource: string;
   issuer: string;
   jwks: string;
   introspection: string;
   clientId: string;
-  clientSecret: string;
+  oryApiKey: string;
 };
 
 function httpsUrl(value: string | undefined): URL | null {
@@ -34,12 +34,13 @@ export function getMcpDevConfig(env: NodeJS.ProcessEnv = process.env): McpConfig
   const issuer = httpsUrl(env.MCP_DEV_ISSUER);
   const jwks = httpsUrl(env.MCP_DEV_JWKS_URL);
   const introspection = httpsUrl(env.MCP_DEV_INTROSPECTION_URL);
-  if (!resource || !issuer || !jwks || !introspection || !env.MCP_DEV_INTROSPECTION_CLIENT_ID || !env.MCP_DEV_INTROSPECTION_CLIENT_SECRET) return null;
-  if (resource.pathname !== "/mcp" || resource.search || issuer.search ||
+  if (!resource || !issuer || !jwks || !introspection || !env.ORY_CHATGPT_CLIENT_ID?.trim() || !env.ORY_DEV_API_KEY?.trim()) return null;
+  if (resource.pathname !== "/mcp" || resource.search || issuer.search || issuer.pathname !== "/" ||
       !["api-dev.printershero.com", "dev.printershero.com"].includes(resource.hostname)) return null;
+  if (introspection.href !== new URL("/admin/oauth2/introspect", issuer).href ||
+      jwks.href !== new URL("/.well-known/jwks.json", issuer).href) return null;
   return { resource: resource.href, issuer: env.MCP_DEV_ISSUER!.trim(), jwks: jwks.href,
-    introspection: introspection.href, clientId: env.MCP_DEV_INTROSPECTION_CLIENT_ID,
-    clientSecret: env.MCP_DEV_INTROSPECTION_CLIENT_SECRET };
+    introspection: introspection.href, clientId: env.ORY_CHATGPT_CLIENT_ID.trim(), oryApiKey: env.ORY_DEV_API_KEY.trim() };
 }
 
 function unauthorized(req: Request, res: import("express").Response, resource: string, error = "invalid_token") {
@@ -74,21 +75,27 @@ export function registerMcpBugReportRoutes(app: Express, tenantContext: RequestH
     if (!match) return unauthorized(req, res, config.resource);
     try {
       const { payload } = await jwtVerify(match[1], keySet, { issuer: config.issuer, audience: config.resource, algorithms: ["RS256", "ES256"] });
-      const userId = payload.ph_user_id;
-      const orgId = payload.ph_org_id;
+      const signedExtra = payload.ext && typeof payload.ext === "object" && !Array.isArray(payload.ext)
+        ? payload.ext as Record<string, unknown> : null;
+      const userId = payload.ph_user_id ?? signedExtra?.ph_user_id;
+      const orgId = payload.ph_org_id ?? signedExtra?.ph_org_id;
       const scopes = typeof payload.scope === "string" ? payload.scope.split(/\s+/) : Array.isArray(payload.scp) ? payload.scp : [];
       const signedAudiences = Array.isArray(payload.aud) ? payload.aud : typeof payload.aud === "string" ? [payload.aud] : [];
       if (!payload.sub || payload.sub !== userId || typeof payload.exp !== "number" || payload.exp <= Date.now() / 1000 ||
-          typeof userId !== "string" || !userId || typeof orgId !== "string" || !orgId || !scopes.includes(SCOPE) ||
+          typeof userId !== "string" || !userId || typeof orgId !== "string" || !orgId ||
+          (payload.ph_user_id !== undefined && signedExtra?.ph_user_id !== undefined && payload.ph_user_id !== signedExtra.ph_user_id) ||
+          (payload.ph_org_id !== undefined && signedExtra?.ph_org_id !== undefined && payload.ph_org_id !== signedExtra.ph_org_id) ||
+          !scopes.includes(SCOPE) ||
           scopes.some((scope) => !ALLOWED_TOKEN_SCOPES.has(scope)) ||
           signedAudiences.length !== 1 || signedAudiences[0] !== config.resource) {
         return unauthorized(req, res, config.resource, "insufficient_scope");
       }
-      // RFC 7662 check on every call catches revocation and disabled provider sessions.
+      // Ory Network's admin introspection uses a project API key, not public-client Basic auth.
+      // Check every call so provider revocation takes effect without a local token cache.
       const check = await fetch(config.introspection, { method: "POST",
-        headers: { Authorization: `Basic ${Buffer.from(`${config.clientId}:${config.clientSecret}`).toString("base64")}`,
+        headers: { Authorization: `Bearer ${config.oryApiKey}`,
           "Content-Type": "application/x-www-form-urlencoded" },
-        body: new URLSearchParams({ token: match[1], token_type_hint: "access_token" }),
+        body: new URLSearchParams({ token: match[1] }),
         signal: AbortSignal.timeout(5000) });
       if (!check.ok) return unauthorized(req, res, config.resource);
       const active = await check.json() as Record<string, unknown>;
@@ -99,7 +106,7 @@ export function registerMcpBugReportRoutes(app: Express, tenantContext: RequestH
       if (active.active !== true || active.sub !== payload.sub || active.sub !== userId ||
           extra?.ph_user_id !== userId || extra?.ph_org_id !== orgId ||
           audiences.length !== 1 || audiences[0] !== config.resource ||
-          typeof payload.client_id !== "string" || active.client_id !== payload.client_id ||
+          payload.client_id !== config.clientId || active.client_id !== config.clientId ||
           active.exp !== payload.exp || active.exp <= Date.now() / 1000 ||
           activeScopes.length !== scopes.length || activeScopes.some((scope) => !scopes.includes(scope)) ||
           !activeScopes.includes(SCOPE)) return unauthorized(req, res, config.resource);

@@ -34,14 +34,18 @@ beforeAll(async () => {
   jwks = { keys: [{ ...(await exportJWK(pair.publicKey)), kid: "dev-key", alg: "RS256", use: "sig" }] };
   Object.assign(process.env, {
     MCP_DEV_ENABLED: "true", RAILWAY_ENVIRONMENT_NAME: "dev", MCP_DEV_RESOURCE_URL: resource,
-    MCP_DEV_ISSUER: issuer, MCP_DEV_JWKS_URL: `${issuer}/jwks`, MCP_DEV_INTROSPECTION_URL: `${issuer}/introspect`,
-    MCP_DEV_INTROSPECTION_CLIENT_ID: "resource-server", MCP_DEV_INTROSPECTION_CLIENT_SECRET: "test-only",
+    MCP_DEV_ISSUER: issuer, MCP_DEV_JWKS_URL: `${issuer}/.well-known/jwks.json`, MCP_DEV_INTROSPECTION_URL: `${issuer}/admin/oauth2/introspect`,
+    ORY_CHATGPT_CLIENT_ID: "chatgpt-test", ORY_DEV_API_KEY: "test-only-project-key",
   });
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-    if (String(input) === `${issuer}/jwks`) return new Response(JSON.stringify(jwks), { status: 200 });
-    if (String(input) === `${issuer}/introspect`) return new Response(JSON.stringify({ active, sub: "user_1",
+    if (String(input) === `${issuer}/.well-known/jwks.json`) return new Response(JSON.stringify(jwks), { status: 200 });
+    if (String(input) === `${issuer}/admin/oauth2/introspect`) {
+      expect(init?.method).toBe("POST");
+      expect((init?.headers as Record<string, string>)?.Authorization).toBe("Bearer test-only-project-key");
+      return new Response(JSON.stringify({ active, sub: "user_1",
       client_id: "chatgpt-test", aud: [resource], scope: "bug_reports:read", exp: expiresAt,
       ext: { ph_user_id: "user_1", ph_org_id: introspectedOrg } }), { status: 200 });
+    }
     return originalFetch(input, init);
   }) as typeof fetch;
   const { registerMcpBugReportRoutes } = await import("../routes/mcpBugReports.routes");
@@ -69,8 +73,11 @@ beforeEach(() => {
 });
 
 async function signedToken(overrides: { signingKey?: typeof privateKey; issuer?: string; audience?: string | string[];
-  expiresAt?: number } = {}) {
-  return new SignJWT({ ph_user_id: "user_1", ph_org_id: "org_1", client_id: "chatgpt-test", scope: "bug_reports:read" })
+  expiresAt?: number; nestedClaims?: boolean } = {}) {
+  const phClaims = overrides.nestedClaims
+    ? { ext: { ph_user_id: "user_1", ph_org_id: "org_1" } }
+    : { ph_user_id: "user_1", ph_org_id: "org_1" };
+  return new SignJWT({ ...phClaims, client_id: "chatgpt-test", scope: "bug_reports:read" })
     .setProtectedHeader({ alg: "RS256", kid: "dev-key" }).setIssuer(overrides.issuer ?? issuer)
     .setAudience(overrides.audience ?? resource).setSubject("user_1")
     .setExpirationTime(overrides.expiresAt ?? expiresAt).sign(overrides.signingKey ?? privateKey);
@@ -107,5 +114,17 @@ describe("MCP real JWT verification", () => {
     active = true;
     expect((await request(app).post("/mcp").set("Authorization", `Bearer ${await signedToken()}`).send({})).status).toBe(401);
     expect(readSharedBugReport).not.toHaveBeenCalled();
+  });
+
+  it("accepts Ory's signed ext claims when they match introspection", async () => {
+    const bearer = await signedToken({ nestedClaims: true });
+    const client = new Client({ name: "ory-ext-test", version: "1.0.0" });
+    const transport = new StreamableHTTPClientTransport(new URL(`${baseUrl}/mcp`), { requestInit: { headers: { Authorization: `Bearer ${bearer}` } } });
+    try {
+      await client.connect(transport);
+      const result = await client.callTool({ name: "titanos_get_bug_report", arguments: { reference: "F-0020" } });
+      expect(result.isError).not.toBe(true);
+      expect(JSON.stringify(result)).toContain("Synthetic report");
+    } finally { await client.close(); }
   });
 });

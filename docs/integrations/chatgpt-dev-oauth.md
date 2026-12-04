@@ -1,23 +1,50 @@
 # DEV ChatGPT OAuth connection
 
-The PH MCP bug-report resource and the PH login/consent bridge remain disabled until the DEV OAuth configuration is complete. No Ory project, issuer, client registration, or ChatGPT installation is provisioned by this change.
+## Verified public Ory project metadata (December 4, 2026)
 
-## Selected provider
+- Issuer and Ory API base: `https://eloquent-hamilton-ecxski62qx.projects.oryapis.com`
+- Authorization endpoint: `https://eloquent-hamilton-ecxski62qx.projects.oryapis.com/oauth2/auth`
+- Token endpoint: `https://eloquent-hamilton-ecxski62qx.projects.oryapis.com/oauth2/token`
+- JWT keys: `https://eloquent-hamilton-ecxski62qx.projects.oryapis.com/.well-known/jwks.json`
+- Revocation endpoint: `https://eloquent-hamilton-ecxski62qx.projects.oryapis.com/oauth2/revoke`
+- Ory Network admin introspection: `https://eloquent-hamilton-ecxski62qx.projects.oryapis.com/admin/oauth2/introspect`
+- DEV resource: `https://api-dev.printershero.com/mcp`
+- Public client ID: `a808d1a3-5566-4a9e-a4e6-38822606621d`
+- Exact ChatGPT redirect URI: `https://chatgpt.com/connector/oauth/LVeaLsCbAAN2`
 
-Ory OAuth2/Hydra is the proposed managed authorization server. Its custom login and consent URLs can delegate employee authentication to the existing PH session, so Ory does not need a second employee directory. Ory manages authorization codes, PKCE, token signing, refresh, registration, and revocation. The PH bridge accepts only a registered client with the exact ChatGPT redirect URI and DEV resource audience. The provider integration must pass the checks below before `MCP_DEV_ENABLED=true` is set.
+Both OAuth and OpenID discovery advertise authorization code and PKCE `S256`; the public JWKS has signing keys. Neither discovery document advertises an introspection URL, a dynamic registration URL, or RFC 9207 authorization-response issuer support. An unauthenticated dummy-token request to the admin introspection URL returned HTTP 401. The existing ChatGPT client is a user-defined public client, so use its configured client ID and connection-specific redirect URI. Do not select DCR or the stable callback based on these metadata documents.
 
-## Provider and application setup
+Ory Network's admin introspection is `POST /admin/oauth2/introspect` with an `application/x-www-form-urlencoded` `token` field and a project API key in `Authorization: Bearer`. The public OAuth client has no secret and cannot authenticate this admin call. The project API key is server-side only. PH still verifies the JWT signature, issuer, exact DEV audience, scope, signed PH claims, matching introspection claims, and current PH membership and owner/admin permission on every report call.
 
-1. Obtain approval for an isolated Ory DEV project and any plan or infrastructure changes. Create it outside MAIN. Record its actual HTTPS issuer, public authorization server URL, admin API URL, JWKS URL, and introspection URL from provider discovery. Do not infer these values from an example.
-2. Configure Ory custom login URL as `https://dev.printershero.com/api/ai/connections/chatgpt/oauth/login` and consent URL as `https://dev.printershero.com/api/ai/connections/chatgpt/oauth/consent`. Ory must send its login/consent challenge in the corresponding query parameter. Keep explicit consent enabled and Ory consent remembering disabled. Restrict Ory to the DEV `bug_reports:read` scope and the exact resource `https://api-dev.printershero.com/mcp` (or the actual DEV MCP URL if served on the permitted `dev.printershero.com` host).
-3. Configure Ory JWT access tokens with a signing algorithm accepted by PH (RS256 or ES256) and with top-level `ph_user_id` and `ph_org_id` claims from the PH consent session. Introspection must expose those same claims in `ext`; it must also return `active`, `sub`, `client_id`, `aud`, `scope`, and `exp`. The JWT must contain the same `client_id`, subject, scope, audience, and expiry. PH rejects any mismatch and checks introspection on every tool call. Confirm Ory's exact claim configuration and payload shape with a real issued token before enablement.
-4. Obtain the exact ChatGPT OAuth redirect URI from the actual ChatGPT MCP connection setup. Configure that one URI for the Ory client. The bridge currently accepts only the connection-specific `https://chatgpt.com/connector/oauth/{callback_id}` form because Ory's authorization-response issuer identification has not been validated for this project. If using dynamic client registration, configure and restrict Ory's DCR to issue a client with that URI, authorization-code and refresh-token grants, the exact DEV resource audience, and an allowed token endpoint authentication method. Do not assume a stable callback or client registration mode is supported for this ChatGPT installation.
-5. Verify Ory authorization-server metadata at the actual issuer: authorization and token endpoints, JWKS, introspection, revocation, `S256` PKCE, resource indicators, refresh-token support, and the chosen client registration mode. Check whether Ory advertises authorization-response issuer identification. If not, use ChatGPT's connection-specific callback URI. Confirm PH's protected-resource metadata at `/.well-known/oauth-protected-resource/mcp` and `/.well-known/oauth-protected-resource` returns the exact issuer and resource. Do not enable MCP until these checks pass.
-6. Set DEV Railway secrets with actual verified values: `MCP_DEV_RESOURCE_URL`, `MCP_DEV_ISSUER`, `MCP_DEV_JWKS_URL`, `MCP_DEV_INTROSPECTION_URL`, `MCP_DEV_INTROSPECTION_CLIENT_ID`, `MCP_DEV_INTROSPECTION_CLIENT_SECRET`, `ORY_DEV_API_BASE_URL`, `ORY_DEV_API_KEY`, `ORY_CHATGPT_REDIRECT_URI`, and `APP_PUBLIC_WEB_ORIGIN=https://dev.printershero.com`. The introspection client needs permission to inspect these access tokens. Set `MCP_DEV_ENABLED=true` and verify `RAILWAY_ENVIRONMENT_NAME=dev` only after the provider check and isolated flow test. Never put these credentials in Vercel client variables, Git, or MAIN.
-7. In ChatGPT, add the DEV MCP endpoint shown in Settings → AI Settings → External Connections → ChatGPT, choose OAuth, complete the PH login and explicit consent, then call `titanos_get_bug_report` for F-0020. The employee must be an active PH owner/admin in the chosen organization. PH Settings shows whether an Ory authorization exists for the employee and current organization; it cannot confirm whether the MCP connection was installed in ChatGPT.
+## Required DEV settings
 
-## Pre-enable acceptance checks
+Set these **only in Railway DEV** after the project settings pass preflight and the controlled DEV OAuth test is ready. Use the actual public client ID and exact redirect URI from its ChatGPT configuration. Keep the key out of Git, Vercel client variables, ChatGPT, and MAIN.
 
-Use an isolated DEV employee and a cross-organization/portal identity. Complete a real Ory authorization-code + PKCE S256 exchange, inspect issuer/audience/scope/PH claims and introspection, call the MCP tool, revoke consent and verify the access token is rejected, and verify refresh cannot restore access after revocation. Check that role removal and org membership removal deny access. Test the exact ChatGPT redirect and registration path. These checks require a provisioned provider and cannot be substituted with the repository's simulated provider tests.
+| Variable | Value or source |
+| --- | --- |
+| `MCP_DEV_ENABLED` | `true` only for the controlled DEV acceptance run after provider preflight |
+| `MCP_DEV_RESOURCE_URL` | `https://api-dev.printershero.com/mcp` |
+| `MCP_DEV_ISSUER` | `https://eloquent-hamilton-ecxski62qx.projects.oryapis.com` |
+| `MCP_DEV_JWKS_URL` | `https://eloquent-hamilton-ecxski62qx.projects.oryapis.com/.well-known/jwks.json` |
+| `MCP_DEV_INTROSPECTION_URL` | `https://eloquent-hamilton-ecxski62qx.projects.oryapis.com/admin/oauth2/introspect` |
+| `ORY_DEV_API_BASE_URL` | `https://eloquent-hamilton-ecxski62qx.projects.oryapis.com` |
+| `ORY_DEV_API_KEY` | Ory project API key; secret, never the public OAuth client ID |
+| `ORY_CHATGPT_CLIENT_ID` | `a808d1a3-5566-4a9e-a4e6-38822606621d` |
+| `ORY_CHATGPT_REDIRECT_URI` | `https://chatgpt.com/connector/oauth/LVeaLsCbAAN2` |
+| `APP_PUBLIC_WEB_ORIGIN` | `https://dev.printershero.com` |
 
-The Settings revoke action uses Ory's consent request IDs so it revokes only the employee's matching organization grants. Confirm the selected Ory project revokes access and refresh token chains by consent request ID. The OAuth bridge is disabled when any required configuration is missing. The MCP endpoint remains absent unless DEV `MCP_DEV_ENABLED=true` and its resource-server configuration is complete. No PH session cookie is accepted by `/mcp`.
+Remove the obsolete `MCP_DEV_INTROSPECTION_CLIENT_ID` and `MCP_DEV_INTROSPECTION_CLIENT_SECRET` variables if they were staged; they are not used by Ory Network admin introspection. `RAILWAY_ENVIRONMENT_NAME` must be `dev` or `development` for the route to register. No change to MAIN is needed.
+
+## Ory and ChatGPT configuration
+
+1. Ory's custom login URL is `https://dev.printershero.com/api/ai/connections/chatgpt/oauth/login` and consent URL is `https://dev.printershero.com/api/ai/connections/chatgpt/oauth/consent`; both were verified in the DEV console. PH's existing employee session remains authoritative. The public client has explicit consent (`skip_consent=false`).
+2. The existing public client has authorization-code and refresh-token grants, `token_endpoint_auth_method=none`, the `bug_reports:read` scope, the exact ChatGPT redirect URI above, and the DEV MCP audience. The PH bridge pins its client ID. Ory's **Require PKCE for public clients** and **Enable OAuth2 for MCP** switches were enabled in the DEV project on December 4, 2026. ChatGPT's pending user-defined-client draft has **Server supports PKCE (S256)** checked and base scopes `bug_reports:read` and `offline_access`; it has not been submitted.
+3. The authorization request must include `resource=https://api-dev.printershero.com/mcp`. Ory returns this in consent `requested_resources`; the PH bridge grants that exact value in `grant_access_token_audience`. `requested_access_token_audience` can be empty for a resource-indicator request.
+4. Configure JWT access tokens. Ory may put PH consent values `ph_user_id` and `ph_org_id` inside the signed JWT `ext` object or promote them to top-level signed claims; PH accepts either only when they agree with each other and with introspection `ext`. Introspection must also return matching `sub`, `client_id`, `aud`, `scope`, and `exp`. Verify the real payload; the API remains closed if Ory's actual claim shape differs. The JWT `sub` must equal the PH user ID.
+5. The Settings revoke action uses Ory consent request IDs to revoke only the employee's matching organization grants. Verify the project's access and refresh token chains become inactive after revocation.
+
+## Remaining provider-backed acceptance
+
+The project API key and employee test session are not available in this repository. With approved DEV access, run a real authorization-code + PKCE S256 exchange; inspect the issued token and admin introspection response; retrieve an F-0020-style report; then verify revocation, refresh rejection, cross-organization denial, removed-member denial, portal-user denial, and forged/expired/wrong-issuer/wrong-audience rejection. Check the actual ChatGPT connection after its configuration is submitted. Local cryptographic and HTTP tests do not establish this provider-backed result.
+
+The MCP route and PH bridge remain absent until `MCP_DEV_ENABLED=true` and all required DEV configuration is complete. PH session cookies are rejected by `/mcp`.
