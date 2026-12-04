@@ -82,6 +82,7 @@ function raster(width:number,height:number,content:string) {
   return sharp(Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}"><rect width="100%" height="100%" fill="white"/>${content}</svg>`)).png().toBuffer();
 }
 test.each([
+  ...['Tax: $0.00', ''].map(reply => ['GRIMCO', reported, 'BL-PP541507030', 'IM2201-54', reply, 'postfixed omitted checkpoint']),
   ...['Tax: $0.00', ''].map(reply => ['GRIMCO', reported, 'BL-PP541507030', 'IM2201-54', reply, 'postfixed supplier rows']),
   ['GRIMCO', reported, 'BL-PP541507030', 'IM2201-54', '', 'fresh'],
   ['Cascade Supply', 'Please turn this confirmation into a draft purchase order.', 'CS-PAPER-7', 'CS-BLUE-4', '', 'fresh'],
@@ -91,7 +92,8 @@ test.each([
   ['GRIMCO', reported, 'BL-PP541507030', 'IM2201-54', '0', 'footer metadata and unit Yes'],
   ...["It's tax free", '0.00'].flatMap(answer=>['fresh','legacy tax first'].map(order=>['GRIMCO', reported, 'BL-PP541507030', 'IM2201-54', answer, order])),
 ])('%s: %s (%s, %s); staff tax reply: "%s" (%s)', async (vendorName, goal, film, laminate, reply, order) => {
-  const postfixed = order === 'postfixed supplier rows';
+  const revise = order === 'postfixed omitted checkpoint';
+  const postfixed = revise || order === 'postfixed supplier rows';
   const lines = [[film, 'Film', '2', '238.00', '476.00'], [laminate, 'Laminate', '3', '163.98', '491.94']].map(([vendorSku, name, quantity, unitCost, lineTotal]) => {
     if (postfixed) {
       const descriptionRows = name === 'Film' ? ['Briteline 70/30 Precision Perf', `54" x 150'`] : ['Briteline eSeries IM2201/IM2203', '54" x 50 yd'];
@@ -112,7 +114,7 @@ test.each([
   const scanned = order === 'scanned second page', rasterTotal = order === 'raster-only total';
   const missingClose = order === 'omitted raster closing amount';
   const hiddenFooter = order === 'image-only financial footer';
-  if (missingClose) evidence.otherSourceValues=[];
+  if (missingClose || revise) evidence.otherSourceValues=[];
   if (rasterTotal) Object.assign(evidence, { tax:'1.25', total:'969.19' });
   // Generated searchable PDF, not a supplier original. Each product occupies
   // several visual rows. Ordinary PDFs are flattened per page by production extraction.
@@ -200,7 +202,7 @@ test.each([
     expect(reader).toEqual(scoped); expect(id).toBe(attachmentId);
     return {original:{attachmentId:id,fileRecordId:'fixture-original',fileName,mimeType:extracted.mimeType,sha256:createHash('sha256').update(buffer).digest('hex')},text,...purchasingTextCoverage(extracted)};
   };
-  const options={ attachmentIds: [attachmentId] };
+  const options={ attachmentIds: [attachmentId], ...(revise && {offered:new Set<string>()}) };
   const binding = createVendorPurchasingBinding(options, deps);
   const args = { mode: 'extract', target:'draft', attachmentId, evidence };
   const steps:Step[] = [{ tool: 'application.operations', args: { operation } }, { tool: 'attachments.inspect', args: { attachmentId } },
@@ -215,10 +217,56 @@ test.each([
         sourceAttachmentId:attachmentId,references:l.printed.map(quote=>({quote}))}];
      })}})};
   const clickFirst=order==='footer metadata and unit Yes';
+  const tools=[...createApplicationOperationTools([binding]), ...createAssistantAttachmentAnalysisTools({ readFile })];
+  if (revise) {
+    let handoff:{mode:'revise_evidence';expectedVersion:number;attachmentId:string};
+    let secondPage:number;
+    // Use the inspected document's character range, not its fixture buffer or a page-relative quote.
+    steps[2]!.args=inspection=>{
+      secondPage=inspection.startCharacter + inspection.text.indexOf('[PDF page 2]');
+      expect(secondPage).toBeGreaterThan(inspection.startCharacter);
+      return {operation,arguments:args};
+    };
+    const reread:Step={tool:'attachments.inspect',args:data=>{
+      expect(data).toMatchObject({requiresGo:false,source:{tax:null,otherSourceValues:[]},version:expect.any(Number)});
+      expect(data.evidenceRevision).toMatchObject({mode:'revise_evidence',expectedVersion:data.version,attachmentId,reason:expect.stringMatching(/before tax/i)});
+      const {mode,expectedVersion,attachmentId:id}=data.evidenceRevision;
+      handoff={mode,expectedVersion,attachmentId:id};
+      return {attachmentId:id,startCharacter:secondPage};
+    }};
+    const revision:Step={tool:'application.prepare_change',args:inspection=>{
+      expect(inspection).toMatchObject({startCharacter:secondPage,omittedAfter:0,visualInspectionPerformed:false});
+      const checkpoint=/(total before tax)\s+\$([\d,]+\.\d{2})/i.exec(inspection.text);
+      if (!checkpoint) throw new Error('No printed checkpoint in page-two inspection');
+      const [quote,description,amount]=checkpoint;
+      return {operation,arguments:{...handoff,additions:[{description,amount,quote,offset:inspection.startCharacter+checkpoint.index}]}};
+    }};
+    // A standalone explicitly labeled staff correction does not claim that the tax was printed.
+    const first=reply ? await turn(goal,[...steps,{tool:'application.prepare_change',args:{operation,arguments:{mode:'inspect'}}},propose],tools,'Nothing has been applied.') : null;
+    const resolvedUnits=first && saved.at(-1)!.semanticUnitEvidence;
+    if (first) expect(resolvedUnits).toHaveLength(2);
+    const continuation=first && {history:[{role:'user' as const,content:goal},{role:'assistant' as const,content:first.result.response},{role:'user' as const,content:reply}],
+      task:{id:'fixture-task',domain:'purchasing' as const,canonicalProductIntentProposalId:null,entityReferences:[],missingInformation:first.result.missingInformation}};
+    const priorData=first?.result.observations.at(-1)?.result?.data as {version:number}|undefined;
+    const prepare:Step[]=priorData ? [{tool:'application.prepare_change',args:{operation,arguments:{mode:'correct',expectedVersion:priorData.version,changes:{header:{tax:'0.00'}}}}}] : steps;
+    const resumed=await turn(reply || goal,[...prepare,reread,revision,...(first ? [] : [propose])],tools,'Review the draft before GO.',continuation ?? undefined);
+    const final=saved.at(-1)!;
+    expect(saved.find(s=>s.version===handoff!.expectedVersion)).toMatchObject({source:{tax:null,otherSourceValues:[]},effective:{tax:reply?'0.00':null,otherSourceValues:[]},review:null});
+    expect(final.sourceRevisions).toEqual([{fromVersion:handoff!.expectedVersion,additions:[{description:'Total before tax',amount:'967.94',quote:'Total before tax $967.94',offset:text.indexOf('Total before tax $967.94')}]}]);
+    expect(saved.slice(0,-1).every(s=>s.review===null)).toBe(true);
+    expect(final).toMatchObject({source:{...evidence,otherSourceValues:[{description:'Total before tax',amount:'967.94'}]},effective:{tax:reply?'0.00':null,total:null},blockers:[],
+      semanticUnitEvidence:lines.map((l,i)=>({lineIndex:i,materialId:`mat-${l.vendorSku}`})),review:{target:{kind:'draft',data:{taxTotal:'0.00',shippingTotal:'0.00',lineItems:lines.map(l=>({vendorSku:l.vendorSku,quantityOrdered:l.quantity,unitCost:l.unitCost}))}}}});
+    expect(!!(final.review?.target.kind==='draft' && final.review.target.data.expectedTaxProvisional)).toBe(!reply);
+    if (first) expect(final.semanticUnitEvidence).toEqual(resolvedUnits);
+    expect(resumed.result.observations.at(-1)).toMatchObject({result:{data:{requiresGo:true}},presentation:{cards:[{kind:'action_proposal',plan:{proposalFingerprint:final.fingerprint}}]}});
+    expect([...(first?.result.observations ?? []),...resumed.result.observations].some(o=>o.presentation?.cards.some(c=>c.kind==='missing_information' && c.details?.unitDecision))).toBe(false);
+    expect(readFile).toHaveBeenCalledTimes(2);
+    expect(applyVendorDocument).not.toHaveBeenCalled();
+    return;
+  }
   const stopAtExtract=scanned || rasterTotal || missingClose || hiddenFooter || order==='legacy tax first';
   if (clickFirst) steps.push({tool:'application.prepare_change',args:{operation,arguments:{mode:'inspect'}}});
   else if (!stopAtExtract) steps.push(propose);
-  const tools=[...createApplicationOperationTools([binding]), ...createAssistantAttachmentAnalysisTools({ readFile })];
   const { result, bytes } = await turn(goal, steps, tools, 'Review the purchasing details. Nothing has been applied.');
   expect(readFile).toHaveBeenCalledTimes(1);
   if (!hiddenFooter) expect(original).toHaveBeenCalledWith({ ...scope, conversationId:'fixture-chat' },attachmentId);

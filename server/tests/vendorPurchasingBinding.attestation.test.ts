@@ -55,6 +55,28 @@ test("a tax question cannot be answered with an attestation; replacement bytes i
   expect(h.state().visualVerification).toBeNull();
 });
 
+test("a source repair requires the same review version, original bytes, access and complete coverage", async () => {
+  const h=session();
+  const quote='Total before tax $10.00';
+  const text=`Checkout Paper Co USD\n${evidence.lines[0]!.excerpt}\nSubtotal 10\nfreight 0\ntax 0\n${quote}`;
+  let complete=true;
+  h.deps.readOriginal=async()=>({original:{...h.original},text,complete});
+  await h.call({mode:'extract',attachmentId,target:'draft',evidence:{...evidence,total:null}},'Create a new draft PO');
+  const before=h.state(); expect(before.review).toBeNull();
+  const revision={mode:'revise_evidence',attachmentId,expectedVersion:before.version,additions:[{description:'Total before tax',amount:'10.00',quote,offset:text.indexOf(quote)}]};
+  const apply=(input=revision)=>h.call(input,'Continue the review');
+  expect((await apply({...revision,expectedVersion:before.version+1})).status).toBe('rejected');
+  expect((await apply({...revision,attachmentId:'00000000-0000-4000-8000-000000000123'})).status).toBe('rejected');
+  const denied=await runPurchasingReview({attachmentIds:[attachmentId]},h.deps,revision,{scope,conversationId:scope.conversationId,goal:'Continue',permissions:[]});
+  expect(denied.status).toBe('permission_denied');
+  complete=false; expect((await apply()).status).toBe('rejected'); complete=true;
+  const sha=h.original.sha256; h.original.sha256='2'.repeat(64); expect((await apply()).status).toBe('rejected'); h.original.sha256=sha;
+  expect(h.state()).toBe(before);
+  expect((await apply()).status).toBe('succeeded');
+  expect(h.state().version).toBe(before.version+1);
+  expect((await apply()).status).toBe('rejected'); expect(h.state().version).toBe(before.version+1);
+});
+
 test.each([true,false])('a signed legacy tax-first question can continue directly to propose (valid references: %s)',async valid=>{
   const h=session();
   const line={...evidence.lines[0]!,unit:'item',description:'Film 54 in x 150 ft',excerpt:'V1 Film 54 in x 150 ft 1 item @ 10 = 10'};

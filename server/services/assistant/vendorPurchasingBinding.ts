@@ -3,7 +3,7 @@ import { purchasingCommandNames } from "@shared/purchasingAssistantCommands";
 import { reviewedPurchaseMaterialSchema } from "@shared/vendorDocumentReview";
 import type { PurchasingFieldDecision, PurchasingMaterialSelection, PurchasingUnitDecision, VendorPurchasingInteraction } from "@shared/assistantContracts";
 import { purchaseChargeAmount } from '@shared/purchaseOrderWorkflow';
-import { pendingPurchasingAnswer, readablePdfDiscrepancy, supportsProvisionalTax } from './vendorPurchasingPreparation';
+import { missingSourceCheckpoint, pendingPurchasingAnswer, readablePdfDiscrepancy, revisePurchasingEvidence, supportsProvisionalTax, type EvidenceRevisionAddition } from './vendorPurchasingPreparation';
 import type { AssistantOperatorTrustedContext } from "./operatorRuntime";
 import type { AssistantOperatorSemanticTool } from "./operatorToolExecutor";
 import { readInputJsonSchema } from "./readToolDescriptor";
@@ -14,6 +14,7 @@ export type Scope = { organizationId:string; userId:string; conversationId:strin
 type Original = {attachmentId:string;fileRecordId:string;sha256:string;fileName:string;mimeType:string};
 type Review = { vendorId:string; invoiceRef:string|null; documentType:"estimate"|"order_confirmation"|"final"; documentDate:string|null; original:Original; target:PurchasingTarget; reviewedMaterials:ReviewedMaterial[]; separateDraftConfirmed:boolean; summary:string; parameters:{label:string;value:string}[] };
 export type PurchasingState = {version:number;source:Evidence;effective:Evidence;original:Original;selections:Selections;review:Review|null;
+  sourceRevisions?: {fromVersion:number; additions:EvidenceRevisionAddition[]}[];
   staffTaxAnswer?:{questionVersion:number;utterance:string;amount:string;basis:'numeric'|'interpretation'};
   modelProposals?:ModelProposal[];
   semanticUnitEvidence?:Awaited<ReturnType<typeof resolvePurchasingReview>>['semanticUnitEvidence'];
@@ -116,7 +117,8 @@ export async function runPurchasingReview(options:{attachmentIds:readonly string
         if (req.mode === "extract" && !options.attachmentIds.includes(req.attachmentId)) return reject("Select an uploaded original available on this conversation turn.");
         const prior = await (deps.readState ?? (await store()).readPurchasingState)(scope);
         if (req.mode !== "extract" && !prior) return reject("No vendor document review exists in this conversation.");
-        if ((req.mode === 'correct' || req.mode==='propose') && req.expectedVersion !== prior!.state.version) return reject('Inspect the current review version first.');
+         if ('expectedVersion' in req && req.expectedVersion !== prior!.state.version) return reject('Inspect the current review version first.');
+         if (req.mode==='revise_evidence' && (req.attachmentId!==prior!.state.original.attachmentId || !options.attachmentIds.includes(req.attachmentId) || prior!.state.review)) return reject('Reinspect this unresolved review and its current original.');
          if (req.mode==='propose' && !context.permissions.includes('assistant.purchasing.create_draft_from_vendor_document')) return {status:'permission_denied'};
         if (req.mode==='propose' && (new Set(req.proposals.map(p=>p.lineIndex)).size!==req.proposals.length || req.proposals.some(p=>!prior!.state.source.lines[p.lineIndex] || p.sourceAttachmentId!==prior!.state.original.attachmentId))) return reject('Cite each original document line at most once.');
          const answeringTax = req.mode==='correct' && req.changes.header?.tax!==undefined && prior!.state.fieldPrompt?.field==='tax';
@@ -124,7 +126,7 @@ export async function runPurchasingReview(options:{attachmentIds:readonly string
         const id = req.mode === "extract" ? req.attachmentId : prior!.state.original.attachmentId;
         if (req.mode !== "extract" && options.attachmentIds.length && !options.attachmentIds.includes(id)) return reject("A different original is selected. Extract it as a new review.");
              const cached = prior?.state.original.attachmentId === id && prior.state.sourceChecks?.version===2 && prior.state.sourceChecks.currencyFromOriginal && prior.state.sourceChecks.printedCurrency!==undefined ? prior.state.sourceChecks : undefined;
-            const interpreting = req.mode==='propose' || interaction || answeringTax || !!prior?.state.modelProposals?.length || !!prior?.state.unitPrompt || !!Object.keys(prior?.state.selections.unitEvidence ?? {}).length;
+             const interpreting = req.mode==='revise_evidence' || req.mode==='propose' || interaction || answeringTax || !!prior?.state.modelProposals?.length || !!prior?.state.unitPrompt || !!Object.keys(prior?.state.selections.unitEvidence ?? {}).length;
          const extracted = cached && !interpreting ? null : await (deps.readOriginal ?? readOriginal)(scope,id);
         const file = extracted ?? await (deps.readIdentity ?? deps.readOriginal ?? originalBytes)(scope,id);
         const sameSource = !!prior && digest(prior.state.original) === digest(file.original);
@@ -133,14 +135,22 @@ export async function runPurchasingReview(options:{attachmentIds:readonly string
            const {fingerprint,...snapshot} = prior!.state;
            if (fingerprint !== digest({scope,...snapshot})) return reject("The saved review no longer matches the snapshot shown to staff. Start a new review.");
          }
-        if (req.mode === "extract" && sameSource && digest(prior!.state.source) !== digest(req.evidence)) return reject("This source already has a review. Inspect it and patch only explicit corrections.");
-          const source = req.mode === "extract" ? req.evidence : prior!.state.source;
+         if (req.mode === "extract" && sameSource && digest(prior!.state.source) !== digest(req.evidence)) return reject("Inspect the saved review. Use revise_evidence for omitted printed checkpoints or correct for staff changes; do not replace the transcription.");
+           let source = req.mode === "extract" ? req.evidence : prior!.state.source;
+           let effectiveRevision:Evidence|undefined;
+           if (req.mode==='revise_evidence') {
+             if (!extracted?.complete) return reject('The original text is incomplete. Verify the missing amount against the original.');
+             const revised=revisePurchasingEvidence(source,prior!.state.effective,extracted.text,req.additions);
+             if (!revised) return reject('The cited checkpoint could not be verified against this review and original. No evidence was changed.');
+             source={...source,otherSourceValues:revised.sourceOtherSourceValues};
+             effectiveRevision={...prior!.state.effective,otherSourceValues:revised.effectiveOtherSourceValues};
+           }
           if (!vendorPurchasingEvidenceSchema.safeParse(source).success) return reject('This saved transcription uses unsupported unit evidence. Start a fresh review with the original.');
            const printedCurrency=cached ? cached.printedCurrency ?? null : currencyInOriginalText(extracted!.text);
           if (req.mode==='correct' && req.changes.header?.currency!==undefined && (printedForeignCurrency(source.currency) || (printedCurrency && printedCurrency!=='$')) && req.changes.header.currency!==source.currency) {
            return reject('A staff correction cannot replace an explicit printed currency. Review the original or supply a corrected vendor document; no amounts were converted.');
          }
-         const base: {effective:Evidence;selections:Selections} = sameSource ? prior!.state : {effective:source,selections:{materials:{}}};
+          const base: {effective:Evidence;selections:Selections} = sameSource ? {...prior!.state,effective:effectiveRevision ?? prior!.state.effective} : {effective:source,selections:{materials:{}}};
          const catalog = deps.catalog ?? (await store()).purchasingCatalog;
          let staffTaxAnswer = sameSource ? prior!.state.staffTaxAnswer : undefined;
          if (req.mode==='correct') {
@@ -310,12 +320,18 @@ export async function runPurchasingReview(options:{attachmentIds:readonly string
            const field=!review && !duplicate && context.permissions.includes('assistant.purchasing.create_draft_from_vendor_document') ? nextField(facts.blockers[0],effective) : undefined;
             const fieldPrompt:PurchasingState['fieldPrompt']=field && {field,factsFingerprint:fieldFacts(facts),catalogFingerprint:digest(facts.catalogLines),materialIds:facts.reviewedMaterials.map(m=>m.id)};
             const next = {source,effective,selections,sourceChecks,currency:facts.currency,candidateNumbers:facts.candidateNumbers,...(nonUsd && {nonUsd:true as const}),...(fieldPrompt && {fieldPrompt}),...(materialChoices.length && {materialChoices,choiceVendorId:facts.vendor!.id}),...(unitPrompt && {unitPrompt}),visualVerification,original:file.original,kind:facts.kind,matches:facts.matches,blockers:facts.blockers,review};
-            const snapshot = {...next,...(staffTaxAnswer && {staffTaxAnswer}),...(modelProposals.length && {modelProposals}),...(facts.semanticUnitEvidence.length && {semanticUnitEvidence:facts.semanticUnitEvidence})};
+             const sourceRevisions=sameSource ? [...prior!.state.sourceRevisions ?? []] : [];
+             if(req.mode==='revise_evidence') sourceRevisions.push({fromVersion:req.expectedVersion,additions:req.additions});
+             const snapshot = {...next,...(sourceRevisions.length && {sourceRevisions}),...(staffTaxAnswer && {staffTaxAnswer}),...(modelProposals.length && {modelProposals}),...(facts.semanticUnitEvidence.length && {semanticUnitEvidence:facts.semanticUnitEvidence})};
           const unchanged = !interaction && prior && digest({...prior.state,version:0,fingerprint:""}) === digest({...snapshot,version:0,fingerprint:""});
          const state:PurchasingState = unchanged ? prior.state : {...snapshot,version,fingerprint:digest({scope,version,...snapshot})};
         const proposalId = unchanged ? prior.id : await (deps.saveState ?? (await store()).savePurchasingState)(scope,prior?.state.version ?? 0,state);
            const data = {reviewKind:"vendor_purchasing",version:state.version,kind:facts.kind,source,effective,currency:facts.currency,matches:facts.matches,blockers:facts.blockers,duplicate,response:summary,...(materialHandoff && {materialHandoff}),requiresGo:!!review};
-          const result = {status:"succeeded" as const,data};
+           const result = {status:"succeeded" as const,data};
+          if (!interaction && !duplicate && !review && sourceChecks.complete && missingSourceCheckpoint(source,reason) && !options.offered?.has(`source:${state.fingerprint}`)) {
+            options.offered?.add(`source:${state.fingerprint}`);
+            return {status:"succeeded",result:{status:"succeeded",data:{...data,evidenceRevision:{mode:'revise_evidence',expectedVersion:state.version,attachmentId:id,reason},next:'Inspect the original for the printed checkpoint. If omitted, submit its exact label, amount and original quote/offset via revise_evidence. A before-tax checkpoint is not a final total. If the figures conflict, report the discrepancy.'}}};
+          }
              // A failed citation is a human fallback for that line, not a veto on investigating other lines.
              const catalogLines = sourceChecks.complete && stage==='question' && !review && !duplicate && /^Line \d+:/.test(facts.blockers[0] ?? '') &&
                context.permissions.includes('assistant.purchasing.create_draft_from_vendor_document') ? facts.catalogLines.filter(({lineIndex,candidates})=>

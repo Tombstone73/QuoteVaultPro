@@ -17,6 +17,9 @@ const modelProposal = z.object({lineIndex:z.number().int().min(0).max(99), mater
   sourceAttachmentId:value, references:z.array(z.object({quote:excerpt}).strict()).min(2).max(16)}).strict();
 export type ModelProposal = z.infer<typeof modelProposal>;
 const charge = z.object({ description: value, amount: nullable }).strict();
+const revisionAddition = z.object({ description:value, amount:value, offset:z.number().int().nonnegative().safe(), quote:excerpt }).strict();
+const revisionAdditions = z.array(revisionAddition).min(1).max(50);
+export type EvidenceRevisionAddition = z.infer<typeof revisionAddition>;
 export const vendorPurchasingEvidenceSchema = z.object({ ...fields, documentTitle: nullable, otherCharges: z.array(charge).max(50), otherSourceValues:z.array(charge).max(50).optional(), lines: z.array(line).min(1).max(100) }).strict();
 const correction = z.object({ header: z.object(fields).strict().partial().optional(), otherCharges: z.array(charge).max(50).optional(),
   lines: z.array(z.object({ index: z.number().int().min(0), changes: z.object(lineFields).strict().partial(),
@@ -25,6 +28,7 @@ const correction = z.object({ header: z.object(fields).strict().partial().option
 export const vendorPurchasingRequestSchema = z.discriminatedUnion("mode", [
   z.object({ mode: z.literal("extract"), attachmentId: z.string().uuid(), evidence: vendorPurchasingEvidenceSchema, target: correction.shape.target }).strict(),
   z.object({ mode: z.literal("inspect") }).strict(),
+  z.object({ mode:z.literal('revise_evidence'), expectedVersion:z.number().int().positive(), attachmentId:z.string().uuid(), additions:revisionAdditions }).strict(),
   z.object({ mode:z.literal('propose'),expectedVersion:z.number().int().positive(),proposals:z.array(modelProposal).min(1).max(100) }).strict(),
   z.object({ mode: z.literal("correct"), expectedVersion: z.number().int().positive(), changes: correction }).strict(),
 ]);
@@ -35,11 +39,79 @@ export const nativeDraftIssueDateDefault = (now = new Date()) => now.toISOString
 export type Selections = { kind?: Correction["kind"]; vendorChoice?: string; target?: "draft" | "existing"; targetPending?: boolean; staffConfirmedUsd?: true; unconfirmedPoNumber?: boolean; separateFrom?: string[]; defaultIssueDate?: string; materials: Record<string, string>; dismissedMaterials?: Record<string,string[]>; unitEvidence?:Record<string,PurchasingUnitEvidence>; unitInterpretationDeclined?:Record<string,string> };
 const norm = (s: string) => s.trim().replace(/\s+/g, " ").toLowerCase();
 const numeric = (s: string | null) => s?.trim().replace(/^\$\s*/, "").replace(/^(\d{1,3}(?:,\d{3})+)(\.\d+)?$/, (_,whole,frac) => whole.replace(/,/g,"")+(frac ?? ""));
-function checkpoint(label: string): "merchandise" | "beforeTax" | "freight" | null {
-  const key = norm(label).replace(/:$/, "").trim();
-  if (["merchandise total", "merchandise subtotal", "subtotal", "items subtotal"].includes(key)) return "merchandise";
-  if (["shipping", "freight", "shipping / freight", "shipping/freight", "shipping total", "freight total"].includes(key)) return "freight";
-  return key === "total before tax" ? "beforeTax" : null;
+const checkpointLabels = {
+  merchandise: ['merchandise total','merchandise subtotal','subtotal','items subtotal'],
+  freight: ['shipping','freight','shipping / freight','shipping/freight','shipping total','freight total'],
+  beforeTax: ['total before tax'],
+};
+type Checkpoint = keyof typeof checkpointLabels;
+const labelKey = (label:string) => norm(label).replace(/:$/, '').trim();
+function checkpoint(label:string) {
+  return (Object.keys(checkpointLabels) as Checkpoint[]).find(role=>checkpointLabels[role].includes(labelKey(label))) ?? null;
+}
+const missingPrintedAmount = (label:string) => `The printed ${label} amount is missing or differs from the transcription.`;
+export function missingSourceCheckpoint(source:Evidence,reason:string|null|undefined) {
+  return Object.values(checkpointLabels).flat().some(label=>reason===missingPrintedAmount(label) && ![...(source.otherSourceValues??[]),...source.otherCharges].some(c=>labelKey(c.description)===label));
+}
+function checkpointMatches(printed:string|null, expected:string|null) {
+  const amount = purchaseChargeAmount.safeParse(numeric(printed));
+  return amount.success && expected !== null && scaledDecimal(amount.data,2) === scaledDecimal(expected,2);
+}
+
+function checkpointTotals(lines:{lineTotal:string}[], allLines:boolean, freight:string|null, charges:{amount:string}[]|null) {
+  return { merchandise:allLines ? purchaseTotals(lines).subtotal : null, freight,
+    beforeTax:allLines && freight !== null && charges !== null ? purchaseTotals(lines,'0',freight,charges).grandTotal : null };
+}
+
+/** Only a cited printed checkpoint may be appended; corrections are never a source of proof. */
+export function revisePurchasingEvidence(source:Evidence,effective:Evidence,text:string,additions:EvidenceRevisionAddition[]) {
+  const src = source.otherSourceValues ?? [], eff = effective.otherSourceValues ?? [];
+  if (!revisionAdditions.safeParse(additions).success || Math.max(src.length,eff.length)+additions.length>50 || text.trimStart().startsWith('{')) return null;
+  const lines:{lineTotal:string}[]=[];
+  for (const line of source.lines) {
+    const qty=purchaseQuantity.safeParse(numeric(line.quantity)), cost=purchaseUnitCost.safeParse(numeric(line.unitCost));
+    if (!qty.success || !cost.success) continue;
+    const lineTotal=purchaseLineTotal(qty.data,cost.data), printed=numeric(line.lineTotal);
+    if (line.lineTotal!==null && (!printed || !/^\d{1,8}(\.\d{1,4})?$/.test(printed) || scaledDecimal(printed,4)!==scaledDecimal(lineTotal,4))) return null;
+    lines.push({lineTotal});
+  }
+  const freight=purchaseChargeAmount.safeParse(numeric(source.freight));
+  const extra=source.otherCharges.filter(c=>checkpoint(c.description)!=='freight');
+  const charges=extra.flatMap(c=>{
+    const a=purchaseChargeAmount.safeParse(numeric(c.amount));
+    return a.success && !checkpoint(c.description) && !/\b(?:shipping|freight|discounts?|coupons?|credits?|rebates?)\b/i.test(c.description) ? [{amount:a.data}] : [];
+  });
+  const totals=checkpointTotals(lines,lines.length===source.lines.length,freight.success ? freight.data : null,charges.length===extra.length ? charges : null);
+  if (source.subtotal!==null && !checkpointMatches(source.subtotal,totals.merchandise)) return null;
+  const prior=[...src,...source.otherCharges,...eff,...effective.otherCharges];
+  const used=new Set(prior.map(v=>labelKey(v.description)));
+  // Parse the original once, longest label first. Horizontal separators only:
+  // a field or page break cannot attach an orphan amount to the previous label.
+  const labels=Object.values(checkpointLabels).flat().sort((a,b)=>b.length-a.length).map(s=>rxLiteral(s).replace(/ /g,'[ \\t]+')).join('|');
+  const field=new RegExp(`\\b(${labels})(?:[ \\t]+|[ \\t]*[:=|][ \\t]*)(?:USD[ \\t]+)?([+(-]?\\$?[ \\t]*[+-]?\\d[\\d,.]*\\)?%?)`,'gi');
+  const fields=Array.from(text.matchAll(field));
+  const appended=additions.map(({description,amount})=>({description,amount}));
+  for (const {description,amount,offset,quote} of additions) {
+    const key=labelKey(description), role=checkpoint(description);
+    if (!role || used.has(key) || !checkpointMatches(amount,totals[role])) return null;
+    used.add(key);
+    if (prior.some(v=>checkpoint(v.description)===role && !checkpointMatches(v.amount,totals[role]))) return null;
+    const same=fields.filter(m=>labelKey(m[1]!)===key);
+    const m=same[0];
+    if (same.length!==1 || !m || m.index!==offset || m[0]!==quote || m[1]!==description ||
+        !(amount===m[2]!.trim() || amount===m[2]!.replace(/^\$[ \t]*/, '').trim())) return null;
+    if (fields.some(f=>checkpoint(f[1]!)===role && !checkpointMatches(f[2]!,totals[role]))) return null;
+    const before=text.slice(0,offset), after=text.slice(offset+quote.length);
+    // Flattened PDFs can place adjacent financial fields on one line. A word
+    // qualifier, percentage, longer number or unit is not a field boundary.
+    const prefix=before.replace(/[ \t]+$/, ''), suffix=after.replace(/^[ \t]+/, '');
+    if (!/(?:^|[\r\n\f]|\[PDF page \d+\])$/i.test(prefix) && !(before!==prefix &&
+        (fields.some(f=>f.index!+f[0].length===prefix.length) || source.lines.some(l=>prefix.endsWith(l.excerpt))))) return null;
+    if (!/^(?:$|[\r\n\f])/.test(suffix) && !(after!==suffix && (fields.some(f=>f.index===text.length-suffix.length) ||
+        /^(?:(?:grand total|total|sales tax|tax)[ \t]*[:=|]?[ \t]*\$?\d|(?:shipping notice|tracking number)[ \t]*:|page \d+ of \d+\b|\[PDF page \d+\])/i.test(suffix)))) return null;
+    if (source.lines.some(l=>norm(l.excerpt).includes(norm(quote)))) return null;
+  }
+  return {sourceOtherSourceValues:[...src,...appended],effectiveOtherSourceValues:[...eff,...appended.map(v=>({...v}))]};
 }
 function contains(haystack: string, needle: string) {
   const escaped = norm(needle).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -103,7 +175,7 @@ export function purchasingCorrectionSupported(patch: Correction, message: string
   };
   const field = (key:string,v:string|null,parts=clauses) => {
     const label = aliases[key]; if (!label) return false;
-    if (key === 'tax' || key === 'freight') {
+    if (key === 'tax' || key === 'freight' || key === 'total') {
       const parts = message.trim().split(/\.\s+|\s*;\s*|\s+and\s+|,\s+|\n+/i).map(c=>c.trim());
       const remaining = parts.filter(c=>!sibling(c,key));
       return v !== null && remaining.length === 1 && (groundedChargeAnswer(label, v, remaining[0]!, false) ||
@@ -112,7 +184,7 @@ export function purchasingCorrectionSupported(patch: Correction, message: string
     const token = v === null ? "(?:unknown|missing|unspecified)" : escaped(v.trim());
     const positive = new RegExp(`\\b${label}\\s*(?:(?:is|to|as|of|at)\\s+)?[:=$]?\\s*${token}(?![\\w.]\\d|[\\w])`,"i");
     return parts.some(c=>{
-      if (['subtotal','total','unitCost','lineTotal','otherCharge'].includes(key) && v!==null) {
+      if (['subtotal','unitCost','lineTotal','otherCharge'].includes(key) && v!==null) {
         const amount=new RegExp(`\\b${label}\\s*(?:(?:is|to|as|of|at)\\s+)?[:=]?\\s*\\$?\\s*((?:\\d{1,3}(?:,\\d{3})+|\\d+)(?:\\.\\d+)?)(?!\\w|[.,]\\d|\\s*(?:%|percent\\b|per\\s+cent\\b))`, 'i').exec(c);
         if (!amount || /\b(?:before|excluding|pre|without)[\s-]+$/i.test(c.slice(0,amount.index))) return false;
         const proposed=v.trim().replace(/^\$\s*/, '');
@@ -280,7 +352,7 @@ export function purchasingAttestationReason(e:Evidence,text:string,complete:bool
   const tax=consume('(?<!before )(?<!excluding )(?<!without )(?<!pre-)(?:sales tax|tax|vat|gst|hst|pst)',e.tax);
   const total=consume('(?<!line )(?<!before tax )(?:grand |order )?total',e.total);
   const unmatched=/\b(total before tax|subtotal|total|tax|freight|shipping|delivery|vat|gst|hst|pst)\s*[:=|]?\s*(?:usd\s*)?[$+-]?\s*\d/i.exec(rest);
-  if (unmatched) return `The printed ${unmatched[1]} amount is missing or differs from the transcription.`;
+  if (unmatched) return missingPrintedAmount(unmatched[1]);
   if (e.tax && !tax) return 'The transcribed tax is not supported by a printed tax amount.';
   if (e.freight && !freight) return 'The transcribed freight is not supported by a printed shipping or freight amount.';
   if (charge.test(rest)) return 'The original lists an additional charge not accounted for in the transcription.';
@@ -302,9 +374,9 @@ export function purchasingAttestationReason(e:Evidence,text:string,complete:bool
 
 // Even an incompletely extracted PDF can positively establish a conflicting payable amount.
 export function readablePdfDiscrepancy(e:Evidence,text:string):string|null {
-  for (const match of Array.from(text.matchAll(/\b(grand total|amount due|balance due|sales tax|tax|freight)\s*[:=|]?\s*(?:usd\s*)?\$?\s*(\d[\d,]*(?:\.\d+)?)(?![\w.,%]|\s*%)/gi))) {
-    if (/\b(?:before|excluding|without|pre)[\s-]+$/i.test(text.slice(0,match.index))) continue;
-    const key = /tax/i.test(match[1]) ? 'tax' : /freight/i.test(match[1]) ? 'freight' : 'total';
+  for (const match of Array.from(text.matchAll(/\b(grand total|order total|amount due|balance due|total|sales tax|tax|shipping|freight)\s*[:=|]?\s*(?:usd\s*)?\$?\s*(\d[\d,]*(?:\.\d+)?)(?![\w.,%]|\s*%)/gi))) {
+    if (/\b(?:before|excluding|without|pre|merchandise|line|items|pre-tax|before tax)[\s-]+$/i.test(text.slice(0,match.index))) continue;
+    const key = /tax/i.test(match[1]) ? 'tax' : /freight|shipping/i.test(match[1]) ? 'freight' : 'total';
     const actual=purchaseChargeAmount.safeParse(numeric(match[2])), proposed=purchaseChargeAmount.safeParse(numeric(e[key]));
     if (!actual.success || !proposed.success || actual.data!==proposed.data) return `The readable ${match[1]} amount differs from the transcription.`;
   }
@@ -714,9 +786,8 @@ export async function resolvePurchasingReview(org: string,e: Evidence,s: Selecti
       else charges.push({description:c.description,amount:amount.data,allocatable:true}); }
     // Printed checkpoints validate native amounts; they never become PO charges.
     const allLines = sourceLines.length === e.lines.length;
-    const merchandise = allLines ? purchaseTotals(sourceLines).subtotal : null;
-    const beforeTax = allLines && freight.success && charges.length === extraCharges.length
-      ? purchaseTotals(sourceLines, "0", freight.data, charges).grandTotal : null;
+    const totals = checkpointTotals(sourceLines,allLines,freight.success ? freight.data : null,charges.length === extraCharges.length ? charges : null);
+    const { merchandise, beforeTax } = totals;
     const printedTotal = e.total ?? e.otherSourceValues?.find(v => checkpoint(v.description) === 'beforeTax')?.amount;
     const checkpointAmount = printedTotal && purchaseChargeAmount.safeParse(numeric(printedTotal));
     const provisional = provisionalSource && kind === 'order_confirmation' && e.tax === null && s.target === 'draft' && beforeTax !== null &&
@@ -737,9 +808,8 @@ export async function resolvePurchasingReview(org: string,e: Evidence,s: Selecti
         blockers.push(`Review unmapped source value: ${value.description}. It was not added to the draft.`);
         continue;
       }
-      const expected = kind === "freight" ? (freight.success ? freight.data : null) : kind === "merchandise" ? merchandise : beforeTax;
-      const amount = purchaseChargeAmount.safeParse(numeric(value.amount));
-      if (!amount.success || expected === null || scaledDecimal(amount.data, 2) !== scaledDecimal(expected, 2)) {
+      const expected = totals[kind];
+      if (!checkpointMatches(value.amount,expected)) {
         blockers.push(`Cannot reconcile ${value.description} (${value.amount ?? "amount missing"})${expected !== null ? ` with native amount ${expected}` : " until its component amounts are established"}.`);
       }
     }
