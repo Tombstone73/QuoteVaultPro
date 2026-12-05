@@ -10,7 +10,7 @@ describe("customer statement delivery contract", () => {
     const queue = source("server/services/invoiceBulkEmailQueue.service.ts");
     const migration = source("server/db/migrations_v2/0208_customer_statement_delivery.sql");
     expect(route).toContain("customerStatementSnapshots");
-    expect(route).toContain("enqueueCustomerStatementEmailDelivery");
+    expect(source('server/operations/customerStatements.ts')).toContain("enqueueCustomerStatementEmailDelivery");
     expect(route).toContain("registerCanonicalCustomerStatementEmailSender");
     expect(route).toContain("generateCustomerStatementPdfBytes(statement)");
     expect(queue).toContain("deliveryType: \"customer_statement\"");
@@ -52,8 +52,9 @@ describe("customer statement delivery contract", () => {
   test("persists the operator-confirmed compose fields and sends them from the queue", () => {
     const route = source("server/routes/customerStatements.routes.ts");
     const queue = source("server/services/invoiceBulkEmailQueue.service.ts");
-    expect(route).toContain("normalizeExplicitInvoiceRecipientEmails");
-    expect(route).toContain("selectedContactIds");
+    const operation = source('server/operations/customerStatements.ts');
+    expect(operation).toContain("normalizeExplicitInvoiceRecipientEmails");
+    expect(operation).toContain("selectedContactIds");
     expect(route).toContain("subject: input.subject");
     expect(queue).toContain("manuallyEnteredRecipients");
     expect(queue).toContain("subject: input.subject");

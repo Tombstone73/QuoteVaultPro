@@ -25,18 +25,18 @@ function address(parts: Array<string | null | undefined>): string | null {
  * delivery snapshots. Invoice balances and aging come from the canonical A/R
  * report; the statement never recomputes payment application client-side.
  */
-export async function getCustomerStatement(input: { organizationId: string; customerId: string; now?: Date }): Promise<CustomerStatement> {
+export async function getCustomerStatement(input: { organizationId: string; customerId: string; now?: Date }, runner: Pick<typeof db, 'transaction' | 'select'> = db): Promise<CustomerStatement> {
   const [[customer], [branding], ar, creditSummary] = await Promise.all([
-    db.select().from(customers).where(and(eq(customers.organizationId, input.organizationId), eq(customers.id, input.customerId))).limit(1),
-    db.select().from(companySettings).where(eq(companySettings.organizationId, input.organizationId)).limit(1),
+    runner.select().from(customers).where(and(eq(customers.organizationId, input.organizationId), eq(customers.id, input.customerId))).limit(1),
+    runner.select().from(companySettings).where(eq(companySettings.organizationId, input.organizationId)).limit(1),
     getAccountsReceivableReport({ organizationId: input.organizationId, filters: { customerId: input.customerId }, sortBy: "dueDate", sortDir: "asc", pageSize: 200, now: input.now }),
-    getCustomerAccountCreditSummary({ organizationId: input.organizationId, customerId: input.customerId }),
+    getCustomerAccountCreditSummary({ organizationId: input.organizationId, customerId: input.customerId }, runner),
   ]);
   if (!customer) throw Object.assign(new Error("Customer not found"), { statusCode: 404, code: "CUSTOMER_NOT_FOUND" });
 
   const invoiceIds = ar.rows.map((row) => row.id);
   const paymentRows = invoiceIds.length
-    ? await db.select({ id: payments.id, invoiceId: payments.invoiceId, amountCents: payments.amountCents, paidAt: payments.paidAt, appliedAt: payments.appliedAt, method: payments.method, status: payments.status })
+    ? await runner.select({ id: payments.id, invoiceId: payments.invoiceId, amountCents: payments.amountCents, paidAt: payments.paidAt, appliedAt: payments.appliedAt, method: payments.method, status: payments.status })
       .from(payments).where(and(eq(payments.organizationId, input.organizationId), eq(payments.status, "succeeded"), inArray(payments.invoiceId, invoiceIds)))
     : [];
   const relevantPayments = paymentRows.filter((payment) => invoiceIds.includes(payment.invoiceId)).sort((a, b) => Number(new Date(b.paidAt || b.appliedAt || 0)) - Number(new Date(a.paidAt || a.appliedAt || 0))).slice(0, 25);
@@ -74,10 +74,10 @@ export async function getCustomerStatement(input: { organizationId: string; cust
   };
 }
 
-export async function getCustomerStatementRecipients(input: { organizationId: string; customerId: string }): Promise<CustomerStatementRecipient[]> {
+export async function getCustomerStatementRecipients(input: { organizationId: string; customerId: string }, runner: Pick<typeof db,'select'> = db): Promise<CustomerStatementRecipient[]> {
   const [customer, contacts] = await Promise.all([
-    db.select({ email: customers.email, companyName: customers.companyName }).from(customers).where(and(eq(customers.organizationId, input.organizationId), eq(customers.id, input.customerId))).limit(1),
-    db.select({
+    runner.select({ email: customers.email, companyName: customers.companyName }).from(customers).where(and(eq(customers.organizationId, input.organizationId), eq(customers.id, input.customerId))).limit(1),
+    runner.select({
       id: customerContacts.id,
       email: customerContacts.email,
       firstName: customerContacts.firstName,
@@ -98,6 +98,7 @@ export async function getCustomerStatementRecipients(input: { organizationId: st
       ))
       .orderBy(desc(customerContactLinks.isBilling), desc(customerContactLinks.isPrimary), customerContacts.firstName, customerContacts.lastName),
   ]);
+  if (!customer.length) throw Object.assign(new Error('Customer not found'), { statusCode: 404 });
   return buildCustomerStatementRecipients({
     customerEmail: customer[0]?.email || null,
     customerName: customer[0]?.companyName || null,

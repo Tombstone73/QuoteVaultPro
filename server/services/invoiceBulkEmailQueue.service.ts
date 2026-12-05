@@ -617,11 +617,11 @@ export async function enqueueCustomerStatementEmailDelivery(input: {
   subject: string;
   message: string;
   idempotencyKey: string;
-}) {
+}, connection: Pick<typeof db, 'transaction'> | import('../operations').StaffOperationTransaction = db) {
   const recipients = Array.from(new Set(input.recipientEmails.map(normalizeRecipient).filter(Boolean)));
   if (!recipients.length) throw Object.assign(new Error("No statement email recipient is available. Print or download the statement instead."), { statusCode: 400, code: "STATEMENT_RECIPIENT_REQUIRED" });
   const config = getBulkInvoiceEmailQueueConfig();
-  return db.transaction(async (tx) => {
+  return connection.transaction(async (tx) => {
     const campaignKey = `statement:${input.idempotencyKey.slice(0, 220)}`;
     const statementMetadata = { deliveryMode: "customer_statement", statementSnapshotId: input.statementSnapshotId, createdByUserId: input.createdByUserId || null, createdByUserName: input.createdByUserName || null, selectedContactIds: input.selectedContactIds || [], manuallyEnteredRecipients: input.manualRecipientEmails || [], subject: input.subject, message: input.message };
     const [campaign] = await tx.insert(invoiceEmailCampaigns).values({ organizationId: input.organizationId, createdByUserId: input.createdByUserId || null, idempotencyKey: campaignKey, requestedInvoiceIds: [], selectedInvoiceCount: 0, skippedInvoiceCount: 0, recipientGroupCount: recipients.length, resultSummary: {}, metadata: statementMetadata } as any).onConflictDoNothing().returning();
@@ -1021,6 +1021,8 @@ export async function runBulkInvoiceEmailQueueWorker(): Promise<{ processed: num
     await deliverQueuedStaffProof().catch(() => console.warn('[ProofEmail] Check the proof delivery timeline.'));
     const {deliverQueuedQuoteEmail}=await import('./quotes/quoteEmailQueue');
     await deliverQueuedQuoteEmail().catch(()=>console.warn('[QuoteEmail] Check the delivery queue.'));
+    const {deliverOrganizationEmail}=await import('./organizationEmailQueue');
+    await deliverOrganizationEmail().catch(()=>console.warn('[OrganizationEmail] Check the delivery queue.'));
     let processed = 0;
     let sent = 0;
     let failed = 0;

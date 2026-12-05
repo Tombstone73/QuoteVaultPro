@@ -32,7 +32,8 @@ export function customerStatementPdfFilename(statement: CustomerStatement): stri
 
 /** PDF is rendered solely from the statement projection/snapshot, never a second balance calculation. */
 export async function generateCustomerStatementPdfBytes(statement: CustomerStatement): Promise<Uint8Array> {
-  const pdf = await PDFDocument.create();
+  // Wall-clock metadata would change the reviewed attachment without changing the statement.
+  const pdf = await PDFDocument.create({ updateMetadata: false });
   let page = pdf.addPage([612, 792]);
   const regular = await pdf.embedFont(StandardFonts.Helvetica);
   const bold = await pdf.embedFont(StandardFonts.HelveticaBold);
