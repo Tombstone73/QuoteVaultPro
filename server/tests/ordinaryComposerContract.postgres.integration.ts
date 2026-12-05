@@ -1,0 +1,181 @@
+// HTTP integration contracts with a scripted decision provider, not autonomous model tests.
+import { afterAll, beforeAll, expect, test } from '@jest/globals';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import express from 'express';
+import request from 'supertest';
+import { and, eq } from 'drizzle-orm';
+import * as s from '@shared/schema';
+import { db, pool } from '../db';
+import { staffOperationsFor } from '../operations';
+import { registerAssistantRoutes } from '../routes/assistant.routes';
+import { registerAssistantExecutionRoutes } from '../routes/assistantExecution.routes';
+import { registerAiReportsRoutes } from '../routes/aiReports.routes';
+import { registerProcurementRoutes } from '../routes/procurement.routes';
+import { registerOrderRoutes } from '../routes/orders.routes';
+import { AssistantService } from '../services/assistant/assistantService';
+import type { AssistantOperatorDecisionProvider } from '../services/assistant/operatorRuntime';
+import { DrizzleAssistantRepository } from '../storage/assistant.repo';
+import { tenantContext } from '../tenantContext';
+
+const org = randomUUID(), other = randomUUID(), actor = randomUUID();
+const app = express();
+app.use(express.json());
+const auth: express.RequestHandler = (req, res, next) => {
+  if (req.header('x-test-session') !== actor) { res.sendStatus(401); return; }
+  Object.assign(req, { user: { id: actor, accountType: 'INTERNAL_USER' } }); next();
+};
+const manager: express.RequestHandler = (req, res, next) => { if (req.orgRole === 'admin') next(); else res.sendStatus(403); };
+const guards = { isAuthenticated: auth, tenantContext, isAdmin: manager, isAdminOrOwner: manager };
+const signed = (tenant: string = org) => ({ 'x-test-session': actor, 'x-organization-id': tenant });
+const context = { contextVersion: 'v1', route: '/', pageTitle: 'Workspace', capturedAt: new Date().toISOString(), unsavedChanges: false };
+type Decide = AssistantOperatorDecisionProvider['decide'];
+const dispatch = (operation: string, args: Record<string, unknown>) => ({ kind: 'call_tools' as const, calls: [{ toolName: 'application.dispatch', arguments: { operation, arguments: args } }] });
+let decide: Decide;
+
+beforeAll(async () => {
+  await db.insert(s.organizations).values([org, other].map(id => ({ id, slug: id, name: 'Composer contract' })));
+  await db.insert(s.users).values({ id: actor, email: `${actor}@example.invalid` });
+  await db.insert(s.userOrganizations).values([org, other].map(organizationId => ({ organizationId, userId: actor, role: 'admin' as const })));
+  await db.insert(s.organizationAiSettings).values([org, other].map(orgId => ({ orgId, isEnabled: true, assistantEnabled: true })));
+  registerAiReportsRoutes(app, guards);
+  registerProcurementRoutes(app, guards, async () => { throw Error('Unexpected email'); });
+  await registerOrderRoutes(app, guards);
+  const repository = new DrizzleAssistantRepository();
+  const service = new AssistantService(repository, { getCapabilities: async () => ({ enabled: true, toolsEnabled: true, providerConfigured: true }) },
+    () => ({ decide: input => decide(input) }), { resolveProvider: async () => ({ enabled: true, model: 'scripted', provider: 'openai' }) } as never, staffOperationsFor(app));
+  registerAssistantRoutes(app, guards, { service, repository });
+  registerAssistantExecutionRoutes(app, guards);
+});
+afterAll(() => pool.end());
+
+async function conversation() {
+  const response = await request(app).post('/api/assistant/conversations').set(signed()).send({}).expect(201);
+  return `/api/assistant/conversations/${response.body.data.id}`;
+}
+
+async function reviewed(url: string, message: string, operation: string, attachmentIds: string[] = [], secrets: string[] = []) {
+  const turn = await request(app).post(`${url}/turns`).set(signed()).send({ context, message, attachmentIds, clientRequestId: randomUUID() }).expect(201);
+  const card = turn.body.data.message.structuredCards.find((c: {kind: string}) => c.kind === 'action_proposal');
+  expect(card?.proposal).toMatchObject({ operation, turnId: turn.body.data.turnId });
+  // Capture refresh before GO; check it separately from the immediate-confirm path.
+  const reload = await request(app).get(url).set(signed());
+  const assertReload = () => {
+    expect({ status: reload.status, error: reload.body.error?.code }).toEqual({ status: 200, error: undefined });
+    expect(reload.body.data.messages.at(-1).structuredCards).toContainEqual(card);
+  };
+  await request(app).get(url).set(signed(other)).expect(404);
+  const prepare = () => request(app).post(`${url}/plans`).send({ context, turnId: card.proposal.turnId });
+  await prepare().expect(401);
+  const prepared = await prepare().set(signed()).expect(201);
+  for (const response of [turn, reload, prepared]) for (const secret of secrets) expect(response.text).not.toContain(secret);
+  const { plan, confirmationToken } = prepared.body.data;
+  const confirm = () => request(app).post(`/api/assistant/plans/${plan.id}/confirmations`).send({ context, expectedPlanVersion: plan.planVersion, confirmationToken })
+    .expect(response => { for (const secret of secrets) expect(response.text).not.toContain(secret); });
+  await confirm().expect(401);
+  await confirm().set(signed(other)).expect(409);
+  return { confirm, snapshot: card.proposal.snapshot, assertReload };
+}
+
+test('composer contract: resolve and rename the owned saved report only after GO', async () => {
+  const title = 'Weekly production', renamed = 'Weekly shop production';
+  const [mine, foreign] = await db.insert(s.aiReports).values([org, other].map(organizationId => ({ organizationId, ownerUserId: actor, title, dataSnapshotAt: new Date(), definitionJson: {
+    version: 'v1', title, audience: 'private', timezone: 'UTC', dataSnapshotAt: new Date().toISOString(), filters: {}, sources: [], sections: [{ kind: 'kpi_grid', title: 'Orders', items: [{ label: 'Count', value: '3' }] }],
+  } }))).returning();
+  decide = async ({ observations }) => {
+    if (!observations.length) return dispatch('reports.saved_list', {});
+    const rows = observations[0].result?.data as unknown as { id: string; title: string }[];
+    expect(rows.map(r => r.id)).toEqual([mine.id]);
+    return dispatch('reports.saved_update', { reportId: rows.find(r => r.title === title)!.id, title: renamed });
+  };
+  const review = await reviewed(await conversation(), `Rename ${title} to ${renamed}.`, 'reports.saved_update', [], [foreign.id]);
+  expect(review.snapshot.input).toEqual({ reportId: mine.id, title: renamed });
+  const read = (id: string) => db.select().from(s.aiReports).where(eq(s.aiReports.id, id));
+  expect(await read(mine.id)).toEqual([mine]);
+  await review.confirm().set(signed()).expect(200);
+  expect((await read(mine.id))[0].title).toBe(renamed);
+  expect(await read(foreign.id)).toEqual([foreign]);
+  review.assertReload();
+});
+
+test('composer contract: selected conversation original becomes a tracking draft, never receipt or payment', async () => {
+  const url = await conversation(), conversationId = url.split('/').at(-1)!;
+  const [vendor] = await db.insert(s.vendors).values({ organizationId: org, name: 'Contract supplier' }).returning();
+  const sourceId = randomUUID(), fileId = randomUUID(), invoiceRef = randomUUID();
+  const bytes = Buffer.from(`Private supplier original ${randomUUID()}`), sha256 = createHash('sha256').update(bytes).digest('hex');
+  const root = await mkdtemp(path.join(tmpdir(), 'ph-composer-')), prior = process.env.FILE_STORAGE_ROOT;
+  const storageKey = `private-store-${randomUUID()}.txt`;
+  process.env.FILE_STORAGE_ROOT = root;
+  try {
+    await writeFile(path.join(root, storageKey), bytes);
+    const [provider] = await db.insert(s.storageProviderConfigs).values({ organizationId: org, providerType: 'local_filesystem', role: 'canonical', displayName: 'Fixture', status: 'validated', configJson: {} }).returning();
+    await db.insert(s.fileRecords).values({ id: fileId, organizationId: org, originalFilename: 'vendor.txt', mimeType: 'text/plain', sizeBytes: bytes.length, checksum: sha256, lifecycleState: 'stored_hot', createdByUserId: actor });
+    await db.insert(s.storagePlacements).values({ fileRecordId: fileId, providerConfigId: provider.id, localPathRef: storageKey, sizeBytes: bytes.length });
+    await db.insert(s.aiMessageAttachments).values({ id: sourceId, orgId: org, conversationId, uploadedByUserId: actor, fileRecordId: fileId, originalFilename: 'vendor.txt', mimeType: 'text/plain', sizeBytes: bytes.length });
+    decide = async ({ activeAttachmentIds }) => dispatch('purchase_orders.apply_vendor_document', {
+      sourceId: activeAttachmentIds?.[0], vendorId: vendor.id, invoiceRef, separateDraftConfirmed: true, documentType: 'final',
+      target: { kind: 'draft', data: { vendorId: vendor.id, issueDate: '2026-12-05', lineItems: [{ description: 'Frames', quantityOrdered: '2', unitCost: '10' }] } },
+    });
+    const review = await reviewed(url, `Track this original for supplier ${vendor.id} as a draft only.`, 'purchase_orders.apply_vendor_document', [sourceId], [bytes.toString(), bytes.toString('base64'), JSON.stringify([...bytes]), storageKey]);
+    expect(review.snapshot.input).toMatchObject({ sourceId, vendorId: vendor.id, invoiceRef });
+    expect(review.snapshot.effects).toEqual(['vendor_document.attach_original', 'purchase_order.create_only_if_draft_target']);
+    review.assertReload();
+    // The same signed-in actor must not recover the saved review after either the source bytes or its ownership change.
+    const changed = Buffer.from(bytes); changed[0] ^= 1;
+    await writeFile(path.join(root, storageKey), changed);
+    await request(app).get(url).set(signed()).expect(403);
+    await writeFile(path.join(root, storageKey), bytes);
+    const replacementOwner = randomUUID();
+    await db.insert(s.users).values({id:replacementOwner,email:`${replacementOwner}@example.invalid`});
+    await db.update(s.aiMessageAttachments).set({uploadedByUserId:replacementOwner}).where(eq(s.aiMessageAttachments.id,sourceId));
+    await request(app).get(url).set(signed()).expect(403);
+    await db.update(s.aiMessageAttachments).set({uploadedByUserId:actor}).where(eq(s.aiMessageAttachments.id,sourceId));
+    await request(app).get(url).set(signed()).expect(200);
+    const drafts = () => db.select().from(s.purchaseOrders).where(eq(s.purchaseOrders.organizationId, org));
+    const docs = () => db.select().from(s.purchaseOrderVendorDocuments).where(eq(s.purchaseOrderVendorDocuments.invoiceRef, invoiceRef));
+    const membership = and(eq(s.userOrganizations.userId, actor), eq(s.userOrganizations.organizationId, org));
+    await db.update(s.userOrganizations).set({ role: 'member' }).where(membership);
+    try { expect([403, 404, 409]).toContain((await review.confirm().set(signed())).status); }
+    finally { await db.update(s.userOrganizations).set({ role: 'admin' }).where(membership); }
+    expect(await drafts()).toHaveLength(0); expect(await docs()).toHaveLength(0);
+    await review.confirm().set(signed()).expect(200); await review.confirm().set(signed()).expect(200);
+    const saved = await drafts(); expect(saved).toHaveLength(1);
+    expect(saved[0]).toMatchObject({ vendorId: vendor.id, status: 'draft', revision: null });
+    const documents = await docs(); expect(documents).toHaveLength(1);
+    expect(documents[0]).toMatchObject({ attachmentId: sourceId, purchaseOrderId: saved[0].id, originalBytes: bytes, sha256 });
+    const po = `/api/purchase-orders/${saved[0].id}`;
+    expect((await request(app).get(po).set(signed()).expect(200)).body.data.lineItems).toMatchObject([{ quantityReceived: '0.00' }]);
+    expect((await request(app).get(`${po}/payments`).set(signed()).expect(200)).body.data.entries).toEqual([]);
+    const original = `${po}/vendor-documents/${documents[0].id}/original`;
+    await request(app).get(original).set(signed(other)).expect(404);
+    expect((await request(app).get(original).set(signed()).expect(200)).body).toEqual(bytes);
+    review.assertReload();
+  } finally {
+    if (prior === undefined) delete process.env.FILE_STORAGE_ROOT; else process.env.FILE_STORAGE_ROOT = prior;
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('composer contract: current product choices drive a real configured order', async () => {
+  const [customer] = await db.insert(s.customers).values({ organizationId: org, companyName: 'Order buyer', creditLimit: '100000', creditLimitConfiguredAt: new Date() }).returning();
+  const [product] = await db.insert(s.products).values({ organizationId: org, name: 'Contract sign', description: 'Fixture', measurementMode: 'quantity_only', pricingProfileKey: 'qty_only', pricingMode: 'quantity', isTaxable: false, requiresProductionJob: false }).returning();
+  const [version] = await db.insert(s.pbv2TreeVersions).values({ organizationId: org, productId: product.id, status: 'ACTIVE', schemaVersion: 2, treeJson: { schemaVersion: 2, rootNodeIds: ['sides'], nodes: { sides: { id: 'sides', label: 'Sides', kind: 'question', input: { type: 'select', required: true, selectionKey: 'sides' }, choices: [{ id: 'double', value: 'double', label: 'Double' }] } }, meta: { pricingV2: { base: { perPieceCents: 400 } } } } }).returning();
+  await db.update(s.products).set({ pbv2ActiveTreeVersionId: version.id }).where(eq(s.products.id, product.id));
+  const label = `Contract ${randomUUID()}`;
+  decide = async ({ observations }) => {
+    if (!observations.length) return dispatch('orders.entryChoices', { productId: product.id });
+    const choices = observations[0].result?.data as { productId: string; treeVersionId: string; groups: { selectionKey: string; choices: {label: string; value: string}[] }[] };
+    expect(choices.treeVersionId).toBe(version.id);
+    const group = choices.groups[0];
+    return dispatch('orders.createConfigured', { requestId: randomUUID(), header: { customerId: customer.id, label }, routeAfterSave: 'save_only', lines: [{ productId: choices.productId, quantity: 2, selections: [{ key: group.selectionKey, value: group.choices.find(c => c.label === 'Double')!.value }] }] });
+  };
+  const review = await reviewed(await conversation(), `Prepare two double-sided ${product.name} for ${customer.companyName}.`, 'orders.createConfigured');
+  const rows = () => db.select().from(s.orders).where(and(eq(s.orders.organizationId, org), eq(s.orders.label, label)));
+  expect(await rows()).toHaveLength(0);
+  await review.confirm().set(signed()).expect(200); await review.confirm().set(signed()).expect(200);
+  const orders = await rows(); expect(orders).toHaveLength(1); expect(orders[0].customerId).toBe(customer.id); expect(Number(orders[0].total)).toBe(8);
+  expect(await db.select().from(s.orderLineItems).where(eq(s.orderLineItems.orderId, orders[0].id))).toMatchObject([{ productId: product.id, pbv2TreeVersionId: version.id, quantity: 2, optionSelectionsJson: { selected: { sides: { value: 'double' } } } }]);
+  review.assertReload();
+});
