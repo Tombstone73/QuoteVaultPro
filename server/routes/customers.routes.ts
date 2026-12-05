@@ -159,6 +159,7 @@ export function registerCustomerRoutes(
       };
 
       res.json(await operations.read(customerList.id, staffActorFromRequest(req), {
+        ...(req.query.view==='summary' && {view:'summary'}),
         ...filters, sortBy: req.query.sortBy, sortDir: req.query.sortDir,
         page: req.query.page === undefined ? undefined : parseInt(req.query.page) || 1,
         pageSize: req.query.pageSize === undefined ? undefined : Math.min(200, parseInt(req.query.pageSize) || 50),
@@ -519,7 +520,7 @@ export function registerCustomerRoutes(
     try {
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-      res.json(await operations.read(customerDetail.id, staffActorFromRequest(req), { customerId: req.params.id }));
+      res.json(await operations.read(customerDetail.id, staffActorFromRequest(req), { customerId: req.params.id,...(req.query.view==='summary' && {view:'summary'}) }));
     } catch (error) {
       if (error instanceof StaffOperationError) return res.status(error.status).json({ message: error.message });
       console.error("Error fetching customer:", error);

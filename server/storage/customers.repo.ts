@@ -196,7 +196,7 @@ function buildContactOrderBy(sortBy?: string, sortDir?: string) {
 }
 
 export class CustomersRepository {
-    constructor(private readonly dbInstance = db) { }
+    constructor(private readonly dbInstance: typeof db | Parameters<Parameters<typeof db.transaction>[0]>[0] = db) { }
 
     // Customer operations (tenant-scoped)
     async getAllCustomers(organizationId: string, filters?: {

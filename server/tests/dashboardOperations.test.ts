@@ -68,7 +68,9 @@ test('mounted dashboard HTTP and application.dispatch share scoped projections a
     expect(await compare(role,'dashboard/low-inventory','reports.dashboard.low_inventory',{limit:1})).toEqual({items:[
       {id:'shop-paper',name:'Paper',currentQty:1,reorderThreshold:3,unit:'sheets',supplier:null},
     ]});
-    expect((await compare(role,'operational-summary','reports.operations.summary')).inboundOrders).toBe(3);
+    const badges=await compare(role,'operational-summary','reports.operations.summary');
+    expect(badges.inboundOrders).toBe(3);
+    expect(await compare(role,'operational-summary','reports.operations.summary',{view:'attention'})).toMatchObject({waitingArtwork:null,readyForFulfillment:badges.fulfillment,waitingProof:badges.proofing,waitingPrepress:badges.prepress,activeProductionOverview:badges.overview});
   }
   const id = 'reports.dashboard.work_value', path = 'dashboard/work-value';
   await request(app).get(`/api/${path}`).set('test-role','employee').expect(403);

@@ -53,8 +53,13 @@ export const workValue = defineStaffRead({
 });
 
 export const operationalSummary = defineStaffRead({
-  ...staff, id: 'reports.operations.summary', description: 'Read sidebar badge counts derived from operational workflow state.',
-  transports: [{ method: 'GET', path: '/api/operational-summary' }], input: empty,
+  ...staff, id: 'reports.operations.summary', description: 'Read sidebar badge counts. Use view attention for queue-level design, proof, prepress, production and fulfillment counts. These are not a list of matching job IDs.',
+  transports: [{ method: 'GET', path: '/api/operational-summary' }], input:z.object({view:z.literal('attention').optional()}).strict(),
   evidence: {version:1,capture:()=>({view:0,rows:[]}),reauthorize:async (_actor,r)=>r.view===0&&r.rows.length===0},
-  read: actor => computeOperationalSummary(actor.organizationId),
+  async read(actor,{view}) {
+    const data=await computeOperationalSummary(actor.organizationId);
+    if(!view)return data;
+    return {design:data.design,waitingProof:data.proofing,waitingPrepress:data.prepress,activeProductionOverview:data.overview,readyForFulfillment:data.fulfillment,
+      waitingArtwork:null,coverage:'Queue counts use each native screen’s working set, not a shared set of production jobs. No single artwork-waiting count is available.'};
+  },
 });

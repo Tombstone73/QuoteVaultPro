@@ -35,7 +35,7 @@ export function projectCustomerForList(customer: Record<string, unknown>, commer
 export const customerList = defineStaffRead({
   transports: [{ method: 'GET', path: '/api/customers' }],
   id: 'customers.list', description: 'List or search customers using the staff customer list filters and field visibility.',
-  input: z.object({ search: text.optional(), status: text.optional(), customerType: text.optional(), assignedTo: text.optional(),
+  input: z.object({ view:z.literal('summary').optional(), search: text.optional(), status: text.optional(), customerType: text.optional(), assignedTo: text.optional(),
     terms: z.enum(CUSTOMER_TERMS_FILTERS).optional(), creditLimit: z.enum(CUSTOMER_CREDIT_LIMIT_FILTERS).optional(),
     page: z.number().int().optional(), pageSize: z.number().int().max(200).optional(), sortBy: text.optional(), sortDir: text.optional() }).strict(),
   available: staff,
@@ -45,22 +45,29 @@ export const customerList = defineStaffRead({
   },
   async read(actor, input) {
     const org = actor.organizationId;
-    const page = input.page !== undefined || input.pageSize !== undefined ? await storage.getCustomersPaged(org, input) : undefined;
+    const page = input.view || input.page !== undefined || input.pageSize !== undefined ? await storage.getCustomersPaged(org, input.view ? {...input,page:Math.max(1,input.page??1),pageSize:Math.min(20,Math.max(1,input.pageSize??20))}:input) : undefined;
     const rows = page?.items ?? (await storage.getAllCustomers(org, input)).slice(0, 500);
     const commercial = canManageCustomerCommercialConfiguration(actor.organizationRole);
+    if (input.view && page) return {page:page.page,pageSize:page.pageSize,total:page.total,totalPages:page.totalPages,customers:rows.map(({id,companyName,status,customerType,email,phone})=>({id,companyName,status,customerType,email,phone,sourceLink:{entityType:'customer',entityId:id,label:companyName,href:`/customers/${encodeURIComponent(id)}`}}))};
     const exposures = commercial ? await getCustomerCreditExposures(org, rows) : new Map();
     const items = rows.map(row => projectCustomerForList({ ...row, ...exposures.get(row.id) }, commercial));
     return page ? { success: true, data: { customers: items, pagination: { page: page.page, pageSize: page.pageSize, total: page.total, totalPages: page.totalPages } } } : items;
   },
+  sourceLinks:(data,input)=>input.view?(data as {customers:{sourceLink:{entityId:string;label:string;href:string}}[]}).customers.map(r=>r.sourceLink):[],
 });
 
-export const customerDetail = defineStaffRead({ id: 'customers.detail', description: 'Open a customer detail including credit exposure.', input: target,
+export const customerDetail = defineStaffRead({ id: 'customers.detail', description: 'Open a customer detail including credit exposure, or use view summary for the company profile and linked contacts without account balances.', input: target.extend({view:z.literal('summary').optional()}),
   transports: [{ method: 'GET', path: '/api/customers/:id' }],
-  available: staff, authorize: scoped, async read(actor, { customerId }) {
+  available: staff, authorize: scoped, async read(actor, { customerId,view }) {
     const row = await storage.getCustomerById(actor.organizationId, customerId);
     if (!row) throw new StaffOperationError(404, 'Customer not found');
+    if(view) {
+      const contacts=await storage.getContactsPaged(actor.organizationId,{customerId,page:1,pageSize:10});
+      return {id:row.id,companyName:row.companyName,status:row.status,customerType:row.customerType,email:row.email,phone:row.phone,website:row.website,contactCount:contacts.total,
+        contacts:contacts.items.map(({id,firstName,lastName,email,phone})=>({id,firstName,lastName,email,phone})),sourceLink:{entityType:'customer',entityId:row.id,label:row.companyName,href:`/customers/${encodeURIComponent(row.id)}`}};
+    }
     return { ...row, ...await getCustomerCreditExposure(actor.organizationId, row) };
-  } });
+  },sourceLinks:(data,i)=>i.view?[(data as {sourceLink:{entityId:string;label:string;href:string}}).sourceLink]:[] });
 
 export const customerContactsList = defineStaffRead({ id: 'customers.contacts', description: 'Read contacts linked to one customer.', input: target,
   transports: [{ method: 'GET', path: '/api/customers/:customerId/contacts' }],

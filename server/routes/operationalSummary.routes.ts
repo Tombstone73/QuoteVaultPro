@@ -114,7 +114,7 @@ export function registerOperationalSummaryRoutes(
    */
   app.get("/api/operational-summary", isAuthenticated, tenantContext, async (req: any, res) => {
     try {
-      const summary = await operations.read('reports.operations.summary', staffActorFromRequest(req), {});
+      const summary = await operations.read('reports.operations.summary', staffActorFromRequest(req), req.query.view==='attention'?{view:'attention'}:{});
       return res.json({ success: true, data: summary });
     } catch (error: any) {
       if (error instanceof StaffOperationError) return res.status(error.status).json({ error: error.message });
