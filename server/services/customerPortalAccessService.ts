@@ -3,6 +3,7 @@ import bcrypt from "bcryptjs";
 import crypto from "crypto";
 import { and, desc, eq, isNull, ne, sql } from "drizzle-orm";
 import { db } from "../db";
+import type { StaffOperationTransaction } from '../operations';
 import { emailService } from "../emailService";
 import { getPublicWebOrigin } from "../lib/appRuntimeConfig";
 import { sha256Hex } from "../lib/tokenHash";
@@ -119,8 +120,10 @@ async function writePortalAudit(input: {
   targetUserId?: string | null;
   req?: Request;
   metadata?: Record<string, unknown>;
+  tx?: StaffOperationTransaction;
+  actorMeta?: { ipAddress?: string | null; userAgent?: string | null };
 }) {
-  await db.insert(auditLogs).values({
+  await (input.tx ?? db).insert(auditLogs).values({
     organizationId: input.organizationId,
     userId: input.actorUserId ?? null,
     actionType: input.actionType,
@@ -133,7 +136,7 @@ async function writePortalAudit(input: {
       targetUserId: input.targetUserId ?? null,
       ...(input.metadata ?? {}),
     },
-    ...getActorMeta(input.req),
+    ...(input.actorMeta ?? getActorMeta(input.req)),
   });
 }
 
@@ -248,9 +251,9 @@ export async function listCustomerPortalAccess(organizationId: string, customerI
     .orderBy(desc(customerPortalAccess.createdAt));
 }
 
-export async function changeCustomerPortalRole(input: { organizationId: string; customerId: string; accessId: string; actorUserId: string; role: PortalRole; expectedRole: PortalRole; req?: Request }) {
+export async function changeCustomerPortalRole(input: { organizationId: string; customerId: string; accessId: string; actorUserId: string; role: PortalRole; expectedRole: PortalRole; req?: Request; tx?: StaffOperationTransaction; actorMeta?: { ipAddress?: string | null; userAgent?: string | null } }) {
   if (!isPortalRole(input.role) || !isPortalRole(input.expectedRole)) throw Object.assign(new Error('Invalid portal role.'), { status: 400 });
-  return db.transaction(async tx => {
+  const change = async (tx: StaffOperationTransaction) => {
     const [actor] = await tx.select({ role: userOrganizations.role, accountType: users.accountType, userRole: users.role })
       .from(userOrganizations).innerJoin(users, eq(users.id, userOrganizations.userId))
       .where(and(eq(userOrganizations.organizationId, input.organizationId), eq(userOrganizations.userId, input.actorUserId), sql`user_organizations.is_active = true`)).limit(1);
@@ -268,9 +271,10 @@ export async function changeCustomerPortalRole(input: { organizationId: string; 
       .where(eq(customerPortalAccess.id, access.id)).returning();
     await tx.insert(auditLogs).values({ organizationId: input.organizationId, userId: input.actorUserId, actionType: 'PORTAL_ACCESS_ROLE_CHANGED',
       entityType: 'customer_portal_access', entityId: access.id, description: 'Customer portal role changed',
-      oldValues: { accessRole: access.accessRole }, newValues: { customerId: access.customerId, contactId: access.contactId, targetUserId: access.userId, previousRole: access.accessRole, newRole: input.role, changedAt: now.toISOString() }, ...getActorMeta(input.req) });
+       oldValues: { accessRole: access.accessRole }, newValues: { customerId: access.customerId, contactId: access.contactId, targetUserId: access.userId, previousRole: access.accessRole, newRole: input.role, changedAt: now.toISOString() }, ...(input.actorMeta ?? getActorMeta(input.req)) });
     return updated;
-  });
+  };
+  return input.tx ? change(input.tx) : db.transaction(change);
 }
 
 export async function createCustomerPortalAccess(input: {
@@ -694,12 +698,14 @@ export async function prepareSingleContactPortalAccessForInvoice(input: {
   return (await resolveInvoiceEmailPortalDestination(input))?.url ?? null;
 }
 
-async function getAccessForAdmin(organizationId: string, accessId: string) {
-  const [access] = await db
+export async function getAccessForAdmin(organizationId: string, accessId: string, tx?: StaffOperationTransaction) {
+  const query = (tx ?? db)
     .select()
     .from(customerPortalAccess)
     .where(and(eq(customerPortalAccess.organizationId, organizationId), eq(customerPortalAccess.id, accessId)))
     .limit(1);
+
+  const [access] = await (tx ? query.for('update') : query);
 
   if (!access) {
     throw Object.assign(new Error("Portal access record not found."), {
@@ -763,15 +769,18 @@ export async function resendCustomerPortalInvite(input: {
 }
 
 export async function cancelCustomerPortalInvite(input: {
+  tx?: StaffOperationTransaction;
+  actorMeta?: { ipAddress?: string | null; userAgent?: string | null };
   organizationId: string;
   accessId: string;
   actorUserId: string;
   req?: Request;
 }) {
-  const access = await getAccessForAdmin(input.organizationId, input.accessId);
+  const store = input.tx ?? db;
+  const access = await getAccessForAdmin(input.organizationId, input.accessId, input.tx);
   assertCustomerPortalTransition(access.status as CustomerPortalAccessStatus, "DISABLED");
 
-  await db
+  await store
     .update(customerPortalInviteTokens)
     .set({ revokedAt: new Date() })
     .where(
@@ -782,7 +791,7 @@ export async function cancelCustomerPortalInvite(input: {
       ),
     );
 
-  const [updated] = await db
+  const [updated] = await store
     .update(customerPortalAccess)
     .set({
       status: "DISABLED",
@@ -797,6 +806,7 @@ export async function cancelCustomerPortalInvite(input: {
     organizationId: access.organizationId,
     actorUserId: input.actorUserId,
     actionType: "PORTAL_INVITE_CANCELLED",
+    tx: input.tx, actorMeta: input.actorMeta,
     description: `Portal invite cancelled for ${access.email}`,
     accessId: access.id,
     customerId: access.customerId,
@@ -807,14 +817,16 @@ export async function cancelCustomerPortalInvite(input: {
 }
 
 export async function suspendCustomerPortalAccess(input: {
+  tx?: StaffOperationTransaction;
+  actorMeta?: { ipAddress?: string | null; userAgent?: string | null };
   organizationId: string;
   accessId: string;
   actorUserId: string;
   req?: Request;
 }) {
-  const access = await getAccessForAdmin(input.organizationId, input.accessId);
+  const access = await getAccessForAdmin(input.organizationId, input.accessId, input.tx);
   assertCustomerPortalTransition(access.status as CustomerPortalAccessStatus, "SUSPENDED");
-  const [updated] = await db
+  const [updated] = await (input.tx ?? db)
     .update(customerPortalAccess)
     .set({
       status: "SUSPENDED",
@@ -828,6 +840,7 @@ export async function suspendCustomerPortalAccess(input: {
     organizationId: access.organizationId,
     actorUserId: input.actorUserId,
     actionType: "PORTAL_ACCESS_SUSPENDED",
+    tx: input.tx, actorMeta: input.actorMeta,
     description: `Portal access suspended for ${access.email}`,
     accessId: access.id,
     customerId: access.customerId,
@@ -839,15 +852,18 @@ export async function suspendCustomerPortalAccess(input: {
 }
 
 export async function disableCustomerPortalAccess(input: {
+  tx?: StaffOperationTransaction;
+  actorMeta?: { ipAddress?: string | null; userAgent?: string | null };
   organizationId: string;
   accessId: string;
   actorUserId: string;
   req?: Request;
 }) {
-  const access = await getAccessForAdmin(input.organizationId, input.accessId);
+  const store = input.tx ?? db;
+  const access = await getAccessForAdmin(input.organizationId, input.accessId, input.tx);
   assertCustomerPortalTransition(access.status as CustomerPortalAccessStatus, "DISABLED");
 
-  await db
+  await store
     .update(customerPortalInviteTokens)
     .set({ revokedAt: new Date() })
     .where(
@@ -858,7 +874,7 @@ export async function disableCustomerPortalAccess(input: {
       ),
     );
 
-  const [updated] = await db
+  const [updated] = await store
     .update(customerPortalAccess)
     .set({
       status: "DISABLED",
@@ -873,6 +889,7 @@ export async function disableCustomerPortalAccess(input: {
     organizationId: access.organizationId,
     actorUserId: input.actorUserId,
     actionType: "PORTAL_ACCESS_DISABLED",
+    tx: input.tx, actorMeta: input.actorMeta,
     description: `Portal access disabled for ${access.email}`,
     accessId: access.id,
     customerId: access.customerId,
@@ -884,14 +901,16 @@ export async function disableCustomerPortalAccess(input: {
 }
 
 export async function activateCustomerPortalAccess(input: {
+  tx?: StaffOperationTransaction;
+  actorMeta?: { ipAddress?: string | null; userAgent?: string | null };
   organizationId: string;
   accessId: string;
   actorUserId: string;
   req?: Request;
 }) {
-  const access = await getAccessForAdmin(input.organizationId, input.accessId);
+  const access = await getAccessForAdmin(input.organizationId, input.accessId, input.tx);
   assertCustomerPortalTransition(access.status as CustomerPortalAccessStatus, "ACTIVE");
-  const [updated] = await db
+  const [updated] = await (input.tx ?? db)
     .update(customerPortalAccess)
     .set({
       status: "ACTIVE",
@@ -906,6 +925,7 @@ export async function activateCustomerPortalAccess(input: {
     organizationId: access.organizationId,
     actorUserId: input.actorUserId,
     actionType: "PORTAL_ACCESS_ACTIVATED",
+    tx: input.tx, actorMeta: input.actorMeta,
     description: `Portal access activated for ${access.email}`,
     accessId: access.id,
     customerId: access.customerId,

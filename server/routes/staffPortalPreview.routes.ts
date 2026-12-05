@@ -9,11 +9,12 @@ import {
 } from "../services/staffPortalPreviewService";
 
 const startPreviewSchema = z.object({
-  customerId: z.string().min(1),
-  returnTo: z.string().optional().nullable(),
-});
+  customerId: z.string().min(1).max(128),
+  returnTo: z.string().max(2048).optional().nullable(),
+}).strict();
 
 function getStatusCode(error: unknown): number {
+  if (error instanceof z.ZodError) return 400;
   const status = (error as any)?.status;
   return typeof status === "number" ? status : 500;
 }
@@ -24,6 +25,7 @@ function getErrorCode(error: unknown): string | undefined {
 }
 
 function getErrorMessage(error: unknown): string {
+  if (error instanceof z.ZodError) return 'Invalid portal preview request.';
   return error instanceof Error ? error.message : "Staff portal preview request failed";
 }
 
@@ -43,6 +45,15 @@ function requireInternalPreviewActor(req: Request, res: Response): boolean {
       code: "STAFF_PORTAL_PREVIEW_INTERNAL_ONLY",
       message: "Only internal users can preview a customer portal.",
     });
+    return false;
+  }
+  return true;
+}
+
+function requirePreviewSessionOwner(req: Request, res: Response): boolean {
+  const preview = req.session.staffPortalPreview;
+  if (preview && (preview.actorUserId !== req.user?.id || preview.organizationId !== req.organizationId)) {
+    res.status(403).json({ success: false, code: 'STAFF_PORTAL_PREVIEW_SCOPE_DENIED', message: 'Preview unavailable in this staff session.' });
     return false;
   }
   return true;
@@ -93,9 +104,10 @@ export function registerStaffPortalPreviewRoutes(
     }
   });
 
-  app.get("/api/portal/preview/session", isAuthenticated, async (req: Request, res: Response) => {
+  app.get("/api/portal/preview/session", isAuthenticated, tenantContext, async (req: Request, res: Response) => {
     try {
-      if (!requireInternalPreviewActor(req, res)) return;
+      res.setHeader('Cache-Control', 'private, no-store');
+      if (!requireInternalPreviewActor(req, res) || !requirePreviewSessionOwner(req, res)) return;
 
       const preview = req.session.staffPortalPreview ?? null;
       if (!preview) {
@@ -118,9 +130,9 @@ export function registerStaffPortalPreviewRoutes(
     }
   });
 
-  app.post("/api/portal/preview/end", isAuthenticated, async (req: Request, res: Response) => {
+  app.post("/api/portal/preview/end", isAuthenticated, tenantContext, async (req: Request, res: Response) => {
     try {
-      if (!requireInternalPreviewActor(req, res)) return;
+      if (!requireInternalPreviewActor(req, res) || !requirePreviewSessionOwner(req, res)) return;
 
       const preview = await endStaffPortalPreview(req, "STAFF_PORTAL_PREVIEW_ENDED");
       return res.json({

@@ -104,7 +104,7 @@ export async function canExecuteStaffPortalPreviewPayment(req: Request): Promise
 export function sanitizeStaffPortalPreviewReturnTo(value: unknown, customerId: string): string {
   const fallback = `/customers/${encodeURIComponent(customerId)}`;
   const candidate = typeof value === "string" ? value.trim() : "";
-  if (!candidate || !candidate.startsWith("/") || candidate.startsWith("//")) return fallback;
+  if (!candidate || !candidate.startsWith("/") || candidate.startsWith("//") || /[\\\x00-\x1f\x7f]/.test(candidate)) return fallback;
   if (candidate.startsWith("/portal")) return fallback;
   return candidate;
 }
