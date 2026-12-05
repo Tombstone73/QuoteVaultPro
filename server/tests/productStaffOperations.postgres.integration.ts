@@ -66,6 +66,48 @@ test('ordinary summary and sheet price inspect the same staff product and select
   expect((await dispatch('products.get_pricing',{...args,expectedTreeVersionId:replacement.id})).status).toBe('succeeded');
 });
 
+test('catalog administration: native and ordinary reads, reviewed design changes and cascade deletion',async()=>{
+  const {organizationId,userId,app,actor,registry,gateway}=await staffFixture();
+  const other=await staffFixture();
+  const [p,inactive,foreign]=await db.insert(products).values([
+    {organizationId,name:'Active',description:'private catalog text',storefrontVisible:false},
+    {organizationId,name:'Inactive',description:'',isActive:false},
+    {organizationId:other.organizationId,name:'Foreign',description:''},
+  ]).returning();
+  const context={scope:{organizationId,userId},actor,permissions:actor.permissions,conversationId:randomUUID()} as any;
+  const dispatch=(operation:string,args:object={},ctx=context)=>gateway.execute({toolName:'application.dispatch',arguments:{operation,arguments:args},context:ctx});
+  const read=async(operation:string,args:object={})=>{const r=await dispatch(operation,args);expect(r.status).toBe('succeeded');return r.result?.data;};
+  const list=(await request(app).get('/api/products?activeOnly=1').expect(200)).body;
+  expect(list.map((x:any)=>x.id)).toEqual([p.id]);
+  expect(await read('products.list_catalog',{activeOnly:true})).toEqual([{id:p.id,name:p.name,isActive:true,requiresDesign:false,requiresPrepress:list[0].requiresPrepress}]);
+  for(const [operation,path] of [['pricing.preview_variables','variables'],['pricing.preview_reference','reference']]){
+    const native=(await request(app).get(`/api/pbv2/pricing-preview/${path}`).expect(200)).body;
+    expect(await read(operation)).toEqual(native.data);
+  }
+  const storefront=(await request(app).get('/api/admin/products/storefront-enable-preview').expect(200)).body;
+  expect(storefront).toMatchObject({totalActive:1,needingEnablement:1});expect(await read('products.preview_storefront_enablement')).toEqual(storefront);
+  const url=`/api/products/${p.id}/design-config`;
+  expect((await request(app).get(url).expect(200)).body.data).toBeNull();
+  const initial=(await request(app).put(url).send({requiresDesign:true}).expect(200)).body.data;
+  expect(JSON.parse(JSON.stringify(await read('products.design_config',{productId:p.id})))).toEqual(initial);
+  await request(app).put(`/api/products/${foreign.id}/design-config`).send({requiresDesign:true}).expect(404);
+  expect((await dispatch('products.design_config',{productId:foreign.id})).status).not.toBe('succeeded');
+  const config={productId:p.id,config:{estimatedDesignMinutes:12}};
+  expect((await dispatch('products.save_design_config',config,{...context,actor:{...actor,organizationRole:'staff'}})).status).not.toBe('succeeded');
+  const edit=await dispatchNativeGoFixture(app,gateway,actor,'products.save_design_config',config);
+  expect((await request(app).get(url)).body.data.estimatedDesignMinutes).not.toBe(12);
+  await edit.go().expect(200);expect((await request(app).get(url)).body.data.estimatedDesignMinutes).toBe(12);
+  const args={productId:p.id};const plan=await registry.preview('products.delete',actor,args);
+  expect(plan.preview.details.effects).toEqual(expect.arrayContaining([expect.objectContaining({table:'product_design_configs',id:initial.id,action:'delete'})]));
+  const stale=await dispatchNativeGoFixture(app,gateway,actor,'products.delete',args);
+  await request(app).put(url).send({estimatedDesignMinutes:22}).expect(200);
+  await stale.go().expect(409);await request(app).get(url).expect(200);
+  await (await dispatchNativeGoFixture(app,gateway,actor,'products.delete',args)).go().expect(200);
+  await request(app).get(url).expect(404);await request(app).delete(`/api/products/${inactive.id}`).expect(200);
+  await request(app).delete(`/api/products/${foreign.id}`).expect(404);
+  expect((await db.select().from(products).where(eq(products.id,foreign.id)))).toHaveLength(1);
+});
+
 test('staff variant HTTP CRUD uses the mounted registry and does not authorize by known IDs',async()=>{
   const {app,registry,organizationId}=await staffFixture();
   const other=await staffFixture();

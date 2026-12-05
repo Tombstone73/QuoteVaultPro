@@ -1,4 +1,5 @@
 import { productSummary } from '../operations/productInspection';
+import { registerProductAdministration } from '../operations/productAdministration';
 import {registerLegacyProductOperations, stageProductCsv, OverrideError} from '../services/products/legacyProductOperations';
 /**
  * products.routes.ts
@@ -31,7 +32,6 @@ import {
 } from "@shared/schema";
 import { eq, desc, and, asc, inArray, isNull, sql } from "drizzle-orm";
 import { getRequestOrganizationId } from "../tenantContext";
-import { enableAllActiveStorefrontProducts, previewStorefrontEnablement } from "../services/products/storefrontEnablement";
 import { applyProductWorkflowIntentDefaults, prepareNewProduct, registerProductCreateOperation } from '../services/products/productCreateOperation';
 import {
   updateProductSchema,
@@ -49,7 +49,6 @@ import { DEFAULT_VALIDATE_OPTS, validateTreeForPublish } from "@shared/pbv2/vali
 import { hasEnabledRuntimeOptionNodesV2 } from "@shared/optionTreeV2";
 import type { Finding } from "@shared/pbv2/findings";
 import { readPbv2OverrideConfig, writePbv2OverrideConfig } from "../lib/pbv2OverrideConfig";
-import { productDesignConfigRepository } from "../storage/productDesignConfig.repo";
 import { pbv2ToRuntimeSelectionContext } from "@shared/pbv2/pricingAdapter";
 import { collectPbv2WeightMaterialIds } from "../services/pbv2WeightResolver";
 import { collectPbv2MaterialValidationIds, validatePbv2MaterialReferences } from "../services/pbv2MaterialValidation";
@@ -279,11 +278,7 @@ export function registerProductRoutes(
   const writeProduct = (req: Parameters<typeof staffActorFromRequest>[0], operation:string, input:unknown) => db.transaction(tx => nativeProducts.execute(operation,staffActorFromRequest(req),input,tx),{isolationLevel:'serializable'});
   registerProductCreateOperation(app);
 
-  app.get("/api/products", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-      const activeOnly = String(req.query.activeOnly ?? "").trim().toLowerCase();
+  registerProductAdministration(app, async (organizationId, activeOnly) => {
       const products = await storage.getAllProducts(organizationId);
       const productIds = products.map((product) => product.id);
       const productTypeIds = Array.from(
@@ -375,12 +370,14 @@ export function registerProductRoutes(
           pbv2DraftTreeVersionId: draftTreeIdByProductId.get(product.id) ?? null,
         };
       });
-      res.json(
-        filterProductsForCatalog(enrichedProducts, {
-          activeOnly: activeOnly === "true" || activeOnly === "1",
-        }),
-      );
+      return filterProductsForCatalog(enrichedProducts, {activeOnly});
+  });
+  app.get("/api/products", isAuthenticated, tenantContext, async (req: any, res) => {
+    try {
+      const activeOnly = ['true','1'].includes(String(req.query.activeOnly ?? '').trim().toLowerCase());
+      return res.json(await nativeProducts.read('products.list_catalog',staffActorFromRequest(req),{activeOnly}));
     } catch (error) {
+      if(error instanceof StaffOperationError)return res.status(error.status).json({message:error.message});
       console.error("Error fetching products:", error);
       res.status(500).json({ message: "Failed to fetch products" });
     }
@@ -419,8 +416,9 @@ export function registerProductRoutes(
     try {
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-      return res.json(await previewStorefrontEnablement(organizationId));
+      return res.json(await nativeProducts.read('products.preview_storefront_enablement',staffActorFromRequest(req),{}));
     } catch (error) {
+      if(error instanceof StaffOperationError)return res.status(error.status).json({message:error.message});
       console.error("[Storefront enablement preview] Failed:", error);
       return res.status(500).json({ message: "Unable to preview storefront enablement" });
     }
@@ -631,30 +629,26 @@ export function registerProductRoutes(
   // PBV2 Pricing Preview
   // ============================================================================
 
-  app.get("/api/pbv2/pricing-preview/variables", isAuthenticated, tenantContext, async (_req: any, res) => {
+  app.get("/api/pbv2/pricing-preview/variables", isAuthenticated, tenantContext, async (req: any, res) => {
     try {
-      const { getPbv2PricingVariableDefinitions } = await import("../services/pricing/PricingService");
       return res.json({
         success: true,
-        data: getPbv2PricingVariableDefinitions(),
+        data: await nativeProducts.read('pricing.preview_variables',staffActorFromRequest(req),{}),
       });
-    } catch {
+    } catch (error) {
+      if(error instanceof StaffOperationError)return res.status(error.status).json({message:error.message});
       return res.status(500).json({ message: "Failed to load pricing variables" });
     }
   });
 
-  app.get("/api/pbv2/pricing-preview/reference", isAuthenticated, tenantContext, async (_req: any, res) => {
+  app.get("/api/pbv2/pricing-preview/reference", isAuthenticated, tenantContext, async (req: any, res) => {
     try {
-      const { getPbv2PricingVariableDefinitions } = await import("../services/pricing/PricingService");
-      const { PBV2_PRICING_FUNCTIONS } = await import("../../shared/pbv2/pricingFunctionCatalog");
       return res.json({
         success: true,
-        data: {
-          supportedVariables: getPbv2PricingVariableDefinitions(),
-          supportedFunctions: PBV2_PRICING_FUNCTIONS,
-        },
+        data: await nativeProducts.read('pricing.preview_reference',staffActorFromRequest(req),{}),
       });
-    } catch {
+    } catch (error) {
+      if(error instanceof StaffOperationError)return res.status(error.status).json({message:error.message});
       return res.status(500).json({ message: "Failed to load formula reference" });
     }
   });
@@ -926,12 +920,7 @@ export function registerProductRoutes(
       }
 
       const productId = String(req.params.id);
-      const product = await storage.getProductById(organizationId, productId);
-      if (!product) {
-        return res.status(404).json({ success: false, data: null, message: "Product not found" });
-      }
-
-      const config = await productDesignConfigRepository.getByProductId(organizationId, productId);
+      const config = await nativeProducts.read('products.design_config',staffActorFromRequest(req),{productId});
 
       return res.json({
         success: true,
@@ -939,6 +928,7 @@ export function registerProductRoutes(
         message: config ? "Product design config loaded" : "Product design config not configured",
       });
     } catch (error) {
+      if(error instanceof StaffOperationError)return res.status(error.status).json({success:false,data:null,message:error.message});
       console.error("[GET /api/products/:id/design-config] Failed to fetch product design config:", error);
       return res.status(500).json({ success: false, data: null, message: "Failed to fetch product design config" });
     }
@@ -952,21 +942,8 @@ export function registerProductRoutes(
       }
 
       const productId = String(req.params.id);
-      const product = await storage.getProductById(organizationId, productId);
-      if (!product) {
-        return res.status(404).json({ success: false, data: null, message: "Product not found" });
-      }
-
       const parsedData = insertProductDesignConfigSchema.parse(req.body);
-      const configInput = Object.fromEntries(
-        Object.entries(parsedData).map(([key, value]) => [key, typeof value === "string" && value.length === 0 ? null : value]),
-      );
-
-      const config = await productDesignConfigRepository.upsertForProduct(
-        organizationId,
-        productId,
-        configInput as any,
-      );
+      const config = await writeProduct(req,'products.save_design_config',{productId,config:parsedData});
 
       return res.json({ success: true, data: config, message: "Product design config saved" });
     } catch (error) {
@@ -979,6 +956,7 @@ export function registerProductRoutes(
         });
       }
 
+      if(error instanceof StaffOperationError)return res.status(error.status).json({success:false,data:null,message:error.message});
       console.error("[PUT /api/products/:id/design-config] Failed to save product design config:", error);
       return res.status(500).json({ success: false, data: null, message: "Failed to save product design config" });
     }
@@ -1128,9 +1106,9 @@ export function registerProductRoutes(
     try {
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-      await storage.deleteProduct(organizationId, req.params.id);
-      res.json({ message: "Product deleted successfully" });
+      res.json(await writeProduct(req,'products.delete',{productId:req.params.id}));
     } catch (error) {
+      if(error instanceof StaffOperationError)return res.status(error.status).json({message:error.message});
       console.error("Error deleting product:", error);
       res.status(500).json({ message: "Failed to delete product" });
     }
