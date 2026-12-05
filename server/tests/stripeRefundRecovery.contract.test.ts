@@ -44,7 +44,7 @@ describe("Stripe refund processor-truth recovery contract", () => {
 
   test("uses a deterministic synthetic recovery observation and canonical financial mutation", () => {
     expect(service).toContain("stripe-refund-recovery:${stripeRefundId}");
-    expect(service).toContain("captureAndApply({");
+    expect(service).toContain("captureAndApply(state.observation,tx)");
     expect(service).toContain('type: "refund.updated"');
     expect(service).not.toContain("insert(payments)");
     expect(service).not.toContain("update(stripeRefundRequests)");
@@ -53,7 +53,7 @@ describe("Stripe refund processor-truth recovery contract", () => {
 
   test("converges retries, concurrent calls, and later real webhooks without duplicate effects", () => {
     expect(service).toContain("reconciliationStatus: \"already_reconciled\"");
-    expect(service).toContain("alreadyReconciled: Boolean(reconciliation.alreadyProcessed)");
+    expect(service).toContain("alreadyReconciled:reconciliation.alreadyProcessed");
     const processor = source("server/services/stripePaymentReconciliationService.ts");
     expect(processor).toContain("stripe-webhook:${normalizedEventId}");
     expect(processor).toContain("providerTransactionId, refundTransactionId");

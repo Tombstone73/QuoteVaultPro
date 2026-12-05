@@ -25,6 +25,7 @@ import { isWorkerEnabled, logWorkerStatus, getWorkerIntervalOverride, logWorkerT
 import { runInvoiceReminderJob } from "./invoiceReminderJob";
 import { runBulkInvoiceEmailQueueWorker } from "./services/invoiceBulkEmailQueue.service";
 import { reconcilePendingStripeObservations } from "./services/stripePaymentReconciliationService";
+import { submitReservedStripeRefund } from './operations/stripeRefundRequest';
 import { runMigrations } from "./runMigrations";
 import { getAllowedCorsOrigins, getRuntimeConfigLogLine } from "./lib/appRuntimeConfig";
 import { API_CORS_ALLOWED_HEADERS } from "./lib/apiCorsHeaders";
@@ -557,6 +558,7 @@ process.on('uncaughtException', (error) => {
           const tickStart = Date.now();
           try {
             const summary = await reconcilePendingStripeObservations();
+            await submitReservedStripeRefund();
             if (summary.processed || summary.failed) console.log(`[PaymentReconciliationTick] processed=${summary.processed} failed=${summary.failed}`);
             logWorkerTick('payment_reconciliation', Date.now() - tickStart, summary.processed + summary.failed);
           } catch (error) {

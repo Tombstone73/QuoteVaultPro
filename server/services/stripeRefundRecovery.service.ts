@@ -2,7 +2,8 @@ import { and, eq } from "drizzle-orm";
 import { db } from "../db";
 import { getStripeClient } from "../lib/stripe";
 import { integrationConnections, invoices, payments, stripeRefundRequests } from "../../shared/schema";
-import { captureAndApply, type StripePaymentReconciliationResult } from "./stripePaymentReconciliationService";
+import { captureAndApply, type StripePaymentObservationInput, type StripePaymentReconciliationResult } from "./stripePaymentReconciliationService";
+import type { StaffOperationTransaction } from '../operations';
 import { StripeRefundRecoveryError, verifyStripeRefundRecoveryTruth } from "./stripeRefundRecoveryValidation";
 import { resolveStripeRefundProviderLineage } from "./stripePaymentLineage.service";
 
@@ -36,13 +37,14 @@ function requiredText(value: unknown, code: string, message: string): string {
  * server-trusted durable id, verifies every correlation, then delegates all
  * financial mutation to the canonical reconciliation service.
  */
-export async function recoverStripeRefundFromProcessor(input: RecoveryInput): Promise<RecoveryResult> {
+export async function inspectStripeRefundRecovery(input: RecoveryInput, tx?: StaffOperationTransaction): Promise<{result:RecoveryResult; observation:StripePaymentObservationInput|null;amountCents:number;currency:string}> {
+  const runner = tx ?? db;
   const organizationId = requiredText(input.organizationId, "STRIPE_REFUND_RECOVERY_ORGANIZATION_REQUIRED", "Missing organization context.");
   const invoiceId = requiredText(input.invoiceId, "STRIPE_REFUND_RECOVERY_INVOICE_REQUIRED", "Missing invoice id.");
   const paymentId = requiredText(input.paymentId, "STRIPE_REFUND_RECOVERY_PAYMENT_REQUIRED", "Missing payment id.");
   const refundRequestId = requiredText(input.refundRequestId, "STRIPE_REFUND_RECOVERY_REQUEST_REQUIRED", "Missing refund request id.");
 
-  const [refundRequest] = await db.select().from(stripeRefundRequests).where(and(
+  const [refundRequest] = await runner.select().from(stripeRefundRequests).where(and(
     eq(stripeRefundRequests.organizationId, organizationId),
     eq(stripeRefundRequests.id, refundRequestId),
   )).limit(1);
@@ -50,13 +52,13 @@ export async function recoverStripeRefundFromProcessor(input: RecoveryInput): Pr
   if (String(refundRequest.invoiceId) !== invoiceId) throw new StripeRefundRecoveryError("STRIPE_REFUND_RECOVERY_INVOICE_MISMATCH", "Refund request does not belong to this invoice.", 404);
   if (String(refundRequest.paymentId) !== paymentId) throw new StripeRefundRecoveryError("STRIPE_REFUND_RECOVERY_PAYMENT_MISMATCH", "Refund request does not belong to this payment.", 404);
 
-  const [invoice] = await db.select({ id: invoices.id }).from(invoices).where(and(
+  const [invoice] = await runner.select({ id: invoices.id }).from(invoices).where(and(
     eq(invoices.id, invoiceId),
     eq(invoices.organizationId, organizationId),
   )).limit(1);
   if (!invoice) throw new StripeRefundRecoveryError("STRIPE_REFUND_RECOVERY_INVOICE_NOT_FOUND", "Invoice not found.", 404);
 
-  const [payment] = await db.select().from(payments).where(and(
+  const [payment] = await runner.select().from(payments).where(and(
     eq(payments.id, paymentId),
     eq(payments.invoiceId, invoiceId),
     eq(payments.organizationId, organizationId),
@@ -68,7 +70,7 @@ export async function recoverStripeRefundFromProcessor(input: RecoveryInput): Pr
   if (!["succeeded", "captured"].includes(String((payment as any).status || "").toLowerCase())) {
     throw new StripeRefundRecoveryError("STRIPE_REFUND_RECOVERY_PAYMENT_NOT_SETTLED", "The original Stripe payment is not settled.");
   }
-  const providerLineage = await resolveStripeRefundProviderLineage(db, { organizationId, payment });
+  const providerLineage = await resolveStripeRefundProviderLineage(runner, { organizationId, payment });
   if (!providerLineage) throw new StripeRefundRecoveryError("STRIPE_REFUND_PAYMENT_INTENT_MISSING", "The original payment has no Stripe PaymentIntent id.");
   const paymentIntentId = providerLineage.paymentIntentId;
   if (String(refundRequest.stripePaymentIntentId) !== paymentIntentId) {
@@ -81,7 +83,7 @@ export async function recoverStripeRefundFromProcessor(input: RecoveryInput): Pr
   if (paymentAccountId !== stripeAccountId) {
     throw new StripeRefundRecoveryError("STRIPE_REFUND_CONNECTED_ACCOUNT_MISMATCH", "Refund request and original payment have different connected accounts.");
   }
-  const [connection] = await db.select({ organizationId: integrationConnections.organizationId }).from(integrationConnections).where(and(
+  const [connection] = await runner.select({ organizationId: integrationConnections.organizationId }).from(integrationConnections).where(and(
     eq(integrationConnections.provider, "stripe"),
     eq(integrationConnections.externalAccountId, stripeAccountId),
   )).limit(1);
@@ -89,14 +91,14 @@ export async function recoverStripeRefundFromProcessor(input: RecoveryInput): Pr
     throw new StripeRefundRecoveryError("STRIPE_REFUND_CONNECTED_ACCOUNT_TENANT_MISMATCH", "Connected Stripe account does not belong to this organization.");
   }
 
-  const [existingEffect] = await db.select({ id: payments.id }).from(payments).where(and(
+  const [existingEffect] = await runner.select({ id: payments.id }).from(payments).where(and(
     eq(payments.organizationId, organizationId),
     eq(payments.provider, "stripe"),
     eq(payments.providerTransactionId, stripeRefundId),
     eq(payments.status, "refunded"),
   )).limit(1);
   if (existingEffect && String(refundRequest.status).toLowerCase() === "succeeded") {
-    return { refundRequestId, processorStatus: "succeeded", reconciliationStatus: "already_reconciled", invoiceId, paymentId, alreadyReconciled: true };
+    return {amountCents:refundRequest.amountCents,currency:refundRequest.currency,observation:null,result:{ refundRequestId, processorStatus: "succeeded", reconciliationStatus: "already_reconciled", invoiceId, paymentId, alreadyReconciled: true }};
   }
 
   let refund: any;
@@ -109,7 +111,7 @@ export async function recoverStripeRefundFromProcessor(input: RecoveryInput): Pr
 
   // This is deliberately not the missing Stripe event id. It is a stable,
   // local recovery-observation identity, so retries and later webhooks converge.
-  const reconciliation = await captureAndApply({
+  const observation:StripePaymentObservationInput = {
     eventId: `stripe-refund-recovery:${stripeRefundId}`,
     type: "refund.updated",
     organizationId,
@@ -123,15 +125,21 @@ export async function recoverStripeRefundFromProcessor(input: RecoveryInput): Pr
     refundAmountCents: Number(refund.amount),
     refundStatus: verified.processorStatus,
     occurredAt: verified.occurredAt,
-  });
+  };
 
-  return {
+  return {observation,amountCents:refundRequest.amountCents,currency:refundRequest.currency,result:{
     refundRequestId,
     processorStatus: verified.processorStatus,
     reconciliationStatus: "processed",
     invoiceId,
     paymentId,
-    alreadyReconciled: Boolean(reconciliation.alreadyProcessed),
-    reconciliation,
-  };
+    alreadyReconciled: false,
+  }};
 }
+
+export async function applyVerifiedStripeRefund(state:Awaited<ReturnType<typeof inspectStripeRefundRecovery>>,tx?:StaffOperationTransaction):Promise<RecoveryResult>{
+  if(!state.observation)return state.result;
+  const reconciliation=await captureAndApply(state.observation,tx);
+  return {...state.result,alreadyReconciled:reconciliation.alreadyProcessed,reconciliation};
+}
+export async function recoverStripeRefundFromProcessor(input:RecoveryInput){return applyVerifiedStripeRefund(await inspectStripeRefundRecovery(input));}
