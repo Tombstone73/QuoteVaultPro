@@ -6,6 +6,7 @@ import { staffOperationsFor } from '../../server/operations';
 import { expressTransports } from './express-transports.mjs';
 import {mountedSelectors} from './mounted-selectors';
 import {compositionTrace} from './composition-trace';
+import {httpReadParity} from './http-read-parity';
 
 const app = express();
 // Capture actual Express route allocation independently of registry declarations.
@@ -21,5 +22,5 @@ router.route=originalRoute;
 // actor, registry, or any registrar. No handler is invoked and no socket listens.
 if (process.argv.includes('--test-direct-mount')) app.post('/api/census-direct-mount-probe', (_req,res) => res.sendStatus(204));
 const registry=staffOperationsFor(app);
-const evidence = {contracts: registry.coverage().map(op=>({...op,kind:registry.kindOf(op.id)})), ...expressTransports(app),selectors:await mountedSelectors(app),compositionTrace:await compositionTrace(app),runtimeSites:runtimeSites.flatMap(s=>Object.keys(s.route.methods).map(method=>({transport:`${method.toUpperCase()} ${s.path}`,at:s.at,stack:s.route.stack.map((l:any)=>l.name)})))};
+const evidence = {contracts: registry.coverage().map(op=>({...op,kind:registry.kindOf(op.id)})), ...expressTransports(app),selectors:await mountedSelectors(app),compositionTrace:await compositionTrace(app),httpReadParity:await httpReadParity(app),runtimeSites:runtimeSites.flatMap(s=>Object.keys(s.route.methods).map(method=>({transport:`${method.toUpperCase()} ${s.path}`,at:s.at,stack:s.route.stack.map((l:any)=>l.name)})))};
 process.stdout.write('CENSUS_RESULT ' + JSON.stringify(evidence) + '\n', () => process.exit(0)); // session store timers

@@ -72,9 +72,12 @@ export function compare(c, mounted) {
   }
   for (const k of live) if (!staticKeys.has(k)) errors.push(`mounted but missing from source census: ${k}`);
   for(const row of c.routes.filter(r=>r.allocation)){const sites=(mounted.runtimeSites??[]).filter(s=>s.at===row.allocation&&s.transport===key(row));if(sites.length!==1||!sites[0].stack.length||sites[0].stack.length!==row.guards.length+1)errors.push(`computed source handler differs from runtime attachment: ${key(row)} @ ${row.allocation}`);}
+  for(const w of mounted.httpReadParity??[])if(!w.passed || !owners.get(w.transport)?.includes(w.id))errors.push(`HTTP vs gateway fixture failed: ${w.transport} -> ${w.id}: ${w.error??'unbound operation'}`);
   const rows = c.routes.map(r => {
     const k = key(r), declared = owners.get(k) ?? (r.aliasOf && owners.get(r.aliasOf)) ?? [];
     const proof = (r.proxy ?? []).filter(p=>declared.includes(p.id) && p.kind===kinds.get(p.id) && live.has(k) && mounted.paths.filter(path=>path===k).length===1 && !r.at.includes('/platform.ts:') && nativeBranchMatches(r,p));
+    const paired=(mounted.httpReadParity??[]).filter(w=>w.transport===k&&w.passed&&w.variant==='single'&&declared.length===1&&declared[0]===w.id&&kinds.get(w.id)==='read'&&mounted.paths.filter(path=>path===k).length===1&&staticKeys.has(k)&&!r.at.includes('/platform.ts:'));
+    for(const w of paired)proof.push({id:w.id,kind:'read',via:['paired HTTP + application.dispatch',w.fixture],paired:true});
     const ids = [...new Set(proof.map(p=>p.id))];
     let [category, why] = classify(r);
     if (r.at.includes('/platform.ts:') && declared.length) errors.push(`tenant registry declares platform transport without separate platform-authority proof: ${k}`);
@@ -138,13 +141,15 @@ async function main() {
   const mountOK = !mounted.unresolved.includes('NORMAL MOUNT FAILED: contract coverage unavailable');
   const summary = {occurrences:rows.length, distinctTransports:new Set(rows.map(r=>r.key)).size, liveTransports:mountOK ? new Set(mounted.paths).size : null, declaredContracts:mountOK ? mounted.contracts.length : null, verifiedProxyTransports:mountOK ? new Set(rows.filter(r=>r.ids.length).map(r=>r.key)).size : null, distinctStaffCandidateTransports:new Set(rows.filter(r=>['unknown','business-candidate','verified-proxy'].includes(r.category)).map(r=>r.key)).size, routeClasses:counts(rows.map(r=>r.category)), uiSites:counts(c.ui.map(r=>r[0])), uiClasses:counts(ui.map(r=>r[0])), routeCheckFailures:errors.length};
   summary.inventoryDigest=inventoryDigest;
+  summary.pairedHttpReadCases=(mounted.httpReadParity??[]).filter(w=>w.passed).length;
+  summary.pairedUniqueSiteTransports=rows.filter(r=>r.proof.some(p=>p.paired)).length;
   summary.tracedCompositions=mountOK?Object.keys(mounted.compositionTrace.edges).length:null;
   summary.tracedCompositionLeaves=mountOK?Object.keys(mounted.compositionTrace.staff).length:null;
   console.log(JSON.stringify(summary,null,2));
   console.log(JSON.stringify(mountOK?semantics.summary:{semanticDispatchCoverage:null}));
   const semanticReport=[JSON.stringify(mountOK?semantics.summary:{semanticDispatchCoverage:null}),...semantics.records.map(r=>JSON.stringify(r))].join('\n')+'\n';
   const semanticDest=new URL('./semantic-dispatch.evidence.jsonl',import.meta.url);
-  const report = [JSON.stringify(summary),...Object.entries(mounted.compositionTrace?.edges??{}).map(([id,deps])=>JSON.stringify(['composition',id,deps.map(dep=>[dep,mounted.compositionTrace.staff[dep]])])), ...rows.map(r => JSON.stringify(['route',r.key,r.category,r.at,r.why,r.guards,mountOK ? r.live : null,r.ids,r.declared,r.proof])), ...mounted.contracts.map(op=>JSON.stringify(['contract',op])), ...c.middleware.map(r=>JSON.stringify(['middleware',...r])), ...ui.map(r=>JSON.stringify(['ui',...r])), ...errors.map(e=>JSON.stringify(['gap',e]))].join('\n')+'\n';
+  const report = [JSON.stringify(summary),...(mounted.httpReadParity??[]).map(w=>JSON.stringify(['http-vs-gateway',w])),...Object.entries(mounted.compositionTrace?.edges??{}).map(([id,deps])=>JSON.stringify(['composition',id,deps.map(dep=>[dep,mounted.compositionTrace.staff[dep]])])), ...rows.map(r => JSON.stringify(['route',r.key,r.category,r.at,r.why,r.guards,mountOK ? r.live : null,r.ids,r.declared,r.proof])), ...mounted.contracts.map(op=>JSON.stringify(['contract',op])), ...c.middleware.map(r=>JSON.stringify(['middleware',...r])), ...ui.map(r=>JSON.stringify(['ui',...r])), ...errors.map(e=>JSON.stringify(['gap',e]))].join('\n')+'\n';
   const dest = new URL('./staff-surface.evidence.jsonl',import.meta.url);
   for(const [file,content] of [[new URL('./native-intents.evidence.jsonl',import.meta.url),intentReport],[semanticDest,semanticReport],[dest,report]]){
     if(process.argv.includes('--write-evidence')&&mountOK&&!integrityErrors.length){const tmp=new URL(file.href+'.'+process.pid+'.tmp');fs.writeFileSync(tmp,content);fs.renameSync(tmp,file);}

@@ -110,6 +110,22 @@ test('real pricing and knowledge factories: registry calls through to tenant-sco
   assert.equal(observed.mock.calls[2].arguments[0],'knowledge.list');
 });
 
+test('paired HTTP proof rejects identical JSON from bypass and gateway-only projection drift',async(t)=>{
+  const {httpReadParity}=await import('./http-read-parity');
+  const {registerRoutes}=await import('../../server/routes');
+  const {AccountingRepository}=await import('../../server/storage/accounting.repo');
+  const app=express();await registerRoutes(app);
+  const path='/api/purchase-orders/:id/payments',id='purchase_orders.payments';
+  const probe=async()=>{const [r]=await httpReadParity(app,id);return r;};
+  assert.equal((await probe()).passed,true);
+  const layer=app._router.stack.find((s:any)=>s.route?.path===path&&s.route.methods.get).route.stack.at(-1);
+  const bypass=t.mock.method(layer,'handle',async(req:any,res:any)=>res.json({success:true,data:await new AccountingRepository().getPurchaseOrderPayments(req.organizationId,req.params.id)}));
+  assert.equal((await probe()).passed,false);bypass.mock.restore();
+  const reg=staffOperationsFor(app),original=reg.readWithReceipt.bind(reg);
+  const changed=t.mock.method(reg,'readWithReceipt',async(...args:Parameters<typeof original>)=>({...await original(...args),data:{different:true}}));
+  assert.equal((await probe()).passed,false);changed.mock.restore();
+});
+
 test('ordinary full application detects extra Express endpoint with untouched gateway and registry', () => {
   const native=census(fileURLToPath(new URL('../../',import.meta.url)));
   const mounted=normalRegistration({testDirectMount:true});

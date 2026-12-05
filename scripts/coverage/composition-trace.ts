@@ -11,7 +11,7 @@ export async function compositionTrace(app:Express){
   const lists=['orders.list','quotes.list','customers.list','contacts.list','invoices.list','payments.listReceipts'];
   const details=['orders.detail','quotes.detail','customers.detail','contacts.detail','invoices.detail','payments.receipt'];
   const leaves=[...lists,...details,'fulfillment.queue','fulfillment.order_detail','fulfillment.shipment_detail','payments.invoiceHistory','customers.contacts','timeline.events'];
-  const order={id:k,orderNumber:'1'},payment={id:receipt,allocations:[]};
+  const order={id:k,orderNumber:'1',state:'open',statusPillValue:'new'},payment={id:receipt,allocations:[]};
   const workspace={orderId:k,orderNumber:'1',lineItems:[],events:[],pickupHandoffs:[],productionSummary:[],shipments:[{id:k,allocations:[]}]};
   const rows:Record<string,unknown>={'orders.list':{items:[]},'quotes.list':{items:[]},'customers.list':{data:{customers:[]}},'contacts.list':{contacts:[]},'invoices.list':{data:[]},'payments.listReceipts':{rows:[]},'orders.detail':order,'quotes.detail':order,'customers.detail':order,'contacts.detail':{contact:order},'invoices.detail':{invoice:order},'payments.receipt':{receipt:payment},'fulfillment.queue':{rows:[{orderId:k}]},'fulfillment.order_detail':workspace,'fulfillment.shipment_detail':{orderId:k},'payments.invoiceHistory':[],'customers.contacts':[],'timeline.events':[]};
   const errors:string[]=[],deps:Record<string,Set<string>>={},staff:Record<string,string[]>={};
@@ -35,6 +35,9 @@ export async function compositionTrace(app:Express){
     }
     await sample('investigation.search',{query:'1',resourceTypes:['shipment']});
     for(const action of ['get','related','history'])await sample('investigation.'+action,{resource:{type:'shipment',id:k}});
+    current='orders.current_status';seen.clear();
+    const absent=await original(current,actor,{});if(absent!==null||seen.size)errors.push('current status consulted record without active order');
+    const status=await original(current,{...actor,currentOrderId:k},{});if((status as any)?.orderId!==k)errors.push('current order status did not resolve target');deps[current]=new Set(seen);
     // These paths are the independently selected staff screens, not transports
     // declared by the compositions. Registry IDs are observed, never assigned.
     const paths=['/api/orders','/api/quotes','/api/customers','/api/contacts','/api/invoices','/api/payments','/api/orders/:id','/api/quotes/:id','/api/customers/:id','/api/contacts/:id','/api/invoices/:id','/api/payments/receipts/:id','/api/fulfillment/queue','/api/fulfillment/orders/:orderId','/api/fulfillment/shipments/:shipmentId','/api/invoices/:id/payments','/api/customers/:customerId/contacts','/api/timeline'];
