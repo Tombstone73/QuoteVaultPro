@@ -29,7 +29,7 @@ export function ownerGaps(inventory,rows,ui,mounted,tx=[]){
       else if(inspected.some(s=>s.observedId))labels.push('selector observed, successful effect or authority unverified');
       else if(r.declared.length>1||ops.length>1)labels.push('shared route requires separate branch proof');
       else {const handler=ops[0]?.n.handler??other?.handler;
-        if(handler?.calls.some(s=>/^(?:registry|operations|ops|staffOps)\.(?:read|execute)$/.test(s)))labels.push('test observed native registry call: target, validation, result or persistence not proven');
+        if(handler?.calls.some(s=>/^(?:registry|operations|ops|staffOps)\.(?:read|execute)$/.test(s)))labels.push('source contains native registry call: target, validation, result or persistence not proven');
         else if(handler?.calls.some(s=>/^(?:storage\.|db\.(insert|update|delete)|\w+(?:Service|Repository)\.)/.test(s)))labels.push('inspect direct native service path for possible bypass');
         else {const edges=(r.wrapperFlow?.edges??[]).filter(e=>e.actor==='server/operations#staffActorFromRequest($request)'&&e.method!=='preview'&&r.declared.includes(e.id.startsWith('"')?JSON.parse(e.id):null));
           if(edges.length)labels.push('source-resolved wrapper dispatch edge; verify dominance, response and effect');

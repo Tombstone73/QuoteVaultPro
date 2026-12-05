@@ -18,7 +18,7 @@ const tx=freshNativeSiteProof({inventory,inventoryDigest,mounted});if(nativeSite
 const {summary,rows:detail,unresolvedUi,compositions}=ownerGaps(inventory,rows,ui,mounted,tx);
 summary.inventoryDigest=inventoryDigest;summary.sourceDigest=startDigest;summary.rawRouteFailures=compare(source,mounted).errors.length;summary.strictRouteFailures=errors.length;
 summary.platformAuthoritySites=mounted.platformAuthority.length;
-const bucket=category=>category==='resolve wrapper then prove native effect'?'wrapper':category==='test observed native registry call: target, validation, result or persistence not proven'?'registry-call':null;
+const bucket=category=>category==='resolve wrapper then prove native effect'?'wrapper':category==='source contains native registry call: target, validation, result or persistence not proven'?'registry-call':null;
 const paired=mounted.httpReadParity??[];
 // Same source, minus paired observations: identifies the reason for the movement,
 // rather than attributing migrations or line-number drift to this proof technique.
