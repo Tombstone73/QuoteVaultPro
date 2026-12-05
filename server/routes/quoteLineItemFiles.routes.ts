@@ -1,4 +1,5 @@
-import { EPS_PREVIEW_UNSUPPORTED, isEpsArtwork } from '@shared/artworkPreview';
+import { recordNativeQuoteLink } from '../operations/quoteReferenceLink';
+import { isEpsArtwork } from '@shared/artworkPreview';
 /**
  * quoteLineItemFiles.routes.ts
  *
@@ -47,7 +48,6 @@ import { deleteStoredObjectKeysIfUnreferenced } from "../services/storage/storag
 import { fileDerivativeRepository } from "../storage/fileDerivative.repo";
 import { fileRecordRepository } from "../storage/fileRecord.repo";
 import { assertQuoteEditable } from "./helpers/quoteWorkflow.helpers";
-import { defaultNewProductionArtworkAllocation } from "@shared/artworkAllocation";
 import { temporaryArtwork, temporaryLineFiles, quoteThumbnail, scopedArtwork, removeQuoteArtwork, lineArtwork, linkCanonicalQuoteArtwork, listLineArtwork } from '../operations/quoteArtwork';
 import { StaffOperationError, staffActorFromRequest, staffOperationsFor, type StaffOperationTransaction } from '../operations';
 import { withOperationalEventScope } from '../services/operationalDependencyEvents';
@@ -135,6 +135,11 @@ export function registerQuoteLineItemFileRoutes(
   // Attach file to a quote line item
   app.post("/api/quotes/:quoteId/line-items/:lineItemId/files", isAuthenticated, tenantContext, async (req: any, res) => {
     try {
+      if (Object.hasOwn(req.body ?? {}, 'fileUrl') && req.body.fileUrl != null) {
+        const actor = staffActorFromRequest(req);
+        const row = await db.transaction(tx => recordNativeQuoteLink(staffOperationsFor(app), actor, { quoteId: req.params.quoteId, lineItemId: req.params.lineItemId }, req.body, tx));
+        return res.json({ success: true, data: await enrichAttachmentWithUrls(row) });
+      }
       const { quoteId, lineItemId } = req.params;
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
@@ -192,29 +197,12 @@ export function registerQuoteLineItemFileRoutes(
         console.warn(`[LineItemFiles:POST] PDF detected but page_count_status column missing; PDF processing disabled for ${fileName}`);
       }
 
-      const baseAttachmentData = {
-        quoteId,
-        quoteLineItemId: lineItemId,
-        organizationId,
-        uploadedByUserId: userId,
-        uploadedByName: `${req.user.firstName || ''} ${req.user.lastName || ''}`.trim() || req.user.email,
-        description: description || null,
-        bucket: 'titan-private',
-        productionQuantity: defaultNewProductionArtworkAllocation("artwork"),
-        productionRole: "artwork" as const,
-      } as const;
-
-      const defaultThumbStatus = epsUpload ? ('thumb_failed' as const) : isPdfEarly ? ('thumb_pending' as const) : ('uploaded' as const);
-      const defaultThumbError = epsUpload ? EPS_PREVIEW_UNSUPPORTED : null;
-      const defaultPageCountStatus = pdfColumnsExist ? (isPdfEarly ? ('detecting' as const) : ('unknown' as const)) : null;
-      const isExternalUrl = typeof fileUrl === 'string' && (fileUrl.startsWith('http://') || fileUrl.startsWith('https://'));
-
       let canonicalUpload: Awaited<ReturnType<typeof storageApplicationService.finalizeUpload<any>>> | null = null;
       const finalize = (input: Parameters<typeof storageApplicationService.finalizeUpload>[0]) =>
         withOperationalEventScope(() => storageApplicationService.finalizeUpload(input));
 
       const persistLink = (tx: StaffOperationTransaction, stored: Pick<StorageWriteResult<unknown>, 'fileRecord' | 'storedObject'>) =>
-        linkCanonicalQuoteArtwork(tx, { organizationId, quoteId, lineItemId, description, userId, userName: baseAttachmentData.uploadedByName }, stored.fileRecord.id, stored.storedObject);
+        linkCanonicalQuoteArtwork(tx, { organizationId, quoteId, lineItemId, description, userId, userName: `${req.user.firstName || ''} ${req.user.lastName || ''}`.trim() || req.user.email }, stored.fileRecord.id, stored.storedObject);
 
       if (uploadId && typeof uploadId === 'string') {
         canonicalUpload = await finalize({
@@ -254,46 +242,10 @@ export function registerQuoteLineItemFileRoutes(
           },
           persistLink,
         });
-      } else if (fileUrl && !isExternalUrl) {
-        canonicalUpload = await finalize({
-          organizationId,
-          createdByUserId: userId ?? null,
-          requestedTarget,
-          resource: {
-            organizationId,
-            resourceType: 'quote',
-            resourceId: quoteId,
-            lineItemId,
-          },
-          source: {
-            kind: 'existing-key',
-            fileUrl: normalizeObjectKeyForDb(fileUrl),
-            originalFilename: resolvedUploadName,
-            mimeType: mimeType || null,
-            fileSize: fileSize || null,
-          },
-          persistLink,
-        });
+      } else {
+        throw new StaffOperationError(400, 'An upload session, original bytes, or external reference link is required');
       }
-
-      console.log(`[LineItemFiles:POST] Inserting attachment with quoteLineItemId=${lineItemId}`);
-      if (epsUpload && isExternalUrl) return res.status(400).json({ error: 'EPS artwork must be uploaded through canonical storage for signature validation.' });
-      const attachment = canonicalUpload
-        ? canonicalUpload.linkedRecord
-        : (await db.insert(quoteAttachments).values({
-            ...baseAttachmentData,
-            fileRecordId: null,
-            fileName: resolvedUploadName,
-            originalFilename: resolvedUploadName,
-            fileUrl,
-            relativePath: null,
-            fileSize: fileSize || null,
-            mimeType: mimeType || null,
-            storageProvider: undefined,
-            thumbStatus: defaultThumbStatus,
-            thumbError: defaultThumbError,
-            pageCountStatus: defaultPageCountStatus,
-          }).returning())[0];
+      const attachment = canonicalUpload.linkedRecord;
 
       const canonicalOriginal = attachment.fileRecordId
         ? await canonicalFileReadResolver.resolveOriginal(String(attachment.fileRecordId))
@@ -329,22 +281,6 @@ export function registerQuoteLineItemFileRoutes(
 
       console.log(`[LineItemFiles:POST] Saved attachment storageProvider=${attachment.storageProvider || 'none'} storageKey=${attachment.fileUrl || 'null'}`);
       console.log(`[LineItemFiles:POST] Created attachment id=${attachment.id}, quoteLineItemId=${attachment.quoteLineItemId}`);
-
-      // Canonical assets were linked in the same transaction; only legacy URL attachments need this fallback.
-      if (!canonicalUpload) try {
-        const { assetRepository } = await import('../services/assets/AssetRepository');
-        const asset = await assetRepository.createAsset(organizationId, {
-          fileRecordId: attachment.fileRecordId ?? null,
-          fileKey: attachment.fileRecordId ? null : attachment.fileUrl,
-          fileName: attachment.fileName,
-          mimeType: attachment.mimeType || undefined,
-          sizeBytes: attachment.fileSize || undefined,
-        });
-        await assetRepository.linkAsset(organizationId, asset.id, 'quote_line_item', lineItemId, 'primary');
-        console.log(`[LineItemFiles:POST] Created asset ${asset.id} + linked to quote_line_item ${lineItemId}`);
-      } catch (assetError) {
-        console.error(`[LineItemFiles:POST] Asset creation failed (non-blocking):`, assetError);
-      }
 
       // Robust PDF detection using both mimeType and filename
       const attachmentFileName =
@@ -456,6 +392,7 @@ export function registerQuoteLineItemFileRoutes(
       res.json({ success: true, data: enrichedAttachment });
     } catch (error: any) {
       if (error?.code === 'INVALID_ARTWORK_CONTENT') return res.status(400).json({ success: false, message: 'Invalid EPS artwork content' });
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ error: error.message });
       console.error("[LineItemFiles:POST] Error:", error);
       // Provide useful error message without leaking sensitive details
       const errorDetail = error.message?.substring(0, 200) || 'Unknown error';
@@ -613,6 +550,7 @@ export function registerQuoteLineItemFileRoutes(
 
   const removeLine = removeQuoteArtwork(true, async ({ organizationId, quoteId, lineItemId }, existingAttachment, pageDerivativeRows) => {
       if (!lineItemId) throw new Error('Missing line item context');
+      if (!existingAttachment.fileRecordId && /^https?:\/\//i.test(existingAttachment.fileUrl ?? '')) return;
       // Best-effort cleanup of stored objects and linked assets (do not fail request if cleanup fails)
       try {
         const resolvedOriginal = existingAttachment.fileRecordId

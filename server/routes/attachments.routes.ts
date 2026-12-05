@@ -1,3 +1,4 @@
+import { quoteReferenceLink, recordNativeQuoteLink } from '../operations/quoteReferenceLink';
 /**
  * Attachment Routes Module
  * 
@@ -267,6 +268,7 @@ export async function registerAttachmentRoutes(
   staffOperationsFor(app).register(promoteQuoteUpload);
   staffOperationsFor(app).register(quoteDocuments);
   staffOperationsFor(app).register(attachQuoteArtwork);
+  staffOperationsFor(app).register(quoteReferenceLink);
   staffOperationsFor(app).register(allocateArtwork);
   staffOperationsFor(app).register(quoteVisibility);
   staffOperationsFor(app).register(quoteArtworkArchive);
@@ -320,6 +322,7 @@ export async function registerAttachmentRoutes(
   };
 
   const removeFile = removeQuoteArtwork(false, async (args, attachment, pageDerivativeRows) => {
+    if (!attachment.fileRecordId && /^https?:\/\//i.test(attachment.fileUrl ?? "")) return;
     try {
       const resolvedOriginal = attachment.fileRecordId
         ? await canonicalFileReadResolver.resolveOriginal(String(attachment.fileRecordId))
@@ -556,16 +559,6 @@ export async function registerAttachmentRoutes(
           uploadId: string;
           expectedPurpose: "quote-attachment";
           expectedParentId: string;
-        }
-      | {
-          kind: "existing-key";
-          fileUrl: string;
-          originalFilename: string;
-          mimeType?: string | null;
-          fileSize?: number | null;
-          checksum?: string | null;
-          storedFilename?: string | null;
-          extension?: string | null;
         };
   }) => {
     const finalized = await storageApplicationService.finalizeUpload({
@@ -1321,6 +1314,11 @@ export async function registerAttachmentRoutes(
    */
   app.post("/api/quotes/:id/files", isAuthenticated, tenantContext, async (req: any, res) => {
     try {
+      if (Object.hasOwn(req.body ?? {}, 'fileUrl') && req.body.fileUrl != null) {
+        const actor = staffActorFromRequest(req);
+        const row = await db.transaction(tx => recordNativeQuoteLink(staffOperationsFor(app), actor, { quoteId: req.params.id }, req.body, tx));
+        return res.json({ success: true, data: await enrichAttachmentWithUrls(row) });
+      }
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
       const userId = getUserId(req.user);
@@ -1389,12 +1387,8 @@ export async function registerAttachmentRoutes(
       if (!fileBuffer && !fileUrl) {
         return res.status(400).json({ error: "fileUrl is required for legacy uploads" });
       }
-      if (epsUpload && typeof fileUrl === 'string' && /^https?:\/\//i.test(fileUrl)) {
-        return res.status(400).json({ error: 'EPS artwork must be uploaded through canonical storage for signature validation.' });
-      }
-
-      const attachment = fileBuffer && originalFilename
-        ? await persistQuoteAttachment({
+      if (!fileBuffer) throw new StaffOperationError(400, 'An upload session, original bytes, or external reference link is required');
+      const attachment = await persistQuoteAttachment({
             quoteId: req.params.id,
             organizationId,
             userId,
@@ -1406,46 +1400,10 @@ export async function registerAttachmentRoutes(
             source: {
               kind: "buffer",
               buffer: bufferForDecision || Buffer.from(fileBuffer, 'base64'),
-              originalFilename,
+              originalFilename: resolvedUploadName,
               mimeType: (mimeType || 'application/octet-stream') as string,
             },
-          })
-        : fileUrl && (fileUrl.startsWith("http://") || fileUrl.startsWith("https://"))
-          ? (
-              await db.insert(quoteAttachments).values({
-                quoteId: req.params.id,
-                organizationId,
-                uploadedByUserId: userId,
-                uploadedByName: `${req.user.firstName || ""} ${req.user.lastName || ""}`.trim() || req.user.email,
-                description: description || null,
-                fileName,
-                fileUrl,
-                fileSize: fileSize || null,
-                mimeType: mimeType || null,
-                originalFilename: originalFilename || fileName || null,
-                storageProvider: undefined,
-                bucket: "titan-private",
-                thumbStatus,
-                pageCountStatus: pageCountStatus as any,
-              }).returning()
-            )[0]
-          : await persistQuoteAttachment({
-              quoteId: req.params.id,
-              organizationId,
-              userId,
-              userName: `${req.user.firstName || ""} ${req.user.lastName || ""}`.trim() || req.user.email,
-              description,
-              requestedTarget,
-              thumbStatus,
-              pageCountStatus,
-              source: {
-                kind: "existing-key",
-                fileUrl: normalizeObjectKeyForDb(fileUrl),
-                originalFilename: (originalFilename || fileName) as string,
-                mimeType: mimeType || null,
-                fileSize: fileSize || null,
-              },
-            });
+          });
 
       const canonicalOriginal = attachment.fileRecordId
         ? await canonicalFileReadResolver.resolveOriginal(String(attachment.fileRecordId))
@@ -1546,6 +1504,7 @@ export async function registerAttachmentRoutes(
     } catch (error) {
       if ((error as any)?.code === 'INVALID_ARTWORK_CONTENT') return res.status(400).json({ error: 'Invalid EPS artwork content' });
       console.error("Error attaching file to quote:", error);
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ error: error.message });
       res.status(500).json({ error: "Failed to attach file to quote" });
     }
   });
@@ -1853,6 +1812,11 @@ export async function registerAttachmentRoutes(
    */
   app.post("/api/quotes/:quoteId/attachments", isAuthenticated, tenantContext, async (req: any, res) => {
     try {
+      if (Object.hasOwn(req.body ?? {}, 'fileUrl') && req.body.fileUrl != null) {
+        const actor = staffActorFromRequest(req);
+        const row = await db.transaction(tx => recordNativeQuoteLink(staffOperationsFor(app), actor, { quoteId: req.params.quoteId }, req.body, tx));
+        return res.json({ success: true, data: await enrichAttachmentWithUrls(row) });
+      }
       const { quoteId } = req.params;
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
@@ -2010,52 +1974,11 @@ export async function registerAttachmentRoutes(
         }
       }
 
-      // Fallback: link-only (legacy) contract
-      if (!fileName) return res.status(400).json({ error: "fileName is required" });
-      if (!fileUrl) return res.status(400).json({ error: "fileUrl is required" });
-
-      const isHttp = fileUrl.startsWith('http://') || fileUrl.startsWith('https://');
-      if (isHttp && isEpsArtwork(fileName, mimeType)) return res.status(400).json({ error: 'EPS artwork must be uploaded through canonical storage for signature validation.' });
-      const attachment = isHttp
-        ? (
-            await db.insert(quoteAttachments).values({
-              quoteId,
-              quoteLineItemId: null,
-              organizationId,
-              uploadedByUserId: userId,
-              uploadedByName: `${req.user.firstName || ""} ${req.user.lastName || ""}`.trim() || req.user.email,
-              fileName,
-              originalFilename: fileName,
-              fileUrl,
-              relativePath: null,
-              fileSize: fileSize || null,
-              mimeType: mimeType || null,
-              description: description || null,
-              bucket: "titan-private",
-              storageProvider: undefined,
-            }).returning()
-          )[0]
-        : await persistQuoteAttachment({
-            quoteId,
-            organizationId,
-            userId,
-            userName: `${req.user.firstName || ""} ${req.user.lastName || ""}`.trim() || req.user.email,
-            description,
-            requestedTarget,
-            source: {
-              kind: "existing-key",
-              fileUrl: normalizeObjectKeyForDb(fileUrl),
-              originalFilename: fileName,
-              mimeType: mimeType || null,
-              fileSize: fileSize || null,
-            },
-          });
-
-      const enrichedAttachment = await enrichAttachmentWithUrls(attachment);
-      return res.json({ success: true, data: enrichedAttachment });
+      throw new StaffOperationError(400, 'An upload session, original bytes, or external reference link is required');
     } catch (error) {
       if ((error as any)?.code === 'INVALID_ARTWORK_CONTENT') return res.status(400).json({ error: 'Invalid EPS artwork content' });
       console.error("[QuoteAttachments:POST] Error:", error);
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ error: error.message });
       return res.status(500).json({ error: "Failed to attach file to quote" });
     }
   });
