@@ -3,7 +3,17 @@ import { z } from 'zod';
 import { assets, fileRecords, orderAttachments, orders, quoteAttachments, quoteLineItems, quotes } from '@shared/schema';
 import { db } from '../db';
 import { defineStaffRead, StaffOperationError, type StaffOperationActor } from './index';
-import { privateRevision } from './settingsCapture';
+import { createHmac, timingSafeEqual } from 'node:crypto';
+
+// Replicas must share SESSION_SECRET, just as they do for browser sessions.
+export function transferDigest(value: unknown) {
+  const secret = process.env.SESSION_SECRET;
+  if (!secret?.trim()) throw new StaffOperationError(503, 'File transfer signing unavailable');
+  return createHmac('sha256', secret).update('staff-file-transfer:v1\0').update(JSON.stringify(value)).digest('hex');
+}
+export function validTransferDigest(actual: unknown, expected: string) {
+  return typeof actual === 'string' && /^[a-f0-9]{64}$/.test(actual) && timingSafeEqual(Buffer.from(actual, 'hex'), Buffer.from(expected, 'hex'));
+}
 
 const id = z.string().regex(/^[\w-]{1,128}$/);
 const selection = z.object({ parentType: z.enum(['order', 'quote']), parentId: id, attachmentIds: z.array(id).min(1).max(100).optional() }).strict();
@@ -34,27 +44,27 @@ export const selectedOriginals = defineStaffRead({ id: 'documents.selectedOrigin
   projectForDispatch(actor, result) {
     const { selection: scope, files } = result as ArchiveManifest;
     const expires = Date.now() + 300_000;
-    const revision = privateRevision(files);
+    const revision = transferDigest(files);
     const handle = Buffer.from(JSON.stringify({ scope, expires, revision, signature: selectionSignature(actor, scope, revision, expires) })).toString('base64url');
     return { authenticatedUrl: `/api/attachments/zip/${handle}`, count: files.length };
   },
 });
 
 function selectionSignature(actor: StaffOperationActor, scope: z.infer<typeof selection>, files: unknown, expires: number) {
-  return privateRevision(['selected-originals', actor.organizationId, actor.userId, scope, files, expires]);
+  return transferDigest(['selected-originals', actor.organizationId, actor.userId, scope, files, expires]);
 }
 export function decodeSelection(actor: StaffOperationActor, handle: string) {
   try {
     if (handle.length > 20000) throw unavailable();
     const digest = z.string().regex(/^[a-f0-9]{64}$/);
     const parsed = z.object({ scope: selection, expires: z.number().int(), revision: digest, signature: digest }).strict().parse(JSON.parse(Buffer.from(handle, 'base64url').toString()));
-    if (parsed.expires <= Date.now() || parsed.signature !== selectionSignature(actor, parsed.scope, parsed.revision, parsed.expires)) throw unavailable();
+    if (parsed.expires <= Date.now() || !validTransferDigest(parsed.signature, selectionSignature(actor, parsed.scope, parsed.revision, parsed.expires))) throw unavailable();
     return parsed;
   } catch { throw unavailable(); }
 }
 
 export function assetTicket(actor: StaffOperationActor, asset: AssetManifest['asset'], variant: 'download'|'thumb', expires: number) {
-  return privateRevision(['asset-transfer', actor.organizationId, actor.userId, asset.id, asset.fileRecordId, variant, expires]);
+  return transferDigest(['asset-transfer', actor.organizationId, actor.userId, asset.id, asset.fileRecordId, variant, expires]);
 }
 export const assetTransfer = defineStaffRead({ id: 'documents.assetTransfer', description: 'Open the authenticated original or thumbnail of a tenant asset by asset ID.',
   input: z.object({ assetId: id, variant: z.enum(['download','thumb']) }).strict(), available, authorize: () => {},

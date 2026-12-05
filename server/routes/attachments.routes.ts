@@ -15,8 +15,8 @@
 import type { Express, RequestHandler } from "express";
 import { customerUploadReviewSchema, customerUploadPromotionSchema, reviewQuoteUpload, promoteQuoteUpload, listQuoteAttachments, quoteDocuments } from '../operations/quoteUploads';
 import { StaffOperationError, staffActorFromRequest, staffOperationsFor } from '../operations';
-import { assetTicket, assetTransfer, decodeSelection, selectedOriginals, type ArchiveManifest, type AssetManifest } from '../operations/staffFileTransfers';
-import { privateRevision } from '../operations/settingsCapture';
+import { assetTicket, assetTransfer, decodeSelection, selectedOriginals, transferDigest, validTransferDigest, type ArchiveManifest, type AssetManifest } from '../operations/staffFileTransfers';
+import { legacyOriginalLocation } from '../services/storage/legacyOriginalLocation';
 import { sendScopedFileArchive } from '../services/storage/scopedFileArchive';
 import { quoteFileLinks, quoteArtworkScope, quoteArtworkArchive, scopedArtwork, quoteVisibility, applyQuoteVisibility, removeQuoteArtwork, allocateArtwork, allocateQuoteArtwork, attachQuoteArtwork, linkCanonicalQuoteArtwork } from '../operations/quoteArtwork';
 import { withOperationalEventScope } from "../services/operationalDependencyEvents";
@@ -610,12 +610,18 @@ export async function registerAttachmentRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
 
+      const actor = staffActorFromRequest(req);
+      if ('key' in req.query) {
+        const location = await legacyOriginalLocation(actor.organizationId, req.query);
+        if (!location) return res.sendStatus(404);
+        res.setHeader('Cache-Control', 'private, no-store');
+        return res.redirect(302, location);
+      }
       const { assetId, variant, handle: ticket } = req.query;
       const expires = Number(req.query.expires);
       if (Object.keys(req.query).some(k => !['assetId','variant','handle','expires'].includes(k)) || !Number.isSafeInteger(expires) || expires <= Date.now() || typeof ticket !== 'string' || !['download','thumb'].includes(variant)) return res.status(400).json({ error: 'Invalid download handle' });
-      const actor = staffActorFromRequest(req);
       const { asset } = await staffOperationsFor(app).read(assetTransfer.id, actor, {assetId, variant}) as AssetManifest;
-      if (ticket !== assetTicket(actor, asset, variant, expires)) return res.status(404).json({ error: 'Download unavailable' });
+      if (!validTransferDigest(ticket, assetTicket(actor, asset, variant, expires))) return res.status(404).json({ error: 'Download unavailable' });
       const source = variant === 'thumb' ? await canonicalDerivativeReadResolver.resolveDerivative(asset.fileRecordId!, 'thumbnail') : await canonicalFileReadResolver.resolveOriginal(asset.fileRecordId!);
       const key = ('localPathRef' in source ? source.localPathRef : null) ?? source.objectKey;
       if (source.status !== 'available' || !source.providerConfigId || !key) return res.sendStatus(404);
@@ -2271,7 +2277,7 @@ export async function registerAttachmentRoutes(
       const actor = staffActorFromRequest(req);
       const { scope, revision } = decodeSelection(actor, req.params.handle);
       const manifest = await staffOperationsFor(app).read(selectedOriginals.id, actor, scope) as ArchiveManifest;
-      if (privateRevision(manifest.files) !== revision) throw new StaffOperationError(409, 'Attachment selection changed');
+      if (!validTransferDigest(revision, transferDigest(manifest.files))) throw new StaffOperationError(409, 'Attachment selection changed');
       await sendScopedFileArchive({ ...manifest, organizationId: actor.organizationId, res });
     } catch (e) { if (!res.headersSent) res.status(e instanceof StaffOperationError ? e.status : 500).json({ error: 'Attachment selection unavailable' }); }
   });

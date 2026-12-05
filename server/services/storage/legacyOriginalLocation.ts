@@ -1,0 +1,24 @@
+import { and, eq, inArray } from 'drizzle-orm';
+import { z } from 'zod';
+import { fileRecords, storagePlacements, storageProviderConfigs } from '@shared/schema';
+import { db } from '../../db';
+
+const legacyQuery = z.object({
+  key: z.string().min(1).max(2048).refine(k => !/[:\\%?#\x00-\x1f]/.test(k) && k.split('/').every(s => s && s !== '.' && s !== '..')),
+  filename: z.string().max(255).optional(), bucket: z.string().min(1).max(255).optional(), providerConfigId: z.string().min(1).max(200).optional(),
+}).strict();
+
+// Browser compatibility only. A key is an exact DB lookup, never an adapter
+// argument. The redirect target authenticates again and resolves storage by ID.
+export async function legacyOriginalLocation(org: string, query: unknown) {
+  const parsed = legacyQuery.safeParse(query);
+  if (!org || !parsed.success) return null;
+  const {key, bucket, providerConfigId} = parsed.data;
+  const rows = await db.select({id:fileRecords.id}).from(storagePlacements)
+    .innerJoin(fileRecords, and(eq(fileRecords.id,storagePlacements.fileRecordId),eq(fileRecords.organizationId,org)))
+    .innerJoin(storageProviderConfigs, and(eq(storageProviderConfigs.id,storagePlacements.providerConfigId),eq(storageProviderConfigs.organizationId,org)))
+    .where(and(eq(storagePlacements.objectKey,key), inArray(fileRecords.lifecycleState,['stored_hot','stored_warm','stored_cold']),
+      inArray(storageProviderConfigs.status,['configured','validated']), eq(storagePlacements.placementRole,'canonical'), eq(storagePlacements.placementState,'active'),
+      bucket ? eq(storagePlacements.bucket,bucket) : undefined, providerConfigId ? eq(storagePlacements.providerConfigId,providerConfigId) : undefined)).limit(2);
+  return rows.length === 1 ? `/api/artwork/file-records/${encodeURIComponent(rows[0].id)}/content?variant=original&download=1` : null;
+}

@@ -14,17 +14,18 @@ const auth:express.RequestHandler = (req,res,next) => {
 };
 jest.unstable_mockModule('../tenantContext',()=>({ tenantContext:auth,portalContext:auth,getRequestOrganizationId:(r:any)=>r.organizationId,getRequestOrganizationIdOrDefault:(r:any)=>r.organizationId,DEFAULT_ORGANIZATION_ID:'tenant',DEFAULT_ORGANIZATION_SLUG:'tenant' }));
 const app=express(); app.use(express.json());
-const originalEnv = [process.env.FILE_STORAGE_ROOT, process.env.FILE_UPLOAD_TEMP_ROOT];
+const originalEnv = [process.env.FILE_STORAGE_ROOT, process.env.FILE_UPLOAD_TEMP_ROOT, process.env.SESSION_SECRET];
 let root:string;
 beforeAll(async()=>{
   root=await mkdtemp(path.join(tmpdir(),'staff-transfers-'));
+  process.env.SESSION_SECRET='staff-transfer-test-only';
   process.env.FILE_STORAGE_ROOT=root; process.env.FILE_UPLOAD_TEMP_ROOT=path.join(root,'staging');
   const {registerAttachmentRoutes}=await import('../routes/attachments.routes');
   await registerAttachmentRoutes(app,{isAuthenticated:auth,tenantContext:auth,isAdmin:auth,platformIsAdmin:auth});
 });
 afterAll(async()=>{
   jest.restoreAllMocks();
-  ['FILE_STORAGE_ROOT','FILE_UPLOAD_TEMP_ROOT'].forEach((k,i)=>{ if(originalEnv[i]===undefined) delete process.env[k]; else process.env[k]=originalEnv[i]; });
+  ['FILE_STORAGE_ROOT','FILE_UPLOAD_TEMP_ROOT','SESSION_SECRET'].forEach((k,i)=>{ if(originalEnv[i]===undefined) delete process.env[k]; else process.env[k]=originalEnv[i]; });
   if(root) await rm(root,{recursive:true,force:true});
 });
 
@@ -61,7 +62,7 @@ test('signed asset link returns only fixture bytes, denies owner and variant sub
   await request(app).get(link.headers.location).expect(401);
   await request(app).get(link.headers.location).set('x-user','other').expect(404);
   await request(app).get(link.headers.location.replace('variant=download','variant=thumb')).set('x-user','owner').expect(404);
-  await request(app).get('/api/objects/download?key=fixture.txt').set('x-user','owner').expect(400);
+  await request(app).get('/api/objects/download?key=fixture.txt&localPathRef=fixture.txt').set('x-user','owner').expect(404);
   expect(resolve).not.toHaveBeenCalled();
   const bytes=await request(app).get(link.headers.location).set('x-user','owner').expect(200);
   expect(bytes.body.toString()).toBe('actual bytes');
