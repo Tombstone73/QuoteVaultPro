@@ -4,6 +4,7 @@ import request from 'supertest';
 import { eq } from 'drizzle-orm';
 import { expect, jest, test } from '@jest/globals';
 import { organizations, materials, inventoryAdjustments, users, userOrganizations, organizationAiSettings, customers, orders, products, orderLineItems } from '@shared/schema';
+import { materialReorderRequests, purchaseOrders, purchaseOrderPayments, purchaseOrderLineItems, vendors } from '@shared/schema';
 import { registerOrganizationRoutes } from '../routes/organization.routes';
 import { registerMaterialsImportExportRoutes } from '../routes/materialsImportExport.routes';
 import { db } from '../db';
@@ -146,6 +147,59 @@ test('native adjustment, review revision and rollback use one stock ledger; fore
   expect((await request(app).get('/api/materials/export').expect(200)).text).toContain('Legacy Box');
   await request(app).get('/api/materials/csv-template').expect(200);
   expect(legacyRead.mock.calls.map(([id]) => id)).toEqual(['materials.exportLegacy', 'materials.csvTemplate']);
+});
+
+test('reorder receipt compares native and confirmed stock movements without receiving or paying a PO', async () => {
+  const organizationId = randomUUID(), userId = randomUUID();
+  await db.insert(organizations).values({ id: organizationId, slug: organizationId, name: 'Receipt fixture' });
+  await db.insert(users).values({ id: userId, role: 'admin' });
+  await db.insert(userOrganizations).values({ userId, organizationId, role: 'admin' });
+  await db.insert(organizationAiSettings).values({ orgId: organizationId, mode: 'printershero_managed', isEnabled: true, assistantEnabled: true });
+  const actor = { organizationId, userId, permissions: ['assistant.internal_staff'], organizationRole: 'admin' };
+  const identity: express.RequestHandler = (req, _res, next) => { Object.assign(req, { organizationId, orgRole: 'admin', user: { id: userId, role: 'admin' } }); next(); };
+  const app = express(); app.use(express.json());
+  await registerOrderRoutes(app, { isAuthenticated: identity, tenantContext: identity, isAdmin: identity, isAdminOrOwner: identity });
+  registerAssistantExecutionRoutes(app, { isAuthenticated: identity, tenantContext: identity });
+  const registry = staffOperationsFor(app), gateway = createCleanCapabilityGateway({ vision: false, staffOperations: registry });
+  const [vendor] = await db.insert(vendors).values({ organizationId, name: 'Receipt vendor' }).returning();
+  const [po] = await db.insert(purchaseOrders).values({ organizationId, vendorId: vendor.id, status: 'sent', poNumber: 'PO-1', issueDate: new Date(), createdByUserId: userId }).returning();
+  const op = 'inventory.receiveReorder';
+  for (const transport of ['native', 'GO']) {
+    const [material] = await db.insert(materials).values({ organizationId, name: transport, sku: transport, type: 'each', materialForm: 'each', inventoryUnit: 'each', consumptionUnit: 'each', costPerUnit: '1', stockQuantity: '10' }).returning();
+    const [line] = await db.insert(purchaseOrderLineItems).values({ purchaseOrderId: po.id, materialId: material.id, description: transport, quantityOrdered: '8', unitCost: '1', lineTotal: '8' }).returning();
+    const [reorder] = await db.insert(materialReorderRequests).values({ organizationId, materialId: material.id, requestedQuantity: '8', vendorId: vendor.id, notes: 'Original note' }).returning();
+    const args = { requestId: reorder.id, receivedQuantity: 2.25 }, path = `/api/material-reorder-requests/${reorder.id}/receive`;
+    if (transport === 'native') {
+      await request(app).post(path).send({ receivedQuantity: 0 }).expect(400);
+      const responses = await Promise.all([1, 2].map(() => request(app).post(path).send({ receivedQuantity: '2.25', extra: 'ignored' })));
+      expect(responses.map(r => r.status).sort()).toEqual([200, 400]);
+      expect(responses.find(r => r.status === 200)?.body).toMatchObject({ success: true, message: 'Reorder request received', data: { reorderRequest: { id: reorder.id }, adjustment: { reorderRequestId: reorder.id } } });
+      expect(responses.find(r => r.status === 400)?.body).toEqual({ error: 'Only requested or ordered reorder requests can be received' });
+    } else {
+      await expect(registry.preview(op, { ...actor, organizationRole: 'employee' }, args)).rejects.toThrow();
+      await expect(registry.preview(op, { ...actor, organizationId: randomUUID() }, args)).rejects.toMatchObject({ status: 404 });
+      const staleRequest = await dispatchNativeGoFixture(app, gateway, actor, op, args);
+      await request(app).post(`/api/material-reorder-requests/${reorder.id}/mark-ordered`).expect(200);
+      await staleRequest.go().expect(409);
+      const staleStock = await dispatchNativeGoFixture(app, gateway, actor, op, args);
+      await db.update(materials).set({ stockQuantity: '11' }).where(eq(materials.id, material.id));
+      await staleStock.go().expect(409);
+      await db.update(materials).set({ stockQuantity: '10' }).where(eq(materials.id, material.id));
+      const review = await dispatchNativeGoFixture(app, gateway, actor, op, args);
+      expect((await review.go({ confirmationToken: 'not-the-reviewed-token' })).status).not.toBe(200);
+      expect(await db.select().from(inventoryAdjustments).where(eq(inventoryAdjustments.reorderRequestId, reorder.id))).toHaveLength(0);
+      await review.go().expect(200); await review.go().expect(200);
+    }
+    const [saved] = await db.select().from(materialReorderRequests).where(eq(materialReorderRequests.id, reorder.id));
+    expect(saved).toMatchObject({ status: 'received', requestedQuantity: '8.00', receivedQuantity: '2.25', receivedByUserId: userId, receivedAt: expect.any(Date), notes: 'Original note' });
+    const ledger = await db.select().from(inventoryAdjustments).where(eq(inventoryAdjustments.materialId, material.id));
+    expect(ledger).toMatchObject([{ userId, reorderRequestId: reorder.id, movementType: 'receipt', type: 'reorder_receipt', reason: 'reorder_received', notes: null, quantityChange: '2.250000', quantityBefore: '10.000000', quantityAfter: '12.250000' }]);
+    const [stock] = await db.select().from(materials).where(eq(materials.id, material.id));
+    expect(Number(stock.stockQuantity)).toBe(12.25);
+    expect(await db.select().from(purchaseOrderLineItems).where(eq(purchaseOrderLineItems.id, line.id))).toEqual([line]);
+  }
+  expect(await db.select().from(purchaseOrders).where(eq(purchaseOrders.organizationId, organizationId))).toEqual([po]);
+  expect(await db.select().from(purchaseOrderPayments).where(eq(purchaseOrderPayments.organizationId, organizationId))).toEqual([]);
 });
 
 test('native material import source and batch commit bind original, costs, stock and replay', async () => {

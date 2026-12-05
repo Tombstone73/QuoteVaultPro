@@ -215,7 +215,7 @@ import { storageApplicationService } from "../services/storage/StorageApplicatio
 import { canonicalFileReadResolver } from "../services/storage/CanonicalFileReadResolver";
 import { deleteStoredObjectKeysIfUnreferenced } from "../services/storage/storageReferenceGuard";
 import { fileDerivativeRepository } from "../storage/fileDerivative.repo";
-import { registerInventoryOperations } from '../operations/inventory';
+import { materialReorderReceiveSchema, registerInventoryOperations } from '../operations/inventory';
 import { boundedStaffDocument } from '../operations/boundedStaffDocument';
 import { InventoryRepository } from '../storage/inventory.repo';
 import { materialSourceInput, readMaterialCsv, stageMaterialCsv } from '../services/materialCsvSource';
@@ -643,11 +643,6 @@ const manualInventoryAdjustmentSchema = z.object({
     if (value.reason === "other" && !value.otherReason?.trim()) {
         ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["otherReason"], message: "Other reason is required" });
     }
-});
-
-const materialReorderReceiveSchema = z.object({
-    receivedQuantity: z.coerce.number().positive(),
-    notes: z.string().trim().optional(),
 });
 
 async function recomputeOrderTotalsFromPersistedLineItems(orderId: string, organizationId: string, actorUserId?: string | null) {
@@ -6491,13 +6486,7 @@ export async function registerOrderRoutes(
             const userId = getUserId(req.user);
             if (!userId) return res.status(401).json({ error: 'Not authenticated' });
             const parsed = materialReorderReceiveSchema.parse(req.body);
-            const result = await storage.receiveMaterialReorderRequest(
-                organizationId,
-                req.params.id,
-                parsed.receivedQuantity,
-                userId,
-                parsed.notes || undefined,
-            );
+            const result = await db.transaction(tx => inventoryOps.execute('inventory.receiveReorder', inventoryActor(req), { ...parsed, requestId: req.params.id }, tx));
             res.json({ success: true, data: result, message: 'Reorder request received' });
         } catch (err) {
             if (err instanceof z.ZodError) return res.status(400).json({ error: fromZodError(err).message });

@@ -10,6 +10,7 @@ import { buildManualInventoryAdjustment, transitionMaterialReorderRequest } from
 import { defineStaffProtected, defineStaffRead, StaffOperationError, type StaffOperationRegistry, type StaffOperationActor, type StaffOperationTransaction } from './index';
 
 const id = z.string().min(1);
+export const materialReorderReceiveSchema = z.object({ receivedQuantity: z.coerce.number().positive(), notes: z.string().trim().optional() });
 const materialTarget = z.object({ materialId: id }).strict();
 const admin = (actor: StaffOperationActor) => actor.organizationRole === 'admin' || actor.organizationRole === 'owner';
 const materialReceipt = async (a: StaffOperationActor, i: { materialId: string }, tx?: StaffOperationTransaction) => {
@@ -106,6 +107,32 @@ export function registerInventoryOperations(registry: StaffOperationRegistry) {
       return { revision: JSON.stringify([material.id, material.updatedAt, material.stockQuantity, vendor?.name]), summary: `Request ${requestedQuantity} ${material.inventoryUnit} of ${material.name}`,
         details: { ...i, requestedQuantity, materialName: material.name, currentStock: material.stockQuantity, vendorName: vendor?.name ?? null } };
     }, execute(a, i, tx) { return new InventoryRepository(tx).createMaterialReorderRequest(a.organizationId, { ...i, requestedByUserId: a.userId }); },
+  }));
+  const receive = materialReorderReceiveSchema.extend({ requestId: id }).strict();
+  const receiptRequest = async (actor: StaffOperationActor, { requestId }: { requestId: string }, tx?: StaffOperationTransaction) => {
+    const q = (tx ?? db).select().from(materialReorderRequests).where(and(eq(materialReorderRequests.organizationId, actor.organizationId), eq(materialReorderRequests.id, requestId)));
+    const [request] = await (tx ? q.for('update') : q);
+    if (!request) throw new StaffOperationError(404, 'Reorder request not found');
+    return request;
+  };
+  registry.register(defineStaffProtected({ id: 'inventory.receiveReorder', description: 'Receive stock against a material reorder request, not a purchase order',
+    transports: [{ method: 'POST', path: '/api/material-reorder-requests/:id/receive' }], input: receive, available: admin, version: '1',
+    effects: ['Mark the reorder request received with quantity, notes, staff and time', 'Update material stock and record one linked reorder receipt movement; no purchase order or payment changes'],
+    authorize: async (a, i, tx) => { await receiptRequest(a, i, tx); }, authorizeReceipt: async (a, i, tx) => { await receiptRequest(a, i, tx); },
+    async preview(a, i, tx) {
+      const request = await receiptRequest(a, i, tx);
+      try { transitionMaterialReorderRequest({ currentStatus: z.enum(materialReorderRequestStatusValues).parse(request.status), action: 'receive' }); }
+      catch (e) { throw new StaffOperationError(400, (e as Error).message); }
+      const q = (tx ?? db).select().from(materials).where(and(eq(materials.id, request.materialId), eq(materials.organizationId, a.organizationId)));
+      const [material] = await (tx ? q.for('update') : q);
+      if (!material) throw new StaffOperationError(404, 'Material not found');
+      if (!material.materialForm || !material.inventoryUnit || !material.consumptionUnit) throw new StaffOperationError(400, 'Material requires a form, inventory unit, and consumption unit before inventory can be changed.');
+      const stockAfter = quantityDeltaToString(Number(material.stockQuantity || 0) + i.receivedQuantity);
+      const receivedQuantity = quantityDeltaToString(i.receivedQuantity);
+      return { revision: createHash('sha256').update(JSON.stringify([request, material])).digest('hex'), summary: `Receive ${receivedQuantity} ${material.inventoryUnit} of ${material.name}; stock changes from ${material.stockQuantity} to ${stockAfter}`,
+        details: { requestId: request.id, status: request.status, nextStatus: 'received', requestedQuantity: request.requestedQuantity, receivedQuantity, notes: i.notes || request.notes, movementNotes: i.notes || null,
+          materialId: material.id, name: material.name, unit: material.inventoryUnit, stockBefore: material.stockQuantity, stockAfter } };
+    }, execute(a, i, tx) { return new InventoryRepository(tx).receiveMaterialReorderRequest(a.organizationId, i.requestId, i.receivedQuantity, a.userId, i.notes); },
   }));
   for (const action of ['mark_ordered', 'cancel'] as const) {
     const ordered = action === 'mark_ordered';

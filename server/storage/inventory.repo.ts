@@ -561,7 +561,7 @@ export class InventoryRepository {
         return this.dbInstance.transaction(async (tx) => {
             const [existing] = await tx.select()
                 .from(materialReorderRequests)
-                .where(and(eq(materialReorderRequests.id, reorderRequestId), eq(materialReorderRequests.organizationId, organizationId)));
+                .where(and(eq(materialReorderRequests.id, reorderRequestId), eq(materialReorderRequests.organizationId, organizationId))).for('update');
 
             if (!existing) throw new Error("Reorder request not found");
             transitionMaterialReorderRequest({ currentStatus: existing.status as any, action: "receive" });
