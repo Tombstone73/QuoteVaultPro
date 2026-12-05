@@ -11,6 +11,6 @@ describe('invoice timeline audit visibility', () => {
   });
 
   it('passes the current invoice into the existing Invoice Detail timeline', () => {
-    expect(invoiceDetail).toContain('<TimelinePanel orderId={invoice.orderId} invoiceId={invoice.id} />');
+    expect(invoiceDetail).toMatch(/<TimelinePanel\s+orderId=\{invoice\.orderId(?: \|\| undefined)?\}\s+invoiceId=\{invoice\.id\}/);
   });
 });

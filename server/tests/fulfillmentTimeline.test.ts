@@ -34,7 +34,7 @@ async function timeline(orderId = 'secondary-order') {
     { isAuthenticated: () => {}, tenantContext: () => {}, isOwner: () => {} });
   let response: any;
   const res: any = { json: (value: any) => { response = value; return res; }, status: () => res };
-  await handlers.get('/api/timeline')({ organizationId: 'org-one', query: { orderId, limit: '100' } }, res);
+  await handlers.get('/api/timeline')({ user:{id:'staff'},orgRole:'employee',get:()=>undefined,organizationId: 'org-one', query: { orderId, limit: '100' } }, res);
   return response;
 }
 
