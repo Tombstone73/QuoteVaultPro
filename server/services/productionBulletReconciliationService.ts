@@ -7,7 +7,7 @@ import { hasOutstandingCanonicalProductionObligations, projectCanonicalProductio
 import { currentProductionStatusPillBucket } from './dailyProductionReportStatus';
 import { scheduleOrderStatusNotifications } from './orderStatusNotifications';
 import { buildStatusPillChangeEvent } from './orderStatusPillService';
-import { recordOperationalDependency, withOperationalEventScope } from './operationalDependencyEvents';
+import { recordOperationalDependency } from './operationalDependencyEvents';
 
 type DbExecutor = any;
 
@@ -151,10 +151,9 @@ export async function synchronizeCompletedProductionBulletInTransaction(executor
 }
 
 /** Explicit historical repair. One named Order per call; no startup or bulk apply path. */
-export async function reconcileHistoricalProductionBullet(input: {
+export async function reconcileHistoricalProductionBulletInTransaction(tx: Parameters<Parameters<typeof db.transaction>[0]>[0], input: {
   organizationId: string; orderId: string; actorUserId: string; actorUserName?: string | null; reason: string;
 }) {
-  return withOperationalEventScope(() => db.transaction(async (tx) => {
     const [locked] = await tx.select({ id: orders.id }).from(orders).where(and(
       eq(orders.organizationId, input.organizationId), eq(orders.id, input.orderId),
     )).for('update').limit(1);
@@ -165,5 +164,4 @@ export async function reconcileHistoricalProductionBullet(input: {
       dependencies: ['orders.open'], entityId: input.orderId, origin: 'staff' });
     const after = await inspectProductionBullet(input.organizationId, input.orderId, tx);
     return { changed: result.changed, before: result.evidence, after };
-  }), { origin: 'staff' });
 }
