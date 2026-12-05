@@ -67,6 +67,7 @@ function uiTransport(call) {
 }
 
 // Start with the native entrypoint. No operation catalog, gateway, or list of API paths is an input.
+import {transferReviews} from './transfer-review.mjs';
 export function census(root, overrides = new Map(), { semantic = false } = {}) {
   const cache = new Map(), routes = [], issues = [], ui = [], middleware = [], visited = new Set(), uiRequests = [];
   function source(file) {
@@ -288,5 +289,6 @@ export function census(root, overrides = new Map(), { semantic = false } = {}) {
     }
   }
   client('client/src');
-  return { routes, ui, middleware, issues, registrars: [...visited].sort(), uiRequests };
+  const transfers = semantic ? transferReviews(routes, file => overrides.get(file) ?? fs.readFileSync(path.join(root,file),'utf8')) : undefined;
+  return { routes, ui, middleware, issues, registrars: [...visited].sort(), uiRequests, transfers };
 }

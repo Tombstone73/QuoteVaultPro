@@ -22,6 +22,7 @@ export function reviewedDisposition(file,r) {
   const {calls,reference,literalCalls:lits}=r.handlerEvidence;
   const has=k=>calls.includes(k)||lits.includes(k)||reference===k;
   const pending=why=>'classified, semantic equivalence pending: '+why;
+  if(file.endsWith('/bugReports.ts') && r.method==='GET' && r.path==='/api/bug-reports/screenshot/file/:bugReportId/:filename' && ['isAuthenticated','tenantContext','requireOrgAdmin'].every(g=>r.guards.includes(g)) && ['scopedLocalScreenshot','imageExtension','fs.readFile'].every(has) && !calls.some(k=>/^(?:db\.|operations\.)/.test(k)))return 'authenticated organization-scoped legacy screenshot byte delivery';
   if(file.endsWith('/inkMaster.routes.ts')&&r.method==='POST'&&has('effect:apply')&&has('registry.execute'))return pending('calculator create command; captured service callback target is not yet verified end to end');
   if(file.endsWith('/staffPortalPreview.routes.ts')&&has('bindPreviewReads')&&has('staffActorFromRequest'))return pending('session-bound preview handoff read. No start/end/payment effect demonstrated');
   if(file.endsWith('/attachments.routes.ts')&&has('allocateQuoteArtwork'))return pending('validated line attachment allocation; direct helper path, not registry execution');

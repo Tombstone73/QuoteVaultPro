@@ -479,7 +479,7 @@ organization.list_settings.read from:listSettings
 organization.list_settings.save insert:listSettings
 `);
 add('bugReports.ts',`
-support.bugs.create insert:bugReports insert:auditLogs
+support.bugs.create operations.execute:bugReports.create browserReportActor
 support.bugs.detail GET from:bugReports insert:auditLogs
 support.bugs.edit PATCH update:bugReports insert:auditLogs
 support.bugs.add_note insert:bugReportNotes
@@ -549,7 +549,7 @@ add('bugReports.ts',`
 support.bugs.list listBugReportsQuerySchema.safeParse from:bugReports
 support.bugs.share_text loadReportForSharing !archive.finalize
 support.bugs.package loadReportForSharing archive.finalize
-support.bugs.upload_screenshot storeScreenshot BusBoy
+support.bugs.upload_screenshot operations.execute:bugReports.stageScreenshot storageApplicationService.finalizeUpload BusBoy
 support.bugs.screenshot_urls svc.getSignedDownloadUrl attachmentFromLegacyPath
 `);
 add('chatGptConnection',`
@@ -1081,7 +1081,6 @@ quotes.workflow.transition lifecycleRoute(transitionQuote)
 quotes.copy.revision lifecycleRoute(revise)
 quotes.lines.temporary operations.execute(tempLine.id) prepareLineCreateRequest
 `);
-add('bugReports.ts',`support.bugs.screenshot_file scopedLocalScreenshot imageExtension fs.readFile !operations.read`);
 add('search',`organization.search.cross_entity operations.read:search.global`);
 add('pricingAudit',`pricing.audit.inspect ops.read(audit.id)`);
 add('bulkFileRenamer',`
