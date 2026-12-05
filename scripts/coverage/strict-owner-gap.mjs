@@ -31,11 +31,14 @@ export function ownerGaps(inventory,rows,ui,mounted,tx=[]){
       else {const handler=ops[0]?.n.handler??other?.handler;
         if(handler?.calls.some(s=>/^(?:registry|operations|ops|staffOps)\.(?:read|execute)$/.test(s)))labels.push('test observed native registry call: target, validation, result or persistence not proven');
         else if(handler?.calls.some(s=>/^(?:storage\.|db\.(insert|update|delete)|\w+(?:Service|Repository)\.)/.test(s)))labels.push('inspect direct native service path for possible bypass');
-        else labels.push('resolve wrapper then prove native effect');}
+        else {const edges=(r.wrapperFlow?.edges??[]).filter(e=>e.actor==='server/operations#staffActorFromRequest($request)'&&e.method!=='preview'&&r.declared.includes(e.id.startsWith('"')?JSON.parse(e.id):null));
+          if(edges.length)labels.push('source-resolved wrapper dispatch edge; verify dominance, response and effect');
+          else labels.push('resolve wrapper then prove native effect');}}
     }else if(!ops.length)labels.push('semantic join unresolved');
     else labels.push('verified dispatch');
     const category=labels.at(-1),owners=[...new Set(ops.map(o=>o.owner))];if(!owners.length)owners.push(r.at.split('/').at(-1).split(':')[0]);
     const record={transport:r.key,at:r.at,owners,category,conditions:labels.slice(0,-1),semanticIds:ops.map(o=>o.id),declared:r.declared,verified:r.ids,handlerEvidence:ops[0]?.n.witness??ops[0]?.n.handler?.calls??other?.handler?.calls??[],disposition:other?.disposition,guards:r.guards,ui:[...new Set(ops.flatMap(o=>o.n.ui.map(u=>u.at)))],unprovenContracts:r.declared.filter(id=>!r.ids.includes(id)),transactionScenarios:pg};
+    if(r.wrapperFlow&&r.declared.length&&!r.ids.length)record.wrapperFlow=r.wrapperFlow;
     out.push(record);for(const owner of owners){group[owner]??={};group[owner][category]=(group[owner][category]??0)+1;}
     if(!['verified dispatch','reviewed non-business or nonstaff transport','platform actor, not tenant grant'].includes(category)||r.ids.length!==r.declared.length)strict.add(k);
   }

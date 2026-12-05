@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import ts from 'typescript';
 import {nativeProxyTracer} from './native-proxy.mjs';
+import {wrapperEdges} from './wrapper-edges.mjs';
 import {adapterDecision} from './adapter-decisions.mjs';
 import {loopMounts} from './loop-mounts.mjs';
 import {checkoutCallers} from './checkout-callers.mjs';
@@ -133,7 +134,7 @@ export function census(root, overrides = new Map(), { semantic = false } = {}) {
         imports.set(spec.name.text, [target, (spec.propertyName ?? spec.name).text]);
       }
     }
-    const traceProxy=nativeProxyTracer(scope,receiver,imports);
+    const traceProxy=nativeProxyTracer(scope,receiver,imports,source),traceEdges=semantic?wrapperEdges(scope,receiver,source):null;
     const loopMount=loopMounts(scope,receiver,source);issues.push(...loopMount.issues);
     for(const s of loopMount.sites){const calls=new Set();for(const node of [s.handler,s.callback].filter(Boolean))walk(node,n=>{if(ts.isCallExpression(n))calls.add(text(n.expression));});
       // Secondary evidence only: the handler must reference this iteration's op.id.
@@ -168,6 +169,7 @@ export function census(root, overrides = new Map(), { semantic = false } = {}) {
             if(caller){row.allocation=loc(n);row.expectedStack=[...guards,'<anonymous>'];row.boundAt=loc(caller);}
             if(file==='server/routes/debug.routes.ts'&&scope.body?.statements.some(s=>s.end<n.pos&&ts.isIfStatement(s)&&text(s.expression).replace(/\s+/g,'')==="process.env.NODE_ENV!=='development'"&&ts.isReturnStatement(s.thenStatement)))row.developmentOnly=true;
             row.proxy=traceProxy(args.at(-1));
+            if(traceEdges)row.wrapperFlow=traceEdges(args.at(-1));
             const boundHandler=ts.isIdentifier(args.at(-1)) ? localFns.get(text(args.at(-1))) : null;
             const statements=(boundHandler ?? args.at(-1))?.body?.statements;
             if (statements?.length===1 && ts.isReturnStatement(statements[0]) && /^res\.status\((404|405|409|410|501)\)\.json\(\{/.test(text(statements[0].expression))) row.refusal=text(statements[0]).slice(0,200);

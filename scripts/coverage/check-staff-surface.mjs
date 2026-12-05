@@ -82,7 +82,7 @@ export function compare(c, mounted, exclusions=new Map()) {
   for(const w of mounted.httpReadParity??[])if(!w.passed || !owners.get(w.transport)?.includes(w.id))errors.push(`HTTP vs gateway fixture failed: ${w.transport} -> ${w.id}: ${w.error??'unbound operation'}`);
   const rows = c.routes.map(r => {
     const k = key(r), declared = owners.get(k) ?? (r.aliasOf && owners.get(r.aliasOf)) ?? [];
-    const proof = (r.proxy ?? []).filter(p=>declared.includes(p.id) && p.kind===kinds.get(p.id) && live.has(k) && mounted.paths.filter(path=>path===k).length===1 && !r.at.includes('/platform.ts:') && nativeBranchMatches(r,p));
+    const proof = (r.proxy ?? []).filter(p=>declared.includes(p.id) && p.kind===kinds.get(p.id) && live.has(k) && mounted.paths.filter(path=>path===k).length===1 && !r.at.includes('/platform.ts:') && r.guards.some(g=>g==='isAuthenticated'||g.endsWith('.isAuthenticated')) && r.guards.some(g=>g==='tenantContext'||g.endsWith('.tenantContext')) && nativeBranchMatches(r,p));
     const paired=(mounted.httpReadParity??[]).filter(w=>w.transport===k&&w.passed&&w.variant==='single'&&declared.length===1&&declared[0]===w.id&&kinds.get(w.id)==='read'&&mounted.paths.filter(path=>path===k).length===1&&staticKeys.has(k)&&!r.at.includes('/platform.ts:'));
     for(const w of paired)proof.push({id:w.id,kind:'read',via:['paired HTTP + application.dispatch',w.fixture],paired:true});
     const ids = [...new Set(proof.map(p=>p.id))];
@@ -93,7 +93,7 @@ export function compare(c, mounted, exclusions=new Map()) {
       if(!w||!live.has(k)||kinds.get(id)!==w.kind||!r.guards.includes(w.role==='admin'?'requirePlatformAdminOr404':'requirePlatformOperatorOr404')||r.guards.includes('requireStepUp')!==w.stepUp||![...e?.calls??[],...e?.literalCalls??[]].includes(w.selector))errors.push(`tenant registry declares platform transport without separate platform-authority proof: ${k} -> ${id}`);
     }
     if (ids.length && ['business-candidate','unknown'].includes(category)) { category='verified-proxy'; why='mounted handler dispatches the declared ID on the native per-app registry'; }
-    return {key:k, category, why, at:r.at, live:live.has(k), ids, declared, proof, guards:r.guards.join(', ')};
+    return {key:k, category, why, at:r.at, live:live.has(k), ids, declared, proof, wrapperFlow:r.wrapperFlow, guards:r.guards.join(', ')};
   });
   const integrityErrors = [...errors];
   for (const r of rows) {

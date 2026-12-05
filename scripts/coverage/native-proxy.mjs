@@ -1,7 +1,9 @@
 import ts from 'typescript';
+import path from 'node:path';
 
 const fail=()=>{throw new Error('outside proven adapter subset');};
 const tag=type=>({type}), data=tag('data'),req=tag('request'),res=tag('response'),actor=tag('actor');
+const shape=v=>v.type==='literal'?JSON.stringify(v.value):v.shape??v.type;
 const lit=value=>({type:'literal',value});
 const fn=n=>ts.isArrowFunction(n)||ts.isFunctionExpression(n)||ts.isFunctionDeclaration(n);
 const unwrap=n=>n&&(ts.isParenthesizedExpression(n)||ts.isAsExpression(n)||ts.isNonNullExpression(n))?unwrap(n.expression):n;
@@ -9,8 +11,8 @@ const visit=(n,f)=>{f(n);ts.forEachChild(n,c=>visit(c,f));};
 
 // Interpret only the adapter language: immutable locals, data extraction, lexical
 // closures, response formatting, known registry and db methods. Never execute app code.
-export function nativeProxyTracer(scope,receiver,imports) {
-  const sf=scope.getSourceFile(),pos=n=>`${sf.fileName}:${sf.getLineAndCharacterOfPosition(n.getStart()).line+1}`;
+export function nativeProxyTracer(scope,receiver,imports,load) {
+  const sf=scope.getSourceFile(),pos=n=>`${n.getSourceFile().fileName}:${n.getSourceFile().getLineAndCharacterOfPosition(n.getStart()).line+1}`;
   const outer=new Map(),reject=tag('unsupported');
   for(const [name,[mod,exp]] of imports)outer.set(name,{type:'import',mod,exp});
   outer.set(receiver,tag('app'));
@@ -26,14 +28,27 @@ export function nativeProxyTracer(scope,receiver,imports) {
     }
   }
   const isImport=(v,mod,exp)=>v?.type==='import'&&v.mod===mod&&v.exp===exp;
+  const exports=new Map();
+  function importedValue(v){
+    if(!load||v?.type!=='import'||!v.mod.startsWith('server/')||v.mod==='server/db'||v.mod==='server/operations'||v.mod.endsWith('/zod'))return v;
+    const key=v.mod+'#'+v.exp;if(exports.has(key))return exports.get(key);exports.set(key,v);
+    let target;try{target=load(v.mod+'.ts');}catch{return v;}
+    const env=new Map();let exported=false;
+    for(const s of target.statements){
+      if(ts.isImportDeclaration(s))for(const e of s.importClause?.namedBindings?.elements??[])env.set(e.name.text,{type:'import',mod:path.posix.normalize(path.posix.join(path.posix.dirname(target.fileName),s.moduleSpecifier.text)),exp:(e.propertyName??e.name).text});
+      if(ts.isFunctionDeclaration(s)&&s.name){env.set(s.name.text,{type:'closure',n:s,env});if(s.name.text===v.exp&&s.modifiers?.some(m=>m.kind===ts.SyntaxKind.ExportKeyword))exported=true;}
+      if(ts.isVariableStatement(s))for(const d of s.declarationList.declarations){if(!ts.isIdentifier(d.name))continue;env.set(d.name.text,d.initializer&&(s.declarationList.flags&ts.NodeFlags.Const)?{type:'thunk',n:d.initializer,env}:reject);if(d.name.text===v.exp&&s.modifiers?.some(m=>m.kind===ts.SyntaxKind.ExportKeyword))exported=true;}
+    }
+    const result=exported?env.get(v.exp):v;exports.set(key,result);return result;
+  }
   return handler=>{
     let steps=0,dispatches=0;
     function call(f,args,trail){
       if(f.type!=='closure')fail();
       const env=new Map(f.env);
       for(const [i,p] of f.n.parameters.entries()){
-        if(!ts.isIdentifier(p.name)||p.initializer||p.dotDotDotToken)fail();
-        env.set(p.name.text,args[i]??reject);
+        if(!ts.isIdentifier(p.name)||p.dotDotDotToken)fail();
+        env.set(p.name.text,args[i]??(p.initializer?expr(p.initializer,env,trail):reject));
       }
       const b=f.n.body, path=[...trail,`${f.n.parent?.name?.getText()??'callback'} @ ${pos(f.n)}`];
       return ts.isBlock(b)?block(b,env,path):expr(b,env,path);
@@ -41,10 +56,10 @@ export function nativeProxyTracer(scope,receiver,imports) {
     function expr(node,env,path){
       const n=unwrap(node);if(!n||++steps>220)fail();
       if(ts.isIdentifier(n)){
-        const v=env.get(n.text);
+        const v=importedValue(env.get(n.text));
         if(!v||v===reject)fail();return v.type==='thunk'?expr(v.n,v.env,path):v;
       }
-      if(ts.isStringLiteralLike(n)||ts.isNumericLiteral(n))return lit(n.text);
+      if(ts.isStringLiteralLike(n))return lit(n.text);if(ts.isNumericLiteral(n))return lit(Number(n.text));
       if(n.kind===ts.SyntaxKind.TrueKeyword||n.kind===ts.SyntaxKind.FalseKeyword)return lit(n.kind===ts.SyntaxKind.TrueKeyword);
       if(n.kind===ts.SyntaxKind.NullKeyword)return lit(null);
       if(fn(n))return {type:'closure',n,env:new Map(env)};
@@ -53,7 +68,7 @@ export function nativeProxyTracer(scope,receiver,imports) {
       if(ts.isPropertyAccessExpression(n)){
         const v=expr(n.expression,env,path);
         if(n.name.text==='id'&&v.type==='definition')return lit(v.id);
-        if(v===req&&['body','query','params'].includes(n.name.text)||v===data||v===actor)return data;
+        if(v===req&&['body','query','params'].includes(n.name.text)||v.type==='data'||v===actor)return {type:'data',shape:`${shape(v)}.${n.name.text}`};
         fail();
       }
       if(ts.isObjectLiteralExpression(n)||ts.isArrayLiteralExpression(n)){
@@ -65,16 +80,16 @@ export function nativeProxyTracer(scope,receiver,imports) {
           if(ts.isPropertyAssignment(p)&&!ts.isComputedPropertyName(p.name))return expr(p.initializer,env,path);
           if(ts.isSpreadAssignment(p))return expr(p.expression,env,path);fail();});
         if(values.some(v=>!['data','literal','result','schema'].includes(v.type)))fail();
-        const result=values.find(v=>v.type==='result');if(result)return result;
+        const result=values.find(v=>v.type==='result');if(result){if(!ts.isObjectLiteralExpression(n)||n.properties.some(ts.isSpreadAssignment)||values.some(v=>!['literal','result'].includes(v.type))||values.filter(v=>v.type==='result').length!==1)fail();return {...result,projection:'{'+n.properties.map((p,i)=>p.name.text+':'+(values[i].type==='result'?values[i].projection:shape(values[i]))).join(',')+'}'};}
         if(ts.isObjectLiteralExpression(n)&&!n.properties.some(ts.isSpreadAssignment)){
           const literals={};n.properties.forEach((p,i)=>{const key=p.name.text,v=values[i];if(v.type==='literal')literals[key]=v.value;for(const [suffix,value] of Object.entries(v.literals??{}))literals[key+'.'+suffix]=value;});
-          if(Object.keys(literals).length)return {type:'data',literals};
-        }return data;
+          return {type:'data',literals,literalOnly:values.every(v=>v.type==='literal'),shape:'{'+n.properties.map((p,i)=>p.name.text+':'+shape(values[i])).join(',')+'}'};
+        }return {type:'data',shape:ts.isArrayLiteralExpression(n)?'['+values.map(shape).join(',')+']':'{'+n.properties.map((p,i)=>ts.isSpreadAssignment(p)?'...'+shape(values[i]):p.name.text+':'+shape(values[i])).join(',')+'}'};
       }
       if(ts.isBinaryExpression(n)){
         const l=expr(n.left,env,path),r=expr(n.right,env,path);
         if(n.operatorToken.kind===ts.SyntaxKind.EqualsEqualsEqualsToken&&l.type==='literal'&&r.type==='literal')return lit(l.value===r.value);
-        if(n.operatorToken.kind===ts.SyntaxKind.QuestionQuestionToken&&[l,r].every(v=>['literal','data'].includes(v.type)))return data;
+        if(n.operatorToken.kind===ts.SyntaxKind.QuestionQuestionToken&&[l,r].every(v=>['literal','data'].includes(v.type)))return {type:'data',shape:`(${shape(l)}??${shape(r)})`};
         fail();
       }
       if(ts.isConditionalExpression(n)){
@@ -88,13 +103,13 @@ export function nativeProxyTracer(scope,receiver,imports) {
         if(target.type==='registry'&&['read','execute'].includes(method)){
           const [id,a,input,tx]=args;if(id?.type!=='literal'||typeof id.value!=='string'||a!==actor||!input||!['data','literal'].includes(input.type)||
             (method==='execute'?(args.length!==4||!tx?.active):args.length!==3))fail();
-          dispatches++;return {type:'result',id:id.value,kind:method==='read'?'read':'protected',literals:input.literals,via:[...path,`${method} @ ${pos(n)}`]};
+          dispatches++;return {type:'result',id:id.value,kind:method==='read'?'read':'protected',literals:input.literals,inputShape:shape(input),projection:'$result',via:[...path,`${method} @ ${pos(n)}`]};
         }
         if(target===res&&['json','send'].includes(method)&&args.length===1){if(args[0].type==='result'&&!args[0].awaited)fail();return {...args[0],sent:true};}
         // Validate only pure Zod construction chains, never arbitrary .parse methods.
         if(target.type==='import'&&target.mod.endsWith('/zod')&&target.exp==='z'&&['object','string','number','boolean','enum'].includes(method))return tag('schema');
         if(target.type==='schema'&&['strict','optional','nullable','min','max','int','default'].includes(method)&&args.every(a=>a.type==='literal'))return target;
-        if(target.type==='schema'&&method==='parse'&&args.length===1&&args[0]===data)return data;
+        if(target.type==='schema'&&method==='parse'&&args.length===1&&args[0].type==='data')return {type:'data',shape:`${f.expression.getText()}.parse(${shape(args[0])})`};
         fail();
       }
       const target=expr(f,env,path);
@@ -141,7 +156,7 @@ export function nativeProxyTracer(scope,receiver,imports) {
         if(ts.isVariableStatement(s)&&s.declarationList.flags&ts.NodeFlags.Const){
           for(const d of s.declarationList.declarations){if(!d.initializer)fail();const v=expr(d.initializer,env,path);
             if(ts.isIdentifier(d.name))env.set(d.name.text,v);
-            else if(ts.isObjectBindingPattern(d.name)&&v===data){for(const e of d.name.elements){if(!ts.isIdentifier(e.name)||e.initializer||e.propertyName&&!ts.isIdentifier(e.propertyName))fail();env.set(e.name.text,data);}}
+            else if(ts.isObjectBindingPattern(d.name)&&v.type==='data'){const used=[];for(const e of d.name.elements){if(!ts.isIdentifier(e.name)||e.initializer||e.propertyName&&!ts.isIdentifier(e.propertyName))fail();const key=(e.propertyName??e.name).text;env.set(e.name.text,{type:'data',shape:e.dotDotDotToken?`omit(${shape(v)},${used.join(',')})`:shape(v)+'.'+key});used.push(key);}}
             else fail();}
         }else if(ts.isReturnStatement(s)||ts.isExpressionStatement(s)){
           if(i===b.statements.length-2&&ts.isExpressionStatement(s)&&ts.isAwaitExpression(s.expression)){completedWrite=expr(s.expression,env,path);if(completedWrite.kind!=='protected')fail();continue;}
@@ -149,13 +164,13 @@ export function nativeProxyTracer(scope,receiver,imports) {
           if(ts.isExpressionStatement(s)&&!(ts.isCallExpression(s.expression)&&ts.isPropertyAccessExpression(s.expression.expression)&&env.get(s.expression.expression.expression.getText())===res))fail();
         }else fail();
       }
-      return last?.type==='data'&&last.sent&&completedWrite?{...completedWrite,sent:true}:last??reject;
+      return last?.type==='data'&&last.sent&&last.literalOnly&&completedWrite?{...completedWrite,sent:true,projection:shape(last),ack:true}:last??reject;
     }
     try{
       // Outer bindings belong to the registrar only. Do not capture names from a
       // different enclosing block/loop/factory when identifying a mounted handler.
       for(let p=handler.parent;p&&p!==scope;p=p.parent)if(fn(p)||ts.isBlock(p)&&p!==scope.body)return [];
-      const h=expr(handler,outer,[]),out=call(h,[req,res,reject],[]);return out.type==='result'&&out.sent&&dispatches===1?[{id:out.id,kind:out.kind,literals:out.literals,via:out.via}]:[];
+      const h=expr(handler,outer,[]),out=call(h,[req,res,reject],[]);return out.type==='result'&&out.sent&&dispatches===1&&(out.ack||['$result','{success:true,data:$result}','{data:$result}','{success:true}'].includes(out.projection))?[{id:out.id,kind:out.kind,literals:out.literals,inputShape:out.inputShape,projection:out.projection,actor:'staffActorFromRequest(request)',via:out.via}]:[];
     }catch{return [];}
   };
 }
