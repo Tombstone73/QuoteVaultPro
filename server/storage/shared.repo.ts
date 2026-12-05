@@ -62,7 +62,7 @@ function cloneJson<T>(value: T): T {
 }
 
 export class SharedRepository {
-    constructor(private readonly dbInstance = db) { }
+    constructor(private readonly dbInstance: typeof db | Parameters<Parameters<typeof db.transaction>[0]>[0] = db) { }
 
     // User operations (NOT tenant-scoped - users are global)
     async getUser(id: string): Promise<User | undefined> {
@@ -226,7 +226,7 @@ export class SharedRepository {
         return product;
     }
 
-    async createProduct(organizationId: string, product: Omit<InsertProduct, 'organizationId'>): Promise<Product> {
+    async createProduct(organizationId: string, product: Omit<InsertProduct, 'organizationId'>, writer: Pick<typeof db,'insert'> = this.dbInstance): Promise<Product> {
         const cleanProduct: any = { organizationId };
         Object.entries(product).forEach(([k, v]) => {
             if (k === 'variantLabel' && v === null) {
@@ -235,7 +235,7 @@ export class SharedRepository {
             }
             cleanProduct[k] = v;
         });
-        const [newProduct] = await this.dbInstance.insert(products).values(cleanProduct).returning();
+        const [newProduct] = await writer.insert(products).values(cleanProduct).returning();
         return newProduct;
     }
 
