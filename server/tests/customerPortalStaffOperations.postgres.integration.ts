@@ -54,6 +54,14 @@ test('portal admin operations deny employee and foreign targets; only fresh huma
   }
   const [contact] = await db.insert(customerContacts).values({ organizationId:org,customerId:local.id,firstName:'Synthetic',lastName:'Contact',email:'fixture@example.invalid' }).returning();
   await db.insert(customerContactLinks).values({ organizationId:org,customerId:local.id,contactId:contact.id });
+  const csvArgs = { search: 'Portal customer' };
+  const exportResult = await ops.readWithReceipt('portal.exportOnboarding', actor, csvArgs);
+  const download = exportResult.data as {href:string; contentType:string};
+  expect(download).toEqual({href:'/api/customer-portal-onboarding/export.csv?search=Portal+customer',contentType:'text/csv'});
+  const csv = await request(app).get(download.href).expect(200);
+  expect(csv.text).toContain('Portal customer');
+  expect(csv.text.trim().split(/\r?\n/)).toHaveLength(2); // Same name in another tenant must not add a row.
+  await request(app).get('/api/customer-portal-onboarding/export.csv?search=not-a-matching-company').expect(200).expect(r=>expect(r.text.trim().split(/\r?\n/)).toHaveLength(1));
   const selection={customerId:local.id,contactId:contact.id};
   const invite=await dispatchNativeGoFixture(app,gateway,actor,'portal.invite_contact',selection);
   const submissions=()=>db.execute(sql`select id,state,target from portal_mail_submissions where organization_id=${org}`);
