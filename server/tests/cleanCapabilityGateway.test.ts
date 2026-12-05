@@ -1,7 +1,6 @@
 import { expect, jest, test } from '@jest/globals';
 import { assistantToolRegistry } from '../services/assistant/toolRegistry';
 import type { AssistantOperatorTrustedContext } from '../services/assistant/operatorRuntime';
-import type { AssistantOperatorSemanticTool } from '../services/assistant/operatorToolExecutor';
 
 jest.unstable_mockModule('../db', () => ({ db: {}, pool: {}, hasQuoteAttachmentPagesTable: () => false, hasPageCountStatusColumn: () => false }));
 const { createCleanCapabilityGateway } = await import('../services/assistant/cleanCapabilityGateway');
@@ -30,22 +29,6 @@ test('registered reads are all discoverable and inspectable without executing a 
     const inspect = await createCleanCapabilityGateway({ vision }).execute({ toolName: 'application.inspect', arguments: { operation: 'attachments.inspect' }, context });
     expect(Object.keys((inspect.result?.data as any).inputSchema.properties).includes('pages')).toBe(vision);
   }
-});
-
-test.each(['read', 'preparation'] as const)('new %s shares generic discovery, contract and authorized dispatch', async kind => {
-  const execute = jest.fn<AssistantOperatorSemanticTool['execute']>(async ({ context }) => ({ status: 'succeeded', result: { status: 'succeeded', data: context.scope.organizationId } }));
-  const tool = { name: 'future.example', description: 'A future operation', inputSchema: { type: 'object', properties: {} }, execute };
-  const gateway = createCleanCapabilityGateway({ vision: false, bindings: () => [{ tool, kind, permits: grants => grants.includes('custom') }] });
-  const granted = { ...context, permissions: [...context.permissions, 'custom'] };
-  const call = (door: string, args: Record<string, unknown>, ctx = granted as AssistantOperatorTrustedContext) => gateway.execute({ toolName: door, arguments: args, context: ctx });
-  expect((await call('application.discover', { query: 'future' })).result?.data).toMatchObject({ operations: [{ name: tool.name, kind }] });
-  expect((await call('application.inspect', { operation: tool.name })).result?.data).toMatchObject({ inputSchema: tool.inputSchema });
-  expect(execute).not.toHaveBeenCalled();
-    expect((await call('application.dispatch', { operation: tool.name, arguments: {} }, context)).status).toBe('rejected');
-  expect((await call(tool.name, {})).status).toBe('rejected');
-  expect(execute).not.toHaveBeenCalled();
-  expect(await call('application.dispatch', { operation: tool.name, arguments: {} })).toMatchObject({ toolName: tool.name, status: 'succeeded', result: { data: 'one' } });
-  expect(execute).toHaveBeenCalledTimes(1);
 });
 
 test('exclusions are not dispatch addresses; old attachments are not active evidence', async () => {

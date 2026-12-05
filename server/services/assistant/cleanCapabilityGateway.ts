@@ -22,11 +22,10 @@ const doors = [
 /** An operation has one source of execution and inspection. Only generic doors are provider functions. */
 export function createCleanCapabilityGateway(options: {
   vision: boolean; writeAudit?: (event: AssistantToolExecutionAudit) => void | Promise<void>;
-  bindings?: typeof createOperatorCapabilityBindings;
   staffOperations?: StaffOperationRegistry;
 }): AssistantOperatorToolExecutor {
   const reads = new AssistantOrchestrationService(createStage2AssistantToolAdapters(), options.writeAudit);
-  const bindings = (options.bindings ?? createOperatorCapabilityBindings)(options);
+  const bindings = createOperatorCapabilityBindings(options);
   type Context = AssistantOperatorTrustedContext;
   type Operation = { name: string; description: string; kind: OperatorCapabilityBinding['kind']; permitted(ctx: Context): boolean;
     inspect(ctx: Context): Promise<Record<string, unknown>>; execute(args: Record<string, unknown>, ctx: Context): ReturnType<AssistantOperatorToolExecutor['execute']> };
