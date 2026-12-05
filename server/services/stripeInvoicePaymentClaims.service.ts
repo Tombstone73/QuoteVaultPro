@@ -103,7 +103,8 @@ export async function touchStripeCheckoutActivity(organizationId: string, invoic
  * active until Stripe confirms cancellation or canonical settlement succeeds.
  * Cancellation racing a capture fails closed; no local cancellation guesses.
  */
-export async function recoverStripeInvoiceClaims(input: { organizationId: string; invoiceIds: string[]; cancelUnfunded?: boolean; customerId?: string; retireInactive?: boolean; restartUnsubmitted?: boolean; requestKey?: string }) {
+export async function recoverStripeInvoiceClaims(input: { organizationId: string; invoiceIds: string[]; cancelUnfunded?: boolean; customerId?: string; retireInactive?: boolean; restartUnsubmitted?: boolean; requestKey?: string;
+  reviewedBatch?:{id:string;intentId:string;account:string;amountCents:number;currency:string;reauthorize?:()=>Promise<void>;defer:(save:(tx:Transaction)=>Promise<void>)=>void} }) {
   const rows = await unresolved(db, input.organizationId, input.invoiceIds);
   const claims = [
     ...rows.batches.map(row => ({ kind: "batch" as const, row, intentId: row.stripePaymentIntentId, account: row.stripeAccountId })),
@@ -113,6 +114,12 @@ export async function recoverStripeInvoiceClaims(input: { organizationId: string
   ];
   let recovered = 0;
   for (const claim of claims) {
+    if(input.customerId&&(claim.kind==='batch'?claim.row.customerId!==input.customerId:claim.row.metadata?.customerId!==input.customerId))throw new StripeInvoiceClaimError('Existing payment payer requires review.');
+    const reviewed=input.reviewedBatch;
+    if(reviewed){
+      if(claim.kind!=='batch'||claim.row.id!==reviewed.id)continue;
+      if(claim.intentId!==reviewed.intentId||claim.account!==reviewed.account||claim.row.amountCents!==reviewed.amountCents||claim.row.currency!==reviewed.currency)throw new StripeInvoiceClaimError('Reviewed checkout changed.');
+    }
     const evidence = () => (claim.kind === "batch" ? (claim.row as typeof rows.batches[number]).providerEvidence : (claim.row as typeof rows.attempts[number]).metadata) || {};
     const wantsRetirement = () => Boolean(input.cancelUnfunded ||
       (input.retireInactive && checkoutInactive(claim.row)) ||
@@ -144,6 +151,7 @@ export async function recoverStripeInvoiceClaims(input: { organizationId: string
     const stripe = getStripeClient();
     let intent = await stripe.paymentIntents.retrieve(claim.intentId, { stripeAccount: claim.account });
     const row = claim.row;
+    if(reviewed&&(intent.id!==reviewed.intentId||intent.metadata.customerId!==input.customerId))throw new StripeInvoiceClaimError('Reviewed checkout identity changed.');
     if (intent.metadata.organizationId !== input.organizationId || intent.amount !== Number(row.amountCents) ||
         intent.currency.toUpperCase() !== String(row.currency).toUpperCase() ||
         (claim.kind === "batch" ? intent.metadata.customerPaymentBatchId !== row.id : intent.metadata.invoiceId !== (row as typeof rows.attempts[number]).invoiceId)) {
@@ -156,6 +164,7 @@ export async function recoverStripeInvoiceClaims(input: { organizationId: string
       throw new StripeInvoiceClaimError("Payment customer does not match this checkout.");
     }
     if (intent.status === "succeeded") {
+      if(reviewed)throw new StripeInvoiceClaimError('Payment was received. Review settlement separately.');
       if (claim.kind === "batch") {
         const { finalizeStripeCustomerPaymentBatch } = await import("./stripeCustomerPaymentBatchFinalization.service");
         await finalizeStripeCustomerPaymentBatch({ organizationId: input.organizationId, paymentIntentId: intent.id, amountCents: intent.amount_received,
@@ -204,11 +213,15 @@ export async function recoverStripeInvoiceClaims(input: { organizationId: string
         if (sessions.has_more) throw new StripeInvoiceClaimError("Checkout session history requires processor review.");
         for (const session of sessions.data) {
           if (session.status === "complete" || session.payment_status === "paid") throw new StripeInvoiceClaimError("Checkout was submitted. Check payment status before retrying.", "STRIPE_PAYMENT_SUBMITTED");
-          if (session.status === "open") await stripe.checkout.sessions.expire(session.id, {}, { stripeAccount: claim.account, idempotencyKey: `invoice-checkout-expire:${session.id}` });
+          if (session.status === "open") {
+            await reviewed?.reauthorize?.();
+            await stripe.checkout.sessions.expire(session.id, {}, { stripeAccount: claim.account, idempotencyKey: `invoice-checkout-expire:${session.id}` });
+          }
         }
         intent = await stripe.paymentIntents.retrieve(intent.id, { stripeAccount: claim.account });
         if (intent.status !== "canceled") {
           if (sessions.data.length || !isUnsubmittedStripeCheckout(intent)) throw new StripeInvoiceClaimError("Payment state changed while restarting. Check its status and retry.");
+          await reviewed?.reauthorize?.();
           intent = await stripe.paymentIntents.cancel(intent.id, {}, { stripeAccount: claim.account, idempotencyKey: `invoice-claim-cancel:${intent.id}` });
         }
         if (intent.status !== "canceled") throw new StripeInvoiceClaimError("Stripe did not confirm checkout cancellation. Retry the status check.");
@@ -218,6 +231,7 @@ export async function recoverStripeInvoiceClaims(input: { organizationId: string
         const latest = await stripe.paymentIntents.retrieve(claim.intentId, { stripeAccount: claim.account });
         if (latest.status === "canceled") intent = latest;
         else if (latest.status === "succeeded") {
+          if(reviewed)throw new StripeInvoiceClaimError('Payment won the cancellation race. Review settlement separately.');
           await recoverStripeInvoiceClaims({ organizationId: input.organizationId, invoiceIds: input.invoiceIds, customerId: input.customerId });
           recovered++;
           continue;
@@ -234,7 +248,7 @@ export async function recoverStripeInvoiceClaims(input: { organizationId: string
       }
     }
     if (intent.status !== "canceled") continue;
-    await db.transaction(async tx => {
+    const save=async(tx:Transaction)=>{
       // Provider has made this identity permanently uncollectible.
       if (claim.kind === "batch") await tx.update(customerPaymentBatches).set({ status: "canceled", updatedAt: new Date() }).where(and(
         eq(customerPaymentBatches.id, row.id), eq(customerPaymentBatches.organizationId, input.organizationId), eq(customerPaymentBatches.status, "pending")));
@@ -243,7 +257,8 @@ export async function recoverStripeInvoiceClaims(input: { organizationId: string
         inArray(stripePaymentAttempts.status, ["reserved", "pending", "failed"])));
       await tx.update(payments).set({ status: "canceled", canceledAt: new Date(), updatedAt: new Date() }).where(and(
         eq(payments.organizationId, input.organizationId), eq(payments.stripePaymentIntentId, intent.id), inArray(payments.status, ["pending", "failed"])));
-    });
+    };
+    if(reviewed)reviewed.defer(save);else await db.transaction(save);
     recovered++;
   }
   return { recovered };

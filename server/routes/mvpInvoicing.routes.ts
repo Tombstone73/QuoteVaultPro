@@ -64,6 +64,7 @@ import { canonicalManualPaymentMethodValues, canonicalPaymentOperations, type Ca
 import { customerPaymentAllocationModes } from "../../shared/customerPaymentAllocation";
 import { buildInvoiceEmailRecipients, isValidInvoiceRecipientEmail, normalizeExplicitInvoiceRecipientEmails, type InvoiceEmailRecipient } from "../../shared/invoiceEmailRecipients";
 import { captureAndApply as captureAndApplyStripeObservation, retryByEvent as retryStripeObservationByEvent } from "../services/stripePaymentReconciliationService";
+import {registerInvoiceCardOperations,singlePaths,startStaffInvoiceAttempt,invoiceCardSource,invoiceReceiptObservation} from '../operations/singleCardCheckout';
 import { resolveStripeReadiness } from "../services/stripeReadiness.service";
 import { resolveStripeRuntimeConfig } from "../services/stripeRuntimeConfig.service";
 import { StripeRefundRecoveryError } from "../services/stripeRefundRecovery.service";
@@ -219,6 +220,12 @@ export async function registerMvpInvoicingRoutes(
   const { isAuthenticated, tenantContext, requireOrgOwnerAdmin } = deps;
   registerInvoiceCustomerReleaseRoutes(app, deps);
   const operations = staffOperationsFor(app);
+  registerInvoiceCardOperations(operations);
+  for(const [suffix,op] of Object.entries(singlePaths))app.post(`/api/invoices/:id/payments/stripe/${suffix}`,isAuthenticated,tenantContext,...(requireOrgOwnerAdmin?[requireOrgOwnerAdmin]:[]),async(req,res)=>{try{
+    const a=staffActorFromRequest(req),input={...req.body,invoiceId:req.params.id};
+    const data=suffix.endsWith('-reviewed')?await operations.preview(op,a,input):await operations.read(op,a,input);
+    return res.json({success:true,data});
+  }catch(error){return res.status(error instanceof StaffOperationError?error.status:409).json({success:false,error:'Invoice payment review unavailable.'});}});
   operations.register(voidManualPaymentOperation);
   operations.register(recordManualPaymentOperation);
   operations.register(issueFirstInvoice);
@@ -923,7 +930,9 @@ export async function registerMvpInvoicingRoutes(
       const inv: any = rel.invoice;
       if (inv.organizationId !== organizationId) return res.status(404).json({ success: false, error: "Invoice not found" });
 
-      await recoverStripeInvoiceClaims({ organizationId, invoiceIds: [inv.id], retireInactive: true,
+      const reviewed=await invoiceCardSource({organizationId},inv.id);
+      if(!reviewed.eligible||req.body?.review?.customerId!==reviewed.details.customerId||req.body?.review?.currency!==reviewed.details.currency||req.body?.review?.amountCents!==reviewed.details.amountCents)return res.status(409).json({success:false,error:'Review the current payer, amount and currency before opening checkout.'});
+      await recoverStripeInvoiceClaims({ organizationId, invoiceIds: [inv.id],customerId:reviewed.details.customerId, retireInactive: true,
         restartUnsubmitted: req.body?.restartCheckout === true, requestKey: typeof req.body?.checkoutKey === "string" ? req.body.checkoutKey.slice(0, 200) : undefined });
 
       const paymentRows = await db
@@ -1017,6 +1026,7 @@ export async function registerMvpInvoicingRoutes(
 
       if (existingPending && (!existingPending.stripePaymentIntentId || (existingPending.metadata as any)?.stripeAccountId !== stripeAccountId)) { return res.status(409).json({ success: false, error: 'Previous Stripe payment requires account/identity review' }); }
       if (existingPending) {
+        if(existingPending.metadata?.customerId!==reviewed.details.customerId||existingPending.currency!==reviewed.details.currency)return res.status(409).json({success:false,error:'Legacy checkout needs a payer-bound receipt review.'});
         const existingIntentId = (existingPending as any).stripePaymentIntentId ? String((existingPending as any).stripePaymentIntentId) : '';
         if (existingIntentId) {
           try {
@@ -1101,28 +1111,10 @@ export async function registerMvpInvoicingRoutes(
       // Reserve a durable collection attempt before contacting Stripe. Its
       // identity survives a network retry, but a Stripe-confirmed success is
       // terminal, so a later refund can reserve a distinct re-payment attempt.
-      const invoiceDisplayNumber = String(inv.displayNumber || inv.invoiceNumber || inv.id);
-      const reservation = await reserveStripePaymentAttempt({
-        organizationId,
-        invoiceId: inv.id,
-        channel: 'staff',
-        checkoutRequestKey: typeof req.body?.checkoutKey === "string" ? req.body.checkoutKey.slice(0, 200) : undefined,
-        restartUnsubmitted: req.body?.restartCheckout === true,
-        expectedCustomerId: inv.customerId,
-        expectedInvoiceVersion: Number(inv.invoiceVersion || 1),
-        amountCents: amountDueCents,
-        currency,
-        stripeAccountId,
-        createdByUserId: userId,
-        metadata: { invoiceNumber: invoiceDisplayNumber, importedQuickBooksInvoice: isImportedQuickBooksInvoice(inv), qbInvoiceId: inv.qbInvoiceId || null },
-      });
-      const attempt = reservation.attempt;
+      const {attempt,pi}=await startStaffInvoiceAttempt(reviewed,userId,stripeAccountId,typeof req.body?.checkoutKey==='string'?req.body.checkoutKey.slice(0,200):undefined,false);
       if (Number(attempt.amountCents) !== amountDueCents || String(attempt.stripeAccountId) !== stripeAccountId) {
         return res.status(409).json({ success: false, code: 'STRIPE_PENDING_AMOUNT_MISMATCH', error: 'A previous Stripe payment is still awaiting completion.' });
       }
-
-      const stripe = getStripeClient();
-      const pi = await resumeStripePaymentAttemptIntent(attempt);
 
       assertStripeAttemptIntent(attempt, pi);
       if (pi.status === 'canceled') {
@@ -1197,9 +1189,9 @@ export async function registerMvpInvoicingRoutes(
       const intentId = String(req.body?.paymentIntentId || "");
       const attempt = await findStripePaymentAttempt(organizationId, rel.invoice.id, intentId);
       const context = attempt || rel.payments.find(payment => payment.provider === "stripe" && payment.stripePaymentIntentId === intentId && ["pending", "failed"].includes(payment.status));
-      if (!context) return res.status(409).json({ success: false, error: "Checkout is no longer active. Reopen the payment form." });
+      if (!context||!['pending','failed'].includes(context.status)||!context.metadata?.customerId||context.metadata.customerId!==rel.invoice.customerId) return res.status(409).json({ success: false, error: "Checkout is no longer active. Reopen the payment form." });
       await db.transaction(tx => lockAndValidateStripeInvoices(tx, organizationId, [{ invoiceId: rel.invoice.id,
-        remainingCents: context.amountCents, currency: context.currency, allowApprovedImportedQuickBooks: true }]));
+        remainingCents: context.amountCents, currency: context.currency,customerId:context.metadata.customerId,invoiceVersion:context.metadata.invoiceVersion, allowApprovedImportedQuickBooks: true }]));
       await touchStripeCheckoutActivity(organizationId, rel.invoice.id, intentId);
       return res.json({ success: true, data: { eligible: true } });
     } catch (error: any) { return res.status(error.statusCode || 500).json({ success: false, error: error.message }); }
@@ -1217,15 +1209,6 @@ export async function registerMvpInvoicingRoutes(
       if (!rel) return res.status(404).json({ success: false, error: "Invoice not found" });
       const inv: any = rel.invoice;
       if (inv.organizationId !== organizationId) return res.status(404).json({ success: false, error: "Invoice not found" });
-      const importedPaymentBlockReason = getImportedQuickBooksPaymentBlockReason(inv, rel.payments as any);
-      if (importedPaymentBlockReason) {
-        return res.status(409).json({
-          success: false,
-          error: importedPaymentBlockReason,
-          code: 'IMPORTED_QB_PAYMENT_RECONCILIATION_REQUIRED',
-        });
-      }
-
       const { paymentIntentId } = req.body;
       if (!paymentIntentId || typeof paymentIntentId !== 'string') {
         return res.status(400).json({ success: false, error: "Missing paymentIntentId" });
@@ -1246,81 +1229,10 @@ export async function registerMvpInvoicingRoutes(
         });
       }
 
-      // Retrieve PaymentIntent from Stripe
-      const stripe = getStripeClient();
-      const pi = await stripe.paymentIntents.retrieve(paymentIntentId, { stripeAccount: stripeAccountId } as any);
-      const piStatus = String((pi as any).status || '').toLowerCase();
-
-      const DEV = process.env.NODE_ENV === 'development';
-      if (DEV) {
-        console.log('[StripeConfirm] PaymentIntent status check', {
-          invoiceId: inv.id,
-          paymentIntentId,
-          piStatus,
-          organizationId,
-        });
-      }
-
-      // Find the payment record
-      const [payment] = await db
-        .select()
-        .from(payments)
-        .where(and(
-          eq(payments.organizationId, organizationId),
-          eq(payments.invoiceId, inv.id),
-          eq(payments.stripePaymentIntentId, paymentIntentId)
-        ))
-        .limit(1);
-
-      const attempt = await findStripePaymentAttempt(organizationId, inv.id, paymentIntentId);
-      if (!payment && !attempt) return res.status(404).json({ success: false, error: 'Payment attempt not found' });
-      if (pi.metadata.organizationId !== organizationId || pi.metadata.invoiceId !== inv.id ||
-        (attempt && attempt.stripeAccountId !== stripeAccountId) ||
-        (payment && (payment as any).metadata?.stripeAccountId !== stripeAccountId)) {
-        return res.status(409).json({ success: false, error: 'Payment identity changed' });
-      }
-      if (attempt) assertStripeAttemptIntent(attempt as any, pi);
-
-      const currentStatus = String((payment as any)?.status || '').toLowerCase();
-      const paymentAttemptId = typeof (payment as any)?.metadata?.stripePaymentAttemptId === 'string'
-        ? (payment as any).metadata.stripePaymentAttemptId
-        : attempt?.id || null;
-
-      if (["succeeded", "payment_failed", "requires_payment_method", "canceled"].includes(piStatus)) {
-        const type = piStatus === "succeeded"
-          ? "payment_intent.succeeded"
-          : piStatus === "canceled" ? "payment_intent.canceled" : "payment_intent.payment_failed";
-        const expectedEffect = type === "payment_intent.succeeded"
-          ? "succeeded"
-          : type === "payment_intent.canceled" ? "canceled" : "failed";
-        // A browser retry can encounter a previously captured observation for
-        // this same PaymentIntent. Reapply that durable canonical observation
-        // rather than returning a 500 and waiting for the background worker.
-        const browserConfirmEventId = `stripe-browser-confirm:v2:${paymentIntentId}:${type}`;
-        try {
-          await captureAndApplyStripeObservation({
-            // Version the synthetic browser observation so legacy observations
-            // missing attempt identity cannot block the current fast path.
-            eventId: browserConfirmEventId,
-            type,
-            organizationId,
-            invoiceId: inv.id,
-            paymentIntentId,
-            paymentAttemptId,
-            stripeAccountId,
-            amountCents: Math.max(0, Math.round(Number((pi as any).amount_received ?? (pi as any).amount ?? (payment as any)?.amountCents ?? 0))),
-            currency: String((pi as any).currency || (payment as any)?.currency || "USD"),
-            occurredAt: new Date(),
-          });
-        } catch (captureError: any) {
-          if (captureError?.code !== "STRIPE_EVENT_CONFLICT") throw captureError;
-
-          const replay = await retryStripeObservationByEvent(browserConfirmEventId);
-          if (!replay.processed || replay.effect !== expectedEffect || replay.invoiceId !== inv.id) {
-            throw captureError;
-          }
-        }
-      }
+      const observation=await invoiceReceiptObservation(organizationId,inv.id,paymentIntentId,stripeAccountId);
+      const result=await observation.save();
+      if(result?.reconciliationRequired)return res.status(409).json({success:false,code:'PAYMENT_RECEIVED_NOT_ALLOCATED',error:'Funds received and held for reconciliation. Do not collect again.'});
+      const piStatus=observation.status,currentStatus=observation.prior;
 
       // Fetch updated invoice with payments for rollup
       const updatedInvoice = await getInvoiceWithRelations(inv.id);
@@ -1725,6 +1637,7 @@ export async function registerMvpInvoicingRoutes(
           invoiceId,
           paymentIntentId: intentId,
           paymentAttemptId: pi?.metadata?.stripePaymentAttemptId ? String(pi.metadata.stripePaymentAttemptId) : null,
+          providerPayerId:pi?.metadata?.customerId??null,
           stripeAccountId,
           amountCents,
           currency,

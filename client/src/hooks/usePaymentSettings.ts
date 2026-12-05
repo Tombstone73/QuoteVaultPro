@@ -74,7 +74,7 @@ export function useUpdatePaymentSettings() {
 export function useCreateEpsHostedSession() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: async (input: { invoiceId: string; amountCents: number; idempotencyKey?: string | null }) => {
+    mutationFn: async (input: { invoiceId: string; amountCents: number; idempotencyKey?: string | null;review:{customerId:string|null;contactId:string|null;currency:string};resumePaymentId?:string }) => {
       const response = await fetch("/api/payments/eps/hosted-session", {
         method: "POST",
         headers: { "Content-Type": "application/json" },

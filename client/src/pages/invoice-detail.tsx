@@ -691,19 +691,7 @@ export default function InvoiceDetailPage() {
     return Boolean(opened);
   };
 
-  const resumeEpsHostedPayment = (payment: any) => {
-    const hostedPaymentUrl = String(payment?.epsHostedPaymentUrl || '').trim();
-    if (!hostedPaymentUrl) {
-      toast({ title: 'Hosted payment unavailable', description: 'This pending payment does not include a resumable EPS URL.', variant: 'destructive' });
-      return;
-    }
-    const opened = openHostedPaymentWindow(hostedPaymentUrl);
-    toast({
-      title: opened ? 'EPS hosted payment reopened' : 'Popup blocked',
-      description: opened ? 'Record the EPS result after staff confirms it in the EPS portal.' : 'Allow popups or use the stored EPS hosted URL from the pending payment.',
-      variant: opened ? 'default' : 'destructive',
-    });
-  };
+  const resumeEpsHostedPayment = (payment: {id:string}) => openEpsHostedPayment(payment.id);
 
   const toPaymentMethodLabel = (method: any): string => {
     const raw = String(method || '').trim().toLowerCase();
@@ -713,13 +701,14 @@ export default function InvoiceDetailPage() {
     return raw.replaceAll('_', ' ').replace(/\b\w/g, (c) => c.toUpperCase());
   };
 
-  const openEpsHostedPayment = async () => {
+  const openEpsHostedPayment = async (resumePaymentId?:string) => {
     if (!invoiceId || !invoice) return;
     try {
       const result = await createEpsHostedSessionMutation.mutateAsync({
         invoiceId,
         amountCents: remainingCents,
-        idempotencyKey: `eps-hosted-${invoiceId}-${remainingCents}`,
+        idempotencyKey: crypto.randomUUID(),
+        review:{customerId:invoice.customerId??null,contactId:invoice.contactId??null,currency:String(invoice.currency||'USD').toUpperCase()},resumePaymentId,
       });
       const hostedPaymentUrl = result.hostedPaymentUrl || result.payment?.epsHostedPaymentUrl;
       if (!hostedPaymentUrl) {
@@ -780,7 +769,7 @@ export default function InvoiceDetailPage() {
     setRecordEpsResultOpen(true);
   };
 
-  const submitEpsHostedResult = async () => {
+  const submitEpsHostedResult = async (stageOnly=false) => {
     if (!selectedEpsPayment?.id) return;
 
     const approvedAmountCents = parseMoneyToCents(epsApprovedAmount);
@@ -809,7 +798,7 @@ export default function InvoiceDetailPage() {
     }
 
     try {
-      await recordEpsHostedResultMutation.mutateAsync({
+      const evidence={
         paymentId: selectedEpsPayment.id,
         epsTransactionId: epsTransactionId.trim(),
         authCode: epsAuthCode.trim() || null,
@@ -820,10 +809,18 @@ export default function InvoiceDetailPage() {
         internalNote: epsInternalNote.trim() || null,
         result: epsResult,
         amountOverride: amountMismatch && epsAmountOverride,
-      });
+      };
+      if(stageOnly){
+        const response=await fetch('/api/payments/eps/stage-attestation',{method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},body:JSON.stringify(evidence)});
+        if(!response.ok)throw new Error('Could not stage this evidence. No payment was posted.');
+        toast({title:'Evidence staged for review',description:'Review this invoice’s staged EPS attestation within 15 minutes. No payment has been posted.'});
+        setRecordEpsResultOpen(false);setSelectedEpsPayment(null);return;
+      }
+      const receipt=await recordEpsHostedResultMutation.mutateAsync(evidence);
+      const held=receipt?.payment?.metadata?.reconciliationRequired===true;
       toast({
-        title: epsResult === 'approved' ? 'EPS payment recorded' : 'EPS payment closed',
-        description: epsResult === 'approved' ? 'The invoice rollup now reflects the confirmed EPS payment.' : `The pending EPS payment was marked ${epsResult}.`,
+        title: held?'EPS receipt held for reconciliation':epsResult === 'approved' ? 'EPS payment recorded' : 'EPS payment closed',
+        description: held?'Money received was recorded but not applied to this invoice. Do not collect it again.':epsResult === 'approved' ? 'The invoice rollup now reflects the confirmed EPS payment.' : `The pending EPS payment was marked ${epsResult}.`,
       });
       setRecordEpsResultOpen(false);
       setSelectedEpsPayment(null);
@@ -1391,6 +1388,7 @@ export default function InvoiceDetailPage() {
           onOpenChange={setStripePayOpen}
           invoiceId={invoiceId ?? ''}
           apiBasePath="/api/invoices"
+          review={{customerId:String(invoice?.customerId??''),currency:String(invoice?.currency||'USD').toUpperCase(),amountCents:remainingCents}}
           onSettled={async ({ serverConfirmed, paymentIntentId }) => {
             const refreshAuthoritativePaymentState = async () => {
               await Promise.all([
@@ -1870,11 +1868,12 @@ export default function InvoiceDetailPage() {
                 <Button variant="outline" disabled={recordEpsHostedResultMutation.isPending}>Cancel</Button>
               </DialogClose>
               <Button
-                onClick={submitEpsHostedResult}
+                onClick={()=>submitEpsHostedResult()}
                 disabled={recordEpsHostedResultMutation.isPending || (epsDialogAmountMismatch && !epsAmountOverride) || (epsResult === 'approved' && (!epsAuthCode.trim() || !/^\d{4}$/.test(epsTokenLast4.trim())))}
               >
                 {recordEpsHostedResultMutation.isPending ? 'Recording...' : 'Record EPS Result'}
               </Button>
+              <Button variant="outline" onClick={()=>submitEpsHostedResult(true)} disabled={recordEpsHostedResultMutation.isPending}>Stage evidence for reviewed GO</Button>
             </DialogFooter>
           </DialogContent>
         </Dialog>

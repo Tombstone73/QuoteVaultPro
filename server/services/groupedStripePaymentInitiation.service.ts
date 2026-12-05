@@ -17,6 +17,8 @@ export type GroupedStripeInitiationInput = {
   source?: "portal" | "staff";
   invoiceVersions?: Record<string, number>;
   restartUnsubmitted?: boolean;
+  /** A reviewed new checkout cannot implicitly retire, resume or settle another claim. */
+  newCheckoutOnly?: boolean;
 };
 
 /** One durable batch/intent operation, shared by portal and staff. No provider calls in a DB transaction. */
@@ -36,7 +38,7 @@ export async function initiateGroupedStripePayment(input: GroupedStripeInitiatio
   if (snapshots.some((row, i) => !Number.isSafeInteger(row.remainingCents) || row.remainingCents < allocations[i].amountCents)) {
     throw new GroupedStripeInitiationError(400, "Invalid invoice balance snapshot.");
   }
-  await recoverStripeInvoiceClaims({ organizationId: input.organizationId, invoiceIds, customerId: input.customerId, retireInactive: true,
+  if (!input.newCheckoutOnly) await recoverStripeInvoiceClaims({ organizationId: input.organizationId, invoiceIds, customerId: input.customerId, retireInactive: true,
     restartUnsubmitted: input.restartUnsubmitted, requestKey: input.requestKey });
   const stripeAccountId = input.stripeAccountId;
   // Preserve the existing portal identity and provider idempotency namespace.
@@ -53,13 +55,14 @@ export async function initiateGroupedStripePayment(input: GroupedStripeInitiatio
     const [byKey] = await tx.select().from(customerPaymentBatches).where(and(
       eq(customerPaymentBatches.organizationId, input.organizationId), eq(customerPaymentBatches.idempotencyKey, idempotencyKey),
     )).limit(1);
-    const pending = byKey ? [] : await tx.select().from(customerPaymentBatches).where(and(
+    const pending = byKey || input.newCheckoutOnly ? [] : await tx.select().from(customerPaymentBatches).where(and(
       eq(customerPaymentBatches.organizationId, input.organizationId), eq(customerPaymentBatches.customerId, input.customerId),
       eq(customerPaymentBatches.provider, "stripe"), eq(customerPaymentBatches.status, "pending"), eq(customerPaymentBatches.createdByUserId, input.actorUserId),
     ));
     const existing = byKey || pending.find(row => row.stripeAccountId === stripeAccountId &&
       row.providerEvidence.source === (input.source || "portal") && JSON.stringify(row.providerEvidence.allocations) === JSON.stringify(allocations));
     if (existing) {
+      if (input.newCheckoutOnly) throw new GroupedStripeInitiationError(409, 'This payment request already has a reservation. Inspect its status before retrying.');
       if (existing.status !== "pending" || existing.stripeAccountId !== stripeAccountId ||
           JSON.stringify(existing.providerEvidence.allocations) !== JSON.stringify(allocations) ||
           existing.customerId !== input.customerId || Number(existing.amountCents) !== amountCents ||
@@ -111,6 +114,7 @@ export async function initiateGroupedStripePayment(input: GroupedStripeInitiatio
     throw new GroupedStripeInitiationError(409, "Payment billing context changed. Resolve the previous attempt first.");
   }
   if (intent.status === "succeeded") {
+    if(input.newCheckoutOnly)throw new GroupedStripeInitiationError(409,'The intent already succeeded. Reconcile it separately.');
     await finalizeStripeCustomerPaymentBatch({ organizationId: input.organizationId, paymentIntentId: intent.id, amountCents: intent.amount_received,
       currency: intent.currency, stripeAccountId, actorUserId: input.actorUserId, source: "browser_confirmation" });
     throw new GroupedStripeInitiationError(409, "Payment was already received. Refresh the invoices to see the saved payment.");

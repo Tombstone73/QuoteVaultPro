@@ -14,8 +14,13 @@ import {
 import { normalizeInvoiceAccountingDisplay } from "../../../shared/invoiceAccountingDisplay";
 import { normalizePaymentProcessorDefault } from "../../../shared/paymentProcessorState";
 import { reconcileInvoicePaymentStateInTransaction, refreshInvoiceStatus } from "../../invoicesService";
-import { withOperationalEventScope } from '../operationalDependencyEvents';
+import { afterOperationalCommit, withOperationalEventScope } from '../operationalDependencyEvents';
 import { decryptAiSecret, encryptAiSecret } from "../ai/aiSecretsEncryption";
+import {getInvoiceFinancialPaymentEligibility} from '@shared/paymentOrchestration';
+import {resolveHistoricalArState} from '@shared/historicalArAuthority';
+import {lockInvoicePaymentContext} from '../invoicePaymentSession.service';
+import {fingerprint} from '../../operations/readEvidence';
+import {verifiedHostedMerchantCurrency} from './epsMerchantCurrency';
 import { prepareStripeReadiness, resolveStripeReadiness, type StripeReadinessSource } from "../stripeReadiness.service";
 import {
   buildHostedPtkRequest,
@@ -194,8 +199,8 @@ async function getSettingsRow(organizationId: string, store: typeof db | StaffOp
   return (row as OrganizationPaymentSettings | undefined) ?? null;
 }
 
-async function requireEpsSettings(organizationId: string, mode: EpsMode): Promise<OrganizationPaymentSettings> {
-  const row = await getSettingsRow(organizationId);
+async function requireEpsSettings(organizationId: string, mode: EpsMode,tx?:StaffOperationTransaction): Promise<OrganizationPaymentSettings> {
+  const row = await getSettingsRow(organizationId,tx);
   const safe = toSafePaymentSettings(row);
   if (!row || safe.provider !== "eps" || !safe.epsEnabled) {
     throw new PaymentProviderError("EPS is not enabled for this organization.", "EPS_NOT_ENABLED", 409);
@@ -240,23 +245,23 @@ function getActiveEpsAccount(settings: OrganizationPaymentSettings): string {
   return asString((settings as any).epsMode === "live" ? (settings as any).epsLiveAccountNumber : (settings as any).epsTestAccountNumber);
 }
 
-async function getInvoiceContext(organizationId: string, invoiceId: string) {
-  const [inv] = await db
+async function getInvoiceContext(organizationId: string, invoiceId: string,runner:Pick<typeof db,'select'>=db) {
+  const [inv] = await runner
     .select()
     .from(invoices)
     .where(and(eq(invoices.id, invoiceId), eq(invoices.organizationId, organizationId)))
     .limit(1);
   if (!inv) throw new PaymentProviderError("Invoice not found", "INVOICE_NOT_FOUND", 404);
 
-  const rows = await db
+  const rows = await runner
     .select()
     .from(payments)
     .where(and(eq(payments.invoiceId, invoiceId), eq(payments.organizationId, organizationId)))
     .orderBy(desc(payments.createdAt));
 
   const status = asString((inv as any).status).toLowerCase();
-  if (status === "void") throw new PaymentProviderError("Cannot pay a void invoice", "INVOICE_VOID", 400);
-  if (Boolean((inv as any).isHistorical)) {
+  if (!getInvoiceFinancialPaymentEligibility({invoiceStatus:status,remainingCents:1}).payable) throw new PaymentProviderError("Invoice is not collectible", "INVOICE_VOID", 400);
+  if (Boolean((inv as any).isHistorical)||resolveHistoricalArState(inv)) {
     throw new PaymentProviderError("Historical imported invoices cannot accept EPS payments.", "IMPORTED_INVOICE_LOCKED", 409);
   }
 
@@ -372,9 +377,10 @@ async function insertEpsPayment(input: {
   hostedPaymentUrl?: string | null;
   actor?: Actor;
   notes?: string | null;
-}) {
+  checkoutBinding?:string;
+},runner:Pick<typeof db,'insert'>=db) {
   const now = new Date();
-  const [payment] = await db
+  const [payment] = await runner
     .insert(payments)
     .values({
       organizationId: input.organizationId,
@@ -397,6 +403,7 @@ async function insertEpsPayment(input: {
       epsTokenLast4: input.response.tokenLast4,
       epsCardType: input.response.cardType,
       metadata: {
+        ...(input.checkoutBinding?{checkoutBinding:input.checkoutBinding,currencyEvidenceVersion:1}:{}),
         eps: {
           mode: input.mode,
           method: input.epsMethod,
@@ -625,12 +632,19 @@ export async function createHostedSession(input: {
   amountCents: number;
   actor?: Actor;
   idempotencyKey?: string | null;
+  expected?: {customerId:string|null;contactId:string|null;currency:string;remainingCents:number;settingsRevision:string};
+  review?:{customerId:string|null;contactId:string|null;currency:string};resumePaymentId?:string;
 }): Promise<ProviderResult> {
-  const settings = await requireEpsSettings(input.organizationId, "hosted_cnp");
-  const { invoice, remainingCents } = await getInvoiceContext(input.organizationId, input.invoiceId);
-  assertAmountCanApply(input.amountCents, remainingCents);
-
-  const [existingPending] = await db
+  const reserve=async(tx:StaffOperationTransaction,finishing?:string)=>{
+  await lockInvoicePaymentContext(tx,input.organizationId,[input.invoiceId]);
+  await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${'invoice-rollup:'+input.invoiceId}))`);
+  const settings=await requireEpsSettings(input.organizationId,'hosted_cnp',tx);
+  const {invoice}=await getInvoiceContext(input.organizationId,input.invoiceId,tx);
+  const expected=await prepareEpsCheckout(input.organizationId,input.invoiceId,input.amountCents,tx);
+  if(input.review&&(input.review.customerId!==expected.customerId||input.review.contactId!==expected.contactId||input.review.currency!==expected.currency))throw new PaymentProviderError('Billing target changed.','EPS_REVIEW_CHANGED',409);
+  if(input.expected && fingerprint(input.expected)!==fingerprint(expected))throw new PaymentProviderError('Reviewed checkout changed.','EPS_REVIEW_CHANGED',409);
+  const binding=fingerprint([input.organizationId,input.invoiceId,expected,getActiveEpsAccount(settings),settings.epsMode,input.amountCents]);
+  const pending = await tx
     .select()
     .from(payments)
     .where(
@@ -640,16 +654,17 @@ export async function createHostedSession(input: {
         eq(payments.provider, "eps"),
         eq(payments.status, "pending"),
         eq(payments.epsMode, "hosted_cnp"),
-        eq(payments.amountCents, input.amountCents),
       ),
     )
     .orderBy(desc(payments.createdAt))
-    .limit(1);
-
-  if (existingPending?.epsHostedPaymentUrl && existingPending?.epsPtk) {
-    return existingPaymentResult(existingPending as any);
-  }
-
+    .for('update');
+  if(pending.length){const row=pending[0];if(pending.length!==1||(input.resumePaymentId&&row.id!==input.resumePaymentId)||row.metadata?.checkoutBinding!==binding||row.amountCents!==input.amountCents||row.currency!==expected.currency||row.providerTransactionId||(!finishing&&(!row.epsPtk||!row.epsHostedPaymentUrl))||(finishing&&finishing!==row.id))throw new PaymentProviderError('Existing session requires reconciliation before another checkout.','EPS_SESSION_REVIEW',409);return {row,settings,invoice,existing:true};}
+  if(finishing||input.resumePaymentId)throw new PaymentProviderError('Reservation no longer pending.','EPS_SESSION_CHANGED',409);
+  const row=await insertEpsPayment({...input,currency:expected.currency,method:'credit_card',status:'pending',mode:'hosted_cnp',epsMethod:'creditsale',response:normalizeEpsResponse({}),checkoutBinding:binding,notes:'EPS hosted session reserved; check receipt before retrying.'},tx);
+  return {row,settings,invoice,existing:false};
+  };
+  const {row:reservation,settings,invoice,existing}=await db.transaction(tx=>reserve(tx));
+  if(existing)return existingPaymentResult(reservation);
   const [customer] = invoice.customerId ? await db
     .select()
     .from(customers)
@@ -660,7 +675,7 @@ export async function createHostedSession(input: {
     .from(customerContacts)
     .where(and(eq(customerContacts.id, invoice.contactId), eq(customerContacts.organizationId, input.organizationId)))
     .limit(1) : [null];
-  if (!customer && !contact) throw new PaymentProviderError("Invoice billing owner is unavailable.", "INVOICE_BILLING_OWNER_UNAVAILABLE", 409);
+  if ((invoice.customerId&&!customer)||(invoice.contactId&&!contact)||(customer&&contact&&contact.customerId!==customer.id)) throw new PaymentProviderError("Invoice billing owner is unavailable.", "INVOICE_BILLING_OWNER_UNAVAILABLE", 409);
 
   const client = createEpsClient(settings);
   const payload = buildHostedPtkRequest({
@@ -684,21 +699,7 @@ export async function createHostedSession(input: {
   }
 
   const hostedPaymentUrl = client.buildHostedPaymentUrl(response.ptk);
-  const payment = await insertEpsPayment({
-    organizationId: input.organizationId,
-    invoiceId: input.invoiceId,
-    amountCents: input.amountCents,
-    currency: asString(invoice.currency) || "USD",
-    method: "credit_card",
-    status: "pending",
-    mode: "hosted_cnp",
-    epsMethod: "creditsale",
-    response,
-    idempotencyKey: input.idempotencyKey || null,
-    hostedPaymentUrl,
-    actor: input.actor,
-    notes: "EPS hosted payment session pending confirmation",
-  });
+  const payment=await db.transaction(async tx=>{await reserve(tx,reservation.id);const [saved]=await tx.update(payments).set({epsPtk:response.ptk,epsHostedPaymentUrl:hostedPaymentUrl,updatedAt:new Date()}).where(and(eq(payments.id,reservation.id),eq(payments.organizationId,input.organizationId),eq(payments.status,'pending'))).returning();return saved;});
 
   await audit({
     organizationId: input.organizationId,
@@ -713,7 +714,21 @@ export async function createHostedSession(input: {
   return { payment, response, hostedPaymentUrl };
 }
 
-export async function recordHostedResult(input: RecordHostedResultInput): Promise<ProviderResult & { invoice: Record<string, unknown> | null }> {
+export async function prepareEpsCheckout(org:string,invoiceId:string,amountCents:number,tx?:StaffOperationTransaction){
+  const {invoice,remainingCents}=await getInvoiceContext(org,invoiceId,tx);
+  const settings=await requireEpsSettings(org,'hosted_cnp',tx);
+  const merchantCurrency=await verifiedHostedMerchantCurrency(org,getActiveEpsAccount(settings),settings.epsMode,tx);
+  if(!merchantCurrency||merchantCurrency.currency!==invoice.currency?.toUpperCase())throw new PaymentProviderError('EPS hosted checkout requires verified settlement currency for this merchant account and test/live mode.','EPS_MERCHANT_CURRENCY_UNVERIFIED',409);
+  if(!invoice.customerId&&!invoice.contactId)throw new PaymentProviderError('EPS hosted checkout unavailable.','EPS_UNAVAILABLE',409);
+  const r=tx??db;
+  if(invoice.customerId && !(await r.select({id:customers.id}).from(customers).where(and(eq(customers.id,invoice.customerId),eq(customers.organizationId,org))).limit(1)).length)throw new PaymentProviderError('Billing customer unavailable.','EPS_PAYER_CHANGED',409);
+  if(invoice.contactId && !(await r.select({id:customerContacts.id}).from(customerContacts).where(and(eq(customerContacts.id,invoice.contactId),eq(customerContacts.organizationId,org),...(invoice.customerId?[eq(customerContacts.customerId,invoice.customerId)]:[]))).limit(1)).length)throw new PaymentProviderError('Billing contact unavailable.','EPS_PAYER_CHANGED',409);
+  assertAmountCanApply(amountCents,remainingCents);
+  if(amountCents!==remainingCents)throw new PaymentProviderError('Review the current full balance.','EPS_BALANCE_CHANGED',409);
+  return {customerId:(invoice.customerId??null) as string|null,contactId:(invoice.contactId??null) as string|null,currency:merchantCurrency.currency,remainingCents,settingsRevision:`${settings.updatedAt.toISOString()}:${merchantCurrency.revision}`};
+}
+
+export async function recordHostedResult(input: RecordHostedResultInput,outer?:StaffOperationTransaction): Promise<ProviderResult & { invoice: Record<string, unknown> | null }> {
   const paymentId = asString(input.paymentId);
   const epsTransactionId = asString(input.epsTransactionId);
   const authCode = asString(input.authCode);
@@ -735,7 +750,7 @@ export async function recordHostedResult(input: RecordHostedResultInput): Promis
     throw new PaymentProviderError("EPS card last four digits are required for an approved hosted payment.", "EPS_LAST4_REQUIRED", 400);
   }
 
-  const resultRecord = await withOperationalEventScope(() => db.transaction(async (tx) => {
+  const apply = async (tx:StaffOperationTransaction) => {
     const [pendingPayment] = await tx
       .select()
       .from(payments)
@@ -752,7 +767,12 @@ export async function recordHostedResult(input: RecordHostedResultInput): Promis
     ) {
       throw new PaymentProviderError("Only pending EPS hosted payments can be confirmed manually.", "EPS_HOSTED_PAYMENT_NOT_PENDING", 409);
     }
+    await lockInvoicePaymentContext(tx,input.organizationId,[pendingPayment.invoiceId]);
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`invoice-rollup:${pendingPayment.invoiceId}`}))`);
+    if(epsTransactionId)await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`eps-receipt:${input.organizationId}:${epsTransactionId}`}))`);
+    const [locked]=await tx.select().from(payments).where(and(eq(payments.id,paymentId),eq(payments.organizationId,input.organizationId))).limit(1).for('update');
+    if(locked?.metadata?.reconciliationRequired)throw new PaymentProviderError('Receipt held for accounting review.','EPS_RECEIPT_HELD',409);
+    if(!locked||locked.status!=='pending')throw new PaymentProviderError('Attempt no longer pending.','EPS_HOSTED_PAYMENT_NOT_PENDING',409);
 
     const [duplicateTransaction] = epsTransactionId
       ? await tx
@@ -773,6 +793,20 @@ export async function recordHostedResult(input: RecordHostedResultInput): Promis
     }
 
     const pendingAmountCents = Math.max(0, Math.round(Number((pendingPayment as any).amountCents || 0)));
+    if(result==='approved'&&(approvedAmountCents<=0||(approvedAmountCents!==pendingAmountCents&&!input.amountOverride)))throw new PaymentProviderError('Review the approved amount and explicit override.','EPS_AMOUNT_MISMATCH',409);
+    if(result==='approved'){
+      let applicable=false;
+      try{const facts=await prepareEpsCheckout(input.organizationId,pendingPayment.invoiceId,pendingAmountCents,tx);
+        const settings=await requireEpsSettings(input.organizationId,'hosted_cnp',tx);
+        applicable=pendingPayment.metadata?.checkoutBinding===fingerprint([input.organizationId,pendingPayment.invoiceId,facts,getActiveEpsAccount(settings),settings.epsMode,pendingAmountCents])&&approvedAmountCents<=facts.remainingCents;
+      }catch(e){if(!(e instanceof PaymentProviderError))throw e;}
+      if(!applicable){
+        // Preserve received money without counting it as paid on a changed invoice. The pending row blocks another checkout.
+        const [held]=await tx.update(payments).set({providerTransactionId:epsTransactionId,epsApprovedAmountCents:approvedAmountCents,epsAuthCode:authCode,epsTokenLast4:tokenLast4,epsPtk:null,epsHostedPaymentUrl:null,syncStatus:'skipped',metadata:{...pendingPayment.metadata,reconciliationRequired:true,receivedAt:new Date().toISOString(),attestedBy:input.actor?.userId??null},updatedAt:new Date()}).where(and(eq(payments.id,paymentId),eq(payments.organizationId,input.organizationId),eq(payments.status,'pending'),sql`${payments.providerTransactionId} is null`)).returning();
+        if(!held)throw new PaymentProviderError('Receipt already recorded.','EPS_RECEIPT_HELD',409);
+        return {payment:held,pendingAmountCents,invoice:null,held:true};
+      }
+    }
     validateHostedResultAmount({
       pendingAmountCents,
       approvedAmountCents,
@@ -850,11 +884,14 @@ export async function recordHostedResult(input: RecordHostedResultInput): Promis
       invoiceId: String(updated.invoiceId),
     });
     return { payment: updated as any, pendingAmountCents, invoice: reconciled?.updated ?? null };
-  }), { origin: 'integration' });
+  };
+  const resultRecord=outer?await apply(outer):await withOperationalEventScope(()=>db.transaction(apply),{origin:'integration'});
 
   const updatedPayment = resultRecord.payment;
+  if('held' in resultRecord && resultRecord.held)return {payment:updatedPayment,response:normalizeEpsResponse({responsemessage:'Received payment held for reconciliation; not allocated.'}),invoice:null};
   // This repeat is now only the existing post-commit workflow-pillar hook; the
   // payment record and persisted invoice rollup were committed together above.
+  const finish=async()=>{
   const updatedInvoice = await refreshInvoiceStatus(String((updatedPayment as any).invoiceId), {
     reconcileOrderAutoClose: result === "approved",
     actorUserId: input.actor?.userId ?? null,
@@ -897,6 +934,10 @@ export async function recordHostedResult(input: RecordHostedResultInput): Promis
     });
   }
 
+  return updatedInvoice;
+  };
+  const updatedInvoice=outer?resultRecord.invoice:await finish();
+  if(outer)afterOperationalCommit(async()=>{await finish();});
   const response = normalizeEpsResponse({
     TransactionResult: result === "approved",
     ResponseMsg: asString(input.responseMessage) || result,

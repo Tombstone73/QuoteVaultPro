@@ -1852,6 +1852,7 @@ export default function SettingsIntegrations() {
             <div className="space-y-2"><Label htmlFor="eps-live-account">Live account number</Label><Input id="eps-live-account" value={epsLiveAccountNumber} onChange={(event) => setEpsLiveAccountNumber(event.target.value)} /></div>
             <div className="space-y-2"><Label htmlFor="eps-live-api-key">Live API key</Label><Input id="eps-live-api-key" type="password" value={epsLiveApiKey} onChange={(event) => setEpsLiveApiKey(event.target.value)} placeholder={paymentSettings?.epsLiveApiKeyConfigured ? "Configured. Enter a new key to replace." : "Required for live mode"} /></div>
             <div className="space-y-2 md:col-span-2"><Label htmlFor="eps-live-base">Live hosted base URL</Label><Input id="eps-live-base" value={epsLiveBaseUrl} onChange={(event) => setEpsLiveBaseUrl(event.target.value)} /></div>
+            <EpsCurrencyEvidence />
           </div>
 
           <Separator />
@@ -2279,3 +2280,4 @@ export default function SettingsIntegrations() {
     </div>
   );
 }
+import {EpsCurrencyEvidence} from '@/components/payments/EpsCurrencyEvidence';

@@ -6,6 +6,7 @@ const createHostedSession = jest.fn<(...args: any[]) => Promise<any>>();
 const getPaymentSettings = jest.fn<(...args: any[]) => Promise<any>>();
 const recordHostedResult = jest.fn<(...args: any[]) => Promise<any>>();
 const updatePaymentSettings = jest.fn<(...args: any[]) => Promise<any>>();
+jest.unstable_mockModule('../db',()=>({pool:{},hasQuoteAttachmentPagesTable:()=>true,hasPageCountStatusColumn:()=>true,probeDatabaseSchema:jest.fn(),db:{transaction:async(run:(tx:object)=>unknown)=>run({})}}));
 
 class MockPaymentProviderError extends Error {
   statusCode: number;
@@ -22,6 +23,8 @@ jest.unstable_mockModule("../services/payments/paymentProvider.service", () => (
   createHostedSession,
   getPaymentSettings,
   getLocalPaymentConfiguration: jest.fn(),
+  prepareEpsCheckout: jest.fn(),
+  preparePaymentSettings: async (org:string)=>({target:null,local:{},needsProbe:false,finish:()=>getPaymentSettings(org)}),
   recordHostedResult,
   updatePaymentSettings,
   PaymentProviderError: MockPaymentProviderError,
@@ -43,6 +46,7 @@ function buildApp(user: Record<string, any> = { id: "user_1", email: "admin@exam
   };
   const tenantContext = (req: any, _res: any, next: any) => {
     req.organizationId = "org_1";
+    req.orgRole = 'admin';
     next();
   };
   const isAdminOrOwner = (_req: any, _res: any, next: any) => next();
@@ -110,7 +114,7 @@ describe("EPS payment provider routes Phase 1", () => {
 
     const response = await request(buildApp())
       .post("/api/payments/eps/hosted-session")
-      .send({ invoiceId: "invoice_1", amountCents: 2500, idempotencyKey: "hosted-1" });
+      .send({ invoiceId: "invoice_1", amountCents: 2500, idempotencyKey: "hosted-1",review:{customerId:'cust_1',contactId:null,currency:'USD'} });
 
     expect(response.status).toBe(200);
     expect(response.body).toMatchObject({

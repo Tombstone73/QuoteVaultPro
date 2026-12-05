@@ -1,6 +1,7 @@
 import express from 'express';
 import request from 'supertest';
 import { randomUUID } from 'node:crypto';
+import {spawnSync} from 'node:child_process';
 import { afterAll, beforeAll, expect, jest, test } from '@jest/globals';
 import { eq, sql } from 'drizzle-orm';
 import { db } from '../db';
@@ -40,7 +41,7 @@ const retrieve = jest.fn<any>(async (id: string) => { if (!intents.has(id)) thro
 const cancel = jest.fn<any>(async (id: string) => { const intent = intents.get(id); if (intent.status === 'succeeded') throw new Error('Already succeeded'); intent.status = 'canceled'; return intent; });
 // Portal imports image services; native image processing is outside this payment test.
 jest.unstable_mockModule('sharp', () => ({ default: () => { throw new Error('Unexpected image processing in payment test'); } }));
-jest.unstable_mockModule('../lib/stripe', () => ({ getStripeClient: () => ({ paymentIntents: { create, retrieve, cancel }, checkout: { sessions: { list: listSessions, expire: expireSession } } }) }));
+jest.unstable_mockModule('../lib/stripe', () => ({ assertStripeServerConfig:()=>{throw new Error('Unexpected processor probe');},getStripeClient: () => ({ paymentIntents: { create, retrieve, cancel }, checkout: { sessions: { list: listSessions, expire: expireSession } } }) }));
 let initiateGroupedStripePayment: typeof import('../services/groupedStripePaymentInitiation.service').initiateGroupedStripePayment;
 beforeAll(async () => { ({ initiateGroupedStripePayment } = await import('../services/groupedStripePaymentInitiation.service')); });
 let reserveStripePaymentAttempt: typeof import('../services/stripePaymentAttempt.service').reserveStripePaymentAttempt;
@@ -94,6 +95,114 @@ async function fixture() {
 function single(input: Awaited<ReturnType<typeof fixture>>) {
   return { organizationId, invoiceId: input.invoiceIds[0], channel: 'staff' as const, amountCents: 10000, currency: 'USD', stripeAccountId: 'acct_test', createdByUserId: userId, expectedCustomerId: customerId, metadata: { invoiceNumber: 'fixture', importedQuickBooksInvoice: false, qbInvoiceId: null } };
 }
+
+test('reviewed grouped checkout gates processor work on persisted GO and reconciles one exact batch',async()=>{
+  const {userOrganizations,organizationAiSettings}=await import('@shared/schema');
+  const {registerAssistantExecutionRoutes}=await import('../routes/assistantExecution.routes');
+  const {createCleanCapabilityGateway}=await import('../services/assistant/cleanCapabilityGateway');
+  const {staffOperationsFor}=await import('../operations');
+  const {dispatchNativeGoFixture}=await import('./helpers/nativeGoFixture');
+  await db.insert(userOrganizations).values({organizationId,userId,role:'admin'});
+  await db.insert(organizationAiSettings).values({orgId:organizationId,isEnabled:true,assistantEnabled:true,mode:'printershero_managed'});
+  const app=express();app.use(express.json());const actor={organizationId,userId,organizationRole:'admin',permissions:['assistant.internal_staff']};
+  const auth:express.RequestHandler=(req,_res,next)=>{Object.assign(req,{organizationId,orgRole:'admin',user:{id:userId,role:'admin'}});next();};
+  registerRoutes(app,{isAuthenticated:auth,tenantContext:auth});registerAssistantExecutionRoutes(app,{isAuthenticated:auth,tenantContext:auth});
+  const ops=staffOperationsFor(app),gateway=createCleanCapabilityGateway({vision:false,staffOperations:ops});
+  const b=await fixture(),root='/api/invoices/customer-payment/stripe/';
+  const {body:{data:p}}=await request(app).post(root+'prepare').send({invoiceIds:b.invoiceIds}).expect(200);
+  const args={requestId:randomUUID(),customerId,amountCents:20000,currency:'USD',allocations:p.allocations};
+  const calls=create.mock.calls.length;
+  await request(app).post(root+'start-reviewed').send({...args,amountCents:1}).expect(409);
+  await request(app).post(root+'start-reviewed').send(args).expect(200);
+  const plan=await dispatchNativeGoFixture(app,gateway,actor,'payments.startGroupedCard',args);
+  expect(create.mock.calls).toHaveLength(calls);await plan.go().expect(200);await plan.go().expect(200);expect(create.mock.calls).toHaveLength(calls+1);
+  const {body:{data:[saved]}}=await request(app).post(root+'request-status').send({requestId:args.requestId}).expect(200);
+  expect(saved.state).toBe('succeeded');const paymentBatchId=saved.paymentBatchId;
+  const status=await request(app).post(root+'batch-status').send({paymentBatchId}).expect(200);
+  expect(status.body.data).toMatchObject({paymentBatchId,customerId,amountCents:20000,finalized:false});expect(JSON.stringify(status.body)).not.toMatch(/secret|acct_test|pi_test_/);
+  const intent=Array.from(intents.values()).find(x=>x.metadata.customerPaymentBatchId===paymentBatchId);intent.status='succeeded';intent.amount_received=20000;
+  const reconcile=await dispatchNativeGoFixture(app,gateway,actor,'payments.reconcileGroupedCard',{...args,requestId:randomUUID(),paymentBatchId});
+  await reconcile.go().expect(200);await reconcile.go().expect(200);
+  expect((await request(app).post(root+'batch-status').send({paymentBatchId})).body.data.finalized).toBe(true);
+  const c=await fixture();const reserved=await initiateGroupedStripePayment(c);
+  const release=await dispatchNativeGoFixture(app,gateway,actor,'payments.releaseUnpaidGroupedCard',{...args,requestId:randomUUID(),allocations:c.allocations,paymentBatchId:reserved.paymentBatchId});
+  const count=cancel.mock.calls.length;await release.go().expect(200);await release.go().expect(200);expect(cancel.mock.calls.length).toBe(count+1);
+  expect((await request(app).post(root+'batch-status').send({paymentBatchId:reserved.paymentBatchId})).body.data.status).toBe('canceled');
+
+  const {registerInvoiceCardOperations}=await import('../operations/singleCardCheckout');registerInvoiceCardOperations(ops);
+  const [invoiceId,epsInvoiceId]=c.invoiceIds;
+  const one={requestId:randomUUID(),invoiceId,customerId,currency:'USD',amountCents:10000};
+  await expect(ops.read('payments.invoiceCardStatus',{...actor,organizationRole:'member'},{invoiceId})).rejects.toMatchObject({status:404});
+  const singlePlan=await dispatchNativeGoFixture(app,gateway,actor,'payments.startInvoiceCard',one);
+  await singlePlan.go().expect(200);const oneStatus=await ops.read('payments.invoiceCardStatus',actor,{invoiceId}) as any;
+  expect(oneStatus.requests[0].state).toBe('succeeded');const attemptId=oneStatus.attempts[0].attemptId;
+  const pi=Array.from(intents.values()).find(x=>x.metadata.stripePaymentAttemptId===attemptId);pi.status='succeeded';pi.amount_received=10000;
+  const settle=await dispatchNativeGoFixture(app,gateway,actor,'payments.reconcileInvoiceCard',{...one,requestId:randomUUID(),attemptId});await settle.go().expect(200);
+  expect((await ops.read('payments.invoiceCardStatus',actor,{invoiceId}) as any).amountCents).toBe(0);
+  await settle.go().expect(200);
+  await db.update(userOrganizations).set({role:'member'}).where(eq(userOrganizations.userId,userId));
+  expect((await settle.go()).status).not.toBe(200);
+  await db.update(userOrganizations).set({role:'admin'}).where(eq(userOrganizations.userId,userId));
+
+  const {registerPaymentProviderRoutes}=await import('../routes/paymentProvider.routes');registerPaymentProviderRoutes(app,{isAuthenticated:auth,tenantContext:auth,isAdminOrOwner:auth});
+  const {EpsGatewayClient,normalizeEpsResponse}=await import('../services/payments/epsGatewayClient');
+  const fake=jest.spyOn(EpsGatewayClient.prototype,'getHostedPtk').mockResolvedValue({...normalizeEpsResponse({}),ptk:'fake-browser-only',pending:true});
+  const {encryptAiSecret}=await import('../services/ai/aiSecretsEncryption');process.env.AI_SETTINGS_ENCRYPTION_KEY='synthetic-eps-test-only';
+  const {organizationPaymentSettings}=await import('@shared/schema');await db.insert(organizationPaymentSettings).values({organizationId,provider:'eps',epsEnabled:true,epsMode:'test',epsTestAccountNumber:'synthetic',epsTestEncryptedApiKey:encryptAiSecret('fake-eps-key').encrypted,epsSupportedModes:['hosted_cnp']});
+  const eps={requestId:randomUUID(),invoiceId:epsInvoiceId,customerId,contactId:null,currency:'USD',remainingCents:10000,amountCents:10000};
+  const settingsPath='/api/payment-settings/eps-merchant-currency';const initial=await request(app).get(settingsPath).expect(200);
+  expect(initial.body.test.currency).toBeNull();const mapping={mode:'test',source:'processor_statement',currency:'USD',snapshot:initial.body.test.snapshot,confirmed:true};
+  await expect(ops.preview('payments.applyMerchantCurrencyEvidence',actor,mapping)).rejects.toThrow();
+  const stagedMapping=await request(app).post(settingsPath+'/stage').send(mapping).expect(200);const reviewedMapping=await ops.preview('payments.applyMerchantCurrencyEvidence',actor,stagedMapping.body);expect(reviewedMapping.preview.details).toMatchObject({currency:'USD',mode:'test'});
+  const verified=await request(app).post(settingsPath).send(stagedMapping.body).expect(200);expect(verified.body.test).toMatchObject({currency:'USD',revision:1});
+  const again=await request(app).post(settingsPath+'/stage').send({...mapping,snapshot:verified.body.test.snapshot}).expect(200);
+  const goMapping=await dispatchNativeGoFixture(app,gateway,actor,'payments.applyMerchantCurrencyEvidence',again.body);await goMapping.go().expect(200);expect((await request(app).get(settingsPath)).body.test.revision).toBe(2);
+  await request(app).post(settingsPath).send(stagedMapping.body).expect(404);await request(app).post(settingsPath+'/stage').send(mapping).expect(409);
+  await db.update(userOrganizations).set({role:'member'}).where(eq(userOrganizations.userId,userId));expect((await request(app).get(settingsPath)).status).not.toBe(200);expect((await request(app).post(settingsPath).send(stagedMapping.body)).status).not.toBe(200);
+  await db.update(userOrganizations).set({role:'admin'}).where(eq(userOrganizations.userId,userId));
+  const ep=await dispatchNativeGoFixture(app,gateway,actor,'payments.startHostedEps',eps);expect(fake).not.toHaveBeenCalled();await ep.go().expect(200);await ep.go().expect(200);expect(fake).toHaveBeenCalledTimes(1);
+  const state=await ops.read('payments.hostedEpsStatus',actor,{requestId:eps.requestId}) as any;
+  expect(state[0].state).toBe('succeeded');const paymentId=state[0].paymentId;
+  const staged=await request(app).post('/api/payments/eps/stage-attestation').send({paymentId,result:'approved',approvedAmountCents:9900,amountOverride:true,epsTransactionId:'fake-attest-id',authCode:'fake-auth-code',tokenLast4:'0192'}).expect(200);
+  const att={attestationId:staged.body.data.attestationId};const attPlan=await dispatchNativeGoFixture(app,gateway,actor,'payments.applyHostedAttestation',att);
+  expect(JSON.stringify([staged.body,attPlan.plan,state])).not.toMatch(/fake-browser-only|fake-attest-id|fake-auth-code|0192/);
+  await attPlan.go().expect(200);await attPlan.go().expect(200);const [paid]=await db.select().from(payments).where(eq(payments.id,paymentId));expect(paid).toMatchObject({amountCents:9900,status:'captured'});
+  fake.mockRestore();
+});
+
+test('EPS concurrent native and reviewed-service starts reserve once; changed merchant and void do not expose PTK or misallocate a receipt',async()=>{
+  const {createHostedSession,prepareEpsCheckout,recordHostedResult}=await import('../services/payments/paymentProvider.service');
+  const {EpsGatewayClient,normalizeEpsResponse}=await import('../services/payments/epsGatewayClient');
+  const {encryptAiSecret}=await import('../services/ai/aiSecretsEncryption');const {organizationPaymentSettings}=await import('@shared/schema');
+  process.env.AI_SETTINGS_ENCRYPTION_KEY='synthetic-eps-test-only';const config={provider:'eps' as const,epsEnabled:true,epsMode:'test' as const,epsTestAccountNumber:'mock-account',epsTestEncryptedApiKey:encryptAiSecret('fake').encrypted,epsSupportedModes:['hosted_cnp']};await db.insert(organizationPaymentSettings).values({organizationId,...config}).onConflictDoUpdate({target:organizationPaymentSettings.organizationId,set:config});
+  const {invoiceIds:[invoiceId]}=await fixture(),input={organizationId,invoiceId,amountCents:10000,idempotencyKey:randomUUID()};
+  const target=new URL(process.env.TEST_DATABASE_URL!);expect(target.hostname).toBe('127.0.0.1');const preflight=()=>spawnSync(process.execPath,['scripts/eps-cutover-preflight.mjs'],{encoding:'utf8',env:{...process.env,EPS_PREFLIGHT_DATABASE_URL:target.href}}).status;
+  expect(preflight()).toBe(2);
+  const {merchantCurrencySettings,verifiedHostedMerchantCurrency}=await import('../services/payments/epsMerchantCurrency');const actor={organizationId,userId,organizationRole:'admin',permissions:['assistant.internal_staff']};
+  await expect(createHostedSession(input)).rejects.toMatchObject({code:'EPS_MERCHANT_CURRENCY_UNVERIFIED'});
+  const before=await merchantCurrencySettings(actor);const eur=await merchantCurrencySettings(actor,{mode:'test',source:'processor_confirmation',currency:'EUR',confirmed:true,snapshot:before.test!.snapshot});
+  await expect(createHostedSession(input)).rejects.toMatchObject({code:'EPS_MERCHANT_CURRENCY_UNVERIFIED'});
+  expect(await verifiedHostedMerchantCurrency(randomUUID(),'mock-account','test')).toBeNull();expect(await verifiedHostedMerchantCurrency(organizationId,'mock-account','live')).toBeNull();
+  await merchantCurrencySettings(actor,{mode:'test',source:'merchant_portal',currency:'USD',confirmed:true,snapshot:eur.test!.snapshot});
+  expect(preflight()).toBe(0);
+  const expected=await prepareEpsCheckout(organizationId,invoiceId,10000);
+  let enter!:()=>void,release!:()=>void;const entered=new Promise<void>(r=>enter=r),gate=new Promise<void>(r=>release=r);
+  const fake=jest.spyOn(EpsGatewayClient.prototype,'getHostedPtk').mockImplementation(async()=>{enter();await gate;return {...normalizeEpsResponse({}),ptk:'synthetic-ptk',pending:true};});
+  try{const first=createHostedSession({...input,expected});await entered;
+    await expect(createHostedSession({...input,idempotencyKey:randomUUID()})).rejects.toMatchObject({code:'EPS_SESSION_REVIEW'});release();const started=await first;
+    expect((await createHostedSession(input)).reused).toBe(true);expect(fake).toHaveBeenCalledTimes(1);
+    await db.update(organizationPaymentSettings).set({epsTestAccountNumber:'different-merchant'}).where(eq(organizationPaymentSettings.organizationId,organizationId));
+    await expect(createHostedSession(input)).rejects.toMatchObject({code:'EPS_MERCHANT_CURRENCY_UNVERIFIED'});
+    const {rows:[coverage]}=await db.execute(sql`select * from eps_currency_rollout_coverage`);expect(Number(coverage.active_missing)).toBeGreaterThanOrEqual(1);
+    await db.update(invoices).set({status:'void'}).where(eq(invoices.id,invoiceId));
+    const evidence={organizationId,paymentId:String(started.payment!.id),result:'approved' as const,approvedAmountCents:10000,authCode:'fake-auth',epsTransactionId:'synthetic-receipt',tokenLast4:'0123'};
+    await expect(db.transaction(async tx=>{await recordHostedResult(evidence,tx);throw new Error('forced rollback');})).rejects.toThrow('forced rollback');
+    expect((await db.select().from(payments).where(eq(payments.id,evidence.paymentId)))[0].providerTransactionId).toBeNull();
+    expect((await recordHostedResult(evidence)).payment).toMatchObject({status:'pending',epsHostedPaymentUrl:null,epsApprovedAmountCents:10000,metadata:{reconciliationRequired:true}});
+    await expect(recordHostedResult(evidence)).rejects.toMatchObject({code:'EPS_RECEIPT_HELD'});
+    expect((await db.select().from(invoices).where(eq(invoices.id,invoiceId)))[0].status).toBe('void');
+  }finally{release();fake.mockRestore();}
+});
 test('concurrent same grouped operation creates one intent and replays the durable batch', async () => {
   const input = await fixture(), before = keys.size;
   const results = await Promise.allSettled([initiateGroupedStripePayment(input), initiateGroupedStripePayment(input)]);
@@ -103,6 +212,23 @@ test('concurrent same grouped operation creates one intent and replays the durab
   expect(replay.paymentBatchId).toBe(first.paymentBatchId); expect(keys.size - before).toBe(1);
   expect((await initiateGroupedStripePayment({ ...input, requestKey: randomUUID() })).paymentBatchId).toBe(first.paymentBatchId);
 });
+
+test.each(['void','transferred','reduced','other tender','currency','legacy without payer'])('confirmed single Stripe receipt is held without posting after %s and replay does not allocate',async(reason)=>{
+  const f=await fixture(),invoiceId=f.invoiceIds[0],pi='pi_fixture_'+randomUUID();
+  if(reason==='legacy without payer')await db.insert(payments).values({organizationId,invoiceId,amount:'100.00',amountCents:10000,currency:'USD',method:'credit_card',provider:'stripe',status:'pending',stripePaymentIntentId:pi,metadata:{stripeAccountId:'acct_test'}});
+  else {const {attempt}=await reserveStripePaymentAttempt({...single(f),expectedCustomerId:customerId,metadata:{customerId}});await recordStripePaymentAttemptIntent({organizationId,attemptId:attempt.id,stripePaymentIntentId:pi});}
+  if(reason==='void')await db.update(invoices).set({status:'void'}).where(eq(invoices.id,invoiceId));
+  if(reason==='transferred'){const [other]=await db.insert(customers).values({organizationId,companyName:'Other fixture payer'}).returning();await db.update(invoices).set({customerId:other.id}).where(eq(invoices.id,invoiceId));}
+  if(reason==='currency')await db.update(invoices).set({currency:'EUR'}).where(eq(invoices.id,invoiceId));
+  if(reason==='reduced')await db.update(invoices).set({totalCents:5000}).where(eq(invoices.id,invoiceId));
+  if(reason==='other tender')await db.insert(payments).values({organizationId,invoiceId,amount:'10.00',amountCents:1000,currency:'USD',method:'cash',provider:'manual',status:'succeeded'});
+  const {captureAndApply}=await import('../services/stripePaymentReconciliationService');
+  const event={organizationId,invoiceId,eventId:randomUUID(),paymentIntentId:pi,type:'payment_intent.succeeded',stripeAccountId:'acct_test',amountCents:10000,currency:'USD'};
+  for(const result of await Promise.all([captureAndApply(event),captureAndApply({...event,eventId:randomUUID()})]))expect(result.reconciliationRequired).toBe(true);
+  expect((await captureAndApply(event))).toMatchObject({processed:true,alreadyProcessed:true,reconciliationRequired:true});
+  const rows=await db.select().from(payments).where(eq(payments.stripePaymentIntentId,pi));expect(rows).toHaveLength(1);expect(rows[0]).toMatchObject({status:'pending',syncStatus:'skipped',paidAt:null,succeededAt:null,metadata:{reconciliationRequired:true,receivedAmountCents:10000}});
+  const {invoiceCardSource}=await import('../operations/singleCardCheckout');expect((await invoiceCardSource({organizationId},invoiceId)).details.amountCents).toBe(reason==='other tender'?9000:reason==='reduced'?5000:10000);
+});
 test('single first blocks grouped; grouped first blocks single; compatible single replay is stable', async () => {
   const a = await fixture();
   const first = await reserveStripePaymentAttempt(single(a));
@@ -111,6 +237,14 @@ test('single first blocks grouped; grouped first blocks single; compatible singl
   await expect(initiateGroupedStripePayment(a)).rejects.toThrow('Another Stripe payment is unresolved');
   const b = await fixture(); await initiateGroupedStripePayment(b);
   await expect(reserveStripePaymentAttempt(single(b))).rejects.toThrow('Another Stripe payment is unresolved');
+});
+
+test('two distinct successful tenders concurrently received on one legacy invoice allocate only once',async()=>{
+  const {invoiceIds:[invoiceId]}=await fixture();const {captureAndApply}=await import('../services/stripePaymentReconciliationService');
+  const ids=[randomUUID(),randomUUID()];for(const pi of ids)await db.insert(payments).values({organizationId,invoiceId,amount:'100.00',amountCents:10000,currency:'USD',method:'credit_card',provider:'stripe',status:'pending',stripePaymentIntentId:pi,metadata:{customerId,stripeAccountId:'acct_test'}});
+  const events=ids.map(paymentIntentId=>({organizationId,invoiceId,paymentIntentId,eventId:randomUUID(),type:'payment_intent.succeeded',amountCents:10000,currency:'USD',stripeAccountId:'acct_test'}));
+  const results=await Promise.all(events.map(e=>captureAndApply(e)));expect(results.filter(r=>r.reconciliationRequired)).toHaveLength(1);
+  const rows=await db.select().from(payments).where(eq(payments.invoiceId,invoiceId));expect(rows.map(p=>p.status).sort()).toEqual(['pending','succeeded']);expect(rows.filter(p=>p.metadata?.reconciliationRequired)).toHaveLength(1);
 });
 test('simultaneous single versus grouped has exactly one durable winner', async () => {
   const a = await fixture();
@@ -189,11 +323,11 @@ test('actual portal adapter and authorized staff HTTP entry use one canonical ba
   const initiated = await portal.createPortalGroupedStripePaymentIntent(portalRequest(a));
   expect(initiated).toHaveProperty('paymentBatchId');
   const denied = await request(staffApp()).post('/api/invoices/customer-payment/stripe/create-intent').send({
-    invoiceIds: a.invoiceIds, idempotencyKey: randomUUID(), expectedRemainingCents: a.providerEvidence.expectedRemainingCents });
+    expectedCustomerId:customerId,expectedCurrency:'USD',invoiceIds: a.invoiceIds, idempotencyKey: randomUUID(), expectedRemainingCents: a.providerEvidence.expectedRemainingCents });
   expect(denied.status).toBe(409); expect(keys.size - before).toBe(1);
   const b = await fixture();
   const response = await request(staffApp()).post('/api/invoices/customer-payment/stripe/create-intent').send({
-    organizationId: 'forged', actorUserId: 'forged', invoiceIds: b.invoiceIds, idempotencyKey: b.requestKey, expectedRemainingCents: b.providerEvidence.expectedRemainingCents });
+    organizationId: 'forged', actorUserId: 'forged',expectedCustomerId:customerId,expectedCurrency:'USD', invoiceIds: b.invoiceIds, idempotencyKey: b.requestKey, expectedRemainingCents: b.providerEvidence.expectedRemainingCents });
   expect(response.status).toBe(200);
   const intent = Array.from(intents.values()).find(i => i.metadata.customerPaymentBatchId === response.body.data.paymentBatchId);
   expect(intent.metadata.organizationId).toBe(organizationId);
@@ -204,7 +338,7 @@ test('actual portal adapter and authorized staff HTTP entry use one canonical ba
   expect(confirmed.body.data.invoices.every((i: any) => i.amountDueCents === 0)).toBe(true);
 });
 test('staff HTTP enforces authentication, tenant role, configuration and invoice tenant scope', async () => {
-  const a = await fixture(), body = { invoiceIds: a.invoiceIds, idempotencyKey: a.requestKey, expectedRemainingCents: a.providerEvidence.expectedRemainingCents }, before = keys.size;
+  const a = await fixture(), body = { expectedCustomerId:customerId,expectedCurrency:'USD',invoiceIds: a.invoiceIds, idempotencyKey: a.requestKey, expectedRemainingCents: a.providerEvidence.expectedRemainingCents }, before = keys.size;
   for (const action of ['runtime-config', 'create-intent', 'validate', 'confirm', 'status', 'recover']) {
     expect((await request(staffApp('employee')).post('/api/invoices/customer-payment/stripe/' + action).send(body)).status).toBe(403);
     expect((await request(staffApp('admin', organizationId, false)).post('/api/invoices/customer-payment/stripe/' + action).send(body)).status).toBe(401);
