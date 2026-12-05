@@ -1,12 +1,8 @@
-import { and, eq } from "drizzle-orm";
-import { customerContacts, customers, products } from "@shared/schema";
-import { db } from "../../db";
-import { inspectProductPricing } from "../pricing/PricingService";
+import { quoteConfiguration, quoteEditorState } from '../../operations/quoteChoices';
 import { quoteDraftIntakeService } from "./quoteDraftIntakeService";
 import { quoteCreateRequestSchema, createInputSchema } from "./quoteApplicationContract";
 import type { AssistantOperatorSemanticTool } from "./operatorToolExecutor";
 import { quoteEditorOperationService, quoteEditorRequestSchema } from "./quoteEditorOperationService";
-import { storage } from "../../storage";
 
 export function createQuoteApplicationTools(): AssistantOperatorSemanticTool[] {
   return [{
@@ -14,14 +10,12 @@ export function createQuoteApplicationTools(): AssistantOperatorSemanticTool[] {
     description: "Read current tenant Customer contacts and active Product Quote options before preparing a Quote. Supply a customerId and/or productId resolved from search. Returns supported PBV2 selection keys, choices, defaults, measurement mode, and contact IDs; it changes nothing.",
     inputSchema: { type: "object", additionalProperties: false, properties: { customerId: { type: "string" }, productId: { type: "string" } } },
     execute: async ({ arguments: args, context }) => {
-      if (Object.keys(args).some((key) => key !== "customerId" && key !== "productId") || !args.customerId && !args.productId) return { status: "rejected", warning: "Supply a resolved customerId or productId." };
-      const organizationId = context.scope.organizationId;
-      const [customer] = typeof args.customerId === "string" ? await db.select({ id: customers.id, companyName: customers.companyName }).from(customers).where(and(eq(customers.organizationId, organizationId), eq(customers.id, args.customerId))).limit(1) : [];
-      const [product] = typeof args.productId === "string" ? await db.select({ id: products.id, name: products.name, measurementMode: products.measurementMode, isActive: products.isActive }).from(products).where(and(eq(products.organizationId, organizationId), eq(products.id, args.productId))).limit(1) : [];
-      if (args.customerId && !customer || args.productId && (!product || !product.isActive)) return { status: "rejected", warning: "The requested Customer or active Product is not available in this organization." };
-      const contacts = customer ? await db.select({ id: customerContacts.id, firstName: customerContacts.firstName, lastName: customerContacts.lastName }).from(customerContacts).where(and(eq(customerContacts.organizationId, organizationId), eq(customerContacts.customerId, customer.id))) : [];
-      const pricing = product ? await inspectProductPricing({ organizationId, productId: product.id }) : null;
-      return { status: "succeeded", result: { status: "succeeded", data: { customer: customer ?? null, contacts, product: product ? { id: product.id, name: product.name, measurementMode: product.measurementMode, pricing } : null }, provenance: { sourceLinks: [], freshness: { capturedAt: new Date().toISOString() } } } };
+      const parsed = quoteConfiguration.input.safeParse(args);
+      if (!parsed.success) return { status: 'rejected', warning: 'Supply a resolved customerId or productId.' };
+      try {
+        const data = await quoteConfiguration.read({ ...context.scope, organizationRole: context.actor.organizationRole ?? null, permissions: context.permissions }, parsed.data);
+        return { status: 'succeeded', result: { status: 'succeeded', data, provenance: { sourceLinks: [], freshness: { capturedAt: new Date().toISOString() } } } };
+      } catch { return { status: 'rejected', warning: 'The requested customer or active product configuration is unavailable.' }; }
     },
   }, {
     name: "quotes.prepare_create",
@@ -79,19 +73,10 @@ export function createQuoteEditorApplicationTools(): AssistantOperatorSemanticTo
     inputSchema: { type: "object", additionalProperties: false, required: ["quoteId"], properties: { quoteId: { type: "string" } } },
     execute: async ({ arguments: args, context }) => {
       if (Object.keys(args).length !== 1 || typeof args.quoteId !== "string" || !args.quoteId.trim()) return { status: "rejected", warning: "Supply one resolved Quote ID." };
-      const quote = await storage.getQuoteById(context.scope.organizationId, args.quoteId);
-      if (!quote) return { status: "rejected", warning: "Quote not found in this organization." };
-      const data = { id: quote.id, displayNumber: quote.displayNumber ?? String(quote.quoteNumber), revision: quote.revision, status: quote.status,
-        customerId: quote.customerId, customerName: quote.customerName, contactId: quote.contactId, label: quote.label,
-        requestedDueDate: quote.requestedDueDate, validUntil: quote.validUntil, customerNotes: quote.customerNotes,
-        shippingMethod: quote.shippingMethod, shippingCents: quote.shippingCents, shippingInstructions: quote.shippingInstructions,
-        discountAmount: quote.discountAmount, taxRate: quote.taxRate, subtotal: quote.subtotal, taxAmount: quote.taxAmount, totalPrice: quote.totalPrice,
-        lines: quote.lineItems.map((line) => ({ id: line.id, productId: line.productId, productName: line.productName, variantId: line.variantId,
-          width: line.width, height: line.height, quantity: line.quantity, optionSelectionsJson: line.optionSelectionsJson, description: line.description,
-          productionNotes: line.productionNotes, linePrice: line.linePrice, overridePriceCents: line.overridePriceCents, overrideReason: line.overrideReason,
-          status: line.status, displayOrder: line.displayOrder, requiresDesign: line.requiresDesign, requiresPrepress: line.requiresPrepress,
-          requiresProofApproval: line.requiresProofApproval, isTaxableSnapshot: line.isTaxableSnapshot })), sourceLink: `/quotes/${quote.id}` };
-      return { status: "succeeded", result: { status: "succeeded", data, provenance: { sourceLinks: [{ label: `Open Quote ${data.displayNumber}`, href: data.sourceLink }], freshness: { capturedAt: new Date().toISOString() } } } };
+      try {
+        const data = await quoteEditorState.read({ ...context.scope, organizationRole: context.actor.organizationRole ?? null, permissions: context.permissions }, { quoteId: args.quoteId }) as { displayNumber: string; sourceLink: string };
+        return { status: 'succeeded', result: { status: 'succeeded', data, provenance: { sourceLinks: [{ label: `Open Quote ${data.displayNumber}`, href: data.sourceLink }], freshness: { capturedAt: new Date().toISOString() } } } };
+      } catch { return { status: 'rejected', warning: 'Quote not found in this organization.' }; }
     },
   }, {
     name: "quotes.editor_save",

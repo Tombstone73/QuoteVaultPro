@@ -22,10 +22,11 @@ class CanonicalQuoteOperations {
     actorUserId: string;
     quoteId: string;
     expectedRevision: number;
+    transaction?: QuoteTransaction;
     auditDescription?: string;
     apply: (tx: QuoteTransaction, existing: typeof quotes.$inferSelect) => Promise<{ changed: boolean; value: T }>;
   }): Promise<T> {
-    return db.transaction(async (tx) => {
+    const apply = async (tx: QuoteTransaction) => {
       // All Quote and child writers serialize through this row and its database-owned revision.
       const [existing] = await tx.select().from(quotes).where(and(eq(quotes.id, input.quoteId), eq(quotes.organizationId, input.organizationId))).for("update").limit(1);
       if (!existing) throw new CanonicalQuoteOperationError("QUOTE_NOT_FOUND", "Quote not found.");
@@ -38,7 +39,8 @@ class CanonicalQuoteOperations {
         await tx.insert(auditLogs).values({ organizationId: input.organizationId, userId: input.actorUserId, actionType: "UPDATE", entityType: "quote", entityId: existing.id, entityName: existing.displayNumber || existing.quoteNumber?.toString() || existing.id, description: input.auditDescription ?? `Updated quote ${existing.displayNumber || existing.quoteNumber}.` });
       }
       return result.value;
-    });
+    };
+    return input.transaction ? apply(input.transaction) : db.transaction(apply);
   }
 
   async normalizeOwnerIdentity(input: { organizationId: string; customerId?: string | null; contactId?: string | null }) {

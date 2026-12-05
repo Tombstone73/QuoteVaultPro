@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
+import { boundedStaffDocument } from '../../operations/boundedStaffDocument';
 import { assistantQuoteIntakeSessions, customerContacts, customers, organizations, products, quoteListNotes, type AssistantQuoteIntakeSessionRow } from "@shared/schema";
 import { dimensionsForProductPricing } from "@shared/productMeasurementMode";
 import { normalizeLineItemPriceOverride } from "@shared/lineItemPriceOverrides";
@@ -21,7 +22,7 @@ import { resolveLineItemProofApprovalRequirement, resolveProofApprovalLockEnable
 
 const id = z.string().min(1).max(128);
 const manualPrice = { manualTotalCents: z.number().int().min(0).max(100_000_000).optional(), manualPriceReason: z.string().trim().min(1).max(500).optional() };
-const selections = z.record(z.union([z.string(), z.number(), z.boolean(), z.array(z.string())]));
+const selections = boundedStaffDocument(z.record(z.union([z.string(), z.number(), z.boolean(), z.array(z.string())])));
 const lineFields = z.object({
   productId: id.optional(), width: z.number().positive().max(10_000).optional(), height: z.number().positive().max(10_000).optional(),
   quantity: z.number().int().min(1).max(100_000).optional(), optionSelections: selections.optional(),
@@ -144,7 +145,13 @@ export class QuoteEditorOperationService {
     return row;
   }
 
-  private async build(organizationId: string, session: AssistantQuoteIntakeSessionRow) {
+  async priceStructuredEdit(organizationId: string, request: QuoteEditorRequest) {
+    const quote = await storage.getQuoteById(organizationId, request.quoteId);
+    if (!quote || quote.status !== 'draft') throw new QuoteEditorOperationError('QUOTE_NOT_EDITABLE', 'An editable draft Quote is required.');
+    return this.build(organizationId, { id: quote.id, quoteId: quote.id, intakeJson: { kind: 'editor_save', request, expectedRevision: quote.revision } });
+  }
+
+  private async build(organizationId: string, session: Pick<AssistantQuoteIntakeSessionRow, 'id' | 'quoteId' | 'intakeJson'>) {
     const intake = session.intakeJson as EditorIntake;
     if (intake.kind !== "editor_save" || session.quoteId !== intake.request.quoteId) throw new QuoteEditorOperationError("QUOTE_PROPOSAL_INVALID", "This is not a Quote editor proposal.");
     const request = quoteEditorRequestSchema.parse(intake.request);

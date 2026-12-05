@@ -226,6 +226,7 @@ export class QuotesRepository {
         organizationId: string,
         userId: string,
         filters?: {
+            onlyIds?: string[];
             search?: string;
             searchCustomer?: string;
             searchProduct?: string;
@@ -240,6 +241,7 @@ export class QuotesRepository {
         }
     ) {
         const conditions = quoteListConditions({ organizationId, userId, organizationRole: filters?.userRole }, filters?.source);
+        if (filters?.onlyIds) conditions.push(inArray(quotes.id, filters.onlyIds));
 
         if (filters?.search?.trim()) {
             conditions.push(buildQuoteSearchCondition(organizationId, filters.search));
@@ -397,6 +399,7 @@ export class QuotesRepository {
         organizationId: string,
         userId: string,
         opts: {
+            onlyIds?: string[];
             search?: string;
             searchCustomer?: string;
             searchProduct?: string;
@@ -1538,6 +1541,7 @@ export class QuotesRepository {
     }
 
     async getUserQuotes(organizationId: string, userId: string, filters?: {
+        onlyIds?: string[];
         search?: string;
         searchCustomer?: string;
         searchProduct?: string;
