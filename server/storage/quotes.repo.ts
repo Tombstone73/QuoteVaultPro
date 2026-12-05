@@ -1,4 +1,4 @@
-import { buildQuoteSearchCondition, quoteListConditions, quoteListStatusFilter } from "./quoteSearch";
+import { buildQuoteSearchCondition, quoteListConditions, quoteListStatusFilter, quoteListWorkflow } from "./quoteSearch";
 import { normalizeDeadlineFields } from "../services/orderDeadlineService";
 import type { OrderDeadlineState } from "@shared/orderDeadline";
 import { db } from "../db";
@@ -227,6 +227,8 @@ export class QuotesRepository {
         userId: string,
         filters?: {
             onlyIds?: string[];
+            lifecycle?: 'open' | 'closed';
+            customerId?: string;
             search?: string;
             searchCustomer?: string;
             searchProduct?: string;
@@ -242,6 +244,12 @@ export class QuotesRepository {
     ) {
         const conditions = quoteListConditions({ organizationId, userId, organizationRole: filters?.userRole }, filters?.source);
         if (filters?.onlyIds) conditions.push(inArray(quotes.id, filters.onlyIds));
+        if (filters?.customerId) conditions.push(eq(customers.id,filters.customerId));
+        if (filters?.lifecycle) {
+            const {state}=quoteListWorkflow(organizationId);
+            const open=sql`(${state} in ('draft','pending_approval','sent'))`;
+            conditions.push(filters.lifecycle==='open'?open:sql`not ${open}`);
+        }
 
         if (filters?.search?.trim()) {
             conditions.push(buildQuoteSearchCondition(organizationId, filters.search));
@@ -400,6 +408,8 @@ export class QuotesRepository {
         userId: string,
         opts: {
             onlyIds?: string[];
+            lifecycle?: 'open' | 'closed';
+            customerId?: string;
             search?: string;
             searchCustomer?: string;
             searchProduct?: string;

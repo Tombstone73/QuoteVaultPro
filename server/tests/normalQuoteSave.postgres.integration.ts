@@ -77,6 +77,50 @@ afterEach(async () => {
   }
 });
 
+test('stale stored totals are projected without writes by quote reads and persisted by an explicit native save', async () => {
+  const { app, organization, user, quote } = await fixture();
+  // $10 taxable line, $2 discount, 10% tax, $5 shipping.
+  await db.update(quotes).set({ subtotal: '90.00', taxableSubtotal: '90.00', taxAmount: '9.00', totalPrice: '99.00', discountAmount: '2.00', taxRate: '0.10' }).where(eq(quotes.id, quote.id));
+  const snapshot = async () => {
+    const [row] = await db.select({ subtotal: quotes.subtotal, taxableSubtotal: quotes.taxableSubtotal, taxAmount: quotes.taxAmount, totalPrice: quotes.totalPrice, revision: quotes.revision,
+      updatedAt: sql<string>`cast(${quotes.updatedAt} as text)` }).from(quotes).where(eq(quotes.id, quote.id));
+    const audits = await db.select().from(auditLogs).where(eq(auditLogs.organizationId, organization.id)).orderBy(auditLogs.id);
+    return { row, audits };
+  };
+  const before = await snapshot();
+  expect(before.row).toMatchObject({ totalPrice: '99.00', taxableSubtotal: '90.00' });
+  const totals = { subtotal: '10.00', taxableSubtotal: '8.00', taxAmount: '0.80', totalPrice: '13.80' };
+  const gateway = createCleanCapabilityGateway({ vision: false, staffOperations: staffOperationsFor(app) });
+  const context = { scope: { organizationId: organization.id, userId: user.id }, actor: { userId: user.id, organizationRole: 'admin', email: null }, permissions: ['assistant.internal_staff'], correlationId: randomUUID(), conversationId: randomUUID(), goal: 'read quote', context: assistantContextEnvelopeSchema.parse({contextVersion:'v1',route:'/quotes',pageTitle:'Quotes',capturedAt:new Date().toISOString(),unsavedChanges:false}) } satisfies AssistantOperatorTrustedContext;
+  const path = `/api/quotes/${quote.id}`;
+  for (const view of [undefined, 'summary'] as const) {
+    const expected = view ? { total: '13.80' } : totals;
+    const native = await request(app).get(view ? `${path}?view=summary` : path).expect(200);
+    expect(native.body).toMatchObject(expected);
+    expect(await snapshot()).toEqual(before);
+    const dispatch = await gateway.execute({ toolName: 'application.dispatch', arguments: { operation: 'quotes.detail', arguments: { quoteId: quote.id, ...(view && { view }) } }, context });
+    expect(dispatch.result?.data).toMatchObject(expected);
+    expect(await snapshot()).toEqual(before);
+  }
+  const download = await gateway.execute({ toolName: 'application.dispatch', arguments: { operation: 'quotes.pdf', arguments: { quoteId: quote.id } }, context });
+  expect(download.result?.data).toMatchObject({ authenticatedUrl: `${path}/pdf?disposition=inline` });
+  expect(await snapshot()).toEqual(before);
+  const response = await request(app).get(`${path}/pdf?disposition=inline`).expect(200).expect('Content-Type', /application\/pdf/);
+  const pdf = await getDocument({ data: new Uint8Array(response.body), useSystemFonts: true }).promise;
+  try {
+    const text = (await (await pdf.getPage(1)).getTextContent()).items.map(item => 'str' in item ? item.str : '').join(' ');
+    expect(text).toMatch(/Total\s+\$13\.80/);
+    expect(text).not.toContain('$99.00');
+  } finally { await pdf.destroy(); }
+  expect(await snapshot()).toEqual(before);
+
+  await request(app).patch(`${path}/editor-save`).send({ expectedRevision: before.row.revision, header: { label: 'Explicit save' }, lines: { create: [], update: [], delete: [] } }).expect(200);
+  const after = await snapshot();
+  expect(after.row).toMatchObject(totals);
+  expect(after.row.revision).toBeGreaterThan(before.row.revision);
+  expect(after.audits.length).toBeGreaterThan(before.audits.length);
+});
+
 describe("Quote customer snapshot contracts", () => {
   async function identity(organizationId: string, alwaysRequireProof = false) {
     const [customer] = await db.insert(customers).values({

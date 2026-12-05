@@ -9,7 +9,7 @@ import { defineStaffRead, defineStaffProtected, staffActorFromRequest, staffOper
 import { boundedStaffDocument } from '../operations/boundedStaffDocument';
 import { buildOrderCreationFingerprint } from './helpers/orderCreationIdempotency.helpers';
 import { createHash } from 'node:crypto';
-import { isQuoteLocked } from '@shared/quoteWorkflow';
+import { getEffectiveWorkflowState,isQuoteLocked } from '@shared/quoteWorkflow';
 import { quoteListOperation, quoteListQuery, adminQuotes, adminQuoteCsv, quoteCsv, quotePdf, projectQuoteRow, internalQuoteRole, quoteTarget } from "../operations/quotes";
 import { quoteDecision, quoteWorkflowRead } from "../operations/quoteWorkflow";
 import { quoteDraftOperations } from "../operations/quoteDrafts";
@@ -185,7 +185,7 @@ export class QuoteEditorSaveError extends Error {
   }
 }
 
-async function refreshQuoteAggregateTotals(organizationId: string, quoteId: string, executor: Pick<typeof db, "select" | "update"> = db) {
+async function readQuoteAggregateDecision(organizationId: string, quoteId: string, executor: Pick<typeof db, "select">) {
   const [quoteRow] = await executor
     .select({
       discountAmount: quotes.discountAmount,
@@ -238,17 +238,22 @@ async function refreshQuoteAggregateTotals(organizationId: string, quoteId: stri
     hasSameAmount(quoteRow.taxAmount, nextTotals.taxAmount) &&
     hasSameAmount(quoteRow.totalPrice, nextTotals.totalPrice)
   ) {
-    return {
+    return {changed:false, totals:{
       subtotal: quoteRow.subtotal,
       taxableSubtotal: quoteRow.taxableSubtotal,
       taxAmount: quoteRow.taxAmount,
       totalPrice: quoteRow.totalPrice,
-    };
+    }};
   }
+  return {changed:true, totals:nextTotals};
+}
 
+async function refreshQuoteAggregateTotals(organizationId: string, quoteId: string, executor: Pick<typeof db, "select" | "update"> = db) {
+  const decision = await readQuoteAggregateDecision(organizationId,quoteId,executor);
+  if (!decision || !decision.changed) return decision?.totals ?? null;
   const [updated] = await executor
     .update(quotes)
-    .set(nextTotals)
+    .set(decision.totals)
     .where(and(eq(quotes.id, quoteId), eq(quotes.organizationId, organizationId)))
     .returning({
       subtotal: quotes.subtotal,
@@ -722,38 +727,7 @@ export function registerQuoteRoutes(
           return res.status(422).json({ message: pricingError.message, code: pricingError.code });
         }
 
-        // Re-throw other pricing errors (will be caught by outer handler)
-        throw pricingError;
-      }
-
-      // Format response. PBV2 pricing is authoritative.
-      res.json({
-        success: true,
-        linePrice: pricingResult.lineTotalCents / 100,
-        priceBreakdown: {
-          basePriceCents: pricingResult.breakdown.baseCents,
-          optionsPriceCents: pricingResult.breakdown.optionsCents,
-          lineTotalCents: pricingResult.lineTotalCents,
-          basePrice: pricingResult.breakdown.baseCents / 100,
-          optionsPrice: pricingResult.breakdown.optionsCents / 100,
-          total: pricingResult.lineTotalCents / 100,
-          pricingMethod: pricingResult.breakdown.pricingMethod,
-        },
-        // PBV2 snapshot fields (for storage in quote/order line items)
-        pbv2TreeVersionId: pricingResult.pbv2TreeVersionId,
-        pbv2SnapshotJson: pricingResult.pbv2SnapshotJson,
-        product: {
-          id: product.id,
-          name: product.name,
-          pbv2ActiveTreeVersionId: product.pbv2ActiveTreeVersionId,
-        },
-        variant: null,
-      });
-    } catch (error) {
-      console.error("Error calculating price:", error);
-      console.error("Request body:", JSON.stringify(req.body, null, 2));
-      console.error("Stack:", (error as Error).stack);
-      res.status(500).json({ message: "Failed to calculate price", error: (error as Error).message });
+      return res.status(500).json({message:'Failed to calculate price'});
     }
   });
 
@@ -1094,13 +1068,22 @@ export function registerQuoteRoutes(
 
   operations.register(quoteListOperation);
   for(const op of [adminQuotes,adminQuoteCsv,quoteCsv,quotePdf])operations.register(op);
-  const quoteDetail=defineStaffRead({id:'quotes.detail',description:'Read quote details and configured lines. Non-internal users can read only their own quote.',transports:[{method:'GET',path:'/api/quotes/:id'}],input:quoteTarget,available:()=>true,authorize:()=>{},
-    async read(a,{quoteId}){const creator=internalQuoteRole(a.organizationRole)?undefined:a.userId;
+  const quoteDetail=defineStaffRead({id:'quotes.detail',description:'Read quote details and configured lines; view summary returns up to 10 lines and verified related customer/order links. Non-internal users can read only their own quote.',transports:[{method:'GET',path:'/api/quotes/:id'}],input:quoteTarget.extend({view:z.literal('summary').optional()}),available:()=>true,authorize:()=>{},
+    async read(a,{quoteId,view}){const creator=internalQuoteRole(a.organizationRole)?undefined:a.userId;
       const quote=await storage.getQuoteById(a.organizationId,quoteId,creator);
       if(!quote)throw new StaffOperationError(404,'Quote not found');
-      await refreshQuoteAggregateTotals(a.organizationId,quoteId);
-      return projectQuoteRow(await storage.getQuoteById(a.organizationId,quoteId,creator)??quote);
+      const decision=await readQuoteAggregateDecision(a.organizationId,quoteId,db);
+      const fresh={...quote,...decision?.totals};
+      if(!view)return projectQuoteRow(fresh);
+      const {QuotesRepository}=await import('../storage/quotes.repo');
+      const number=fresh.displayNumber??String(fresh.numberCore??fresh.quoteNumber),relatedOrder=await new QuotesRepository().getRelatedOrderForQuote(a.organizationId,quoteId);
+      const sourceLinks=[{entityId:quoteId,label:`Quote ${number}`,href:`/quotes/${encodeURIComponent(quoteId)}`}];
+      if(fresh.customer)sourceLinks.push({entityId:fresh.customer.id,label:fresh.customer.companyName,href:`/customers/${encodeURIComponent(fresh.customer.id)}`});
+      if(relatedOrder)sourceLinks.push({entityId:relatedOrder.id,label:`Order ${relatedOrder.displayNumber??relatedOrder.orderNumber}`,href:`/orders/${encodeURIComponent(relatedOrder.id)}`});
+      return {id:quoteId,quoteNumber:number,customerName:fresh.customerName,total:fresh.totalPrice,status:getEffectiveWorkflowState(fresh.status,fresh.validUntil,!!relatedOrder),lineCount:fresh.lineItems.length,
+        lines:fresh.lineItems.slice(0,10).map(({id,quantity,linePrice})=>({id,quantity,linePrice})),sourceLinks};
     },
+    sourceLinks:(data,i)=>i.view?(data as {sourceLinks:{entityId:string;label:string;href:string}[]}).sourceLinks:[],
   });
   operations.register(quoteDetail);
   function quoteRequestActor(req:any){
@@ -1372,14 +1355,13 @@ export function registerQuoteRoutes(
       }
 
       const { id } = req.params;
-      // Repair stale aggregate rows from older quote saves before rendering the
-      // document. The aggregate resolver honors persisted line overrides.
       await operations.read(quotePdf.id,staffActorFromRequest(req),{quoteId:id,disposition:req.query.disposition==='download'?'download':'inline'});
-      await refreshQuoteAggregateTotals(organizationId, id);
-      const quote = await storage.getQuoteById(organizationId, id);
-      if (!quote) {
+      const stored = await storage.getQuoteById(organizationId, id);
+      if (!stored) {
         return res.status(404).json({ message: "Quote not found" });
       }
+      const decision=await readQuoteAggregateDecision(organizationId,id,db);
+      const quote={...stored,...decision?.totals};
 
       const [organization] = await db
         .select()
@@ -1409,7 +1391,7 @@ export function registerQuoteRoutes(
 
   app.get("/api/quotes/:id", isAuthenticated, tenantContext, async (req: any, res) => {
     try {
-      const actor=quoteRequestActor(req),input={quoteId:req.params.id};
+      const actor=quoteRequestActor(req),input={quoteId:req.params.id,...(actor.organizationRole && req.query.view==='summary' && {view:'summary' as const})};
       return res.json(actor.organizationRole?await operations.read(quoteDetail.id,actor,input):await quoteDetail.read(actor,input));
     } catch (error) {
       if(error instanceof StaffOperationError)return res.status(error.status).json({message:error.message});

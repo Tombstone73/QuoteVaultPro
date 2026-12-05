@@ -33,11 +33,11 @@ function application(organizationId = org, role = "owner", userId = actor) {
 const app = application();
 const nativeOperations = staffOperationsFor(app);
 const registryActor = (role: string) => ({ organizationId: org, userId: actor, organizationRole: role, permissions: [] });
-const gateway = createCleanCapabilityGateway({ vision: false });
+const gateway = createCleanCapabilityGateway({ vision: false, staffOperations:nativeOperations });
 function dispatch(role: string, args: Record<string, unknown>, permissions = ['assistant.internal_staff'], organizationId = org) {
     const context = { scope: { organizationId, userId: actor }, actor: { userId: actor, organizationRole: role, email: null }, permissions,
         correlationId: randomUUID(), conversationId: 'quotes-test', goal: 'search', context: { route: '/quotes' } } as AssistantOperatorTrustedContext;
-    return gateway.execute({ toolName: 'application.dispatch', arguments: { operation: 'quotes.search', arguments: args }, context });
+    return gateway.execute({ toolName: 'application.dispatch', arguments: { operation: 'quotes.list', arguments: {view:'summary',...args} }, context });
 }
 async function list(search: string, extra: Record<string, string | number> = {}, instance = app) {
     const response = await request(instance).get("/api/quotes").query({
@@ -105,31 +105,36 @@ describe("authorized Quote list search through route and real PostgreSQL", () =>
     test.each(['member', 'admin'])('%s sees the same ordered rows and totals through native list and direct dispatch', async role => {
         for (const page of [1, 2]) {
             const native = await list('', { pageSize: 20, page }, application(org, role));
-            const chat = await dispatch(role, { source: 'internal', limit: 20, offset: (page - 1) * 20 });
+            const chat = await dispatch(role, { source: 'internal', pageSize: 20, page });
             expect(chat.status).toBe('succeeded');
-            const data = chat.result!.data as { totalMatchingQuotes: number; quotes: { quoteId: string }[] };
-            expect(data.totalMatchingQuotes).toBe(role === 'member' ? 33 : 35);
-            expect(data.totalMatchingQuotes).toBe(native.totalCount);
-            expect(data.quotes.map(q => q.quoteId)).toEqual(native.items.map((q: { id: string }) => q.id));
+            const data = chat.result!.data as { totalCount: number; items: { id: string;sourceLink:{href:string} }[] };
+            expect(data.totalCount).toBe(role === 'member' ? 33 : 35);
+            expect(data.totalCount).toBe(native.totalCount);
+            expect(data.items.map(q => q.sourceLink.href)).toEqual(native.items.map((q: { id: string }) => `/quotes/${q.id}`));
+            const summary=await list('',{source:'internal',view:'summary',pageSize:20,page},application(org,role));
+            expect(JSON.parse(JSON.stringify(data))).toEqual(summary);
+            expect(chat.result?.provenance?.sourceLinks.map(l=>l.href)).toEqual(data.items.slice(0,10).map(q=>q.sourceLink.href));
             const direct = await nativeOperations.read('quotes.list', registryActor(role), { source: 'internal', page, pageSize: 20 }) as typeof native;
             expect(direct.totalCount).toBe(native.totalCount);
-            expect(direct.items.map((q: { id: string }) => q.id)).toEqual(data.quotes.map(q => q.quoteId));
+            expect(direct.items.map((q: { id: string }) => q.id)).toEqual(data.items.map(q => q.id));
             expect(direct.items[0].user).not.toHaveProperty('passwordHash');
         }
-        const filtered = await dispatch(role, { quoteNumber: '20901' });
-        expect(filtered.result?.data).toMatchObject({ totalMatchingQuotes: role === 'member' ? 0 : 1 });
+        const filtered = await dispatch(role, { search: '20901' });
+        expect(filtered.result?.data).toMatchObject({ totalCount: role === 'member' ? 0 : 1 });
+        expect((await dispatch(role,{search:'20900',lifecycle:'closed'})).result?.data).toMatchObject({items:[{id:targetId,status:'converted',open:false}]});
+        expect((await dispatch(role,{search:'20900',lifecycle:'open'})).result?.data).toMatchObject({items:[]});
     });
     test('source selection never removes creator scope; native draft and converted filters overlap', async () => {
         const employee = application(org, 'employee');
         const source = 'customer_quick_quote';
         const native = await list('', { source }, employee);
         expect(native.totalCount).toBe(1);
-        expect((await dispatch('employee', { source })).result?.data).toMatchObject({ totalMatchingQuotes: 1, quotes: [{ quoteId: native.items[0].id }] });
-        expect((await dispatch('employee', { quoteNumber: '20905' })).result?.data).toMatchObject({ totalMatchingQuotes: 0 });
+        expect((await dispatch('employee', { source })).result?.data).toMatchObject({ totalCount: 1, items: [{ id: native.items[0].id }] });
+        expect((await dispatch('employee', { search: '20905' })).result?.data).toMatchObject({ totalCount: 0 });
         for (const status of ['draft', 'converted']) {
             const expected = 1;
             expect((await list('20900', { status }, employee)).totalCount).toBe(expected);
-            expect((await dispatch('employee', { quoteNumber: '20900', status })).result?.data).toMatchObject({ totalMatchingQuotes: expected });
+            expect((await dispatch('employee', { search: '20900', status })).result?.data).toMatchObject({ totalCount: expected });
         }
     });
     test('own pending rows remain listable without granting access to the approval queue or count', async () => {
@@ -145,13 +150,19 @@ describe("authorized Quote list search through route and real PostgreSQL", () =>
         }
         const own = await list('', { status: 'pending_approval' }, memberApp);
         expect(own).toMatchObject({ totalCount: 1, items: [{ quoteNumber: 20903 }] });
-        expect((await dispatch('member', { status: 'pending_approval' })).result?.data).toMatchObject({ totalMatchingQuotes: 1, quotes: [{ quoteId: own.items[0].id }] });
-        expect((await dispatch('admin', { status: 'pending_approval' })).result?.data).toMatchObject({ totalMatchingQuotes: 2 });
+        expect((await dispatch('member', { status: 'pending_approval' })).result?.data).toMatchObject({ totalCount: 1, items: [{ id: own.items[0].id }] });
+        expect((await dispatch('admin', { status: 'pending_approval' })).result?.data).toMatchObject({ totalCount: 2 });
         await expect(nativeOperations.read('quotes.list', registryActor('member'), { userRole: 'admin' })).rejects.toMatchObject({ status: 400 });
         expect((await dispatch('member', { organizationRole: 'admin' })).status).not.toBe('succeeded');
         expect((await dispatch('admin', {}, [])).status).toBe('permission_denied');
     });
     test("reproduces the old customer-only failure and finds 20900 beyond the loaded page", async () => {
+        const context={scope:{organizationId:org,userId:actor},actor:{userId:actor,organizationRole:'admin'},permissions:['assistant.internal_staff']} as AssistantOperatorTrustedContext;
+        const ref=await gateway.execute({toolName:'application.dispatch',arguments:{operation:'quotes.detail',arguments:{quoteId:targetId,view:'summary'}},context});
+        const detail=await request(application()).get(`/api/quotes/${targetId}?view=summary`).expect(200);
+        expect(JSON.parse(JSON.stringify(ref.result?.data))).toEqual(detail.body);
+        expect(ref.result?.provenance?.sourceLinks.map(l=>l.href)).toEqual([`/quotes/${targetId}`,`/customers/${customerId}`,expect.stringMatching(/^\/orders\//)]);
+        expect((await dispatch('admin',{customerId})).result?.data).toMatchObject({totalCount:1,items:[{id:targetId}]});
         const old = await repo.getUserQuotesPaginated(org, actor, { userRole: "owner", searchCustomer: "20900", page: 1, pageSize: 25, includeThumbnails: false });
         expect(old.totalCount).toBe(0);
         const unfiltered = await list("");
@@ -218,8 +229,8 @@ describe("authorized Quote list search through route and real PostgreSQL", () =>
             const native = await list('', { status }, http);
             expect(native.items.map((q: { quoteNumber: number }) => q.quoteNumber).sort()).toEqual(expected);
             const chat = await dispatch('member', { status }, undefined, tenant);
-            expect(chat.result?.data).toMatchObject({ totalMatchingQuotes: expected.length });
-            expect((chat.result!.data as {quotes: {quoteNumber: string}[]}).quotes.map(q => Number(q.quoteNumber)).sort()).toEqual(expected);
+            expect(chat.result?.data).toMatchObject({ totalCount: expected.length });
+            expect((chat.result!.data as {items: {quoteNumber: string}[]}).items.map(q => Number(q.quoteNumber)).sort()).toEqual(expected);
         }
         const unpaged = await request(http).get('/api/quotes').query({ status: 'pending_approval' });
         expect(unpaged.status).toBe(200);

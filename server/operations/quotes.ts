@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import type { QuoteWorkflowState } from '@shared/quoteWorkflow';
+import {isOpenQuoteWorkflowState, type QuoteWorkflowState} from '@shared/quoteWorkflow';
 import { storage } from '../storage';
 import { defineStaffRead, StaffOperationError } from './index';
 import { hasAdminOrOwnerOperationalRole } from '@shared/roleAccess';
@@ -8,12 +8,14 @@ import {listReadEvidence} from './readEvidence';
 const text = z.string().optional();
 const fields = { search: text, searchCustomer: text, searchProduct: text, startDate: text, endDate: text,
   minPrice: text, maxPrice: text, source: text, status: text, sortBy: text };
-const listInput = z.object({ ...fields, portalVisibility: z.enum(['visible', 'hidden']).optional(),
+const listInput = z.object({ ...fields, customerId:z.string().optional(),view:z.literal('summary').optional(), lifecycle:z.enum(['open','closed']).optional(), portalVisibility: z.enum(['visible', 'hidden']).optional(),
   page: z.number().int().min(1).optional(), pageSize: z.number().int().min(1).max(200).optional(),
   sortDir: z.enum(['asc', 'desc']).optional(), includeThumbnails: z.boolean().optional() }).strict();
 
 export function quoteListQuery(query: Record<string, unknown>) {
   return {
+    ...(query.view==='summary' && {view:'summary'}), ...(query.lifecycle!==undefined && {lifecycle:query.lifecycle}),
+    ...(query.customerId!==undefined && {customerId:query.customerId}),
     ...Object.fromEntries(Object.keys(fields).filter(key => typeof query[key] === 'string').map(key => [key, query[key]])),
     portalVisibility: ['visible', 'hidden'].includes(String(query.portalVisibility)) ? query.portalVisibility : undefined,
     sortDir: query.sortDir === 'asc' ? 'asc' : 'desc',
@@ -41,6 +43,14 @@ export function projectQuoteRow<T>(row:T):T {
   return clean(row);
 }
 const projectListRow=projectQuoteRow;
+type QuotePage = Awaited<ReturnType<typeof storage.getUserQuotesPaginated>>;
+function quoteSummaryPage(page:QuotePage) {
+  return {...page,items:page.items.map(row=>{
+    const number=row.displayNumber??String(row.numberCore??row.quoteNumber), status=row.workflowState!;
+    return {id:row.id,quoteNumber:number,customerName:row.customerName,total:row.totalPrice,status,open:isOpenQuoteWorkflowState(status),createdAt:row.createdAt,
+      sourceLink:{entityType:'quote' as const,entityId:row.id,label:`Quote ${number}`,href:`/quotes/${encodeURIComponent(row.id)}`}};
+  })};
+}
 export const internalQuoteRole=(role:string|null)=>['owner','admin','manager','employee'].includes(role??'');
 export const quoteTarget=z.object({quoteId:z.string().min(1)}).strict();
 const adminFilters=z.object({searchUser:text,searchCustomer:text,searchProduct:text,startDate:text,endDate:text,minQuantity:text,maxQuantity:text}).strict();
@@ -51,7 +61,7 @@ export const quoteCsv=defineStaffRead({id:'quotes.export',description:'Download 
 export const quotePdf=defineStaffRead({id:'quotes.pdf',description:'Open an authenticated staff quote PDF preview or download.',transports:[{method:'GET',path:'/api/quotes/:id/pdf'}],input:quoteTarget.extend({disposition:z.enum(['inline','download']).optional()}),available:a=>internalQuoteRole(a.organizationRole),authorize:async(a,i)=>{if(!await storage.getQuoteById(a.organizationId,i.quoteId))throw new StaffOperationError(404,'Quote not found');},read:(_a,i)=>({authenticatedUrl:`/api/quotes/${encodeURIComponent(i.quoteId)}/pdf?disposition=${i.disposition??'inline'}`})});
 
 export const quoteListOperation = defineStaffRead({
-  id: 'quotes.list', description: 'Read the ordinary staff quote list. A pending status filter is not the tenant-wide approval queue.',
+  id: 'quotes.list', description: 'Search the staff quote list. Use view summary for a bounded page of quote links, customer names, totals and effective workflow states. Sort by date or total; sent dates are not stored. Pending status is not the tenant-wide approval queue.',
   evidence:listReadEvidence(async (actor,onlyIds,view)=>{
     const filters={onlyIds,userRole:actor.organizationRole ?? undefined};
     if (view===1) {
@@ -64,12 +74,14 @@ export const quoteListOperation = defineStaffRead({
   available: () => true, authorize: () => {}, // Actor predicates are applied by the repository before count and pagination.
   async read(actor, input) {
     const filters = { ...input, status: input.status as QuoteWorkflowState | undefined, userRole: actor.organizationRole ?? undefined };
-    if (input.page !== undefined || input.pageSize !== undefined) {
+    if (input.page !== undefined || input.pageSize !== undefined || input.view || input.lifecycle || input.customerId) {
       const paged = await storage.getUserQuotesPaginated(actor.organizationId, actor.userId, {
-        ...filters, page: input.page ?? 1, pageSize: input.pageSize ?? 25, includeThumbnails: input.includeThumbnails ?? false,
+        ...filters, page: input.page ?? 1, pageSize: input.view ? Math.min(input.pageSize??20,20) : input.pageSize ?? 25, includeThumbnails: !input.view && (input.includeThumbnails ?? false),
       });
+      if (input.view) return quoteSummaryPage(paged);
       return { ...paged, items: paged.items.map(projectListRow) };
     }
     return (await storage.getUserQuotes(actor.organizationId, actor.userId, filters)).map(projectListRow);
   },
+  sourceLinks:(data,input)=>input.view==='summary'?(data as ReturnType<typeof quoteSummaryPage>).items.map(row=>row.sourceLink):[],
 });
