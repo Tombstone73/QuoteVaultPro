@@ -32,9 +32,9 @@ jobs:
           cache: npm
       - run: npm ci
       - name: Staff inventory fixtures (no application boot or database)
-        run: node --test scripts/coverage/semantic-inventory.test.mjs
+        run: node --test scripts/coverage/semantic-inventory.test.mjs scripts/coverage/payment-capture-mounts.test.mjs scripts/coverage/transfer-review.test.mjs scripts/coverage/ui-event-analysis.test.mjs
       - name: Real mounts, registered bypass, proxy dispatch and platform authority
-        run: node --import tsx --test scripts/coverage/staff-surface.test.ts
+        run: node --import tsx --test scripts/coverage/attachment-stack.test.ts scripts/coverage/staff-surface.test.ts
         env:
           NODE_ENV: test
           DATABASE_URL: postgresql://unused:unused@127.0.0.1:1/census

@@ -34,14 +34,22 @@ export const groups = [];
 function group(route, files, digest, rows, disposition='source-pinned attended transfer') {
   groups.push({files:[`server/routes/${route}.routes.ts`, ...files], digest, rows,disposition});
 }
-group('portal',['server/services/portal.service.ts','server/services/portalPaymentAvailability.ts','server/services/portalAuthorization.ts','server/middleware/authorizeStaffPreviewPayment.ts'],'c9ba63496b2b5f51ad844098fed4d5f229299363d1804b21346825f94fae9fb9',[
-  ['GET /api/portal/invoices/:id/payments/stripe/runtime-config','Customer checkout access is required before returning browser configuration; preview is explicitly denied.'],
+group('portal',['server/services/portal.service.ts','server/services/portalPaymentAvailability.ts','server/services/portalAuthorization.ts','server/middleware/authorizeStaffPreviewPayment.ts','server/routes/developerPortalImpersonation.routes.ts','server/routes.ts','server/tenantContext.ts'],'9d3ef3440f7ef7c102c41afdfb2b7891e8fb8d0a6c39db0514f50f8d29818a07',[
+  ['GET /api/portal/invoices/:id/payments/stripe/runtime-config','assertCustomerCheckoutAccess rejects staff preview; requirePortalAction separately rejects developer impersonation before any provider readiness read.'],
   ['POST /api/portal/invoices/:id/payments/stripe/create-intent','assertCustomerCheckoutAccess rejects staff preview before single-invoice checkout initiation.'],
   ['POST /api/portal/payments/stripe/create-intent','Same explicit service-boundary denial before grouped initiation; does not apply to validation, release or reconciliation.'],
 ],'source-pinned customer checkout; staff preview denied');
-group('portal',['server/tenantContext.ts','server/services/portal.service.ts','server/services/portalStorefrontCheckout.service.ts','client/src/hooks/usePortal.ts'],'449fae8c9e83dde520b202930fe6a52f2812ac4a89b53e9067614aed05b53abd',[
-  ['GET /api/portal/cart','Open cart belongs to ACTIVE access matching logged-in user, org, customer and contact. Staff preview installs null access; inspecting a company does not make its cart the staff actor\'s.'],
-],'source-pinned customer checkout; staff preview denied');
+const attachmentGuards=['server/tenantContext.ts','server/localAuth.ts','server/replitAuth.ts','server/routes.ts'];
+group('portal',['server/routes/developerPortalImpersonation.routes.ts','server/tenantContext.ts','server/middleware/authorizeStaffPreviewPayment.ts','server/services/portalAuthorization.ts','server/services/staffPortalPreviewService.ts','server/services/portal.service.ts','server/services/stripePaymentDiagnostics.ts','shared/stripePaymentDiagnostics.ts','client/src/lib/stripePaymentDiagnostics.ts','client/src/components/payments/StripePayDialog.tsx'],'0653e5f79d940e84f3623ca2298e37f13488efd7bd64a716e85e79146c970de8',[
+  ['POST /api/portal/invoices/:id/payments/stripe/diagnostics','Attended checkout emits bounded element/viewport events without awaiting or retrying. After payment and invoice visibility guards, stripeDiagnosticHandler writes application logs and returns 204. Not provider readiness, claim renewal, or a staff diagnostic query.'],
+]);
+group('attachments',[...attachmentGuards,'server/services/chunkedUploads.ts','server/utils/fileStorage.ts','shared/quoteWorkflow.ts','server/storage/orders.repo.ts','client/src/lib/uploads/chunkedAttachmentUpload.ts','client/src/components/OrderArtworkPanel.tsx'],'1e9487cee142efd7f41ea8668228c5c796659d4ba02239b2a1b469210a53e733',[
+  ['PUT /api/uploads/:uploadId/chunks/:chunkIndex','Authenticated existing membership; loadOwnedUpload verifies actor and organization. Only a bounded part and session progress are written.'],
+  ['POST /api/uploads/:uploadId/finalize','Existing membership; parent ownership, quote editability and owned-session target are rechecked. Assembly, checksum and cleanup do not link an attachment; the uploader posts fileId to linkUrl separately.'],
+]);
+group('attachments',[...attachmentGuards,'server/services/customerPortalAccessService.ts','server/services/portalStorefront.service.ts','server/utils/orgKeys.ts','server/objectAcl.ts','server/objectStorage.ts','server/supabaseStorage.ts','server/lib/supabaseObjectHelpers.ts','server/lib/signedUrlCache.ts','server/services/localStoragePath.ts','server/storage/storageProviderConfig.repo.ts','server/services/storage/StorageRegistry.ts',...['LocalFilesystem','TitanManaged','Supabase','S3Compatible'].map(n=>`server/services/storage/adapters/${n}StorageAdapter.ts`),'client/src/lib/apiConfig.ts'],'b96335302137789e3b926874bc20991de081e211549df4e6341781e1b1baca77',[
+  ['GET /objects/:objectPath(*)','Byte response and cache metadata only: staff uses read-only membership resolution; customer image visibility, tenant key rules, provider hints, local fallback and GCS read permission remain native. Not a proof of tenant isolation for legacy keys or publication authority.'],
+],'source-pinned object byte delivery');
 group('bulkFileRenamer', ['server/services/localRenameAuthorization.ts','server/operations/bulkFileRenamer.ts','client/src/pages/tools/BulkFileRenamerPage.tsx','local-file-renamer/bulk-file-renamer.py'], 'd0e2a743c82fea8b302889eb3c1425dd91d1e00d161c22cfb4703dc526c1624c', [
   ['POST /api/tools/bulk-file-renamer/authorize','Tools > Bulk File Renamer approves the plan in the staff browser. Python rechecks its signature, expiry, plan and tenant feature setting before local rename/undo. This endpoint returns a boolean, not approval or execution.'],
 ]);

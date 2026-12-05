@@ -20,13 +20,12 @@ test('pinned evidence removes transport from the intent denominator, not a verif
   assert.deepEqual(inventory.operations,[]);
   assert.equal(reviewedExclusions(inventory).size,routes.length);
 });
-test('actual guarded attachment sites stay in the denominator, including after authorization and effect mutations',()=>{
+test('only the three byte handlers are excluded; changed effects restore their exact native intents',()=>{
   const registrar='server/routes/attachments.routes.ts';
   const targets=new Map([
     ['GET /objects/:objectPath(*)',['storage.objects.stream','objectReadContext','canPortalAccessStorefrontImage']],
-    ['POST /api/uploads/init',['storage.chunks.preflight','tenantContext','storageApplicationService.preflightCanonicalUpload']],
-    ['PUT /api/uploads/:uploadId/chunks/:chunkIndex',['artwork.upload.chunk','tenantContext','loadOwnedUpload']],
-    ['POST /api/uploads/:uploadId/finalize',['artwork.upload.finalize','tenantContext','finalizeUploadSession']],
+    ['PUT /api/uploads/:uploadId/chunks/:chunkIndex',['artwork.upload.chunk','existingTenantContext','loadOwnedUpload']],
+    ['POST /api/uploads/:uploadId/finalize',['artwork.upload.finalize','existingTenantContext','finalizeUploadSession']],
   ]);
   const root=fileURLToPath(new URL('../../',import.meta.url));
   const changed=new Map();
@@ -50,8 +49,8 @@ test('actual guarded attachment sites stay in the denominator, including after a
       assert.equal(row.at.split(':')[0],registrar);
       assert.ok(row.guards.includes('isAuthenticated') && row.guards.includes(guard),transport);
       assert.ok(row.handlerEvidence.calls.includes(call),call);
-      assert.ok(inventory.operations.some(o=>o.semanticId===id && o.native.some(n=>n.at===row.at && n.transport===transport)),id);
-      assert.equal(source.transfers.has(key)||exclusions.has(key),false,key);
+      assert.equal(inventory.operations.some(o=>o.semanticId===id && o.native.some(n=>n.at===row.at && n.transport===transport)),overrides.size>0,id);
+      assert.equal(source.transfers.has(key)&&exclusions.has(key),!overrides.size,key);
     }
   }
 });
@@ -111,10 +110,25 @@ test('grouped checkout validation remains an open intent, including if it gains 
 
 test('customer checkout exclusions fail closed on broader access or siblings',()=>{
   for(const [path,file,before,after] of [
-    ['/api/portal/cart','server/tenantContext.ts','req.portalAccess = null','req.portalAccess = syntheticAccess'],
+    ['/api/portal/invoices/:id/payments/stripe/diagnostics','server/services/stripePaymentDiagnostics.ts','write({ ...authorized','await renewPaymentClaim(authorized); write({ ...authorized'],
+    ['/api/portal/invoices/:id/payments/stripe/runtime-config','server/services/portalAuthorization.ts','if (req.developerPortalImpersonation) throw new PortalPermissionError();','if (false) throw new PortalPermissionError();'],
+    ['/api/portal/invoices/:id/payments/stripe/create-intent','server/services/portal.service.ts','export async function createPortalStripePaymentIntent(req: Request, invoiceId: string) {','export async function createPortalStripePaymentIntent(req: Request, invoiceId: string) { await createProviderIntent();'],
+    ['/api/uploads/:uploadId/chunks/:chunkIndex','server/tenantContext.ts','existingTenantContext = resolveTenantContext(false)','existingTenantContext = resolveTenantContext(true)'],
+    ['/api/uploads/:uploadId/finalize','server/services/chunkedUploads.ts','meta.status = "finalized"','await linkOrder(); meta.status = "finalized"'],
+    ['/objects/:objectPath(*)','server/routes/attachments.routes.ts','if (!allowed) return res.status(403)','if (false) return res.status(403)'],
     ['/api/portal/payments/stripe/create-intent','server/services/portalPaymentAvailability.ts','if (req.staffPortalPreview) throw new PortalPermissionError();','if (false) throw new PortalPermissionError();'],
   ]){const r=routes.find(r=>r.path===path),s=read(file);assert.ok(s.includes(before));assert.equal(transferReviews([r],read).size,1);assert.equal(transferReviews([r],p=>p===file?s.replace(before,after):read(p)).size,0);}
   for(const path of ['/api/portal/payments/stripe/confirm','/api/artwork/file-records/:fileRecordId/content','/api/objects/acl'])assert.equal(transferReviews([{method:'POST',path,at:'server/routes/attachments.routes.ts:1'}],read).size,0);
+});
+test('reviewed 45a15da7 staff reads and writes do not inherit exclusions from checkout siblings',()=>{
+  for(const [method,path,file] of [
+    ['GET','/api/portal/cart','portal'],
+    ['POST','/api/invoices/customer-payment/stripe/runtime-config','groupedStripePayments'],
+    ['POST','/api/invoices/customer-payment/stripe/validate','groupedStripePayments'],
+    ['GET','/api/invoices/:id/payments/stripe/runtime-config','mvpInvoicing'],
+    ['POST','/api/invoices/:id/payments/stripe/diagnostics','mvpInvoicing'],
+    ['POST','/api/invoices/:id/payments/stripe/validate','mvpInvoicing'],
+  ]) assert.equal(transferReviews([{method,path,at:`server/routes/${file}.routes.ts:1`}],read).size,0,path);
 });
 test('only an exact original checkout caller counts; a reviewed sibling is not its replacement',()=>{
   const original=checkoutCallers(read),k='POST /api/invoices/customer-payment/stripe/confirm';assert.ok(original.some(r=>r.transport===k));
