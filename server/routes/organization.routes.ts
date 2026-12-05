@@ -27,9 +27,10 @@
 import type { Express } from "express";
 import { z } from "zod";
 import { fromZodError } from "zod-validation-error";
-import { eq, and } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { db } from "../db";
-import { organizations, auditLogs, listSettings } from "@shared/schema";
+import { organizations, auditLogs } from "@shared/schema";
+import { readListSettings, saveListSettings } from '../operations/listPreferences';
 import {
   getRequestOrganizationId,
   getUserOrganizations,
@@ -487,28 +488,13 @@ export function registerOrganizationRoutes(
   // List Settings (column visibility, order, custom labels, date format)
   // ============================================================
 
+  organizationOps.register(readListSettings);
+  organizationOps.register(saveListSettings);
   app.get("/api/list-settings/:listKey", isAuthenticated, tenantContext, async (req: any, res) => {
     try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-      const userId = getUserId(req.user);
-      if (!userId) return res.status(401).json({ message: "User ID not found" });
-      const { listKey } = req.params;
-
-      const [settings] = await db
-        .select()
-        .from(listSettings)
-        .where(
-          and(
-            eq(listSettings.organizationId, organizationId),
-            eq(listSettings.userId, userId),
-            eq(listSettings.listKey, listKey)
-          )
-        )
-        .limit(1);
-
-      res.json({ settings: settings?.settingsJson || {} });
+      res.json(await organizationOps.read(readListSettings.id, staffActorFromRequest(req), req.params));
     } catch (error) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ message: error.message });
       console.error("Error fetching list settings:", error);
       res.status(500).json({ message: "Failed to fetch list settings" });
     }
@@ -516,32 +502,10 @@ export function registerOrganizationRoutes(
 
   app.put("/api/list-settings/:listKey", isAuthenticated, tenantContext, async (req: any, res) => {
     try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-      const userId = getUserId(req.user);
-      const { listKey } = req.params;
-      const { settings } = req.body;
-
-      const [updated] = await db
-        .insert(listSettings)
-        .values({
-          organizationId,
-          userId,
-          listKey,
-          settingsJson: settings,
-          updatedAt: new Date(),
-        })
-        .onConflictDoUpdate({
-          target: [listSettings.organizationId, listSettings.userId, listSettings.listKey],
-          set: {
-            settingsJson: settings,
-            updatedAt: new Date(),
-          },
-        })
-        .returning();
-
-      res.json({ success: true, settings: updated.settingsJson });
+      const actor = staffActorFromRequest(req);
+      res.json(await db.transaction(tx => organizationOps.execute(saveListSettings.id, actor, { ...req.body, listKey: req.params.listKey }, tx)));
     } catch (error) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ message: error.message });
       console.error("Error updating list settings:", error);
       res.status(500).json({ message: "Failed to update list settings" });
     }

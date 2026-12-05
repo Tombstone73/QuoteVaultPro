@@ -8156,7 +8156,7 @@ export const listSettings = pgTable('list_settings', {
     dateFormat?: string; // 'MM/DD/YY', 'DD/MM/YY', 'MMM D, YYYY', etc.
     /** Used by small, user-scoped operational preferences such as Traveler printing. */
     defaultDestinationId?: string;
-  }>().notNull().default(sql`'{}'::jsonb`),
+  } | Array<{ id: string; label: string; visible: boolean; order?: number; width?: number; minWidth?: number; maxWidth?: number; locked?: boolean; required?: boolean }>>().notNull().default(sql`'{}'::jsonb`),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
 }, (table) => [
   index('list_settings_org_user_idx').on(table.organizationId, table.userId),
