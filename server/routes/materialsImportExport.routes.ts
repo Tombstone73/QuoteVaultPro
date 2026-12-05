@@ -25,6 +25,9 @@ import type { Express } from "express";
 import { z } from "zod";
 import Papa from "papaparse";
 import { db } from "../db";
+import { createHash } from 'node:crypto';
+import { stageMaterialCsv, readMaterialCsv, materialSourceInput } from '../services/materialCsvSource';
+import { defineStaffProtected, defineStaffRead, staffOperationsFor, staffActorFromRequest, StaffOperationError, type StaffOperationTransaction, type StaffOperationActor } from '../operations';
 import {
   materials,
   vendors,
@@ -34,7 +37,7 @@ import {
   type MaterialImportBatchStatus,
   type MaterialImportRowStatus,
 } from "@shared/schema";
-import { eq, and, desc, inArray, ilike } from "drizzle-orm";
+import { eq, and, desc, inArray } from "drizzle-orm";
 import { getRequestOrganizationId } from "../tenantContext";
 import {
   normalizeRow,
@@ -115,10 +118,6 @@ const TEMPLATE_EXAMPLE_ROW: Record<string, string> = {
 
 // ─── Helpers ───────────────────────────────────────────────────────────────
 
-function getUserId(user: any): string | undefined {
-  return user?.claims?.sub || user?.id;
-}
-
 // ─── Route registration ────────────────────────────────────────────────────
 
 export function registerMaterialsImportExportRoutes(
@@ -130,31 +129,33 @@ export function registerMaterialsImportExportRoutes(
   }
 ): void {
   const { isAuthenticated, tenantContext, isAdmin } = middleware;
+  const operations = staffOperationsFor(app);
+  const admin = (a: StaffOperationActor) => a.organizationRole === 'admin' || a.organizationRole === 'owner';
+  const target = z.object({ batchId: z.string().min(1) }).strict();
+  const revision = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+  async function batchState(organizationId: string, batchId: string, tx?: StaffOperationTransaction) {
+    const executor = tx ?? db;
+    const q = executor.select().from(materialImportBatches).where(and(eq(materialImportBatches.id, batchId), eq(materialImportBatches.organizationId, organizationId)));
+    const [batch] = await (tx ? q.for('update') : q);
+    if (!batch) throw new StaffOperationError(404, 'Import batch not found');
+    const rows = await executor.select().from(materialImportRows).where(and(eq(materialImportRows.batchId, batchId), eq(materialImportRows.organizationId, organizationId))).orderBy(materialImportRows.rowNumber, materialImportRows.id);
+    return { batch, rows };
+  }
 
   // ── 1. Download CSV template ─────────────────────────────────────────────
-  app.get(
-    '/api/admin/data/materials/template.csv',
-    isAuthenticated,
-    tenantContext,
-    isAdmin,
-    async (_req, res) => {
-      const csv = Papa.unparse({
+  function download(id: string, description: string, path: string, filename: string, mime: string, render: () => string) {
+    operations.register(defineStaffRead({ id, description, transports: [{ method: 'GET', path }], input: z.object({}).strict(), available: admin, authorize: () => {}, read: async () => render() }));
+    app.get(path, isAuthenticated, tenantContext, isAdmin, async (req, res) => { try {
+      const text = await operations.read(id, staffActorFromRequest(req), {}); res.setHeader('Content-Type', mime); res.setHeader('Content-Disposition', `attachment; filename="${filename}"`); res.send(text);
+    } catch (error) { res.status(error instanceof StaffOperationError ? error.status : 500).json({ message: 'Download unavailable' }); } });
+  }
+  download('materials.importTemplate', 'Download admin material CSV template', '/api/admin/data/materials/template.csv', 'materials_template.csv', 'text/csv; charset=utf-8', () => Papa.unparse({
         fields: [...TEMPLATE_COLUMNS],
         data: [TEMPLATE_COLUMNS.map((col) => TEMPLATE_EXAMPLE_ROW[col] ?? '')],
-      });
-      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-      res.setHeader('Content-Disposition', 'attachment; filename="materials_template.csv"');
-      res.send(csv);
-    }
-  );
+      }));
 
   // ── 2. Download demo CSV (realistic filled example) ─────────────────────
-  app.get(
-    '/api/admin/data/materials/demo.csv',
-    isAuthenticated,
-    tenantContext,
-    isAdmin,
-    async (_req, res) => {
+  download('materials.importDemo', 'Download sample materials CSV', '/api/admin/data/materials/demo.csv', 'materials_demo.csv', 'text/csv; charset=utf-8', () => {
       const DEMO_ROWS: Record<string, string>[] = [
         // ── Sheet substrate ────────────────────────────────────────────────
         {
@@ -318,23 +319,15 @@ export function registerMaterialsImportExportRoutes(
         },
       ];
 
-      const csv = Papa.unparse({
+      return Papa.unparse({
         fields: [...TEMPLATE_COLUMNS],
         data: DEMO_ROWS.map((row) => TEMPLATE_COLUMNS.map((col) => row[col] ?? '')),
       });
-      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-      res.setHeader('Content-Disposition', 'attachment; filename="materials_demo.csv"');
-      res.send(csv);
     }
   );
 
   // ── 3. Download field guide (plain-text column reference) ────────────────
-  app.get(
-    '/api/admin/data/materials/field-guide.txt',
-    isAuthenticated,
-    tenantContext,
-    isAdmin,
-    async (_req, res) => {
+  download('materials.importFieldGuide', 'Download materials CSV column reference', '/api/admin/data/materials/field-guide.txt', 'materials_field_guide.txt', 'text/plain; charset=utf-8', () => {
       const guide = `MATERIALS CSV — FIELD GUIDE
 ===========================
 TitanOS  |  Materials Import/Export
@@ -593,25 +586,13 @@ TIPS
     committed. Use "Skip all invalid / conflict" to commit only the clean rows.
 `;
 
-      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-      res.setHeader('Content-Disposition', 'attachment; filename="materials_field_guide.txt"');
-      res.send(guide);
+      return guide;
     }
   );
 
   // ── 4. Export current materials as CSV ───────────────────────────────────
-  app.get(
-    '/api/admin/data/materials/export.csv',
-    isAuthenticated,
-    tenantContext,
-    isAdmin,
-    async (req: any, res) => {
-      try {
-        const organizationId = getRequestOrganizationId(req);
-        if (!organizationId) return res.status(500).json({ message: 'Missing organization context' });
-
-        const includeInactive = req.query.includeInactive === '1' || req.query.includeInactive === 'true';
-
+  operations.register(defineStaffRead({ id: 'materials.exportCsv', description: 'Export organization materials to native materials CSV format', transports: [{ method: 'GET', path: '/api/admin/data/materials/export.csv' }],
+    input: z.object({ includeInactive: z.boolean().default(false) }).strict(), available: admin, authorize: () => {}, async read({ organizationId }, { includeInactive }) {
         const rows = await db
           .select()
           .from(materials)
@@ -663,12 +644,17 @@ TIPS
           weight_oz_per_basis:    m.weightOzPerBasis ?? '',  // server-computed canonical value
         }));
 
-        const csv = Papa.unparse(exportRows, { columns: [...TEMPLATE_COLUMNS] });
+        return Papa.unparse(exportRows, { columns: [...TEMPLATE_COLUMNS] });
+    } }));
+  app.get('/api/admin/data/materials/export.csv', isAuthenticated, tenantContext, isAdmin, async (req: any, res) => {
+      try {
+        const csv = await operations.read('materials.exportCsv', staffActorFromRequest(req), { includeInactive: req.query.includeInactive === '1' || req.query.includeInactive === 'true' });
         const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
         res.setHeader('Content-Type', 'text/csv; charset=utf-8');
         res.setHeader('Content-Disposition', `attachment; filename="materials_export_${ts}.csv"`);
         res.send(csv);
       } catch (error) {
+        if (error instanceof StaffOperationError) return res.status(error.status).json({ message: error.message });
         console.error('[MaterialsExport] Error:', error);
         res.status(500).json({ message: 'Failed to export materials' });
       }
@@ -676,49 +662,31 @@ TIPS
   );
 
   // ── 5. Upload + stage CSV ────────────────────────────────────────────────
-  app.post(
-    '/api/admin/data/materials/import',
-    isAuthenticated,
-    tenantContext,
-    isAdmin,
-    async (req: any, res) => {
-      try {
-        const organizationId = getRequestOrganizationId(req);
-        if (!organizationId) return res.status(500).json({ message: 'Missing organization context' });
-
-        const bodySchema = z.object({
-          csvData: z.string().min(1, 'csvData is required'),
-          sourceFilename: z.string().optional(),
-        });
-
-        let parsed;
-        try {
-          parsed = bodySchema.parse(req.body);
-        } catch (err: any) {
-          return res.status(400).json({ message: err.message });
-        }
-
+  app.post('/api/admin/data/materials/import/source', isAuthenticated, tenantContext, isAdmin, async (req: any, res) => {
+    try { const source = await stageMaterialCsv(staffActorFromRequest(req), req.body?.csvData, req.body?.sourceFilename); return res.status(201).json({ success: true, data: source }); }
+    catch (error) { return res.status(error instanceof StaffOperationError ? error.status : 500).json({ message: error instanceof StaffOperationError ? error.message : 'Failed to stage material CSV' }); }
+  });
+  async function prepareBatch(actor: StaffOperationActor, sourceId: string, tx?: StaffOperationTransaction) {
+        const { organizationId } = actor, executor = tx ?? db;
+        const source = await readMaterialCsv(actor, sourceId, tx);
         // Parse CSV
-        const parseResult = Papa.parse<Record<string, string>>(parsed.csvData, {
+        const parseResult = Papa.parse<Record<string, string>>(source.csvText, {
           header: true,
           skipEmptyLines: true,
           transformHeader: (h: string) => h.trim().toLowerCase().replace(/\s+/g, '_'),
         });
 
         if (parseResult.errors.length > 0) {
-          return res.status(400).json({
-            message: `CSV parsing error: ${parseResult.errors[0].message}`,
-            errors: parseResult.errors.map((e) => e.message),
-          });
+          throw Object.assign(new StaffOperationError(400, `CSV parsing error: ${parseResult.errors[0].message}`), { errors: parseResult.errors.map(e => e.message) });
         }
 
         const csvRows = parseResult.data;
         if (!csvRows.length) {
-          return res.status(400).json({ message: 'CSV must contain at least one data row' });
+          throw new StaffOperationError(400, 'CSV must contain at least one data row');
         }
 
         // Fetch existing materials for multi-signal identity matching
-        const existingMaterials = await db
+        const existingMaterials = await executor
           .select({
             id: materials.id,
             name: materials.name,
@@ -762,7 +730,7 @@ TIPS
         }
 
         // Fetch vendors for name lookup
-        const allVendors = await db
+        const allVendors = await executor
           .select({ id: vendors.id, name: vendors.name })
           .from(vendors)
           .where(eq(vendors.organizationId, organizationId));
@@ -788,20 +756,9 @@ TIPS
           }
         }
 
-        // Create batch record in 'uploaded' state
-        const userId = getUserId(req.user);
-        const [batch] = await db.insert(materialImportBatches).values({
-          organizationId,
-          status: 'uploaded',
-          sourceFilename: parsed.sourceFilename ?? null,
-          createdByUserId: userId ?? null,
-          totalRows: csvRows.length,
-        }).returning();
-
         // Process each row
         type RowInsert = {
           organizationId: string;
-          batchId: string;
           rowNumber: number;
           status: MaterialImportRowStatus;
           action: 'create' | 'update' | 'skip' | undefined;
@@ -942,7 +899,6 @@ TIPS
 
           rowInserts.push({
             organizationId,
-            batchId: batch.id,
             rowNumber,
             status,
             action,
@@ -954,12 +910,17 @@ TIPS
           });
         }
 
-        // Guard: only insert if we have rows
+        return { source: { id: source.id, sha256: source.sha256, filename: source.filename }, rowInserts, validCount, invalidCount, conflictCount };
+  }
+  operations.register(defineStaffProtected({ id: 'materials.stageImport', description: 'Validate a staged original material CSV into review rows; no live material changes', transports: [{ method: 'POST', path: '/api/admin/data/materials/import' }], input: materialSourceInput, available: admin, authorize: () => {}, version: '1', effects: ['Create review batch and validated rows, preserving original source identity'],
+    async preview(a, i, tx) { const { source, rowInserts, validCount, invalidCount, conflictCount } = await prepareBatch(a, i.sourceId, tx); return { revision: revision([source, rowInserts]), summary: `Stage ${rowInserts.length} CSV rows for review only`, details: { source, validCount, invalidCount, conflictCount } }; },
+    async execute(actor, i, tx) { const { organizationId } = actor; const { source, rowInserts, validCount, invalidCount, conflictCount } = await prepareBatch(actor, i.sourceId, tx);
+        const [batch] = await tx.insert(materialImportBatches).values({ organizationId, status: 'uploaded', sourceFilename: source.filename, createdByUserId: actor.userId, totalRows: rowInserts.length, summaryJson: { source } }).returning();
         if (rowInserts.length > 0) {
-          await db.insert(materialImportRows).values(
+          await tx.insert(materialImportRows).values(
             rowInserts.map((r) => ({
               organizationId: r.organizationId,
-              batchId: r.batchId,
+              batchId: batch.id,
               rowNumber: r.rowNumber,
               status: r.status,
               action: r.action ?? null,
@@ -973,11 +934,11 @@ TIPS
         }
 
         // Update batch counts and move to review_ready
-        await db
+        await tx
           .update(materialImportBatches)
           .set({
             status: 'review_ready',
-            totalRows: csvRows.length,
+            totalRows: rowInserts.length,
             validRows: validCount,
             invalidRows: invalidCount,
             conflictRows: conflictCount,
@@ -990,18 +951,25 @@ TIPS
             )
           );
 
-        return res.status(201).json({
+        return {
           success: true,
           data: {
             batchId: batch.id,
-            totalRows: csvRows.length,
+            totalRows: rowInserts.length,
             validRows: validCount,
             invalidRows: invalidCount,
             conflictRows: conflictCount,
           },
           message: `CSV staged: ${validCount} valid, ${invalidCount} invalid, ${conflictCount} conflict rows.`,
-        });
+        };
+    } }));
+  app.post('/api/admin/data/materials/import', isAuthenticated, tenantContext, isAdmin, async (req: any, res) => {
+      try { const actor = staffActorFromRequest(req);
+        const result = await db.transaction(async tx => { const { sourceId } = req.body?.sourceId ? materialSourceInput.parse(req.body) : await stageMaterialCsv(actor, req.body?.csvData, req.body?.sourceFilename, tx); return operations.execute('materials.stageImport', actor, { sourceId }, tx); });
+        return res.status(201).json(result);
       } catch (error) {
+        if (error instanceof StaffOperationError) return res.status(error.status).json({ message: error.message, ...('errors' in error ? { errors: error.errors } : {}) });
+        if (error instanceof z.ZodError) return res.status(400).json({ message: error.message });
         console.error('[MaterialsImport] Error staging import:', error);
         res.status(500).json({ message: 'Failed to stage CSV import' });
       }
@@ -1009,6 +977,8 @@ TIPS
   );
 
   // ── 6. List import batches ───────────────────────────────────────────────
+  operations.register(defineStaffRead({ id: 'materials.listImports', description: 'List material CSV import batches', transports: [{ method: 'GET', path: '/api/admin/data/materials/imports' }], input: z.object({ limit: z.number().int().min(1).max(100).default(20) }).strict(), available: admin, authorize: () => {},
+    read: ({ organizationId }, { limit }) => db.select().from(materialImportBatches).where(eq(materialImportBatches.organizationId, organizationId)).orderBy(desc(materialImportBatches.createdAt)).limit(limit) }));
   app.get(
     '/api/admin/data/materials/imports',
     isAuthenticated,
@@ -1022,22 +992,19 @@ TIPS
         const limitParam = parseInt(req.query.limit as string) || 20;
         const limit = Math.min(limitParam, 100);
 
-        const batches = await db
-          .select()
-          .from(materialImportBatches)
-          .where(eq(materialImportBatches.organizationId, organizationId))
-          .orderBy(desc(materialImportBatches.createdAt))
-          .limit(limit);
+        const batches = await operations.read('materials.listImports', staffActorFromRequest(req), { limit });
 
         return res.json({ success: true, data: batches });
       } catch (error) {
         console.error('[MaterialsImport] Error listing batches:', error);
+        if (error instanceof StaffOperationError) return res.status(error.status).json({ message: error.message });
         res.status(500).json({ message: 'Failed to list import batches' });
       }
     }
   );
 
   // ── 7. Get batch detail + rows ───────────────────────────────────────────
+  operations.register(defineStaffRead({ id: 'materials.getImport', description: 'Review the staged material batch, row matches and validation results', transports: [{ method: 'GET', path: '/api/admin/data/materials/imports/:batchId' }], input: target, available: admin, authorize: () => {}, read: (a, i) => batchState(a.organizationId, i.batchId) }));
   app.get(
     '/api/admin/data/materials/imports/:batchId',
     isAuthenticated,
@@ -1050,91 +1017,31 @@ TIPS
 
         const { batchId } = req.params;
 
-        const [batch] = await db
-          .select()
-          .from(materialImportBatches)
-          .where(
-            and(
-              eq(materialImportBatches.id, batchId),
-              eq(materialImportBatches.organizationId, organizationId)
-            )
-          )
-          .limit(1);
-
-        if (!batch) return res.status(404).json({ message: 'Import batch not found' });
-
-        const rows = await db
-          .select()
-          .from(materialImportRows)
-          .where(
-            and(
-              eq(materialImportRows.batchId, batchId),
-              eq(materialImportRows.organizationId, organizationId)
-            )
-          )
-          .orderBy(materialImportRows.rowNumber);
-
-        return res.json({ success: true, data: { batch, rows } });
+        return res.json({ success: true, data: await operations.read('materials.getImport', staffActorFromRequest(req), { batchId }) });
       } catch (error) {
         console.error('[MaterialsImport] Error fetching batch:', error);
+        if (error instanceof StaffOperationError) return res.status(error.status).json({ message: error.message });
         res.status(500).json({ message: 'Failed to fetch import batch' });
       }
     }
   );
 
   // ── 8. Commit batch ──────────────────────────────────────────────────────
-  app.post(
-    '/api/admin/data/materials/imports/:batchId/commit',
-    isAuthenticated,
-    tenantContext,
-    isAdmin,
-    async (req: any, res) => {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: 'Missing organization context' });
-
-      const { batchId } = req.params;
-
-      // Load batch
-      const [batch] = await db
-        .select()
-        .from(materialImportBatches)
-        .where(
-          and(
-            eq(materialImportBatches.id, batchId),
-            eq(materialImportBatches.organizationId, organizationId)
-          )
-        )
-        .limit(1);
-
-      if (!batch) return res.status(404).json({ message: 'Import batch not found' });
-
+  async function commitPlan(organizationId: string, batchId: string, tx?: StaffOperationTransaction) {
+      const { batch, rows: allRows } = await batchState(organizationId, batchId, tx);
+      const executor = tx ?? db;
       const nonCommittable: MaterialImportBatchStatus[] = ['committed', 'cancelled', 'failed'];
       if (nonCommittable.includes(batch.status)) {
-        return res.status(409).json({
-          message: `Batch is already in '${batch.status}' state and cannot be committed`,
-        });
+        throw new StaffOperationError(409, `Batch is already in '${batch.status}' state and cannot be committed`);
       }
 
       // Load rows — only process valid/ready_to_apply; skip invalid/conflict/skipped
-      const allRows = await db
-        .select()
-        .from(materialImportRows)
-        .where(
-          and(
-            eq(materialImportRows.batchId, batchId),
-            eq(materialImportRows.organizationId, organizationId)
-          )
-        );
-
       // Block commit if any invalid or conflict rows remain (not yet skipped)
       const blockingRows = allRows.filter(
         (r) => r.status === 'invalid' || r.status === 'conflict'
       );
       if (blockingRows.length > 0) {
-        return res.status(422).json({
-          message: `Cannot commit: ${blockingRows.length} row(s) are invalid or have conflicts. Skip them first or re-upload with corrections.`,
-          blockingCount: blockingRows.length,
-        });
+        throw Object.assign(new StaffOperationError(422, `Cannot commit: ${blockingRows.length} row(s) are invalid or have conflicts. Skip them first or re-upload with corrections.`), { blockingCount: blockingRows.length });
       }
 
       const rowsToApply = allRows.filter(
@@ -1142,62 +1049,70 @@ TIPS
       );
 
       if (rowsToApply.length === 0) {
-        return res.status(422).json({ message: 'No valid rows to commit' });
+        throw new StaffOperationError(422, 'No valid rows to commit');
       }
 
-      const userId = getUserId(req.user);
+      const allVendors = await executor.select({ id: vendors.id, name: vendors.name }).from(vendors).where(eq(vendors.organizationId, organizationId)).orderBy(vendors.id);
+      const byName = new Map(allVendors.map(v => [v.name.toLowerCase(), v.id]));
+      const ids = rowsToApply.flatMap(r => r.existingMaterialId ? [r.existingMaterialId] : []);
+      const existing = ids.length ? await executor.select().from(materials).where(and(eq(materials.organizationId, organizationId), inArray(materials.id, ids))) : [];
+      const beforeById = new Map(existing.map(m => [m.id, m]));
+      const changes = rowsToApply.map(r => {
+        const n = r.normalizedJson as ReturnType<typeof normalizeRow> & { resolvedVendorId?: string | null; vendorWillBeCreated?: boolean };
+        if (n.resolvedVendorId && !allVendors.some(v => v.id === n.resolvedVendorId)) throw new StaffOperationError(409, `Vendor changed for row ${r.rowNumber}`);
+        const vendorId = n.resolvedVendorId ?? (n.vendorName ? byName.get(n.vendorName.toLowerCase()) : null) ?? null;
+        const before = r.existingMaterialId ? beforeById.get(r.existingMaterialId) : undefined;
+        if (r.action === 'update' && !before) throw new StaffOperationError(409, `Material changed for row ${r.rowNumber}`);
+        const after = buildMaterialPayload(n, vendorId);
+        return { rowId: r.id, rowNumber: r.rowNumber, action: r.action, materialId: r.existingMaterialId, vendorId, createVendor: !vendorId && n.vendorWillBeCreated ? n.vendorName : null,
+          before: before ? Object.fromEntries(Object.keys(after).map(k => [k, before[k as keyof typeof before]])) : null, version: before?.updatedAt ?? null, after };
+      });
+      return { batch, allRows, rowsToApply, changes };
+  }
+  operations.register(defineStaffProtected({ id: 'materials.commitImport', description: 'Commit validated material import rows, including vendor, inventory and cost changes', transports: [{ method: 'POST', path: '/api/admin/data/materials/imports/:batchId/commit' }],
+    input: target, available: admin, authorize: async (a, i, tx) => { await batchState(a.organizationId, i.batchId, tx); }, version: '1', effects: ['Create or update the reviewed materials, quantities, costs and missing vendors', 'Mark applied rows and batch committed; append import audit'],
+    async preview(a, i, tx) { const { batch, allRows, changes } = await commitPlan(a.organizationId, i.batchId, tx); return { revision: revision([batch, allRows, changes]), summary: `Apply ${changes.length} material rows from ${batch.sourceFilename ?? 'staged CSV'}`, details: { batchId: batch.id, sourceFilename: batch.sourceFilename, changes } }; },
+    async execute({ organizationId, userId }, { batchId }, executor) {
+      const { batch, changes } = await commitPlan(organizationId, batchId, executor);
       let created = 0;
       let updated = 0;
       let commitErrors: Array<{ rowNumber: number; error: string }> = [];
 
       try {
-        await db.transaction(async (tx) => {
-          // Fetch existing vendors (for name→id creation during commit)
-          const allVendors = await tx
-            .select({ id: vendors.id, name: vendors.name })
-            .from(vendors)
-            .where(eq(vendors.organizationId, organizationId));
-          const vendorByNameLower = new Map(allVendors.map((v) => [v.name.toLowerCase(), v.id]));
+        await executor.transaction(async (tx) => {
+          const vendorByNameLower = new Map<string, string>();
 
           const appliedRowIds: string[] = [];
           const commitErrorsInner: typeof commitErrors = [];
 
-          for (const r of rowsToApply) {
-            const n = r.normalizedJson as ReturnType<typeof normalizeRow> & {
-              resolvedVendorId?: string | null;
-              vendorWillBeCreated?: boolean;
-            };
-
+          for (const r of changes) {
             try {
               // Resolve or create vendor
-              let vendorId: string | null = n.resolvedVendorId ?? null;
-              if (!vendorId && n.vendorName && n.vendorWillBeCreated) {
+              let vendorId = r.vendorId ?? (r.createVendor ? vendorByNameLower.get(r.createVendor.toLowerCase()) : null) ?? null;
+              if (!vendorId && r.createVendor) {
                 // Create the vendor inside the transaction
                 const [newVendor] = await tx
                   .insert(vendors)
                   .values({
                     organizationId,
-                    name: n.vendorName,
+                    name: r.createVendor,
                     isActive: true,
                   })
                   .returning({ id: vendors.id });
                 vendorId = newVendor.id;
                 // Cache so later rows with same vendor name reuse
-                vendorByNameLower.set(n.vendorName.toLowerCase(), vendorId);
-              } else if (!vendorId && n.vendorName) {
-                // Re-check in case it was just created in this loop
-                vendorId = vendorByNameLower.get(n.vendorName.toLowerCase()) ?? null;
+                vendorByNameLower.set(r.createVendor.toLowerCase(), vendorId);
               }
 
-              const payload = buildMaterialPayload(n, vendorId);
+              const payload = { ...r.after, preferredVendorId: vendorId };
 
-              if (r.action === 'update' && r.existingMaterialId) {
+              if (r.action === 'update' && r.materialId) {
                 await tx
                   .update(materials)
                   .set({ ...payload, updatedAt: new Date() })
                   .where(
                     and(
-                      eq(materials.id, r.existingMaterialId),
+                      eq(materials.id, r.materialId),
                       eq(materials.organizationId, organizationId)
                     )
                   );
@@ -1210,7 +1125,7 @@ TIPS
                 created++;
               }
 
-              appliedRowIds.push(r.id);
+              appliedRowIds.push(r.rowId);
             } catch (rowErr: any) {
               commitErrorsInner.push({
                 rowNumber: r.rowNumber,
@@ -1238,18 +1153,12 @@ TIPS
               );
           }
 
-          // Mark skipped rows
-          const skippedIds = allRows
-            .filter((r) => r.status === 'skipped')
-            .map((r) => r.id);
-          // (already marked skipped by /skip endpoint — nothing to do here)
-
           // Mark batch committed
           await tx
             .update(materialImportBatches)
             .set({
               status: 'committed',
-              summaryJson: { created, updated, total: appliedRowIds.length },
+               summaryJson: { ...(batch.summaryJson as Record<string, unknown> ?? {}), created, updated, total: appliedRowIds.length },
               updatedAt: new Date(),
             })
             .where(
@@ -1272,19 +1181,19 @@ TIPS
           } as any);
         });
 
-        return res.json({
+        return {
           success: true,
           data: { created, updated, total: created + updated },
           message: `Commit complete: ${created} created, ${updated} updated`,
-        });
+        };
       } catch (txErr: any) {
         // Mark batch failed
-        await db
+        await executor
           .update(materialImportBatches)
           .set({
             status: 'failed',
             errorMessage: txErr?.message ?? 'Transaction failed',
-            summaryJson: { commitErrors },
+            summaryJson: { ...(batch.summaryJson as Record<string, unknown> ?? {}), commitErrors },
             updatedAt: new Date(),
           })
           .where(
@@ -1294,48 +1203,27 @@ TIPS
             )
           );
 
-        return res.status(500).json({
-          success: false,
-          message: 'Commit failed — no permanent changes were made',
-          errors: commitErrors,
-        });
+        throw Object.assign(new StaffOperationError(500, 'Commit failed — no permanent changes were made'), { commitErrors });
       }
-    }
-  );
+    } }));
+  app.post('/api/admin/data/materials/imports/:batchId/commit', isAuthenticated, tenantContext, isAdmin, async (req: any, res) => {
+    try {
+      const result = await db.transaction(async tx => { try { return await operations.execute('materials.commitImport', staffActorFromRequest(req), { batchId: req.params.batchId }, tx); } catch (e) { if (e instanceof StaffOperationError && 'commitErrors' in e) return e; throw e; } });
+      if (result instanceof StaffOperationError && 'commitErrors' in result) return res.status(500).json({ success: false, message: result.message, errors: result.commitErrors });
+      return res.json(result);
+    } catch (e) { if (e instanceof StaffOperationError) return res.status(e.status).json({ message: e.message, ...('blockingCount' in e ? { blockingCount: e.blockingCount } : {}) }); return res.status(500).json({ message: 'Failed to commit material import' }); }
+  });
 
   // ── 9. Cancel batch ──────────────────────────────────────────────────────
-  app.post(
-    '/api/admin/data/materials/imports/:batchId/cancel',
-    isAuthenticated,
-    tenantContext,
-    isAdmin,
-    async (req: any, res) => {
-      try {
-        const organizationId = getRequestOrganizationId(req);
-        if (!organizationId) return res.status(500).json({ message: 'Missing organization context' });
-
-        const { batchId } = req.params;
-
-        const [batch] = await db
-          .select()
-          .from(materialImportBatches)
-          .where(
-            and(
-              eq(materialImportBatches.id, batchId),
-              eq(materialImportBatches.organizationId, organizationId)
-            )
-          )
-          .limit(1);
-
-        if (!batch) return res.status(404).json({ message: 'Import batch not found' });
-        if (batch.status === 'committed') {
-          return res.status(409).json({ message: 'Committed batches cannot be cancelled' });
-        }
+  operations.register(defineStaffProtected({ id: 'materials.cancelImport', description: 'Cancel a staged material import', transports: [{ method: 'POST', path: '/api/admin/data/materials/imports/:batchId/cancel' }], input: target, available: admin, version: '1', effects: ['Mark staged batch cancelled without changing materials'],
+    async authorize(a, i, tx) { if ((await batchState(a.organizationId, i.batchId, tx)).batch.status === 'committed') throw new StaffOperationError(409, 'Committed batches cannot be cancelled'); },
+    async preview(a, i, tx) { const { batch, rows } = await batchState(a.organizationId, i.batchId, tx); return { revision: revision([batch, rows]), summary: `Cancel import of ${rows.length} rows`, details: { batchId: i.batchId, filename: batch.sourceFilename, before: batch.status, after: 'cancelled', totalRows: rows.length } }; },
+    async execute({ organizationId }, { batchId }, tx) { const { batch } = await batchState(organizationId, batchId, tx);
         if (batch.status === 'cancelled') {
-          return res.json({ success: true, message: 'Batch was already cancelled' });
+          return { success: true, message: 'Batch was already cancelled' };
         }
 
-        await db
+        await tx
           .update(materialImportBatches)
           .set({ status: 'cancelled', updatedAt: new Date() })
           .where(
@@ -1345,8 +1233,12 @@ TIPS
             )
           );
 
-        return res.json({ success: true, message: 'Import batch cancelled' });
+        return { success: true, message: 'Import batch cancelled' };
+    } }));
+  app.post('/api/admin/data/materials/imports/:batchId/cancel', isAuthenticated, tenantContext, isAdmin, async (req: any, res) => {
+      try { return res.json(await db.transaction(tx => operations.execute('materials.cancelImport', staffActorFromRequest(req), { batchId: req.params.batchId }, tx)));
       } catch (error) {
+        if (error instanceof StaffOperationError) return res.status(error.status).json({ message: error.message });
         console.error('[MaterialsImport] Error cancelling batch:', error);
         res.status(500).json({ message: 'Failed to cancel import batch' });
       }
@@ -1355,72 +1247,29 @@ TIPS
 
   // ── 10. Skip invalid rows in a batch ────────────────────────────────────
   // Marks all invalid/conflict rows as skipped so the commit can proceed.
-  app.post(
-    '/api/admin/data/materials/imports/:batchId/skip-invalid',
-    isAuthenticated,
-    tenantContext,
-    isAdmin,
-    async (req: any, res) => {
-      try {
-        const organizationId = getRequestOrganizationId(req);
-        if (!organizationId) return res.status(500).json({ message: 'Missing organization context' });
-
-        const { batchId } = req.params;
-
-        const [batch] = await db
-          .select()
-          .from(materialImportBatches)
-          .where(
-            and(
-              eq(materialImportBatches.id, batchId),
-              eq(materialImportBatches.organizationId, organizationId)
-            )
-          )
-          .limit(1);
-
-        if (!batch) return res.status(404).json({ message: 'Import batch not found' });
+  async function skipPlan(organizationId: string, batchId: string, tx?: StaffOperationTransaction) {
+        const { batch, rows } = await batchState(organizationId, batchId, tx);
         if (batch.status === 'committed' || batch.status === 'cancelled') {
-          return res.status(409).json({ message: `Batch is ${batch.status} and rows cannot be modified` });
+          throw new StaffOperationError(409, `Batch is ${batch.status} and rows cannot be modified`);
         }
 
-        // Fetch invalid and conflict rows separately to avoid empty-IN issues
-        const invalidRows = await db
-          .select({ id: materialImportRows.id })
-          .from(materialImportRows)
-          .where(
-            and(
-              eq(materialImportRows.batchId, batchId),
-              eq(materialImportRows.organizationId, organizationId),
-              eq(materialImportRows.status, 'invalid')
-            )
-          );
-
-        const conflictRows = await db
-          .select({ id: materialImportRows.id })
-          .from(materialImportRows)
-          .where(
-            and(
-              eq(materialImportRows.batchId, batchId),
-              eq(materialImportRows.organizationId, organizationId),
-              eq(materialImportRows.status, 'conflict')
-            )
-          );
-
-        const idsToSkip = [
-          ...invalidRows.map((r) => r.id),
-          ...conflictRows.map((r) => r.id),
-        ];
+        return { batch, rows: rows.filter(r => r.status === 'invalid' || r.status === 'conflict') };
+  }
+  operations.register(defineStaffProtected({ id: 'materials.skipInvalidImportRows', description: 'Skip invalid and conflicting material import rows', transports: [{ method: 'POST', path: '/api/admin/data/materials/imports/:batchId/skip-invalid' }], input: target, available: admin, version: '1', effects: ['Mark the reviewed invalid or conflicting rows skipped and update batch counters'],
+    authorize: async (a, i, tx) => { await batchState(a.organizationId, i.batchId, tx); },
+    async preview(a, i, tx) { const { batch, rows } = await skipPlan(a.organizationId, i.batchId, tx); return { revision: revision([batch, rows]), summary: `Skip ${rows.length} import rows`, details: { batchId: batch.id, rows: rows.map(({ id, rowNumber, status, validationErrors }) => ({ id, rowNumber, status, validationErrors })) } }; },
+    async execute({ organizationId }, { batchId }, tx) { const { batch, rows } = await skipPlan(organizationId, batchId, tx); const idsToSkip = rows.map(r => r.id);
 
         if (idsToSkip.length > 0) {
-          await db
+          await tx
             .update(materialImportRows)
             .set({ status: 'skipped' })
-            .where(inArray(materialImportRows.id, idsToSkip));
+            .where(and(eq(materialImportRows.batchId, batchId), eq(materialImportRows.organizationId, organizationId), inArray(materialImportRows.id, idsToSkip)));
         }
 
         // Update batch counts
         const skippedCount = idsToSkip.length;
-        await db
+        await tx
           .update(materialImportBatches)
           .set({
             invalidRows: 0,
@@ -1435,12 +1284,16 @@ TIPS
             )
           );
 
-        return res.json({
+        return {
           success: true,
           skippedCount,
           message: `${skippedCount} row(s) marked as skipped`,
-        });
+        };
+    } }));
+  app.post('/api/admin/data/materials/imports/:batchId/skip-invalid', isAuthenticated, tenantContext, isAdmin, async (req: any, res) => {
+      try { return res.json(await db.transaction(tx => operations.execute('materials.skipInvalidImportRows', staffActorFromRequest(req), { batchId: req.params.batchId }, tx)));
       } catch (error) {
+        if (error instanceof StaffOperationError) return res.status(error.status).json({ message: error.message });
         console.error('[MaterialsImport] Error skipping rows:', error);
         res.status(500).json({ message: 'Failed to skip rows' });
       }

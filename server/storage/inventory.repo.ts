@@ -179,21 +179,23 @@ export class InventoryRepository {
         return material;
     }
 
-    async createMaterial(organizationId: string, material: Omit<InsertMaterial, 'organizationId'>): Promise<Material> {
+    prepareCreate(material: Omit<InsertMaterial, 'organizationId'>) {
         const { linkedProductIds: _linkedProductIds, ...materialFields } = material as any;
         const materialWithWeight = normalizeMaterialWeightFields({
             ...materialFields,
             // `type` remains the existing storage classification during the migration bridge.
             type: materialFields.materialForm,
         } as any);
-        const [created] = await this.dbInstance.insert(materials).values({ ...this.withNormalizedVendorCost(materialWithWeight), organizationId } as any).returning();
+        return this.withNormalizedVendorCost(materialWithWeight);
+    }
+
+    async createMaterial(organizationId: string, material: Omit<InsertMaterial, 'organizationId'>): Promise<Material> {
+        const [created] = await this.dbInstance.insert(materials).values({ ...this.prepareCreate(material), organizationId } as any).returning();
         return created;
     }
 
-    async updateMaterial(organizationId: string, id: string, materialData: Partial<InsertMaterial>): Promise<Material> {
+    prepareUpdate(current: Material, materialData: Partial<InsertMaterial>) {
         const { linkedProductIds: _linkedProductIds, ...materialFields } = materialData as any;
-        const current = await this.getMaterialById(organizationId, id);
-        if (!current) throw new Error('Material not found');
         const weightFields = hasMaterialWeightFields(materialFields) ? {
             weightValue: current.weightValue, weightUnit: current.weightUnit, weightBasis: current.weightBasis,
         } : {};
@@ -216,9 +218,15 @@ export class InventoryRepository {
         ].some((field) => Object.prototype.hasOwnProperty.call(materialWithWeight, field));
         const mergedMaterial = { ...current, ...materialWithWeight };
         const normalizedCost = shouldRefreshNormalizedCost ? calculateNormalizedMaterialCost(mergedMaterial) : null;
+        return { ...materialWithWeight, ...(normalizedCost !== null ? { costPerUnit: formatNormalizedMaterialCost(normalizedCost) } : {}) };
+    }
+
+    async updateMaterial(organizationId: string, id: string, materialData: Partial<InsertMaterial>): Promise<Material> {
+        const current = await this.getMaterialById(organizationId, id);
+        if (!current) throw new Error('Material not found');
         const updatedAt = new Date(Math.max(Date.now(), current.updatedAt.getTime() + 1));
         const [updated] = await this.dbInstance.update(materials)
-            .set({ ...materialWithWeight, ...(normalizedCost !== null ? { costPerUnit: formatNormalizedMaterialCost(normalizedCost) } : {}), updatedAt } as any)
+            .set({ ...this.prepareUpdate(current, materialData), updatedAt } as any)
             .where(and(eq(materials.id, id), eq(materials.organizationId, organizationId)))
             .returning();
         if (!updated) throw new Error('Material not found');
@@ -259,14 +267,11 @@ export class InventoryRepository {
         return rows.map((row: any) => row.product);
     }
 
-    async replaceProductsForMaterial(
+    async planProductLinks(
         organizationId: string,
-        materialId: string,
+        materialId: string | null,
         productIds: string[]
-    ): Promise<{ linkedProductIds: string[]; ignoredProductIds: string[] }> {
-        const material = await this.getMaterialById(organizationId, materialId);
-        if (!material) throw new Error("Material not found");
-
+    ) {
         const requestedProductIds = normalizeLinkedProductIds(productIds);
 
         const validProducts = requestedProductIds.length > 0
@@ -279,7 +284,7 @@ export class InventoryRepository {
                 ))
             : [];
 
-        const existingLinks = await this.dbInstance
+        const existingLinks = materialId === null ? [] : await this.dbInstance
             .select({
                 productId: materialProductLinks.productId,
                 removedAt: materialProductLinks.removedAt,
@@ -290,7 +295,13 @@ export class InventoryRepository {
                 eq(materialProductLinks.materialId, materialId)
             ));
 
-        const plan = planMaterialProductLinkReplacement(requestedProductIds, validProducts, existingLinks);
+        return planMaterialProductLinkReplacement(requestedProductIds, validProducts, existingLinks);
+    }
+
+    async replaceProductsForMaterial(organizationId: string, materialId: string, productIds: string[]) {
+        const material = await this.getMaterialById(organizationId, materialId);
+        if (!material) throw new Error('Material not found');
+        const plan = await this.planProductLinks(organizationId, materialId, productIds);
         const validProductIds = plan.linkedProductIds;
 
         await this.dbInstance.transaction(async (tx) => {
@@ -450,7 +461,7 @@ export class InventoryRepository {
             })
             .from(materialReorderRequests)
             .innerJoin(materials, and(eq(materials.id, materialReorderRequests.materialId), eq(materials.organizationId, organizationId)))
-            .leftJoin(vendors, eq(vendors.id, materialReorderRequests.vendorId))
+            .leftJoin(vendors, and(eq(vendors.id, materialReorderRequests.vendorId), eq(vendors.organizationId, organizationId)))
             .leftJoin(users, eq(users.id, materialReorderRequests.requestedByUserId))
             .where(eq(materialReorderRequests.organizationId, organizationId))
             .orderBy(desc(materialReorderRequests.requestedAt));
@@ -613,27 +624,17 @@ export class InventoryRepository {
     }
 
     // Auto-deduction for production
-    async autoDeductInventoryWhenOrderMovesToProduction(organizationId: string, orderId: string, userId: string): Promise<{
-        deductedCount: number;
-        skippedStockDeductionCount: number;
-        warnings: Array<{
-            lineItemId: string;
-            materialId: string;
-            materialUom: string | null;
-            usageUom: string | null;
-            reason: string;
-        }>;
-    }> {
+    async planOrderDeduction(organizationId: string, orderId: string) {
         const lineItems = await this.dbInstance.select({ lineItem: orderLineItems })
             .from(orderLineItems)
                 .innerJoin(orders, eq(orders.id, orderLineItems.orderId))
                 .innerJoin(products, eq(products.id, orderLineItems.productId))
                 .where(and(eq(orderLineItems.orderId, orderId), eq(orders.organizationId, organizationId),
                     eq(products.organizationId, organizationId), eq(products.workflowIntent, "standard_production"),
-                    eq(products.requiresProductionJob, true), eq(orderLineItems.productionBypassed, false)));
+                    eq(products.requiresProductionJob, true), eq(orderLineItems.productionBypassed, false))).orderBy(orderLineItems.id);
 
-        let deductedCount = 0;
-        let skippedStockDeductionCount = 0;
+        const steps: Array<{ lineItemId: string; materialId: string; quantity: number; unit: string | null; costPerUnit: string; stockBefore: string; stockAfter: string; deduct: boolean; reason: string }> = [];
+        const running = new Map<string, string>();
         const warnings: Array<{
             lineItemId: string;
             materialId: string;
@@ -674,17 +675,15 @@ export class InventoryRepository {
 
             const deductionDecision = canAutoDeductMaterialStock(material, usageUom, quantityNeeded);
 
-            await this.dbInstance.insert(orderMaterialUsage).values({
-                orderId,
-                orderLineItemId: lineItem.id,
-                materialId: lineItem.materialId,
-                quantityUsed: `${deductionDecision.convertedQuantity ?? quantityNeeded}`,
-                unitOfMeasure: deductionDecision.materialUom || usageUom,
-                calculatedBy: 'auto',
-            } as any);
+            const quantity = deductionDecision.convertedQuantity ?? quantityNeeded;
+            const stockBefore = running.get(material.id) ?? material.stockQuantity;
+            if (deductionDecision.allowed && Number(stockBefore) - quantity < 0) throw new Error('Adjustment would make stock negative');
+            const stockAfter = deductionDecision.allowed ? quantityDeltaToString(Number(stockBefore) - quantity) : stockBefore;
+            running.set(material.id, stockAfter);
+            steps.push({ lineItemId: lineItem.id, materialId: material.id, quantity, unit: deductionDecision.materialUom || usageUom, costPerUnit: material.costPerUnit,
+                stockBefore, stockAfter, deduct: deductionDecision.allowed, reason: `Auto-deducted for order ${orderId}, line item: ${lineItem.description}` });
 
             if (!deductionDecision.allowed) {
-                skippedStockDeductionCount += 1;
                 warnings.push({
                     lineItemId: lineItem.id,
                     materialId: lineItem.materialId,
@@ -692,34 +691,26 @@ export class InventoryRepository {
                     usageUom: deductionDecision.usageUom,
                     reason: deductionDecision.reason,
                 });
-                console.warn("[InventoryDeductionGuard] Skipped automatic stock deduction", {
-                    organizationId,
-                    orderId,
-                    lineItemId: lineItem.id,
-                    materialId: lineItem.materialId,
-                    materialUom: deductionDecision.materialUom,
-                    usageUom: deductionDecision.usageUom,
-                    reason: deductionDecision.reason,
-                });
-                continue;
             }
-
-            await this.adjustInventory(
-                organizationId,
-                lineItem.materialId,
-                'job_usage',
-                -(deductionDecision.convertedQuantity ?? quantityNeeded),
-                userId,
-                `Auto-deducted for order ${orderId}, line item: ${lineItem.description}`,
-                orderId
-            );
-            deductedCount += 1;
         }
+        return { steps, warnings };
+    }
 
-        return { deductedCount, skippedStockDeductionCount, warnings };
+    async autoDeductInventoryWhenOrderMovesToProduction(organizationId: string, orderId: string, userId: string) {
+        return this.dbInstance.transaction(async tx => {
+            const [order] = await tx.select({ id: orders.id }).from(orders).where(and(eq(orders.id, orderId), eq(orders.organizationId, organizationId))).for('update');
+            if (!order) throw new Error('Order not found');
+            const repo = new InventoryRepository(tx);
+            const plan = await repo.planOrderDeduction(organizationId, orderId);
+            for (const step of plan.steps) {
+                await tx.insert(orderMaterialUsage).values({ orderId, orderLineItemId: step.lineItemId, materialId: step.materialId, quantityUsed: String(step.quantity), unitOfMeasure: step.unit!, calculatedBy: 'auto' });
+                if (step.deduct) await repo.adjustInventory(organizationId, step.materialId, 'job_usage', -step.quantity, userId, step.reason, orderId);
+            }
+            return { deductedCount: plan.steps.filter(s => s.deduct).length, skippedStockDeductionCount: plan.warnings.length, warnings: plan.warnings };
+        });
     }
 }
 
-function quantityDeltaToString(value: number): string {
+export function quantityDeltaToString(value: number): string {
     return value.toFixed(2);
 }

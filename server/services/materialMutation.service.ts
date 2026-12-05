@@ -22,8 +22,8 @@ function rethrowMaterialWriteError(error: unknown): never {
 /** Canonical simple Material create/update boundary. Inventory-repository
  * normalization remains the sole owner of cost/unit persistence rules. */
 export class MaterialMutationService {
-  async findByExactName(organizationId: string, name: string) {
-    return this.findByName(db, organizationId, name);
+  async findByExactName(organizationId: string, name: string, executor: MaterialExecutor = db) {
+    return this.findByName(executor, organizationId, name);
   }
   async create(input: { organizationId: string; material: unknown; executor?: MaterialExecutor; allowDuplicateName?: boolean }) {
     const material = insertMaterialSchema.parse(input.material) as InsertMaterial;
@@ -32,6 +32,10 @@ export class MaterialMutationService {
     const existing = await this.findByName(executor, input.organizationId, material.name);
     if (existing && !input.allowDuplicateName) return { material: existing, created: false, duplicate: true };
     await this.assertAvailableSku(executor, input.organizationId, material.sku);
+    if (material.preferredVendorId) {
+      const [vendor] = await executor.select({ id: vendors.id }).from(vendors).where(and(eq(vendors.organizationId, input.organizationId), eq(vendors.id, material.preferredVendorId))).limit(1);
+      if (!vendor) throw new MaterialMutationError('MATERIAL_VENDOR_NOT_FOUND', 'Select a preferred vendor from this organization.', 400);
+    }
     try {
       const created = input.executor
         ? await new InventoryRepository(input.executor).createMaterial(input.organizationId, material)
@@ -41,13 +45,12 @@ export class MaterialMutationService {
       rethrowMaterialWriteError(error);
     }
   }
-  async update({ organizationId, materialId, material, expectedUpdatedAt }: {
+  async prepareUpdate({ organizationId, materialId, material, expectedUpdatedAt }: {
     organizationId: string; materialId: string; material: UpdateMaterial; expectedUpdatedAt?: string;
-  }) {
+  }, tx: MaterialExecutor = db) {
     const { linkedProductIds, vendorLastPriceCents: _lastPrice, vendorLastPriceUpdatedAt: _lastReceipt, stockQuantity, materialFamilyId, ...patch } = material;
-    try {
-      return await db.transaction(async (tx) => {
-        const [current] = await tx.select().from(materials).where(and(eq(materials.id, materialId), eq(materials.organizationId, organizationId))).for("update");
+        const query = tx.select().from(materials).where(and(eq(materials.id, materialId), eq(materials.organizationId, organizationId)));
+        const [current] = await (tx === db ? query : query.for('update'));
         if (!current) throw new MaterialMutationError("MATERIAL_NOT_FOUND", "Material not found", 404);
         if (expectedUpdatedAt && Date.parse(expectedUpdatedAt) !== current.updatedAt.getTime()) {
           throw new MaterialMutationError("MATERIAL_STALE", "This material changed after you opened it. Copy any unsaved edits, then close and reopen the editor to use the latest values.", 409);
@@ -71,18 +74,26 @@ export class MaterialMutationService {
             .where(and(eq(vendors.id, patch.preferredVendorId), eq(vendors.organizationId, organizationId), eq(vendors.isActive, true)));
           if (!vendor) throw new MaterialMutationError("MATERIAL_VENDOR_NOT_FOUND", "Select an active vendor from this organization or leave Vendor Record unchanged.", 400);
         }
+        return { current, patch, linkedProductIds };
+  }
+  async update(input: { organizationId: string; materialId: string; material: UpdateMaterial; expectedUpdatedAt?: string }, executor?: Parameters<Parameters<typeof db.transaction>[0]>[0]) {
+    const { organizationId, materialId } = input;
+    try {
+      const write = async (tx: Parameters<Parameters<typeof db.transaction>[0]>[0]) => {
+        const { patch, linkedProductIds } = await this.prepareUpdate(input, tx);
         const inventory = new InventoryRepository(tx);
         const updated = await inventory.updateMaterial(organizationId, materialId, patch);
         const links = linkedProductIds === undefined
           ? { linkedProductIds: (await inventory.listProductsForMaterial(organizationId, materialId, { activeOnly: true })).map(({ id }) => id), ignoredProductIds: [] }
           : await inventory.replaceProductsForMaterial(organizationId, materialId, linkedProductIds);
         return { material: updated, ...links };
-      });
+      };
+      return await (executor ? write(executor) : db.transaction(write));
     } catch (error) {
       rethrowMaterialWriteError(error);
     }
   }
-  private async assertAvailableSku(executor: MaterialExecutor, organizationId: string, sku: string, excludingId?: string) {
+  async assertAvailableSku(executor: MaterialExecutor, organizationId: string, sku: string, excludingId?: string) {
     const [existing] = await executor.select({ id: materials.id }).from(materials).where(and(
       eq(materials.organizationId, organizationId),
       sql`lower(trim(${materials.sku})) = lower(trim(${sku}))`,
