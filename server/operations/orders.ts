@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { createHash } from 'node:crypto';
 import { cancelOrderRequestSchema } from '@shared/orderCancellation';
-import {listReadEvidence} from './readEvidence';
+import {fingerprint, listReadEvidence} from './readEvidence';
 import { and, eq } from 'drizzle-orm';
 import { orderListNotes, orders, users, orderAuditLog, orderLineItems, orderLineItemComponents } from '@shared/schema';
 import { hasAdminOrOwnerOperationalRole, hasOwnerOnlyAdminToolsRole } from '@shared/roleAccess';
@@ -15,7 +15,7 @@ import { projectOrderShipmentTracking } from '../services/shipmentTrackingServic
 import { assessOrderCancellationEligibility } from '../services/orderCancellationService';
 import { listOrderDesignBillingVisibility } from '../services/designCostSummaryService';
 import { getOrganizationTimezone } from '../services/orderDueDateService';
-import { defineStaffRead, defineStaffProtected, StaffOperationError, type StaffOperationTransaction } from './index';
+import { defineStaffRead, defineStaffProtected, StaffOperationError, type StaffOperationActor, type StaffOperationRegistry, type StaffOperationTransaction } from './index';
 
 const target = z.object({ orderId: z.string().min(1) }).strict();
 const staff = { available: () => true, authorize: () => {} }; // Every query is scoped by the authenticated organization.
@@ -66,31 +66,77 @@ export const closeStaffOrder=defineStaffProtected({...staff,id:'orders.close',ve
 
 const text = z.string().optional();
 export const orderListInput = z.object({ search: text, status: text, state: text, priority: text, customerId: text,
+  view:z.literal('summary').optional(),
   startDate: text, endDate: text, statusPillId: text, statusPillIds: z.array(z.string()).optional(), sortBy: text,
   sortDir: z.enum(['asc','desc']).optional(), page: z.number().int().min(1).optional(), pageSize: z.number().int().min(1).max(200).optional(),
   due: z.enum(['today','tomorrow','overdue']).optional(), invoice: z.enum(['no_invoice','has_invoice']).optional(),
 }).strict();
 
 export function orderListContract(read: (organizationId: string, input: z.infer<typeof orderListInput>, includeThumbnails?:boolean, onlyIds?:string[]) => Promise<unknown>) {
+  const row=z.object({id:z.string(),orderNumber:z.string(),displayNumber:z.string().nullish(),state:z.string(),status:z.string().nullish(),statusPillValue:z.string().nullish(),dueDate:z.union([z.date(),z.string()]).nullish(),customerId:z.string().nullish(),customerName:z.string().nullish(),priority:z.string().nullish()});
+  const summary=(item:unknown)=>{const r=row.parse(item);return {...r,sourceLink:{entityType:'order',entityId:r.id,label:`Order ${r.displayNumber??r.orderNumber}`,href:`/orders/${encodeURIComponent(r.id)}`}};};
+  const fullEvidence=listReadEvidence((a,ids,view)=>read(a.organizationId,view===1?{page:1,pageSize:Math.max(1,ids.length)}:{},false,ids));
+  const summaryEvidence=listReadEvidence(async (a,ids)=>{
+    const page=await read(a.organizationId,{page:1,pageSize:Math.max(1,ids.length)},false,ids) as {items:unknown[]};
+    return {items:page.items.map(summary)};
+  },data=>({view:2,rows:z.object({items:z.array(z.record(z.unknown())).max(20)}).parse(data).items}));
   return defineStaffRead({ ...staff, id: 'orders.list', description: 'List staff orders with native filters and optional pagination; media URLs are issued only to the native UI.',
-    evidence:listReadEvidence((a,ids,view)=>read(a.organizationId,view===1?{page:1,pageSize:Math.max(1,ids.length)}:{},false,ids)),
-    transports: [{ method: 'GET', path: '/api/orders' }], input: orderListInput, read: (actor, input) => read(actor.organizationId, input) });
+    evidence:{version:1,capture:(data,input)=>(orderListInput.parse(input).view==='summary'?summaryEvidence:fullEvidence).capture(data,input),
+      reauthorize:(actor,receipt)=>(receipt.view===2?summaryEvidence:fullEvidence).reauthorize(actor,receipt)},
+    transports: [{ method: 'GET', path: '/api/orders' }], input: orderListInput, async read(a,i){if(!i.view)return read(a.organizationId,i);
+      const result=await read(a.organizationId,{...i,page:i.page??1,pageSize:Math.min(20,i.pageSize??20)},false) as {items:unknown[]};
+      return {...result,items:result.items.map(summary)};},
+    sourceLinks:(data,input)=>input.view?(data as {items:{sourceLink:{entityId:string;label:string;href:string}}[]}).items.map(r=>r.sourceLink):[]});
 }
 
 import { projectStaffOrder } from '../services/orders/projectStaffOrder';
+import {buildOrderReadinessLights,orderActionNeededLines} from '@shared/orderReadinessLights';
 export { projectStaffOrder };
 
 export const orderDetail = defineStaffRead({ ...staff, id: 'orders.detail', description: 'Read order detail, current billing eligibility, credit holds and shipment tracking.',
-  pureReadFields:{orderId:'uuid'},
-  transports: [{ method: 'GET', path: '/api/orders/:id' }], input: target,
-  async read({ organizationId }, { orderId }) {
+  pureReadFields:{orderId:'uuid',view:['summary','readiness']},
+  transports: [{ method: 'GET', path: '/api/orders/:id' }], input: target.extend({view:z.enum(['summary','readiness']).optional()}),
+  async read({ organizationId }, { orderId,view }) {
     const order = await storage.getOrderById(organizationId, orderId);
     if (!order) throw new StaffOperationError(404, 'Order not found');
+    const orderNumber=order.displayNumber??order.orderNumber;
+    const sourceLink={entityId:order.id,entityType:'order',label:`Order ${orderNumber}`,href:`/orders/${encodeURIComponent(order.id)}`};
+    if(view==='readiness') {
+      const summary=buildOrderReadinessLights(order);
+      const actionLines=orderActionNeededLines(order.lineItems).slice(0,25).map(({line,state})=>({lineItemId:line.id,state}));
+      return {orderNumber,summary,actionLines,omittedActionLines:summary.actionNeededCount-actionLines.length,proofSource:'proofStatus' in order && order.proofStatus && 'proofStatusLabel' in order && order.proofStatusLabel?'native':'ui_fallback',sourceLink,
+        proofNavigation:summary.proof.openProofingAvailable && summary.proof.lineItemId?`/production/proofing?${new URLSearchParams({lineItemId:summary.proof.lineItemId,slice:'all'})}`:null};
+    }
     const billing = await readOrderBillingDecision({ organizationId, orderId });
     const detail = { ...order, billingStatus: billing?.target ?? order.billingStatus };
+    if(view==='summary')return {id:order.id,orderNumber,state:order.state,statusPillValue:order.statusPillValue,customerId:order.customerId,dueDate:order.dueDate,billingStatus:detail.billingStatus,total:order.total,sourceLink};
     return projectStaffOrder((await projectOrderShipmentTracking(organizationId, await projectOrderCreditHolds(organizationId, [detail])))[0]);
   },
+  sourceLinks:(data,i)=>i.view?[(data as {sourceLink:{entityId:string;label:string;href:string}}).sourceLink]:[],
 });
+
+export function registerCurrentOrderStatus(ops: StaffOperationRegistry) {
+  const status = z.object({orderNumber:z.string(),state:z.string(),statusPillValue:z.string().nullable()});
+  const view = status.extend({ orderId: z.string() }).strict();
+  const detailFields = status.extend({ id:z.string(),displayNumber:z.string().nullish() });
+  const load = async (actor: StaffOperationActor, orderId: string) => {
+    let detail: z.infer<typeof detailFields>;
+    try { detail = detailFields.parse(await ops.read(orderDetail.id, actor, { orderId })); }
+    catch (error) { if (error instanceof StaffOperationError && error.status === 404) return null; throw error; }
+    if (detail.id !== orderId) throw new StaffOperationError(404, 'Order not found');
+    return view.parse({ orderId, orderNumber: detail.displayNumber ?? detail.orderNumber, state: detail.state, statusPillValue: detail.statusPillValue });
+  };
+  ops.registerComposedRead({ ...staff, id: 'orders.current_status', transports: [], input: z.object({}).strict(),
+    description: 'Read the saved workflow state and assigned status pill of the open order. If no order is open, ask which order is meant.',
+    available: () => ops.implementsRead(orderDetail),
+    retainProjection: true, evidence: {
+      version: 1, capture(data,_input,actor) { return {view:0,rows:actor?.currentOrderId ? [{ref:actor.currentOrderId,fingerprint:fingerprint(data)}] : []}; },
+      async reauthorize(actor,{view,rows}) { return view===0 && (rows.length===0 || (rows.length===1 && fingerprint(await load(actor,rows[0].ref))===rows[0].fingerprint)); },
+    },
+    recordLink(data) { const {orderId, orderNumber} = view.parse(data); return { entityType:'order' as const, entityId: orderId, label: `Order ${orderNumber}`, href: `/orders/${encodeURIComponent(orderId)}` }; },
+    read: actor => actor.currentOrderId ? load(actor, actor.currentOrderId) : null,
+  });
+}
 
 export const orderDeadline = defineStaffRead({ ...staff, id: 'orders.deadlineContext', description: 'Read the organization timezone for order deadlines.',
   pureReadFields:{},

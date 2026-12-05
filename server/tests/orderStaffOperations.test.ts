@@ -50,6 +50,19 @@ test('protected edits reject repeated line targets and actor injection before an
   await expect(registry.preview(setOrderListNote.id, actor, { orderId: 'o', listLabel: 'label', userId: 'other' })).rejects.toMatchObject({ status: 400 });
 });
 
+test('a paged order summary rechecks the displayed fields, not unrelated data on the full record', async () => {
+  const {orderListContract}=await import('../operations/orders');
+  const scoped=new StaffOperationRegistry();
+  const record={id:'ede1cefe-a51b-4744-921f-ddaaa1dab2f4',orderNumber:'42',state:'open',statusPillValue:'Design',privateField:'internal'};
+  scoped.register(orderListContract(async(org,_args,_media,ids)=>({items:org===actor.organizationId&&(!ids||ids.includes(record.id))?[record]:[],totalCount:45,page:2,pageSize:1,totalPages:45,hasNext:true,hasPrev:true})));
+  const {receipt}=await scoped.readWithReceipt('orders.list',actor,{view:'summary',page:2,pageSize:1});
+  expect(receipt).not.toBeNull();
+  record.privateField='changed';
+  await expect(scoped.verifyReadReceipt('orders.list',actor,receipt)).resolves.toBeUndefined();
+  record.statusPillValue='Production';
+  await expect(scoped.verifyReadReceipt('orders.list',actor,receipt)).rejects.toMatchObject({status:403});
+});
+
 test('metadata review cannot change commercial fields and canonical header and timeline writes share the transaction', async () => {
   await expect(registry.preview('orders.editMetadata', actor, { orderId: 'o', changes: { discount: '5' } })).rejects.toMatchObject({ status: 400 });
   const row = { orderNumber: '102', poNumber: 'Before', customerId: 'c', updatedAt: new Date(0) };
