@@ -63,6 +63,7 @@ import {
 import type { FileRole, FileSide } from "../lib/supabaseObjectHelpers";
 import { ObjectStorageService, ObjectNotFoundError } from "../objectStorage";
 import { ObjectPermission } from "../objectAcl";
+import { legacyObjectSelection, objectPolicy, publishObjectPolicy } from '../operations/objectPermissions';
 import { resolveLocalStoragePath } from "../services/localStoragePath";
 import { storageApplicationService } from "../services/storage/StorageApplicationService";
 import { canonicalFileReadResolver } from "../services/storage/CanonicalFileReadResolver";
@@ -270,6 +271,8 @@ export async function registerAttachmentRoutes(
   staffOperationsFor(app).register(quoteFileLinks);
   staffOperationsFor(app).register(selectedOriginals);
   staffOperationsFor(app).register(assetTransfer);
+  staffOperationsFor(app).register(objectPolicy);
+  staffOperationsFor(app).register(publishObjectPolicy);
 
   app.patch("/api/quotes/:quoteId/line-items/:lineItemId/attachments/:attachmentId/artwork-allocation", isAuthenticated, tenantContextMiddleware, async (req: any, res) => {
     const organizationId = getRequestOrganizationId(req);
@@ -1252,30 +1255,29 @@ export async function registerAttachmentRoutes(
    * Set ACL policy for an object (GCS only)
    * Admin-only endpoint
    */
-  // Object paths are not tenant-scoped by this legacy endpoint. Keep its
-  // established global-admin boundary until object ownership is enforced.
-  app.post("/api/objects/acl", isAuthenticated, platformIsAdmin, async (req: any, res) => {
+  app.get('/api/objects/acl/:fileRecordId', isAuthenticated, platformIsAdmin, tenantContextMiddleware, async (req: any, res) => {
     try {
-      const { objectPath } = req.body;
-      if (typeof objectPath !== "string" || !objectPath) {
-        return res.status(400).json({ message: "objectPath is required" });
+      res.json(await staffOperationsFor(app).read(objectPolicy.id, staffActorFromRequest(req), req.params));
+    } catch (e) {
+      res.status(e instanceof StaffOperationError ? e.status : 500).json({ message: 'Object policy unavailable' });
+    }
+  });
+  app.post("/api/objects/acl", isAuthenticated, platformIsAdmin, tenantContextMiddleware, async (req: any, res) => {
+    try {
+      const actor = staffActorFromRequest(req);
+      const { path, selection, publicationId } = await withOperationalEventScope(() => db.transaction(async tx => {
+        const target = await legacyObjectSelection(actor, req.body, tx);
+        const {publicationId} = await staffOperationsFor(app).execute(publishObjectPolicy.id, actor, target.selection, tx) as {publicationId:string};
+        return {...target,publicationId};
+      }));
+      const current = await staffOperationsFor(app).read(objectPolicy.id,actor,selection) as {visibility:string;ownerId:string|null;publication?:{id:string;state:string}};
+      if (current.publication?.id !== publicationId) throw new StaffOperationError(409,'Publication target changed');
+      if (current.publication.state !== 'applied' || current.visibility !== 'public' || current.ownerId !== actor.userId) {
+        return res.status(current.publication.state === 'queued' ? 202 : 409).json({publicationId,state:current.publication.state,message:'Publication not confirmed'});
       }
-
-      const userId = getUserId(req.user);
-      if (!userId) {
-        return res.status(401).json({ message: "Unauthorized" });
-      }
-      const objectStorageService = new ObjectStorageService();
-
-      const normalizedPath = await objectStorageService.trySetObjectEntityAclPolicy(objectPath, {
-        owner: userId,
-        visibility: "public",
-      });
-
-      res.json({ path: normalizedPath });
-    } catch (error) {
-      console.error("Error setting object ACL:", error);
-      res.status(500).json({ message: "Failed to set object ACL" });
+      res.json({ path });
+    } catch (e) {
+      res.status(e instanceof StaffOperationError ? e.status : 500).json({ message: e instanceof StaffOperationError ? e.message : 'Failed to set object ACL' });
     }
   });
 

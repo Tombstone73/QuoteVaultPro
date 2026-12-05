@@ -25,6 +25,11 @@ export function staffBatchReceipt<T extends object>(result:T,rows:readonly ('upd
   summaries.set(result,`Reviewed rows (${groups.join('; ')}). Customer rule: ${learning}.`);return result;
 }
 export function staffBatchSummary(value:unknown){return typeof value==='object'&&value!==null?summaries.get(value):undefined;}
+export function objectPublicationReceipt(id:string, state:string) {
+  const receipt = { publicationId:id, state };
+  summaries.set(receipt,state === 'applied' ? 'Canonical object policy verified as applied.' : `Publication ${id} recorded. Application is not confirmed; inspect the object policy before retrying.`);
+  return receipt;
+}
 // Receipts outlive the browser request. Only server-owned enums and flags belong here.
 export function stripeReadinessReceipt<T extends {mode:string;connected:boolean;readyForPayments:boolean;chargesEnabled:boolean;payoutsEnabled:boolean;browserAvailable:boolean}>(result:T) {
   const mode = result.mode === 'live' ? 'live' : result.mode === 'test' ? 'test' : 'unknown';
