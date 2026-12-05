@@ -25,7 +25,7 @@ type PricingFormula = any;
 const NO_CUSTOMER_OPTIONS_WARNING = "NO_CUSTOMER_OPTIONS";
 
 export interface ExportMapperContext {
-  db: typeof DbType;
+  db: Pick<typeof DbType,'select'>;
   organizationId: string;
   orgName?: string;
 }

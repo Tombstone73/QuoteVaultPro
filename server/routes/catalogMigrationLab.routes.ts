@@ -1,7 +1,8 @@
 import type { Express, Request, Response, NextFunction } from "express";
 import { z } from "zod";
 import { and, eq, or, sql } from "drizzle-orm";
-import { registerIntakeStaffOperations, intakeCleanupFilter } from "../services/productIntakeWizard/intakeStaffOperations";
+import { registerIntakeStaffOperations, intakeCleanupFilter, intakeActorFromRequest, hasIntakeAuthority } from "../services/productIntakeWizard/intakeStaffOperations";
+import { staffOperationsFor, StaffOperationError, type StaffOperationTransaction } from '../operations';
 import { catalogMigrationLabAnalyzerRequestSchema, type CatalogMigrationLabAnalyzerRequest } from "@shared/catalogMigrationLabSchemas";
 import {
   productIntakeAnswersPatchRequestSchema,
@@ -46,6 +47,7 @@ import type { AiProviderAdapter } from "../services/ai/providers/AiProviderAdapt
 import type { ProductIntakeAiReadiness } from "@shared/productIntakeWizardSchemas";
 
 type RouteMiddleware = {
+  transaction?: <T>(work:(tx:StaffOperationTransaction)=>Promise<T>)=>Promise<T>;
   isAuthenticated: (req: Request, res: Response, next: NextFunction) => void;
   tenantContext: (req: Request, res: Response, next: NextFunction) => void;
   assertInternalUser: (req: Request, res: Response) => boolean;
@@ -72,9 +74,7 @@ function byteLength(value: string): number {
 
 function canAccessCatalogMigrationLab(req: Request): boolean {
   const user = req.user as any;
-  if (user?.isPlatformAdmin || user?.isPlatformDeveloper) return true;
-  const role = String((req as any).orgRole ?? (req as any).actorOrgRole ?? user?.role ?? "").toLowerCase();
-  return role === "owner" || role === "admin";
+  return hasIntakeAuthority((req as Request & {actorOrgRole?:string}).actorOrgRole ?? req.orgRole,user?.isPlatformAdmin,user?.isPlatformDeveloper);
 }
 
 function requireCatalogMigrationLabAccess(req: Request, res: Response): boolean {
@@ -121,6 +121,7 @@ async function safeCurrentDatabaseIdentifier(): Promise<string | null> {
 }
 
 function handleProductIntakeRouteError(error: any, res: Response, fallbackMessage: string) {
+  if(error instanceof StaffOperationError) return res.status(error.status).json({success:false,message:error.message,errorCode:error.status===404?'SESSION_NOT_FOUND':'UNKNOWN_SOURCE_SHAPE'});
   if (error instanceof SyntaxError) {
     return res.status(400).json({
       success: false,
@@ -184,7 +185,10 @@ async function loadReferenceData(organizationId: string, database: Pick<typeof d
 }
 
 export function registerCatalogMigrationLabRoutes(app: Express, middleware: RouteMiddleware) {
-  registerIntakeStaffOperations(app, middleware.getReferenceData ?? loadReferenceData);
+  const operations=staffOperationsFor(app);
+  const transaction=middleware.transaction ?? (<T>(work:(tx:StaffOperationTransaction)=>Promise<T>)=>db.transaction(work,{isolationLevel:'serializable'}));
+  const write=(req:Request,id:string,input:unknown)=>transaction(tx=>operations.execute(id,intakeActorFromRequest(req),input,tx));
+  const read=(req:Request,id:string,input:unknown)=>operations.read(id,intakeActorFromRequest(req),input);
   const getReferenceData = middleware.getReferenceData ?? loadReferenceData;
   const intakeSessionStore = middleware.productIntakeSessionStore ?? createDbProductIntakeSessionStore();
   const intakeDiagnosticsStore = middleware.productIntakeDiagnosticsStore ?? createDbProductIntakeAiDiagnosticsStore();
@@ -196,6 +200,7 @@ export function registerCatalogMigrationLabRoutes(app: Express, middleware: Rout
       ? middleware.productIntakeAiReadinessResolver({ organizationId, userId, databaseIdentifier })
       : resolveProductIntakeAiReadiness({ organizationId, userId, databaseIdentifier })
   );
+  registerIntakeStaffOperations(app,getReferenceData,{...middleware,runAnalysis:async params=>generateProductIntakeBriefWithRun({...params,sourceFingerprint:fingerprintProductIntakeRequest(params.request,params.analyzer),provider:middleware.productIntakeAiProvider,diagnosticsStore:intakeDiagnosticsStore,aiReadiness:await getAiReadiness(params.orgId,params.createdByUserId ?? null,await safeCurrentDatabaseIdentifier())})});
 
   app.post(
     "/api/admin/catalog-migration-lab/analyze",
@@ -288,41 +293,9 @@ export function registerCatalogMigrationLabRoutes(app: Express, middleware: Rout
           });
         }
 
-        const userId = requestUserId(req);
-        const databaseIdentifier = await safeCurrentDatabaseIdentifier();
-        const aiReadiness = await getAiReadiness(organizationId, userId, databaseIdentifier);
-        const referenceData = await getReferenceData(organizationId);
-        let analyzer = null;
-        if (parsed.sourceType !== "text_description") {
-          const analyzerRequest = parsed.analyzerRequest ?? catalogMigrationLabAnalyzerRequestSchema.parse({
-            adapter: "infoflo-json",
-            fileName: parsed.fileName,
-            jsonText: parsed.jsonText,
-            sourceJson: parsed.sourceJson,
-          });
-          analyzer = analyzeCatalogMigrationSource(analyzerRequest, referenceData);
-        }
-
-        const sourceFingerprint = fingerprintProductIntakeRequest(parsed, analyzer);
-        const { brief, aiRun } = await generateProductIntakeBriefWithRun({
-          orgId: organizationId,
-          request: parsed,
-          analyzer,
-          templates: referenceData.templates ?? [],
-          materials: referenceData.materials ?? [],
-          sourceFingerprint,
-          provider: middleware.productIntakeAiProvider,
-          diagnosticsStore: intakeDiagnosticsStore,
-          createdByUserId: userId,
-          aiReadiness,
-        });
-        const intakeSession = await intakeSessionStore.createFromAnalysis({
-          organizationId,
-          userId,
-          request: parsed,
-          analyzer,
-          brief,
-        });
+        const intakeSession = await write(req,'product_intake.start',{request:parsed,useConfiguredAnalysis:true}) as Awaited<ReturnType<ProductIntakeSessionStore['createFromAnalysis']>> & Awaited<ReturnType<typeof generateProductIntakeBriefWithRun>> & {analyzer:ReturnType<typeof analyzeCatalogMigrationSource>|null};
+        const {analyzer,brief,aiRun}=intakeSession;
+        const sourceFingerprint=fingerprintProductIntakeRequest(parsed,analyzer);
         try {
           await intakeDiagnosticsStore.attachRecentToSession({
             organizationId,
@@ -404,8 +377,7 @@ export function registerCatalogMigrationLabRoutes(app: Express, middleware: Rout
           return res.status(400).json({ success: false, message: "Missing organization context.", errorCode: "UNKNOWN_SOURCE_SHAPE" });
         }
 
-        const filters = productIntakeSessionListQuerySchema.parse(req.query ?? {});
-        const sessions = await intakeSessionStore.listSessions(organizationId, filters);
+        const sessions = await read(req,'product_intake.list',req.query ?? {});
         return res.json({ success: true, data: { sessions } });
       } catch (error: any) {
         const handled = handleProductIntakeRouteError(error, res, "Invalid intake session filters.");
@@ -428,7 +400,7 @@ export function registerCatalogMigrationLabRoutes(app: Express, middleware: Rout
           return res.status(400).json({ success: false, message: "Missing organization context.", errorCode: "UNKNOWN_SOURCE_SHAPE" });
         }
 
-        const detail = await intakeSessionStore.getSessionDetail(organizationId, req.params.id);
+        const detail = await read(req,'product_intake.inspect',{sessionId:req.params.id}) as Awaited<ReturnType<ProductIntakeSessionStore['getSessionDetail']>>;
         if (!detail) return res.status(404).json({ success: false, message: "Product Intake session not found.", errorCode: "SESSION_NOT_FOUND" });
         let diagnostics: Awaited<ReturnType<ProductIntakeAiDiagnosticsStore["listRecent"]>> = [];
         try {
@@ -458,13 +430,7 @@ export function registerCatalogMigrationLabRoutes(app: Express, middleware: Rout
           return res.status(400).json({ success: false, message: "Missing organization context.", errorCode: "UNKNOWN_SOURCE_SHAPE" });
         }
 
-        const parsed = productIntakeAnswersPatchRequestSchema.parse(req.body ?? {});
-        const detail = await intakeSessionStore.upsertAnswers({
-          organizationId,
-          sessionId: req.params.id,
-          userId: requestUserId(req),
-          answers: parsed.answers,
-        });
+        const detail = await write(req,'product_intake.answer',{sessionId:req.params.id,form:req.body ?? {}});
         if (!detail) return res.status(404).json({ success: false, message: "Product Intake session not found.", errorCode: "SESSION_NOT_FOUND" });
         return res.json({ success: true, data: detail });
       } catch (error: any) {
@@ -514,12 +480,7 @@ export function registerCatalogMigrationLabRoutes(app: Express, middleware: Rout
           return res.status(400).json({ success: false, message: "Missing organization context.", errorCode: "UNKNOWN_SOURCE_SHAPE" });
         }
 
-        const result = await intakeDraftCreator.createDraftFromSession({
-          organizationId,
-          sessionId: req.params.id,
-          userId: requestUserId(req),
-          userName: requestUserName(req),
-        });
+        const result = await write(req,'product_intake.create_draft',{sessionId:req.params.id}) as Awaited<ReturnType<ProductIntakeDraftCreator['createDraftFromSession']>>;
         const detail = await intakeSessionStore.getSessionDetail(organizationId, req.params.id);
         if (!detail) {
           return res.status(500).json({ success: false, message: "Draft was created, but the Product Intake session could not be reloaded.", errorCode: "SESSION_RELOAD_FAILED" });
@@ -555,10 +516,7 @@ export function registerCatalogMigrationLabRoutes(app: Express, middleware: Rout
           return res.status(400).json({ success: false, message: "Missing organization context.", errorCode: "UNKNOWN_SOURCE_SHAPE" });
         }
 
-        const review = await intakeDraftReviewService.getDraftReview({
-          organizationId,
-          sessionId: req.params.id,
-        });
+        const review = await read(req,'product_intake.draft_review',{sessionId:req.params.id});
         return res.json({ success: true, data: review });
       } catch (error: any) {
         const handled = handleProductIntakeRouteError(error, res, "Invalid Product Intake draft review request.");
@@ -581,14 +539,7 @@ export function registerCatalogMigrationLabRoutes(app: Express, middleware: Rout
           return res.status(400).json({ success: false, message: "Missing organization context.", errorCode: "UNKNOWN_SOURCE_SHAPE" });
         }
 
-        const parsed = productIntakeDraftPricingPatchRequestSchema.parse(req.body);
-        const review = await intakeDraftReviewService.updateDraftPricing({
-          organizationId,
-          sessionId: req.params.id,
-          base: parsed.base,
-          userId: requestUserId(req),
-          userName: requestUserName(req),
-        });
+        const review = await write(req,'product_intake.draft_pricing',{sessionId:req.params.id,base:req.body?.base});
         return res.json({ success: true, data: review });
       } catch (error: any) {
         const handled = handleProductIntakeRouteError(error, res, "Invalid Product Intake draft pricing request.");
@@ -611,12 +562,7 @@ export function registerCatalogMigrationLabRoutes(app: Express, middleware: Rout
           return res.status(400).json({ success: false, message: "Missing organization context.", errorCode: "UNKNOWN_SOURCE_SHAPE" });
         }
 
-        const result = await intakeDraftReviewService.activateProduct({
-          organizationId,
-          sessionId: req.params.id,
-          userId: requestUserId(req),
-          userName: requestUserName(req),
-        });
+        const result = await write(req,'product_intake.activate',{sessionId:req.params.id});
         return res.json({ success: true, data: result });
       } catch (error: any) {
         const handled = handleProductIntakeRouteError(error, res, "Invalid Product Intake activation request.");
@@ -639,10 +585,7 @@ export function registerCatalogMigrationLabRoutes(app: Express, middleware: Rout
           return res.status(400).json({ success: false, message: "Missing organization context.", errorCode: "UNKNOWN_SOURCE_SHAPE" });
         }
 
-        const link = await intakeDraftReviewService.getDraftLinkForProduct({
-          organizationId,
-          productId: req.params.productId,
-        });
+        const link = await read(req,'product_intake.draft_link',{productId:req.params.productId});
         return res.json({ success: true, data: link });
       } catch (error: any) {
         const handled = handleProductIntakeRouteError(error, res, "Invalid Product Intake product draft-link request.");
@@ -665,11 +608,7 @@ export function registerCatalogMigrationLabRoutes(app: Express, middleware: Rout
           return res.status(400).json({ success: false, message: "Missing organization context.", errorCode: "UNKNOWN_SOURCE_SHAPE" });
         }
 
-        const detail = await intakeSessionStore.abandonSession({
-          organizationId,
-          sessionId: req.params.id,
-          userId: requestUserId(req),
-        });
+        const detail = await write(req,'product_intake.abandon',{sessionId:req.params.id});
         if (!detail) return res.status(404).json({ success: false, message: "Product Intake session not found.", errorCode: "SESSION_NOT_FOUND" });
         return res.json({ success: true, data: detail });
       } catch (error: any) {
@@ -693,10 +632,7 @@ export function registerCatalogMigrationLabRoutes(app: Express, middleware: Rout
           return res.status(400).json({ success: false, message: "Missing organization context.", errorCode: "UNKNOWN_SOURCE_SHAPE" });
         }
 
-        const deleted = await intakeSessionStore.deleteSessions({
-          organizationId,
-          filters: { sessionIds: [req.params.id] },
-        });
+        const deleted = await write(req,'product_intake.cleanup',{filter:{mode:'selected',sessionIds:[req.params.id]}}) as Awaited<ReturnType<ProductIntakeSessionStore['deleteSessions']>>;
         if (deleted.sessions === 0) {
           return res.status(404).json({ success: false, message: "Product Intake session not found.", errorCode: "SESSION_NOT_FOUND" });
         }
@@ -722,13 +658,7 @@ export function registerCatalogMigrationLabRoutes(app: Express, middleware: Rout
           return res.status(400).json({ success: false, message: "Missing organization context.", errorCode: "UNKNOWN_SOURCE_SHAPE" });
         }
 
-        const parsed = intakeCleanupFilter.parse(req.body ?? {});
-        const filters: ProductIntakeSessionDeleteFilters = parsed.mode === "selected"
-          ? { sessionIds: parsed.sessionIds }
-          : parsed.mode === "abandoned"
-            ? { status: "abandoned" }
-            : { briefSource: "rule_based_fallback" };
-        const deleted = await intakeSessionStore.deleteSessions({ organizationId, filters });
+        const deleted = await write(req,'product_intake.cleanup',{filter:req.body ?? {}});
         return res.json({ success: true, data: { deleted } });
       } catch (error: any) {
         const handled = handleProductIntakeRouteError(error, res, "Invalid Product Intake bulk delete request.");

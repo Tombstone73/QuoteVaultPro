@@ -101,7 +101,7 @@ describe("normal live Product Save", () => {
     tree.nodes = {finish:{id:'finish', key:'finish', label:'Finish', kind:'question', type:'INPUT', status:'ENABLED',input:{type:'select',valueType:'ENUM',selectionKey:'finish',defaultValue:'matte'},choices:[{value:'matte',label:'Matte'},{value:'gloss',label:'Gloss'}],pricingImpact:[],weightImpact:[]}};
     tree.rootNodeIds = ['finish'];
     const name = 'products.edit_live_configuration';
-    const input = {productId:'product', mutations:[{kind:'set_default',input:'Finish',choice:'Gloss'}],confirmWarnings:true};
+    const input = {productId:'product', builder:{options:[{kind:'set_default',input:'Finish',choice:'Gloss'}]},confirmWarnings:true};
     const prepared = await database.transaction((tx:any) => ops.preview(name,actor,input,tx));
     expect(prepared.preview.details.changes).toEqual([expect.objectContaining({before:'Matte',after:'Gloss'})]);
     expect(state().versions).toHaveLength(0);

@@ -497,6 +497,7 @@ function buildApp(
   };
 
   registerCatalogMigrationLabRoutes(app, {
+    transaction: async work=>work({} as never), // In-memory services injected below; PG suite exercises the real transaction.
     isAuthenticated,
     tenantContext,
     assertInternalUser,
@@ -532,7 +533,7 @@ test('staff wizard start reviews native questions without creating a session or 
   const sessions = makeMemoryProductIntakeSessionStore();
   const registry = staffOperationsFor(buildApp({}, sessions));
   const actor = {organizationId:'org_1',userId:'user_1',organizationRole:'admin',permissions:[]};
-  const input = {description:'13oz banner with corner grommets and hems. Charge $4 per square foot.'};
+  const input = {request:{sourceType:'text_description',description:'13oz banner with corner grommets and hems. Charge $4 per square foot.'}};
   const first = await registry.preview('product_intake.start',actor,input);
   expect(first).toEqual(await registry.preview('product_intake.start',actor,input));
   expect(first.preview.details.brief).toMatchObject({source:'rule_based_fallback'});

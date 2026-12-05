@@ -1,20 +1,31 @@
 import { createHash } from 'node:crypto';
-import type { Express } from 'express';
+import type { Express, Request } from 'express';
 import { z } from 'zod';
-import { productIntakeDraftPricingPatchRequestSchema, productIntakeSessionListQuerySchema, productIntakeWizardAnalyzeRequestSchema } from '@shared/productIntakeWizardSchemas';
+import { productIntakeAnswersPatchRequestSchema, productIntakeDraftPricingPatchRequestSchema, productIntakeSessionListQuerySchema, productIntakeWizardAnalyzeRequestSchema } from '@shared/productIntakeWizardSchemas';
 import { db } from '../../db';
 import { boundedStaffDocument } from '../../operations/boundedStaffDocument';
-import { analyzeCatalogMigrationSource } from '../catalogMigrationLab/analyzer';
+import { analyzeCatalogMigrationSource, CATALOG_MIGRATION_LAB_MAX_SOURCE_BYTES } from '../catalogMigrationLab/analyzer';
 import { and, eq, inArray, sql } from 'drizzle-orm';
-import { productIntakeSessions, productIntakeQuestions, productIntakeAnswers, productIntakeAiDiagnostics } from '@shared/schema';
-import { defineStaffProtected, defineStaffRead, staffOperationsFor, StaffOperationError, type StaffOperationActor, type StaffOperationTransaction } from '../../operations';
+import { productIntakeSessions, productIntakeQuestions, productIntakeAnswers, productIntakeAiDiagnostics, users } from '@shared/schema';
+import { defineStaffProtected, defineStaffRead, staffOperationsFor, staffActorFromRequest, StaffOperationError, type StaffOperationActor, type StaffOperationTransaction } from '../../operations';
 import { createDbProductIntakeDraftCreator, prepareIntakeDraft } from './productIntakeDraftService';
 import { createDbProductIntakeDraftReviewService } from './productIntakeDraftReviewService';
 import { createDbProductIntakeSessionStore, generateProductIntakeQuestions, resolveProductIntakeAnswersForPersistence } from './productIntakeSessionService';
 import { generateProductIntakeBrief, type ProductIntakeBriefInput } from './productIntakeBriefService';
+import { catalogMigrationLabAnalyzerRequestSchema } from '@shared/catalogMigrationLabSchemas';
 
 const basePath = '/api/admin/product-intake-wizard';
-const policy = {available: (actor: StaffOperationActor) => ['owner', 'admin'].includes(actor.organizationRole ?? ''), authorize: () => { /* All targets are tenant-scoped by the wizard services. */ }};
+export function hasIntakeAuthority(role:unknown,platformAdmin:unknown,platformDeveloper:unknown) {
+  return role==='owner' || role==='admin' || platformAdmin===true || platformDeveloper===true;
+}
+export function intakeActorFromRequest(req:Request) {
+  return staffActorFromRequest(req);
+}
+const policy = {available: async(actor:StaffOperationActor,tx?:StaffOperationTransaction) => {
+  if(hasIntakeAuthority(actor.organizationRole,false,false)) return true;
+  const [user]=await (tx ?? db).select({admin:users.isPlatformAdmin,developer:users.isPlatformDeveloper}).from(users).where(eq(users.id,actor.userId)).limit(1).catch(()=>[]);
+  return hasIntakeAuthority(null,user?.admin,user?.developer);
+}, authorize: () => { /* All targets are tenant-scoped by the wizard services. */ }};
 const session = z.object({sessionId: z.string().min(1).max(160)}).strict();
 export const intakeCleanupFilter = z.discriminatedUnion('mode',[
   z.object({mode:z.literal('selected'),sessionIds:z.array(z.string().min(1)).min(1).max(200)}).strict(),
@@ -24,10 +35,10 @@ const target = (actor: StaffOperationActor, sessionId: string) => ({organization
 const revision = (value: unknown) => createHash('sha256').update(JSON.stringify(value, (_k, v) => v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.keys(v).sort().map(k => [k,v[k]])) : v)).digest('hex');
 type References = Partial<Pick<ProductIntakeBriefInput, 'templates' | 'materials'>>;
 
-export function registerIntakeStaffOperations(app: Express, references: (org: string, database?: Pick<typeof db,'select'>) => Promise<References>) {
+export function registerIntakeStaffOperations(app: Express, references: (org: string, database?: Pick<typeof db,'select'>) => Promise<References>, dependencies:{productIntakeSessionStore?:ReturnType<typeof createDbProductIntakeSessionStore>;productIntakeDraftReviewService?:ReturnType<typeof createDbProductIntakeDraftReviewService>;productIntakeDraftCreator?:ReturnType<typeof createDbProductIntakeDraftCreator>;runAnalysis?:(input:ProductIntakeBriefInput)=>Promise<Awaited<ReturnType<typeof import('./productIntakeBriefService').generateProductIntakeBriefWithRun>>>} = {}) {
   const registry = staffOperationsFor(app);
-  const store = (tx?: StaffOperationTransaction) => createDbProductIntakeSessionStore(tx ?? db);
-  const review = (tx?: StaffOperationTransaction) => createDbProductIntakeDraftReviewService(tx ?? db);
+  const store = (tx?: StaffOperationTransaction) => dependencies.productIntakeSessionStore ?? createDbProductIntakeSessionStore(tx ?? db);
+  const review = (tx?: StaffOperationTransaction) => dependencies.productIntakeDraftReviewService ?? createDbProductIntakeDraftReviewService(tx ?? db);
   async function cleanup(actor:StaffOperationActor, filter:z.infer<typeof intakeCleanupFilter>, tx?:StaffOperationTransaction) {
     const database=tx ?? db;
     const sessions=await database.select({id:productIntakeSessions.id,status:productIntakeSessions.status,updatedAt:productIntakeSessions.updatedAt,productId:productIntakeSessions.createdProductId}).from(productIntakeSessions).where(and(eq(productIntakeSessions.organizationId,actor.organizationId),filter.mode==='selected' ? inArray(productIntakeSessions.id,filter.sessionIds) : filter.mode==='abandoned' ? eq(productIntakeSessions.status,'abandoned') : sql`${productIntakeSessions.aiBriefJson}->>'source' = 'rule_based_fallback'`)).orderBy(productIntakeSessions.id);
@@ -37,43 +48,45 @@ export function registerIntakeStaffOperations(app: Express, references: (org: st
     const [questions,answers,diagnostics]=await Promise.all([children(productIntakeQuestions),children(productIntakeAnswers),children(productIntakeAiDiagnostics)]);
     return {sessions,questions,answers,diagnostics};
   }
-  registry.register(defineStaffProtected({...policy,id:'product_intake.cleanup',description:'Delete matching intake sessions, questions, answers, and diagnostics without deleting catalog products.',transports:[{method:'POST',path:`${basePath}/sessions/bulk-delete`}],version:'1',input:z.object({filter:intakeCleanupFilter}).strict(),effects:['Remove the listed intake records and preserve linked products and PBV2 versions'],preview:async(actor,{filter},tx)=>{const details=await cleanup(actor,filter,tx);return {revision:revision(details),summary:`Delete ${details.sessions.length} intake sessions`,details};},execute:async(actor,{filter},tx)=>{
-    const details=await cleanup(actor,filter,tx);
-    const result=await store(tx).deleteSessions({organizationId:actor.organizationId,filters:{sessionIds:details.sessions.map(s=>s.id)}});
-    if ((Object.keys(result) as Array<keyof typeof result>).some(k=>result[k]!==details[k].length)) throw new StaffOperationError(409,'Cleanup did not match reviewed effects');
-    return result;
+  registry.register(defineStaffProtected({...policy,id:'product_intake.cleanup',description:'Delete matching intake sessions, questions, answers, and diagnostics without deleting catalog products.',transports:[{method:'POST',path:`${basePath}/sessions/bulk-delete`},{method:'DELETE',path:`${basePath}/sessions/:id`}],version:'1',input:z.object({filter:intakeCleanupFilter}).strict(),effects:['Remove the listed intake records and preserve linked products and PBV2 versions'],preview:async(actor,{filter},tx)=>{const details=await cleanup(actor,filter,tx);return {revision:revision(details),summary:`Delete ${details.sessions.length} intake sessions`,details};},execute:async(actor,{filter},tx)=>{
+    return store(tx).deleteSessions({organizationId:actor.organizationId,filters:filter.mode==='selected'?{sessionIds:filter.sessionIds}:filter.mode==='abandoned'?{status:'abandoned'}:{briefSource:'rule_based_fallback'}});
   }}));
   const detail = async (actor: StaffOperationActor, id: string, tx?: StaffOperationTransaction) => {
     const result = await store(tx).getSessionDetail(actor.organizationId, id);
     if (!result) throw new StaffOperationError(404, 'Product intake session not found');
     return result;
   };
-  const source = z.object({description:z.string().trim().min(1).max(20000).optional(),sourceJson:boundedStaffDocument(z.record(z.unknown())).optional()}).strict().refine(v=>(v.description !== undefined) !== (v.sourceJson !== undefined),'Provide either text or pasted catalog JSON');
+  const source = z.object({request:boundedStaffDocument(z.record(z.unknown())),useConfiguredAnalysis:z.boolean().default(false)}).strict();
   const analyze = async (actor: StaffOperationActor, input:z.infer<typeof source>, tx?: StaffOperationTransaction) => {
-    const request = productIntakeWizardAnalyzeRequestSchema.parse(input.sourceJson ? {sourceType:'pasted_json',sourceJson:input.sourceJson} : {sourceType:'text_description',description:input.description});
+    const request=productIntakeWizardAnalyzeRequestSchema.parse(input.request);
+    if(Buffer.byteLength(request.description ?? request.jsonText ?? JSON.stringify(request.analyzerRequest ?? request.sourceJson ?? ''),'utf8')>CATALOG_MIGRATION_LAB_MAX_SOURCE_BYTES) throw new StaffOperationError(413,'Source exceeds intake limit');
     const refs = await references(actor.organizationId, tx);
-    const analyzer = input.sourceJson ? analyzeCatalogMigrationSource({adapter:'infoflo-json',sourceJson:input.sourceJson}, {materials:refs.materials}) : null;
-    const brief = await generateProductIntakeBrief({orgId:actor.organizationId, request, analyzer, templates:refs.templates ?? [], materials:refs.materials, provider:null});
-    return {organizationId:actor.organizationId, userId:actor.userId, request, analyzer, brief};
+    const analyzer = request.sourceType==='text_description' ? null : analyzeCatalogMigrationSource(request.analyzerRequest ?? catalogMigrationLabAnalyzerRequestSchema.parse({adapter:'infoflo-json',fileName:request.fileName,jsonText:request.jsonText,sourceJson:request.sourceJson}), {materials:refs.materials});
+    return {orgId:actor.organizationId, request, analyzer, templates:refs.templates ?? [], materials:refs.materials,createdByUserId:actor.userId};
   };
   registry.register(defineStaffProtected({...policy, id:'product_intake.start', version:'1', effects:['Create intake session and its review questions; no catalog product'],
     transports:[{method:'POST', path:`${basePath}/analyze`}], description:'Analyze text or pasted catalog JSON with native deterministic analysis. Uploaded sources and external AI analysis use the native wizard.',
     input:source,
     preview:async (actor, input, tx) => {
-      const {brief,analyzer} = await analyze(actor, input, tx);
-      return {revision:revision([brief,input]), summary:`Start intake for ${brief.productIdentity.likelyProductName.value}`, details:{brief, questions:generateProductIntakeQuestions(brief),source:analyzer ? {kind:'pasted_json', fingerprint:revision(input.sourceJson), counts:analyzer.counts} : {kind:'text_description'}}};
-    }, execute:async (actor, input, tx) => store(tx).createFromAnalysis(await analyze(actor, input, tx)),
+      const params=await analyze(actor,input,tx),brief=await generateProductIntakeBrief({...params,provider:null});
+      return {revision:revision([brief,input]), summary:`Start intake for ${brief.productIdentity.likelyProductName.value}`, details:{brief, questions:generateProductIntakeQuestions(brief),source:{kind:input.request.sourceType,fingerprint:revision(input.request)},configuredAnalysis:input.useConfiguredAnalysis?'On GO the configured provider may receive the source and generate different questions; no product is created.':false}};
+    }, execute:async (actor, input, tx) => {
+      const params=await analyze(actor,input,tx);
+      const run=input.useConfiguredAnalysis && dependencies.runAnalysis ? await dependencies.runAnalysis(params) : {brief:await generateProductIntakeBrief({...params,provider:null}),aiRun:null};
+      const detail=await store(tx).createFromAnalysis({organizationId:actor.organizationId,userId:actor.userId,request:params.request,analyzer:params.analyzer,brief:run.brief});
+      return {...detail,...run,analyzer:params.analyzer};
+    },
   }));
   registry.register(defineStaffRead({...policy, id:'product_intake.list', description:'Find wizard sessions in the current organization.', transports:[{method:'GET',path:`${basePath}/sessions`}], input:productIntakeSessionListQuerySchema.strict(), read:(actor, filters) => store().listSessions(actor.organizationId, filters)}));
   registry.register(defineStaffRead({...policy, id:'product_intake.inspect', description:'Read the current brief, readiness, questions, configured choices and answers.', transports:[{method:'GET',path:`${basePath}/sessions/:id`}], input:session, read:(actor,{sessionId}) => detail(actor,sessionId)}));
   registry.register(defineStaffProtected({...policy, id:'product_intake.answer', description:'Answer current wizard questions using their native keys and choices.', transports:[{method:'PATCH',path:`${basePath}/sessions/:id/answers`}], version:'1',effects:['Update intake answers, corrected brief, questions and readiness'],
-    input:session.extend({answers:z.array(z.object({questionKey:z.string().min(1), answer:z.union([z.string(), z.boolean(), z.number(), z.array(z.string())])}).strict()).min(1).max(100)}).strict(),
-    preview:async (actor,{sessionId,answers},tx) => {
+    input:session.extend({form:boundedStaffDocument(productIntakeAnswersPatchRequestSchema.strict())}).strict(),
+    preview:async (actor,{sessionId,form:{answers}},tx) => {
       const current = await detail(actor,sessionId,tx);
       if (['abandoned','draft_created'].includes(current.session.status)) throw new StaffOperationError(409,'This session is no longer taking answers');
       const resolved = resolveProductIntakeAnswersForPersistence({questions:current.questions, answers});
       return {revision:revision(current), summary:'Update product intake answers', details:{sessionId, answers:resolved.map(({question,answer}) => ({question:question.label, answer}))}};
-    }, execute:(actor,{sessionId,answers},tx) => store(tx).upsertAnswers({...target(actor,sessionId), answers}),
+    }, execute:(actor,{sessionId,form:{answers}},tx) => store(tx).upsertAnswers({...target(actor,sessionId), answers}),
   }));
   registry.register(defineStaffProtected({...policy, id:'product_intake.create_draft',description:'Create the inactive product and its PBV2 DRAFT from the ready wizard session.',transports:[{method:'POST',path:`${basePath}/sessions/:id/create-draft`}], version:'1',effects:['Create inactive product','Create PBV2 draft','Link intake session and record audit'],input:session,
     preview:async (actor,{sessionId},tx) => {
@@ -82,9 +95,11 @@ export function registerIntakeStaffOperations(app: Express, references: (org: st
       const {id:_allocatedId,...product} = prepared.productValues;
       const {updatedAt:_allocatedTime,...meta} = prepared.treeJson.meta ?? {};
       return {revision:revision(prepared), summary:`Create inactive ${prepared.productName} and PBV2 draft`,details:{product, configuration:{...prepared.treeJson,meta}, quality:prepared.draftQuality}};
-    }, execute:(actor,{sessionId},tx) => createDbProductIntakeDraftCreator(tx).createDraftFromSession(target(actor,sessionId)),
+    }, execute:(actor,{sessionId},tx) => (dependencies.productIntakeDraftCreator ?? createDbProductIntakeDraftCreator(tx)).createDraftFromSession(target(actor,sessionId)),
   }));
   registry.register(defineStaffRead({...policy, id:'product_intake.draft_review',description:'Inspect the draft product, PBV2 groups, option values, pricing and publish readiness.',transports:[{method:'GET',path:`${basePath}/sessions/:id/draft-review`}],input:session,read:(actor,{sessionId}) => review().getDraftReview(target(actor,sessionId))}));
+  registry.register(defineStaffRead({...policy,id:'product_intake.draft_link',description:'Find the intake session linked to a product.',transports:[{method:'GET',path:`${basePath}/products/:productId/draft-link`}],input:z.object({productId:z.string().min(1)}).strict(),read:(actor,{productId})=>review().getDraftLinkForProduct({organizationId:actor.organizationId,productId})}));
+  registry.register(defineStaffProtected({...policy,id:'product_intake.abandon',description:'Abandon an intake session.',transports:[{method:'POST',path:`${basePath}/sessions/:id/abandon`}],version:'1',input:session,effects:['Mark the selected intake session abandoned'],preview:async(actor,{sessionId},tx)=>{const before=await detail(actor,sessionId,tx);return {revision:revision(before),summary:'Abandon intake session',details:{sessionId,before:before.session.status,after:'abandoned'}};},execute:(actor,{sessionId},tx)=>store(tx).abandonSession(target(actor,sessionId))}));
   registry.register(defineStaffProtected({...policy, id:'product_intake.activate',description:'Activate an inactive intake product after its PBV2 tree was published.',transports:[{method:'POST',path:`${basePath}/sessions/:id/activate-product`}],input:session,version:'1',effects:['Activate the published intake product and record audit'],
     preview:async (actor,{sessionId},tx) => {
       const current = await review(tx).getDraftReview(target(actor,sessionId));

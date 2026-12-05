@@ -14,7 +14,7 @@ import { productConfigurationChangesSchema } from "./canonicalProductConfigurati
 import { validateCanonicalPbv2OptionConfigurationTree } from "./canonicalPbv2OptionConfigurationOperations";
 import { validateCanonicalProductPublishTarget } from "./canonicalProductPublishOperations";
 
-const saveRequestSchema = z.object({
+export const saveRequestSchema = z.object({
   expectedProductUpdatedAt: z.string().datetime(),
   expectedActiveTreeVersionId: z.string().min(1),
   product: updateProductSchema,
