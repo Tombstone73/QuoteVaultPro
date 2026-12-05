@@ -227,6 +227,28 @@ process.on('uncaughtException', (error) => {
 
       // ===== BACKGROUND WORKERS INITIALIZATION =====
       // All workers gated by workerGates.ts for dev/preview cost control
+      if (isWorkerEnabled('SUPPORT_QUEUE_RECOVERY', true)) {
+        let recovering = false;
+        setInterval(async () => {
+          if (recovering) return;
+          recovering = true;
+          try { await (await import('./services/ai/supportQueueRecovery')).recoverPendingSupportJobs(); }
+          catch { console.warn('[SupportQueue] Pending job recovery deferred.'); }
+          finally { recovering = false; }
+        }, 60000).unref();
+      }
+      if (isWorkerEnabled('STAFF_ACCOUNT_NOTICE', true)) {
+        let running = false;
+        setInterval(async () => {
+          if (running) return;
+          running = true;
+          try {
+            const { deliverStaffAccountNotice } = await import('./services/staffAccountNotice');
+            for (let i = 0; i < 20 && await deliverStaffAccountNotice(); i++) { /* bounded queue drain */ }
+          } catch { console.warn('[StaffAccountNotice] Worker deferred; claimed deliveries will not be retried.'); }
+          finally { running = false; }
+        }, 15000).unref();
+      }
       if (isWorkerEnabled('PORTAL_MAIL', true)) {
         let running = false;
         setInterval(async () => {

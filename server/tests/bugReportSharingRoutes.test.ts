@@ -37,6 +37,8 @@ function zipEntries(buffer: Buffer): Map<string, Buffer> {
 }
 
 jest.unstable_mockModule("../db", () => ({ db: { select } }));
+jest.unstable_mockModule('../services/assistant/assistantToolAdapters',()=>({createStage2AssistantToolAdapters:()=>({})}));
+jest.unstable_mockModule('../services/assistant/operatorCapabilityBindings',()=>({createOperatorCapabilityBindings:()=>[]}));
 jest.unstable_mockModule("../tenantContext", () => ({ getRequestOrganizationId: (req: { organizationId: string }) => req.organizationId }));
 jest.unstable_mockModule("../supabaseStorage", () => ({
   isSupabaseConfigured: () => true,
@@ -74,7 +76,7 @@ describe("bug report sharing routes", () => {
   it('mounts only tenant-admin report business contracts, with status and note fields restricted',async()=>{
     const ops=staffOperationsFor(appFor('org_1','admin'));
     const actor={userId:'user_1',organizationId:'org_1',organizationRole:'admin',permissions:[]};
-    expect((await ops.discover(actor)).map(op=>op.id)).toEqual(['bugReports.addNote','bugReports.detail','bugReports.list','bugReports.notes','bugReports.setStatus','bugReports.shareText']);
+    expect((await ops.discover(actor)).map(op=>op.id)).toEqual(['bugReports.addNote','bugReports.detail','bugReports.list','bugReports.notes','bugReports.package','bugReports.screenshotFile','bugReports.screenshots','bugReports.setStatus','bugReports.shareText']);
     expect(await ops.discover({...actor,organizationRole:'manager'})).toEqual([]);
     expect((await ops.inspect('bugReports.setStatus',actor)).choices.status).toEqual(['open','in_review','resolved','closed']);
     for(const input of [{id:'a',status:'bogus'},{id:'a',status:'open',orgId:'foreign'},{id:'a',status:'open',severity:'critical'}]) await expect(ops.preview('bugReports.setStatus',actor,input)).rejects.toMatchObject({status:400});
@@ -98,7 +100,7 @@ describe("bug report sharing routes", () => {
           const params = dialect.sqlToQuery(condition).params;
           const accessible = params.includes("org_1") && params.includes("bug_1");
           return {
-            limit: async () => accessible && columns.referenceNumber ? [report] : [],
+             limit: async () => accessible && (columns.referenceNumber || columns.screenshotAttachments) ? [report] : [],
             orderBy: async () => accessible && columns.note ? notes : [],
           };
         },
@@ -130,6 +132,27 @@ describe("bug report sharing routes", () => {
     expect(getCurrentReviewForBugReport).toHaveBeenCalledWith("org_1", "bug_1");
     expect(report.status).toBe("open");
     expect(response.headers["cache-control"]).toBe("private, no-store");
+  });
+
+  it('gateway returns non-secret file routes; only an authorized browser fetch reads storage',async()=>{
+    const signed='https://storage.example.com/storage/v1/object/sign/titan-private/org_org_1/bug-screenshots/temp/first.png?token=secret';
+    report.screenshotUrls=[signed,'org_other/bug-screenshots/temp/other.png','https://other.example/image.png?token=secret'];
+    const app=appFor('org_1','admin'),ops=staffOperationsFor(app);
+    const {createCleanCapabilityGateway}=await import('../services/assistant/cleanCapabilityGateway');
+    const gateway=createCleanCapabilityGateway({vision:false,staffOperations:ops});
+    const dispatch=(operation:string,args:Record<string,unknown>,role='admin',org='org_1')=>gateway.execute({toolName:'application.dispatch',arguments:{operation,arguments:args},context:{scope:{organizationId:org,userId:'user_1'},actor:{organizationRole:role},permissions:['assistant.internal_staff'],conversationId:'test'} as any});
+    const screens=await dispatch('bugReports.screenshots',{id:'bug_1'});
+    expect(screens).toMatchObject({status:'succeeded',result:{data:[{url:'/api/bug-reports/bug_1/screenshots/0'}]}});
+    for(const [op,args] of [['bugReports.package',{id:'bug_1'}],['bugReports.screenshotFile',{id:'bug_1',index:0}]] as const){
+      const handoff=await dispatch(op,args);expect(handoff).toMatchObject({status:'succeeded',result:{data:{requiresAuthentication:true}}});expect(JSON.stringify(handoff)).not.toMatch(/token|storage\.example|org_org_1|secret/);
+      expect((await dispatch(op,args,'member')).status).not.toBe('succeeded');expect((await dispatch(op,args,'admin','org_2')).status).not.toBe('succeeded');
+    }
+    expect(downloadFile).not.toHaveBeenCalled();
+    await request(appFor('org_1','member')).get('/api/bug-reports/bug_1/screenshots/0').expect(403);
+    await request(appFor('org_2','admin')).get('/api/bug-reports/bug_1/screenshots/0').expect(404);
+    expect(downloadFile).not.toHaveBeenCalled();
+    const delivered=await request(app).get('/api/bug-reports/bug_1/screenshots/0').expect(200);
+    expect(delivered.body).toEqual(png);expect(downloadFile).toHaveBeenCalledWith('org_org_1/bug-screenshots/temp/first.png');
   });
 
   it("packages multiple original image formats and reports a missing image", async () => {

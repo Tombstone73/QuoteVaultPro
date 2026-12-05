@@ -1,12 +1,17 @@
 import { jest, beforeAll, beforeEach, describe, expect, test } from "@jest/globals";
 import express from "express";
 import request from "supertest";
+import {staffOperationsFor} from '../operations';
+import {withOperationalEventScope} from '../services/operationalDependencyEvents';
 
 const getCurrentBugReview = jest.fn<(...args: any[]) => Promise<any>>();
 const requestBugReview = jest.fn<(...args: any[]) => Promise<any>>();
 const rerunReview = jest.fn<(...args: any[]) => Promise<any>>();
 const enqueue = jest.fn();
 const getCapabilities = jest.fn<(...args: any[]) => Promise<any>>();
+jest.unstable_mockModule('../db',()=>({db:{transaction:async(fn:any)=>fn({})}}));
+jest.unstable_mockModule('../services/assistant/assistantToolAdapters',()=>({createStage2AssistantToolAdapters:()=>({})}));
+jest.unstable_mockModule('../services/assistant/operatorCapabilityBindings',()=>({createOperatorCapabilityBindings:()=>[]}));
 jest.unstable_mockModule('../tenantContext',()=>({getRequestOrganizationId:(req:{organizationId:string})=>req.organizationId}));
 
 class MockAiReviewServiceError extends Error {
@@ -23,6 +28,8 @@ class MockAiReviewServiceError extends Error {
 jest.unstable_mockModule("../services/ai/aiReviewService", () => ({
   AiReviewServiceError: MockAiReviewServiceError,
   aiReviewService: {
+    inTransaction:()=>({requestBugReview,rerunReview}),
+    reviewTarget:async()=>({bug:{referenceNumber:'B-1'}}),
     getCurrentBugReview,
     requestBugReview,
     rerunReview,
@@ -163,5 +170,23 @@ describe("AI review routes", () => {
       email: "admin@example.com",
     }));
     expect(enqueue).toHaveBeenCalledWith({ orgId: "org_1", reviewId: "review_2" });
+  });
+
+  test('start and rerun share ten executions across gateway and HTTP, without charging review preparation',async()=>{
+    const app=buildApp({orgId:'quota-test'}),registry=staffOperationsFor(app);
+    const {createCleanCapabilityGateway}=await import('../services/assistant/cleanCapabilityGateway');
+    const gateway=createCleanCapabilityGateway({vision:false,staffOperations:registry});
+    const actor={organizationId:'quota-test',userId:'user_1',organizationRole:'admin',permissions:['assistant.internal_staff']};
+    const dispatch=(operation:string,role:string)=>gateway.execute({toolName:'application.dispatch',arguments:{operation,arguments:{id:'target'}},context:{scope:{organizationId:actor.organizationId,userId:actor.userId},actor:{organizationRole:role},permissions:actor.permissions,conversationId:'quota'} as any});
+    for(const operation of ['support.startBugReview','support.rerunBugReview']) {
+      expect((await dispatch(operation,'member')).status).not.toBe('succeeded');
+      expect(await dispatch(operation,'admin')).toMatchObject({status:'succeeded',presentation:{cards:[{kind:'action_proposal'}]}});
+    }
+    expect(enqueue).not.toHaveBeenCalled();expect(requestBugReview).not.toHaveBeenCalled();expect(rerunReview).not.toHaveBeenCalled();
+    for(let i=0;i<5;i++)await request(app).post('/api/bug-reports/target/ai-review').expect(202);
+    for(let i=0;i<5;i++)await withOperationalEventScope(()=>registry.execute('support.rerunBugReview',actor,{id:'target'},{} as any));
+    await request(app).post('/api/ai-reviews/target/rerun').expect(429);
+    await expect(withOperationalEventScope(()=>registry.execute('support.startBugReview',actor,{id:'target'},{} as any))).rejects.toMatchObject({status:429});
+    expect(requestBugReview).toHaveBeenCalledTimes(5);expect(rerunReview).toHaveBeenCalledTimes(5);expect(enqueue).toHaveBeenCalledTimes(10);
   });
 });

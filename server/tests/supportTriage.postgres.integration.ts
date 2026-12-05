@@ -1,0 +1,63 @@
+import {jest,expect,test} from '@jest/globals';
+import {randomUUID} from 'node:crypto';
+import express from 'express';
+import request from 'supertest';
+import {eq} from 'drizzle-orm';
+import {organizations,users,userOrganizations,organizationAiSettings,bugReports,feedbackAiReviews,feedbackAiTriageBriefs} from '@shared/schema';
+import {db} from '../db';
+import {staffOperationsFor} from '../operations';
+import {withOperationalEventScope} from '../services/operationalDependencyEvents';
+import {safeTestDatabaseUrl} from './helpers/safeTestDatabase';
+import {dispatchNativeGoFixture} from './helpers/nativeGoFixture';
+
+const url=safeTestDatabaseUrl({TEST_DATABASE_URL:process.env.TEST_DATABASE_URL});
+if(!url||url!==process.env.DATABASE_URL||new URL(url).hostname!=='127.0.0.1')throw Error('Disposable loopback PostgreSQL required');
+const reviewWake=jest.fn(),briefWake=jest.fn();
+jest.unstable_mockModule('../services/ai/aiReviewQueue',()=>({aiReviewQueue:{enqueue:reviewWake}}));
+jest.unstable_mockModule('../services/ai/aiTriageBriefQueue',()=>({aiTriageBriefQueue:{enqueue:briefWake}}));
+jest.unstable_mockModule('../services/ai/aiProviderResolver',()=>({aiProviderResolver:{getCapabilities:async()=>({enabled:true,features:{bugReview:true,triageBrief:true},permissions:{canRunBugReview:true,canGenerateTriageBrief:true}}),resolveProvider:async()=>({enabled:true})}}));
+const {registerAiReviewRoutes}=await import('../routes/aiReviews.routes');
+const {registerAiTriageBriefRoutes}=await import('../routes/aiTriageBriefs.routes');
+const {registerAssistantExecutionRoutes}=await import('../routes/assistantExecution.routes');
+const {createCleanCapabilityGateway}=await import('../services/assistant/cleanCapabilityGateway');
+
+test('staff and gateway use durable pending rows; rollback/replay never wake the native worker twice',async()=>{
+  const organizationId=randomUUID(),userId=randomUUID();
+  await db.insert(organizations).values({id:organizationId,slug:organizationId,name:'Isolated triage'});
+  await db.insert(users).values({id:userId,role:'admin'});
+  await db.insert(userOrganizations).values({userId,organizationId,role:'admin'});
+  await db.insert(organizationAiSettings).values({orgId:organizationId,mode:'printershero_managed',isEnabled:true,assistantEnabled:true});
+  const [bug]=await db.insert(bugReports).values({orgId:organizationId,createdByUserId:userId,createdByEmail:'staff@example.test',title:'Fixture',description:'Synthetic feedback',type:'bug',severity:'high',status:'open',url:'/test',userAgent:'fixture'}).returning();
+  let role='admin'; const identity:express.RequestHandler=(req,_res,next)=>{Object.assign(req,{organizationId,user:{id:userId},orgRole:role});next();};
+  const app=express();app.use(express.json());const auth={isAuthenticated:identity,tenantContext:identity};registerAiReviewRoutes(app,auth);registerAiTriageBriefRoutes(app,auth);registerAssistantExecutionRoutes(app,auth);
+  const ops=staffOperationsFor(app),gateway=createCleanCapabilityGateway({vision:false,staffOperations:ops}),actor={organizationId,userId,organizationRole:'admin',permissions:['assistant.internal_staff']};
+  const reviews=()=>db.select().from(feedbackAiReviews).where(eq(feedbackAiReviews.orgId,organizationId));
+  const briefs=()=>db.select().from(feedbackAiTriageBriefs).where(eq(feedbackAiTriageBriefs.orgId,organizationId));
+  role='member';await request(app).post(`/api/bug-reports/${bug.id}/ai-review`).expect(403);role='admin';
+  expect((await gateway.listAuthorized({...actor,organizationRole:'member'})).entries.map(x=>x.name)).not.toContain('support.startBugReview');
+  await expect(withOperationalEventScope(()=>db.transaction(async tx=>{await ops.execute('support.startBugReview',actor,{id:bug.id},tx);expect(reviewWake).not.toHaveBeenCalled();throw Error('rollback');}))).rejects.toThrow('rollback');
+  expect(await reviews()).toHaveLength(0);expect(reviewWake).not.toHaveBeenCalled();
+  const review=await dispatchNativeGoFixture(app,gateway,actor,'support.startBugReview',{id:bug.id});expect(await reviews()).toHaveLength(0);
+  await review.go().expect(200);await review.go();expect(await reviews()).toHaveLength(1);expect(reviewWake).toHaveBeenCalledTimes(1);
+  const [first]=await reviews();expect(first.status).toBe('pending');await request(app).post(`/api/ai-reviews/${first.id}/rerun`).expect(409);
+  await db.update(feedbackAiReviews).set({status:'completed'}).where(eq(feedbackAiReviews.id,first.id));
+  await request(app).post(`/api/ai-reviews/${first.id}/rerun`).expect(202);expect(await reviews()).toHaveLength(2);expect(reviewWake).toHaveBeenCalledTimes(2);
+  const second=(await reviews()).find(r=>r.id!==first.id)!;
+  await db.update(feedbackAiReviews).set({status:'completed'}).where(eq(feedbackAiReviews.id,second.id));
+  const rerun=await dispatchNativeGoFixture(app,gateway,actor,'support.rerunBugReview',{id:second.id});await rerun.go().expect(200);await rerun.go();
+  expect(await reviews()).toHaveLength(3);expect(reviewWake).toHaveBeenCalledTimes(3);
+  const filters={status:'open',severity:'high',type:'bug',limit:10}; const generation=await dispatchNativeGoFixture(app,gateway,actor,'support.generateTriageBrief',{filters});
+  expect(briefWake).not.toHaveBeenCalled();await generation.go().expect(200);await generation.go();const [one]=await briefs();expect(one.status).toBe('pending');expect(one.reportSnapshot).toEqual([expect.objectContaining({id:bug.id})]);expect(briefWake).toHaveBeenCalledTimes(1);
+  for(let i=0;i<4;i++)await request(app).post('/api/bug-reports/ai-triage-brief').send({filters}).expect(202);
+  await request(app).post('/api/bug-reports/ai-triage-brief').send({filters}).expect(429);await expect(withOperationalEventScope(()=>db.transaction(tx=>ops.execute('support.generateTriageBrief',actor,{filters},tx)))).rejects.toMatchObject({status:429});
+  expect(await briefs()).toHaveLength(5);expect(briefWake).toHaveBeenCalledTimes(5);
+  const queued=(await reviews()).find(r=>r.status==='pending')!;
+  await db.update(feedbackAiTriageBriefs).set({status:'processing'}).where(eq(feedbackAiTriageBriefs.id,one.id));
+  const processReview=jest.spyOn((await import('../services/ai/aiReviewService')).aiReviewService,'processReview').mockResolvedValue(undefined);
+  const processBrief=jest.spyOn((await import('../services/ai/aiTriageBriefService')).aiTriageBriefService,'processBrief').mockResolvedValue(undefined);
+  try {
+    await (await import('../services/ai/supportQueueRecovery')).recoverPendingSupportJobs();
+    expect(processReview.mock.calls).toEqual([[{orgId:organizationId,reviewId:queued.id}]]);
+    expect(processBrief).toHaveBeenCalledTimes(4);expect(processBrief).not.toHaveBeenCalledWith({orgId:organizationId,briefId:one.id});
+  } finally {processReview.mockRestore();processBrief.mockRestore();}
+});

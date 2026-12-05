@@ -19,7 +19,8 @@ import { Router, type Request, type Response, type RequestHandler } from "expres
 import BusBoy from "busboy";
 import path from "path";
 import { promises as fs } from "fs";
-import { randomUUID } from "crypto";
+import { createHash, randomUUID } from "crypto";
+import {supportFileDelivery} from '../services/bugReports/supportFileDelivery';
 import archiver from "archiver";
 import { z } from "zod";
 import { db } from "../db";
@@ -257,13 +258,17 @@ async function storeScreenshot(
   }
 
   // Local-dev fallback: write to disk, return local path
-  const uploadDir = path.resolve(process.cwd(), "uploads", "bug-screenshots", bugReportId);
+  const folder = `${localScreenshotPrefix(orgId)}${bugReportId}`;
+  const uploadDir = path.resolve(process.cwd(), "uploads", "bug-screenshots", folder);
   await fs.mkdir(uploadDir, { recursive: true });
   await fs.writeFile(path.join(uploadDir, filename), fileBuffer);
   
   // Return path format (will be converted to URL at view time)
-  return `local:bug-screenshots/${bugReportId}/${filename}`;
+  return `local:bug-screenshots/${folder}/${filename}`;
 }
+
+function localScreenshotPrefix(orgId:string){return createHash('sha256').update(orgId).digest('hex')+'-';}
+function scopedLocalScreenshot(storagePath:string,orgId:string){return storagePath.startsWith(`local:bug-screenshots/${localScreenshotPrefix(orgId)}`)?safeLocalScreenshotPath(storagePath):null;}
 
 // ─── Route registration ───────────────────────────────────────────────────────
 
@@ -405,7 +410,8 @@ export function registerBugReportRoutes(
       } catch (auditErr) {
         console.error("[BugReports] View audit log failed:", auditErr);
       }
-      return row;
+      const screenshots=visibleScreenshots(row,orgId).map((attachment,index)=>screenshotDescriptor(id,attachment,index));
+      return {...row,screenshotAttachments:screenshots,screenshotUrls:screenshots.map(s=>s.url),screenshotUrl:screenshots[0]?.url??null};
     }
   }));
   operations.register(defineStaffRead({ ...policy, id:'bugReports.shareText', description:'Read formatted share text for an organization bug report.', transports:transport('GET','/:id/share-text'), input:byId,
@@ -482,7 +488,7 @@ export function registerBugReportRoutes(
   }));
 
   // ── Serve locally stored screenshots (dev only) ─────────────────────────────
-  router.get("/screenshot/file/:bugReportId/:filename", isAuthenticated, tenantContext, async (req: Request, res: Response) => {
+  router.get("/screenshot/file/:bugReportId/:filename", isAuthenticated, tenantContext, requireOrgAdmin, async (req: Request, res: Response) => {
     const { bugReportId, filename } = req.params;
 
     // Basic path sanitisation
@@ -490,10 +496,13 @@ export function registerBugReportRoutes(
       return res.status(400).json({ success: false, message: "Invalid path" });
     }
 
-    const filePath = path.resolve(process.cwd(), "uploads", "bug-screenshots", bugReportId, filename);
+    const filePath = scopedLocalScreenshot(`local:bug-screenshots/${bugReportId}/${filename}`,getRequestOrganizationId(req));
+    if(!filePath)return res.sendStatus(404);
     try {
-      await fs.access(filePath);
-      res.sendFile(filePath);
+      const bytes=await fs.readFile(filePath);
+      const ext=imageExtension(bytes);
+      if(!ext || bytes.length>MAX_SCREENSHOT_BYTES)return res.sendStatus(404);
+      res.set({'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff'}).type(ext).send(bytes);
     } catch {
       res.status(404).json({ success: false, message: "Not found" });
     }
@@ -782,9 +791,11 @@ export function registerBugReportRoutes(
     }
   });
 
-  async function loadReportForSharing(req: Request) {
-    return readSharedBugReport(getRequestOrganizationId(req), { id: req.params.id });
-  }
+  const packageDelivery=supportFileDelivery<NonNullable<Awaited<ReturnType<typeof readSharedBugReport>>>>();
+  const fileInput=z.object({id:z.string().regex(/^[A-Za-z0-9_-]+$/)}).strict();
+  const reportPackage=defineStaffRead({...policy,id:'bugReports.package',description:'Open the authenticated bug report ZIP, including available screenshot files.',input:fileInput,transports:transport('GET','/:id/report-package'),
+    async read(actor,{id}){const shared=await readSharedBugReport(actor.organizationId,{id});if(!shared)throw new StaffOperationError(404,'Bug report not found.');return packageDelivery.prepare(`/api/bug-reports/${id}/report-package`,shared);}});
+  operations.register(reportPackage);
 
   // The text and package share the same org-scoped, admin-only source data.
   router.get("/:id/share-text", isAuthenticated, tenantContext, requireOrgAdmin, async (req: Request, res: Response) => {
@@ -801,8 +812,7 @@ export function registerBugReportRoutes(
 
   router.get("/:id/report-package", isAuthenticated, tenantContext, requireOrgAdmin, async (req: Request, res: Response) => {
     try {
-      const shared = await loadReportForSharing(req);
-      if (!shared) return res.status(404).json({ success: false, message: "Bug report not found." });
+      const shared=packageDelivery.take(await operations.read(reportPackage.id,staffActorFromRequest(req),{id:req.params.id}));
 
       // Resolve and validate every image before streaming, so storage errors can be
       // reported in the package rather than producing a broken partial download.
@@ -814,7 +824,7 @@ export function registerBugReportRoutes(
         try {
           let bytes: Buffer;
           if (attachment.storagePath.startsWith("local:")) {
-            const localPath = safeLocalScreenshotPath(attachment.storagePath);
+            const localPath = scopedLocalScreenshot(attachment.storagePath,shared.orgId);
             if (!localPath) throw new Error("Invalid local screenshot path");
             bytes = await fs.readFile(localPath);
           } else {
@@ -859,6 +869,7 @@ export function registerBugReportRoutes(
       }
       await archive.finalize();
     } catch (err) {
+      if(err instanceof StaffOperationError)return res.status(err.status).json({success:false,message:err.message});
       console.error("[BugReports] Report package failed:", err);
       if (!res.headersSent) return res.status(500).json({ success: false, message: "Failed to prepare report package." });
       res.destroy(err instanceof Error ? err : new Error("Report package failed"));
@@ -877,89 +888,37 @@ export function registerBugReportRoutes(
     }
   });
 
-  // ── GET /:id/screenshot-urls (get signed URLs for screenshots) ───────────────
-  /**
-   * Generate signed URLs for bug report screenshots.
-   * Converts stored paths to temporary signed URLs (1 hour expiry).
-   */
-  router.get("/:id/screenshot-urls", isAuthenticated, tenantContext, requireOrgAdmin, async (req: Request, res: Response) => {
-    const orgId = getRequestOrganizationId(req);
-    const { id } = req.params;
-
-    try {
-      const [row] = await db
-        .select({
-          screenshotUrls: bugReports.screenshotUrls,
-          screenshotUrl: bugReports.screenshotUrl,
-          screenshotAttachments: bugReports.screenshotAttachments,
-        })
-        .from(bugReports)
-        .where(and(eq(bugReports.orgId, orgId), eq(bugReports.id, id)))
-        .limit(1);
-
-      if (!row) {
-        return res.status(404).json({ success: false, message: "Bug report not found." });
-      }
-
-      const urls: Array<BugReportScreenshotAttachment & { path: string; url: string }> = [];
-
-      const attachments = row.screenshotAttachments && row.screenshotAttachments.length > 0
-        ? row.screenshotAttachments
-        : row.screenshotUrls && row.screenshotUrls.length > 0
-          ? row.screenshotUrls.map(attachmentFromLegacyPath)
-          : row.screenshotUrl
-            ? [attachmentFromLegacyPath(row.screenshotUrl, 0)]
-            : [];
-
-      // Process metadata attachments first, with path-only legacy fallback above.
-      if (attachments.length > 0) {
-        for (const attachment of attachments.sort((a, b) => a.displayOrder - b.displayOrder)) {
-          const path = attachment.storagePath;
-          // If path is already a full URL (legacy data), pass through
-          if (path.startsWith('http://') || path.startsWith('https://')) {
-            urls.push({ ...attachment, path, url: path });
-            continue;
-          }
-
-          // Handle local dev paths
-          if (path.startsWith('local:')) {
-            const localPath = path.replace('local:', '');
-            const baseUrl = (process.env.APP_URL ?? `${req.protocol}://${req.get("host")}`).replace(/\/$/, "");
-            const parts = localPath.split('/');
-            const bugReportId = parts[1];
-            const filename = parts[2];
-            urls.push({ 
-              ...attachment,
-              path, 
-              url: `${baseUrl}/api/bug-reports/screenshot/file/${bugReportId}/${filename}` 
-            });
-            continue;
-          }
-
-          // Generate signed URL for Supabase path
-          if (isSupabaseConfigured()) {
-            try {
-              const { SupabaseStorageService } = await import("../supabaseStorage");
-              const svc = new SupabaseStorageService(BUG_REPORT_SCREENSHOT_BUCKET);
-              const signedUrl = await svc.getSignedDownloadUrl(path, 3600); // 1 hour
-              urls.push({ ...attachment, path, url: signedUrl });
-            } catch (err) {
-              console.error(`[BugReports] Failed to generate signed URL:`, {
-                bucket: BUG_REPORT_SCREENSHOT_BUCKET,
-                path,
-                error: err
-              });
-              // Skip failed URLs rather than breaking entire request
-            }
-          }
-        }
-      }
-
-      return res.json({ success: true, data: urls });
-    } catch (err) {
-      console.error("[BugReports] Screenshot URL generation failed:", err);
-      return res.status(500).json({ success: false, message: "Failed to generate screenshot URLs." });
-    }
+  async function reportScreenshots(orgId:string,id:string){
+    const [row]=await db.select({screenshotAttachments:bugReports.screenshotAttachments,screenshotUrls:bugReports.screenshotUrls,screenshotUrl:bugReports.screenshotUrl}).from(bugReports).where(and(eq(bugReports.orgId,orgId),eq(bugReports.id,id))).limit(1);
+    if(!row)throw new StaffOperationError(404,'Bug report not found.');
+    return visibleScreenshots(row,orgId);
+  }
+  function visibleScreenshots(row:Pick<typeof bugReports.$inferSelect,'screenshotAttachments'|'screenshotUrls'|'screenshotUrl'>,orgId:string){
+    const list=row.screenshotAttachments?.length?row.screenshotAttachments:(row.screenshotUrls?.length?row.screenshotUrls:row.screenshotUrl?[row.screenshotUrl]:[]).map(attachmentFromLegacyPath);
+    return list.slice().sort((a,b)=>a.displayOrder-b.displayOrder).filter(a=>scopedLocalScreenshot(a.storagePath,orgId)||safeScreenshotObjectPath(a.storagePath,orgId,BUG_REPORT_SCREENSHOT_BUCKET,process.env.SUPABASE_URL));
+  }
+  function screenshotDescriptor(id:string,a:BugReportScreenshotAttachment,index:number){
+    const url='/api/bug-reports/'+encodeURIComponent(id)+'/screenshots/'+index;
+    return {url,path:url,storagePath:url,filename:sanitizeFilename(a.filename.split(/[?#]/)[0],`screenshot-${index+1}`),mimeType:ALLOWED_MIME_TYPES.has(a.mimeType)?a.mimeType:'image/*',displayOrder:a.displayOrder,size:a.size};
+  }
+  const screens=defineStaffRead({...policy,id:'bugReports.screenshots',description:'List authenticated screenshot files without exposing storage locations.',input:fileInput,transports:transport('GET','/:id/screenshot-urls'),
+    async read(actor,{id}){return (await reportScreenshots(actor.organizationId,id)).map((a,i)=>screenshotDescriptor(id,a,i));}});
+  const image=supportFileDelivery<{storagePath:string;orgId:string}>();
+  const screen=defineStaffRead({...policy,id:'bugReports.screenshotFile',description:'Open one authenticated report screenshot.',input:fileInput.extend({index:z.number().int().min(0).max(4)}),transports:transport('GET','/:id/screenshots/:index'),
+    async read(actor,{id,index}){const item=(await reportScreenshots(actor.organizationId,id))[index];if(!item)throw new StaffOperationError(404,'Screenshot unavailable.');return image.prepare('/api/bug-reports/'+id+'/screenshots/'+index,{storagePath:item.storagePath,orgId:actor.organizationId});}});
+  operations.register(screens);operations.register(screen);
+  router.get('/:id/screenshot-urls',isAuthenticated,tenantContext,requireOrgAdmin,async(req,res)=>{
+    try{return res.set('Cache-Control','private, no-store').json({success:true,data:await operations.read(screens.id,staffActorFromRequest(req),{id:req.params.id})});}
+    catch(err){return res.status(err instanceof StaffOperationError?err.status:500).json({success:false,message:'Screenshots unavailable.'});}
+  });
+  router.get('/:id/screenshots/:index',isAuthenticated,tenantContext,requireOrgAdmin,async(req,res)=>{
+    try{const {storagePath,orgId}=image.take(await operations.read(screen.id,staffActorFromRequest(req),{id:req.params.id,index:Number(req.params.index)}));
+      const local=scopedLocalScreenshot(storagePath,orgId),object=safeScreenshotObjectPath(storagePath,orgId,BUG_REPORT_SCREENSHOT_BUCKET,process.env.SUPABASE_URL);
+      if(!local&&(!object||!isSupabaseConfigured()))return res.sendStatus(404);
+      const bytes=local?await fs.readFile(local):await new (await import('../supabaseStorage')).SupabaseStorageService(BUG_REPORT_SCREENSHOT_BUCKET).downloadFile(object!);
+      const ext=imageExtension(bytes);if(!ext||bytes.length>MAX_SCREENSHOT_BYTES)return res.sendStatus(404);
+      return res.set({'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff'}).type(ext).send(bytes);
+    }catch(err){return res.status(err instanceof StaffOperationError?err.status:404).json({success:false,message:'Screenshot unavailable.'});}
   });
 
   // ── PATCH /:id (update status — admin only) ──────────────────────────────────

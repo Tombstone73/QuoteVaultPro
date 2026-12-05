@@ -113,6 +113,13 @@ function tokenUsageFromMetadata(metadata: Record<string, unknown>): {
 }
 
 export class AiTriageBriefService {
+  inTransaction(tx:import('../../operations').StaffOperationTransaction) {
+    return new AiTriageBriefService(new DrizzleAiTriageBriefsRepository(tx),this.provider,this.aiFoundationRepo);
+  }
+
+  async briefTargets(orgId:string,filters:TriageBriefFilters) {
+    return this.repo.listReportsForBrief(orgId,normalizeFilters(filters));
+  }
   constructor(
     private readonly repo: AiTriageBriefsRepository = new DrizzleAiTriageBriefsRepository(),
     private readonly provider: AiProviderAdapter = createConfiguredAiProvider(),

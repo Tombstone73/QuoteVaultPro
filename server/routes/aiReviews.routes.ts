@@ -1,15 +1,15 @@
 import { Router, type Request, type Response, type RequestHandler } from "express";
-import rateLimit, { ipKeyGenerator } from "express-rate-limit";
+import {supportMutationQuota} from '../services/ai/supportMutationQuota';
+import {defineStaffProtected,StaffOperationError} from '../operations';
+import {withOperationalEventScope,afterOperationalCommit} from '../services/operationalDependencyEvents';
+import {createHash} from 'node:crypto';
+import {db} from '../db';
 import { getRequestOrganizationId } from "../tenantContext";
 import { AiReviewServiceError, aiReviewService } from "../services/ai/aiReviewService";
 import { aiReviewQueue } from "../services/ai/aiReviewQueue";
 import { aiProviderResolver } from "../services/ai/aiProviderResolver";
 import {z} from 'zod';
 import {defineStaffRead,staffOperationsFor,staffActorFromRequest} from '../operations';
-
-function getUserId(user: any): string | null {
-  return user?.claims?.sub ?? user?.id ?? null;
-}
 
 function getUserEmail(user: any): string {
   return user?.email ?? user?.claims?.email ?? "";
@@ -20,16 +20,8 @@ function isOrgAdminOrOwner(req: Request): boolean {
   return orgRole === "owner" || orgRole === "admin";
 }
 
-function buildActor(req: Request) {
-  return {
-    userId: getUserId((req as any).user),
-    email: getUserEmail((req as any).user),
-    ipAddress: req.ip ?? null,
-    userAgent: req.get("user-agent") ?? null,
-  };
-}
-
 function handleAiReviewError(res: Response, error: unknown): void {
+  if(error instanceof StaffOperationError){res.status(error.status).json({success:false,message:error.message});return;}
   if (error instanceof AiReviewServiceError) {
     res.status(error.statusCode).json({
       success: false,
@@ -47,22 +39,7 @@ function handleAiReviewError(res: Response, error: unknown): void {
   });
 }
 
-const aiReviewMutationLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 10,
-  standardHeaders: true,
-  legacyHeaders: false,
-  keyGenerator: (req: Request) => {
-    const orgId = (req as any).organizationId ?? "unknown_org";
-    const userId = getUserId((req as any).user) ?? ipKeyGenerator(req.ip ?? "unknown_user");
-    return `${orgId}:${userId}`;
-  },
-  message: {
-    success: false,
-    code: "AI_REVIEW_RATE_LIMITED",
-    message: "Too many AI review requests. Please wait before trying again.",
-  },
-});
+const quota = supportMutationQuota(10, 'AI_REVIEW_RATE_LIMITED', 'Too many AI review requests. Please wait before trying again.');
 
 export function registerAiReviewRoutes(
   app: import("express").Express,
@@ -78,6 +55,30 @@ export function registerAiReviewRoutes(
     async read({organizationId},{id}) { const capabilities=await aiProviderResolver.getCapabilities(organizationId,{canManageSettings:true,canRunBugReview:true});return {review:await aiReviewService.getCurrentBugReview(organizationId,id),featureFlags:{enabled:capabilities.enabled && capabilities.features.bugReview,adminsOnly:true},canRun:capabilities.permissions.canRunBugReview}; }
   });
   operations.register(current);
+
+  for (const [id, description, path] of [
+    ['support.startBugReview','Start an AI bug review','/api/bug-reports/:id/ai-review'],
+    ['support.rerunBugReview','Rerun an AI bug review','/api/ai-reviews/:id/rerun'],
+  ] as const) {
+    const rerun = id === 'support.rerunBugReview';
+    operations.register(defineStaffProtected({id, description, transports:[{method:'POST',path}],version:'1',
+    effects:['Persist pending review','Wake native worker after commit; processing may consume provider usage'],
+    input:z.object({id:z.string().min(1)}).strict(),
+    available:actor=>actor.organizationRole==='owner'||actor.organizationRole==='admin',
+    async authorize(actor){const caps=await aiProviderResolver.getCapabilities(actor.organizationId,{canManageSettings:true,canRunBugReview:true});
+      if(!caps.enabled||!caps.features.bugReview)throw new AiReviewServiceError('AI_BUG_REVIEW_DISABLED','AI bug review is disabled.',503);
+      if(!caps.permissions.canRunBugReview)throw new StaffOperationError(403,'Access denied.');
+    },
+    async preview(actor,input,tx){const owner=tx?aiReviewService.inTransaction(tx):aiReviewService;
+      const target=await owner.reviewTarget(actor.organizationId,input.id,rerun);
+      return {summary:description,details:{reference:target.bug.referenceNumber,id:input.id},revision:createHash('sha256').update(JSON.stringify(target)).digest('hex')};},
+    async execute(actor,input,tx){await quota.charge(actor);const orgId=actor.organizationId, requester={userId:actor.userId,email:actor.email??'',ipAddress:actor.ipAddress,userAgent:actor.userAgent};
+      const service=aiReviewService.inTransaction(tx);
+      const job=rerun?await service.rerunReview(orgId,input.id,requester):await service.requestBugReview({orgId,bugReportId:input.id,actor:requester});
+      afterOperationalCommit(async()=>aiReviewQueue.enqueue({orgId,reviewId:job.id}));
+      return {reviewId:job.id,status:job.status};}
+  }));
+  }
 
   router.get("/bug-reports/:id/ai-review", isAuthenticated, tenantContext, async (req: Request, res: Response) => {
     if (!isOrgAdminOrOwner(req)) {
@@ -95,7 +96,7 @@ export function registerAiReviewRoutes(
     }
   });
 
-  router.post("/bug-reports/:id/ai-review", isAuthenticated, tenantContext, aiReviewMutationLimiter, async (req: Request, res: Response) => {
+  router.post("/bug-reports/:id/ai-review", isAuthenticated, tenantContext, quota.middleware, async (req: Request, res: Response) => {
     const orgId = getRequestOrganizationId(req);
     const capabilities = await aiProviderResolver.getCapabilities(orgId, {
       canManageSettings: isOrgAdminOrOwner(req),
@@ -116,28 +117,15 @@ export function registerAiReviewRoutes(
       });
     }
     try {
-      const review = await aiReviewService.requestBugReview({
-        orgId,
-        bugReportId: req.params.id,
-        actor: buildActor(req),
-      });
-
-      aiReviewQueue.enqueue({ orgId, reviewId: review.id });
-
-      return res.status(202).json({
-        success: true,
-        data: {
-          reviewId: review.id,
-          status: review.status,
-        },
-        message: "AI bug review queued.",
-      });
+      const actor=quota.prepaid({...staffActorFromRequest(req),email:getUserEmail(req.user)});
+      const data=await withOperationalEventScope(()=>db.transaction(tx=>operations.execute('support.startBugReview',actor,{id:req.params.id},tx)));
+      return res.status(202).json({success:true,data,message:'AI bug review queued.'});
     } catch (error) {
       return handleAiReviewError(res, error);
     }
   });
 
-  router.post("/ai-reviews/:id/rerun", isAuthenticated, tenantContext, aiReviewMutationLimiter, async (req: Request, res: Response) => {
+  router.post("/ai-reviews/:id/rerun", isAuthenticated, tenantContext, quota.middleware, async (req: Request, res: Response) => {
     const orgId = getRequestOrganizationId(req);
     const capabilities = await aiProviderResolver.getCapabilities(orgId, {
       canManageSettings: isOrgAdminOrOwner(req),
@@ -158,17 +146,9 @@ export function registerAiReviewRoutes(
       });
     }
     try {
-      const review = await aiReviewService.rerunReview(orgId, req.params.id, buildActor(req));
-      aiReviewQueue.enqueue({ orgId, reviewId: review.id });
-
-      return res.status(202).json({
-        success: true,
-        data: {
-          reviewId: review.id,
-          status: review.status,
-        },
-        message: "AI bug review rerun queued.",
-      });
+      const actor=quota.prepaid({...staffActorFromRequest(req),email:getUserEmail(req.user)});
+      const data=await withOperationalEventScope(()=>db.transaction(tx=>operations.execute('support.rerunBugReview',actor,{id:req.params.id},tx)));
+      return res.status(202).json({success:true,data,message:'AI bug review rerun queued.'});
     } catch (error) {
       return handleAiReviewError(res, error);
     }
