@@ -20,7 +20,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { and, desc, eq, inArray, ne, sql } from "drizzle-orm";
 import { db } from "../db";
 import { withOperationalEventScope } from '../services/operationalDependencyEvents';
-import { stageInvoiceTimestampChange, stageInvoiceTransition } from '../services/invoiceOperationalDependencies';
+import { stageInvoiceTransition } from '../services/invoiceOperationalDependencies';
 
 import { auditLogs, companySettings, customerContactLinks, customerContacts, customerPortalAccess, customers, invoiceLineItems, invoiceReminderLogs, invoices, orders, organizations, payments, paymentWebhookEvents, manualPaymentMethodSchema } from "../../shared/schema";
 import { stripeDiagnosticHandler, stripeDiagnosticLimiter } from "../services/stripePaymentDiagnostics";
@@ -35,7 +35,7 @@ import { queueReminder, queueReminderRun } from '../operations/invoiceReminders'
 import { updateInvoiceReminderSettingsSchema } from "../../shared/schema";
 import { readOrderBillingDecision, recomputeOrderBillingStatus } from "../services/orderBillingService";
 import { fingerprint } from '../operations/readEvidence';
-import { getValidAccessTokenForOrganization, syncSingleInvoiceToQuickBooksForOrganization, syncSinglePaymentToQuickBooksForOrganization } from "../quickbooksService";
+import { registerQuickBooksRecordRoutes } from './quickbooksRecord.routes';
 import { computeInvoicePaymentRollup, getInvoicePaymentStatusLabel } from "../../shared/rollups/invoicePaymentRollup";
 import { getStripeClient, getStripeWebhookSecret } from "../lib/stripe";
 import { generateInvoicePdfBytes } from "../services/invoicePdf";
@@ -59,7 +59,7 @@ import { hydrateInvoicePdfLineItemsWithArtwork } from "../services/invoicePdfArt
 import { issueGuestInvoicePaymentToken } from "../services/guestInvoicePayment.service";
 import { canonicalInvoiceOperations } from "../services/billing/canonicalInvoiceOperations";
 import { approveInvoicesOperation, type approveInvoicesForAccounting } from "../services/invoiceAccountingApproval.service";
-import { getInvoiceAccountingApprovalState, getInvoiceQuickBooksApprovalEligibility, isInvoiceApprovedForAccounting } from "../lib/invoiceAccountingApproval";
+import { getInvoiceAccountingApprovalState, isInvoiceApprovedForAccounting } from "../lib/invoiceAccountingApproval";
 import { canonicalManualPaymentMethodValues, canonicalPaymentOperations, type CanonicalManualPaymentMethod } from "../services/billing/canonicalPaymentOperations";
 import { customerPaymentAllocationModes } from "../../shared/customerPaymentAllocation";
 import { buildInvoiceEmailRecipients, isValidInvoiceRecipientEmail, normalizeExplicitInvoiceRecipientEmails, type InvoiceEmailRecipient } from "../../shared/invoiceEmailRecipients";
@@ -99,17 +99,6 @@ import {
 import { cancelEmailQueueJobs, inspectInvoiceQueueSupersession } from "../services/emailQueueLifecycle.service";
 
 // Minimal helper (matches server/routes.ts behavior)
-async function commitInvoiceSyncMetadataWrite(
-  organizationId: string, invoice: { id: string; status?: string | null; isHistorical?: boolean | null },
-  write: () => Promise<Array<{ id: string }>>,
-): Promise<void> {
-  await withOperationalEventScope(async () => {
-    const rows = await write();
-    if (rows.some(row => row.id === invoice.id)) stageInvoiceTimestampChange({ organizationId,
-      invoiceId: invoice.id, status: invoice.status, isHistorical: invoice.isHistorical, origin: 'staff' });
-  }, { origin: 'staff' });
-}
-
 function getUserId(user: any): string | undefined {
   return user?.claims?.sub || user?.id;
 }
@@ -217,38 +206,6 @@ function logStripeCreateIntentDebug(params: {
   console.log(
     `event=${params.event} orgId=${params.orgId} invoiceId=${params.invoiceId} paymentId=${params.paymentId} hasStripePaymentIntentId=${Boolean(params.stripePaymentIntentId)} amountCents=${params.amountCents}`
   );
-}
-
-function extractQuickBooksErrorMessage(err: any): { message: string; statusCode: number } {
-  const statusCode = Number(err?.statusCode || 500);
-
-  const raw = String(err?.message || err || '').trim();
-  if (!raw) return { message: 'QuickBooks sync failed', statusCode };
-
-  // If the message contains embedded JSON (legacy "QuickBooks API error: <status> { ... }") attempt to extract Fault.Error[0].
-  const jsonStart = raw.indexOf('{');
-  if (jsonStart >= 0) {
-    const maybeJson = raw.slice(jsonStart);
-    try {
-      const parsed = JSON.parse(maybeJson);
-      const qbError = parsed?.Fault?.Error?.[0];
-      const messagePart = qbError?.Message ? String(qbError.Message) : '';
-      const detailPart = qbError?.Detail ? String(qbError.Detail) : '';
-      const combined = [messagePart, detailPart].filter(Boolean).join(' - ');
-      if (combined) return { message: combined, statusCode };
-    } catch {
-      // ignore
-    }
-  }
-
-  return { message: raw.slice(0, 800), statusCode };
-}
-
-function toOneLineHumanMessage(input: unknown, maxLen = 220): string {
-  const text = String(input || '').replace(/\s+/g, ' ').trim();
-  if (!text) return 'QuickBooks sync failed';
-  if (text.length <= maxLen) return text;
-  return `${text.slice(0, Math.max(0, maxLen - 1))}…`;
 }
 
 export async function registerMvpInvoicingRoutes(
@@ -2370,370 +2327,7 @@ export async function registerMvpInvoicingRoutes(
   });
 
   // ------------------------------------------------------------
-  // Retry QB sync (fail-soft)
-  // ------------------------------------------------------------
-  app.post("/api/invoices/:id/retry-qb-sync", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
-
-      const userId = getUserId(req.user);
-      const userName = `${req.user?.firstName || ""} ${req.user?.lastName || ""}`.trim() || req.user?.email;
-
-      const rel = await getInvoiceWithRelations(req.params.id);
-      if (!rel) return res.status(404).json({ error: "Invoice not found" });
-      const inv: any = rel.invoice;
-      if (inv.organizationId !== organizationId) return res.status(404).json({ error: "Invoice not found" });
-      const approvalEligibility = getInvoiceQuickBooksApprovalEligibility(inv);
-      if (!approvalEligibility.eligible) return res.status(409).json({ error: approvalEligibility.reason, code: approvalEligibility.code });
-
-      await commitInvoiceSyncMetadataWrite(organizationId, inv, () => db.update(invoices)
-        .set({ qbSyncStatus: "pending", updatedAt: new Date() } as any)
-        .where(and(eq(invoices.id, inv.id), eq(invoices.organizationId, organizationId))).returning({ id: invoices.id }));
-
-      try {
-        const qb = await syncSingleInvoiceToQuickBooksForOrganization(organizationId, inv.id);
-        await commitInvoiceSyncMetadataWrite(organizationId, inv, () => db
-          .update(invoices)
-          .set({ qbInvoiceId: qb.qbInvoiceId, externalAccountingId: qb.qbInvoiceId, qbSyncStatus: "synced", qbLastError: null, syncStatus: "synced", syncError: null, syncedAt: new Date(), lastQbSyncedVersion: qb.invoiceVersion, updatedAt: new Date() } as any)
-          .where(and(eq(invoices.id, inv.id), eq(invoices.organizationId, organizationId), eq(invoices.invoiceVersion, qb.invoiceVersion))).returning({ id: invoices.id }));
-
-        try {
-          await db.insert(auditLogs).values({
-            organizationId,
-            userId: userId || null,
-            userName,
-            actionType: "invoice_qb_sync_retried",
-            entityType: "invoice",
-            entityId: inv.id,
-            entityName: String(inv.invoiceNumber),
-            description: "QuickBooks invoice sync retried (success)",
-            createdAt: new Date(),
-          } as any);
-        } catch {}
-      } catch (e: any) {
-        await commitInvoiceSyncMetadataWrite(organizationId, inv, () => db
-          .update(invoices)
-          .set({ qbSyncStatus: "failed", qbLastError: String(e?.message || e), syncStatus: "error", syncError: String(e?.message || e), updatedAt: new Date() } as any)
-          .where(and(eq(invoices.id, inv.id), eq(invoices.organizationId, organizationId))).returning({ id: invoices.id }));
-
-        try {
-          await db.insert(auditLogs).values({
-            organizationId,
-            userId: userId || null,
-            userName,
-            actionType: "invoice_qb_sync_failed",
-            entityType: "invoice",
-            entityId: inv.id,
-            entityName: String(inv.invoiceNumber),
-            description: "QuickBooks invoice sync retry failed",
-            newValues: { error: String(e?.message || e) } as any,
-            createdAt: new Date(),
-          } as any);
-        } catch {}
-      }
-
-      const refreshed = await getInvoiceWithRelations(inv.id);
-      res.json({ success: true, data: refreshed });
-    } catch (error: any) {
-      console.error("Error retrying QB sync:", error);
-      res.status(500).json({ error: error.message || "Failed to retry QB sync" });
-    }
-  });
-
-  // ------------------------------------------------------------
-  // QuickBooks: explicit sync endpoints (tenant-scoped)
-  // ------------------------------------------------------------
-  app.post("/api/invoices/:id/qb/queue", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ success: false, error: "Missing organization context" });
-
-      const userId = getUserId(req.user);
-      const userName = `${req.user?.firstName || ""} ${req.user?.lastName || ""}`.trim() || req.user?.email;
-
-      const rel = await getInvoiceWithRelations(req.params.id);
-      if (!rel) return res.status(404).json({ success: false, error: "Invoice not found" });
-      const inv: any = rel.invoice;
-      if (inv.organizationId !== organizationId) return res.status(404).json({ success: false, error: "Invoice not found" });
-      const approvalEligibility = getInvoiceQuickBooksApprovalEligibility(inv);
-      if (!approvalEligibility.eligible) return res.status(409).json({ success: false, error: approvalEligibility.reason, code: approvalEligibility.code });
-      const status = String(inv.status || "").toLowerCase();
-      if (status === "void") {
-        return res.status(400).json({ success: false, error: "Void invoices cannot be queued for QuickBooks" });
-      }
-
-      await commitInvoiceSyncMetadataWrite(organizationId, inv, () => db
-        .update(invoices)
-        .set({ qbSyncStatus: "pending", qbLastError: null, updatedAt: new Date() } as any)
-        .where(and(eq(invoices.id, inv.id), eq(invoices.organizationId, organizationId))).returning({ id: invoices.id }));
-
-      try {
-        await db.insert(auditLogs).values({
-          organizationId,
-          userId: userId || null,
-          userName,
-          actionType: "invoice_qb_sync_queued",
-          entityType: "invoice",
-          entityId: inv.id,
-          entityName: String(inv.invoiceNumber),
-          description: "Invoice queued for QuickBooks sync",
-          createdAt: new Date(),
-        } as any);
-      } catch {}
-
-      const refreshed = await getInvoiceWithRelations(inv.id);
-      res.json({ success: true, data: refreshed });
-    } catch (error: any) {
-      console.error("Error queueing invoice for QB:", error);
-      res.status(500).json({ success: false, error: error.message || "Failed to queue invoice for QuickBooks" });
-    }
-  });
-
-  app.post("/api/invoices/:id/qb/sync", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ success: false, error: "Missing organization context" });
-
-      const userId = getUserId(req.user);
-      const userName = `${req.user?.firstName || ""} ${req.user?.lastName || ""}`.trim() || req.user?.email;
-
-      const rel = await getInvoiceWithRelations(req.params.id);
-      if (!rel) return res.status(404).json({ success: false, error: "Invoice not found" });
-      const inv: any = rel.invoice;
-      if (inv.organizationId !== organizationId) return res.status(404).json({ success: false, error: "Invoice not found" });
-      const approvalEligibility = getInvoiceQuickBooksApprovalEligibility(inv);
-      if (!approvalEligibility.eligible) return res.status(409).json({ success: false, error: approvalEligibility.reason, code: approvalEligibility.code });
-
-      await commitInvoiceSyncMetadataWrite(organizationId, inv, () => db.update(invoices)
-        .set({ qbSyncStatus: "pending", updatedAt: new Date() } as any)
-        .where(and(eq(invoices.id, inv.id), eq(invoices.organizationId, organizationId))).returning({ id: invoices.id }));
-
-      try {
-        const qb = await syncSingleInvoiceToQuickBooksForOrganization(organizationId, inv.id);
-        await commitInvoiceSyncMetadataWrite(organizationId, inv, () => db
-          .update(invoices)
-          .set({ qbInvoiceId: qb.qbInvoiceId, externalAccountingId: qb.qbInvoiceId, qbSyncStatus: "synced", qbLastError: null, syncStatus: "synced", syncError: null, syncedAt: new Date(), lastQbSyncedVersion: qb.invoiceVersion, updatedAt: new Date() } as any)
-          .where(and(eq(invoices.id, inv.id), eq(invoices.organizationId, organizationId), eq(invoices.invoiceVersion, qb.invoiceVersion))).returning({ id: invoices.id }));
-
-        try {
-          await db.insert(auditLogs).values({
-            organizationId,
-            userId: userId || null,
-            userName,
-            actionType: "invoice_qb_sync_manual",
-            entityType: "invoice",
-            entityId: inv.id,
-            entityName: String(inv.invoiceNumber),
-            description: "QuickBooks invoice sync (manual)",
-            createdAt: new Date(),
-          } as any);
-        } catch (logErr: any) {
-          console.error('Failed to write audit log for QB invoice sync success:', {
-            organizationId,
-            invoiceId: inv.id,
-            message: String(logErr?.message || logErr),
-          });
-        }
-      } catch (e: any) {
-        const extracted = extractQuickBooksErrorMessage(e);
-        await commitInvoiceSyncMetadataWrite(organizationId, inv, () => db
-          .update(invoices)
-          .set({ qbSyncStatus: "failed", qbLastError: extracted.message, syncStatus: "error", syncError: extracted.message, updatedAt: new Date() } as any)
-          .where(and(eq(invoices.id, inv.id), eq(invoices.organizationId, organizationId))).returning({ id: invoices.id }));
-
-        try {
-          await db.insert(auditLogs).values({
-            organizationId,
-            userId: userId || null,
-            userName,
-            actionType: "invoice_qb_sync_failed",
-            entityType: "invoice",
-            entityId: inv.id,
-            entityName: String(inv.invoiceNumber),
-            description: "QuickBooks invoice sync failed (manual)",
-            newValues: { error: extracted.message } as any,
-            createdAt: new Date(),
-          } as any);
-        } catch (logErr: any) {
-          console.error('Failed to write audit log for QB invoice sync failure:', {
-            organizationId,
-            invoiceId: inv.id,
-            message: String(logErr?.message || logErr),
-          });
-        }
-
-        return res.status(extracted.statusCode).json({ success: false, error: extracted.message, code: 'QB_INVOICE_SYNC_FAILED' });
-      }
-
-      const refreshed = await getInvoiceWithRelations(inv.id);
-      res.json({ success: true, data: refreshed });
-    } catch (error: any) {
-      console.error("Error syncing invoice to QB:", error);
-      res.status(500).json({ success: false, error: error.message || "Failed to sync invoice to QuickBooks" });
-    }
-  });
-
-  app.post("/api/payments/:id/qb/sync", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ success: false, error: "Missing organization context" });
-
-      const userId = getUserId(req.user);
-      const userName = `${req.user?.firstName || ""} ${req.user?.lastName || ""}`.trim() || req.user?.email;
-
-      const paymentId = String(req.params.id);
-      const existing = await db
-        .select()
-        .from(payments)
-        .where(and(eq(payments.id, paymentId), eq(payments.organizationId, organizationId)))
-        .limit(1);
-
-      const p: any = existing[0];
-      if (!p) return res.status(404).json({ success: false, error: "Payment not found" });
-
-      // Future-compatibility guard:
-      // This route intentionally assumes one payment applies to one invoice.
-      // Multi-invoice and partial payment support will be implemented via
-      // a PaymentReceipt + PaymentApplication model in a future milestone.
-      const invoiceId = p?.invoiceId ? String(p.invoiceId).trim() : '';
-      if (!invoiceId) {
-        return res.status(400).json({ success: false, error: 'Payment is missing invoiceId', code: 'PAYMENT_MISSING_INVOICE' });
-      }
-      const [paymentInvoice] = await db.select().from(invoices).where(and(eq(invoices.id, invoiceId), eq(invoices.organizationId, organizationId))).limit(1);
-      if (!paymentInvoice || !isInvoiceApprovedForAccounting(paymentInvoice as any)) {
-        return res.status(409).json({ success: false, error: 'Approve the invoice for accounting before syncing its payment.', code: 'INVOICE_ACCOUNTING_APPROVAL_REQUIRED' });
-      }
-
-      const paymentStatus = String(p.status || '').toLowerCase();
-      if (paymentStatus !== 'succeeded') {
-        return res.status(400).json({ success: false, error: "Only succeeded payments can be synced to QuickBooks" });
-      }
-
-      const existingExternalId = p?.externalAccountingId ? String(p.externalAccountingId).trim() : '';
-      const existingSyncStatus = String(p?.syncStatus || '').toLowerCase();
-
-      // Idempotency: if already synced (or has external id), do NOT call QuickBooks again.
-      if (existingExternalId || existingSyncStatus === 'synced') {
-        const now = new Date();
-        if (existingExternalId && existingSyncStatus !== 'synced') {
-          // Normalize local state to reflect the known external accounting link.
-          await db
-            .update(payments)
-            .set({
-              syncStatus: 'synced',
-              syncError: null,
-              syncedAt: p?.syncedAt || now,
-              updatedAt: now,
-            } as any)
-            .where(and(eq(payments.id, paymentId), eq(payments.organizationId, organizationId)));
-        }
-
-        return res.json({
-          success: true,
-          message: 'Payment already synced',
-          data: { qbPaymentId: existingExternalId || null },
-        });
-      }
-
-      // Preconditions: QB must be connected and invoice must already be synced (qbInvoiceId).
-      const token = await getValidAccessTokenForOrganization(organizationId);
-      if (!token) {
-        return res.status(409).json({ success: false, error: 'QuickBooks is not connected for this organization', code: 'QB_NOT_CONNECTED' });
-      }
-
-      const [inv] = await db
-        .select()
-        .from(invoices)
-        .where(and(eq(invoices.id, invoiceId), eq(invoices.organizationId, organizationId)))
-        .limit(1);
-      if (!inv) return res.status(404).json({ success: false, error: 'Invoice not found for payment' });
-
-      const qbInvoiceId = String((inv as any).qbInvoiceId || '').trim();
-      if (!qbInvoiceId) {
-        return res.status(409).json({ success: false, error: 'Invoice must be synced to QuickBooks before syncing payments', code: 'QB_INVOICE_NOT_SYNCED' });
-      }
-
-      try {
-        const qb = await syncSinglePaymentToQuickBooksForOrganization(organizationId, paymentId);
-
-        // MVP canonical storage note:
-        // QuickBooks is currently the only external accounting provider, so payments.externalAccountingId holds qbPaymentId.
-
-        await db
-          .update(payments)
-          .set({
-            externalAccountingId: qb.qbPaymentId,
-            syncStatus: 'synced',
-            syncError: null,
-            syncedAt: new Date(),
-            updatedAt: new Date(),
-          } as any)
-          .where(and(eq(payments.id, paymentId), eq(payments.organizationId, organizationId)));
-
-        try {
-          await db.insert(auditLogs).values({
-            organizationId,
-            userId: userId || null,
-            userName,
-            actionType: "quickbooks.payment.sync.succeeded",
-            entityType: "payment",
-            entityId: paymentId,
-            entityName: String(p.referenceNumber || paymentId),
-            description: "QuickBooks payment sync succeeded (manual)",
-            newValues: { qbPaymentId: qb.qbPaymentId } as any,
-            createdAt: new Date(),
-          } as any);
-        } catch (logErr: any) {
-          console.error('Failed to write audit log for QB payment sync success:', {
-            organizationId,
-            paymentId,
-            message: String(logErr?.message || logErr),
-          });
-        }
-
-        return res.json({ success: true, data: { qbPaymentId: qb.qbPaymentId } });
-      } catch (e: any) {
-        const extracted = extractQuickBooksErrorMessage(e);
-        const oneLine = toOneLineHumanMessage(extracted.message);
-
-        await db
-          .update(payments)
-          .set({
-            syncStatus: 'failed',
-            syncError: oneLine,
-            updatedAt: new Date(),
-          } as any)
-          .where(and(eq(payments.id, paymentId), eq(payments.organizationId, organizationId)));
-
-        try {
-          await db.insert(auditLogs).values({
-            organizationId,
-            userId: userId || null,
-            userName,
-            actionType: "quickbooks.payment.sync.failed",
-            entityType: "payment",
-            entityId: paymentId,
-            entityName: String(p.referenceNumber || paymentId),
-            description: "QuickBooks payment sync failed (manual)",
-            newValues: { error: extracted.message } as any,
-            createdAt: new Date(),
-          } as any);
-        } catch (logErr: any) {
-          console.error('Failed to write audit log for QB payment sync failure:', {
-            organizationId,
-            paymentId,
-            message: String(logErr?.message || logErr),
-          });
-        }
-
-        return res.status(extracted.statusCode).json({ success: false, error: oneLine, code: 'QB_PAYMENT_SYNC_FAILED' });
-      }
-    } catch (error: any) {
-      console.error("Error syncing payment to QB:", error);
-      res.status(500).json({ success: false, error: error.message || "Failed to sync payment to QuickBooks" });
-    }
-  });
+  registerQuickBooksRecordRoutes(app,{isAuthenticated,tenantContext});
 
   // ------------------------------------------------------------
   // Record payment on invoice (invoice-scoped)

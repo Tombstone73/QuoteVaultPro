@@ -1,4 +1,5 @@
 import { and, desc, eq, inArray, sql } from 'drizzle-orm';
+import type { Express, Request } from 'express';
 import { z } from 'zod';
 import { accountingSyncJobs as jobs, invoices, payments, userOrganizations, users, organizations } from '@shared/schema';
 import { paymentMethodFilterDefinitions, type PaymentMethodFilter } from '@shared/paymentMethodCatalog';
@@ -6,9 +7,10 @@ import { db } from '../db';
 import * as queue from '../services/quickbooksSyncQueueWorker';
 import * as qb from '../quickbooksService';
 import * as worker from '../workers/syncProcessor';
-import { afterOperationalCommit } from '../services/operationalDependencyEvents';
-import { defineStaffProtected, defineStaffRead, StaffOperationError, type StaffOperationRegistry, type StaffOperationActor, type StaffOperationTransaction } from './index';
+import { afterOperationalCommit, withOperationalEventScope } from '../services/operationalDependencyEvents';
+import { defineStaffProtected, defineStaffRead, staffActorFromRequest, staffOperationsFor, StaffOperationError, type StaffOperationRegistry, type StaffOperationActor, type StaffOperationTransaction } from './index';
 import { fingerprint } from './readEvidence';
+import { recordTarget, runRecordAction, type RecordAction } from '../services/quickbooksRecordSync';
 
 const base = '/api/integrations/quickbooks';
 const empty = z.object({}).strict();
@@ -18,18 +20,27 @@ const route = (method:'GET'|'POST', path:string) => [{method,path:base+path}];
 type Actor = StaffOperationActor;
 type Tx = StaffOperationTransaction;
 
-function policy(developer:boolean) {
+export async function executeNativeQuickBooks(app:Express,req:Request,name:string,input:Record<string,unknown>){
+  const ops=staffOperationsFor(app),a=staffActorFromRequest(req);
+  const r=await withOperationalEventScope(()=>db.transaction(tx=>ops.execute(`quickbooks.${name}`,a,input,tx)),{origin:'staff'}) as {jobId?:string;outcome?:string};
+  if(!r.jobId)return {state:'completed',result:r};
+  return await ops.read('quickbooks.submission_result',a,{id:r.jobId}) as {jobId:string;state:string;result?:{outcome?:string}};
+}
+
+function policy(developer:boolean,staff=false) {
   return { authorize: () => {}, available: async (a:Actor, tx?:Tx) => {
-    if (!developer && !['admin','owner'].includes(a.organizationRole ?? '')) return false;
+    if (!staff && !developer && !['admin','owner'].includes(a.organizationRole ?? '')) return false;
     const [row] = await (tx ?? db).select({role:userOrganizations.role,developer:users.isPlatformDeveloper}).from(userOrganizations)
       .innerJoin(users,eq(users.id,userOrganizations.userId)).innerJoin(organizations,eq(organizations.id,userOrganizations.organizationId))
       .where(and(eq(userOrganizations.userId,a.userId),eq(userOrganizations.organizationId,a.organizationId),eq(userOrganizations.isActive,true),eq(users.accountType,'INTERNAL_USER'),
         eq(organizations.isArchived,false),eq(organizations.deleteState,'active'))).limit(1);
-    return developer ? row?.developer === true : ['admin','owner'].includes(row?.role ?? '');
+    return staff ? !!row : developer ? row?.developer === true : ['admin','owner'].includes(row?.role ?? '');
   }};
 }
 export const qbAdmin = policy(false);
 const dev = policy(true);
+const tenantStaff=policy(false,true);
+const recordOps=new Set(['invoice_retry','invoice_sync','payment_sync']);
 const jobColumns = {id:jobs.id,resourceType:jobs.resourceType,direction:jobs.direction,status:jobs.status,createdAt:jobs.createdAt,updatedAt:jobs.updatedAt};
 const jobScope = (organizationId:string) => and(eq(jobs.organizationId,organizationId),eq(jobs.provider,'quickbooks'));
 const workerLimit = () => Math.max(1, Math.min(100, Number(process.env.QB_SYNC_LIMIT_PER_RUN) || 25));
@@ -58,6 +69,7 @@ export async function jobDetail(organizationId:string,id:string) {
 const count=z.number().int().nonnegative();
 const pass=z.object({attempted:count,succeeded:count,failed:count});
 const resultSchema=z.union([
+  z.object({outcome:z.enum(['synced','already_synced','disconnected','already_disconnected'])}),
   z.object({found:z.boolean()}),z.object({ids:z.array(key).max(50)}),z.object({triggered:z.literal(true)}),
   z.object({requested:count,synced:count,failed:count,skipped:count,rejected:count}),z.object({invoices:pass,payments:pass}),
   z.object({total:count,needsReview:count}),z.object({rows:z.array(z.object({qbInvoiceId:key,classification:z.enum(['open_ar','historical']),canImport:z.boolean()})).max(200)}),
@@ -67,13 +79,18 @@ export async function submissionResult(a:Actor,id:string) {
   const [r]=await db.select({payload:jobs.payloadJson}).from(jobs).where(and(jobScope(a.organizationId),eq(jobs.id,id),
     sql`${jobs.payloadJson}->>'kind'='qb_staff_v1' and ${jobs.payloadJson}->>'actor'=${a.userId}`)).limit(1);
   const payload=z.object({operation:z.string(),state:z.enum(['staged','claimed','completed','not_confirmed']),result:resultSchema.optional()}).safeParse(r?.payload);
-  if(!payload.success || !await (payload.data.operation.startsWith('debug_')?dev:qbAdmin).available(a))throw new StaffOperationError(404,'Submission not found');
+  if(!payload.success || !await (recordOps.has(payload.data.operation)?tenantStaff:payload.data.operation.startsWith('debug_')?dev:qbAdmin).available(a))throw new StaffOperationError(404,'Submission not found');
   return {jobId:id,state:payload.data.state,result:payload.data.result};
 }
 
 export function registerQuickBooksControls(registry:StaffOperationRegistry, syncPolicy:(org:string,tx?:Tx)=>Promise<string>) {
   registry.register(defineStaffRead({id:'quickbooks.submission_result',description:'Inspect your staged QuickBooks work without repeating a provider request.',transports:route('GET','/jobs/:id/submission'),
-    input:z.object({id:key}).strict(),available:async a=>await qbAdmin.available(a)||await dev.available(a),authorize:()=>{},read:(a,i)=>submissionResult(a,i.id)}));
+    input:z.object({id:key}).strict(),...tenantStaff,read:(a,i)=>submissionResult(a,i.id)}));
+  registry.register(defineStaffRead({...qbAdmin,id:'quickbooks.connect_handoff',description:'Start QuickBooks authorization in the authenticated browser only. No OAuth URL or state is returned to dispatch.',transports:route('GET','/auth-url'),input:empty,
+    read:()=>({browserOnly:true,href:'/settings/integrations',instruction:'Open Integrations and select Connect QuickBooks in your signed-in browser.'})}));
+  const targetId=z.object({id:key}).strict();
+  registry.register(defineStaffProtected({...tenantStaff,id:'quickbooks.invoice_queue',description:'Queue one approved invoice for accounting sync without contacting QuickBooks.',transports:[{method:'POST',path:'/api/invoices/:id/qb/queue'}],version:'1',input:targetId,
+    effects:['Mark the approved invoice pending and record an audit entry'],preview:async(a,i,tx)=>{const {invoice}=await recordTarget(a,i.id,'invoice_queue',tx);return {summary:'Queue approved invoice',details:i,revision:fingerprint([invoice.id,invoice.invoiceVersion,invoice.updatedAt])};},execute:(a,i,tx)=>runRecordAction(a,i.id,'invoice_queue',tx)}));
   registry.register(defineStaffRead({...qbAdmin,id:'quickbooks.queue',description:'Count local QuickBooks queue records.',input:empty,transports:route('GET','/queue'),
     read:a=>queue.getQuickBooksSyncQueueCountsForOrg({organizationId:a.organizationId,stabilityWindowMs:queue.getQuickBooksSyncStabilityWindowMs()})}));
   registry.register(defineStaffRead({...qbAdmin,id:'quickbooks.queue_items',description:'List local accounting queue eligibility and identifiers.',transports:route('GET','/queue/items'),
@@ -119,29 +136,43 @@ export function registerQuickBooksControls(registry:StaffOperationRegistry, sync
     }
   }
   function stage<S extends z.AnyZodObject>(name:string,path:string,input:S,description:string,resource:'customers'|'invoices',direction:'push'|'pull',run:(a:Actor,i:z.output<S>)=>Promise<Record<string,unknown>>,developer=false,method:'POST'|'GET'='POST') {
-    const access=developer?dev:qbAdmin;
+    const isRecord=recordOps.has(name);
+    const access=isRecord?tenantStaff:developer?dev:qbAdmin;
     async function prepare(a:Actor,i:z.output<S>,tx?:Tx) {
       const conn=await qb.getActiveConnection(a.organizationId,tx);
-      if(!conn) throw new StaffOperationError(409,'QuickBooks not connected');
+      if(!conn && !isRecord && name!=='disconnect') throw new StaffOperationError(409,'QuickBooks not connected');
       const policy=await syncPolicy(a.organizationId,tx);
-      const selection=name==='sync_selected'?await selectedRevision(a,items.parse(i),tx):null;
+      const target=isRecord?await recordTarget(a,i.id,name as RecordAction,tx):null;
+      if(target?.payment && !conn && !target.payment.externalAccountingId && target.payment.syncStatus!=='synced')throw new StaffOperationError(409,'QuickBooks not connected');
+      const selection=target?[target.invoice.id,target.invoice.updatedAt,target.invoice.invoiceVersion,target.invoice.qbInvoiceId,target.invoice.accountingApprovedVersion,
+        target.payment?.id,target.payment?.updatedAt,target.payment?.externalAccountingId,target.payment?.syncStatus]:name==='sync_selected'?await selectedRevision(a,items.parse(i),tx):null;
       const pass=name==='trigger'||name==='flush'?[workerLimit(),queue.getQuickBooksSyncStabilityWindowMs()]:null;
-      return fingerprint([a.organizationId,a.userId,a.organizationRole,name,i,conn.id,conn.companyId,policy,selection,pass]);
+      return fingerprint([a.organizationId,a.userId,a.organizationRole,name,i,conn?.id,conn?.companyId,policy,selection,pass]);
     }
     handlers.set(name,async(a,raw,revision)=>{
       const reviewed=input.parse(raw);
       if(!await access.available(a) || await prepare(a,reviewed)!==revision)throw new Error('Stale submission');
       return run(a,reviewed);
     });
-    registry.register(defineStaffProtected({...access,id:'quickbooks.'+name,version:'1',input,description,transports:route(method,path),effects:[description,'GO records a tenant job before any provider request. Inspect its result separately.'],
+    registry.register(defineStaffProtected({...access,id:'quickbooks.'+name,version:'1',input,description,transports:path.startsWith('/api/')?[{method,path}]:route(method,path),effects:[description,'GO records a tenant job before any provider request. Inspect its result separately.'],
       preview:async(a,i,tx)=>({revision:await prepare(a,i,tx),summary:description,details:{request:i}}),execute:async(a,i,tx)=>{
         const revision=await prepare(a,i,tx);
-        const marker={kind:'qb_staff_v1',operation:name,actor:a.userId,role:a.organizationRole,revision,request:input.parse(i)};
+        const targetKey=isRecord?`${name==='payment_sync'?'payment':'invoice'}:${i.id}`:name==='disconnect'?'disconnect':null;
+        if(targetKey){
+          await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${a.organizationId+':qb:'+targetKey},0))`);
+          const [active]=await tx.select({id:jobs.id}).from(jobs).where(and(jobScope(a.organizationId),eq(jobs.status,'processing'),sql`${jobs.payloadJson}->>'kind'='qb_staff_v1' and ${jobs.payloadJson}->>'targetKey'=${targetKey} and ${jobs.payloadJson}->>'state' in ('staged','claimed')`)).limit(1);
+          if(active)throw new StaffOperationError(409,'A QuickBooks submission for this target already exists. Inspect its status before retrying.');
+        }
+        const marker={kind:'qb_staff_v1',operation:name,actor:a.userId,role:a.organizationRole,revision,request:input.parse(i),...(targetKey&&{targetKey})};
         const [job]=await tx.insert(jobs).values({organizationId:a.organizationId,provider:'quickbooks',resourceType:resource,direction,status:'processing',payloadJson:{...marker,state:'staged'}}).returning({id:jobs.id});
         afterOperationalCommit(()=>deliver(a.organizationId,job.id));
         return {jobId:job.id,status:'staged'};
       }}));
   }
+  stage('invoice_retry','/api/invoices/:id/retry-qb-sync',targetId,'Retry an approved invoice sync and record the outcome.','invoices','push',(a,i)=>runRecordAction(a,i.id,'invoice_retry'));
+  stage('invoice_sync','/api/invoices/:id/qb/sync',targetId,'Synchronize one approved tenant invoice.','invoices','push',(a,i)=>runRecordAction(a,i.id,'invoice_sync'));
+  stage('payment_sync','/api/payments/:id/qb/sync',targetId,'Synchronize one succeeded payment on an approved invoice; do not resend an already-linked payment.','invoices','push',(a,i)=>runRecordAction(a,i.id,'payment_sync'));
+  stage('disconnect','/disconnect',empty,'Disconnect this organization from QuickBooks, attempting revocation of its current authorization.','customers','pull',async a=>{await qb.disconnectConnectionForOrganization(a.organizationId);return {outcome:'disconnected'};});
   stage('sync_selected','/queue/sync-selected',items,'Force sync only the selected eligible local records.','invoices','push',async(a,i)=>{
     const {requested,synced,failed,skipped,rejected}=await queue.runSelectedQuickBooksSyncForOrg({organizationId:a.organizationId,items:i.items,syncMode:'manual_force',actor:{userId:a.userId,userName:null}});return {requested,synced,failed,skipped,rejected};});
   for(const [name,path] of [['flush','/flush'],['trigger','/jobs/trigger']]) stage(name,path,empty,name==='trigger'?'Process pending tenant jobs according to the organization sync policy.':'Run one bounded tenant queue pass respecting the stability window.','invoices','push',async a=>{

@@ -722,7 +722,7 @@ export async function disconnectConnectionForOrganization(organizationId: string
       } as any);
       await oauthClient.revoke();
     } catch (error) {
-      console.error('[QuickBooks] Token revocation failed:', { organizationId, message: (error as any)?.message || String(error) });
+      console.error('[QuickBooks] Token revocation failed:', { organizationId });
     }
   }
 

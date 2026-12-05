@@ -44,10 +44,12 @@ async function registry(app=express()) {
 
 test('discovery excludes OAuth, hosted handoffs and internal worker; QuickBooks status never returns diagnostics', async () => {
   const ops = await registry();
-  expect((await ops.discover(employee)).map(o => o.id)).toEqual(['payments.provider_configuration']);
+  expect((await ops.discover(employee)).map(o => o.id).filter(id=>id.startsWith('quickbooks.'))).toEqual(['quickbooks.invoice_queue','quickbooks.invoice_retry','quickbooks.invoice_sync','quickbooks.payment_sync','quickbooks.submission_result']);
   const ids=(await ops.discover(manager)).map(o => o.id);
   expect(ids).toEqual(expect.arrayContaining(['quickbooks.queue_pull','quickbooks.queue_push','quickbooks.status','quickbooks.import_invoices','quickbooks.enqueue_selected','quickbooks.trigger']));
   expect(ids.join(' ')).not.toMatch(/oauth|auth_url|callback|debug_/);
+  expect((await ops.readWithReceipt('quickbooks.connect_handoff',manager,{})).data).toMatchObject({browserOnly:true,href:'/settings/integrations'});
+  await expect(ops.read('quickbooks.connect_handoff',employee,{})).rejects.toThrow('unavailable');
   expect(JSON.stringify(await ops.read('quickbooks.status', manager, {}))).not.toContain(privateValue);
   await expect(ops.read('quickbooks.status', employee, {})).rejects.toThrow('unavailable');
 });

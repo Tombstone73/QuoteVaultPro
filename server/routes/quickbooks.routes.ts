@@ -27,7 +27,7 @@
 import type { Express } from "express";
 import { eq } from "drizzle-orm";
 import { organizations } from "@shared/schema";
-import { qbAdmin, registerQuickBooksControls, listJobs, jobDetail } from '../operations/quickbooks';
+import { qbAdmin, registerQuickBooksControls, listJobs, jobDetail, executeNativeQuickBooks } from '../operations/quickbooks';
 import { db } from "../db";
 import { getRequestOrganizationId } from "../tenantContext";
 import * as quickbooksService from "../quickbooksService";
@@ -264,6 +264,8 @@ export function registerQuickBooksRoutes(
    */
   app.get('/api/integrations/quickbooks/auth-url', isAuthenticated, tenantContext, isAdminOrOwner, async (req: any, res) => {
     try {
+      await operations.read('quickbooks.connect_handoff',staffActorFromRequest(req),{});
+      res.set('Cache-Control','no-store');
       const organizationId = getRequestOrganizationId(req);
 
       const authUrl = await quickbooksService.getAuthorizationUrlForOrganization(organizationId);
@@ -439,12 +441,13 @@ export function registerQuickBooksRoutes(
    */
   app.post('/api/integrations/quickbooks/disconnect', isAuthenticated, tenantContext, isAdminOrOwner, async (req: any, res) => {
     try {
-      const organizationId = getRequestOrganizationId(req);
-      await quickbooksService.disconnectConnectionForOrganization(organizationId);
+      const receipt=await executeNativeQuickBooks(app,req,'disconnect',{});
+      if(receipt.state==='staged'||receipt.state==='claimed')return res.status(202).json({success:true,data:receipt});
+      if(receipt.state!=='completed')return res.status(502).json({error:'QuickBooks disconnect not confirmed'});
       res.json({ success: true, message: 'QuickBooks disconnected' });
     } catch (error: any) {
       console.error('[QB Disconnect] Error:', error);
-      res.status(500).json({ error: 'Failed to disconnect QuickBooks' });
+      res.status(error instanceof StaffOperationError?error.status:500).json({ error: 'Failed to disconnect QuickBooks' });
     }
   });
 
