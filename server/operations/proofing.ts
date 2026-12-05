@@ -4,7 +4,7 @@ import { proofDecisionSchema, proofQueueSliceSchema } from '@shared/proofing';
 import { auditLogs, customers, organizations, fileRecords, lineItemProofVersions, orderAttachments, orderLineItems, orders, proofVersionLineItems } from '@shared/schema';
 import { db } from '../db';
 import { canonicalProofingOperations } from '../services/canonicalProofingOperations';
-import { createLineItemProofVersion, prepareManualProofFile, getProofVersionFile, listProofingQueue, resendProofVersion } from '../services/proofingService';
+import { cancelProofVersion,resolveLineItemProofingTruth,createLineItemProofVersion, prepareManualProofFile, getProofVersionFile, listProofingQueue, resendProofVersion } from '../services/proofingService';
 import { claimProofEmailDelivery, deliverQueuedStaffProof } from '../services/proofEmailDelivery';
 import { afterOperationalCommit } from '../services/operationalDependencyEvents';
 import { lockProofWorkflowLines, lockWorkflowLines } from '../services/workflowMutationLock';
@@ -98,6 +98,23 @@ export const proofFile = defineStaffRead({ ...staff, id: 'proofing.file', descri
 });
 
 export const responseBody = z.object({ decision: proofDecisionSchema, responseNotes: z.string().nullish(), responderName: z.string().nullish(), responderEmail: z.string().nullish(), responderSource: z.string().nullish() });
+const cancelInput=z.object({proofVersionId:id,reason:z.string().nullish()}).strict();
+export async function cancelStaffProof(tx:StaffOperationTransaction,a:AuditActor,i:z.infer<typeof cancelInput>){
+  await lockProofWorkflowLines(tx,a.organizationId,i.proofVersionId);
+  const prior=await proofTarget(a.organizationId,i.proofVersionId,tx);
+  const {proofVersion,lineItem,workflowTransition}=await cancelProofVersion(tx,{...i,organizationId:a.organizationId,actorUserId:a.userId});
+  await tx.insert(auditLogs).values({organizationId:a.organizationId,userId:a.userId,userName:a.name,actionType:'UPDATE',entityType:'line_item_proof_version',entityId:proofVersion.id,entityName:`Proof v${proofVersion.versionNumber}`,description:`Cancelled proof version ${proofVersion.versionNumber}`,oldValues:{status:prior.status},newValues:{status:proofVersion.status,orderId:lineItem.orderId,lineItemId:lineItem.lineItemId,reason:i.reason??null,workflowState:workflowTransition?.toState??lineItem.workflowState},ipAddress:a.ipAddress,userAgent:a.userAgent});
+  return {proofId:lineItem.lineItemId,versionId:proofVersion.id,status:proofVersion.status,proofing:await resolveLineItemProofingTruth(tx,{organizationId:a.organizationId,lineItemId:lineItem.lineItemId})};
+}
+export const cancelReview=defineStaffProtected({...staff,id:'proofing.cancelVersion',version:'1',description:'Cancel a draft or withdraw an outstanding customer review for its package.',transports:[{method:'POST',path:'/api/proofing/versions/:proofVersionId/cancel'}],input:cancelInput,effects:['Cancel the selected version and record the cancellation in each affected line history.'],
+  authorize:async(a,i,tx)=>{await proofTarget(a.organizationId,i.proofVersionId,tx);},async preview(a,i,tx){if(tx)await lockProofWorkflowLines(tx,a.organizationId,i.proofVersionId);const proof=await proofTarget(a.organizationId,i.proofVersionId,tx);
+    if(!['draft','awaiting_response'].includes(proof.status))throw new StaffOperationError(409,'Only draft and outstanding proof versions can be cancelled');
+    const truth=await resolveLineItemProofingTruth(tx??db,{organizationId:a.organizationId,lineItemId:proof.lineItemId});const version=truth.proofVersionHistory.find(v=>v.id===i.proofVersionId);
+    const ids=version?.packageLineItems?.map(m=>m.lineItemId)??[];
+    const lines=await Promise.all((ids.length?ids:[proof.lineItemId]).map(async lineItemId=>{const t=await resolveLineItemProofingTruth(tx??db,{organizationId:a.organizationId,lineItemId});return {lineItemId,workflow:t.workflowState,approval:t.approvedProofVersionId,requiresApproval:t.requiresProofApproval,updatedAt:t.earlyReleaseReview?.expectedUpdatedAt};}));
+    const effect=proof.status==='draft'?'Cancel this unsent draft without changing line workflow.':'Withdraw this sent review, clear package approvals and return its lines to the native proof-pending workflow.';
+    const details={...proof,lines,reason:i.reason??null,effect};return {summary:effect,details,revision:JSON.stringify(details)};
+  },async execute(a,i,tx){const r=await cancelStaffProof(tx,{...a,name:a.email},i);return {proofVersionId:r.versionId,status:r.status};}});
 type Response = z.infer<typeof responseBody> & { proofVersionId: string };
 export async function applyStaffProofResponse(tx: StaffOperationTransaction, actor: { organizationId: string; userId: string; name?: string | null; ipAddress?: string | null; userAgent?: string | null }, input: Response) {
   const result = await canonicalProofingOperations.recordResponse(tx, { ...input, organizationId: actor.organizationId, actorUserId: actor.userId });

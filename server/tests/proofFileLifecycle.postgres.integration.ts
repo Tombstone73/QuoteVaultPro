@@ -243,6 +243,56 @@ test("combined proof generation reads back a durable multi-page original without
   const applied=await go.go(); expect({status:applied.status,error:applied.body.error,message:applied.body.message}).toEqual({status:200,error:undefined,message:undefined}); await go.go().expect(200);
   const versions=await db.select().from(schema.lineItemProofVersions).where(eq(schema.lineItemProofVersions.orderId,f.order.id));
   expect(versions).toHaveLength(3);
+},120000);
+
+test('single proof and final artwork decisions share mounted HTTP, saved GO, reference guards and post-commit repair',async()=>{
+  const {registerAssistantExecutionRoutes}=await import('../routes/assistantExecution.routes');
+  const {staffOperationsFor}=await import('../operations');
+  const {createCleanCapabilityGateway}=await import('../services/assistant/cleanCapabilityGateway');
+  const {dispatchNativeGoFixture}=await import('./helpers/nativeGoFixture');
+  const pass=(req:any,_res:any,next:any)=>{Object.assign(req,{organizationId:org,orgRole:'admin',user:{id:actor,role:'admin'}});next();};
+  registerAssistantExecutionRoutes(app,{isAuthenticated:pass,tenantContext:pass});
+  await db.insert(schema.organizationAiSettings).values({orgId:org,mode:'printershero_managed',isEnabled:true,assistantEnabled:true}).onConflictDoNothing();
+  const single=await fixture(),operator={organizationId:org,userId:actor,organizationRole:'admin',permissions:['assistant.internal_staff']};
+  const registry=staffOperationsFor(app),gateway=createCleanCapabilityGateway({vision:false,staffOperations:registry});
+  const stageSingle=await request(app).post(`/api/proofing/line-item/${single.line.id}/staged-render`).send({mode:'generated',pdfNotes:'Check the crop marks'}).expect(201);
+  const handle={sourceId:stageSingle.body.data.sourceId,lineItemId:single.line.id};
+  await expect(registry.preview('proofing.publishSingleDraft',{...operator,userId:randomUUID()},handle)).rejects.toThrow();
+  const publish=await dispatchNativeGoFixture(app,gateway,operator,'proofing.publishSingleDraft',handle);await publish.go().expect(200);await publish.go().expect(200);
+  const singles=await db.select().from(schema.lineItemProofVersions).where(eq(schema.lineItemProofVersions.lineItemId,single.line.id));expect(singles).toHaveLength(1);
+  const cancel=await dispatchNativeGoFixture(app,gateway,operator,'proofing.cancelVersion',{proofVersionId:singles[0].id,reason:'Replace print notes'});await cancel.go().expect(200);await cancel.go().expect(200);
+  expect((await db.select().from(schema.lineItemProofVersions).where(eq(schema.lineItemProofVersions.id,singles[0].id)))[0].status).toBe('cancelled');
+  for(const mode of ['uploaded','existing_attachment'] as const){
+    const body={mode,...(mode==='uploaded'?{proofFileId:singles[0].proofFileId}:{attachmentId:singles[0].proofFileId}),pdfNotes:`New ${mode} instructions`};
+    const staged=await request(app).post(`/api/proofing/line-item/${single.line.id}/staged-render`).send(body).expect(201);
+    const review=await dispatchNativeGoFixture(app,gateway,operator,'proofing.publishSingleDraft',{lineItemId:single.line.id,sourceId:staged.body.data.sourceId});await review.go().expect(200);
+    const versions=await db.select().from(schema.lineItemProofVersions).where(eq(schema.lineItemProofVersions.lineItemId,single.line.id));const draft=versions.find(v=>v.status==='draft')!;expect(draft.proofFileId).not.toBe(singles[0].proofFileId);
+    await request(app).post(`/api/proofing/versions/${draft.id}/cancel`).send({reason:'Replaced by operator'}).expect(200);
+  }
+
+  const {registerPrepressFileRoutes}=await import('../routes/prepressFiles.routes');
+  registerPrepressFileRoutes(app,{isAuthenticated:pass,tenantContext:pass,assertInternalUser:()=>true});
+  const input={lineItemId:single.line.id,sourceKind:'order_attachment',sourceId:single.stored.linkedRecord.id,tag:'final_print',artworkSide:'front'};
+  const assigned=await dispatchNativeGoFixture(app,gateway,operator,'prepress.assignCustomerArtwork',input);await assigned.go().expect(200);await assigned.go().expect(200);
+  const nativeAssign=await request(app).post(`/api/prepress/line-item/${single.line.id}/assign-customer-artwork`).send(input).expect(200);expect(nativeAssign.body.data.created).toBe(false);
+  const fileId=nativeAssign.body.data.file.id;expect(nativeAssign.body.data.file.fileRecordId).toBe(single.stored.fileRecord.id);
+  const stagedCopy=await request(app).post(`/api/prepress/line-item/${single.line.id}/staged-production-copy`).send(input).expect(201);
+  const promoted=await dispatchNativeGoFixture(app,gateway,operator,'prepress.promoteCustomerArtwork',{...input,copyId:stagedCopy.body.data.copyId});await promoted.go().expect(200);await promoted.go().expect(200);
+  const nativePromotion=await request(app).post(`/api/prepress/line-item/${single.line.id}/promote-customer-artwork`).send(input).expect(200);expect(nativePromotion.body.data.created).toBe(false);expect(nativePromotion.body.data.file.fileRecordId).not.toBe(single.stored.fileRecord.id);
+  await expect(registry.preview('prepress.assignCustomerArtwork',operator,{...input,lineItemId:randomUUID()})).rejects.toThrow();
+  const inventory=await registry.readWithReceipt('prepress.fileInventory',operator,{lineItemId:single.line.id});expect(JSON.stringify(inventory.data)).not.toMatch(/storagePath|storageKey|signedUrl|supabase|fileUrl/);
+  expect((await request(app).get(`/api/prepress/line-item/${single.line.id}/files`).expect(200)).body.data.finals).toHaveLength(2);
+  expect(await registry.read('prepress.fileDownload',operator,{fileId})).toMatchObject({hasStorageReference:true});
+  const verify=jest.spyOn(storageRegistry.getAdapter('local_filesystem'),'verifyObject').mockRejectedValueOnce(new Error('Synthetic provider outage'));
+  try {const failure=await request(app).post(`/api/prepress/line-item/${single.line.id}/staged-production-copy`).send({...input,tag:'alternate'});expect(failure.status).toBeGreaterThanOrEqual(400);expect(failure.body.data).toBeUndefined();}finally{verify.mockRestore();}
+  await expect(registry.read('prepress.jobFileDownload',operator,{fileId,jobId:randomUUID()})).rejects.toThrow();
+  const repair=await dispatchNativeGoFixture(app,gateway,operator,'prepress.repairPreview',{fileId});await repair.go().expect(200);await repair.go().expect(200);
+  await db.update(schema.orderLineItems).set({workflowState:'completed'}).where(eq(schema.orderLineItems.id,single.line.id));
+  await expect(registry.preview('prepress.removeFinal',{...operator,organizationRole:'manager'},{fileId,reason:'Use verified copy'})).rejects.toMatchObject({status:403});
+  await expect(registry.preview('prepress.removeFinal',operator,{fileId})).rejects.toMatchObject({status:400});
+  const retired=await dispatchNativeGoFixture(app,gateway,operator,'prepress.removeFinal',{fileId,reason:'Use verified copy'});await retired.go().expect(200);await retired.go().expect(200);
+  expect((await request(app).post(`/api/prepress/files/${fileId}/remove`).send({reason:'Use verified copy'}).expect(200)).body.data.alreadyRemoved).toBe(true);
+  expect((await db.select().from(schema.fileRecords).where(eq(schema.fileRecords.id,single.stored.fileRecord.id)))).toHaveLength(1);
 
 }, 120000);
 test("upload failure publishes no version and the same request can safely retry", async () => {

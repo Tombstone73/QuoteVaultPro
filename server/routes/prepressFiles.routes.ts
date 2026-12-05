@@ -14,6 +14,8 @@
  */
 
 import busboy from "busboy";
+import {removeFinal,retireFinal,previewRepair,repairFile} from '../operations/prepressFileActions';
+import {assignArt,promoteArt,artInput,stageProductionCopy} from '../operations/customerProductionArtwork';
 import { z } from 'zod';
 import { defineStaffProtected, defineStaffRead, staffActorFromRequest, staffOperationsFor, StaffOperationError, type StaffOperationTransaction } from '../operations';
 import type { Express } from "express";
@@ -67,6 +69,14 @@ export function registerPrepressFileRoutes(
 ): void {
   const { isAuthenticated, tenantContext, assertInternalUser } = middleware;
   const ops = staffOperationsFor(app);
+  ops.register(removeFinal);
+  ops.register(previewRepair);
+  ops.register(assignArt);
+  ops.register(promoteArt);
+  app.post('/api/prepress/line-item/:lineItemId/staged-production-copy',isAuthenticated,tenantContext,async(req:any,res)=>{
+    if(!assertInternalUser(req,res))return;
+    try{const i=artInput.safeParse({...req.body,lineItemId:req.params.lineItemId});if(!i.success)return res.status(400).json({error:'Invalid customer artwork selection'});return res.status(201).json({success:true,data:await stageProductionCopy(staffActorFromRequest(req),i.data)});}catch(e:any){return res.status(e?.statusCode??e?.status??500).json({error:'Could not prepare production copy'});}
+  });
   ops.register(prepressOriginalOperation(false));
   ops.register(prepressOriginalOperation(true));
   const listFiles = defineStaffRead({ id: 'prepress.listFiles', description: 'List active file links without repairing allocations, loading bytes or requesting previews.',
@@ -83,6 +93,17 @@ export function registerPrepressFileRoutes(
       return rows.map(row => ({ ...row, authenticatedUrl: `/api/prepress/files/${encodeURIComponent(row.fileId)}/download` }));
     } });
   ops.register(listFiles);
+  const readDefaults={available:()=>true,authorize:()=>{}};
+  const lineId=z.object({lineItemId:z.string().min(1)}).strict(),fileId=z.object({fileId:z.string().min(1)}).strict();
+  ops.register(defineStaffRead({...readDefaults,id:'prepress.fileInventory',description:'List active native, bridged and proof files on the selected line without repairing allocations.',input:lineId,transports:[{method:'GET',path:'/api/prepress/line-item/:lineItemId/files'}],async read(a,i){
+    const files=await prepressFileService.getLineItemFiles(i.lineItemId,a.organizationId);
+    const link=(f:{id:string;originalFilename:string;role:string})=>({fileId:f.id,name:f.originalFilename,role:f.role,authenticatedUrl:`/api/prepress/files/${encodeURIComponent(f.id)}/download`});
+    const bridged=(f:typeof files.bridgedOriginals[number])=>({attachmentId:f.id,name:f.originalFilename,role:f.role,downloadAvailable:!!f.downloadUrl});return {originals:files.originals.map(link),finals:files.finals.map(link),references:files.references.map(link),bridgedOriginals:files.bridgedOriginals.map(bridged),proofs:files.proofs.map(bridged)};}}));
+  ops.register(defineStaffRead({...readDefaults,id:'prepress.originalArchive',description:'Find the original links eligible for the authenticated ZIP. Bytes are read only by the native download.',input:lineId,transports:[{method:'GET',path:'/api/prepress/line-item/:lineItemId/download-originals-zip'}],async read(a,i){const rows=await prepressFileService.originalArchiveRows(i.lineItemId,a.organizationId);if(!rows.length)throw new StaffOperationError(404,'No original files found');return {filenames:rows.map(r=>r.file.originalFilename),authenticatedUrl:`/api/prepress/line-item/${encodeURIComponent(i.lineItemId)}/download-originals-zip`};}}));
+  async function downloadInfo(org:string,id:string){const row=await prepressFileService.downloadFileRow(id,org);if(!row)throw new StaffOperationError(404,'File not found');return {fileId:id,name:row.file.originalFilename,role:row.file.role,hasStorageReference:!!(row.file.storageKey||row.file.storagePath),availability:await prepressFileService.originalAvailability(row.file)};}
+  ops.register(defineStaffRead({...readDefaults,id:'prepress.fileDownload',description:'Find the authorized download route for the file. Storage is checked when opened.',input:fileId,transports:[{method:'GET',path:'/api/prepress/files/:fileId/download'}],async read(a,i){return {...await downloadInfo(a.organizationId,i.fileId),authenticatedUrl:`/api/prepress/files/${encodeURIComponent(i.fileId)}/download`};}}));
+  ops.register(defineStaffRead({...readDefaults,id:'prepress.jobFileDownload',description:'Check that a final belongs to the selected job and return its authenticated download route.',input:fileId.extend({jobId:z.string().min(1)}),transports:[{method:'GET',path:'/api/production/jobs/:jobId/files/:fileId/download'}],async read(a,i){await prepressFileService.assertProductionDownload({...i,organizationId:a.organizationId});return {...await downloadInfo(a.organizationId,i.fileId),authenticatedUrl:`/api/production/jobs/${encodeURIComponent(i.jobId)}/files/${encodeURIComponent(i.fileId)}/download`};}}));
+  ops.register(defineStaffRead({...readDefaults,id:'prepress.thumbnailAvailability',description:'Check native thumbnail availability without scheduling repair or exposing provider URLs.',input:fileId,transports:[{method:'GET',path:'/api/prepress/files/:fileId/thumbnail'}],async read(a,i){const row=await prepressFileService.downloadFileRow(i.fileId,a.organizationId);if(!row||row.file.status!=='active')throw new StaffOperationError(404,'File not found');const status=row.file.fileRecordId?(await resolveDerivativeFileAccess({id:i.fileId,fileRecordId:row.file.fileRecordId},'thumbnail')).availabilityStatus:'missing';return {fileId:i.fileId,status,authenticatedUrl:`/api/prepress/files/${encodeURIComponent(i.fileId)}/thumbnail`};}}));
   app.get('/api/prepress/line-item/:lineItemId/file-handles', isAuthenticated, tenantContext, async (req: any, res) => {
     if (!assertInternalUser(req, res)) return;
     try { return res.json({ success: true, data: await ops.read(listFiles.id, staffActorFromRequest(req), { lineItemId: req.params.lineItemId }) }); }
@@ -307,43 +328,11 @@ export function registerPrepressFileRoutes(
     // Completion recovery is tenant-scoped; global identity fields are not
     // authority inside the active organization.
     const actorRole = normalizeRole(req.actorOrgRole ?? req.orgRole);
-    const isAdmin = hasAdminOrOwnerOperationalRole(actorRole);
-    const canRemoveBeforeCompletion = isAdmin || actorRole === "manager";
     const reason = typeof req.body?.reason === "string" ? req.body.reason.trim().slice(0, 1000) : "";
     try {
-      const result = await db.transaction(async (tx) => {
-        const [file] = await tx.select({
-          id: lineItemFiles.id, organizationId: lineItemFiles.organizationId, orderId: lineItemFiles.orderId, lineItemId: lineItemFiles.lineItemId,
-          originalFilename: lineItemFiles.originalFilename, status: lineItemFiles.status, role: lineItemFiles.role,
-        }).from(lineItemFiles).where(and(eq(lineItemFiles.id, req.params.fileId), eq(lineItemFiles.organizationId, organizationId))).limit(1);
-        if (!file || file.role !== "final") throw Object.assign(new Error("Production file not found"), { statusCode: 404, code: "PRODUCTION_FILE_NOT_FOUND" });
-        if (file.status === "retired") return { alreadyRemoved: true, file, completed: false, pendingCancelled: 0, replacementRequired: false };
-        if (file.status !== "active") throw Object.assign(new Error("Production file is no longer active"), { statusCode: 409, code: "PRODUCTION_FILE_ALREADY_REMOVED" });
-
-        const [lineItem] = await tx.select({ workflowState: orderLineItems.workflowState }).from(orderLineItems).where(eq(orderLineItems.id, file.lineItemId)).limit(1);
-        const jobs = await tx.select({ status: productionJobs.status }).from(productionJobs).where(and(eq(productionJobs.organizationId, organizationId), eq(productionJobs.lineItemId, file.lineItemId)));
-        const completed = lineItem?.workflowState === "completed" || jobs.some((job) => String(job.status).toLowerCase() === "done");
-        if (completed && !isAdmin) throw Object.assign(new Error("Administrator permission is required to remove a completed production file"), { statusCode: 403, code: "COMPLETED_FILE_DELETE_PERMISSION_REQUIRED" });
-        if (!completed && !canRemoveBeforeCompletion) throw Object.assign(new Error("You do not have permission to remove production files"), { statusCode: 403, code: "PRODUCTION_FILE_DELETE_FORBIDDEN" });
-        if (completed && !reason) throw Object.assign(new Error("A reason is required when removing a completed production file"), { statusCode: 400, code: "DELETION_REASON_REQUIRED" });
-
-        const bridgeJobs = await tx.select({ id: localFileCopyJobs.id, status: localFileCopyJobs.status }).from(localFileCopyJobs).where(and(eq(localFileCopyJobs.organizationId, organizationId), eq(localFileCopyJobs.sourceFileId, file.id)));
-        if (bridgeJobs.some((job) => job.status === "claimed")) throw Object.assign(new Error("A Local Bridge copy is in progress for this production file"), { statusCode: 409, code: "LOCAL_BRIDGE_COPY_IN_PROGRESS" });
-        const activeJob = jobs.some((job) => ["in_progress", "printing", "finishing"].includes(String(job.status).toLowerCase()));
-        if (activeJob) throw Object.assign(new Error("This production file is in active use by production"), { statusCode: 409, code: "PRODUCTION_FILE_IN_ACTIVE_USE" });
-        const pendingIds = bridgeJobs.filter((job) => job.status === "pending").map((job) => job.id);
-        if (pendingIds.length) await tx.update(localFileCopyJobs).set({ status: "canceled", lastError: "Canceled because the final production file was retired.", updatedAt: new Date() }).where(and(eq(localFileCopyJobs.organizationId, organizationId), eq(localFileCopyJobs.sourceFileId, file.id), eq(localFileCopyJobs.status, "pending")));
-        await tx.update(lineItemFiles).set({ status: "retired" }).where(and(eq(lineItemFiles.id, file.id), eq(lineItemFiles.organizationId, organizationId), eq(lineItemFiles.status, "active")));
-        const remaining = await tx.select({ id: lineItemFiles.id }).from(lineItemFiles).where(and(eq(lineItemFiles.organizationId, organizationId), eq(lineItemFiles.lineItemId, file.lineItemId), eq(lineItemFiles.role, "final"), eq(lineItemFiles.status, "active")));
-        await tx.insert(orderAuditLog).values({
-          orderId: file.orderId, orderLineItemId: file.lineItemId, userId: getUserId(req.user) ?? null, userName: `${req.user?.firstName || ""} ${req.user?.lastName || ""}`.trim() || req.user?.email || null,
-          actionType: "production_file_retired", fromStatus: "active", toStatus: "retired",
-          note: `Removed ${file.originalFilename} from Final Production Files${reason ? `: ${reason}` : ""}.`,
-          metadata: { productionFileId: file.id, filename: file.originalFilename, reason: reason || null, completed, pendingBridgeJobsCanceled: pendingIds.length, replacementRequired: remaining.length === 0, storageCleanup: "not_attempted_shared_object_preserved" },
-        } as any);
-        return { alreadyRemoved: false, file, completed, pendingCancelled: pendingIds.length, replacementRequired: remaining.length === 0 };
-      });
-      return res.json({ success: true, data: { productionFileId: result.file.id, alreadyRemoved: result.alreadyRemoved, completed: result.completed, replacementRequired: result.replacementRequired, pendingBridgeJobsCanceled: result.pendingCancelled } });
+      const actor={...staffActorFromRequest(req),organizationRole:actorRole};
+      const result=await db.transaction(tx=>retireFinal(tx,actor,{fileId:req.params.fileId,reason},`${req.user?.firstName || ''} ${req.user?.lastName || ''}`.trim() || req.user?.email || null));
+      return res.json({success:true,data:result});
     } catch (error: any) {
       const status = error?.statusCode ?? 500;
       const code = error?.code ?? "PRODUCTION_FILE_REMOVE_FAILED";
@@ -864,11 +853,7 @@ export function registerPrepressFileRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
 
-      const result = await prepressFileService.queueLineItemFilePreviewRepair({
-        fileId: req.params.fileId,
-        organizationId,
-        actorUserId: req.user.id,
-      }).completion;
+      const result = await repairFile(organizationId,req.user.id,req.params.fileId);
       const [thumbnail, preview] = await Promise.all([
         resolveDerivativeFileAccess({ id: req.params.fileId, fileRecordId: result.fileRecordId }, "thumbnail"),
         resolveDerivativeFileAccess({ id: req.params.fileId, fileRecordId: result.fileRecordId }, "preview"),

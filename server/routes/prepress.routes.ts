@@ -1840,6 +1840,31 @@ export function registerPrepressQueueRoutes(
   });
 
   // GET /api/prepress/line-items/:lineItemId/materials-planned - Planned materials from PBV2 selected choices
+  async function plannedMaterials(organizationId:string,lineItemId:string){
+      const context = await getPrepressMaterialContext(organizationId, lineItemId);
+
+      if (!context) {
+        throw new StaffOperationError(404,'Line item not found');
+      }
+
+      if (!context.lineItem.pbv2TreeVersionId || !context.treeJson || context.treeJson.schemaVersion !== 2) {
+        return { success: true, data: { materials: [] }, message: "No PBV2 tree linked to this line item" };
+      }
+
+      const payload = await buildPrepressMaterialsEffectivePayload({
+        organizationId,
+        lineItem: context.lineItem,
+        treeJson: context.treeJson,
+      });
+
+      return {
+        success: true,
+        data: { materials: payload.plannedMaterials },
+        ...(payload.message ? { message: payload.message } : {}),
+      };
+  }
+  const plannedMaterialsRead=defineStaffRead({id:'prepress.materialsPlanned',description:'Read the current native planned materials for the selected line.',input:z.object({lineItemId:z.string().min(1)}).strict(),transports:[{method:'GET',path:'/api/prepress/line-items/:lineItemId/materials-planned'}],available:()=>true,authorize:()=>{},read:(a,i)=>plannedMaterials(a.organizationId,i.lineItemId)});
+  staffOperationsFor(app).register(plannedMaterialsRead);
   app.get("/api/prepress/line-items/:lineItemId/materials-planned", isAuthenticated, tenantContext, async (req: any, res) => {
     try {
       if (!assertInternalUser(req, res)) return;
@@ -1848,31 +1873,10 @@ export function registerPrepressQueueRoutes(
         return res.status(500).json({ success: false, data: { materials: [] }, message: "Missing organization context" });
       }
 
-      const { lineItemId } = req.params;
-      const context = await getPrepressMaterialContext(organizationId, lineItemId);
-
-      if (!context) {
-        return res.status(404).json({ success: false, data: { materials: [] }, message: "Line item not found" });
-      }
-
-      if (!context.lineItem.pbv2TreeVersionId || !context.treeJson || context.treeJson.schemaVersion !== 2) {
-        return res.json({ success: true, data: { materials: [] }, message: "No PBV2 tree linked to this line item" });
-      }
-
-      const payload = await buildPrepressMaterialsEffectivePayload({
-        organizationId,
-        lineItem: context.lineItem,
-        treeJson: context.treeJson,
-      });
-
-      return res.json({
-        success: true,
-        data: { materials: payload.plannedMaterials },
-        ...(payload.message ? { message: payload.message } : {}),
-      });
+      return res.json(await plannedMaterials(organizationId,req.params.lineItemId));
     } catch (error: any) {
       console.error("[Prepress] Error computing planned materials:", error);
-      return res.status(500).json({
+      return res.status(error instanceof StaffOperationError?error.status:500).json({
         success: false,
         data: { materials: [] },
         message: error?.message || "Failed to compute planned materials",
@@ -1881,18 +1885,10 @@ export function registerPrepressQueueRoutes(
   });
 
   // GET /api/prepress/line-items/:lineItemId/materials-effective - Planned + effective materials with overrides
-  app.get("/api/prepress/line-items/:lineItemId/materials-effective", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      if (!assertInternalUser(req, res)) return;
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) {
-        return res.status(500).json({ success: false, data: null, message: "Missing organization context" });
-      }
-
-      const { lineItemId } = req.params;
+  async function effectiveMaterials(organizationId:string,lineItemId:string){
       const context = await getPrepressMaterialContext(organizationId, lineItemId);
       if (!context) {
-        return res.status(404).json({ success: false, data: null, message: "Line item not found" });
+        throw new StaffOperationError(404,'Line item not found');
       }
 
       const payload = await buildPrepressMaterialsEffectivePayload({
@@ -1901,7 +1897,7 @@ export function registerPrepressQueueRoutes(
         treeJson: context.treeJson,
       });
 
-      return res.json({
+      return {
         success: true,
         data: {
           plannedMaterials: payload.plannedMaterials,
@@ -1914,15 +1910,11 @@ export function registerPrepressQueueRoutes(
           overrideBlockedReason: payload.overrideBlockedReason,
         },
         ...(payload.message ? { message: payload.message } : {}),
-      });
-    } catch (error: any) {
-      console.error("[Prepress] Error computing effective materials:", error);
-      return res.status(500).json({ success: false, data: null, message: error?.message || "Failed to compute effective materials" });
-    }
-  });
-
-  // GET /api/prepress/line-items/:lineItemId/materials-availability - Effective materials with live stock availability
-  app.get("/api/prepress/line-items/:lineItemId/materials-availability", isAuthenticated, tenantContext, async (req: any, res) => {
+      };
+  }
+  const effectiveMaterialsRead=defineStaffRead({id:'prepress.materialsEffective',description:'Read the current native effective materials for the selected line.',input:z.object({lineItemId:z.string().min(1)}).strict(),transports:[{method:'GET',path:'/api/prepress/line-items/:lineItemId/materials-effective'}],available:()=>true,authorize:()=>{},read:(a,i)=>effectiveMaterials(a.organizationId,i.lineItemId)});
+  staffOperationsFor(app).register(effectiveMaterialsRead);
+  app.get("/api/prepress/line-items/:lineItemId/materials-effective", isAuthenticated, tenantContext, async (req: any, res) => {
     try {
       if (!assertInternalUser(req, res)) return;
       const organizationId = getRequestOrganizationId(req);
@@ -1930,10 +1922,18 @@ export function registerPrepressQueueRoutes(
         return res.status(500).json({ success: false, data: null, message: "Missing organization context" });
       }
 
-      const { lineItemId } = req.params;
+      return res.json(await effectiveMaterials(organizationId,req.params.lineItemId));
+    } catch (error: any) {
+      console.error("[Prepress] Error computing effective materials:", error);
+      return res.status(error instanceof StaffOperationError?error.status:500).json({ success: false, data: null, message: error?.message || "Failed to compute effective materials" });
+    }
+  });
+
+  // GET /api/prepress/line-items/:lineItemId/materials-availability - Effective materials with live stock availability
+  async function materialAvailability(organizationId:string,lineItemId:string){
       const context = await getPrepressMaterialContext(organizationId, lineItemId);
       if (!context) {
-        return res.status(404).json({ success: false, data: null, message: "Line item not found" });
+        throw new StaffOperationError(404,'Line item not found');
       }
 
       const payload = await buildPrepressMaterialsEffectivePayload({
@@ -1969,17 +1969,29 @@ export function registerPrepressQueueRoutes(
         };
       });
 
-      return res.json({
+      return {
         success: true,
         data: {
           effectiveFingerprint: payload.effectiveFingerprint,
           allAvailable: items.every((i) => i.isAvailable),
           items,
         },
-      });
+      };
+  }
+  const materialAvailabilityRead=defineStaffRead({id:'prepress.materialsAvailability',description:'Read the current native material availability for the selected line.',input:z.object({lineItemId:z.string().min(1)}).strict(),transports:[{method:'GET',path:'/api/prepress/line-items/:lineItemId/materials-availability'}],available:()=>true,authorize:()=>{},read:(a,i)=>materialAvailability(a.organizationId,i.lineItemId)});
+  staffOperationsFor(app).register(materialAvailabilityRead);
+  app.get("/api/prepress/line-items/:lineItemId/materials-availability", isAuthenticated, tenantContext, async (req: any, res) => {
+    try {
+      if (!assertInternalUser(req, res)) return;
+      const organizationId = getRequestOrganizationId(req);
+      if (!organizationId) {
+        return res.status(500).json({ success: false, data: null, message: "Missing organization context" });
+      }
+
+      return res.json(await materialAvailability(organizationId,req.params.lineItemId));
     } catch (error: any) {
       console.error("[Prepress] Error computing materials availability:", error);
-      return res.status(500).json({ success: false, data: null, message: error?.message || "Failed to compute materials availability" });
+      return res.status(error instanceof StaffOperationError?error.status:500).json({ success: false, data: null, message: error?.message || "Failed to compute materials availability" });
     }
   });
 
@@ -2325,13 +2337,7 @@ export function registerPrepressQueueRoutes(
   });
 
   // GET /api/prepress/line-item/:lineItemId/spec-sheet - Printable prepress spec payload
-  app.get("/api/prepress/line-item/:lineItemId/spec-sheet", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      if (!assertInternalUser(req, res)) return;
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
-
-      const { lineItemId } = req.params;
+  async function specSheet(organizationId:string,lineItemId:string){
 
       const rows = await db
         .select({
@@ -2353,7 +2359,7 @@ export function registerPrepressQueueRoutes(
         .limit(1);
 
       if (!rows[0]) {
-        return res.status(404).json({ error: "Line item not found" });
+        throw new StaffOperationError(404,'Line item not found');
       }
 
       const row = rows[0];
@@ -2420,7 +2426,7 @@ export function registerPrepressQueueRoutes(
       const width = li.width != null ? Number(li.width) : parsedDimensions.widthIn;
       const height = li.height != null ? Number(li.height) : parsedDimensions.heightIn;
 
-      res.json({
+      return {
         success: true,
         data: {
           lineItemId: li.id,
@@ -2448,10 +2454,20 @@ export function registerPrepressQueueRoutes(
           references: allFiles.filter((f) => f.role === "reference"),
           proofs: filesGrouped.proofs,
         },
-      });
+      };
+  }
+  const specSheetRead=defineStaffRead({id:'prepress.specSheet',description:'Read the current native spec sheet for the selected line.',input:z.object({lineItemId:z.string().min(1)}).strict(),transports:[{method:'GET',path:'/api/prepress/line-item/:lineItemId/spec-sheet'}],available:()=>true,authorize:()=>{},read:(a,i)=>specSheet(a.organizationId,i.lineItemId),projectForDispatch:(_actor,data)=>{const {originals,finals,references,proofs,...spec}=(data as Awaited<ReturnType<typeof specSheet>>).data;const file=(f:typeof originals[number])=>({fileId:f.id,name:f.computedDisplayFilename,role:f.role,authenticatedUrl:'/api/prepress/files/'+encodeURIComponent(f.id)+'/download'});return {...spec,originals:originals.map(file),finals:finals.map(file),references:references.map(file),proofs:proofs.map(f=>({attachmentId:f.id,name:f.originalFilename,available:!!f.downloadUrl}))}}});
+  staffOperationsFor(app).register(specSheetRead);
+  app.get("/api/prepress/line-item/:lineItemId/spec-sheet", isAuthenticated, tenantContext, async (req: any, res) => {
+    try {
+      if (!assertInternalUser(req, res)) return;
+      const organizationId = getRequestOrganizationId(req);
+      if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
+
+      return res.json(await specSheet(organizationId,req.params.lineItemId));
     } catch (error: any) {
       console.error("[Prepress] Error building spec sheet:", error);
-      res.status(500).json({ error: error?.message || "Failed to build spec sheet" });
+      res.status(error instanceof StaffOperationError?error.status:500).json({ error: error?.message || "Failed to build spec sheet" });
     }
   });
 

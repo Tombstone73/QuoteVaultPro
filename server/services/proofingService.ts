@@ -1499,7 +1499,7 @@ export async function ensureGeneratedProofCanonicalDerivatives(args: {
   }
 }
 
-export async function createGeneratedCombinedProofVersion(tx: any, args: {
+async function combinedProofMembers(tx: any, args: {
   organizationId: string;
   lineItemIds: string[];
   actorUserId: string;
@@ -1547,12 +1547,29 @@ export async function createGeneratedCombinedProofVersion(tx: any, args: {
     throwProofingConflict("Combined proof line items must belong to the same order");
   }
 
+  return members;
+}
+
+type CombinedInput = Parameters<typeof combinedProofMembers>[1];
+type CombinedMembers = Awaited<ReturnType<typeof combinedProofMembers>>;
+export async function renderCombinedProof(tx:any,args:CombinedInput) {
+  const members = await combinedProofMembers(tx,args);
   const artifact = await createGeneratedCombinedProofAttachment(tx, {
     organizationId: args.organizationId,
     actorUserId: args.actorUserId,
     items: members.map((member) => ({ snapshot: member.snapshot, sources: member.sources })),
   });
-  await lockWorkflowLines(tx, args.organizationId, lineItemIds);
+  return {members,artifact};
+}
+
+export async function createGeneratedCombinedProofVersion(tx:any,args:CombinedInput) {
+  const {members,artifact}=await renderCombinedProof(tx,args);
+  return publishCombinedProof(tx,args,members,artifact);
+}
+
+export async function currentCombinedProofMembers(tx:any,args:CombinedInput) { return combinedProofMembers(tx,args); }
+export async function publishCombinedProof(tx:any,args:CombinedInput,members:CombinedMembers,artifact:ProofArtifactSummary) {
+  await lockWorkflowLines(tx, args.organizationId, members.map(m=>m.snapshot.lineItemId));
   for (const member of members) await assertGeneratedProofInputCurrent(tx, args.organizationId, member.snapshot);
   const primary = members[0].snapshot;
   const proofVersion = await createLineItemProofVersion(tx, {
@@ -1701,7 +1718,7 @@ async function assertGeneratedProofInputCurrent(tx: any, organizationId: string,
   }
 }
 
-export async function createGeneratedDraftProofVersion(tx: any, args: {
+export async function generatedDraftInputs(tx: any, args: {
   organizationId: string;
   lineItemId: string;
   actorUserId: string;
@@ -1736,20 +1753,25 @@ export async function createGeneratedDraftProofVersion(tx: any, args: {
     );
   }
 
-  const artifact = await createGeneratedProofAttachment(tx, {
-    organizationId: args.organizationId,
-    actorUserId: args.actorUserId,
-    snapshot,
-    sources,
-    pdfNotes: args.pdfNotes,
-  });
-
+  return {snapshot,sources};
+}
+type GeneratedDraftArgs=Parameters<typeof generatedDraftInputs>[1];
+export async function renderSingleDraft(tx:any,args:GeneratedDraftArgs){
+  const {snapshot,sources}=await generatedDraftInputs(tx,args);
+  const artifact=await createGeneratedProofAttachment(tx,{organizationId:args.organizationId,actorUserId:args.actorUserId,snapshot,sources,pdfNotes:args.pdfNotes});
+  return {snapshot,sources,artifact};
+}
+export async function createGeneratedDraftProofVersion(tx:any,args:GeneratedDraftArgs){
+  const {snapshot,artifact}=await renderSingleDraft(tx,args);
+  return publishGeneratedDraft(tx,args,snapshot,artifact.attachmentId);
+}
+export async function publishGeneratedDraft(tx:any,args:GeneratedDraftArgs,snapshot:ProofInputSnapshot,attachmentId:string){
   await lockWorkflowLines(tx, args.organizationId, [args.lineItemId]);
   await assertGeneratedProofInputCurrent(tx, args.organizationId, snapshot, args.artworkSourceIds);
   const createdVersion = await createLineItemProofVersion(tx, {
     organizationId: args.organizationId,
     lineItemId: args.lineItemId,
-    proofFileId: artifact.attachmentId,
+    proofFileId: attachmentId,
     createdByUserId: args.actorUserId,
     internalNotes: args.internalNotes ?? null,
     customerMessage: args.customerMessage,

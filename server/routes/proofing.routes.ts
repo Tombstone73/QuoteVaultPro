@@ -4,6 +4,8 @@ import { runProofGenerationRequest } from "../services/proofGenerationRequest";
 import { getProofVersionFile, readProofVersionFile } from "../services/proofingService";
 import { proofQueue, proofFile, proofResponse, proofDeliveryOperation, firstProofDraft, reviseUploadedProof, auditProofDraft, applyStaffProofResponse, responseBody } from '../operations/proofing';
 import { staffOperationsFor, staffActorFromRequest, StaffOperationError } from '../operations';
+import {cancelReview,cancelStaffProof} from '../operations/proofing';
+import {publishSingle,renderInput,stageSingleDraft} from '../operations/singleProofDraft';
 import { manualApproval, bulkManualApproval, markNotRequired, earlyRelease } from '../operations/proofExceptions';
 import { combinedInput, combinedReview, combinedCreate, createCombinedTx, stageCombinedTx } from '../operations/combinedProofs';
 /**
@@ -164,6 +166,8 @@ export function registerProofingRoutes(
   operations.register(proofDeliveryOperation(false));
   operations.register(proofDeliveryOperation(true));
   operations.register(proofResponse);
+  operations.register(cancelReview);
+  operations.register(publishSingle);
   operations.register(combinedReview);
   operations.register(combinedCreate);
   operations.register(manualApproval);
@@ -411,6 +415,10 @@ export function registerProofingRoutes(
     }
   });
 
+  app.post('/api/proofing/line-item/:lineItemId/staged-render',isAuthenticated,tenantContext,async(req:any,res)=>{
+    if(!assertInternalUser(req,res))return;
+    try{const actor=staffActorFromRequest(req),parsed=renderInput.safeParse({...req.body,lineItemId:req.params.lineItemId});if(!parsed.success)return res.status(400).json({error:'Invalid proof render input'});const data=await db.transaction(tx=>stageSingleDraft(tx,actor,parsed.data));return res.status(201).json({success:true,data});}catch(e:any){return res.status(e?.statusCode??e?.status??500).json({error:'Could not prepare proof source'});}
+  });
   app.post("/api/proofing/line-item/:lineItemId/versions", isAuthenticated, tenantContext, async (req: any, res) => {
     try {
       if (!assertInternalUser(req, res)) return;
@@ -893,49 +901,7 @@ export function registerProofingRoutes(
         return res.status(400).json({ error: fromZodError(parsed.error).message });
       }
 
-      const result = await withOperationalEventScope(() => db.transaction(async (tx) => {
-        const cancelResult = await cancelProofVersion(tx, {
-          organizationId,
-          proofVersionId: String(req.params.proofVersionId),
-          actorUserId: userId,
-          reason: parsed.data.reason ?? null,
-        });
-
-        await tx.insert(auditLogs).values({
-          organizationId,
-          userId,
-          userName: req.user?.email || req.user?.name || null,
-          actionType: "UPDATE",
-          entityType: "line_item_proof_version",
-          entityId: cancelResult.proofVersion.id,
-          entityName: `Proof v${cancelResult.proofVersion.versionNumber}`,
-          description: `Cancelled proof version ${cancelResult.proofVersion.versionNumber}`,
-          oldValues: {
-            status: "awaiting_response",
-          },
-          newValues: {
-            status: cancelResult.proofVersion.status,
-            orderId: cancelResult.lineItem.orderId,
-            lineItemId: cancelResult.lineItem.lineItemId,
-            reason: parsed.data.reason ?? null,
-            workflowState: cancelResult.workflowTransition?.toState ?? cancelResult.lineItem.workflowState,
-          },
-          ipAddress: req.ip || null,
-          userAgent: req.headers["user-agent"] || null,
-        } as any);
-
-        const proofing = await resolveLineItemProofingTruth(tx, {
-          organizationId,
-          lineItemId: cancelResult.lineItem.lineItemId,
-        });
-
-        return {
-          proofId: cancelResult.lineItem.lineItemId,
-          versionId: cancelResult.proofVersion.id,
-          status: cancelResult.proofVersion.status,
-          proofing,
-        };
-      }));
+      const result=await withOperationalEventScope(()=>db.transaction(tx=>cancelStaffProof(tx,{organizationId,userId,name:req.user?.email||req.user?.name,ipAddress:req.ip,userAgent:req.get('user-agent')},{proofVersionId:String(req.params.proofVersionId),reason:parsed.data.reason})));
 
       return res.json({ success: true, data: result, message: "Proof version cancelled." });
     } catch (error: any) {
