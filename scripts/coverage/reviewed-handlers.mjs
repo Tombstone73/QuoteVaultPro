@@ -384,8 +384,7 @@ artwork.order_line.allocate PATCH canonicalArtworkWriteService.attachSourceArtwo
 artwork.order_line.remove DELETE fileDerivativeRepository.deleteByFileRecordId
 `);
 add('quoteLineItemFiles',`
-artwork.quote_line.attach assetRepository.createAsset storageApplicationService.finalizeUpload
-artwork.quote_line.regenerate_images generateImageDerivatives !assetRepository.createAsset
+artwork.quote_line.attach recordNativeQuoteLink storageApplicationService.finalizeUpload
 artwork.quote_line.delete fileRecordRepository.deleteById fileDerivativeRepository.deleteByFileRecordId
 `);
 add('customers',`
