@@ -400,8 +400,8 @@ export function resolveFileUploadNamingPolicyFromPreferences(
   };
 }
 
-export async function getFileUploadNamingPolicy(organizationId: string): Promise<FileUploadNamingPolicy> {
-  const [org] = await db
+export async function getFileUploadNamingPolicy(organizationId: string, store: Pick<typeof db, 'select'> = db): Promise<FileUploadNamingPolicy> {
+  const [org] = await store
     .select({ settings: organizations.settings })
     .from(organizations)
     .where(eq(organizations.id, organizationId))
@@ -572,15 +572,15 @@ export async function linkPrepressOriginal(tx: StaffOperationTransaction, params
 export async function enqueueFinalProductionFileCopy(params: {
   organizationId: string;
   file: LineItemFile;
-}): Promise<{ enqueued: boolean; copyJobId: string | null }> {
-  const [order] = await db
+}, store: Pick<typeof db, 'select'|'insert'> = db): Promise<{ enqueued: boolean; copyJobId: string | null }> {
+  const [order] = await store
     .select({ customerId: orders.customerId, orderNumber: orders.orderNumber })
     .from(orders)
     .where(and(eq(orders.id, params.file.orderId), eq(orders.organizationId, params.organizationId)))
     .limit(1);
   if (!order?.customerId) return { enqueued: false, copyJobId: null };
 
-  const [destination] = await db
+  const [destination] = await store
     .select({ id: localFileDestinations.id })
     .from(localFileDestinations)
     .where(and(
@@ -591,7 +591,7 @@ export async function enqueueFinalProductionFileCopy(params: {
     .limit(1);
   if (!destination) return { enqueued: false, copyJobId: null };
 
-  const [existing] = await db
+  const [existing] = await store
     .select({ id: localFileCopyJobs.id })
     .from(localFileCopyJobs)
     .where(and(
@@ -602,7 +602,7 @@ export async function enqueueFinalProductionFileCopy(params: {
     .limit(1);
   if (existing) return { enqueued: false, copyJobId: existing.id };
 
-  const namingPolicy = await getFileUploadNamingPolicy(params.organizationId);
+  const namingPolicy = await getFileUploadNamingPolicy(params.organizationId, store);
   const outputFilename = buildComputedDisplayFilename({
     role: params.file.role,
     originalFilename: params.file.originalFilename,
@@ -611,7 +611,7 @@ export async function enqueueFinalProductionFileCopy(params: {
     numericJobNumber: numericJobNumberFromFull(order.orderNumber || ""),
     namingPolicy,
   });
-  const [copyJob] = await db.insert(localFileCopyJobs).values({
+  const [copyJob] = await store.insert(localFileCopyJobs).values({
     organizationId: params.organizationId,
     destinationId: destination.id,
     sourceFileId: params.file.id,

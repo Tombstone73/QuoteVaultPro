@@ -8558,6 +8558,16 @@ export const productPlanningAiSuggestions = pgTable("product_planning_ai_suggest
   index("product_planning_ai_suggestions_org_type_status_idx").on(table.organizationId, table.suggestionType, table.status, table.createdAt),
 ]);
 
+export const productPlanningProviderSubmissions = pgTable('product_planning_provider_submissions', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  organizationId: varchar('organization_id').notNull().references(() => organizations.id,{onDelete:'cascade'}),
+  actorUserId: varchar('actor_user_id').notNull().references(() => users.id,{onDelete:'cascade'}),
+  actorRole: text('actor_role').notNull(), operation: text('operation').notNull(), revision: text('revision').notNull(),
+  input: jsonb('input').notNull(), providerRequest: jsonb('provider_request').notNull(), result: jsonb('result'),
+  state: text('state').notNull().default('queued'), createdAt: timestamp('created_at',{withTimezone:true}).notNull().defaultNow(),
+  claimedAt: timestamp('claimed_at',{withTimezone:true}), finishedAt: timestamp('finished_at',{withTimezone:true}),
+}, t => [unique().on(t.organizationId,t.actorUserId,t.operation,t.revision),check('product_planning_provider_submissions_state_check',sql`${t.state} in ('queued','claimed','succeeded','uncertain','stale')`)]);
+
 export const productPlanningAiAnalyses = pgTable("product_planning_ai_analyses", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
   organizationId: varchar("organization_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
