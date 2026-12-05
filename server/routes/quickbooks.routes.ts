@@ -458,8 +458,7 @@ export function registerQuickBooksRoutes(
    */
   app.post('/api/integrations/quickbooks/sync/pull', isAuthenticated, tenantContext, isAdminOrOwner, async (req: any, res) => {
     try {
-      const organizationId = getRequestOrganizationId(req);
-      const { resources } = req.body;
+      const { resources } = req.body ?? {};
 
       if (!Array.isArray(resources) || resources.length === 0) {
         return res.status(400).json({ error: 'Resources array required' });
@@ -475,7 +474,8 @@ export function registerQuickBooksRoutes(
         });
       }
 
-      await quickbooksService.queueSyncJobsForOrganization(organizationId, 'pull', resources);
+      const actor = staffActorFromRequest(req);
+      await db.transaction(tx => operations.execute('quickbooks.queue_pull', actor, req.body, tx));
 
       res.json({
         success: true,
@@ -483,6 +483,7 @@ export function registerQuickBooksRoutes(
         resources
       });
     } catch (error: any) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ error: error.message });
       console.error('[QB Pull Sync] Error:', error);
       res.status(500).json({ error: error.message || 'Failed to queue pull sync' });
     }
@@ -495,18 +496,7 @@ export function registerQuickBooksRoutes(
    */
   app.post('/api/integrations/quickbooks/sync/push', isAuthenticated, tenantContext, isAdminOrOwner, async (req: any, res) => {
     try {
-      const organizationId = getRequestOrganizationId(req);
-      const { resources } = req.body;
-
-      // Enforce queue-only policy by default: disable legacy "push" job queuing.
-      const qbSyncPolicy = await syncPolicy(organizationId);
-      if (qbSyncPolicy === 'queue_only') {
-        return res.status(409).json({
-          success: false,
-          error: 'QuickBooks push is disabled by syncPolicy=queue_only. Use the QuickBooks Sync Queue (scheduled worker / Sync now) or per-item Sync buttons.',
-          syncPolicy: qbSyncPolicy,
-        });
-      }
+      const { resources } = req.body ?? {};
 
       if (!Array.isArray(resources) || resources.length === 0) {
         return res.status(400).json({ error: 'Resources array required' });
@@ -522,7 +512,8 @@ export function registerQuickBooksRoutes(
         });
       }
 
-      await quickbooksService.queueSyncJobsForOrganization(organizationId, 'push', resources);
+      const actor = staffActorFromRequest(req);
+      await db.transaction(tx => operations.execute('quickbooks.queue_push', actor, req.body, tx));
 
       res.json({
         success: true,
@@ -530,6 +521,8 @@ export function registerQuickBooksRoutes(
         resources
       });
     } catch (error: any) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ success: false, error: error.message,
+        ...(error.status === 409 && { syncPolicy: 'queue_only' }) });
       console.error('[QB Push Sync] Error:', error);
       res.status(500).json({ error: error.message || 'Failed to queue push sync' });
     }

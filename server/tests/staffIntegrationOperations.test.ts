@@ -9,16 +9,18 @@ const enqueue = jest.fn(async (..._args: unknown[]) => undefined);
 const update = jest.fn(async (..._args: unknown[]) => ({ epsLiveApiKey: privateValue }));
 const manager = { organizationId: 'tenant-a', userId: 'staff-a', organizationRole: 'admin', permissions: [] };
 const employee = { ...manager, organizationRole: 'employee' };
-let role='admin', developer=false;
-const row={where:()=>row,innerJoin:()=>row,orderBy:()=>[{id:'local'}],limit:()=>[{settings:{},role,developer}]};
+let role='admin', developer=false, syncPolicy='queue_only';
+const row={where:()=>row,innerJoin:()=>row,orderBy:()=>[{id:'local'}],limit:()=>[{settings:{preferences:{quickBooks:{syncPolicy}}},role,developer}],
+  *[Symbol.iterator]() { yield {orgRole:role,accountType:'INTERNAL_USER'}; }};
 let stagedPayload:unknown;
 const inserted=jest.fn((v:{payloadJson:unknown})=>{stagedPayload=v.payloadJson;return {returning:async()=>[{id:'submission'}]};});
 const set=jest.fn((_value:unknown)=>({where:()=>({returning:async()=>[{payload:stagedPayload}]})}));
 const store = { select: () => ({ from: () => row }),insert:()=>({values:inserted}),update:()=>({set}) };
 const customerLookup=jest.fn(async (..._args:unknown[])=>({raw:privateValue}));
+const previewCustomers=jest.fn(async (_org:string)=>[{qbCustomerId:'qb-1',contactNeedsReview:true}]);
 const queueRows=jest.fn(async (..._args:unknown[])=>({page:1,pageSize:25,totalCount:1,totalPages:1,items:[{id:'local',resourceType:'invoice',queueState:'queued',eligibility:'syncable',lastError:privateValue,paymentReference:privateValue}]}));
 const localQueue=jest.fn(async (..._args:unknown[])=>({requested:1,queued:1,skipped:0,rejected:0,results:[privateValue]}));
-jest.unstable_mockModule('../db', () => ({ db: store }));
+jest.unstable_mockModule('../db', () => ({ hasQuoteAttachmentPagesTable: () => false, db: { ...store, transaction: (fn:(tx:typeof store)=>unknown) => fn(store) } }));
 jest.unstable_mockModule('../tenantContext', () => ({ getRequestOrganizationId: (req: { organizationId: string }) => req.organizationId }));
 jest.unstable_mockModule('../middleware/requireDeveloperAccess', () => ({ requireDeveloperAccess: jest.fn() }));
 jest.unstable_mockModule('../quickbooksService', () => ({
@@ -26,12 +28,13 @@ jest.unstable_mockModule('../quickbooksService', () => ({
   getActiveConnection: async () => ({ id: 'connection-a', companyId: privateValue, refreshToken: privateValue }),
   queueSyncJobsForOrganization: enqueue,
   fetchQBCustomerForInspection:customerLookup,
+  fetchQBCustomersForPreview:previewCustomers,
 }));
 jest.unstable_mockModule('../workers/syncProcessor', () => ({}));
 jest.unstable_mockModule('../services/quickbooksSyncQueueWorker', () => ({getQuickBooksSyncStabilityWindowMs:jest.fn(),enqueueSelectedQuickBooksSyncForOrg:localQueue,getQuickBooksSyncQueueCountsForOrg:jest.fn(),listQuickBooksSyncQueueItemsForOrg:queueRows,runSelectedQuickBooksSyncForOrg:jest.fn(),runQuickBooksSyncWorkerForOrg:jest.fn()}));
 jest.unstable_mockModule('../services/payments/paymentProvider.service', () => ({
   getLocalPaymentConfiguration: async () => ({ revision: 'r1', configuredProvider: 'none' }),
-  updatePaymentSettings: update, createHostedSession: jest.fn(), recordHostedResult: jest.fn(), getPaymentSettings: jest.fn(), PaymentProviderError: Error,
+  updatePaymentSettings: update, createHostedSession: jest.fn(), prepareEpsCheckout: jest.fn(), preparePaymentSettings: jest.fn(), recordHostedResult: jest.fn(), getPaymentSettings: jest.fn(), PaymentProviderError: Error,
 }));
 
 async function registry(app=express()) {
@@ -115,4 +118,38 @@ test('payment settings prohibit credentials and URL input; preserve hosted-only 
   expect(update).not.toHaveBeenCalled();
   expect(await ops.execute(id, manager, { epsEnabled: true }, store as any)).toBeUndefined();
   expect(update).toHaveBeenCalledWith('tenant-a', { epsEnabled: true, epsSupportedModes: ['hosted_cnp'] }, store);
+});
+
+test('browser queue writes honor the shared transaction, validation and current admin membership', async () => {
+  const app = express();
+  app.use(express.json(), (req:any,_res,next) => { req.user={id:'staff-a'}; req.orgRole='admin'; next(); });
+  await registry(app);
+  const post = (direction:string, body:unknown) => request(app).post(`/api/integrations/quickbooks/sync/${direction}`).send(body as object);
+  const input = {resources:['customers']};
+  enqueue.mockClear();
+  await post('pull', input).expect(200);
+  expect(enqueue).toHaveBeenCalledWith('tenant-a','pull',input.resources,store);
+  await post('pull', {...input,organizationId:'another'}).expect(400);
+  await post('push', input).expect(409);
+  try { role='employee'; await post('pull', input).expect(404); } finally { role='admin'; }
+  expect(enqueue).toHaveBeenCalledTimes(1);
+  try {
+    syncPolicy='immediate';
+    await post('push', input).expect(200);
+    expect(enqueue).toHaveBeenLastCalledWith('tenant-a','push',input.resources,store);
+    expect(enqueue).toHaveBeenCalledTimes(2);
+  } finally { syncPolicy='queue_only'; }
+});
+
+test('customer preview returns native rows, but an aborted registered preview submission never fetches them', async () => {
+  const app=express(), ops=await registry(app);
+  await expect(withOperationalEventScope(async()=>{
+    const result=await ops.execute('quickbooks.preview_customers',manager,{},store as any);
+    expect(result).toMatchObject({status:'staged'});
+    throw new Error('abort preview submission');
+  })).rejects.toThrow('abort preview submission');
+  expect(previewCustomers).not.toHaveBeenCalled();
+  const response=await request(app).get('/api/integrations/quickbooks/import-preview/customers').expect(200);
+  expect(response.body.data).toEqual([{qbCustomerId:'qb-1',contactNeedsReview:true}]);
+  expect(previewCustomers.mock.calls).toEqual([['tenant-a']]);
 });
