@@ -17,6 +17,12 @@ import { InboundOrderService } from '../services/inboundOrders/InboundOrderServi
 import { InboundOrderParsingService } from '../services/inboundOrders/InboundOrderParsingService';
 import { inboundOrderParsedDraftSchema } from '@shared/inboundOrdersApi';
 import { inboundImportContext } from '../services/inboundOrders/inboundEmailImportContext';
+import { staffOperationsFor } from '../operations';
+import { createCleanCapabilityGateway } from '../services/assistant/cleanCapabilityGateway';
+import { readNativeReview } from '../services/assistant/execution/nativeOperationReview';
+import { runNativeReview } from '../services/assistant/execution/nativeOperationExecution';
+import { saveNativeGoFixture } from './helpers/nativeGoFixture';
+import { assistantStructuredCardSchema } from '@shared/assistantContracts';
 
 const secondPool = new Pool({ connectionString: process.env.TEST_DATABASE_URL });
 const second = drizzle(secondPool, { schema });
@@ -63,6 +69,75 @@ function service(adapter=provider(),database:any=db){
   return new InboundEmailIngestionService(database,{gmail:adapter},new InboundOrdersRepository(database),storage as any,new InboundEmailImportRepository(database));
 }
 const pull=(s:InboundEmailIngestionService)=>s.pullLatestEmails({organizationId:org,actorUserId:user});
+
+test('mounted manual draft GET does not create a snapshot; explicit staff POST creates exactly one, and gateway reads identical data',async()=>{
+  const {record}=await new InboundOrderService(records).createManualInboundOrder({organizationId:org,actorUserId:user,bodyText:'Synthetic staff draft'});
+  const app=express();app.use(express.json());registerInboundOrderRoutes(app,{isAuthenticated:(req:any,_res:any,next:()=>void)=>{req.user={id:user};next();},tenantContext:(req:any,_res:any,next:()=>void)=>{req.organizationId=org;req.actorOrgRole='member';next();},assertInternalUser:()=>true});
+  const url=`/api/inbound-orders/${record.id}/review-draft`,gateway=createCleanCapabilityGateway({vision:false,staffOperations:staffOperationsFor(app)});
+  expect((await request(app).get(url)).body.data).toBeNull();expect(await records.listReviewSnapshots(org,record.id)).toHaveLength(0);
+  const input={action:'initialize',expectedSnapshotId:null,expectedEvidenceFingerprint:null};expect((await request(app).post(url+'/manual').send(input)).status).toBe(200);
+  expect((await request(app).post(url+'/manual').send(input)).status).toBe(409);
+  const http=await request(app).get(url);expect(http.status).toBe(200);
+  const ai=await gateway.execute({toolName:'application.dispatch',arguments:{operation:'inbound.review_draft',arguments:{inboundRecordId:record.id}},context:{scope:{organizationId:org,userId:user},actor:{organizationRole:'member'},permissions:['assistant.internal_staff'],conversationId:'c'} as any});
+  expect(ai.status).toBe('succeeded');expect(JSON.parse(JSON.stringify(ai.result?.data))).toEqual(http.body.data);expect(await records.listReviewSnapshots(org,record.id)).toHaveLength(1);
+});
+
+test('mounted inbox rule review names the conflicting policy and rolls both changes back together',async()=>{
+  const app=express();registerInboundOrderRoutes(app,{isAuthenticated:jest.fn(),tenantContext:jest.fn(),assertInternalUser:()=>true});
+  const reg=staffOperationsFor(app),actor={organizationId:org,userId:user,organizationRole:'admin',permissions:[]};
+  const op='inbound.create_ignore_rule',input={ruleType:'sender_email_exact',ruleValue:'buyer@customer.invalid'};
+  await expect(reg.preview(op,{...actor,organizationRole:'employee',permissions:['admin']},input)).rejects.toMatchObject({status:404});
+  await expect(reg.preview(op,actor,input)).rejects.toMatchObject({status:409});
+  const reviewed={...input,resolveConflict:'disable_conflicting_rule'};
+  expect(await reg.preview(op,actor,reviewed)).toMatchObject({preview:{details:{disableConflicts:[{ruleValue:input.ruleValue}]}}});
+  await expect(db.transaction(async tx=>{await reg.execute(op,actor,reviewed,tx);throw Error('Rollback both rules');})).rejects.toThrow('Rollback both rules');
+  expect((await records.listEmailTrustRules(org))[0].enabled).toBe(true);expect(await records.listEmailIgnoreRules(org)).toHaveLength(0);
+});
+
+test('mounted attachment classification stays scoped, rejects quarantined artwork, and rolls back with its outer transaction',async()=>{
+  const app=express();registerInboundOrderRoutes(app,{isAuthenticated:jest.fn(),tenantContext:jest.fn(),assertInternalUser:()=>true});
+  const reg=staffOperationsFor(app),actor={organizationId:org,userId:user,organizationRole:'employee',permissions:[]};
+  const {record}=await new InboundOrderService(records).createManualInboundOrder({organizationId:org,actorUserId:user,bodyText:'Synthetic review'});
+  const [file]=await db.insert(schema.inboundOrderFiles).values({organizationId:org,inboundRecordId:record.id,sourceFilename:'held.pdf',status:'quarantined'}).returning();
+  const input={inboundRecordId:record.id,fileId:file.id,classification:'ARTWORK'};
+  await expect(reg.preview('inbound.classify_file',actor,input)).rejects.toMatchObject({status:409});
+  await expect(reg.preview('inbound.classify_file',{...actor,organizationId:'other'},input)).rejects.toMatchObject({status:404});
+  const revised={...input,classification:'PO'};const before=await records.listFiles(org,record.id),events=await records.listEvents(org,record.id);
+  await reg.preview('inbound.classify_file',actor,revised);
+  await expect(db.transaction(async tx=>{await reg.execute('inbound.classify_file',actor,revised,tx);throw new Error('Rollback fixture');})).rejects.toThrow('Rollback fixture');
+  expect(await records.listFiles(org,record.id)).toEqual(before);expect(await records.listEvents(org,record.id)).toEqual(events);
+});
+
+test('mounted inbound importer matches staff HTTP and immutable GO, with no provider call',async()=>{
+  await db.insert(schema.userOrganizations).values({organizationId:org,userId:user,role:'member'});
+  await db.insert(schema.organizationAiSettings).values({orgId:org,mode:'printershero_managed',isEnabled:true,assistantEnabled:true});
+  await discover();const [job]=await jobs();await db.update(schema.inboundEmailImportJobs).set({status:'failed'}).where(eq(schema.inboundEmailImportJobs.id,job.id));
+  const actor={organizationId:org,userId:user,organizationRole:'member',permissions:['assistant.internal_staff']};
+  const app=express();app.use(express.json());registerInboundOrderRoutes(app,{isAuthenticated:(req:any,_res:any,next:()=>void)=>{req.user={id:user};next();},tenantContext:(req:any,_res:any,next:()=>void)=>{req.organizationId=org;req.actorOrgRole='member';next();},assertInternalUser:()=>true});
+  const registry=staffOperationsFor(app),gateway=createCleanCapabilityGateway({vision:false,staffOperations:registry});
+  const op='inbound.retry_import',args={jobId:job.id};
+  await expect(registry.preview(op,{...actor,organizationId:'other'},args)).rejects.toMatchObject({status:404});
+  const prepare=async()=>{
+    const {turn,context}=await saveNativeGoFixture(app,gateway,actor,op,args);
+    const card=turn.assistantMessage.structuredCards?.map(c=>assistantStructuredCardSchema.parse(c)).find(c=>c.kind==='action_proposal');
+    if(card?.kind!=='action_proposal')throw Error('Missing saved review');
+    const conversationId=turn.assistantMessage.conversationId;
+    const review=readNativeReview(card.plan,{...actor,conversationId,turnId:turn.turnId});
+    const prepared=await runNativeReview(registry,actor,conversationId,turn.turnId,review,context);
+    if(prepared.kind!=='prepared')throw Error('Missing confirmation');
+    return ()=>runNativeReview(registry,actor,conversationId,turn.turnId,review,context,{planId:prepared.plan.id,expectedVersion:prepared.plan.version,token:prepared.token});
+  };
+  const stale=await prepare();expect((await jobs())[0].status).toBe('failed');
+  await db.update(schema.inboundEmailImportJobs).set({attempts:2}).where(eq(schema.inboundEmailImportJobs.id,job.id));
+  await expect(stale()).rejects.toThrow();expect((await jobs())[0].status).toBe('failed');
+  const go=await prepare();await go();const committed=(await jobs())[0];expect(committed).toMatchObject({status:'waiting',attempts:0,actorUserId:user});
+  await go();expect((await jobs())[0].updatedAt).toEqual(committed.updatedAt);
+  const route=`/api/inbound-orders/email-imports/${job.id}/retry`;
+  expect((await request(app).post(route)).status).toBe(409);expect((await jobs())[0].updatedAt).toEqual(committed.updatedAt);
+  await db.update(schema.inboundEmailImportJobs).set({status:'failed',attempts:2}).where(eq(schema.inboundEmailImportJobs.id,job.id));
+  const browser=await request(app).post(route);expect(browser.status).toBe(200);expect(browser.body.data).toEqual({jobId:job.id,queued:true});
+  const afterHttp=(await jobs())[0];expect([afterHttp.status,afterHttp.attempts,afterHttp.actorUserId]).toEqual([committed.status,committed.attempts,committed.actorUserId]);
+});
 
 async function attentionRecord() {
   message.senderEmail = 'untrusted@unknown.invalid'; message.attachments = [attachment('unavailable')];

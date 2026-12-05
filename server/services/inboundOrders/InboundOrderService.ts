@@ -1194,7 +1194,7 @@ function getIgnoreRuleRequestsForAction(
   return rules;
 }
 
-function normalizeInboundEmailIgnoreRuleValue(ruleType: InboundEmailIgnoreRuleType, value: string): string {
+export function normalizeInboundEmailIgnoreRuleValue(ruleType: InboundEmailIgnoreRuleType, value: string): string {
   const trimmed = value.trim();
   if (ruleType === "sender_email_exact" || ruleType === "sender_domain") {
     return trimmed.toLowerCase();
@@ -1202,7 +1202,7 @@ function normalizeInboundEmailIgnoreRuleValue(ruleType: InboundEmailIgnoreRuleTy
   return trimmed;
 }
 
-function normalizeInboundEmailTrustRuleValue(ruleType: InboundEmailTrustRuleType, value: string): string {
+export function normalizeInboundEmailTrustRuleValue(ruleType: InboundEmailTrustRuleType, value: string): string {
   const trimmed = value.trim();
   if (ruleType === "sender_email_exact" || ruleType === "sender_domain" || ruleType === "customer_contact_email" || ruleType === "customer_domain") {
     return trimmed.toLowerCase();
@@ -1218,7 +1218,7 @@ function isDomainRuleType(ruleType: InboundEmailIgnoreRuleType | InboundEmailTru
   return ruleType === "sender_domain" || ruleType === "customer_domain";
 }
 
-function inboundEmailRuleKindsConflict(
+export function inboundEmailRuleKindsConflict(
   leftType: InboundEmailIgnoreRuleType | InboundEmailTrustRuleType,
   leftValue: string,
   rightType: InboundEmailIgnoreRuleType | InboundEmailTrustRuleType,
@@ -1255,7 +1255,7 @@ function inboundIgnoreRuleMatchesSender(rule: InboundEmailIgnoreRule, args: {
   return false;
 }
 
-function assertSenderDomainTrustAllowed(domain: string): void {
+export function assertSenderDomainTrustAllowed(domain: string): void {
   if (isPublicFreeEmailDomain(domain)) {
     throw new InboundOrderTransitionError(
       `Sender domain ${domain} is a public/free email domain. Trust the exact sender email instead.`,
@@ -1277,7 +1277,7 @@ function getFileAttachmentState(file: InboundOrderFile): string | null {
   return stringFromUnknown(metadata?.attachmentState) ?? null;
 }
 
-function isUnsafeForArtworkClassification(file: InboundOrderFile): boolean {
+export function isUnsafeForArtworkClassification(file: InboundOrderFile): boolean {
   const attachmentState = getFileAttachmentState(file);
   return file.status === "quarantined"
     || file.status === "rejected"
@@ -1747,13 +1747,13 @@ export class InboundOrderService {
     organizationId: string;
     filters: InboundOrderListFilters;
   }): Promise<InboundOrderListResult> {
-    return this.listRecords(args);
+    return this.listRecords(args, false);
   }
 
   async listRecords(args: {
     organizationId: string;
     filters: InboundOrderListFilters;
-  }): Promise<InboundOrderListResult> {
+  }, synchronizeEvidence = true): Promise<InboundOrderListResult> {
     const [records, summary] = await Promise.all([
       this.repository.listRecords(args.organizationId, args.filters),
       this.repository.getQueueSummary(args.organizationId),
@@ -1763,7 +1763,7 @@ export class InboundOrderService {
       // Older email imports can predate fingerprint initialization. The same
       // tenant-scoped evidence protocol used by detail review gives the queue a
       // current token without requiring an AI parse.
-      const current = record.sourceType === "email"
+      const current = synchronizeEvidence && record.sourceType === "email"
         && !stringFromUnknown(getPathValue(record.normalizedPayloadJson, "evidenceFingerprint"))
         && typeof this.repository.getEvidenceState === "function"
         ? (await this.repository.getEvidenceState(args.organizationId, record.id)).record
@@ -2219,15 +2219,15 @@ export class InboundOrderService {
     organizationId: string;
     inboundRecordId: string;
   }): Promise<InboundOrderDetail | null> {
-    return this.getDetail(args);
+    return this.getDetail(args, false);
   }
 
   async getDetail(args: {
     organizationId: string;
     inboundRecordId: string;
-  }): Promise<InboundOrderDetail | null> {
+  }, synchronize = true): Promise<InboundOrderDetail | null> {
     let record = await this.repository.getRecord(args.organizationId, args.inboundRecordId);
-    if (record?.sourceType === "email" && typeof this.repository.getEvidenceState === "function") {
+    if (synchronize && record?.sourceType === "email" && typeof this.repository.getEvidenceState === "function") {
       await this.repository.getEvidenceState(args.organizationId, args.inboundRecordId);
       record = await this.repository.getRecord(args.organizationId, args.inboundRecordId);
     }
@@ -2317,7 +2317,7 @@ export class InboundOrderService {
       detail.linkedOrder = order?.orderNumber ? { id: order.id, orderNumber: order.orderNumber,
         prepressLineItemId: order.lineItems?.find(line => ["ready_for_prepress", "in_prepress"].includes(line.workflowState ?? ""))?.id ?? null } : null;
     }
-    return this.attachQuoteLinkage(args.organizationId, detail);
+    return this.attachQuoteLinkage(args.organizationId, detail, synchronize);
   }
 
   async createManualInboundOrder(args: ManualInboundOrderCreateInput & ManualInboundOrderCreateRequest): Promise<{
@@ -3156,6 +3156,14 @@ export class InboundOrderService {
     return detail;
   }
 
+  /** Read the saved staff revision without initializing a draft, backfilling a contact, or scheduling work. */
+  async getRecordedReviewDraft(organizationId: string, inboundRecordId: string) {
+    const record = await this.repository.getRecord(organizationId, inboundRecordId);
+    if (!record) throw new InboundOrderTransitionError('Inbound order record not found', 404);
+    const snapshot = await this.getLatestEditableReviewDraftSnapshot(organizationId, inboundRecordId);
+    return snapshot ? this.reviewDraftDtoFromSnapshot(record, snapshot, await this.repository.getLatestParseAttempt(organizationId, inboundRecordId), false) : null;
+  }
+
   async getReviewDraft(args: InboundOrderReviewDraftInput): Promise<InboundOrderReviewDraftDto> {
     let record = await this.repository.getRecord(args.organizationId, args.inboundRecordId);
     if (!record) {
@@ -3581,11 +3589,11 @@ export class InboundOrderService {
   async getQuoteDraftPreview(args: {
     organizationId: string;
     inboundRecordId: string;
-  }): Promise<InboundQuoteDraftPreview> {
+  }, synchronize = true): Promise<InboundQuoteDraftPreview> {
     const detail = await this.getDetail({
       organizationId: args.organizationId,
       inboundRecordId: args.inboundRecordId,
-    });
+    }, synchronize);
 
     if (!detail) {
       throw new InboundOrderTransitionError("Inbound order record not found", 404);
@@ -6675,6 +6683,7 @@ export class InboundOrderService {
   private async attachQuoteLinkage(
     organizationId: string,
     detail: InboundOrderDetail,
+    logChanges = true,
   ): Promise<InboundOrderDetail> {
     const quoteId = detail.record.createdQuoteId;
 
@@ -6698,7 +6707,7 @@ export class InboundOrderService {
         && stringFromUnknown(getPathValue(event.metadataJson, "quoteId")) === quoteId
       ));
 
-      if (!alreadyLoggedMissing) {
+      if (logChanges && !alreadyLoggedMissing) {
         await this.createQuoteLinkageEvent({
           organizationId,
           detail,
@@ -6723,7 +6732,7 @@ export class InboundOrderService {
           originalQuoteStatus,
           divergedFromReviewSnapshot: true,
           divergenceReasons: ["Linked quote is missing or inaccessible."],
-          lastSyncEventAt: alreadyLoggedMissing ? lastSyncEventAt : events[0]?.createdAt ?? lastSyncEventAt,
+          lastSyncEventAt: alreadyLoggedMissing || !logChanges ? lastSyncEventAt : events[0]?.createdAt ?? lastSyncEventAt,
         },
       };
     }
@@ -6738,7 +6747,7 @@ export class InboundOrderService {
         && stringFromUnknown(getPathValue(event.metadataJson, "currentQuoteStatus")) === quote.status
       ));
 
-      if (!alreadyLoggedStatus) {
+      if (logChanges && !alreadyLoggedStatus) {
         await this.createQuoteLinkageEvent({
           organizationId,
           detail,
@@ -6815,7 +6824,7 @@ export class InboundOrderService {
     return event?.createdAt ?? null;
   }
 
-  private getReviewActionPatch(
+  getReviewActionPatch(
     record: InboundOrderRecord,
     action: InboundOrderReviewAction,
     note: string | null,

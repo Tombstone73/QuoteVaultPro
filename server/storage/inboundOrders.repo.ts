@@ -431,6 +431,13 @@ export class InboundOrdersRepository {
     }, 'staff');
   }
 
+  async readEvidenceState(organizationId: string, inboundRecordId: string) {
+    const record=await this.getRecord(organizationId,inboundRecordId);
+    if(!record)throw new InboundEvidenceConflictError('Inbound record not found for this organization.');
+    const files=await this.listFiles(organizationId,inboundRecordId);
+    return {record,files,fingerprint:fingerprintInboundEmailEvidence(record,files)};
+  }
+
   async getEvidenceState(organizationId: string, inboundRecordId: string): Promise<{ record: InboundOrderRecord; files: InboundOrderFile[]; fingerprint: string }> {
     return this.badgeTransaction(async (tx) => {
       if (!await this.lockEvidence(organizationId, inboundRecordId, tx)) throw new InboundEvidenceConflictError("Inbound record not found for this organization.");

@@ -164,6 +164,9 @@ export class InboundEmailImportRepository {
   }
   async list(organizationId: string, includeHistory = false): Promise<InboundEmailImportView[]> {
     await this.reconcileDismissed(organizationId);
+    return this.listRecorded(organizationId, includeHistory);
+  }
+  async listRecorded(organizationId: string, includeHistory = false): Promise<InboundEmailImportView[]> {
     const rows = await this.database.select().from(jobs).where(and(eq(jobs.organizationId, organizationId),
       sql`${jobs.status} not in ('complete','skipped')`)).orderBy(asc(jobs.createdAt)).limit(100);
     if (includeHistory) rows.push(...await this.database.select().from(jobs).where(and(eq(jobs.organizationId, organizationId),
@@ -173,7 +176,11 @@ export class InboundEmailImportRepository {
       canRetry: ['failed','needs_attention'].includes(job.status) }));
   }
   async retry(organizationId: string, id: string, actorUserId: string) {
-    const retried = await this.database.transaction(async tx => {
+    const retried = await this.database.transaction(tx => this.retryInTransaction(tx, organizationId, id, actorUserId));
+    // Commit safe reconciliation even when a stale browser asks to retry a dismissed job.
+    if (!retried) throw new InboundEvidenceConflictError('Only actionable failed or attention-required imports can be retried. Dismissed evidence requires deliberate reopening.');
+  }
+  async retryInTransaction(tx: Parameters<Parameters<typeof db.transaction>[0]>[0], organizationId: string, id: string, actorUserId: string) {
     await reconcileDismissedImportJobs(tx, organizationId, undefined, id);
     const changed = await tx.update(jobs).set({ status: 'waiting', attempts: 0, actorUserId, nextAttemptAt: new Date(), errorCode: null, message: null, updatedAt: new Date() })
       .where(and(eq(jobs.organizationId, organizationId), eq(jobs.id, id), inArray(jobs.status, ['failed','needs_attention']))).returning({ id: jobs.id });
@@ -182,9 +189,5 @@ export class InboundEmailImportRepository {
     if (job.inboundRecordId) await tx.insert(inboundOrderEvents).values({organizationId,inboundRecordId:job.inboundRecordId,
       actorType:'user',actorUserId,eventType:'email.import_retry',message:'Staff queued a bounded import retry. Business disposition and staff edits are unchanged.',metadataJson:{importJobId:id}});
     return true;
-    });
-    // Commit safe reconciliation even when a stale browser asks to retry a
-    // dismissed job. A rejected retry must not roll the resolution back.
-    if (!retried) throw new InboundEvidenceConflictError('Only actionable failed or attention-required imports can be retried. Dismissed evidence requires deliberate reopening.');
   }
 }
