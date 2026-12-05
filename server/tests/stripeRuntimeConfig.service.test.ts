@@ -132,8 +132,7 @@ describe("Stripe runtime browser configuration", () => {
   test("Stripe Connect onboarding remains tenant self-service", () => {
     const routes = readFileSync(path.join(process.cwd(), "server/routes/stripe.routes.ts"), "utf8");
     expect(routes).toContain("tenantContext");
-    expect(routes).toContain("stripe.accounts.create");
-    expect(routes).toContain("stripe.accountLinks.create");
-    expect(routes).toContain("organizationId,");
+    expect(routes).toContain("operations.register(stripeConnect)");
+    expect(routes).toContain("operations.execute(stripeConnect.id");
   });
 });

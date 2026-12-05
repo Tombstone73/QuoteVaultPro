@@ -23,17 +23,11 @@ import { paymentReadinessCheck } from '../operations/paymentReadiness';
 import { stripeReadinessReceipt } from '../operations/staffBatchReceipt';
 import { db } from "../db";
 import { getRequestOrganizationId } from "../tenantContext";
-import { assertStripeServerConfig, getStripeClient } from "../lib/stripe";
+import { assertStripeServerConfig } from "../lib/stripe";
+import { stripeConnect, connectBrowserHandoff } from '../operations/stripeConnect';
+import { withOperationalEventScope } from '../services/operationalDependencyEvents';
 import { prepareStripeReadiness, type StripeReadinessSource } from "../services/stripeReadiness.service";
 import { getStripePlatformBrowserConfig } from "../services/stripeRuntimeConfig.service";
-
-function getBaseOrigin(req: any): string {
-  const origin = req?.headers?.origin;
-  if (origin && typeof origin === 'string') return origin;
-  const proto = req.protocol || 'http';
-  const host = req.get('host');
-  return `${proto}://${host}`;
-}
 
 export function registerStripeRoutes(
   app: Express,
@@ -69,153 +63,17 @@ export function registerStripeRoutes(
       readyForPayments:s.readyForPayments, browserAvailable:s.browserConfig.available, status:s.status}),
   });
 
+  operations.register(stripeConnect);
   app.post('/api/integrations/stripe/connect', isAuthenticated, tenantContext, isAdminOrOwner, async (req: any, res) => {
-    const organizationId = getRequestOrganizationId(req);
-    const userId = req.user?.claims?.sub || req.user?.id;
-    const userName = `${req.user?.firstName || ''} ${req.user?.lastName || ''}`.trim() || req.user?.email;
-    const now = new Date();
-
+    res.set('Cache-Control','no-store');
     try {
-      const stripeCfg = assertStripeServerConfig();
-      if (!stripeCfg.ok) {
-        console.error('[Stripe Connect] STRIPE_NOT_CONFIGURED', { organizationId });
-        return res.status(400).json({
-          success: false,
-          code: 'STRIPE_NOT_CONFIGURED',
-          message: 'Stripe is not configured. Set a valid STRIPE_SECRET_KEY in server env and restart the server.',
-        });
-      }
-
-      const stripe = getStripeClient();
-
-      const [existing] = await db
-        .select()
-        .from(integrationConnections)
-        .where(and(eq(integrationConnections.organizationId, organizationId), eq(integrationConnections.provider, 'stripe')))
-        .limit(1);
-
-      const mode = stripeCfg.mode;
-      if (mode === 'unknown') {
-        return res.status(409).json({ success: false, code: 'STRIPE_MODE_UNKNOWN', message: 'Stripe server mode is unknown. Use a valid test or live Stripe server API key.' });
-      }
-      let stripeAccountId = existing?.externalAccountId ? String(existing.externalAccountId) : null;
-
-      if (stripeAccountId && String(existing?.mode || "").toLowerCase() !== mode) {
-        return res.status(409).json({
-          success: false,
-          code: 'STRIPE_MODE_MISMATCH',
-          message: `Stored Stripe connection is ${existing?.mode || 'unknown'}; server is ${mode}. Disconnect the obsolete connection before reconnecting.`,
-        });
-      }
-
-      if (!stripeAccountId) {
-        const account = await stripe.accounts.create({
-          type: 'express',
-          capabilities: {
-            card_payments: { requested: true },
-            transfers: { requested: true },
-          },
-          metadata: {
-            organizationId,
-          },
-        });
-
-        stripeAccountId = String(account.id);
-
-        await db
-          .insert(integrationConnections)
-          .values({
-            organizationId,
-            provider: 'stripe',
-            externalAccountId: stripeAccountId,
-            status: 'connected',
-            mode,
-            lastError: null,
-            connectedAt: now,
-            createdAt: now,
-            updatedAt: now,
-          } as any)
-          .onConflictDoUpdate({
-            target: [integrationConnections.organizationId, integrationConnections.provider],
-            set: {
-              externalAccountId: stripeAccountId,
-              status: 'connected',
-              mode,
-              lastError: null,
-              connectedAt: now,
-              disconnectedAt: null,
-              updatedAt: now,
-            } as any,
-          });
-      }
-
-      const origin = getBaseOrigin(req);
-      const returnUrl = `${origin}/settings/integrations?stripe_connected=true`;
-      const refreshUrl = `${origin}/settings/integrations?stripe_refresh=true`;
-
-      const link = await stripe.accountLinks.create({
-        account: stripeAccountId,
-        type: 'account_onboarding',
-        return_url: returnUrl,
-        refresh_url: refreshUrl,
-      });
-
-      try {
-        await db.insert(auditLogs).values({
-          organizationId,
-          userId: userId || null,
-          userName,
-          actionType: 'stripe.connect.started',
-          entityType: 'organization',
-          entityId: organizationId,
-          entityName: String(organizationId),
-          description: 'Stripe Connect onboarding started',
-          newValues: { stripeAccountId, mode } as any,
-          createdAt: now,
-        } as any);
-      } catch (logErr: any) {
-        console.error('[Stripe Connect] audit log failed:', { organizationId, message: String(logErr?.message || logErr) });
-      }
-
-      return res.json({ success: true, data: { onboardingUrl: link.url, stripeAccountId, mode } });
-    } catch (error: any) {
-      const message = String(error?.message || error);
-      console.error('[Stripe Connect] Error:', { organizationId, message });
-
-      try {
-        await db
-          .insert(integrationConnections)
-          .values({
-            organizationId,
-            provider: 'stripe',
-            status: 'error',
-            mode: assertStripeServerConfig().mode === 'live' ? 'live' : 'test',
-            lastError: message.slice(0, 800),
-            updatedAt: now,
-            createdAt: now,
-          } as any)
-          .onConflictDoUpdate({
-            target: [integrationConnections.organizationId, integrationConnections.provider],
-            set: { status: 'error', lastError: message.slice(0, 800), updatedAt: now } as any,
-          });
-      } catch {}
-
-      try {
-        await db.insert(auditLogs).values({
-          organizationId,
-          userId: userId || null,
-          userName,
-          actionType: 'stripe.connect.failed',
-          entityType: 'organization',
-          entityId: organizationId,
-          entityName: String(organizationId),
-          description: 'Stripe Connect onboarding failed',
-          newValues: { error: message.slice(0, 800) } as any,
-          createdAt: now,
-        } as any);
-      } catch {}
-
-      return res.status(500).json({ success: false, error: 'Failed to start Stripe Connect onboarding' });
+      const actor=staffActorFromRequest(req);
+      const ticket=await withOperationalEventScope(()=>db.transaction(tx=>operations.execute(stripeConnect.id,actor,req.body ?? {},tx),{isolationLevel:'serializable'})) as {submissionId:string};
+      const data=await connectBrowserHandoff(actor,ticket.submissionId);
+      // The general JSON response logger must never capture this bearer credential.
+      return res.type('application/json').send(JSON.stringify({success:true,data}));
+    } catch (error) {
+      return res.status(error instanceof StaffOperationError ? error.status : 503).json({success:false,error:error instanceof StaffOperationError ? error.message : 'Stripe onboarding unavailable.'});
     }
   });
 
