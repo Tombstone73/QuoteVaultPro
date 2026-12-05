@@ -22,7 +22,7 @@ export async function readCurrentOrg(organizationId: string) {
 }
 
 const policy = {
-  input: z.object({}).strict(), available: () => true,
+  input: z.object({}).strict(), available: () => true, pureReadFields: {},
   async authorize(actor: StaffOperationActor) {
     const [membership] = await db.select({ id: organizations.id }).from(userOrganizations)
       .innerJoin(organizations, eq(userOrganizations.organizationId, organizations.id))
@@ -36,7 +36,7 @@ export const orgSelection = defineStaffRead({ ...policy, id: 'organization.mySel
   description: 'Read your organization switcher choices and effective selection. To switch, use the browser organization selector; the current chat remains scoped to its original organization.',
   transports: [{ method: 'GET', path: '/api/me/orgs' }], read: a => readMyOrgSelection(a.userId) });
 export const orgMemberships = defineStaffRead({ ...policy, id: 'organization.myMemberships',
-  description: 'List your own organization memberships, including their roles and default flags. Changing your default requires the native browser workflow.',
+  description: 'List your own organization memberships, including their roles and default flags. Changing your default does not switch this conversation.',
   transports: [{ method: 'GET', path: '/api/organizations' }], read: a => getUserOrganizations(a.userId) });
 export const currentOrg = defineStaffRead({ ...policy, id: 'organization.current', description: 'Identify the organization for this conversation.',
   transports: [{ method: 'GET', path: '/api/organization/current' }], read: a => readCurrentOrg(a.organizationId),

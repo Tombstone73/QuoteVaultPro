@@ -4,6 +4,7 @@ import request from 'supertest';
 import { drizzle } from 'drizzle-orm/pg-proxy';
 import { staffOperationsFor } from '../operations';
 
+let activeMembership = true;
 const db = drizzle(async (sql, params) => {
   if (sql.includes('from "user_organizations"')) {
     expect(sql).toContain('"user_organizations"."user_id" = $1');
@@ -11,7 +12,7 @@ const db = drizzle(async (sql, params) => {
     expect(sql).toContain('"user_organizations"."is_active" =');
     if (sql.includes('limit')) {
       expect(params.slice(2, 5)).toEqual([true, 'active', false]);
-      return { rows: params[1] === 'shop' ? [['shop']] : [] };
+      return { rows: activeMembership && params[1] === 'shop' ? [['shop']] : [] };
     }
     if (sql.includes('"is_archived"')) {
       expect(params).toEqual(['reader', true, false, 'active']);
@@ -71,10 +72,17 @@ test('bootstrap HTTP is identity-only; chat is staff-scoped and cannot target an
       expect(body.map((r: any) => r.organizationId)).toEqual(['shop','archived']);
       expect(result.result?.data).toEqual(body);
     }
-    expect(checks.at(-1)).toEqual({kind:'blocked'}); // Not replayable as authority in another conversation.
+    const check = checks.at(-1) as {kind:string; receipt:unknown};
+    expect(check.kind).toBe('nativeRead');
+    const actor={organizationId:'shop',userId:'reader',organizationRole:'employee',permissions:['assistant.internal_staff']};
+    await expect(staffOperationsFor(app).verifyReadReceipt(operation,actor,check.receipt)).resolves.toBeUndefined();
+    activeMembership=false;
+    try {await expect(staffOperationsFor(app).verifyReadReceipt(operation,actor,check.receipt)).rejects.toMatchObject({status:403});}
+    finally {activeMembership=true;}
     for (const input of [{userId:'other'}, {organizationId:'other'}]) expect((await dispatch(operation,input)).status).toBe('rejected');
     for (const org of ['', 'revoked', 'archived']) expect((await dispatch(operation,{},org)).status).toBe('permission_denied');
     expect((await dispatch(operation,{},'shop',[])).status).toBe('permission_denied');
   }
-  expect(staffOperationsFor(app).coverage().flatMap(o => o.transports).filter(t => /set-default|active-org/.test(t.path))).toEqual([]);
+  expect(staffOperationsFor(app).coverage().flatMap(o => o.transports).filter(t => /set-default|active-org/.test(t.path)))
+    .toEqual([{ method: 'POST', path: '/api/organizations/:id/set-default' }]);
 });
