@@ -10,12 +10,13 @@ import { recordOperationalRecovery, withOperationalEventScope } from "./operatio
 export type ProductionBypassResolution = "production_completed" | "production_not_required";
 
 /** Administrative resolution of one bypassed physical line's impossible active owner. */
-export async function reconcileProductionBypassConflict(input: {
+type ConflictInput = {
   organizationId: string; orderId: string; lineItemId: string; jobId: string;
   actorUserId: string; actorName?: string | null; resolution: ProductionBypassResolution;
   reason: string; note?: string | null; ipAddress?: string | null; userAgent?: string | null;
-}) {
-  return withOperationalEventScope(() => db.transaction(async (tx) => {
+};
+type Transaction = import('../operations').StaffOperationTransaction;
+export async function inspectProductionBypassConflict(input:ConflictInput,tx:Transaction) {
     const [order] = await tx.select({ id: orders.id, orderNumber: orders.orderNumber }).from(orders)
       .where(and(eq(orders.organizationId, input.organizationId), eq(orders.id, input.orderId))).limit(1);
     if (!order) throw Object.assign(new Error("Order not found."), { statusCode: 404 });
@@ -54,6 +55,11 @@ export async function reconcileProductionBypassConflict(input: {
       lineStatus: line.status, jobStatus: job.status, stationKey: job.stationKey,
       jobStartedAt: job.startedAt, jobCompletedAt: job.completedAt, runningTimer: conflicts[0].runningTimer,
     };
+    return { order, line, job, previousState };
+}
+export async function reconcileProductionBypassConflict(input:ConflictInput,transaction?:Transaction) {
+  const apply=async(tx:Transaction)=>{
+    const {order,line,job,previousState}=await inspectProductionBypassConflict(input,tx);
     let resolvedJob: typeof job;
     if (input.resolution === "production_completed") {
       // Real production cannot remain marked as bypassed. Restore its canonical
@@ -94,5 +100,6 @@ export async function reconcileProductionBypassConflict(input: {
     } as any).returning({ id: auditLogs.id });
     recordOperationalRecovery(input.organizationId);
     return { orderId: order.id, lineItemId: line.id, jobId: job.id, resolution: input.resolution, auditId: audit.id, jobStatus: resolvedJob.status };
-  }), { origin: 'staff' });
+  };
+  return transaction ? apply(transaction) : withOperationalEventScope(() => db.transaction(apply), { origin: 'staff' });
 }
