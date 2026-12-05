@@ -1,0 +1,18 @@
+import {z} from 'zod';
+import {defineStaffRead, StaffOperationError, type StaffOperationActor, type StaffOperationRegistry} from './index';
+import {fingerprint} from './readEvidence';
+import {getPortalStorefrontCart} from '../services/portalStorefrontCheckout.service';
+
+export function mountDiagnosticCart(ops:StaffOperationRegistry) {
+  const resolve=async(a:StaffOperationActor)=>{
+    if(!a.diagnosticCart)throw new StaffOperationError(403,'Diagnostic cart unavailable.');
+    return a.diagnosticCart.resolve(a);
+  };
+  const read=async(a:StaffOperationActor)=>getPortalStorefrontCart(await resolve(a));
+  ops.register(defineStaffRead({id:'portal.diagnostics.cart',description:'Read the cart of the exact login already selected in this developer diagnostic browser session.',
+    input:z.object({}).strict(),transports:[{method:'GET',path:'/api/portal/cart'}],
+    available:async a=>{try{await resolve(a);return true;}catch{return false;}},authorize:async a=>{await resolve(a);},read,
+    evidence:{version:1,requireReceipt:true,capture:(result,_input,a)=>({view:1,rows:[],exact:{selectors:[],display:fingerprint(result,8_000_000),contract:fingerprint([a!.diagnosticCart!.binding,a!.organizationRole])}}),
+      reauthorize:async(a,p)=>p.view===1&&!p.rows.length&&p.exact?.contract===fingerprint([a.diagnosticCart?.binding,a.organizationRole])&&!p.exact.selectors.length&&p.exact.display===fingerprint(await read(a),8_000_000)}
+  }));
+}

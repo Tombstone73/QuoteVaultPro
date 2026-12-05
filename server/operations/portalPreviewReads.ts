@@ -1,5 +1,6 @@
 import type { Request } from 'express';
 import { z } from 'zod';
+import {mountDiagnosticCart} from './diagnosticCart';
 import { defineStaffRead, StaffOperationError, type StaffOperationActor, type StaffOperationRegistry } from './index';
 import * as portal from '../services/portal.service';
 import { fingerprint } from './readEvidence';
@@ -19,6 +20,7 @@ const get = (path: string) => ({ method: 'GET' as const, path: `/api/portal/${pa
 /** Each mount returns the same customer projection to the browser transport. No staff table reads,
  * impersonation, session lifecycle, customer mutations, download URLs or payment operations. */
 export function mountPortalPreviewReads(ops: StaffOperationRegistry) {
+  mountDiagnosticCart(ops);
   function register<S extends z.ZodType<Record<string,unknown>,z.ZodTypeDef,any>>(op: Parameters<typeof defineStaffRead<S>>[0]) {
     ops.register(defineStaffRead({ ...op, evidence: { version: 1, requireReceipt:true,
       capture(result,input,actor) {

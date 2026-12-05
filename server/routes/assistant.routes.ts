@@ -32,6 +32,7 @@ import { attachSavedQuoteLinks } from "../services/assistant/savedQuoteConversat
 import { bindPreviewReads } from '../services/staffPreviewReadAuthority';
 import { bindPlatformSession } from '../services/platformSessionAuthority';
 import {bindPreviewLifecycle} from '../services/previewLifecycleAuthority';
+import {bindDiagnosticCart} from '../services/diagnosticCartAuthority';
 
 function getUserId(user: unknown): string | null {
   const candidate = user as { id?: unknown; claims?: { sub?: unknown } } | null;
@@ -48,6 +49,7 @@ function buildActor(req: Request, userId: string): AssistantActor {
     previewReads: bindPreviewReads(req),
     platformSession: bindPlatformSession(req),
     previewLifecycle: bindPreviewLifecycle(req),
+    diagnosticCart: bindDiagnosticCart(req),
     userId,
     email: typeof email === "string" ? email : null,
     ipAddress: req.ip ?? null,

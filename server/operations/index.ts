@@ -1,6 +1,7 @@
 import type { Express, Request, Response, RequestHandler } from 'express';
 import { bindPlatformSession, type PlatformSessionAuthority } from '../services/platformSessionAuthority';
 import {bindPreviewLifecycle} from '../services/previewLifecycleAuthority';
+import {bindDiagnosticCart} from '../services/diagnosticCartAuthority';
 import { z } from 'zod';
 import { zodToJsonSchema } from 'zod-to-json-schema';
 import { normalizeOrganizationRole, resolveOrganizationRoleAuthority } from '@shared/organizationRoleAuthority';
@@ -14,6 +15,7 @@ export type StaffOperationTransaction = Parameters<Parameters<typeof db.transact
 export interface StaffOperationActor {
   readonly platformSession?: PlatformSessionAuthority;
   readonly previewLifecycle?: ReturnType<typeof bindPreviewLifecycle>;
+  readonly diagnosticCart?: ReturnType<typeof bindDiagnosticCart>;
   /** Issued only by the validated GO transaction, never parsed from a transport. */
   readonly confirmedReview?: { readonly planId:string; readonly operation:string; readonly version:string; readonly revision:string; readonly browserSession?:import('./nativeBrowserDelivery').BrowserSession };
   readonly documentVision?: boolean;
@@ -55,7 +57,7 @@ export function staffActorFromRequest(req: Request & { user?: unknown; actorOrgR
     (user?.id && user.claims?.sub && user.id !== user.claims.sub)) {
     throw new StaffOperationError(403, 'Staff organization context required');
   }
-  return { organizationId: req.organizationId, userId, organizationRole: authority.role, platformSession: bindPlatformSession(req),previewLifecycle:bindPreviewLifecycle(req),
+  return { organizationId: req.organizationId, userId, organizationRole: authority.role, platformSession: bindPlatformSession(req),previewLifecycle:bindPreviewLifecycle(req),diagnosticCart:bindDiagnosticCart(req),
     permissions: authority.grants, email: user?.email ?? null, ipAddress: req.ip ?? null, userAgent: req.get('user-agent') ?? null };
 }
 

@@ -187,3 +187,36 @@ test('a normal portal login remains separate from developer impersonation', asyn
   expect(session.body.data.developerImpersonation).toBeNull();
   expect(session.body.data.userId).toBe(ids.portalUser);
 });
+
+test('diagnostic cart: native HTTP and dispatch are identical, read-only and reauthorized per login', async()=>{
+  const {portalStorefrontCarts:carts}=await import('@shared/schema');
+  const {bindDiagnosticCart}=await import('../services/diagnosticCartAuthority');
+  const {staffOperationsFor}=await import('../operations');
+  const {createCleanCapabilityGateway}=await import('../services/assistant/cleanCapabilityGateway');
+  const server=app(),ops=staffOperationsFor(server), op='portal.diagnostics.cart';
+  const gateway=createCleanCapabilityGateway({staffOperations:ops,vision:false});
+  const sid=randomUUID();sessionState.passport={user:ids.developer};
+  const req={sessionID:sid,session:sessionState,user:{id:ids.developer},organizationId:ids.org,isAuthenticated:()=>true,sessionStore:{get:(id:string,cb:Function)=>cb(null,id===sid?sessionState:null)}} as unknown as express.Request;
+  const actor=()=>({organizationId:ids.org,userId:ids.developer,organizationRole:'member',permissions:['assistant.internal_staff'],diagnosticCart:bindDiagnosticCart(req)});
+  const dispatch=(a:ReturnType<typeof actor>,args={})=>gateway.execute({toolName:'application.dispatch',arguments:{operation:op,arguments:args},context:{actor:a,scope:{organizationId:a.organizationId,userId:a.userId},permissions:a.permissions} as any});
+  const rows=()=>db.select().from(carts).where(eq(carts.customerId,ids.customer)).orderBy(carts.id);
+  const denied=async(a:ReturnType<typeof actor>)=>{expect((await ops.discover(a)).map(r=>r.id)).not.toContain(op);expect((await dispatch(a)).status).toBe('rejected');};
+  await denied(actor());expect((await start(server)).status).toBe(200);
+  const a=actor();expect((await ops.discover(a)).map(r=>r.id)).toContain(op);
+  const parity=async()=>{const before=await rows();const {body}=await request(server).get('/api/portal/cart').expect(200);expect(await dispatch(a)).toMatchObject({status:'succeeded',result:{data:body.data}});expect((await ops.read(op,a,{}))).toEqual(body.data);expect(await rows()).toEqual(before);return body.data;};
+  expect(await parity()).toEqual({id:null,version:0,lines:[],files:[],canOrder:false});expect(await rows()).toHaveLength(0);
+  const line={id:randomUUID(),productId:randomUUID(),treeVersionId:'synthetic-tree',quantity:3,widthIn:null,heightIn:null,selections:{}};
+  const [cart]=await db.insert(carts).values([{organizationId:ids.org,customerId:ids.customer,accessId:ids.access,lines:[line],review:{private:true}}, {organizationId:ids.org,customerId:ids.customer,accessId:ids.viewerAccess,lines:[{...line,quantity:99}]}]).returning();
+  expect(await parity()).toEqual({id:cart.id,version:0,canOrder:false,lines:[{...line,productName:'Unavailable Product'}],files:[]});
+  const {receipt}=await ops.readWithReceipt(op,a,{});await ops.verifyReadReceipt(op,a,receipt);
+  expect((await dispatch(a,{customerId:ids.customer,sessionID:sid})).status).toBe('rejected');
+  await denied({...a,organizationId:ids.otherOrg});await denied({...a,userId:ids.admin});
+  const rejectReplay=async()=>{await denied(a);await expect(ops.verifyReadReceipt(op,a,receipt)).rejects.toThrow();};
+  sessionState.passport.user=ids.admin;await rejectReplay();sessionState.passport.user=ids.developer;
+  const marker=sessionState.developerPortalImpersonation;sessionState.developerPortalImpersonation={...marker,expiresAt:new Date(0).toISOString()};await rejectReplay();sessionState.developerPortalImpersonation=marker;
+  await db.update(users).set({isPlatformDeveloper:false}).where(eq(users.id,ids.developer));try{await rejectReplay();}finally{await db.update(users).set({isPlatformDeveloper:true}).where(eq(users.id,ids.developer));}
+  await db.update(customerPortalAccess).set({accessRole:'VIEWER'}).where(eq(customerPortalAccess.id,ids.access));await rejectReplay();
+  await request(server).get('/api/portal/cart').expect(409);expect(sessionState.developerPortalImpersonation).toBeUndefined();
+  expect((await start(server,ids.viewerAccess)).status).toBe(200);await rejectReplay();const other=actor();await expect(ops.verifyReadReceipt(op,other,receipt)).rejects.toThrow();
+  expect(await ops.read(op,other,{})).toMatchObject({lines:[{quantity:99}]});
+});

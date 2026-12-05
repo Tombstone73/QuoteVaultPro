@@ -46,6 +46,7 @@ export interface AssistantActor {
   previewReads?: import('../staffPreviewReadAuthority').PreviewReadAuthority;
   platformSession?: import('../platformSessionAuthority').PlatformSessionAuthority;
   previewLifecycle?: ReturnType<typeof import('../previewLifecycleAuthority').bindPreviewLifecycle>;
+  diagnosticCart?: ReturnType<typeof import('../diagnosticCartAuthority').bindDiagnosticCart>;
   organizationRole?: string | null;
   userId: string;
   email: string | null;
