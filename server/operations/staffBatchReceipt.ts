@@ -25,6 +25,17 @@ export function staffBatchReceipt<T extends object>(result:T,rows:readonly ('upd
   summaries.set(result,`Reviewed rows (${groups.join('; ')}). Customer rule: ${learning}.`);return result;
 }
 export function staffBatchSummary(value:unknown){return typeof value==='object'&&value!==null?summaries.get(value):undefined;}
+// Receipts outlive the browser request. Only server-owned enums and flags belong here.
+export function stripeReadinessReceipt<T extends {mode:string;connected:boolean;readyForPayments:boolean;chargesEnabled:boolean;payoutsEnabled:boolean;browserAvailable:boolean}>(result:T) {
+  const mode = result.mode === 'live' ? 'live' : result.mode === 'test' ? 'test' : 'unknown';
+  summaries.set(result, `Stripe mode: ${mode}. Connected: ${!!result.connected}. Ready for payments: ${!!result.readyForPayments}. Charges enabled: ${!!result.chargesEnabled}. Payouts enabled: ${!!result.payoutsEnabled}. Browser configured: ${!!result.browserAvailable}.`);
+  return result;
+}
+export function paymentSettingsReceipt<T extends {provider:string;stripeEnabled:boolean;epsEnabled:boolean;epsReady:boolean;epsMode:string}>(result:T) {
+  const provider = result.provider === 'stripe' ? 'Stripe' : result.provider === 'eps' ? 'EPS' : 'none';
+  summaries.set(result, `Effective payment provider: ${provider}. Stripe enabled: ${!!result.stripeEnabled}. EPS enabled: ${!!result.epsEnabled}. EPS ready: ${!!result.epsReady}. EPS mode: ${result.epsMode === 'live' ? 'live' : 'test'}.`);
+  return result;
+}
 export function upsSubmissionReceipt<T extends {submissionId:string}>(result:T) {
   summaries.set(result,`Queued UPS submission ${result.submissionId}. Carrier acceptance is not confirmed; check submission status before taking another action.`);
   return result;
