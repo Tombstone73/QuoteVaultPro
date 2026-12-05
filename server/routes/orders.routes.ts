@@ -3420,46 +3420,33 @@ export async function registerOrderRoutes(
     });
 
     // Bulk Line Item Status Update Endpoint
-    app.patch("/api/orders/:orderId/line-items/status", isAuthenticated, tenantContext, async (req: any, res) => {
-        try {
-            const organizationId = getRequestOrganizationId(req);
-            if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-            const userId = getUserId(req.user);
-            if (!userId) return res.status(401).json({ error: "Unauthorized" });
-
-            const { orderId } = req.params;
-            const { status, lineItemIds } = req.body;
-
-            if (!status || typeof status !== 'string') {
-                return res.status(400).json({ message: "status is required" });
-            }
-
-            const validStatuses = ['complete', 'canceled'];
-            if (!validStatuses.includes(status)) {
-                return res.status(400).json({ message: `Invalid status. Must be one of: ${validStatuses.join(', ')}` });
-            }
-
-            const order = await storage.getOrderById(organizationId, orderId);
-            if (!order) return res.status(404).json({ message: "Order not found" });
-
-            const allLineItems = await db
-                .select()
-                .from(orderLineItems)
-                .where(eq(orderLineItems.orderId, orderId));
-
-            let itemsToUpdate = allLineItems;
-            if (lineItemIds && Array.isArray(lineItemIds) && lineItemIds.length > 0) {
-                itemsToUpdate = allLineItems.filter(li => lineItemIds.includes(li.id));
-            } else {
-                itemsToUpdate = allLineItems.filter(li => li.status !== 'complete' && li.status !== 'canceled');
-            }
+    const bulkLineInput=z.object({orderId:z.string().min(1),status:z.enum(['complete','canceled']),lineItemIds:z.array(z.string().min(1)).optional()}).strict();
+    async function scopedBulkOrder(tx:StaffOperationTransaction|typeof db,organizationId:string,orderId:string,lock:boolean){
+        const q=tx.select({id:orders.id,number:orders.orderNumber,state:orders.state,status:orders.status}).from(orders).where(and(eq(orders.organizationId,organizationId),eq(orders.id,orderId))).limit(1);
+        const [order]=await(lock?q.for('update'):q);if(!order)throw new StaffOperationError(404,'Order not found');return order;
+    }
+    async function bulkTargets(tx:StaffOperationTransaction,organizationId:string,input:z.infer<typeof bulkLineInput>){
+        const order=await scopedBulkOrder(tx,organizationId,input.orderId,true);
+        const all=await tx.select({id:orderLineItems.id,description:orderLineItems.description,status:orderLineItems.status,workflowState:orderLineItems.workflowState,updatedAt:orderLineItems.updatedAt}).from(orderLineItems).where(eq(orderLineItems.orderId,order.id)).orderBy(orderLineItems.id).for('update');
+        const ids=new Set(input.lineItemIds??[]);const items=all.filter(l=>ids.size?ids.has(l.id):l.status!=='complete'&&l.status!=='canceled');
+        if(ids.size&&items.length!==ids.size)throw new StaffOperationError(404,'One or more selected lines do not belong to this order');
+        if(items.length&&(order.state==='closed'||order.state==='canceled'))throw new StaffOperationError(409,'Cannot change line status on a closed or canceled order');
+        return {order,items};
+    }
+    const bulkStatus=defineStaffProtected({id:'orders.bulkLineStatus',description:'Complete or cancel selected order lines, or all unfinished lines when no IDs are supplied.',version:'1',input:bulkLineInput,transports:[{method:'PATCH',path:'/api/orders/:orderId/line-items/status'}],available:()=>true,authorize:()=>{},authorizeReceipt:async(actor,input,tx)=>{await scopedBulkOrder(tx??db,actor.organizationId,input.orderId,false);},effects:['Apply each reviewed native workflow transition and reconcile production ownership','Record one bulk timeline event and recompute billing readiness'],
+        async preview(actor,input,tx){const inspect=async(executor:StaffOperationTransaction)=>{
+            const {order,items}=await bulkTargets(executor,actor.organizationId,input);const changes=[];
+            const jobs=items.length?await executor.select({lineItemId:productionJobs.lineItemId,id:productionJobs.id,status:productionJobs.status,station:productionJobs.stationKey,step:productionJobs.stepKey}).from(productionJobs).where(and(eq(productionJobs.organizationId,actor.organizationId),inArray(productionJobs.lineItemId,items.map(l=>l.id)))).orderBy(productionJobs.id).for('update'):[];
+            for(const line of items){const next=await transitionLineItemWorkflowState(executor,{organizationId:actor.organizationId,lineItemId:line.id,toState:input.status==='complete'?'completed':'canceled',previewTerminal:true});changes.push({...line,updatedAt:line.updatedAt.toISOString(),next});}
+            const details={order,changes,jobs,status:input.status};return {summary:`Mark ${items.length} lines ${input.status} on order ${order.number}`,details,revision:createHash('sha256').update(JSON.stringify(details)).digest('hex')};
+        };return tx?inspect(tx):db.transaction(inspect);},
+        async execute({organizationId,userId,email},input,tx){const {orderId,status}=input;const {order,items:itemsToUpdate}=await bulkTargets(tx,organizationId,input);
 
             if (itemsToUpdate.length === 0) {
-                return res.json({ success: true, message: "No line items to update", updatedCount: 0 });
+                return { success: true, message: "No line items to update", updatedCount: 0 };
             }
 
             const targetState = status === 'complete' ? 'completed' : 'canceled';
-            await withOperationalEventScope(() => db.transaction(async (tx) => {
                 for (const lineItem of itemsToUpdate) {
                     await transitionLineItemWorkflowState(tx, {
                         organizationId,
@@ -3472,10 +3459,9 @@ export async function registerOrderRoutes(
                         },
                     });
                 }
-            }));
-
-            const userName = `${req.user.firstName || ''} ${req.user.lastName || ''}`.trim() || req.user.email;
-            await storage.createOrderAuditLog({
+            const [profile]=await tx.select({first:users.firstName,last:users.lastName}).from(users).where(eq(users.id,userId)).limit(1);
+            const userName=[profile?.first,profile?.last].filter(Boolean).join(' ')||email;
+            await tx.insert(orderAuditLog).values({
                 orderId: order.id,
                 userId,
                 userName,
@@ -3492,10 +3478,9 @@ export async function registerOrderRoutes(
             
             // Billing readiness recompute (fail-soft)
             try {
-                const recompute = await recomputeOrderBillingStatus({ organizationId, orderId });
+                await tx.transaction(async billingTx=>{const recompute = await recomputeOrderBillingStatus({ organizationId, orderId,executor:billingTx });
                 if ((recompute as any).updated) {
-                    try {
-                        await storage.createOrderAuditLog({
+                        await billingTx.insert(orderAuditLog).values({
                             orderId,
                             userId,
                             userName,
@@ -3505,18 +3490,24 @@ export async function registerOrderRoutes(
                             note: `Billing status auto-updated: ${(recompute as any).from} → ${(recompute as any).to}`,
                             metadata: recompute as any,
                         });
-                    } catch { }
                 }
+                });
             } catch (e) {
                 console.warn('[BillingReady] Recompute failed:', e);
             }
 
-            res.json({
+            return {
                 success: true,
                 message: `Updated ${itemsToUpdate.length} line item(s) to ${status}`,
                 updatedCount: itemsToUpdate.length,
-            });
+            };
+        }});
+    staffOps.register(bulkStatus);
+    app.patch("/api/orders/:orderId/line-items/status",isAuthenticated,tenantContext,async(req:any,res)=>{
+        try{const actor=staffActorFromRequest(req);const result=await withOperationalEventScope(()=>db.transaction(tx=>staffOps.execute(bulkStatus.id,actor,{...req.body,orderId:req.params.orderId},tx)));res.json(result);
         } catch (error) {
+            if(error instanceof StaffOperationError)return res.status(error.status).json({message:error.message});
+            if(error instanceof Error && (error as any).statusCode===409)return res.status(409).json({message:error.message});
             console.error("Error bulk updating line item status:", error);
             res.status(500).json({ message: "Failed to update line item statuses" });
         }
@@ -5653,11 +5644,8 @@ export async function registerOrderRoutes(
 
     // Batched per-line-item preview thumbnails for Order Detail line-item headers
     // Contract: { success: true, data: { [lineItemId]: { thumbUrls: string[] (<=3), thumbCount: number } } }
-    app.get('/api/orders/:orderId/line-item-previews', isAuthenticated, tenantContext, async (req: any, res) => {
-        try {
-            const { orderId } = req.params;
-            const organizationId = getRequestOrganizationId(req);
-            if (!organizationId) return res.status(500).json({ message: 'Missing organization context' });
+    const orderLineReadScope={available:()=>true,authorize:()=>{}};
+    const orderLinePreviews=defineStaffRead({...orderLineReadScope,id:'orders.lineItemPreviews',description:'Count current artwork by order line and show up to three authenticated thumbnail references per line.',transports:[{method:'GET',path:'/api/orders/:orderId/line-item-previews'}],input:z.object({orderId:z.string().min(1)}).strict(),async read({organizationId},{orderId}){
 
             const [orderRow] = await db
                 .select({ id: orders.id })
@@ -5665,7 +5653,7 @@ export async function registerOrderRoutes(
                 .where(and(eq(orders.id, orderId), eq(orders.organizationId, organizationId)))
                 .limit(1);
 
-            if (!orderRow) return res.status(404).json({ error: 'Order not found' });
+            if (!orderRow) throw new StaffOperationError(404,'Order not found');
 
             // 1) Fetch line item ids (batched)
             const lineItemRows = await db
@@ -5677,7 +5665,7 @@ export async function registerOrderRoutes(
             const lineItemIds = lineItemRows.map((r) => r.id).filter(Boolean) as string[];
 
             if (!lineItemIds.length) {
-                return res.json({ success: true, data: {} });
+                return { success: true, data: {} };
             }
 
             // Seed output map so callers can safely access missing line items
@@ -5710,8 +5698,13 @@ export async function registerOrderRoutes(
                 };
             }
 
-            return res.json({ success: true, data: out });
+            return { success: true, data: out };
+    }});
+    staffOps.register(orderLinePreviews);
+    app.get('/api/orders/:orderId/line-item-previews', isAuthenticated, tenantContext, async (req:any,res)=>{
+        try {return res.json(await staffOps.read(orderLinePreviews.id,staffActorFromRequest(req),{orderId:req.params.orderId}));
         } catch (error) {
+            if(error instanceof StaffOperationError)return res.status(error.status).json({error:error.message});
             console.error('[OrderLineItemPreviews:GET] Error:', error);
             return res.status(500).json({ error: 'Failed to fetch line item previews' });
         }
@@ -7740,20 +7733,14 @@ export async function registerOrderRoutes(
         }
     });
 
-    app.get("/api/orders/:orderId/line-items", isAuthenticated, tenantContext, async (req: any, res) => {
-        try {
-            const organizationId = getRequestOrganizationId(req);
-            if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-
-            const orderId = String(req.params.orderId);
+    const orderLineList=defineStaffRead({...orderLineReadScope,id:'orders.lineItems',description:'Read the ordered staff line list with effective prices, active product versions and accepted components.',input:z.object({orderId:z.string().min(1)}).strict(),transports:[{method:'GET',path:'/api/orders/:orderId/line-items'}],async read({organizationId},{orderId}){
             const [order] = await db
                 .select({ id: orders.id })
                 .from(orders)
                 .where(and(eq(orders.id, orderId), eq(orders.organizationId, organizationId)))
                 .limit(1);
-            if (!order) return res.status(404).json({ message: "Order not found" });
-
-            const lineItems = await storage.getOrderLineItems(orderId);
+            if (!order) throw new StaffOperationError(404,'Order not found');
+            const lineItems = (await db.select({line:orderLineItems}).from(orderLineItems).innerJoin(orders,eq(orders.id,orderLineItems.orderId)).where(and(eq(orderLineItems.orderId,orderId),eq(orders.organizationId,organizationId))).orderBy(orderLineItems.sortOrder,orderLineItems.createdAt,orderLineItems.id)).map(row=>row.line);
 
             // Enrich with product PBV2 active tree version id for staleness detection.
             const productIds = Array.from(new Set(lineItems.map((li: any) => String((li as any).productId || '')).filter(Boolean)));
@@ -7783,33 +7770,31 @@ export async function registerOrderRoutes(
                 else byLineItemId.set(key, [c as any]);
             }
 
-            res.json(lineItems.map((li: any) => ({
+            return lineItems.map((li: any) => ({
                 ...enrichLineItemWithEffectivePricing(li),
                 pbv2ActiveTreeVersionId: productTreeById.get(String((li as any).productId || '')) ?? null,
                 components: byLineItemId.get(String(li.id)) ?? [],
-            })));
+            }));
+    }});
+    staffOps.register(orderLineList);
+    app.get("/api/orders/:orderId/line-items", isAuthenticated, tenantContext, async(req:any,res)=>{
+        try {res.json(await staffOps.read(orderLineList.id,staffActorFromRequest(req),{orderId:req.params.orderId}));
         } catch (error) {
+            if(error instanceof StaffOperationError)return res.status(error.status).json({message:error.message});
             res.status(500).json({ message: "Failed to fetch order line items" });
         }
     });
 
-    app.get("/api/order-line-items/:id", isAuthenticated, tenantContext, async (req: any, res) => {
-        try {
-            const organizationId = getRequestOrganizationId(req);
-            if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-
-            const lineItemId = String(req.params.id);
+    const orderLineDetail=defineStaffRead({...orderLineReadScope,id:'orders.lineItem',description:'Read a single order line with effective pricing, current product version and accepted components.',input:z.object({lineItemId:z.string().min(1)}).strict(),transports:[{method:'GET',path:'/api/order-line-items/:id'}],async read({organizationId},{lineItemId}){
             const [li] = await db
-                .select({ id: orderLineItems.id })
+                .select({ line:orderLineItems })
                 .from(orderLineItems)
                 .innerJoin(orders, eq(orders.id, orderLineItems.orderId))
                 .where(and(eq(orderLineItems.id, lineItemId), eq(orders.organizationId, organizationId)))
                 .limit(1);
 
-            if (!li) return res.status(404).json({ message: "Order line item not found" });
-
-            const lineItem = await storage.getOrderLineItemById(lineItemId);
-            if (!lineItem) return res.status(404).json({ message: "Order line item not found" });
+            if(!li)throw new StaffOperationError(404,'Order line item not found');
+            const lineItem=li.line;
 
             const [productRow] = await db
                 .select({ pbv2ActiveTreeVersionId: products.pbv2ActiveTreeVersionId })
@@ -7823,11 +7808,17 @@ export async function registerOrderRoutes(
                 .where(and(
                     eq(orderLineItemComponents.organizationId, organizationId),
                     eq(orderLineItemComponents.orderLineItemId, lineItemId),
+                    eq(orderLineItemComponents.orderId,lineItem.orderId),
                     eq(orderLineItemComponents.status, 'ACCEPTED')
                 ));
 
-            res.json({ ...enrichLineItemWithEffectivePricing(lineItem as any), pbv2ActiveTreeVersionId: productRow?.pbv2ActiveTreeVersionId ? String(productRow.pbv2ActiveTreeVersionId) : null, components });
+            return { ...enrichLineItemWithEffectivePricing(lineItem as any), pbv2ActiveTreeVersionId: productRow?.pbv2ActiveTreeVersionId ? String(productRow.pbv2ActiveTreeVersionId) : null, components };
+    }});
+    staffOps.register(orderLineDetail);
+    app.get("/api/order-line-items/:id",isAuthenticated,tenantContext,async(req:any,res)=>{
+        try{res.json(await staffOps.read(orderLineDetail.id,staffActorFromRequest(req),{lineItemId:req.params.id}));
         } catch (error) {
+            if(error instanceof StaffOperationError)return res.status(error.status).json({message:error.message});
             res.status(500).json({ message: "Failed to fetch order line item" });
         }
     });

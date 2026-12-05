@@ -541,6 +541,26 @@ test('same-order bundle relink uses identical native and reviewed prices and rej
   }expect(prices[1]).toBe(prices[0]);
 });
 
+test('staff line detail, list, artwork projections and bulk status share scoped native contracts',async()=>{
+  const {staffOperationsFor}=await import('../operations');const registry=staffOperationsFor(app);
+  const {createCleanCapabilityGateway}=await import('../services/assistant/cleanCapabilityGateway');const gateway=createCleanCapabilityGateway({vision:false,staffOperations:registry});
+  const {dispatchNativeGoFixture}=await import('./helpers/nativeGoFixture');const {resolveOrganizationRoleAuthority}=await import('@shared/organizationRoleAuthority');
+  const who={organizationId:org,userId:actor,organizationRole:'admin',permissions:[...resolveOrganizationRoleAuthority('admin').grants]};
+  for(const mode of ['native','go']){
+    const input=fixture('line projections '+mode);const uploadId=await stagedPng('fixture-preview.png');
+    Object.assign(input.lineItems[0],{pendingOrderAttachmentUploadIds:[uploadId],pendingOrderArtworkAllocations:[{uploadId,role:'artwork',productionQuantity:1,productionGroupId:null}]});
+    const order=(await post(input).expect(200)).body;const first=order.lineItems[0].id;
+    for(const [id,args,path] of [['orders.lineItems',{orderId:order.id},`/api/orders/${order.id}/line-items`],['orders.lineItem',{lineItemId:first},`/api/order-line-items/${first}`],['orders.lineItemPreviews',{orderId:order.id},`/api/orders/${order.id}/line-item-previews`]] as const){const body=(await request(app).get(path).expect(200)).body;expect(JSON.parse(JSON.stringify(await registry.read(id,who,args)))).toEqual(body);await expect(registry.read(id,{...who,organizationId:randomUUID()},args)).rejects.toMatchObject({status:404});
+      if(id==='orders.lineItemPreviews'){expect(body.data[first].thumbCount).toBe(1);const [thumb]=body.data[first].previews;expect(Object.keys(thumb).sort()).toEqual(['artworkId','fileRecordId','thumbnailUrl']);expect(thumb.thumbnailUrl).toBe(`/api/artwork/file-records/${thumb.fileRecordId}/content?variant=thumbnail`);}}
+    const path=`/api/orders/${order.id}/line-items/status`;const fields={status:'canceled',lineItemIds:[first]};await request(app).patch(path).send({...fields,lineItemIds:[first,randomUUID()]}).expect(404);await request(app).patch(path).send({...fields,lineItemIds:'invalid'}).expect(400);
+    const {withOperationalEventScope}=await import('../services/operationalDependencyEvents');await expect(withOperationalEventScope(()=>db.transaction(async tx=>{await registry.execute('orders.bulkLineStatus',who,{orderId:order.id,status:'canceled'},tx);throw new Error('rollback bulk statuses');}))).rejects.toThrow('rollback bulk statuses');expect((await db.select().from(schema.orderLineItems).where(eq(schema.orderLineItems.orderId,order.id))).every(l=>l.status!=='canceled')).toBe(true);
+    if(mode==='go'){const args={...fields,orderId:order.id};const stale=await dispatchNativeGoFixture(app,gateway,who,'orders.bulkLineStatus',args);await db.update(schema.orderLineItems).set({description:'Revised label'}).where(eq(schema.orderLineItems.id,first));await stale.go().expect(409);const go=await dispatchNativeGoFixture(app,gateway,who,'orders.bulkLineStatus',args);await go.go().expect(200);await go.go().expect(200);}else expect((await request(app).patch(path).send(fields).expect(200)).body.updatedCount).toBe(1);
+    const lines=await db.select().from(schema.orderLineItems).where(eq(schema.orderLineItems.orderId,order.id));expect(lines.filter(l=>l.status==='canceled').map(l=>l.id)).toEqual([first]);expect(await db.select().from(schema.orderAuditLog).where(and(eq(schema.orderAuditLog.orderId,order.id),eq(schema.orderAuditLog.actionType,'bulk_line_item_status_update')))).toHaveLength(1);
+    expect((await request(app).patch(path).send({status:'canceled'}).expect(200)).body.updatedCount).toBe(1);expect((await request(app).patch(path).send({status:'canceled',lineItemIds:[]}).expect(200)).body.updatedCount).toBe(0);
+    await db.update(schema.orders).set({state:'closed'}).where(eq(schema.orders.id,order.id));await request(app).patch(path).send(fields).expect(409);
+  }
+});
+
 test('dimension-priced replacement, routing and subsequent size revision agree through native PATCH and GO',async()=>{
   const {staffOperationsFor}=await import('../operations');const registry=staffOperationsFor(app);
   const {createCleanCapabilityGateway}=await import('../services/assistant/cleanCapabilityGateway');const gateway=createCleanCapabilityGateway({vision:false,staffOperations:registry});
