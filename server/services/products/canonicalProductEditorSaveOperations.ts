@@ -192,7 +192,8 @@ async function prepareEditorSave(tx: Pick<typeof ProductDatabase, 'select'>, inp
 
 export async function previewActiveProductEditorConfiguration(tx: Pick<typeof ProductDatabase, 'select'>, input: EditorSaveInput) {
   const result = await prepareEditorSave(tx, input);
-  return { activeTreeVersionId: result.active.id, updatedAt: result.current.updatedAt.toISOString(), warnings: result.warnings };
+  const metadataChanges = Object.entries(result.metadata).filter(([key,value]) => stable(value) !== stable((result.current as any)[key])).map(([field,after]) => ({field,before:(result.current as any)[field] ?? null,after}));
+  return { activeTreeVersionId: result.active.id, updatedAt: result.current.updatedAt.toISOString(), warnings: result.warnings, metadataChanges };
 }
 
 export async function saveActiveProductEditorConfiguration(input: EditorSaveInput) {

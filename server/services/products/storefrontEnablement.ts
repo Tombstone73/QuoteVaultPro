@@ -29,9 +29,11 @@ export function summarizeStorefrontEnablement(rows: ActiveProductRow[]) {
   };
 }
 
-function activeProductsQuery(executor: typeof db, organizationId: string) {
+function activeProductsQuery(executor: Pick<typeof db,'select'>, organizationId: string) {
   return executor.select({
     id: products.id,
+    name: products.name,
+    updatedAt: products.updatedAt,
     storefrontVisible: products.storefrontVisible,
     activeTreeStatus: pbv2TreeVersions.status,
     pricingProfileConfig: products.pricingProfileConfig,
@@ -47,9 +49,14 @@ export async function previewStorefrontEnablement(organizationId: string) {
   return summarizeStorefrontEnablement(rows);
 }
 
-export async function enableAllActiveStorefrontProducts(organizationId: string, userId: string) {
-  return db.transaction(async (tx) => {
-    const rows = await activeProductsQuery(tx as unknown as typeof db, organizationId).for('update', { of: products });
+export async function reviewStorefrontEnablement(organizationId:string, executor:Pick<typeof db,'select'> = db) {
+  const rows = await activeProductsQuery(executor,organizationId).orderBy(products.id);
+  return {summary:summarizeStorefrontEnablement(rows), changes:rows.filter(r=>!r.storefrontVisible).map(r=>({id:r.id,name:r.name,updatedAt:r.updatedAt,before:false,after:true}))};
+}
+
+export async function enableAllActiveStorefrontProducts(organizationId: string, userId: string, transaction?: Parameters<Parameters<typeof db.transaction>[0]>[0]) {
+  const apply = async (tx: NonNullable<typeof transaction>) => {
+    const rows = await activeProductsQuery(tx, organizationId).for('update', { of: products });
     const preview = summarizeStorefrontEnablement(rows);
     const updated = await tx.update(products).set({ storefrontVisible: true }).where(and(
       eq(products.organizationId, organizationId), eq(products.isActive, true), eq(products.storefrontVisible, false),
@@ -62,5 +69,6 @@ export async function enableAllActiveStorefrontProducts(organizationId: string, 
       newValues: result,
     });
     return result;
-  });
+  };
+  return transaction ? apply(transaction) : db.transaction(apply);
 }

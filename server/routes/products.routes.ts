@@ -247,6 +247,7 @@ function getUserId(user: any): string | undefined {
 // ---------------------------------------------------------------------------
 
 import { registerProductEditorStaffOperations } from '../services/products/productEditorStaffOperations';
+import { registerCatalogMaintenanceOperations } from '../services/products/catalogMaintenanceOperations';
 
 export function registerProductRoutes(
   app: Express,
@@ -265,6 +266,7 @@ export function registerProductRoutes(
   }
 ): void {
   registerProductEditorStaffOperations(app);
+  registerCatalogMaintenanceOperations(app);
   registerProductCreateOperation(app);
 
   app.get("/api/products", isAuthenticated, tenantContext, async (req: any, res) => {
@@ -2452,6 +2454,7 @@ export function registerProductRoutes(
       if (!existingVariant) return res.status(404).json({ message: "Product variant not found" });
       const variantData = updateProductVariantSchema.parse({
         ...req.body,
+        productId: req.params.productId,
         id: req.params.id,
       });
       const variant = await storage.updateProductVariant(req.params.id, variantData);

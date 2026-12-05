@@ -1,7 +1,7 @@
 import type { Express, Request, Response, NextFunction } from "express";
 import { z } from "zod";
 import { and, eq, or, sql } from "drizzle-orm";
-import { registerIntakeStaffOperations } from "../services/productIntakeWizard/intakeStaffOperations";
+import { registerIntakeStaffOperations, intakeCleanupFilter } from "../services/productIntakeWizard/intakeStaffOperations";
 import { catalogMigrationLabAnalyzerRequestSchema, type CatalogMigrationLabAnalyzerRequest } from "@shared/catalogMigrationLabSchemas";
 import {
   productIntakeAnswersPatchRequestSchema,
@@ -145,18 +145,6 @@ function handleProductIntakeRouteError(error: any, res: Response, fallbackMessag
   return null;
 }
 
-const productIntakeBulkDeleteRequestSchema = z.discriminatedUnion("mode", [
-  z.object({
-    mode: z.literal("selected"),
-    sessionIds: z.array(z.string().min(1)).min(1).max(200),
-  }),
-  z.object({
-    mode: z.literal("abandoned"),
-  }),
-  z.object({
-    mode: z.literal("analyzer_fallback"),
-  }),
-]);
 
 async function loadReferenceData(organizationId: string, database: Pick<typeof db, 'select'> = db): Promise<ProductIntakeReferenceData> {
   const materialRows = await database
@@ -734,7 +722,7 @@ export function registerCatalogMigrationLabRoutes(app: Express, middleware: Rout
           return res.status(400).json({ success: false, message: "Missing organization context.", errorCode: "UNKNOWN_SOURCE_SHAPE" });
         }
 
-        const parsed = productIntakeBulkDeleteRequestSchema.parse(req.body ?? {});
+        const parsed = intakeCleanupFilter.parse(req.body ?? {});
         const filters: ProductIntakeSessionDeleteFilters = parsed.mode === "selected"
           ? { sessionIds: parsed.sessionIds }
           : parsed.mode === "abandoned"

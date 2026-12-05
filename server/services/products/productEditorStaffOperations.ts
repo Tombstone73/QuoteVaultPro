@@ -1,9 +1,12 @@
 import type { Express } from 'express';
+import { isDeepStrictEqual } from 'node:util';
 import { and, eq } from 'drizzle-orm';
 import { z } from 'zod';
-import { pbv2TreeVersions, products } from '@shared/schema';
+import { pbv2TreeVersions, products, updateProductSchema } from '@shared/schema';
+import { pricingV2Schema } from '@shared/optionTreeV2';
+import { boundedStaffDocument } from '../../operations/boundedStaffDocument';
 import { defineStaffProtected, defineStaffRead, staffOperationsFor, StaffOperationError, type StaffOperationActor, type StaffOperationTransaction } from '../../operations';
-import { applyPbv2OptionConfigurationMutations, pbv2OptionConfigurationMutationSchema } from './canonicalPbv2OptionConfigurationOperations';
+import { applyPbv2OptionConfigurationMutations, pbv2OptionConfigurationMutationSchema, canonicalPbv2OptionConfigurationOperations } from './canonicalPbv2OptionConfigurationOperations';
 import { previewActiveProductEditorConfiguration, saveActiveProductEditorConfiguration } from './canonicalProductEditorSaveOperations';
 import { canonicalProductPublishOperations, CanonicalProductPublishOperations } from './canonicalProductPublishOperations';
 
@@ -16,11 +19,25 @@ const optionMutation = z.discriminatedUnion('kind', [
   addInput.extend({input:addInput.shape.input.omit({visibilityRules:true}).extend({choices:z.array(choice).max(100).optional()})}),
   addChoice.extend({choice}), setDefault, pricedChoice, sellingRate, reorderGroups, reorderChoices,
 ]);
+// The editor schema strips unknown keys. A reviewed replacement must reject
+// misspellings, rather than silently clearing an existing selling rate.
+const reviewedPricing = z.unknown().transform((raw,ctx)=>{
+  const parsed=pricingV2Schema.safeParse(raw);
+  if (!parsed.success || !isDeepStrictEqual(raw,parsed.data)) {
+    ctx.addIssue({code:'custom',message:'Use supported native PBV2 pricing fields and units'});
+    return z.NEVER;
+  }
+  return parsed.data;
+});
+const builder=boundedStaffDocument(z.object({options:z.array(pbv2OptionConfigurationMutationSchema).min(1).max(24).optional(),pricingV2:reviewedPricing.optional()}).strict());
 const edit = target.extend({
-  product:z.object({name:z.string().trim().min(1).max(255).optional(), description:z.string().max(10000).optional()}).strict().optional(),
+  product:boundedStaffDocument(updateProductSchema.pick({name:true,description:true,shopName:true,category:true,productTypeId:true,primaryMaterialId:true,measurementMode:true,workflowIntent:true,requiresProductionJob:true,requiresProofApproval:true,artworkPolicy:true,pricingMode:true,pricingEngine:true,pricingFormula:true,pricingFormulaId:true,pricingProfileKey:true,allowZeroPrice:true,minPricePerItem:true,useNestingCalculator:true,sheetWidth:true,sheetHeight:true,materialType:true}).strict()).optional(),
   mutations:z.array(optionMutation).min(1).max(24).optional(),
+  builder:builder.optional(),
   confirmWarnings:z.boolean().optional(),
-}).strict().refine(v => !!v.mutations || Object.keys(v.product ?? {}).length > 0, 'Provide product or option changes');
+}).strict().refine(v => !(v.mutations && v.builder?.options) && (!!v.mutations || !!v.builder?.options || !!v.builder?.pricingV2 || Object.keys(v.product ?? {}).length > 0), 'Provide product or builder changes without duplicate option lists');
+
+const draftEdit = target.extend({draftId:z.string().uuid(),builder}).refine(v=>!!v.builder.options || !!v.builder.pricingV2,'Provide a configuration change');
 
 async function current(actor: StaffOperationActor, productId: string, tx?: StaffOperationTransaction) {
   const database = tx ?? (await import('../../db')).db;
@@ -34,6 +51,17 @@ async function current(actor: StaffOperationActor, productId: string, tx?: Staff
 export function registerProductEditorStaffOperations(app: Express) {
   const registry = staffOperationsFor(app);
   const policy = {available:(actor: StaffOperationActor) => ['admin','owner'].includes(actor.organizationRole ?? ''), authorize:() => { /* current() scopes product and tree to this actor. */ }};
+  async function draftPlan(actor:StaffOperationActor,input:z.infer<typeof draftEdit>,tx?:StaffOperationTransaction) {
+    const database=tx ?? (await import('../../db')).db;
+    const [draft]=await database.select().from(pbv2TreeVersions).where(and(eq(pbv2TreeVersions.organizationId,actor.organizationId),eq(pbv2TreeVersions.productId,input.productId),eq(pbv2TreeVersions.id,input.draftId),eq(pbv2TreeVersions.status,'DRAFT'))).limit(1);
+    if(!draft) throw new StaffOperationError(404,'Selected product draft not found');
+    const applied=input.builder.options ? applyPbv2OptionConfigurationMutations(draft.treeJson,input.builder.options) : {tree:structuredClone(draft.treeJson),changes:[]};
+    if(input.builder.pricingV2) applied.tree.meta={...applied.tree.meta,pricingV2:input.builder.pricingV2};
+    const checked=canonicalPbv2OptionConfigurationOperations.prepareEditorDraft(applied.tree);
+    if(checked.sanitizerChanges.length) throw new StaffOperationError(409,'This draft needs a native compatibility repair before changing options or pricing');
+    return {draft,tree:checked.tree,details:{draftId:draft.id,productId:input.productId,changes:applied.changes,builder:input.builder,...(input.builder.pricingV2 ? {previousPricing:draft.treeJson.meta?.pricingV2 ?? null} : {})}};
+  }
+  registry.register(defineStaffProtected({...policy,id:'products.edit_draft_configuration',version:'1',transports:[{method:'PUT',path:'/api/products/:productId/pbv2/draft'}],description:'Edit native options, visibility and PBV2 pricing on a specific unpublished draft without activating it.',input:draftEdit,effects:['Save the selected PBV2 DRAFT only; no publication or product metadata changes'],preview:async(actor,input,tx)=>{const {draft,details}=await draftPlan(actor,input,tx);return {revision:draft.updatedAt.toISOString(),summary:'Edit unpublished product configuration',details};},execute:async(actor,input,tx)=>{const {tree}=await draftPlan(actor,input,tx);return canonicalPbv2OptionConfigurationOperations.saveEditorDraft({organizationId:actor.organizationId,actorUserId:actor.userId,productId:input.productId,draftId:input.draftId,treeJson:tree,transaction:tx});}}));
   registry.register(defineStaffProtected({...policy,id:'products.publish_configuration',version:'1',description:'Validate and publish a specific PBV2 draft; optionally activate its product.',transports:[{method:'POST',path:'/api/pbv2/tree-versions/:id/publish'}], input:z.object({treeVersionId:z.string().min(1),confirmWarnings:z.boolean().optional(),activateProduct:z.boolean().default(false)}).strict(), effects:['Publish PBV2 draft as ACTIVE and replace product pointer','Apply explicitly requested product activation and record audit'],
     preview:async (actor,input,tx) => {
       const op = tx ? CanonicalProductPublishOperations.inTransaction(tx) : canonicalProductPublishOperations;
@@ -49,20 +77,23 @@ export function registerProductEditorStaffOperations(app: Express) {
   }));
   registry.register(defineStaffRead({...policy,available:() => true,id:'products.live_configuration',description:'Inspect live product metadata and the configured PBV2 groups, choices, rates and defaults.',transports:[{method:'GET',path:'/api/products/:productId/pbv2/tree'}], input:target,read:async (actor,{productId}) => {
     const {product,active} = await current(actor,productId);
-    return {productId,name:product.name,description:product.description,activeTreeVersionId:active.id,configuration:active.treeJson};
+    const {productImages:_nativeDelivery,...meta} = active.treeJson.meta ?? {};
+    return {productId,name:product.name,description:product.description,activeTreeVersionId:active.id,configuration:{...active.treeJson,meta}};
   }}));
   async function prepare(actor: StaffOperationActor, input:z.infer<typeof edit>, tx?: StaffOperationTransaction) {
     const {product,active} = await current(actor,input.productId,tx);
-    const mutated = input.mutations ? applyPbv2OptionConfigurationMutations(active.treeJson,input.mutations) : {tree:active.treeJson,changes:[]};
+    const options = input.builder?.options ?? input.mutations;
+    const mutated = options ? applyPbv2OptionConfigurationMutations(active.treeJson,options) : {tree:structuredClone(active.treeJson),changes:[]};
+    if (input.builder?.pricingV2) mutated.tree.meta = {...mutated.tree.meta, pricingV2:input.builder.pricingV2};
     const request = {expectedProductUpdatedAt:product.updatedAt.toISOString(), expectedActiveTreeVersionId:active.id, product:input.product ?? {}, treeJson:mutated.tree, confirmWarnings:input.confirmWarnings};
     const save = {organizationId:actor.organizationId, actorUserId:actor.userId, productId:input.productId, request};
-    return {save, product, changes:mutated.changes};
+    return {save, product, changes:mutated.changes, previousTree:active.treeJson};
   }
   registry.register(defineStaffProtected({...policy,id:'products.edit_live_configuration',version:'1',description:'Save live product name, description, option groups, inputs, defaults, ordering and priced choices through Product Editor.',transports:[{method:'POST',path:'/api/products/:id/save-live-configuration'}], input:edit,effects:['Save metadata and publish replacement ACTIVE PBV2 version atomically','Preserve unpublished drafts and record audit'],
     preview:async (actor,input,tx) => {
-      const {save,product,changes} = await prepare(actor,input,tx);
+      const {save,product,changes,previousTree} = await prepare(actor,input,tx);
       const checked = await previewActiveProductEditorConfiguration(tx ?? (await import('../../db')).db,save);
-      return {revision:`${checked.updatedAt}/${checked.activeTreeVersionId}`,summary:`Save live configuration for ${product.name}`,details:{productId:product.id,before:{name:product.name,description:product.description}, product:save.request.product,changes,warnings:checked.warnings}};
+      return {revision:`${checked.updatedAt}/${checked.activeTreeVersionId}`,summary:`Save live configuration for ${product.name}`,details:{productId:product.id,metadata:checked.metadataChanges,changes,warnings:checked.warnings,...(input.builder?.pricingV2 ? {pricingBefore:previousTree.meta?.pricingV2 ?? null,pricingAfter:input.builder.pricingV2} : {})}};
     }, execute:async (actor,input,tx) => saveActiveProductEditorConfiguration({...((await prepare(actor,input,tx)).save), transaction:tx}),
   }));
 }

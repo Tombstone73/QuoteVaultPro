@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import express from 'express';
 import { eq } from 'drizzle-orm';
 import { expect, test } from '@jest/globals';
-import { organizations, organizationAiSettings, pbv2TreeVersions, productIntakeSessions, products, users, userOrganizations } from '@shared/schema';
+import { organizations, organizationAiSettings, pbv2TreeVersions, productIntakeSessions, products, productVariants, mediaAssets, users, userOrganizations } from '@shared/schema';
 import { db } from '../db';
 import { staffOperationsFor } from '../operations';
 import { registerProductRoutes } from '../routes/products.routes';
@@ -38,7 +38,8 @@ test('reviewing a priced option does not modify catalog data; one GO publishes i
   const [active, draft] = await db.insert(pbv2TreeVersions).values((['ACTIVE','DRAFT'] as const).map(status => ({organizationId,productId:product.id,status,schemaVersion:2,treeJson:{...tree,status},createdByUserId:userId,updatedByUserId:userId}))).returning();
   await db.update(products).set({pbv2ActiveTreeVersionId:active.id,optionTreeJson:tree}).where(eq(products.id,product.id));
   const versions = () => db.select().from(pbv2TreeVersions).where(eq(pbv2TreeVersions.productId,product.id));
-  const args = {productId:product.id,confirmWarnings:true,mutations:[{kind:'update_choice_selling_rate',input:'Weight',choice:'13oz Banner',priceCents:275,basis:'per_square_foot'}]};
+  const args = {productId:product.id,confirmWarnings:true,product:{shopName:'Banner Shop',category:'Wide Format'},builder:{pricingV2:{base:{perSqftCents:250}},options:[{kind:'update_choice_selling_rate',input:'Weight',choice:'13oz Banner',priceCents:275,basis:'per_square_foot'},{kind:'add_group',group:{key:'finishing',label:'Finishing'}},{kind:'add_input',group:'finishing',input:{selectionKey:'finish',label:'Finish',type:'text',visibilityRules:[{type:'equals',selectionKey:'weight',value:'13oz'}]}}]}};
+  await staffOperationsFor(app).preview('products.edit_live_configuration',actor,args);
   const staged = await dispatchNativeGoFixture(app,gateway,actor,'products.edit_live_configuration',args);
   expect(await versions()).toHaveLength(2);
   expect((await versions()).find(v=>v.id===active.id)?.treeJson).toEqual(tree);
@@ -52,6 +53,112 @@ test('reviewing a priced option does not modify catalog data; one GO publishes i
   expect(live?.treeJson.nodes.weight.choices[0].pricingOverride.amount).toBe(275);
   const [fresh] = await db.select().from(products).where(eq(products.id,product.id));
   expect(fresh.pbv2ActiveTreeVersionId).toBe(live?.id);
+  expect(fresh.shopName).toBe('Banner Shop');
+  expect(live?.treeJson.meta.pricingV2.base.perSqftCents).toBe(250);
+  expect(Object.values(live!.treeJson.nodes)).toContainEqual(expect.objectContaining({visibility:{rules:[{type:'equals',selectionKey:'weight',value:'13oz'}]}}));
+});
+
+test('combined product form previews effective service defaults and rejects unknown tenant references',async()=>{
+  const {organizationId,app,actor,registry,gateway}=await staffFixture();
+  const args={name:'Design fee',description:'One fee per job',shopName:'Service desk',workflowIntent:'service_fee',measurementMode:'dimensions_required',requiresProductionJob:true,requiresProofApproval:true,storefrontVisible:false,pricingMode:'quantity',allowZeroPrice:false};
+  await expect(registry.preview('products.create',actor,{...args,pricingFormulaId:randomUUID()})).rejects.toThrow('pricing formula');
+  const reviewed=await registry.preview('products.create',actor,args);
+  expect(reviewed.preview.details.product).toMatchObject({measurementMode:'quantity_only',requiresProductionJob:false,requiresProofApproval:false});
+  const staged=await dispatchNativeGoFixture(app,gateway,actor,'products.create',args);
+  const load=()=>db.select().from(products).where(eq(products.organizationId,organizationId));
+  expect(await load()).toHaveLength(0);
+  await staged.go().expect(200);
+  expect(await load()).toEqual([expect.objectContaining({shopName:'Service desk',measurementMode:'quantity_only',requiresProductionJob:false,requiresProofApproval:false,storefrontVisible:false})]);
+});
+
+test('variant create, stale update, and unused delete have independent review boundaries',async()=>{
+  const {organizationId,app,actor,registry,gateway}=await staffFixture();
+  const [product]=await db.insert(products).values({organizationId,name:'Variant catalog',description:''}).returning();
+  const productId=product.id;
+  const stage=(change:object)=>dispatchNativeGoFixture(app,gateway,actor,'products.edit_variant',{productId,change});
+  const list=()=>registry.read('products.variants',actor,{productId}) as Promise<any[]>;
+  const creation=await stage({kind:'create',fields:{name:'Gloss',basePricePerSqft:3,displayOrder:0,retailMinCharge:10}});
+  expect(await list()).toHaveLength(0);
+  await creation.go().expect(200);
+  const [variant]=await list();
+  expect(Number(variant.basePricePerSqft)).toBe(3);
+  const stale=await stage({kind:'update',variantId:variant.id,fields:{name:'Pearl'}});
+  await db.update(productVariants).set({name:'Satin'}).where(eq(productVariants.id,variant.id));
+  expect((await stale.go()).status).not.toBe(200);
+  expect((await list())[0].name).toBe('Satin');
+  const remove=await stage({kind:'delete',variantId:variant.id});
+  await remove.go().expect(200);
+  expect(await list()).toEqual([]);
+});
+
+test('image review contains references, not delivery URLs; only GO assigns a tenant media asset',async()=>{
+  const {organizationId,userId,app,actor,registry,gateway}=await staffFixture();
+  const [product]=await db.insert(products).values({organizationId,name:'Image test',description:''}).returning();
+  const [media]=await db.insert(mediaAssets).values({organizationId,uploadedBy:userId,url:'/objects/private-image',filename:'banner.png',mimeType:'image/png',fileSize:256}).returning();
+  const args={productId:product.id,images:[{mediaId:media.id}]};
+  const preview=await registry.preview('products.assign_images',actor,args);
+  expect(JSON.stringify(preview)).not.toContain(media.url);
+  await expect(registry.preview('products.assign_images',actor,{...args,images:[{mediaId:randomUUID()}]})).rejects.toThrow();
+  const staged=await dispatchNativeGoFixture(app,gateway,actor,'products.assign_images',args);
+  const load=async()=>(await db.select().from(products).where(eq(products.id,product.id)))[0].thumbnailUrls;
+  expect(await load()).toEqual([]);
+  await staged.go().expect(200);
+  expect(await load()).toEqual([media.url]);
+});
+
+test('storefront batch rejects a target swap even when summary counts match',async()=>{
+  const {organizationId,app,actor,registry,gateway}=await staffFixture();
+  const [a,b]=await db.insert(products).values([false,true].map((visible,i)=>({organizationId,name:`Catalog ${i}`,description:'',isActive:true,storefrontVisible:visible}))).returning();
+  const stage=()=>dispatchNativeGoFixture(app,gateway,actor,'products.enable_storefront',{confirm:true});
+  const first=await stage();
+  await db.update(products).set({storefrontVisible:true}).where(eq(products.id,a.id));
+  await db.update(products).set({storefrontVisible:false}).where(eq(products.id,b.id));
+  expect((await first.go()).status).not.toBe(200);
+  const preview=await registry.preview('products.enable_storefront',actor,{confirm:true});
+  expect(preview.preview.details.changes).toEqual([expect.objectContaining({id:b.id,before:false,after:true})]);
+  await (await stage()).go().expect(200);
+  expect((await db.select().from(products).where(eq(products.id,b.id)))[0].storefrontVisible).toBe(true);
+});
+
+test('pasted JSON is analyzed deterministically, then creates its wizard session only on GO',async()=>{
+  const {organizationId,app,actor,registry,gateway}=await staffFixture();
+  const args={sourceJson:{Products:[{Name:'Rigid catalog sign',Category:'Signs'}]}};
+  expect(await registry.preview('product_intake.start',actor,args)).toEqual(await registry.preview('product_intake.start',actor,args));
+  await expect(registry.preview('product_intake.start',actor,{sourceJson:{Products:[{organizationId:'foreign'}]}})).rejects.toThrow();
+  const staged=await dispatchNativeGoFixture(app,gateway,actor,'product_intake.start',args);
+  const sessions=()=>db.select().from(productIntakeSessions).where(eq(productIntakeSessions.organizationId,organizationId));
+  expect(await sessions()).toEqual([]);
+  await staged.go().expect(200);
+  expect(await sessions()).toEqual([expect.objectContaining({sourceType:'json_paste',sourceJson:args.sourceJson})]);
+});
+
+test('bulk intake cleanup identifies children and leaves catalog products alone',async()=>{
+  const {organizationId,app,actor,registry,gateway}=await staffFixture();
+  const start=await dispatchNativeGoFixture(app,gateway,actor,'product_intake.start',{description:'Printed banner on vinyl'});
+  await start.go().expect(200);
+  const [session]=await db.select().from(productIntakeSessions).where(eq(productIntakeSessions.organizationId,organizationId));
+  const input={filter:{mode:'selected',sessionIds:[session.id]}};
+  const review=await registry.preview('product_intake.cleanup',actor,input);
+  expect(review.preview.details.questions).toEqual(expect.arrayContaining([expect.objectContaining({sessionId:session.id})]));
+  const staged=await dispatchNativeGoFixture(app,gateway,actor,'product_intake.cleanup',input);
+  expect(await db.select().from(productIntakeSessions).where(eq(productIntakeSessions.id,session.id))).toHaveLength(1);
+  await staged.go().expect(200);
+  expect(await db.select().from(productIntakeSessions).where(eq(productIntakeSessions.id,session.id))).toHaveLength(0);
+});
+
+test('editing a specific unpublished draft never publishes; a stale pricing change cannot overwrite it',async()=>{
+  const {organizationId,userId,app,actor,gateway}=await staffFixture();
+  const [product]=await db.insert(products).values({organizationId,name:'Draft',description:'',isActive:false}).returning();
+  const tree={status:'DRAFT',schemaVersion:2,rootNodeIds:[],nodes:{},edges:[],meta:{pricingV2:{base:{perPieceCents:100}}}};
+  const [draft]=await db.insert(pbv2TreeVersions).values({organizationId,productId:product.id,status:'DRAFT',schemaVersion:2,treeJson:tree,createdByUserId:userId}).returning();
+  await expect(staffOperationsFor(app).preview('products.edit_draft_configuration',actor,{productId:product.id,draftId:draft.id,builder:{pricingV2:{base:{flatCents:250}}}})).rejects.toThrow();
+  const stage=(value:number)=>dispatchNativeGoFixture(app,gateway,actor,'products.edit_draft_configuration',{productId:product.id,draftId:draft.id,builder:{pricingV2:{base:{perPieceCents:value}}}});
+  const first=await stage(200), stale=await stage(300);
+  await first.go().expect(200);
+  expect((await stale.go()).status).not.toBe(200);
+  const rows=await db.select().from(pbv2TreeVersions).where(eq(pbv2TreeVersions.productId,product.id));
+  expect(rows).toEqual([expect.objectContaining({id:draft.id,status:'DRAFT',treeJson:expect.objectContaining({meta:expect.objectContaining({pricingV2:{base:{perPieceCents:200}}})})})]);
+  expect((await db.select().from(products).where(eq(products.id,product.id)))[0].pbv2ActiveTreeVersionId).toBeNull();
 });
 
 test('ready wizard session creates the reviewed inactive product and configured PBV2 draft only on GO', async () => {
