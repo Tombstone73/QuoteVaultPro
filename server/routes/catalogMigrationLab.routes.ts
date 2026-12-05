@@ -1,6 +1,7 @@
 import type { Express, Request, Response, NextFunction } from "express";
 import { z } from "zod";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, or, sql } from "drizzle-orm";
+import { registerIntakeStaffOperations } from "../services/productIntakeWizard/intakeStaffOperations";
 import { catalogMigrationLabAnalyzerRequestSchema, type CatalogMigrationLabAnalyzerRequest } from "@shared/catalogMigrationLabSchemas";
 import {
   productIntakeAnswersPatchRequestSchema,
@@ -157,8 +158,8 @@ const productIntakeBulkDeleteRequestSchema = z.discriminatedUnion("mode", [
   }),
 ]);
 
-async function loadReferenceData(organizationId: string): Promise<ProductIntakeReferenceData> {
-  const materialRows = await db
+async function loadReferenceData(organizationId: string, database: Pick<typeof db, 'select'> = db): Promise<ProductIntakeReferenceData> {
+  const materialRows = await database
     .select({
       id: materials.id,
       sku: materials.sku,
@@ -167,7 +168,7 @@ async function loadReferenceData(organizationId: string): Promise<ProductIntakeR
     .from(materials)
     .where(eq(materials.organizationId, organizationId));
 
-  const templateRows = await db
+  const templateRows = await database
     .select({
       id: pbv2OptionGroupTemplates.id,
       name: pbv2OptionGroupTemplates.name,
@@ -178,7 +179,7 @@ async function loadReferenceData(organizationId: string): Promise<ProductIntakeR
       templateTree: pbv2OptionGroupTemplates.templateTree,
     })
     .from(pbv2OptionGroupTemplates)
-    .where(eq(pbv2OptionGroupTemplates.state, "active"));
+    .where(and(eq(pbv2OptionGroupTemplates.state, "active"), or(eq(pbv2OptionGroupTemplates.organizationId, organizationId), eq(pbv2OptionGroupTemplates.isSystemTemplate, true))));
 
   return {
     materials: materialRows,
@@ -195,6 +196,7 @@ async function loadReferenceData(organizationId: string): Promise<ProductIntakeR
 }
 
 export function registerCatalogMigrationLabRoutes(app: Express, middleware: RouteMiddleware) {
+  registerIntakeStaffOperations(app, middleware.getReferenceData ?? loadReferenceData);
   const getReferenceData = middleware.getReferenceData ?? loadReferenceData;
   const intakeSessionStore = middleware.productIntakeSessionStore ?? createDbProductIntakeSessionStore();
   const intakeDiagnosticsStore = middleware.productIntakeDiagnosticsStore ?? createDbProductIntakeAiDiagnosticsStore();

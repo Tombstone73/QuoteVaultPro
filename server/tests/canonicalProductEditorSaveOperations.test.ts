@@ -1,4 +1,7 @@
 import { describe, expect, test } from "@jest/globals";
+import express from 'express';
+import { staffOperationsFor } from '../operations';
+import { registerProductEditorStaffOperations } from '../services/products/productEditorStaffOperations';
 import { auditLogs, pbv2TreeVersions, products, productTypes } from "@shared/schema";
 import {
   CanonicalProductEditorSaveError,
@@ -88,6 +91,26 @@ function request() {
 }
 
 describe("normal live Product Save", () => {
+  test('shared staff operation reviews configured choices and publishes a changed default without touching the DRAFT', async () => {
+    const app = express();
+    registerProductEditorStaffOperations(app);
+    const ops = staffOperationsFor(app);
+    const actor = {organizationId:'tenant-a', userId:'staff', organizationRole:'admin', permissions:[]};
+    const {database,state} = fixture();
+    const tree = state().active.treeJson = structuredClone(activeTree) as any;
+    tree.nodes = {finish:{id:'finish', key:'finish', label:'Finish', kind:'question', type:'INPUT', status:'ENABLED',input:{type:'select',valueType:'ENUM',selectionKey:'finish',defaultValue:'matte'},choices:[{value:'matte',label:'Matte'},{value:'gloss',label:'Gloss'}],pricingImpact:[],weightImpact:[]}};
+    tree.rootNodeIds = ['finish'];
+    const name = 'products.edit_live_configuration';
+    const input = {productId:'product', mutations:[{kind:'set_default',input:'Finish',choice:'Gloss'}],confirmWarnings:true};
+    const prepared = await database.transaction((tx:any) => ops.preview(name,actor,input,tx));
+    expect(prepared.preview.details.changes).toEqual([expect.objectContaining({before:'Matte',after:'Gloss'})]);
+    expect(state().versions).toHaveLength(0);
+    expect(state().active.treeJson.nodes).toMatchObject({finish:{input:{defaultValue:'matte'}}});
+    await expect(database.transaction((tx:any) => ops.execute(name,{...actor,organizationRole:'employee'},input,tx))).rejects.toThrow();
+    await database.transaction((tx:any) => ops.execute(name,actor,input,tx));
+    expect(state().versions[0].treeJson.nodes.finish.input.defaultValue).toBe('gloss');
+    expect(state().draft.id).toBe('draft-user-work');
+  });
   test("publishes a new ACTIVE version and preserves the existing unpublished DRAFT", async () => {
     const { database, state } = fixture();
     const result = await saveActiveProductEditorConfiguration({

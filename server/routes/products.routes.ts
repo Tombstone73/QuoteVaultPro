@@ -29,9 +29,9 @@ import {
 } from "@shared/schema";
 import { eq, desc, and, asc, inArray, isNull, sql } from "drizzle-orm";
 import { getRequestOrganizationId } from "../tenantContext";
-import { enableAllActiveStorefrontProducts, previewStorefrontEnablement, withNewProductStorefrontDefault } from "../services/products/storefrontEnablement";
+import { enableAllActiveStorefrontProducts, previewStorefrontEnablement } from "../services/products/storefrontEnablement";
+import { applyProductWorkflowIntentDefaults, prepareNewProduct, registerProductCreateOperation } from '../services/products/productCreateOperation';
 import {
-  insertProductSchema,
   updateProductSchema,
   insertProductOptionSchema,
   updateProductOptionSchema,
@@ -69,7 +69,7 @@ import {
 import { CanonicalProductConfigurationError, canonicalProductConfigurationOperations, takeCanonicalProductConfigurationChanges } from "../services/products/canonicalProductConfigurationOperations";
 import { CanonicalPbv2OptionConfigurationError, canonicalPbv2OptionConfigurationOperations } from "../services/products/canonicalPbv2OptionConfigurationOperations";
 import { CanonicalProductPricingError, canonicalProductPricingOperations, takeCanonicalProductPricingMetadataChanges } from "../services/products/canonicalProductPricingOperations";
-import { CanonicalProductMaterialError, canonicalProductMaterialOperations, canonicalProductMaterialProposalFromTrustedId, takeCanonicalProductMaterialChange, validateCanonicalProductMaterialSelection } from "../services/products/canonicalProductMaterialOperations";
+import { CanonicalProductMaterialError, canonicalProductMaterialOperations, canonicalProductMaterialProposalFromTrustedId, takeCanonicalProductMaterialChange } from "../services/products/canonicalProductMaterialOperations";
 import { CanonicalProductLifecycleError, canonicalProductLifecycleOperations, takeCanonicalProductLifecycleChange } from "../services/products/canonicalProductLifecycleOperations";
 import { CanonicalProductPublishError, canonicalProductPublishOperations } from "../services/products/canonicalProductPublishOperations";
 import { CanonicalProductPricingEngineConfigurationError, canonicalProductPricingEngineConfigurationOperations, takeCanonicalProductPricingEngineConfigurationChange } from "../services/products/canonicalProductPricingEngineConfigurationOperations";
@@ -169,19 +169,6 @@ async function buildPbv2MaterialValidationFindings(organizationId: string, produ
   });
 }
 
-/** Service/Fee is a billing-only workflow intent, never a production default. */
-function applyProductWorkflowIntentDefaults(productData: Record<string, any>, existingWorkflowIntent?: string | null) {
-  const workflowIntent = String(productData.workflowIntent ?? existingWorkflowIntent ?? "standard_production");
-  if (workflowIntent !== "service_fee") return productData;
-
-  return {
-    ...productData,
-    workflowIntent: "service_fee",
-    measurementMode: "quantity_only",
-    requiresProductionJob: false,
-    requiresProofApproval: false,
-  };
-}
 
 interface PolePocketsConfig extends BaseOptionConfig {
   kind: "pole_pockets";
@@ -259,6 +246,8 @@ function getUserId(user: any): string | undefined {
 // Route registration
 // ---------------------------------------------------------------------------
 
+import { registerProductEditorStaffOperations } from '../services/products/productEditorStaffOperations';
+
 export function registerProductRoutes(
   app: Express,
   {
@@ -275,6 +264,8 @@ export function registerProductRoutes(
     tenantContext: any;
   }
 ): void {
+  registerProductEditorStaffOperations(app);
+  registerProductCreateOperation(app);
 
   app.get("/api/products", isAuthenticated, tenantContext, async (req: any, res) => {
     try {
@@ -1963,31 +1954,7 @@ export function registerProductRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
 
-      console.log("[POST /api/products] Raw request body:", JSON.stringify(req.body, null, 2));
-
-      const parsedData = insertProductSchema.parse(req.body);
-      const productData: any = {};
-      Object.entries(parsedData).forEach(([k, v]) => {
-        // Convert empty strings to null for optional fields, but preserve strings for required fields like description
-        if (k === 'description' || k === 'name') {
-          productData[k] = v ?? '';
-        } else {
-          productData[k] = v === '' ? null : v;
-        }
-      });
-
-      console.log("[POST /api/products] Parsed & cleaned data:", JSON.stringify(productData, null, 2));
-
-      if (typeof productData.primaryMaterialId === "string" && productData.primaryMaterialId.trim()) {
-        const [material] = await db.select({ id: materials.id, organizationId: materials.organizationId, name: materials.name, isActive: materials.isActive }).from(materials).where(and(eq(materials.organizationId, organizationId), eq(materials.id, productData.primaryMaterialId.trim()))).limit(1);
-        validateCanonicalProductMaterialSelection(canonicalProductMaterialProposalFromTrustedId(productData.primaryMaterialId.trim()), material ?? null);
-      }
-
-      const sanitizedProductData = sanitizeLegacyPriceBreaksForPbv2(
-        applyProductWorkflowIntentDefaults(normalizeProductRotationForWrite(productData)),
-      );
-      const newProductData = withNewProductStorefrontDefault(sanitizedProductData, Object.prototype.hasOwnProperty.call(req.body, 'storefrontVisible'));
-      const product = await storage.createProduct(organizationId, newProductData as InsertProduct);
+      const product = await storage.createProduct(organizationId, await prepareNewProduct(db, organizationId, req.body));
       res.json(product);
     } catch (error) {
       if (error instanceof CanonicalProductMaterialError) {

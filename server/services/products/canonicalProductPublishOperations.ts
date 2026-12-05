@@ -47,9 +47,10 @@ export async function loadProductPublishReferences(
   return { materials: materialRows, pricingFormula: pricingFormula ?? null };
 }
 
-const repository: PublishRepository = {
+type PublishTransaction = Parameters<Parameters<typeof ProductDatabase.transaction>[0]>[0];
+function publishRepository(transaction?: PublishTransaction): PublishRepository { return {
   async get(input) {
-    const { db } = await import("../../db");
+    const db = transaction ?? (await import("../../db")).db;
     const [tree] = input.treeVersionId
       ? await db.select({ id: pbv2TreeVersions.id, organizationId: pbv2TreeVersions.organizationId, productId: pbv2TreeVersions.productId, status: pbv2TreeVersions.status, schemaVersion: pbv2TreeVersions.schemaVersion, treeJson: pbv2TreeVersions.treeJson, publishedAt: pbv2TreeVersions.publishedAt, updatedAt: pbv2TreeVersions.updatedAt }).from(pbv2TreeVersions).where(and(eq(pbv2TreeVersions.organizationId, input.organizationId), eq(pbv2TreeVersions.id, input.treeVersionId))).limit(1)
       : input.productId
@@ -61,8 +62,7 @@ const repository: PublishRepository = {
     return { product, tree, ...await loadProductPublishReferences(db, product, tree.treeJson) };
   },
   async publish(input) {
-    const { db } = await import("../../db");
-    return db.transaction(async (tx) => {
+    const apply = async (tx: PublishTransaction) => {
       const now = new Date();
       if (input.product.pbv2ActiveTreeVersionId && input.product.pbv2ActiveTreeVersionId !== input.tree.id) {
         await tx.update(pbv2TreeVersions).set({ status: "DEPRECATED", updatedAt: now, updatedByUserId: input.actorUserId }).where(and(eq(pbv2TreeVersions.organizationId, input.organizationId), eq(pbv2TreeVersions.id, input.product.pbv2ActiveTreeVersionId), eq(pbv2TreeVersions.status, "ACTIVE")));
@@ -76,9 +76,10 @@ const repository: PublishRepository = {
       await tx.insert(auditLogs).values({ organizationId: input.organizationId, userId: input.actorUserId, entityType: "product", entityId: product.id, actionType: "product_configuration_published", description: `Published PBV2 configuration ${tree.id} for Product ${product.name}.`, oldValues: { activeTreeVersionId: input.product.pbv2ActiveTreeVersionId, draftTreeVersionId: input.tree.id, draftStatus: input.tree.status }, newValues: { activeTreeVersionId: tree.id, treeStatus: tree.status, operationReference: "products.publish_configuration.v1", reference: input.reference } });
       if (input.activateProduct && !input.product.isActive) await tx.insert(auditLogs).values({ organizationId: input.organizationId, userId: input.actorUserId, entityType: "product", entityId: product.id, actionType: "product_lifecycle_updated", description: "Product activated after its confirmed PBV2 configuration was published.", oldValues: { isActive: false }, newValues: { isActive: true, operationReference: "products.update_lifecycle.v1", reference: input.reference } });
       return { product, tree };
-    });
+    };
+    return transaction ? apply(transaction) : (await import('../../db')).db.transaction(apply);
   },
-};
+}; }
 
 export type CanonicalProductPublishValidation = { treeJson: Record<string, unknown>; findings: Finding[]; warnings: Finding[]; errors: Finding[] };
 export function validateCanonicalProductPublishTarget(target: CanonicalProductPublishTarget): CanonicalProductPublishValidation {
@@ -114,7 +115,9 @@ export class CanonicalProductPublishError extends Error {
 }
 
 export class CanonicalProductPublishOperations {
-  constructor(private readonly store: PublishRepository = repository, private readonly validate: (target: CanonicalProductPublishTarget) => CanonicalProductPublishValidation = validateCanonicalProductPublishTarget) {}
+  constructor(private readonly store: PublishRepository = publishRepository(), private readonly validate: (target: CanonicalProductPublishTarget) => CanonicalProductPublishValidation = validateCanonicalProductPublishTarget) {}
+
+  static inTransaction(tx: PublishTransaction) { return new CanonicalProductPublishOperations(publishRepository(tx)); }
 
   async propose(input: { organizationId: string; productId?: string; treeVersionId?: string }) {
     const target = await this.store.get(input);

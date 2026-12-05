@@ -47,22 +47,23 @@ const forbiddenProductFields = new Set([
 
 /** The normal editor's live save is one Product/PBV2 business operation.
  * Explicit DRAFT and Product Intake flows continue to use their own routes. */
-export async function saveActiveProductEditorConfiguration(input: {
+type EditorSaveInput = {
   organizationId: string;
   productId: string;
   actorUserId: string;
   request: unknown;
   database?: typeof ProductDatabase;
+  transaction?: Parameters<Parameters<typeof ProductDatabase.transaction>[0]>[0];
   auditContext?: { source: "assistant_go"; reference: string; before: Record<string, unknown>; after: Record<string, unknown> };
-}) {
+};
+
+async function prepareEditorSave(tx: Pick<typeof ProductDatabase, 'select'>, input: EditorSaveInput) {
   const request = saveRequestSchema.parse(input.request);
   const rawProduct = (input.request as { product?: Record<string, unknown> }).product ?? {};
   const forbidden = Object.keys(rawProduct).filter((key) => forbiddenProductFields.has(key));
   if (forbidden.length) throw new CanonicalProductEditorSaveError(
     "PRODUCT_SAVE_INVALID", `Normal Save cannot write separately owned fields: ${forbidden.join(", ")}.`,
   );
-  const database = input.database ?? (await import("../../db")).db;
-  return database.transaction(async (tx) => {
     const [current] = await tx.select().from(products).where(and(
       eq(products.organizationId, input.organizationId), eq(products.id, input.productId),
     )).limit(1);
@@ -186,6 +187,17 @@ export async function saveActiveProductEditorConfiguration(input: {
     const nextTreeJson = { ...candidate, status: "ACTIVE" };
     const oldTreeJson = { ...active.treeJson, status: "ACTIVE" };
     const metadataChanged = Object.entries(metadata).some(([key, value]) => stable(value) !== stable((current as any)[key]));
+    return { current, active, nextTreeJson, oldTreeJson, metadata, metadataChanged, warnings: validation.warnings };
+}
+
+export async function previewActiveProductEditorConfiguration(tx: Pick<typeof ProductDatabase, 'select'>, input: EditorSaveInput) {
+  const result = await prepareEditorSave(tx, input);
+  return { activeTreeVersionId: result.active.id, updatedAt: result.current.updatedAt.toISOString(), warnings: result.warnings };
+}
+
+export async function saveActiveProductEditorConfiguration(input: EditorSaveInput) {
+  const commit = async (tx: NonNullable<EditorSaveInput['transaction']>) => {
+    const {current, active, nextTreeJson, oldTreeJson, metadata, metadataChanged} = await prepareEditorSave(tx, input);
     if (!metadataChanged && stable(nextTreeJson) === stable(oldTreeJson)) {
       return { product: current, activeTreeVersionId: active.id, unchanged: true };
     }
@@ -225,5 +237,8 @@ export async function saveActiveProductEditorConfiguration(input: {
       newValues: { activeTreeVersionId: newTree.id, operationReference: "products.save_live_editor_configuration.v1", ...(input.auditContext ? { configuration: input.auditContext.after, operationId: input.auditContext.reference } : {}) },
     });
     return { product: publishedProduct, activeTreeVersionId: newTree.id, unchanged: false };
-  });
+  };
+  if (input.transaction) return commit(input.transaction);
+  const database = input.database ?? (await import("../../db")).db;
+  return database.transaction(commit);
 }
