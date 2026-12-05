@@ -1,3 +1,4 @@
+import {registerLegacyProductOperations, stageProductCsv, OverrideError} from '../services/products/legacyProductOperations';
 /**
  * products.routes.ts
  *
@@ -247,6 +248,7 @@ function getUserId(user: any): string | undefined {
 // ---------------------------------------------------------------------------
 
 import { nativeTreeResponse, registerProductEditorStaffOperations } from '../services/products/productEditorStaffOperations';
+import { registerProductCloneOperations } from '../services/products/productCloneStaffOperations';
 import { nativeCatalogExport, nativeImageInput, registerCatalogMaintenanceOperations } from '../services/products/catalogMaintenanceOperations';
 import { staffActorFromRequest, staffOperationsFor, StaffOperationError } from '../operations';
 
@@ -267,7 +269,10 @@ export function registerProductRoutes(
   }
 ): void {
   registerProductEditorStaffOperations(app);
+  registerProductCloneOperations(app);
   registerCatalogMaintenanceOperations(app);
+  registerLegacyProductOperations(app);
+  app.post('/api/products/import/stage',isAuthenticated,tenantContext,isAdmin,async(req,res)=>{try{return res.status(201).json(await db.transaction(tx=>stageProductCsv(staffActorFromRequest(req),req.body?.csvData,tx)));}catch(e){return res.status(e instanceof StaffOperationError?e.status:400).json({message:e instanceof Error?e.message:'Invalid CSV'});}});
   const nativeProducts = staffOperationsFor(app);
   const writeProduct = (req: Parameters<typeof staffActorFromRequest>[0], operation:string, input:unknown) => db.transaction(tx => nativeProducts.execute(operation,staffActorFromRequest(req),input,tx),{isolationLevel:'serializable'});
   registerProductCreateOperation(app);
@@ -381,20 +386,7 @@ export function registerProductRoutes(
 
   app.get("/api/products/csv-template", isAuthenticated, tenantContext, isAdmin, async (req, res) => {
     try {
-      const templateData = [
-        { Type: 'PRODUCT', 'Product Name': 'Business Cards', 'Product Description': 'High-quality business cards', 'Pricing Formula': 'basePrice * quantity', 'Measurement Mode': 'dimensions_required', 'Variant Label': 'Media Type', Category: 'Cards', 'Store URL': 'https://example.com/business-cards', 'Show Store Link': 'true', 'Thumbnail URLs': '', 'Is Active': 'true', 'Variant Name': '', 'Variant Description': '', 'Base Price Per Sqft': '', 'Is Default Variant': '', 'Variant Display Order': '', 'Option Name': '', 'Option Description': '', 'Option Type': '', 'Default Value': '', 'Default Selection': '', 'Is Default Enabled': '', 'Setup Cost': '', 'Price Formula': '', 'Parent Option Name': '', 'Option Display Order': '' },
-        { Type: 'VARIANT', 'Product Name': 'Business Cards', 'Product Description': '', 'Pricing Formula': '', 'Variant Label': '', Category: '', 'Store URL': '', 'Show Store Link': '', 'Thumbnail URLs': '', 'Is Active': '', 'Variant Name': '13oz Vinyl', 'Variant Description': 'Durable vinyl material', 'Base Price Per Sqft': '0.0250', 'Is Default Variant': 'true', 'Variant Display Order': '1', 'Option Name': '', 'Option Description': '', 'Option Type': '', 'Default Value': '', 'Default Selection': '', 'Is Default Enabled': '', 'Setup Cost': '', 'Price Formula': '', 'Parent Option Name': '', 'Option Display Order': '' },
-        { Type: 'VARIANT', 'Product Name': 'Business Cards', 'Product Description': '', 'Pricing Formula': '', 'Variant Label': '', Category: '', 'Store URL': '', 'Show Store Link': '', 'Thumbnail URLs': '', 'Is Active': '', 'Variant Name': 'Mesh', 'Variant Description': 'Windflow mesh material', 'Base Price Per Sqft': '0.0300', 'Is Default Variant': 'false', 'Variant Display Order': '2', 'Option Name': '', 'Option Description': '', 'Option Type': '', 'Default Value': '', 'Default Selection': '', 'Is Default Enabled': '', 'Setup Cost': '', 'Price Formula': '', 'Parent Option Name': '', 'Option Display Order': '' },
-        { Type: 'OPTION', 'Product Name': 'Business Cards', 'Product Description': '', 'Pricing Formula': '', 'Variant Label': '', Category: '', 'Store URL': '', 'Show Store Link': '', 'Thumbnail URLs': '', 'Is Active': '', 'Variant Name': '', 'Variant Description': '', 'Base Price Per Sqft': '', 'Is Default Variant': '', 'Variant Display Order': '', 'Option Name': 'Lamination', 'Option Description': 'Add protective lamination', 'Option Type': 'toggle', 'Default Value': '', 'Default Selection': 'No Lamination', 'Is Default Enabled': 'false', 'Setup Cost': '25.00', 'Price Formula': 'quantity > 100 ? setupCost : setupCost * 1.5', 'Parent Option Name': '', 'Option Display Order': '1' },
-        { Type: 'OPTION', 'Product Name': 'Business Cards', 'Product Description': '', 'Pricing Formula': '', 'Variant Label': '', Category: '', 'Store URL': '', 'Show Store Link': '', 'Thumbnail URLs': '', 'Is Active': '', 'Variant Name': '', 'Variant Description': '', 'Base Price Per Sqft': '', 'Is Default Variant': '', 'Variant Display Order': '', 'Option Name': 'Grommets', 'Option Description': 'Add metal grommets', 'Option Type': 'select', 'Default Value': '', 'Default Selection': '4 Corners', 'Is Default Enabled': 'false', 'Setup Cost': '0', 'Price Formula': "setupCost + (selection === '4 Corners' ? 10 : selection === '8 Grommets' ? 20 : 0)", 'Parent Option Name': '', 'Option Display Order': '2' },
-        { Type: 'OPTION', 'Product Name': 'Business Cards', 'Product Description': '', 'Pricing Formula': '', 'Variant Label': '', Category: '', 'Store URL': '', 'Show Store Link': '', 'Thumbnail URLs': '', 'Is Active': '', 'Variant Name': '', 'Variant Description': '', 'Base Price Per Sqft': '', 'Is Default Variant': '', 'Variant Display Order': '', 'Option Name': 'Rush Production', 'Option Description': 'Expedited production', 'Option Type': 'toggle', 'Default Value': '', 'Default Selection': 'No Rush', 'Is Default Enabled': 'false', 'Setup Cost': '50.00', 'Price Formula': 'setupCost', 'Parent Option Name': '', 'Option Display Order': '3' },
-        { Type: 'PRODUCT', 'Product Name': 'Postcards', 'Product Description': 'Premium postcards', 'Pricing Formula': 'basePrice * quantity * 1.2', 'Variant Label': 'Paper Stock', Category: 'Cards', 'Store URL': 'https://example.com/postcards', 'Show Store Link': 'true', 'Thumbnail URLs': '', 'Is Active': 'true', 'Variant Name': '', 'Variant Description': '', 'Base Price Per Sqft': '', 'Is Default Variant': '', 'Variant Display Order': '', 'Option Name': '', 'Option Description': '', 'Option Type': '', 'Default Value': '', 'Default Selection': '', 'Is Default Enabled': '', 'Setup Cost': '', 'Price Formula': '', 'Parent Option Name': '', 'Option Display Order': '' },
-        { Type: 'VARIANT', 'Product Name': 'Postcards', 'Product Description': '', 'Pricing Formula': '', 'Variant Label': '', Category: '', 'Store URL': '', 'Show Store Link': '', 'Thumbnail URLs': '', 'Is Active': '', 'Variant Name': 'Glossy', 'Variant Description': 'High gloss finish', 'Base Price Per Sqft': '0.0150', 'Is Default Variant': 'true', 'Variant Display Order': '1', 'Option Name': '', 'Option Description': '', 'Option Type': '', 'Default Value': '', 'Default Selection': '', 'Is Default Enabled': '', 'Setup Cost': '', 'Price Formula': '', 'Parent Option Name': '', 'Option Display Order': '' },
-        { Type: 'VARIANT', 'Product Name': 'Postcards', 'Product Description': '', 'Pricing Formula': '', 'Variant Label': '', Category: '', 'Store URL': '', 'Show Store Link': '', 'Is Active': '', 'Variant Name': 'Matte', 'Variant Description': 'Matte finish', 'Base Price Per Sqft': '0.0140', 'Is Default Variant': 'false', 'Variant Display Order': '2', 'Option Name': '', 'Option Description': '', 'Option Type': '', 'Default Value': '', 'Default Selection': '', 'Is Default Enabled': '', 'Setup Cost': '', 'Price Formula': '', 'Parent Option Name': '', 'Option Display Order': '' },
-      ];
-
-      const csv = Papa.unparse(templateData);
-
+      const csv=await nativeProducts.read('products.csv_template',staffActorFromRequest(req),{});
       res.setHeader('Content-Type', 'text/csv');
       res.setHeader('Content-Disposition', 'attachment; filename="product-import-template.csv"');
       res.send(csv);
@@ -406,148 +398,13 @@ export function registerProductRoutes(
 
   app.post("/api/products/import", isAuthenticated, tenantContext, isAdmin, async (req: any, res) => {
     try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-
-      const { csvData } = req.body;
-      if (!csvData || typeof csvData !== 'string') {
-        return res.status(400).json({ message: "CSV data is required" });
-      }
-
-      const parseResult = Papa.parse(csvData, {
-        header: true,
-        skipEmptyLines: true,
-        transformHeader: (header: string) => header.trim(),
-      });
-
-      if (parseResult.errors.length > 0) {
-        console.error("CSV parsing errors:", parseResult.errors);
-        return res.status(400).json({
-          message: "CSV parsing failed",
-          errors: parseResult.errors.map(e => e.message)
-        });
-      }
-
-      const rows = parseResult.data as Record<string, string>[];
-      if (rows.length === 0) {
-        return res.status(400).json({ message: "CSV must contain at least one data row" });
-      }
-
-      const productMap: Record<string, string> = {};
-      const optionMap: Record<string, Record<string, string>> = {};
-
-      let importedProducts = 0;
-      let importedVariants = 0;
-      let importedOptions = 0;
-
-      for (const row of rows) {
-        const type = row['Type']?.trim();
-        const productName = row['Product Name']?.trim();
-
-        if (!type || !productName) continue;
-
-        if (type === 'PRODUCT') {
-          const rawMeasurementMode = row['Measurement Mode']?.trim();
-          if (rawMeasurementMode && rawMeasurementMode !== 'dimensions_required' && rawMeasurementMode !== 'quantity_only') {
-            return res.status(400).json({ message: `Invalid Measurement Mode for product "${productName}"` });
-          }
-          const thumbnailUrlsRaw = row['Thumbnail URLs']?.trim() || '';
-          const thumbnailUrls = thumbnailUrlsRaw
-            ? thumbnailUrlsRaw.split('|').map(url => url.trim()).filter(url => url.length > 0)
-            : [];
-
-          type InsertProductWithoutOrgId = Omit<InsertProduct, "organizationId">;
-          const insertPayload: InsertProductWithoutOrgId = {
-            name: productName,
-            description: row['Product Description']?.trim() || '',
-            aiParsingDescription: null,
-            aiParsingDescriptionLinkedToDescription: false,
-            pricingProfileKey: "default",
-            pricingMode: "area",
-            measurementMode: rawMeasurementMode === "quantity_only" ? "quantity_only" : "dimensions_required",
-            workflowIntent: "standard_production",
-            allowZeroPrice: false,
-            isService: false,
-            artworkPolicy: "not_required",
-            requiresProductionJob: true,
-            pricingFormula: row['Pricing Formula']?.trim() || 'basePrice * quantity',
-            variantLabel: row['Variant Label']?.trim(),
-            category: row['Category']?.trim(),
-            storeUrl: row['Store URL']?.trim(),
-            showStoreLink: row['Show Store Link']?.trim().toLowerCase() === 'true',
-            thumbnailUrls,
-            isActive: row['Is Active']?.trim().toLowerCase() !== 'false',
-          };
-
-          const newProduct = await storage.createProduct(organizationId, insertPayload);
-          productMap[productName] = newProduct.id;
-          importedProducts++;
-        } else if (type === 'VARIANT') {
-          const productId = productMap[productName];
-          if (!productId) {
-            console.warn(`Variant references unknown product: ${productName}`);
-            continue;
-          }
-
-          await storage.createProductVariant({
-            productId,
-            name: row['Variant Name']?.trim() || '',
-            description: row['Variant Description']?.trim() || null,
-            basePricePerSqft: parseFloat(row['Base Price Per Sqft']?.trim() || '0'),
-            isDefault: row['Is Default Variant']?.trim().toLowerCase() === 'true',
-            displayOrder: parseInt(row['Variant Display Order']?.trim() || '0'),
-          });
-          importedVariants++;
-        } else if (type === 'OPTION') {
-          const productId = productMap[productName];
-          if (!productId) {
-            console.warn(`Option references unknown product: ${productName}`);
-            continue;
-          }
-
-          if (!optionMap[productName]) {
-            optionMap[productName] = {};
-          }
-
-          const optionName = row['Option Name']?.trim();
-          const parentOptionName = row['Parent Option Name']?.trim();
-          let parentOptionId = null;
-
-          if (parentOptionName && optionMap[productName][parentOptionName]) {
-            parentOptionId = optionMap[productName][parentOptionName];
-          }
-
-          const newOption = await storage.createProductOption({
-            productId,
-            name: optionName || '',
-            description: row['Option Description']?.trim() || null,
-            type: row['Option Type']?.trim() as 'toggle' | 'number' | 'select' || 'toggle',
-            defaultValue: row['Default Value']?.trim() || null,
-            defaultSelection: row['Default Selection']?.trim() || null,
-            isDefaultEnabled: row['Is Default Enabled']?.trim().toLowerCase() === 'true',
-            setupCost: parseFloat(row['Setup Cost']?.trim() || '0'),
-            priceFormula: row['Price Formula']?.trim() || null,
-            parentOptionId,
-            displayOrder: parseInt(row['Option Display Order']?.trim() || '0'),
-          });
-
-          if (optionName) {
-            optionMap[productName][optionName] = newOption.id;
-          }
-          importedOptions++;
-        }
-      }
-
-      res.json({
-        message: "Products imported successfully",
-        imported: {
-          products: importedProducts,
-          variants: importedVariants,
-          options: importedOptions,
-        }
-      });
+      const actor=staffActorFromRequest(req);
+      const result=await db.transaction(async tx=>{const staged=req.body?.sourceId?null:await stageProductCsv(actor,req.body?.csvData,tx);if(staged&&!staged.sourceId)return {approvalRequired:true,batches:staged.batches};const sourceId=req.body?.sourceId??staged?.sourceId;return nativeProducts.execute('products.import_csv',actor,{sourceId},tx);},{isolationLevel:'serializable'});
+      res.json(result);
     } catch (error) {
+      if(error instanceof StaffOperationError) return res.status(error.status).json({success:false,message:error.message,...(error instanceof OverrideError?{findings:error.findings}:{})});
       console.error("Error importing products:", error);
+      if(error instanceof z.ZodError)return res.status(400).json({message:'Invalid product CSV fields',errors:error.issues});
       res.status(500).json({ message: "Failed to import products" });
     }
   });
@@ -682,268 +539,14 @@ export function registerProductRoutes(
 
   app.put("/api/products/:productId/pbv2/draft", isAuthenticated, tenantContext, isAdmin, async (req: any, res) => {
     try {
-      const organizationId = getRequestOrganizationId(req);
-      const userId = getUserId(req.user);
-      const { productId } = req.params;
-
-      // LOG 1: Handler hit
-      console.log('[PBV2_DRAFT_PUT] hit', {
-        productId,
-        orgId: organizationId,
-        userId,
-        timestamp: new Date().toISOString()
-      });
-
-      if (!organizationId) return res.status(500).json({ success: false, message: "Missing organization context" });
-
-      const treeJson = (req.body as any)?.treeJson;
-      // A reviewed compatibility repair must remain a DRAFT even for tenants
-      // whose ordinary Product Editor saves activate automatically.
-      const skipAutoActivation = (req.body as any)?.skipAutoActivation === true;
-      const draftId = typeof req.body?.draftId === "string" ? req.body.draftId : undefined;
-      const createDraft = req.body?.createDraft === true;
-      if ((draftId !== undefined || createDraft) &&
-          (!skipAutoActivation || (draftId !== undefined && (createDraft || !z.string().uuid().safeParse(draftId).success)))) {
-        return res.status(400).json({ success: false, message: "Invalid PBV2 draft target." });
-      }
-
-
-      if (!treeJson || typeof treeJson !== "object" || Array.isArray(treeJson)) {
-        console.log('[PBV2_DRAFT_PUT] validation failed: treeJson invalid');
-        return res.status(400).json({ success: false, message: "treeJson must be an object" });
-      }
-
-      const [product] = await db
-        .select({ id: products.id })
-        .from(products)
-        .where(and(eq(products.id, productId), eq(products.organizationId, organizationId)))
-        .limit(1);
-
-      if (!product) {
-        console.log('[PBV2_DRAFT_PUT] product not found');
-        return res.status(404).json({ success: false, message: "Product not found" });
-      }
-
-      // LOG 2: Tree stats (client should have set rootNodeIds via ensureRootNodeIds)
-      const nodes = (treeJson as any).nodes || {};
-      const nodeCount = Object.keys(nodes).length;
-      const edgeCount = Array.isArray((treeJson as any).edges) ? (treeJson as any).edges.length : 0;
-      const rootCountBefore = Array.isArray((treeJson as any).rootNodeIds) ? (treeJson as any).rootNodeIds.length : 0;
-      const schemaVersion = (treeJson as any).schemaVersion ?? 2;
-
-      // Enabled runtime nodes require roots; retained disabled definitions do not.
-      if (hasEnabledRuntimeOptionNodesV2(treeJson) && rootCountBefore === 0) {
-        console.warn('[PBV2_DRAFT_PUT] rootNodeIds is empty for enabled runtime nodes - client should call ensureRootNodeIds', {
-          nodeCount,
-          edgeCount,
-          schemaVersion,
-        });
-      } else {
-        console.log('[PBV2_DRAFT_PUT] incoming tree stats', {
-          schemaVersion,
-          nodeCount,
-          edgeCount,
-          rootCount: rootCountBefore,
-          rootNodeIds: (treeJson as any).rootNodeIds,
-        });
-      }
-
-      // Count nodes by type to detect missing options/pricing
-      const nodesByType: Record<string, number> = {};
-      const nodesByKind: Record<string, number> = {};
-      for (const node of Object.values(nodes) as any[]) {
-        const nodeType = (node?.type || 'UNKNOWN').toUpperCase();
-        const nodeKind = node?.kind || 'unknown';
-        nodesByType[nodeType] = (nodesByType[nodeType] || 0) + 1;
-        nodesByKind[nodeKind] = (nodesByKind[nodeKind] || 0) + 1;
-      }
-      const firstFiveNodeKeys = Object.keys(nodes).slice(0, 5);
-      console.log('[PBV2_DRAFT_PUT] node breakdown', {
-        nodesByType,
-        nodesByKind,
-        firstFiveNodeKeys,
-      });
-
-      // Phase 6: the Product Editor keeps its full-tree save contract, while
-      // option validation and DRAFT persistence are owned by the same
-      // transport-independent operation used by confirmed AI edits.
-      if (!userId) return res.status(401).json({ success: false, code: "ACTOR_REQUIRED", message: "An authenticated actor is required." });
-      const canonicalSave = await writeProduct(req,'products.edit_draft_configuration',{productId,treeJson,draftId,createDraft}) as Awaited<ReturnType<typeof canonicalPbv2OptionConfigurationOperations.saveEditorDraft>>;
-      const draft = canonicalSave.draft;
-      if (canonicalSave.sanitizerChanges.length > 0) {
-        console.warn('[PBV2_MATRIX_SANITIZER] draft save removed stale matrix references', { productId, orgId: organizationId, changes: canonicalSave.sanitizerChanges });
-      }
-
-      // ============================================================
-      // AUTO-ACTIVATION: If org mode is 'auto_on_save', attempt activation
-      // ============================================================
-      let activationAttempted = false;
-      let activationResult: {
-        success: boolean;
-        activated?: boolean;
-        findings?: any[];
-        errorCode?: string;
-        message?: string;
-      } = { success: false };
-
-      // Load org to check activation mode
-      const [org] = await db
-        .select({ pbv2ActivationMode: organizations.pbv2ActivationMode })
-        .from(organizations)
-        .where(eq(organizations.id, organizationId))
-        .limit(1);
-      const [linkedProductIntakeDraft] = await db
-        .select({
-          sessionId: productIntakeSessions.id,
-          createdPbv2TreeVersionId: productIntakeSessions.createdPbv2TreeVersionId,
-        })
-        .from(productIntakeSessions)
-        .where(and(
-          eq(productIntakeSessions.organizationId, organizationId),
-          eq(productIntakeSessions.createdProductId, productId),
-          eq(productIntakeSessions.status, "draft_created"),
-        ))
-        .limit(1);
-
-      if (linkedProductIntakeDraft) {
-        console.log('[PBV2_AUTO_ACTIVATE] skipped for Product Intake draft', {
-          productId,
-          sessionId: linkedProductIntakeDraft.sessionId,
-          createdPbv2TreeVersionId: linkedProductIntakeDraft.createdPbv2TreeVersionId,
-        });
-      } else if (org?.pbv2ActivationMode === 'auto_on_save' && !skipAutoActivation) {
-        activationAttempted = true;
-        console.log('[PBV2_AUTO_ACTIVATE] attempting auto-activation', { draftId: draft.id, productId, orgId: organizationId });
-
-        try {
-          // GUARDRAIL 1: Check schemaVersion = 2
-          const treeJson = (draft as any).treeJson as any;
-          const schemaVersion = treeJson?.schemaVersion ?? 1;
-          if (schemaVersion !== 2) {
-            activationResult = {
-              success: false,
-              activated: false,
-              errorCode: 'PBV2_E_SCHEMA_VERSION_UNSUPPORTED',
-              message: 'Draft saved but not activated: tree must be upgraded to PBV2 v2',
-              findings: [{
-                severity: "error",
-                message: "Tree schemaVersion must be 2 for activation",
-                path: "schemaVersion",
-                actual: schemaVersion,
-                expected: 2,
-              }],
-            };
-            console.log('[PBV2_AUTO_ACTIVATE] blocked by schemaVersion', { draftId: draft.id, schemaVersion });
-          } else {
-          // GUARDRAIL 2: Run same validations as publish
-          const { validateTreeHasBasePrice } = await import("../../shared/pbv2/validator/validateBasePrice");
-          const basePriceValidation = validateTreeHasBasePrice(treeJson);
-
-          if (basePriceValidation.errors.length > 0) {
-            activationResult = {
-              success: false,
-              activated: false,
-              errorCode: 'BASE_PRICE_MISSING',
-              message: 'Draft saved but not activated: base pricing required',
-              findings: basePriceValidation.findings,
-            };
-            console.log('[PBV2_AUTO_ACTIVATE] blocked by base pricing validation', { draftId: draft.id });
-          } else {
-            const { validateTreeForPublish, DEFAULT_VALIDATE_OPTS } = await import("../../shared/pbv2/validator");
-            const publishValidation = mergeValidationFindings(
-              validateTreeForPublish((draft as any).treeJson as any, DEFAULT_VALIDATE_OPTS),
-              await buildPbv2MaterialValidationFindings(organizationId, productId, (draft as any).treeJson as any),
-            );
-
-            if (publishValidation.errors.length > 0) {
-              activationResult = {
-                success: false,
-                activated: false,
-                errorCode: 'VALIDATION_ERRORS',
-                message: 'Draft saved but not activated: validation errors present',
-                findings: publishValidation.findings,
-              };
-              console.log('[PBV2_AUTO_ACTIVATE] blocked by publish validation', { draftId: draft.id, errorCount: publishValidation.errors.length });
-            } else {
-              // Validation passed, activate the tree
-              const publishedAt = new Date();
-
-              await db.transaction(async (tx) => {
-                // Check for previous active version
-                const [productRecord] = await tx
-                  .select({ pbv2ActiveTreeVersionId: products.pbv2ActiveTreeVersionId })
-                  .from(products)
-                  .where(and(eq(products.id, productId), eq(products.organizationId, organizationId)))
-                  .limit(1);
-
-                const previousActiveId = productRecord?.pbv2ActiveTreeVersionId;
-
-                // Deprecate previous active if different
-                if (previousActiveId && previousActiveId !== draft.id) {
-                  await tx
-                    .update(pbv2TreeVersions)
-                    .set({ status: "DEPRECATED", updatedAt: publishedAt, updatedByUserId: userId ?? null })
-                    .where(and(eq(pbv2TreeVersions.organizationId, organizationId), eq(pbv2TreeVersions.id, previousActiveId)));
-                }
-
-                // Activate this version
-                const nextTreeJson = {
-                  ...(draft as any).treeJson,
-                  schemaVersion: 2, // Preserve v2 schema
-                  status: "ACTIVE",
-                };
-
-                await tx
-                  .update(pbv2TreeVersions)
-                  .set({
-                    status: "ACTIVE",
-                    publishedAt,
-                    updatedAt: publishedAt,
-                    updatedByUserId: userId ?? null,
-                    treeJson: nextTreeJson,
-                  })
-                  .where(and(eq(pbv2TreeVersions.organizationId, organizationId), eq(pbv2TreeVersions.id, draft.id)));
-
-                // Update product pointer AND sync optionTreeJson for client-side rendering
-                await tx
-                  .update(products)
-                  .set({ pbv2ActiveTreeVersionId: draft.id, optionTreeJson: nextTreeJson, updatedAt: publishedAt })
-                  .where(and(eq(products.id, productId), eq(products.organizationId, organizationId)));
-              });
-
-              activationResult = {
-                success: true,
-                activated: true,
-                message: 'Draft saved and activated successfully',
-                findings: publishValidation.warnings.length > 0 ? publishValidation.findings : undefined,
-              };
-              console.log('[PBV2_AUTO_ACTIVATE] activation succeeded', { draftId: draft.id, productId, pbv2ActiveTreeVersionId: draft.id });
-            }
-          }
-          }
-        } catch (activationError: any) {
-          // Don't fail the save if activation fails
-          activationResult = {
-            success: false,
-            activated: false,
-            errorCode: 'ACTIVATION_FAILED',
-            message: 'Draft saved but activation failed: ' + (activationError.message || 'Unknown error'),
-          };
-          console.error('[PBV2_AUTO_ACTIVATE] activation failed', { draftId: draft.id, error: activationError });
-        }
-      }
-
-      return res.json({
-        success: true,
-        data: draft,
-        activationAttempted,
-        activationResult: activationAttempted ? activationResult : undefined,
-      });
+      const result=await writeProduct(req,'products.edit_draft_configuration',{productId:req.params.productId,treeJson:req.body?.treeJson,draftId:req.body?.draftId,createDraft:req.body?.createDraft,skipAutoActivation:req.body?.skipAutoActivation===true});
+      return res.json(result);
     } catch (error: any) {
       if (error instanceof CanonicalPbv2OptionConfigurationError) {
         const status = error.code === "PRODUCT_NOT_FOUND" ? 404 : error.code === "PBV2_DRAFT_STALE" ? 409 : error.code === "ACTOR_REQUIRED" ? 401 : 400;
         return res.status(status).json({ success: false, code: error.code, message: error.message, findings: error.findings });
       }
+      if(error instanceof StaffOperationError)return res.status(error.status).json({success:false,message:error.message});
       console.error('[PBV2_DRAFT_PUT] FATAL ERROR:', error);
       console.error('[PBV2_DRAFT_PUT] error stack:', error.stack);
       return res.status(500).json({ success: false, message: "Failed to upsert PBV2 draft", error: error.message });
@@ -978,270 +581,45 @@ export function registerProductRoutes(
   // ============================================================================
 
   app.get("/api/products/:productId/pbv2/override", isAuthenticated, tenantContext, isAdmin, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ success: false, message: "Missing organization context" });
-
-      const { productId } = req.params;
-
-      const [product] = await db
-        .select({ id: products.id, pricingProfileConfig: products.pricingProfileConfig })
-        .from(products)
-        .where(and(eq(products.id, productId), eq(products.organizationId, organizationId)))
-        .limit(1);
-
-      if (!product) return res.status(404).json({ success: false, message: "Product not found" });
-
-      const cfg = readPbv2OverrideConfig((product as any).pricingProfileConfig);
-
-      let treeJson: any = null;
-      if (cfg.treeVersionId) {
-        const [tv] = await db
-          .select({ id: pbv2TreeVersions.id, treeJson: pbv2TreeVersions.treeJson })
-          .from(pbv2TreeVersions)
-          .where(and(eq(pbv2TreeVersions.organizationId, organizationId), eq(pbv2TreeVersions.id, cfg.treeVersionId)))
-          .limit(1);
-        treeJson = tv?.treeJson ?? null;
-      }
-
-      return res.json({
-        success: true,
-        data: {
-          enabled: cfg.enabled,
-          treeVersionId: cfg.treeVersionId,
-          treeJsonText: treeJson ? JSON.stringify(treeJson, null, 2) : "",
-        },
-      });
+    try {return res.json(await nativeProducts.read('products.override',staffActorFromRequest(req),{productId:req.params.productId}));
     } catch (error: any) {
+      if(error instanceof StaffOperationError) return res.status(error.status).json({success:false,message:error.message,...(error instanceof OverrideError?{findings:error.findings}:{})});
       console.error("Error fetching PBV2 override:", error);
       return res.status(500).json({ success: false, message: "Failed to fetch PBV2 override" });
     }
   });
 
   app.post("/api/products/:productId/pbv2/override/validate", isAuthenticated, tenantContext, isAdmin, async (req: any, res) => {
-    try {
-      const treeJsonText = String((req.body as any)?.treeJsonText ?? "");
-      let parsed: any;
-      try {
-        parsed = JSON.parse(treeJsonText);
-      } catch (e: any) {
-        return res.status(400).json({
-          success: false,
-          message: `Override JSON invalid: ${e?.message ?? "Invalid JSON"}`,
-          findings: [
-            {
-              severity: "ERROR",
-              code: "PBV2_E_OVERRIDE_JSON_PARSE",
-              message: `Invalid JSON: ${e?.message ?? "parse error"}`,
-              path: "override.treeJsonText",
-            },
-          ],
-        });
-      }
-
-      const validation = validateTreeForPublish(parsed as any, DEFAULT_VALIDATE_OPTS);
-      const ok = validation.errors.length === 0;
-
-      return res.json({
-        success: ok,
-        message: ok ? "Override JSON is publish-valid" : "Override JSON blocked by validation errors",
-        findings: validation.findings,
-      });
+    try {return res.json(await nativeProducts.read('products.validate_override',staffActorFromRequest(req),{productId:req.params.productId,treeJsonText:req.body?.treeJsonText ?? ''}));
     } catch (error: any) {
+      if(error instanceof StaffOperationError) return res.status(error.status).json({success:false,message:error.message,...(error instanceof OverrideError?{findings:error.findings}:{})});
       console.error("Error validating PBV2 override:", error);
       return res.status(500).json({ success: false, message: "Failed to validate PBV2 override" });
     }
   });
 
   app.post("/api/products/:productId/pbv2/override/save", isAuthenticated, tenantContext, isAdmin, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ success: false, message: "Missing organization context" });
-
-      const { productId } = req.params;
-      const userId = getUserId(req.user);
-
-      const treeJsonText = String((req.body as any)?.treeJsonText ?? "");
-      const enable = Boolean((req.body as any)?.enable);
-
-      const [product] = await db
-        .select({ id: products.id, pricingProfileConfig: products.pricingProfileConfig })
-        .from(products)
-        .where(and(eq(products.id, productId), eq(products.organizationId, organizationId)))
-        .limit(1);
-
-      if (!product) return res.status(404).json({ success: false, message: "Product not found" });
-
-      let parsed: any;
-      try {
-        parsed = JSON.parse(treeJsonText);
-      } catch (e: any) {
-        return res.status(400).json({
-          success: false,
-          message: `Override JSON invalid: ${e?.message ?? "Invalid JSON"}`,
-          findings: [
-            {
-              severity: "ERROR",
-              code: "PBV2_E_OVERRIDE_JSON_PARSE",
-              message: `Invalid JSON: ${e?.message ?? "parse error"}`,
-              path: "override.treeJsonText",
-            },
-          ],
-        });
-      }
-
-      const validation = validateTreeForPublish(parsed as any, DEFAULT_VALIDATE_OPTS);
-      if (validation.errors.length > 0) {
-        return res.status(400).json({
-          success: false,
-          message: "Override JSON blocked by validation errors",
-          findings: validation.findings,
-        });
-      }
-
-      const cfg = readPbv2OverrideConfig((product as any).pricingProfileConfig);
-
-      const saved = await db.transaction(async (tx) => {
-        let treeVersionId = cfg.treeVersionId;
-
-        if (treeVersionId) {
-          const [existingTv] = await tx
-            .select({ id: pbv2TreeVersions.id })
-            .from(pbv2TreeVersions)
-            .where(and(eq(pbv2TreeVersions.organizationId, organizationId), eq(pbv2TreeVersions.id, treeVersionId)))
-            .limit(1);
-          if (!existingTv) treeVersionId = null;
-        }
-
-        if (treeVersionId) {
-          await tx
-            .update(pbv2TreeVersions)
-            .set({
-              status: "ARCHIVED",
-              treeJson: parsed,
-              updatedAt: new Date(),
-              updatedByUserId: userId ?? null,
-            })
-            .where(and(eq(pbv2TreeVersions.organizationId, organizationId), eq(pbv2TreeVersions.id, treeVersionId)));
-        } else {
-          const [inserted] = await tx
-            .insert(pbv2TreeVersions)
-            .values({
-              organizationId,
-              productId,
-              status: "ARCHIVED",
-              schemaVersion: 1,
-              treeJson: parsed,
-              createdByUserId: userId ?? null,
-              updatedByUserId: userId ?? null,
-            })
-            .returning({ id: pbv2TreeVersions.id });
-          treeVersionId = inserted?.id ? String(inserted.id) : null;
-        }
-
-        const nextConfig = writePbv2OverrideConfig((product as any).pricingProfileConfig, {
-          treeVersionId,
-          enabled: enable,
-        });
-
-        await tx
-          .update(products)
-          .set({ pricingProfileConfig: nextConfig, updatedAt: new Date() })
-          .where(and(eq(products.organizationId, organizationId), eq(products.id, productId)));
-
-        return { treeVersionId, enabled: enable };
-      });
-
-      return res.json({
-        success: true,
-        message: saved.enabled ? "PBV2 override saved and enabled" : "PBV2 override saved",
-        data: saved,
-        findings: validation.findings,
-      });
+    try {return res.json(await writeProduct(req,'products.edit_override',{productId:req.params.productId,change:{kind:'save',treeJsonText:req.body?.treeJsonText ?? '',enable:Boolean(req.body?.enable)}}));
     } catch (error: any) {
+      if(error instanceof StaffOperationError) return res.status(error.status).json({success:false,message:error.message,...(error instanceof OverrideError?{findings:error.findings}:{})});
       console.error("Error saving PBV2 override:", error);
       return res.status(500).json({ success: false, message: "Failed to save PBV2 override" });
     }
   });
 
   app.post("/api/products/:productId/pbv2/override/toggle", isAuthenticated, tenantContext, isAdmin, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ success: false, message: "Missing organization context" });
-
-      const { productId } = req.params;
-      const enabled = Boolean((req.body as any)?.enabled);
-
-      const [product] = await db
-        .select({ id: products.id, pricingProfileConfig: products.pricingProfileConfig })
-        .from(products)
-        .where(and(eq(products.id, productId), eq(products.organizationId, organizationId)))
-        .limit(1);
-
-      if (!product) return res.status(404).json({ success: false, message: "Product not found" });
-
-      const cfg = readPbv2OverrideConfig((product as any).pricingProfileConfig);
-      if (enabled) {
-        if (!cfg.treeVersionId) {
-          return res.status(409).json({ success: false, message: "Cannot enable override: no override JSON has been saved yet" });
-        }
-
-        const [tv] = await db
-          .select({ id: pbv2TreeVersions.id, treeJson: pbv2TreeVersions.treeJson })
-          .from(pbv2TreeVersions)
-          .where(and(eq(pbv2TreeVersions.organizationId, organizationId), eq(pbv2TreeVersions.id, cfg.treeVersionId)))
-          .limit(1);
-
-        if (!tv) {
-          return res.status(409).json({ success: false, message: "Cannot enable override: override tree version not found" });
-        }
-
-        const validation = validateTreeForPublish((tv as any).treeJson as any, DEFAULT_VALIDATE_OPTS);
-        if (validation.errors.length > 0) {
-          return res.status(400).json({
-            success: false,
-            message: "Cannot enable override: stored override JSON is not publish-valid",
-            findings: validation.findings,
-          });
-        }
-      }
-
-      const nextConfig = writePbv2OverrideConfig((product as any).pricingProfileConfig, { enabled });
-      await db
-        .update(products)
-        .set({ pricingProfileConfig: nextConfig, updatedAt: new Date() })
-        .where(and(eq(products.organizationId, organizationId), eq(products.id, productId)));
-
-      return res.json({ success: true, message: enabled ? "PBV2 override enabled" : "PBV2 override disabled", data: { enabled } });
+    try {return res.json(await writeProduct(req,'products.edit_override',{productId:req.params.productId,change:{kind:'toggle',enabled:Boolean(req.body?.enabled)}}));
     } catch (error: any) {
+      if(error instanceof StaffOperationError) return res.status(error.status).json({success:false,message:error.message,...(error instanceof OverrideError?{findings:error.findings}:{})});
       console.error("Error toggling PBV2 override:", error);
       return res.status(500).json({ success: false, message: "Failed to toggle PBV2 override" });
     }
   });
 
   app.post("/api/products/:productId/pbv2/override/disable", isAuthenticated, tenantContext, isAdmin, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ success: false, message: "Missing organization context" });
-
-      const { productId } = req.params;
-
-      const [product] = await db
-        .select({ id: products.id, pricingProfileConfig: products.pricingProfileConfig })
-        .from(products)
-        .where(and(eq(products.id, productId), eq(products.organizationId, organizationId)))
-        .limit(1);
-
-      if (!product) return res.status(404).json({ success: false, message: "Product not found" });
-
-      const nextConfig = writePbv2OverrideConfig((product as any).pricingProfileConfig, { enabled: false });
-      await db
-        .update(products)
-        .set({ pricingProfileConfig: nextConfig, updatedAt: new Date() })
-        .where(and(eq(products.organizationId, organizationId), eq(products.id, productId)));
-
-      return res.json({ success: true, message: "PBV2 override disabled (JSON kept)", data: { enabled: false } });
+    try {return res.json(await writeProduct(req,'products.edit_override',{productId:req.params.productId,change:{kind:'disable'}}));
     } catch (error: any) {
+      if(error instanceof StaffOperationError) return res.status(error.status).json({success:false,message:error.message,...(error instanceof OverrideError?{findings:error.findings}:{})});
       console.error("Error disabling PBV2 override:", error);
       return res.status(500).json({ success: false, message: "Failed to disable PBV2 override" });
     }
@@ -1480,110 +858,7 @@ export function registerProductRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
 
-      const products = await storage.getAllProducts(organizationId);
-
-      const exportData: Array<Record<string, string>> = [];
-
-      for (const product of products) {
-        exportData.push({
-          Type: 'PRODUCT',
-          'Product Name': product.name,
-          'Product Description': product.description || '',
-          'Pricing Formula': product.pricingFormula || '',
-          'Measurement Mode': product.measurementMode,
-          'Variant Label': product.variantLabel || '',
-          Category: product.category || '',
-          'Store URL': product.storeUrl || '',
-          'Show Store Link': product.showStoreLink ? 'true' : 'false',
-          'Thumbnail URLs': (product.thumbnailUrls || []).join('|'),
-          'Is Active': product.isActive ? 'true' : 'false',
-          'Variant Name': '',
-          'Variant Description': '',
-          'Base Price Per Sqft': '',
-          'Is Default Variant': '',
-          'Variant Display Order': '',
-          'Option Name': '',
-          'Option Description': '',
-          'Option Type': '',
-          'Default Value': '',
-          'Default Selection': '',
-          'Is Default Enabled': '',
-          'Setup Cost': '',
-          'Price Formula': '',
-          'Parent Option Name': '',
-          'Option Display Order': '',
-        });
-
-        const variants = await storage.getProductVariants(product.id);
-        for (const variant of variants) {
-          exportData.push({
-            Type: 'VARIANT',
-            'Product Name': product.name,
-            'Product Description': '',
-            'Pricing Formula': '',
-            'Variant Label': '',
-            Category: '',
-            'Store URL': '',
-            'Show Store Link': '',
-            'Thumbnail URLs': '',
-            'Is Active': '',
-            'Variant Name': variant.name,
-            'Variant Description': variant.description || '',
-            'Base Price Per Sqft': variant.basePricePerSqft.toString(),
-            'Is Default Variant': variant.isDefault ? 'true' : 'false',
-            'Variant Display Order': variant.displayOrder.toString(),
-            'Option Name': '',
-            'Option Description': '',
-            'Option Type': '',
-            'Default Value': '',
-            'Default Selection': '',
-            'Is Default Enabled': '',
-            'Setup Cost': '',
-            'Price Formula': '',
-            'Parent Option Name': '',
-            'Option Display Order': '',
-          });
-        }
-
-        const options = await storage.getProductOptions(product.id);
-        const optionIdToNameMap: Record<string, string> = {};
-        for (const option of options) {
-          optionIdToNameMap[option.id] = option.name;
-        }
-
-        for (const option of options) {
-          exportData.push({
-            Type: 'OPTION',
-            'Product Name': product.name,
-            'Product Description': '',
-            'Pricing Formula': '',
-            'Variant Label': '',
-            Category: '',
-            'Store URL': '',
-            'Show Store Link': '',
-            'Thumbnail URLs': '',
-            'Is Active': '',
-            'Variant Name': '',
-            'Variant Description': '',
-            'Base Price Per Sqft': '',
-            'Is Default Variant': '',
-            'Variant Display Order': '',
-            'Option Name': option.name,
-            'Option Description': option.description || '',
-            'Option Type': option.type,
-            'Default Value': option.defaultValue || '',
-            'Default Selection': option.defaultSelection || '',
-            'Is Default Enabled': option.isDefaultEnabled ? 'true' : 'false',
-            'Setup Cost': option.setupCost.toString(),
-            'Price Formula': option.priceFormula || '',
-            'Parent Option Name': option.parentOptionId ? (optionIdToNameMap[option.parentOptionId] || '') : '',
-            'Option Display Order': option.displayOrder.toString(),
-          });
-        }
-      }
-
-      const csv = Papa.unparse(exportData);
-
+      const csv=await nativeProducts.read('products.export_csv',staffActorFromRequest(req),{});
       const timestamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, -5);
       res.setHeader('Content-Type', 'text/csv');
       res.setHeader('Content-Disposition', `attachment; filename="products-export-${timestamp}.csv"`);
@@ -1788,213 +1063,9 @@ export function registerProductRoutes(
 
   app.patch("/api/products/:id", isAuthenticated, tenantContext, isAdmin, async (req: any, res) => {
     try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-      const productId = String(req.params.id);
-
-      const parsedData = updateProductSchema.parse(req.body);
-      let existingProduct = await storage.getProductById(organizationId, productId);
-      if (!existingProduct) {
-        return res.status(404).json({ success: false, message: "Product not found" });
-      }
-
-      let productData: any = {};
-      Object.entries(parsedData).forEach(([k, v]) => {
-        // Convert empty strings to null for optional fields, but preserve strings for required fields like description
-        if (k === "description" || k === "name") {
-          productData[k] = v ?? "";
-        } else {
-          productData[k] = v === "" ? null : v;
-        }
-      });
-
-      const requestedPrimaryMaterialId = takeCanonicalProductMaterialChange(productData);
-      const requestedActive = takeCanonicalProductLifecycleChange(productData);
-      const requestedPricingEngineConfiguration = takeCanonicalProductPricingEngineConfigurationChange(productData, existingProduct.pricingProfileConfig);
-
-      // Product Editor identity, operational configuration, and pricing
-      // metadata use the same transport-independent operations available to
-      // confirmed Operator paths. Lifecycle and unrelated fields remain here.
-      const canonicalChanges = takeCanonicalProductConfigurationChanges(productData);
-      if (canonicalChanges) {
-        const actorUserId = getUserId(req.user);
-        if (!actorUserId) return res.status(401).json({ success: false, code: "ACTOR_REQUIRED", message: "An authenticated actor is required." });
-        try {
-          const result = await canonicalProductConfigurationOperations.execute({
-            organizationId, actorUserId,
-            productId, changes: canonicalChanges,
-            auditContext: { source: "product_editor", reference: `route:PATCH:/api/products/${productId}` },
-          });
-          existingProduct = { ...existingProduct, ...result.product };
-        } catch (error) {
-          // The Product Editor submits its complete form state.  A canonical
-          // configuration no-op is therefore an idempotent sub-operation, not
-          // a failed Product save.  Keep the stricter error intact for AI
-          // proposals, where no-change feedback is intentional.
-          if (!(error instanceof CanonicalProductConfigurationError) || error.code !== "NO_PRODUCT_CONFIGURATION_CHANGES") throw error;
-        }
-      }
-
-      const pricingMetadataChanges = takeCanonicalProductPricingMetadataChanges(productData);
-      if (pricingMetadataChanges) {
-        const actorUserId = getUserId(req.user);
-        if (!actorUserId) return res.status(401).json({ success: false, code: "ACTOR_REQUIRED", message: "An authenticated actor is required." });
-        const result = await canonicalProductPricingOperations.updateProductMetadata({
-          organizationId,
-          actorUserId,
-          productId,
-          changes: pricingMetadataChanges,
-        });
-        existingProduct = { ...existingProduct, ...result.product };
-      }
-
-      if (requestedPricingEngineConfiguration) {
-        const actorUserId = getUserId(req.user);
-        if (!actorUserId) return res.status(401).json({ success: false, code: "ACTOR_REQUIRED", message: "An authenticated actor is required." });
-        const result = await canonicalProductPricingEngineConfigurationOperations.execute({ organizationId, actorUserId, productId, changes: requestedPricingEngineConfiguration, expectedUpdatedAt: new Date(existingProduct.updatedAt).toISOString(), auditContext: { source: "product_editor", reference: `route:PATCH:/api/products/${productId}` } });
-        existingProduct = { ...existingProduct, ...result.product };
-      }
-
-      if (requestedPrimaryMaterialId !== undefined) {
-        const actorUserId = getUserId(req.user);
-        if (!actorUserId) return res.status(401).json({ success: false, code: "ACTOR_REQUIRED", message: "An authenticated actor is required." });
-        const result = await canonicalProductMaterialOperations.execute({
-          organizationId,
-          actorUserId,
-          productId,
-          material: canonicalProductMaterialProposalFromTrustedId(requestedPrimaryMaterialId),
-          expectedUpdatedAt: new Date(existingProduct.updatedAt).toISOString(),
-          auditContext: { source: "product_editor", reference: `route:PATCH:/api/products/${productId}` },
-        });
-        existingProduct = { ...existingProduct, ...result.product };
-      }
-
-      if (requestedActive !== undefined) {
-        const actorUserId = getUserId(req.user);
-        if (!actorUserId) return res.status(401).json({ success: false, code: "ACTOR_REQUIRED", message: "An authenticated actor is required." });
-        const result = await canonicalProductLifecycleOperations.execute({ organizationId, actorUserId, productId, isActive: requestedActive, expectedUpdatedAt: new Date(existingProduct.updatedAt).toISOString(), auditContext: { source: "product_editor", reference: `route:PATCH:/api/products/${productId}` } });
-        existingProduct = { ...existingProduct, ...result.product };
-      }
-
-      if (Object.prototype.hasOwnProperty.call(productData, "productTypeId")) {
-        const knownProductTypeRows = await db
-          .select({ id: productTypes.id })
-          .from(productTypes)
-          .where(eq(productTypes.organizationId, organizationId));
-
-        const productTypeGuard = applyProductTypeIdUpdateGuard({
-          productData,
-          existingProductTypeId: existingProduct.productTypeId,
-          knownProductTypeIds: knownProductTypeRows.map((row) => row.id),
-        });
-
-        if (!productTypeGuard.ok) {
-          return res.status(productTypeGuard.status).json({
-            success: false,
-            message: productTypeGuard.message,
-            code: productTypeGuard.code,
-            details: productTypeGuard.details,
-          });
-        }
-
-        productData = productTypeGuard.productData;
-        if (productTypeGuard.warning) {
-          console.warn("[PATCH /api/products/:id] Preserved productTypeId during blank update", {
-            productId,
-            organizationId,
-            code: productTypeGuard.warning.code,
-            attemptedValue: productTypeGuard.warning.attemptedValue,
-            preservedValue: productTypeGuard.warning.preservedValue,
-          });
-        }
-      }
-
-      // Guard: do not attempt an update with no fields.
-      if (Object.keys(productData).length === 0) {
-        return res.json(existingProduct);
-      }
-
-      // DEV-ONLY: Log productData before storage.updateProduct
-      if (process.env.NODE_ENV !== "production") {
-        console.log("[PATCH /api/products/:id] productData keys:", Object.keys(productData));
-        console.log("[PATCH /api/products/:id] optionTreeJson:", {
-          hasField: 'optionTreeJson' in productData,
-          type: typeof productData.optionTreeJson,
-          length: productData.optionTreeJson ? JSON.stringify(productData.optionTreeJson).length : 0,
-        });
-      }
-
-      // Validate optionsJson is JSON-safe + enforce a reasonable size limit.
-      if (Object.prototype.hasOwnProperty.call(productData, "optionsJson")) {
-        const optionsJson = productData.optionsJson;
-        if (optionsJson != null) {
-          let jsonText: string;
-          try {
-            jsonText = JSON.stringify(optionsJson);
-          } catch {
-            return res.status(400).json({ success: false, message: "optionsJson must be valid JSON" });
-          }
-
-          // Size guard (prevents accidentally storing transient UI state).
-          if (jsonText.length > 250_000) {
-            return res.status(400).json({ success: false, message: "optionsJson is too large" });
-          }
-
-          // Round-trip to ensure it can be serialized safely.
-          try {
-            productData.optionsJson = JSON.parse(jsonText);
-          } catch {
-            return res.status(400).json({ success: false, message: "optionsJson must be valid JSON" });
-          }
-        }
-      }
-
-      // Validate optionTreeJson is JSON-safe (Option Tree v2 payload).
-      if (Object.prototype.hasOwnProperty.call(productData, "optionTreeJson")) {
-        const optionTreeJson = productData.optionTreeJson;
-        if (optionTreeJson != null) {
-          let jsonText: string;
-          try {
-            jsonText = JSON.stringify(optionTreeJson);
-          } catch {
-            return res.status(400).json({ success: false, message: "optionTreeJson must be valid JSON" });
-          }
-
-          // Round-trip to ensure it can be serialized safely.
-          try {
-            productData.optionTreeJson = normalizePbv2ChoiceConsumptionMaterialAuthority(JSON.parse(jsonText)).tree;
-          } catch {
-            return res.status(400).json({ success: false, message: "optionTreeJson must be valid JSON" });
-          }
-        }
-      }
-
-      const sanitizedProductData = sanitizeLegacyPriceBreaksForPbv2(
-        applyProductWorkflowIntentDefaults(
-          normalizeProductRotationForWrite(productData, existingProduct),
-          existingProduct.workflowIntent,
-        ),
-        existingProduct,
-      );
-      const product = await storage.updateProduct(organizationId, productId, sanitizedProductData as UpdateProduct);
-      if (!product) {
-        return res.status(404).json({ success: false, message: "Product not found" });
-      }
-
-      // DEV-ONLY: Verify what was actually written to DB
-      if (process.env.NODE_ENV !== 'production' && 'optionTreeJson' in productData) {
-        const dbNodeCount = product.optionTreeJson && typeof product.optionTreeJson === 'object'
-          ? Object.keys((product.optionTreeJson as any).nodes || {}).length
-          : 0;
-        console.log('[PATCH /api/products/:id] DB WRITE VERIFIED:', {
-          returnedType: typeof product.optionTreeJson,
-          dbNodeCount,
-          schemaVersion: (product.optionTreeJson as any)?.schemaVersion,
-        });
-      }
-
-      res.json(product);
+      return res.json(await writeProduct(req,'products.patch',{productId:req.params.id,form:req.body}));
     } catch (error) {
+      if(error instanceof StaffOperationError)return res.status(error.status).json({success:false,message:error.message});
       if (error instanceof z.ZodError) {
         return res.status(400).json({ success: false, message: fromZodError(error).message, errors: error.errors });
       }
@@ -2087,14 +1158,19 @@ export function registerProductRoutes(
     }
   });
 
+  app.post('/api/products/clone-candidates', isAuthenticated, tenantContext, isAdminOrOwner, async (req, res) => {
+    try { res.json(await nativeProducts.read('products.clone_candidates',staffActorFromRequest(req),req.body)); }
+    catch(error){res.status(error instanceof StaffOperationError?error.status:500).json({message:error instanceof StaffOperationError?error.message:'Failed to find clone sources'});}
+  });
+
   app.post("/api/products/:id/clone", isAuthenticated, tenantContext, isAdmin, async (req: any, res) => {
     try {
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-      const userId = getUserId(req.user);
-      const clonedProduct = await storage.duplicateProduct(organizationId, req.params.id, userId ?? null);
+      const clonedProduct = await writeProduct(req,'products.duplicate',{...req.body,productId:req.params.id});
       res.json(clonedProduct);
     } catch (error) {
+      if(error instanceof StaffOperationError)return res.status(error.status).json({message:error.message});
       console.error("Error cloning product:", error);
       const message = error instanceof Error ? error.message : "Failed to clone product";
       if (message.startsWith("Cannot duplicate product") || message.includes("PBV2 active tree version not found")) {
@@ -2109,10 +1185,10 @@ export function registerProductRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
 
-      const userId = getUserId(req.user);
-      const duplicated = await storage.duplicateProduct(organizationId, req.params.productId, userId ?? null);
+      const duplicated = await writeProduct(req,'products.duplicate',{...req.body,productId:req.params.productId});
       return res.json(duplicated);
     } catch (error) {
+      if(error instanceof StaffOperationError)return res.status(error.status).json({message:error.message});
       console.error("Error duplicating product:", error);
       const message = error instanceof Error ? error.message : "Failed to duplicate product";
       if (message.startsWith("Cannot duplicate product") || message.includes("PBV2 active tree version not found")) {
@@ -2127,66 +1203,42 @@ export function registerProductRoutes(
   // ============================================================================
 
   app.get("/api/products/:id/options", isAuthenticated, tenantContext, async (req, res) => {
-    try {
-      const product = await storage.getProductById(getRequestOrganizationId(req), req.params.id);
-      if (!product) return res.status(404).json({ message: "Product not found" });
-      const options = await storage.getProductOptions(req.params.id);
-      res.json(options);
+    try {return res.json(await nativeProducts.read('products.options',staffActorFromRequest(req),{productId:req.params.id}));
     } catch (error) {
+      if(error instanceof StaffOperationError) return res.status(error.status).json({success:false,message:error.message,...(error instanceof OverrideError?{findings:error.findings}:{})});
       console.error("Error fetching product options:", error);
       res.status(500).json({ message: "Failed to fetch product options" });
     }
   });
 
   app.post("/api/products/:id/options", isAuthenticated, tenantContext, isAdmin, async (req, res) => {
-    try {
-      const product = await storage.getProductById(getRequestOrganizationId(req), req.params.id);
-      if (!product) return res.status(404).json({ message: "Product not found" });
-      const optionData = insertProductOptionSchema.parse({
-        ...req.body,
-        productId: req.params.id,
-      });
-      const option = await storage.createProductOption(optionData);
-      res.json(option);
+    try {return res.json(await writeProduct(req,'products.edit_option',{productId:req.params.id,change:{kind:'create',form:req.body}}));
     } catch (error) {
       if (error instanceof z.ZodError) {
         return res.status(400).json({ message: fromZodError(error).message });
       }
+      if(error instanceof StaffOperationError) return res.status(error.status).json({success:false,message:error.message,...(error instanceof OverrideError?{findings:error.findings}:{})});
       console.error("Error creating product option:", error);
       res.status(500).json({ message: "Failed to create product option" });
     }
   });
 
   app.patch("/api/products/:productId/options/:id", isAuthenticated, tenantContext, isAdmin, async (req, res) => {
-    try {
-      const product = await storage.getProductById(getRequestOrganizationId(req), req.params.productId);
-      if (!product) return res.status(404).json({ message: "Product not found" });
-      const [existingOption] = await db.select({ id: productOptions.id }).from(productOptions).where(and(eq(productOptions.id, req.params.id), eq(productOptions.productId, req.params.productId))).limit(1);
-      if (!existingOption) return res.status(404).json({ message: "Product option not found" });
-      const optionData = updateProductOptionSchema.parse({
-        ...req.body,
-        id: req.params.id,
-      });
-      const option = await storage.updateProductOption(req.params.id, optionData);
-      res.json(option);
+    try {return res.json(await writeProduct(req,'products.edit_option',{productId:req.params.productId,change:{kind:'update',id:req.params.id,form:req.body}}));
     } catch (error) {
       if (error instanceof z.ZodError) {
         return res.status(400).json({ message: fromZodError(error).message });
       }
+      if(error instanceof StaffOperationError) return res.status(error.status).json({success:false,message:error.message,...(error instanceof OverrideError?{findings:error.findings}:{})});
       console.error("Error updating product option:", error);
       res.status(500).json({ message: "Failed to update product option" });
     }
   });
 
   app.delete("/api/products/:productId/options/:id", isAuthenticated, tenantContext, isAdmin, async (req, res) => {
-    try {
-      const product = await storage.getProductById(getRequestOrganizationId(req), req.params.productId);
-      if (!product) return res.status(404).json({ message: "Product not found" });
-      const [existingOption] = await db.select({ id: productOptions.id }).from(productOptions).where(and(eq(productOptions.id, req.params.id), eq(productOptions.productId, req.params.productId))).limit(1);
-      if (!existingOption) return res.status(404).json({ message: "Product option not found" });
-      await storage.deleteProductOption(req.params.id);
-      res.json({ message: "Product option deleted successfully" });
+    try {return res.json(await writeProduct(req,'products.edit_option',{productId:req.params.productId,change:{kind:'delete',id:req.params.id}}));
     } catch (error) {
+      if(error instanceof StaffOperationError) return res.status(error.status).json({success:false,message:error.message,...(error instanceof OverrideError?{findings:error.findings}:{})});
       console.error("Error deleting product option:", error);
       res.status(500).json({ message: "Failed to delete product option" });
     }

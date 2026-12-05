@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import express from 'express';
-import { eq } from 'drizzle-orm';
+import { eq,sql } from 'drizzle-orm';
 import { expect, jest, test } from '@jest/globals';
 import request from 'supertest';
-import { organizations, organizationAiSettings, pbv2TreeVersions, productIntakeSessions, products, productVariants, mediaAssets, users, userOrganizations } from '@shared/schema';
+import { organizations, organizationAiSettings, pbv2TreeVersions, productIntakeSessions, products, productVariants, mediaAssets, materials, users, userOrganizations } from '@shared/schema';
 import { db } from '../db';
 import { staffOperationsFor } from '../operations';
 import { registerProductRoutes } from '../routes/products.routes';
@@ -48,6 +48,79 @@ test('staff variant HTTP CRUD uses the mounted registry and does not authorize b
   await request(app).delete(`/api/products/${foreign.id}/variants/${otherVariant.body.id}`).expect(404);
   expect((await request(app).patch(`${url}/${created.body.id}`).send({name:'Matte'}).expect(200)).body.name).toBe('Matte');
   expect((await request(app).delete(`${url}/${created.body.id}`).expect(200)).body).toEqual({message:'Product variant deleted successfully'});
+});
+
+test('legacy CSV template and export are native delivery; staged GO rolls back late failures and consumes exactly once',async()=>{
+  const {organizationId,app,actor,registry,gateway}=await staffFixture();
+  const csv=(await request(app).get('/api/products/csv-template').expect(200)).text;
+  expect(csv).toContain('Business Cards');
+  const source=(await request(app).post('/api/products/import/stage').send({csvData:csv}).expect(201)).body;
+  const input={sourceId:source.sourceId};const load=()=>db.select().from(products).where(eq(products.organizationId,organizationId));
+  const review=await dispatchNativeGoFixture(app,gateway,actor,'products.import_csv',input);
+  expect(await load()).toEqual([]);
+  await expect(db.transaction(async tx=>{await registry.execute('products.import_csv',actor,input,tx);throw Error('forced outer rollback');})).rejects.toThrow('forced outer rollback');
+  expect(await load()).toEqual([]);
+  await review.go().expect(200);await review.go().expect(200);
+  expect(await load()).toHaveLength(2);
+  const exportData=(await request(app).get('/api/products/export').expect(200)).text;expect(exportData).toContain('Lamination');
+  expect(JSON.stringify(await registry.readWithReceipt('products.export_csv',actor,{}))).not.toContain('Lamination');
+  const bad='Type,Product Name,Measurement Mode\nPRODUCT,First,quantity_only\nPRODUCT,Second,bad';
+  await request(app).post('/api/products/import').send({csvData:bad}).expect(400);expect(await load()).toHaveLength(2);
+});
+
+test('native patch and options share tenant-targeted execution, reject foreign parents, roll back field combinations',async()=>{
+  const {organizationId,app,actor,registry,gateway}=await staffFixture();
+  const [p,q]=await db.insert(products).values(['Banner','Other'].map(name=>({name,organizationId,description:''}))).returning();
+  const fields={name:'Lamination',type:'toggle',displayOrder:0,setupCost:1};
+  const opt=(await request(app).post(`/api/products/${p.id}/options`).send(fields).expect(200)).body;
+  const op=await dispatchNativeGoFixture(app,gateway,actor,'products.edit_option',{productId:p.id,change:{kind:'update',id:opt.id,form:{name:'Gloss finish'}}});await op.go().expect(200);
+  expect((await request(app).get(`/api/products/${p.id}/options`).expect(200)).body[0].name).toBe('Gloss finish');
+  await request(app).post(`/api/products/${q.id}/options`).send({...fields,parentOptionId:opt.id}).expect(400);
+  await request(app).patch(`/api/products/${p.id}`).send({category:'new',workflowIntent:'service_fee'}).expect(200);
+  const args={productId:p.id,form:{category:'final'}};
+  await expect(db.transaction(async tx=>{await registry.execute('products.patch',actor,args,tx);throw Error('rollback patch');})).rejects.toThrow('rollback patch');
+  expect((await db.select().from(products).where(eq(products.id,p.id)))[0]).toMatchObject({category:'new',measurementMode:'quantity_only'});
+  await (await dispatchNativeGoFixture(app,gateway,actor,'products.patch',args)).go().expect(200);
+  expect((await db.select().from(products).where(eq(products.id,p.id)))[0].category).toBe('final');
+  const [material]=await db.insert(materials).values({organizationId,name:'Native banner stock',sku:randomUUID(),type:'roll',costPerUnit:'4.50'}).returning();
+  const selection={productId:p.id,form:{primaryMaterialId:material.id,category:'paired'}};
+  const reviewed=await dispatchNativeGoFixture(app,gateway,actor,'products.patch',selection);
+  await db.update(materials).set({isActive:false}).where(eq(materials.id,material.id));
+  expect((await reviewed.go()).status).not.toBe(200);
+  expect((await db.select().from(products).where(eq(products.id,p.id)))[0]).toMatchObject({category:'final',primaryMaterialId:null});
+  await db.update(materials).set({isActive:true}).where(eq(materials.id,material.id));
+  expect((await request(app).patch(`/api/products/${p.id}`).send(selection.form).expect(200)).body.primaryMaterialId).toBe(material.id);
+});
+
+test('large CSV stages complete independent groups and diagnostics dispatch has no provider or environment fields',async()=>{
+  const {app,actor,registry,organizationId,gateway}=await staffFixture();
+  const csvData=['Type,Product Name,Variant Name,Base Price Per Sqft',...Array.from({length:101},(_,i)=>`PRODUCT,Banner ${i},,`),'VARIANT,Banner 100,Gloss,2.50'].join('\n');
+  const {batches}= (await request(app).post('/api/products/import').send({csvData}).expect(200)).body;
+  expect(batches.map((b:any)=>b.counts.products)).toEqual([100,1]);
+  expect(await db.select().from(products).where(eq(products.organizationId,organizationId))).toHaveLength(0);
+  const other=await staffFixture();await expect(other.registry.preview('products.import_csv',other.actor,{sourceId:batches[1].sourceId})).rejects.toThrow();
+  await (await dispatchNativeGoFixture(app,gateway,actor,'products.import_csv',{sourceId:batches[1].sourceId})).go().expect(200);
+  const [p]=await db.select().from(products).where(eq(products.organizationId,organizationId));expect(p.name).toBe('Banner 100');
+  expect(await db.select().from(productVariants).where(eq(productVariants.productId,p.id))).toHaveLength(1);
+  const native=await request(app).get('/api/admin/product-intake-wizard/ai-readiness').expect(200);
+  expect(native.body.data).toHaveProperty('managedEnv');
+  const dispatch=await registry.readWithReceipt('product_intake.readiness',actor,{});expect(dispatch.data).toEqual({enabled:native.body.data.enabled,featureReviewEnabled:native.body.data.featureReviewEnabled,canAttemptLiveAi:native.body.data.canAttemptLiveAi});
+});
+
+test('native auto-on-save and GO follow the same activation policy; overrides survive disabling and only native reads return the JSON',async()=>{
+  const {organizationId,app,actor,gateway,registry}=await staffFixture();
+  await db.update(organizations).set({pbv2ActivationMode:'auto_on_save'}).where(eq(organizations.id,organizationId));
+  const [p]=await db.insert(products).values({organizationId,name:'Auto',description:''}).returning();
+  const treeJson={schemaVersion:2,status:'DRAFT',nodes:{},edges:[],rootNodeIds:[],meta:{pricingV2:{base:{perPieceCents:250}}}};
+  const base=`/api/products/${p.id}/pbv2`;const saved=await request(app).put(`${base}/draft`).send({treeJson}).expect(200);
+  expect(saved.body.activationResult).toMatchObject({activated:true});
+  const reviewed=await dispatchNativeGoFixture(app,gateway,actor,'products.edit_draft_configuration',{productId:p.id,treeJson});await reviewed.go().expect(200);
+  expect((await db.select().from(products).where(eq(products.id,p.id)))[0].pbv2ActiveTreeVersionId).not.toBe(saved.body.data.id);
+  const v=await request(app).post(`${base}/override/save`).send({treeJsonText:JSON.stringify(treeJson),enable:true}).expect(200);
+  expect(v.body.data.enabled).toBe(true);
+  await (await dispatchNativeGoFixture(app,gateway,actor,'products.edit_override',{productId:p.id,change:{kind:'disable'}})).go().expect(200);
+  expect((await request(app).get(`${base}/override`).expect(200)).body.data).toMatchObject({enabled:false,treeVersionId:v.body.data.treeVersionId});
+  expect(JSON.stringify(await registry.readWithReceipt('products.override',actor,{productId:p.id}))).not.toContain('perPieceCents');
 });
 
 test('wizard platform access uses current database flags even for a known operation and stale HTTP identity',async()=>{
