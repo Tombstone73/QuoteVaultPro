@@ -1,6 +1,8 @@
 import type { Express } from "express";
 import { getRequestOrganizationId } from "../tenantContext";
 import type { DailyProductionReportView } from "@shared/dailyProductionReport";
+import { staffActorFromRequest, staffOperationsFor } from '../operations';
+import { productionReport, productionPdf, dailyView } from '../services/reportOperations';
 
 type DailyProductionPdfDependencies = {
   getReport: (organizationId: string) => Promise<any>;
@@ -48,7 +50,7 @@ export function createDailyProductionPdfHandler(
 }
 
 function pdfViewIsValid(value: unknown): value is DailyProductionReportView {
-  return value === "overview" || value === "roll" || value === "flatbed" || value === "fulfillment";
+  return dailyView.safeParse(value).success;
 }
 
 export function registerDailyProductionReportRoutes(
@@ -56,18 +58,13 @@ export function registerDailyProductionReportRoutes(
   middleware: { isAuthenticated: any; tenantContext: any },
 ): void {
   const { isAuthenticated, tenantContext } = middleware;
+  const operations = staffOperationsFor(app);
+  operations.register(productionReport);
+  operations.register(productionPdf);
 
   app.get("/api/reports/daily-production", isAuthenticated, tenantContext, async (req: any, res) => {
     try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) {
-        return res.status(500).json({ success: false, error: "Missing organization context" });
-      }
-
-      // Keep data-layer dependencies out of the global server bootstrap graph. A report
-      // error is isolated to this read-only endpoint and cannot prevent login/API startup.
-      const { getDailyProductionReport } = await import("../services/dailyProductionReport");
-      return res.json({ success: true, data: await getDailyProductionReport(organizationId) });
+      return res.json({ success: true, data: await operations.read(productionReport.id, staffActorFromRequest(req), {}) });
     } catch (error) {
       console.error("[DailyProductionReport] Failed to build report:", error);
       return res.status(500).json({ success: false, error: "Failed to build the Daily Production List" });
@@ -76,5 +73,12 @@ export function registerDailyProductionReportRoutes(
 
   // Keep report/PDF dependencies behind this authenticated request boundary so a
   // report-generation error can never affect application startup or login.
-  app.get("/api/reports/daily-production/pdf", isAuthenticated, tenantContext, createDailyProductionPdfHandler());
+  const renderPdf = createDailyProductionPdfHandler();
+  app.get("/api/reports/daily-production/pdf", isAuthenticated, tenantContext, async (req, res, next) => {
+    if (!pdfViewIsValid(req.query.view)) return res.status(400).json({ success: false, error: 'Invalid Daily Production report view' });
+    try {
+      await operations.read(productionPdf.id, staffActorFromRequest(req), { view: req.query.view });
+      return await renderPdf(req, res);
+    } catch (error) { next(error); }
+  });
 }

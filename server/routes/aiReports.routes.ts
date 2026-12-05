@@ -3,7 +3,10 @@ import rateLimit from "express-rate-limit";
 import { z } from "zod";
 import { reportDefinitionSchema } from "@shared/aiReportingContracts";
 import { getRequestOrganizationId } from "../tenantContext";
-import { AssistantReportsRepository, type AssistantReportRecord } from "../storage/assistantReports.repo";
+import { AssistantReportsRepository } from "../storage/assistantReports.repo";
+import { db } from '../db';
+import { staffActorFromRequest, staffOperationsFor, StaffOperationError } from '../operations';
+import { savedReportOperations, reportDto, ReportAccessError } from '../services/savedReportOperations';
 import { ReportSharingService } from "../services/assistant/reportSharingService";
 
 function userId(req: Request): string | null {
@@ -27,21 +30,6 @@ function publicHeaders(res: Response): void {
   });
 }
 
-function reportDto(report: AssistantReportRecord) {
-  return {
-    id: report.id,
-    title: report.title,
-    description: report.description,
-    status: report.status,
-    audience: report.audience,
-    definition: report.definition,
-    dataSnapshotAt: report.dataSnapshotAt.toISOString(),
-    createdAt: report.createdAt.toISOString(),
-    updatedAt: report.updatedAt.toISOString(),
-    archivedAt: report.archivedAt?.toISOString() ?? null,
-  };
-}
-
 const createReportSchema = z.object({
   title: z.string().trim().min(1).max(240),
   description: z.string().trim().max(2_000).optional(),
@@ -51,11 +39,6 @@ const createReportSchema = z.object({
   conversationId: z.string().trim().min(1).max(128).optional(),
   sourceTurnId: z.string().trim().min(1).max(128).optional(),
 }).strict();
-const updateMetadataSchema = z.object({
-  title: z.string().trim().min(1).max(240).optional(),
-  description: z.string().trim().max(2_000).nullable().optional(),
-  audience: z.enum(["private", "organization", "shared_link", "customer_safe"]).optional(),
-}).strict().refine((value) => Object.keys(value).length > 0, "At least one metadata field is required.");
 const versionSchema = z.object({
   definition: reportDefinitionSchema,
   dataSnapshot: z.record(z.unknown()).default({}),
@@ -76,6 +59,17 @@ export function registerAiReportsRoutes(
   const repository = dependencies.repository ?? new AssistantReportsRepository();
   const sharingService = dependencies.sharingService ?? new ReportSharingService({ repository });
   const internal = Router();
+  const operations = staffOperationsFor(app);
+  const saved = savedReportOperations(repository);
+  // Creation/versioning accept open-ended snapshots, not strict operation inputs.
+  // Keep their native contracts intact. Issuing a share also returns a one-time
+  // bearer secret; public resolution records a view. Neither is a pure read.
+  for (const op of [saved.list, saved.get, saved.update, saved.archive, saved.revoke]) operations.register(op);
+  const operationError = (error: unknown, res: Response, code: string, message: string) => {
+    if (error instanceof ReportAccessError) return res.status(error.status).json({ success: false, code: error.code, message: error.message });
+    if (error instanceof StaffOperationError) return res.status(error.status).json({ success: false, code: error.status === 400 ? 'REPORT_INVALID' : 'REPORT_ACCESS_DENIED', message: error.message });
+    console.error('[AiReports]', code, error); return res.status(500).json({ success: false, code, message });
+  };
   const guarded: RequestHandler[] = [middleware.isAuthenticated, middleware.tenantContext];
   const requireManager: RequestHandler = (req, res, next) => isOrganizationReportManager(req)
     ? next()
@@ -87,19 +81,14 @@ export function registerAiReportsRoutes(
   };
   const accessibleReport = async (req: Request, res: Response) => {
     const { organizationId, actorUserId } = scope(req);
-    const report = await repository.get(organizationId, req.params.reportId);
-    if (!report) { res.status(404).json({ success: false, code: "REPORT_NOT_FOUND", message: "Report not found." }); return null; }
-    if (report.ownerUserId !== actorUserId && !isOrganizationReportManager(req)) {
-      res.status(403).json({ success: false, code: "REPORT_ACCESS_DENIED", message: "You do not have access to this report." }); return null;
-    }
-    return { report, organizationId, actorUserId };
+    try { const report = await saved.access(staffActorFromRequest(req), { reportId: req.params.reportId }); return { report, organizationId, actorUserId }; }
+    catch (error) { if (!(error instanceof ReportAccessError)) throw error; operationError(error, res, error.code, error.message); return null; }
   };
 
   internal.get("/ai-reports", ...guarded, requireManager, async (req, res) => {
     try {
-      const { organizationId, actorUserId } = scope(req);
-      const rows = await repository.listForOwner(organizationId, actorUserId, req.query.archived === "true");
-      return res.json({ success: true, data: rows.map(reportDto) });
+      const data = await operations.read(saved.list.id, staffActorFromRequest(req), { archived: req.query.archived === 'true' });
+      return res.json({ success: true, data });
     } catch (error) { console.error("[AiReports] list failed", error); return res.status(500).json({ success: false, code: "REPORT_LIST_FAILED", message: "Unable to list reports." }); }
   });
 
@@ -122,17 +111,16 @@ export function registerAiReportsRoutes(
   });
 
   internal.get("/ai-reports/:reportId", ...guarded, async (req, res) => {
-    try { const access = await accessibleReport(req, res); return access ? res.json({ success: true, data: reportDto(access.report) }) : undefined; }
-    catch { return res.status(401).json({ success: false, code: "REPORT_AUTH_REQUIRED", message: "Authentication is required." }); }
+    try { const data = await operations.read(saved.get.id, staffActorFromRequest(req), { reportId: req.params.reportId }); return res.json({ success: true, data }); }
+    catch (error) { return operationError(error, res, 'REPORT_GET_FAILED', 'Unable to load report.'); }
   });
 
   internal.patch("/ai-reports/:reportId", ...guarded, async (req, res) => {
     try {
-      const access = await accessibleReport(req, res); if (!access) return;
-      const body = updateMetadataSchema.parse(req.body ?? {});
-      const report = await repository.updateMetadata({ organizationId: access.organizationId, reportId: access.report.id, ...body });
-      return report ? res.json({ success: true, data: reportDto(report) }) : res.status(404).json({ success: false, code: "REPORT_NOT_FOUND", message: "Report not found." });
-    } catch (error) { return error instanceof z.ZodError ? res.status(400).json({ success: false, code: "REPORT_INVALID", message: error.errors.map((issue) => issue.message).join("; ") }) : res.status(500).json({ success: false, code: "REPORT_UPDATE_FAILED", message: "Unable to update report." }); }
+      if (Object.hasOwn(req.body ?? {}, 'reportId')) throw new StaffOperationError(400, 'Unexpected reportId in body');
+      const data = await db.transaction(tx => operations.execute(saved.update.id, staffActorFromRequest(req), { ...req.body, reportId: req.params.reportId }, tx));
+      return res.json({ success: true, data });
+    } catch (error) { return operationError(error, res, 'REPORT_UPDATE_FAILED', 'Unable to update report.'); }
   });
 
   internal.post("/ai-reports/:reportId/versions", ...guarded, async (req, res) => {
@@ -145,8 +133,8 @@ export function registerAiReportsRoutes(
   });
 
   internal.post("/ai-reports/:reportId/archive", ...guarded, async (req, res) => {
-    try { const access = await accessibleReport(req, res); if (!access) return; const report = await repository.archive(access.organizationId, access.report.id); return report ? res.json({ success: true, data: reportDto(report) }) : res.status(404).json({ success: false, code: "REPORT_NOT_FOUND", message: "Report not found." }); }
-    catch { return res.status(500).json({ success: false, code: "REPORT_ARCHIVE_FAILED", message: "Unable to archive report." }); }
+    try { const data = await db.transaction(tx => operations.execute(saved.archive.id, staffActorFromRequest(req), { reportId: req.params.reportId }, tx)); return res.json({ success: true, data }); }
+    catch (error) { return operationError(error, res, 'REPORT_ARCHIVE_FAILED', 'Unable to archive report.'); }
   });
 
   internal.post("/ai-reports/:reportId/shares", ...guarded, async (req, res) => {
@@ -160,8 +148,8 @@ export function registerAiReportsRoutes(
   });
 
   internal.delete("/ai-reports/:reportId/shares/:shareId", ...guarded, async (req, res) => {
-    try { const access = await accessibleReport(req, res); if (!access) return; const result = await sharingService.revoke({ organizationId: access.organizationId, reportId: access.report.id, shareId: req.params.shareId, actorUserId: access.actorUserId, canManageOrganizationReports: isOrganizationReportManager(req) }); return result === "revoked" ? res.status(204).end() : res.status(result === "forbidden" ? 403 : 404).json({ success: false, code: "REPORT_SHARE_NOT_FOUND", message: "Report share link not found." }); }
-    catch { return res.status(500).json({ success: false, code: "REPORT_SHARE_REVOKE_FAILED", message: "Unable to revoke report share link." }); }
+    try { await db.transaction(tx => operations.execute(saved.revoke.id, staffActorFromRequest(req), { reportId: req.params.reportId, shareId: req.params.shareId }, tx)); return res.status(204).end(); }
+    catch (error) { return operationError(error, res, 'REPORT_SHARE_REVOKE_FAILED', 'Unable to revoke report share link.'); }
   });
 
   const publicLimiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 60, standardHeaders: true, legacyHeaders: false, message: { success: false, code: "REPORT_UNAVAILABLE", message: "This report is unavailable." } });
