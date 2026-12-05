@@ -8,7 +8,7 @@ import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
 
 const folder = 'server/db/migrations_v2';
 const fixture = process.argv[2] ?? 'inbound-pg-validation';
-if (!['inbound-pg-validation', 'order-pg-validation'].includes(fixture)) throw new Error('Invalid fixture directory');
+if (!['inbound-pg-validation', 'order-pg-validation', 'support-pg-validation', 'ink-pg-validation', 'material-pg-validation'].includes(fixture)) throw new Error('Invalid fixture directory');
 const sql = readdirSync(folder).filter(file => file.endsWith('.sql'))
   .map(file => readFileSync(`${folder}/${file}`, 'utf8')).join('\n');
 const snapshot = generateDrizzleJson(schema);

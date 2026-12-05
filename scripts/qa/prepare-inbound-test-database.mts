@@ -5,7 +5,7 @@ import path from 'node:path';
 const port = Number(process.argv[2]);
 if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('Invalid isolated PostgreSQL port');
 const fixture=process.argv[3]??'inbound-pg-validation';
-if(!['inbound-pg-validation','order-pg-validation'].includes(fixture)) throw new Error('Invalid fixture directory');
+if(!['inbound-pg-validation','order-pg-validation','support-pg-validation','ink-pg-validation','material-pg-validation'].includes(fixture)) throw new Error('Invalid fixture directory');
 const directory = realpathSync(`node_modules/.cache/${fixture}/data`).replaceAll('\\', '/');
 const marker = JSON.parse(readFileSync(`node_modules/.cache/${fixture}/owner.json`, 'utf8'));
 if (marker.port !== port || marker.directory !== directory || marker.database !== 'printershero_inbound_test') throw new Error('Cluster ownership marker mismatch');

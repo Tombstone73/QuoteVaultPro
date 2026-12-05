@@ -2,7 +2,7 @@ param(
   [ValidateSet('Run', 'Cleanup')][string]$Action = 'Run',
   [string]$PgBin,
   [ValidateRange(1024, 65535)][int]$Port = 55481,
-  [ValidateSet('inbound-pg-validation','order-pg-validation')][string]$FixtureDirectory = 'inbound-pg-validation',
+  [ValidateSet('inbound-pg-validation','order-pg-validation','support-pg-validation','ink-pg-validation','material-pg-validation')][string]$FixtureDirectory = 'inbound-pg-validation',
   [switch]$DownloadRuntime,
   [string[]]$TestPaths = @('server/tests/quoteRoutingAndConversion.contract.test.ts', 'server/tests/inboundEmail.postgres.integration.ts', 'server/tests/inboundEmailImport.postgres.integration.ts', 'server/tests/inboundGmailAcknowledgement.postgres.integration.ts'),
   [string]$TestNamePattern
