@@ -184,9 +184,9 @@ describe("AssistantPlanCard", () => {
     const context = buildSafeAssistantContext('/assistant', 'Assistant'), onConfirm = jest.fn(() => undefined);
     const card = {kind: 'action_plan', plan: {id: 'saved', action: 'native.reviewed_operation', status: 'awaiting_confirmation', planVersion: 2,
       confirmationAvailable: true, confirmationToken: 'opaque-token', preview: {summary: 'Adjust draft', sideEffects: [{description: 'Change draft quantity'}],
-        nativeReview: {operation: 'future.change', input: {quantity: 11}, details: {before: 'previous value'}}}}};
+        nativeReview: {operation: 'future.change', input: {quantity: 11}, details: {before: 'previous value'}, revision: 'reviewed-v4'}}}};
     act(() => root.render(<AssistantPlanCard card={card} context={context} allowGenericConfirmation onConfirm={onConfirm}/>));
-    for (const text of ['future.change', '11', 'previous value', 'Change draft quantity']) expect(container.textContent).toContain(text);
+    for (const text of ['future.change', '11', 'previous value', 'Change draft quantity', 'Reviewed revision: reviewed-v4']) expect(container.textContent).toContain(text);
     const go = () => Array.from(container.querySelectorAll('button')).find(b => b.textContent?.includes('GO'));
     act(() => go()!.click());
     expect(onConfirm).toHaveBeenCalledWith({planId: 'saved', expectedPlanVersion: 2, confirmationToken: 'opaque-token', context});

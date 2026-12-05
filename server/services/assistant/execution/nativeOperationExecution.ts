@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { isStaffLinkDelivery } from '../../../operations/staffLinkDelivery';
 import { isDeepStrictEqual } from 'node:util';
 import { and, eq } from 'drizzle-orm';
-import { aiConfirmations, aiMessages, organizationAiSettings, organizations, userOrganizations } from '@shared/schema';
+import { aiConfirmations, aiMessages, aiMessageAttachments, organizationAiSettings, organizations, userOrganizations } from '@shared/schema';
 import type { AssistantContextEnvelope } from '@shared/assistantContracts';
 import { db } from '../../../db';
 import type { StaffOperationActor, StaffOperationRegistry } from '../../../operations';
@@ -28,19 +28,21 @@ export async function runNativeReview(registry: StaffOperationRegistry, actor: S
     const [enabled] = await tx.select({master: organizationAiSettings.isEnabled, assistant: organizationAiSettings.assistantEnabled}).from(organizationAiSettings)
       .where(eq(organizationAiSettings.orgId, actor.organizationId)).for('share');
     if (!enabled?.master || !enabled.assistant) throw new ExecutionPlanError('ASSISTANT_DISABLED', 'The assistant is disabled.');
-    const messages = await tx.select({role: aiMessages.role, cards: aiMessages.structuredCards}).from(aiMessages).where(and(
+    const messages = await tx.select({id:aiMessages.id, evidence:aiMessages.operatorEvidence, role: aiMessages.role, cards: aiMessages.structuredCards}).from(aiMessages).where(and(
       eq(aiMessages.orgId, actor.organizationId), eq(aiMessages.actorUserId, actor.userId), eq(aiMessages.conversationId, conversationId), eq(aiMessages.turnId, turnId))).for('share');
     const replies = messages.filter(m => m.role === 'assistant');
     const cards = replies.flatMap(m => m.cards.filter(c => c.kind === 'action_proposal' || c.kind === 'action_plan'));
     if (replies.length !== 1 || messages.filter(m => m.role === 'user').length !== 1 || cards.length !== 1 || cards[0].kind !== 'action_proposal' ||
       !isDeepStrictEqual(readNativeReview(cards[0].plan, owner), review)) throw stale();
 
+    const bound = await tx.select({id:aiMessageAttachments.id}).from(aiMessageAttachments).where(and(eq(aiMessageAttachments.orgId,actor.organizationId),eq(aiMessageAttachments.uploadedByUserId,actor.userId),eq(aiMessageAttachments.conversationId,conversationId),eq(aiMessageAttachments.messageId,messages.find(m=>m.role==='user')!.id)));
+    const sourceActor={...actor,sourceContext:{conversationId,activeAttachmentIds:bound.length?bound.map(r=>r.id):replies[0].evidence?.attachmentIds??[]}};
     const current = async () => {
-      const actual = await registry.preview(review.operation, actor, review.snapshot.input, tx);
+      const actual = await registry.preview(review.operation, sourceActor, review.snapshot.input, tx);
       if (!isDeepStrictEqual(normalizeNativeSnapshot(actual), review.snapshot)) throw stale();
     };
     const presentation = {title: review.operation, summary: review.snapshot.preview.summary,
-      nativeReview: {operation: review.operation, input: review.snapshot.input, details: review.snapshot.preview.details}, sideEffects: review.snapshot.effects, affectedRecords: []};
+      nativeReview: {operation: review.operation, input: review.snapshot.input, details: review.snapshot.preview.details, revision: review.snapshot.preview.revision}, sideEffects: review.snapshot.effects, affectedRecords: []};
     // Never include a writer response in a plan, execution result, or audit.
     // Only the fresh invocation can hand a private delivery handle to HTTP.
     let deliveryHandle: unknown;
@@ -50,7 +52,7 @@ export async function runNativeReview(registry: StaffOperationRegistry, actor: S
       buildPreview: async () => ({arguments: review, preview: presentation}),
       revalidate: async () => { await current(); return {valid: true}; },
       execute: async () => {
-        const writerResult = await registry.execute(review.operation, actor, review.snapshot.input, tx);
+        const writerResult = await registry.execute(review.operation, sourceActor, review.snapshot.input, tx);
         if (isStaffLinkDelivery(writerResult)) deliveryHandle = writerResult;
         const summary = `Completed ${review.operation}.`;
         return {status: 'succeeded', summary, steps: [{commandName: review.operation, commandVersion: review.snapshot.version, status: 'succeeded', summary}]};

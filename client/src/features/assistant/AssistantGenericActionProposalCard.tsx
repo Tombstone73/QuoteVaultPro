@@ -61,6 +61,7 @@ export function toGenericActionProposal(card: unknown, supportingCards: unknown[
     const operation = text(proposal.operation); const snapshot = record(proposal.snapshot);
     if (!operation || !snapshot || !record(snapshot.input) || !record(record(snapshot.preview)?.details)) return null;
     const parameters = [{label: 'Input', value: JSON.stringify(snapshot.input)}, {label: 'Reviewed details', value: JSON.stringify(record(snapshot.preview)?.details)},
+      {label: 'Reviewed revision', value: String(record(snapshot.preview)?.revision ?? '')},
       ...(Array.isArray(snapshot.effects) ? snapshot.effects.filter((value): value is string => typeof value === 'string').map(value => ({label: 'Expected effect', value})) : [])];
     return {turnId, command, humanAction: operation, title: operation, summary: text(record(snapshot.preview)?.summary), sourceLinks: [], affectedEntities: [], parameters, riskLevel: null, warnings: []};
   }

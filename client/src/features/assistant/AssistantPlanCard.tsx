@@ -77,7 +77,7 @@ export type AssistantPlanCardModel = {
   } | null;
   affectedEntities: Array<{ id: string; type: string; label: string; href: string | null }>;
   sideEffects: string[];
-  nativeReview?: {operation: string; input: Record<string, unknown>; details: Record<string, unknown>};
+  nativeReview?: {operation: string; input: Record<string, unknown>; details: Record<string, unknown>; revision: string | null};
   purchasingReview?: Array<{label:string; value:string}>;
   missingInformation: string[];
   undo: { available: boolean; label: string | null; expiresAt: string | null } | null;
@@ -517,7 +517,7 @@ export function toAssistantPlanCardModel(card: unknown): AssistantPlanCardModel 
   const operation = asText(native?.operation), input = asRecord(native?.input), details = asRecord(native?.details);
   return {
     id,
-    nativeReview: action === 'native.reviewed_operation' && operation && input && details ? {operation, input, details} : undefined,
+    nativeReview: action === 'native.reviewed_operation' && operation && input && details ? {operation, input, details, revision: asText(native?.revision)} : undefined,
     title: asText(cardRecord.title) ?? asText(plan.title) ?? "Proposed action",
     action,
     status: asText(plan.status) ?? asText(cardRecord.status) ?? "preview_ready",
@@ -848,7 +848,7 @@ export function AssistantPlanCard({
     {plan.missingInformation.length ? <div className="mt-2"><p className="font-medium">Information still needed</p><ul className="mt-1 list-disc space-y-0.5 pl-4">{plan.missingInformation.map((item) => <li key={item}>{item}</li>)}</ul></div> : null}
     {plan.affectedEntities.length ? <div className="mt-2"><p className="font-medium">Affected records</p><ul className="mt-1 space-y-1">{plan.affectedEntities.map((entity) => <li key={`${entity.type}-${entity.id}`}>{entity.href ? <a className="text-primary underline-offset-2 hover:underline" href={entity.href}>{entity.label}</a> : entity.label} <span className="text-muted-foreground">({entity.type})</span></li>)}</ul></div> : null}
     {plan.purchasingReview?.length ? <dl className="mt-2 space-y-1">{plan.purchasingReview.map((row,i) => <div key={i}><dt className="inline font-medium">{row.label}: </dt><dd className="inline">{row.value}</dd></div>)}</dl> : isPurchasingCommand(plan.action) && plan.status === "awaiting_confirmation" ? <p role="alert">The complete purchasing review is unavailable. Prepare a fresh review before GO.</p> : null}
-    {plan.nativeReview && <div className="mt-2"><p className="font-medium">{plan.nativeReview.operation}</p>{Object.entries({Input: plan.nativeReview.input, 'Reviewed details': plan.nativeReview.details}).map(([label, value]) => <div key={label}><p>{label}</p><pre className="whitespace-pre-wrap break-all">{JSON.stringify(value, null, 2)}</pre></div>)}</div>}
+    {plan.nativeReview && <div className="mt-2"><p className="font-medium">{plan.nativeReview.operation}</p>{plan.nativeReview.revision && <p className="break-all">Reviewed revision: {plan.nativeReview.revision}</p>}{Object.entries({Input: plan.nativeReview.input, 'Reviewed details': plan.nativeReview.details}).map(([label, value]) => <div key={label}><p>{label}</p><pre className="whitespace-pre-wrap break-all">{JSON.stringify(value, null, 2)}</pre></div>)}</div>}
     {plan.sideEffects.length ? <div className="mt-2"><p className="font-medium">Expected effects</p><ul className="mt-1 list-disc space-y-0.5 pl-4">{plan.sideEffects.map((item) => <li key={item}>{item}</li>)}</ul></div> : null}
     {plan.undo ? <p className="mt-2 text-muted-foreground">Undo: {plan.undo.available ? (plan.undo.label || "May be available after execution") : "Not available for this plan"}{plan.undo.expiresAt ? ` (until ${new Date(plan.undo.expiresAt).toLocaleString()})` : ""}</p> : null}
     {plan.steps.length ? <div className="mt-2"><p className="flex items-center gap-1 font-medium"><ListChecks className="h-3.5 w-3.5" aria-hidden="true" />Execution status</p><ul className="mt-1 space-y-1">{plan.steps.map((step) => <li key={step.id}><span className="font-medium">{step.label}</span>: {step.status}{step.detail ? ` — ${step.detail}` : ""}</li>)}</ul></div> : null}
