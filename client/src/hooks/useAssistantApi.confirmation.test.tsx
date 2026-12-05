@@ -10,6 +10,22 @@ jest.mock("@/lib/queryClient", () => ({ apiRequest: jest.fn() }));
 jest.mock("@/lib/apiConfig", () => ({ getApiUrl: jest.fn() }));
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
+it('delivers a report link to the active UI only, outside return data and mutation cache', async () => {
+  const queries = new QueryClient(), deliver = jest.fn();
+  const root = createRoot(document.createElement('div'));
+  const url = `/shared/reports/${'x'.repeat(43)}`;
+  let confirm!: ReturnType<typeof useConfirmAssistantQuoteInternalNote>['mutateAsync'];
+  function Probe() { confirm = useConfirmAssistantQuoteInternalNote(deliver).mutateAsync; return null; }
+  const receipt = {plan: { id: 'plan-1' }, result: { status: 'succeeded' }};
+  jest.mocked(apiRequest).mockResolvedValueOnce({json: async () => ({data: {...receipt, staffDelivery: {url}}})} as Response);
+  try {
+    act(() => root.render(<QueryClientProvider client={queries}><Probe /></QueryClientProvider>));
+    await act(async () => { expect(await confirm({ planId: 'plan-1', expectedPlanVersion: 2, confirmationToken: 'test', context: buildSafeAssistantContext('/', 'Reports') })).toEqual(receipt); });
+    expect(deliver).toHaveBeenCalledWith(url);
+    expect(queries.getMutationCache().getAll().map(m => JSON.stringify(m.state)).join('')).not.toContain(url);
+  } finally { act(() => root.unmount()); queries.clear(); }
+});
+
 it.each([
   ["fulfillment.adjust_physical_readiness", "succeeded", true],
   ["fulfillment.adjust_physical_readiness", "failed", true],

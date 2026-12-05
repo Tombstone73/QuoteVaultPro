@@ -8,11 +8,13 @@ import { resolveOrganizationRoleAuthority } from '@shared/organizationRoleAuthor
 import { eq } from 'drizzle-orm';
 import { registerAccountsReceivableReportRoutes } from '../routes/accountsReceivableReport.routes';
 import { registerAiReportsRoutes } from '../routes/aiReports.routes';
-import { staffOperationsFor } from '../operations';
+import { defineStaffProtected, staffOperationsFor, StaffOperationError } from '../operations';
+import { recordOperationalDependency, subscribeToOperationalEvents } from '../services/operationalDependencyEvents';
+import { z } from 'zod';
 import { tenantContext } from '../tenantContext';
 import { registerAssistantExecutionRoutes } from '../routes/assistantExecution.routes';
 import { createCleanCapabilityGateway } from '../services/assistant/cleanCapabilityGateway';
-import { dispatchNativeGoFixture } from './helpers/nativeGoFixture';
+import { dispatchNativeGoFixture, saveNativeGoFixture } from './helpers/nativeGoFixture';
 import { assistantContextEnvelopeSchema } from '@shared/assistantContracts';
 
 const org = randomUUID(), actorId = randomUUID(), peerId = randomUUID(), customer = randomUUID(), omitted = randomUUID();
@@ -95,4 +97,58 @@ test('saved-report owner can prepare a metadata edit without writing, then commi
   expect((await operations.preview('reports.saved_update', actor, input)).revision).not.toBe(preview.revision);
   await request(app).patch(`/api/ai-reports/${reportId}`).send({ title: 'Native' }).expect(200);
   expect(await persisted()).toBe('Native');
+});
+
+test('competing preparation uses one saved plan and returns only a winner or retryable conflict', async () => {
+  const {prepare} = await saveNativeGoFixture(app, gateway, actor, 'reports.saved_update', {reportId, title: 'Race'});
+  const results = await Promise.all(Array.from({length: 4}, () => prepare()));
+  const ids = new Set(results.filter(r => r.status === 201).map(r => r.body.data.plan.id));
+  expect(ids.size).toBe(1);
+  for (const r of results.filter(r => r.status !== 201)) {
+    expect(r.status).toBe(409); expect(r.body.error).toMatchObject({retryable: true, code: 'plan_conflict'});
+  }
+  expect(ids.has((await prepare().expect(201)).body.data.plan.id)).toBe(true);
+});
+
+test('both receipt history and replay enforce current row authority, independently of mutation state', async () => {
+  const membership = eq(userOrganizations.userId, actorId), id = randomUUID();
+  await db.insert(aiReports).values({id, organizationId: org, ownerUserId: peerId, title: 'Private', definitionJson: definition, dataSnapshotAt: new Date()});
+  await db.update(userOrganizations).set({role: 'admin'}).where(membership);
+  try {
+    const manager = {...actor, organizationRole: 'admin', permissions: [...resolveOrganizationRoleAuthority('admin').grants]};
+    const f = await dispatchNativeGoFixture(app, gateway, manager, 'reports.saved_archive', {reportId: id});
+    await f.go().expect(200);
+    const status = () => request(app).get(`/api/assistant/plans/${f.plan.id}/status`);
+    const history = () => request(app).get(`/api/assistant/conversations/${f.plan.conversationId}/plans`);
+    await db.update(userOrganizations).set({role: 'member'}).where(membership);
+    await status().expect(404); expect((await history().expect(200)).body.data).toEqual([]); await f.go().expect(404);
+    await db.update(userOrganizations).set({role: 'admin'}).where(membership);
+    await db.delete(aiReports).where(eq(aiReports.id, id));
+    expect((await status().expect(200)).body.data.status).toBe('succeeded');
+    expect((await history().expect(200)).body.data).toHaveLength(1); await f.go().expect(200);
+  } finally { await db.update(userOrganizations).set({role: 'member'}).where(membership); }
+});
+
+test('confirmed operational events publish after commit, never on rollback or receipt replay', async () => {
+  const id = randomUUID(), operation = 'test.receipt_event';
+  await db.insert(aiReports).values({id, organizationId: org, ownerUserId: actorId, title: 'Pending', definitionJson: definition, dataSnapshotAt: new Date()});
+  operations.register(defineStaffProtected({id: operation, description: 'Exercise reviewed event publication.', transports: [{method: 'POST', path: '/api/test/receipt-event'}],
+    input: z.object({fail: z.boolean()}).strict(), available: a => a.organizationId === org, authorize: () => {}, version: '1', effects: ['Update fixture row and publish dependency'],
+    preview: () => ({summary: 'Publish fixture change', details: {}, revision: '1'}), execute: async (a, i, tx) => {
+      await tx.update(aiReports).set({title: 'Committed'}).where(eq(aiReports.id, id));
+      recordOperationalDependency({organizationId: a.organizationId, entityId: id, origin: 'system', dependencies: ['orders.open']});
+      if (i.fail) throw new StaffOperationError(409, 'Fixture rollback');
+    }}));
+  const observations: Promise<string>[] = [];
+  const stop = subscribeToOperationalEvents(event => {
+    if (event.entityIds.includes(id)) observations.push(db.select({title: aiReports.title}).from(aiReports).where(eq(aiReports.id, id)).then(([r]) => `${event.origin}:${r.title}`));
+  });
+  try {
+    const rejected = await dispatchNativeGoFixture(app, gateway, actor, operation, {fail: true});
+    await rejected.go().expect(409); expect(observations).toHaveLength(0);
+    expect((await db.select({title: aiReports.title}).from(aiReports).where(eq(aiReports.id, id)))[0].title).toBe('Pending');
+    const success = await dispatchNativeGoFixture(app, gateway, actor, operation, {fail: false});
+    await success.go().expect(200); await success.go().expect(200);
+    expect(await Promise.all(observations)).toEqual(['staff:Committed']);
+  } finally { stop(); }
 });

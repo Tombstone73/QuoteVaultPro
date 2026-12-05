@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { isStaffLinkDelivery } from '../../../operations/staffLinkDelivery';
 import { isDeepStrictEqual } from 'node:util';
 import { and, eq } from 'drizzle-orm';
 import { aiConfirmations, aiMessages, organizationAiSettings, organizations, userOrganizations } from '@shared/schema';
@@ -9,11 +10,12 @@ import { DrizzleAssistantExecutionRepository } from '../../../storage/assistantE
 import { ExecutionPlanningService } from './executionPlanningService';
 import { nativeReviewAction, normalizeNativeSnapshot, readNativeReview, type NativeReview } from './nativeOperationReview';
 import { ExecutionPlanError, type ExecutionCommandDefinition } from './types';
+import { withOperationalEventScope } from '../../operationalDependencyEvents';
 
 export async function runNativeReview(registry: StaffOperationRegistry, actor: StaffOperationActor, conversationId: string, turnId: string,
   review: NativeReview, context: AssistantContextEnvelope, confirmation?: {planId: string; token: string; expectedVersion: number}) {
   const stale = () => new ExecutionPlanError('PLAN_STALE', 'The operation or its reviewed state changed. Request a fresh proposal.');
-  return db.transaction(async tx => {
+  const transaction = () => db.transaction(async tx => {
     const owner = {...actor, conversationId, turnId};
     const scope = {...actor, environment: process.env.NODE_ENV ?? 'development'};
     const [membership] = await tx.select({role: userOrganizations.role}).from(userOrganizations)
@@ -39,13 +41,17 @@ export async function runNativeReview(registry: StaffOperationRegistry, actor: S
     };
     const presentation = {title: review.operation, summary: review.snapshot.preview.summary,
       nativeReview: {operation: review.operation, input: review.snapshot.input, details: review.snapshot.preview.details}, sideEffects: review.snapshot.effects, affectedRecords: []};
+    // Never include a writer response in a plan, execution result, or audit.
+    // Only the fresh invocation can hand a private delivery handle to HTTP.
+    let deliveryHandle: unknown;
     const command: ExecutionCommandDefinition = {
       name: nativeReviewAction, version: review.snapshot.version, requiredPermissions: ['assistant.internal_staff'], riskLevel: 'high',
       testOnly: false, confirmationTtlMs: 10 * 60_000, maxAffectedRecords: 0,
       buildPreview: async () => ({arguments: review, preview: presentation}),
       revalidate: async () => { await current(); return {valid: true}; },
       execute: async () => {
-        await registry.execute(review.operation, actor, review.snapshot.input, tx);
+        const writerResult = await registry.execute(review.operation, actor, review.snapshot.input, tx);
+        if (isStaffLinkDelivery(writerResult)) deliveryHandle = writerResult;
         const summary = `Completed ${review.operation}.`;
         return {status: 'succeeded', summary, steps: [{commandName: review.operation, commandVersion: review.snapshot.version, status: 'succeeded', summary}]};
       },
@@ -61,17 +67,28 @@ export async function runNativeReview(registry: StaffOperationRegistry, actor: S
       if (confirmation.expectedVersion !== 2 || (plan.status !== 'succeeded' && confirmation.expectedVersion !== plan.version)) throw stale();
       if (plan.status === 'succeeded') {
         // A receipt may describe a row no longer present. Verify the consumed token, context, and current operation access before replay.
-        await registry.inspect(review.operation, actor);
+        await registry.authorizeReceipt(review.operation, actor, review.snapshot, tx);
         const [used] = await tx.select({id: aiConfirmations.id}).from(aiConfirmations).where(and(eq(aiConfirmations.planId, plan.id),
           eq(aiConfirmations.orgId, actor.organizationId), eq(aiConfirmations.userId, actor.userId), eq(aiConfirmations.status, 'used'),
           eq(aiConfirmations.tokenHash, createHash('sha256').update(confirmation.token).digest('hex'))));
         if (!used || plan.contextHash !== createHash('sha256').update(JSON.stringify(context)).digest('hex')) throw stale();
       }
-      return {kind: 'executed' as const, ...await service.confirmAndExecute(scope, {...confirmation, context})};
+      const executed = await service.confirmAndExecute(scope, {...confirmation, context});
+      return {kind: 'executed' as const, ...executed, deliveryHandle: executed.plan.status === 'succeeded' ? deliveryHandle : undefined};
     }
     await current();
     plan ??= await service.createPlan(scope, {conversationId, turnId, nativeReviewPlanId: review.proposalId, context, arguments: review, commandName: nativeReviewAction});
     if (!['preview_ready', 'awaiting_confirmation'].includes(plan.status) || plan.contextHash !== createHash('sha256').update(JSON.stringify(context)).digest('hex')) throw stale();
     return {kind: 'prepared' as const, ...await service.issueConfirmation(scope, plan.id, plan.version)};
   }, {isolationLevel: 'serializable'});
+  try {
+    return confirmation ? await withOperationalEventScope(transaction, {origin: 'staff'}) : await transaction();
+  } catch (error) {
+    // Drizzle wraps PG errors in cause. Never auto-retry a possibly committed writer.
+    const pg = (error as {cause?: {code?: string; constraint?: string}})?.cause ?? error as {code?: string; constraint?: string};
+    if (pg?.code === '40001' || pg?.code === '40P01' || (!confirmation && pg?.code === '23505' && pg.constraint === 'ai_execution_plans_pkey')) {
+      throw new ExecutionPlanError('NATIVE_REVIEW_CONFLICT', 'This review was updated concurrently. Retry using the same review.');
+    }
+    throw error;
+  }
 }

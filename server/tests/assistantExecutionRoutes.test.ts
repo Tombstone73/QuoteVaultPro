@@ -62,6 +62,13 @@ function app(executionService: any, options: { isEnabled?: (id: string) => Promi
 }
 
 describe("assistant execution-plan routes", () => {
+  test('terminal native receipts do not re-disclose historical row details', async () => {
+    const fake = service({cancelPlan: async () => ({...plan, commandName: 'native.reviewed_operation', normalizedAction: 'native.reviewed_operation', status: 'cancelled',
+      preview: {title: 'Old row', summary: 'Restricted value', sideEffects: ['Private effect'], nativeReview: {operation: 'future.update', input: {id: 'secret-id'}, details: {value: 'secret'}}, affectedRecords: []}})});
+    const response = await request(app(fake)).post('/api/assistant/plans/plan_1/cancel').send({expectedPlanVersion: 2}).expect(200);
+    expect(response.body.data.preview).toMatchObject({title: 'Native operation', summary: 'Reviewed operation: cancelled.', sideEffects: []});
+    expect(JSON.stringify(response.body)).not.toMatch(/Restricted value|Private effect|secret/);
+  });
   test("configuration outages fail closed before plan or confirmation processing", async () => {
     const fake = service();
     const instance = app(fake, { isEnabled: async () => { throw new Error("unavailable"); } });

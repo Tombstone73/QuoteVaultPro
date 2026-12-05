@@ -8,6 +8,7 @@ import { and, eq, inArray } from "drizzle-orm";
 import { aiIdempotencyRecords } from "@shared/schema";
 import { db } from "../db";
 import { staffOperationsFor, staffActorFromRequest, StaffOperationError } from '../operations';
+import { takeStaffLinkDelivery } from '../operations/staffLinkDelivery';
 import { nativeReviewAction, readNativeReview } from '../services/assistant/execution/nativeOperationReview';
 import { runNativeReview } from '../services/assistant/execution/nativeOperationExecution';
 import {
@@ -177,6 +178,7 @@ async function readReadinessResults(actor: ExecutionActorScope, planIds: string[
 function safeError(res: Response, error: unknown) {
   if (error instanceof StaffOperationError) return res.status(error.status).json({error: {code: 'native_operation_unavailable', message: 'The native operation is unavailable. Request a fresh review.', retryable: false}});
   if (error instanceof ExecutionPlanError) {
+    if (error.code === 'NATIVE_REVIEW_CONFLICT') return res.status(409).json({error: {code: 'plan_conflict', message: error.message, retryable: true}});
     if (error.code === "ASSISTANT_DISABLED") return res.status(503).json({ error: { code: "assistant_disabled", message: error.message, retryable: false } });
     const notFound = error.code === "PLAN_NOT_FOUND";
     const code = notFound ? "plan_not_found" : error.code === "PLAN_EXPIRED" ? "confirmation_expired"
@@ -399,7 +401,7 @@ export function registerAssistantExecutionRoutes(app: Express, middleware: { isA
     const actor = staffActorFromRequest(req);
     const review = readNativeReview(plan.sanitizedArguments, {...actor, conversationId: plan.conversationId, turnId: plan.turnId});
     if (!actor.permissions.includes('assistant.internal_staff')) throw freshProposal();
-    if (isNativeHistory(plan)) await native.inspect(review.operation, actor);
+    if (isNativeHistory(plan)) await native.authorizeReceipt(review.operation, actor, review.snapshot);
     else await native.preview(review.operation, actor, review.snapshot.input);
   }
   const isExecutingIntake = (plan: ExecutionPlanRecord) => plan.commandName === productionIntakeCommandName && plan.status === "executing";
@@ -482,7 +484,8 @@ export function registerAssistantExecutionRoutes(app: Express, middleware: { isA
          const result = await runNativeReview(native, staffActorFromRequest(req), plan.conversationId, plan.turnId, proposal.native, input.context,
            {planId: plan.id, expectedVersion: input.expectedPlanVersion, token: input.confirmationToken});
          if (result.kind !== 'executed') throw freshProposal();
-         return res.json({success: true, data: {plan: planDto(result.plan), result: result.result, accepted: true, executionStarted: Boolean(result.result)}});
+          const staffDelivery = takeStaffLinkDelivery(result.deliveryHandle);
+          return res.set('Cache-Control', 'private, no-store').json({success: true, data: {plan: planDto(result.plan), result: result.result, accepted: true, executionStarted: Boolean(result.result), ...(staffDelivery && { staffDelivery })}});
        }
       const result = await service.confirmAndExecute(actor, { planId: req.params.planId, expectedVersion: input.expectedPlanVersion, token: input.confirmationToken, context: input.context });
       return res.json({ success: true, data: { plan: planDto(result.plan, Boolean(result.result)), result: result.result ?? null, accepted: true, executionStarted: Boolean(result.result) } });

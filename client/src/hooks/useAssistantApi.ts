@@ -250,7 +250,7 @@ export function useCreateAssistantExecutionPlan() {
  * The only production confirmation UI path. It posts an opaque, server-issued
  * token to the plan-bound confirmation endpoint; chat text is never involved.
  */
-export function useConfirmAssistantQuoteInternalNote() {
+export function useConfirmAssistantQuoteInternalNote(onPrivateLink?: (url: string) => void) {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: async ({
@@ -269,7 +269,11 @@ export function useConfirmAssistantQuoteInternalNote() {
         confirmationToken,
         context,
       });
-      return unwrap<{ plan?: unknown; result?: unknown }>(await response.json());
+      const data = unwrap<{ plan?: unknown; result?: unknown; staffDelivery?: { url?: unknown } }>(await response.json());
+      const url = data.staffDelivery?.url;
+      if (typeof url === 'string' && /^\/shared\/reports\/[A-Za-z0-9_-]{43}$/.test(url)) onPrivateLink?.(url);
+      // Mutation cache and persisted workspace plan contain only the receipt.
+      return { plan: data.plan, result: data.result };
     },
     onSuccess: ({ plan, result }, { context }) => {
       if (result && plan && typeof plan === "object" && "action" in plan && isPurchasingCommand(plan.action)) {

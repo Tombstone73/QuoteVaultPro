@@ -824,7 +824,11 @@ function ConversationContent() {
   const detail = useAssistantConversation(activeConversationId, enabled);
   const persistedPlans = useAssistantConversationPlans(activeConversationId, enabled);
   const cancelPlan = useCancelAssistantPlan();
-  const confirmPlan = useConfirmAssistantQuoteInternalNote();
+  const [privateLink, setPrivateLink] = React.useState<{ conversationId: string; url: string } | null>(null);
+  React.useEffect(() => { setPrivateLink(null); }, [activeConversationId, enabled]);
+  const confirmPlan = useConfirmAssistantQuoteInternalNote(url => {
+    if (activeConversationId) setPrivateLink({ conversationId: activeConversationId, url });
+  });
   const createExecutionPlan = useCreateAssistantExecutionPlan();
   const restoredExecutionPlans = React.useMemo(() => {
     const restored: typeof executionPlans = {};
@@ -947,6 +951,11 @@ function ConversationContent() {
         </div>
       */}
       <section className="flex min-h-0 min-w-0 flex-1 flex-col overflow-clip">
+        {privateLink && privateLink.conversationId === activeConversationId && <aside aria-label="Private report link" className="border-b bg-card px-3 py-2 text-sm">
+          <label>Public report link (shown once)<input readOnly className="mt-1 block w-full rounded border p-1" value={new URL(privateLink.url, window.location.origin).href} onFocus={event => event.currentTarget.select()} /></label>
+          <p>Anyone with this link can open the report until it expires or is revoked. It is not saved in this chat.</p>
+          <Button type="button" variant="outline" size="sm" onClick={() => setPrivateLink(null)}>Dismiss link</Button>
+        </aside>}
         {createError ? <p role="alert" className="px-3 py-1 text-sm text-destructive">{createError}</p> : null}
         <div className="flex shrink-0 items-center justify-between border-b px-3 py-2 text-xs text-muted-foreground">
           <Button type="button" variant="outline" size="sm" className="h-7 shrink-0" disabled={Boolean(activeTurn) || createConversation.isPending} onClick={() => void createNew()} aria-label="New chat">New chat</Button>

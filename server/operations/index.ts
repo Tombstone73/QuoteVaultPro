@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { zodToJsonSchema } from 'zod-to-json-schema';
 import { normalizeOrganizationRole, resolveOrganizationRoleAuthority } from '@shared/organizationRoleAuthority';
 import type { db } from '../db';
+import { isBoundedStaffDocument } from './boundedStaffDocument';
 
 export type StaffOperationTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
 export interface StaffOperationActor {
@@ -17,6 +18,14 @@ export interface StaffOperationActor {
 
 export class StaffOperationError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
+}
+
+export class StaffInputValidationError extends StaffOperationError {
+  readonly issues: { path: string; code: string }[];
+  constructor(error: z.ZodError) {
+    super(400, 'The submitted fields do not match the operation contract.');
+    this.issues = error.issues.slice(0, 30).map(issue => ({ path: issue.path.join('.').slice(0, 256), code: issue.code }));
+  }
 }
 
 /** Only call after staff authentication and tenantContext. No role, org, or grants from request input. */
@@ -50,6 +59,9 @@ type Read<S extends Schema> = Policy<S> & {
 };
 type Preview = { summary: string; details: Record<string, unknown> };
 type Protected<S extends Schema> = Policy<S> & {
+  /** Read access to the actor's receipt, NOT permission to repeat the write. Prefer current row ownership;
+   * if the write deleted the row, use only server-reviewed ownership evidence and current grants. */
+  authorizeReceipt?(actor: StaffOperationActor, input: z.output<S>, tx: StaffOperationTransaction | undefined, reviewedDetails: Readonly<Record<string, unknown>>): Result<void>;
   version: string;
   effects: readonly string[];
   preview(actor: StaffOperationActor, input: z.output<S>, tx?: StaffOperationTransaction): Result<Preview & { revision: string }>;
@@ -62,6 +74,7 @@ export type StaffOperationPreview = { version: string; revision: string; effects
 
 // Reject stripping/passthrough objects, arbitrary records and opaque input nodes even inside arrays or unions.
 function checkSchema(schema: z.ZodTypeAny, root = false): void {
+  if (!root && isBoundedStaffDocument(schema)) return;
   if (schema instanceof z.ZodEffects && schema._def.effect.type === 'refinement') return checkSchema(schema.innerType(), root);
   if (schema instanceof z.ZodObject) {
     if (schema._def.unknownKeys !== 'strict' || !(schema._def.catchall instanceof z.ZodNever)) throw new Error('Staff operation objects must be strict');
@@ -147,9 +160,18 @@ export class StaffOperationRegistry {
     return { ...summary(op), inputSchema: zodToJsonSchema(op.input), choices: await op.choices?.(actor) ?? {} };
   }
 
+  async authorizeReceipt(id: string, actor: StaffOperationActor, snapshot: StaffOperationPreview, tx?: StaffOperationTransaction) {
+    const op = await this.lookup(id, actor, tx);
+    if (op.kind !== 'protected') throw new StaffOperationError(404, 'Receipt unavailable');
+    const parsed = await op.input.safeParseAsync(snapshot.input);
+    if (!parsed.success) throw new StaffOperationError(404, 'Receipt unavailable');
+    if (op.authorizeReceipt) await op.authorizeReceipt(actor, parsed.data, tx, snapshot.preview.details);
+    else await op.authorize(actor, parsed.data, tx);
+  }
+
   private async authorizedInput(op: Operation, actor: StaffOperationActor, raw: unknown, tx?: StaffOperationTransaction) {
     const parsed = await op.input.safeParseAsync(raw);
-    if (!parsed.success) throw new StaffOperationError(400, parsed.error.message);
+    if (!parsed.success) throw new StaffInputValidationError(parsed.error);
     await op.authorize(actor, parsed.data, tx);
     return parsed.data;
   }
