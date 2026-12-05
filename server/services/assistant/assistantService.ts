@@ -397,12 +397,16 @@ export class AssistantService {
     signal?.throwIfAborted();
     const cards = run.observations.flatMap(observation => observation.presentation?.cards ?? []);
     for (const observation of run.observations) {
+      const result = observation.result;
+      const links = result?.provenance?.sourceLinks.slice(0,10);
+      if (links?.length && !observation.presentation?.cards.length && (observation.status==='succeeded' || observation.status==='partial')) {
+        cards.push({kind:'partial_result',title:observation.toolName,summary:'Sources used in this response.',sourceLinks:links});
+      }
       // Never retain raw native rows. A deliberately reduced projection can
       // continue only when the saved history will recheck its native receipt.
       if (this.staffOperations?.kindOf(observation.toolName) && (!this.staffOperations.retainsProjection(observation.toolName) ||
         !evidence.nativeChecks.some(c => c.kind === 'nativeRead' && c.operation === observation.toolName) ||
         evidence.nativeChecks.some(c => c.kind === 'blocked'))) continue;
-      const result = observation.result;
       const review = observation.presentation?.cards.filter(card => "summary" in card)
         .map(card => ({ title: card.title, summary: card.summary, sourceLinks: card.sourceLinks }));
       if (review?.length) {
@@ -410,8 +414,6 @@ export class AssistantService {
         evidence.observations.push({ toolName: observation.toolName, data: { review }, capturedAt: new Date().toISOString() });
       }
       if (!result?.provenance || observation.presentation?.cards.length || observation.status !== "succeeded" && observation.status !== "partial") continue;
-      const links = result.provenance.sourceLinks.slice(0, 10);
-      if (links.length) cards.push({ kind: "partial_result", title: observation.toolName, summary: "Sources used in this response.", sourceLinks: links });
       if ((registeredReadToolNames.has(observation.toolName) || this.staffOperations?.retainsProjection(observation.toolName)) && mayPersistTrustedObservation(observation.toolName) && Buffer.byteLength(JSON.stringify(result.data) ?? "") <= MAX_TRUSTED_OPERATOR_OBSERVATION_BYTES) {
         evidence.observations.push({ toolName: observation.toolName, data: result.data, capturedAt: result.provenance.freshness.capturedAt });
       }

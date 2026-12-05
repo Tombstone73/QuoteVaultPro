@@ -41,7 +41,7 @@ describe("assistant Material actions", () => {
   test("uses canonical services, protected plans, and no route/database shortcuts", () => {
     const actions = read("server/services/assistant/materialActionService.ts");
     const commands = read("server/services/assistant/execution/materialActionsCommands.ts");
-    const ordinaryBindings = read('server/services/assistant/operatorCapabilityBindings.ts');
+    const ordinaryBindings = read('server/services/assistant/cleanCapabilityGateway.ts');
     expect(actions).toContain("materialMutationService.create");
     expect(actions).toContain("materialFamilyCreationService.createFamily");
     expect(actions).toContain("materialFamilyCreationService.createVariant");

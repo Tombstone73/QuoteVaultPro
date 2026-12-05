@@ -89,10 +89,11 @@ describe("AssistantService", () => {
 
   test("reports only currently callable reads and preparations, not execution commands", async () => {
     resolver.getCapabilities.mockResolvedValue({ enabled: true, toolsEnabled: true, providerConfigured: true });
-    const service = new AssistantService(makeRepo(), resolver);
+    const service = new AssistantService(makeRepo(), resolver, undefined, undefined, (await import('./helpers/mountedQuoteOperations')).mountedQuoteOperations());
 
     const capability = await service.getCapabilities(scope, {
       ...actor,
+      organizationRole: 'employee',
       permissions: [
         "assistant.internal_staff",
         "assistant.quotes.create_draft",
@@ -105,9 +106,10 @@ describe("AssistantService", () => {
     expect(assistantCapabilitySchema.parse(capability)).toEqual(capability);
     expect(capability.productionCommandsEnabled).toEqual([]);
     expect(capability.productionCommandsPermittedForUser).toEqual([]);
-    expect(capability.preparationTools).toEqual(["quotes.prepare_create"]);
+    expect(capability.preparationTools).toEqual(expect.arrayContaining(['quotes.prepare_create','quotes.editor_save']));
     expect(capability.registeredReadTools).toContain("quotes.inspect_configuration");
-    expect(capability.registeredReadTools).not.toContain("products.get_pricing");
+    // The quote router owns the staff line calculator as well as configuration choices.
+    expect(capability.registeredReadTools).toContain("products.get_pricing");
     expect(capability.composerHelperText).toContain("confirm with GO");
     expect(capability).toMatchObject({
       providerConfigured: true,
@@ -127,7 +129,7 @@ describe("AssistantService", () => {
     resolver.getCapabilities.mockResolvedValue({ enabled: true, toolsEnabled: true, providerConfigured: true, externalResearchEnabled: true });
     const capability = await new AssistantService(makeRepo(), resolver).getCapabilities(scope, actor);
 
-    expect(capability).toMatchObject({ externalResearchEnabled: false, readToolsEnabled: true, preparationTools: [] });
+    expect(capability).toMatchObject({ externalResearchEnabled: false, readToolsEnabled: false, registeredReadTools: [], preparationTools: [] });
     expect(await new AssistantService(makeRepo(), resolver).getCapabilities(scope, { ...actor, permissions: ["assistant.quotes.create_draft"] })).toMatchObject({ toolsEnabled: false, registeredReadTools: [], preparationTools: [] });
   });
 

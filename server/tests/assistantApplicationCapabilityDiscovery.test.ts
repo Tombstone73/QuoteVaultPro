@@ -36,7 +36,9 @@ test("mounting quotes never installs unrelated customer and product read views",
     expect(result.status).toBe("succeeded");
     return (result.result!.data as { operations: { name: string }[] }).operations.map(tool => tool.name);
   };
-  for (const name of ["customers.get_summary", "products.get_summary", "products.get_pricing"]) {
+  // The native quote calculator belongs to the quote routes, unlike the product detail page.
+  expect(await discover('products.get_pricing',[staff,'catalog.read','finance.read'])).toContain('products.get_pricing');
+  for (const name of ["customers.get_summary", "products.get_summary"]) {
     expect(await discover(name, [staff, "catalog.read", "finance.read"])).not.toContain(name);
     if (name.startsWith("products.")) expect(await discover(name, [staff])).not.toContain(name);
   }

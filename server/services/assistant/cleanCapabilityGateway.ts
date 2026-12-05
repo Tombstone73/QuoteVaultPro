@@ -83,7 +83,7 @@ export function createCleanCapabilityGateway(options: {
           const parsed = dispatch.safeParse(args);
           if (!parsed.success) return rejected;
           if (staff.kindOf(id) === 'read') {
-             const {data,receipt,record} = await staff.readWithReceipt(id,actor,parsed.data.arguments);
+             const {data,receipt,record,links} = await staff.readWithReceipt(id,actor,parsed.data.arguments);
              options.recordHistoryCheck?.(receipt ? {kind:'nativeRead',operation:id,receipt} : {kind:'blocked'});
              if (record !== undefined) {
                if (record === null) return { toolName: id, status: 'not_found', result: { status: 'not_found', data: null } };
@@ -92,8 +92,8 @@ export function createCleanCapabilityGateway(options: {
                  freshness: { capturedAt: new Date().toISOString() } } } };
              }
               const images = options.vision && (data as WithDocumentImages | null)?.[documentImages];
-              if (staff.retainsProjection(id)) return { toolName: id, status: 'succeeded', ...(images && { [documentImages]: images }), result: { status: 'succeeded', data,
-               provenance: { sourceLinks: [], freshness: { capturedAt: new Date().toISOString() } } } };
+               if (links || staff.retainsProjection(id)) return { toolName: id, status: 'succeeded', ...(images && { [documentImages]: images }), result: { status: 'succeeded', data,
+                provenance: { sourceLinks: links ?? [], freshness: { capturedAt: new Date().toISOString() } } } };
             return { toolName: id, status: 'succeeded', result: { status: 'succeeded', data } };
           }
           const preview = await staff.preview(id, actor, parsed.data.arguments);

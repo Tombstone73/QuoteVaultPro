@@ -24,3 +24,13 @@ test('unsigned dispatch and a changed address cannot become a saved review', () 
   expect(() => readNativeReview(card.kind === 'action_proposal' && card.plan, owner)).toThrow();
   expect(() => readNativeReview({...fixture(), operation: 'lines.delete'}, owner)).toThrow();
 });
+
+test('changing or removing the human challenge invalidates the saved review', () => {
+  const humanChallenge = {kind:'type_phrase', phrase:'CLOSE FIXTURE'};
+  const [card] = bindNativeReviewCards([makeNativeOperationCard('fixture.close',{...prepared,humanChallenge})],owner);
+  if (card.kind !== 'action_proposal') throw Error();
+  const review = readNativeReview(card.plan,owner);
+  for (const replacement of [undefined,{...humanChallenge,phrase:'OTHER'}]) {
+    expect(()=>readNativeReview({...review,snapshot:{...review.snapshot,humanChallenge:replacement}},owner)).toThrow();
+  }
+});

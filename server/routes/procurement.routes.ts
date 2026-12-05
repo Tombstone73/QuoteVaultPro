@@ -86,6 +86,11 @@ export function registerProcurementRoutes(
     const actor = {...staffActorFromRequest(req), ...purchaseOrderActor(req)};
     return db.transaction(tx => operations.execute(action, actor, input, tx));
   };
+  const summaryPage = (operation:string, req:Request) => {
+    const {view: _view,page,limit,isActive,...filters}=req.query;
+    return operations.read(operation,staffActorFromRequest(req),{...filters,...(page!==undefined && {page:Number(page)}),
+      ...(limit!==undefined && {limit:Number(limit)}),...(isActive!==undefined && {isActive:isActive==='true' ? true : isActive==='false' ? false : isActive})});
+  };
 
   // =============================
   // Vendor Routes
@@ -95,6 +100,7 @@ export function registerProcurementRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ error: 'Missing organization context' });
       const { search, isActive, page, pageSize } = req.query;
+      if (req.query.view==='summary') return res.json({success:true,data:await summaryPage('vendors.search',req)});
       const vendors = await operations.read('vendors.list',staffActorFromRequest(req),{
         search: typeof search === 'string' ? search : undefined,
         isActive: typeof isActive === 'string' ? isActive === 'true' : undefined,
@@ -104,6 +110,7 @@ export function registerProcurementRoutes(
       res.json({ success: true, data: vendors });
     } catch (error) {
       console.error('[VENDORS LIST] Error:', error);
+      if (error instanceof StaffOperationError) return purchaseOrderFailure(res,error);
       res.status(500).json({ error: 'Failed to fetch vendors' });
     }
   });
@@ -176,6 +183,7 @@ export function registerProcurementRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ error: 'Missing organization context' });
       const { vendorId, status, search, startDate, endDate } = req.query;
+      if (req.query.view==='summary') return res.json({success:true,data:await summaryPage('purchase_orders.search',req)});
       const pos = await operations.read('purchase_orders.list',staffActorFromRequest(req),{
         vendorId: typeof vendorId === 'string' ? vendorId : undefined,
         status: typeof status === 'string' ? status : undefined,
@@ -186,6 +194,7 @@ export function registerProcurementRoutes(
       res.json({ success: true, data: pos });
     } catch (error) {
       console.error('[PO LIST] Error:', error);
+      if (error instanceof StaffOperationError) return purchaseOrderFailure(res,error);
       res.status(500).json({ error: 'Failed to fetch purchase orders' });
     }
   });

@@ -64,3 +64,46 @@ test('the report mount analyzes only the selected authorized saved table or the 
   expect(await dispatch('released')).toMatchObject({status:'succeeded',result:{data:{summary:{total:5}}}});
   expect(await dispatch('guessed')).toMatchObject({status:'rejected'});
 });
+
+test('summary pages keep native purchasing filters, stable page stride and a bounded projection', async () => {
+  const {AccountingRepository}=await import('../storage/accounting.repo');
+  const {registerProcurementRoutes}=await import('../routes/procurement.routes');
+  const {createCleanCapabilityGateway}=await import('../services/assistant/cleanCapabilityGateway');
+  const {createMcpAssistantReadBridge}=await import('../services/mcp/assistantReadBridge');
+  const rows=[1,2,3,4,5].map(n=>({...profile,id:`35b03cd4-9e19-476f-96fc-7ac7d6d993c${n}`,name:`Vendor ${n}`,poNumber:`PO-${n}`,status:'issued',vendor:null,relatedOrder:null,issueDate:new Date('2026-01-01'),expectedDate:null,grandTotal:'10.00',itemSummary:'Paper'}));
+  const page=(org:string,i:{page?:number;pageSize?:number;lookahead?:boolean}={})=>{
+    const size=i.pageSize??20,offset=((i.page??1)-1)*size;
+    return org==='org' ? rows.slice(offset,offset+size+(i.lookahead?1:0)) : [];
+  };
+  const vendors=jest.spyOn(AccountingRepository.prototype,'getVendors').mockImplementation(async(org,i,ids)=>(ids ? rows.filter(r=>org==='org' && ids.includes(r.id)) : page(org,i)) as never);
+  const pos=jest.spyOn(AccountingRepository.prototype,'getPurchaseOrders').mockImplementation(async(org,i,ids)=>(ids ? rows.filter(r=>org==='org' && ids.includes(r.id)) : page(org,i)) as never);
+  try {
+    const app=express(), actor={organizationId:'org',userId:'staff',organizationRole:'owner',permissions:['assistant.internal_staff']};
+    const auth:express.RequestHandler=(req,_res,next)=>{Object.assign(req,{organizationId:'org',orgRole:'owner',user:{id:'staff'}});next();};
+    registerProcurementRoutes(app,{isAuthenticated:auth,tenantContext:auth,isAdminOrOwner:auth});
+    const registry=staffOperationsFor(app), gateway=createCleanCapabilityGateway({vision:false,staffOperations:registry});
+    for(const [operation,path,key] of [['vendors.search','vendors','vendors'],['purchase_orders.search','purchase-orders','purchaseOrders']]) {
+      const filters=operation==='vendors.search'?{search:'paper',isActive:true}:{status:'issued',vendorId:'v1'};
+      for(const n of [1,2,3]) {
+        const args={...filters,page:n,limit:2};
+        const http=await request(app).get(`/api/${path}`).query({view:'summary',...args}).expect(200);
+        expect(http.body.data[key].map((r:{id:string})=>r.id)).toEqual(rows.slice((n-1)*2,n*2).map(r=>r.id));
+        expect(http.body.data.nextPage).toBe(n===3?null:n+1);
+        const dispatch=(org:string)=>gateway.execute({toolName:'application.dispatch',arguments:{operation,arguments:args},context:{actor,permissions:actor.permissions,scope:{...actor,organizationId:org}} as any});
+        expect((await dispatch('org')).result?.data).toEqual(http.body.data);
+        expect((await dispatch('other')).result?.data).toMatchObject({[key]:[]});
+        expect(JSON.stringify(http.body.data)).not.toContain('NEVER-PUBLISH');
+        expect(operation==='vendors.search'?vendors:pos).toHaveBeenCalledWith('org',{...filters,page:n,pageSize:2,lookahead:true});
+      }
+      await request(app).get(`/api/${path}`).query({view:'summary',limit:21}).expect(400);
+      expect(createMcpAssistantReadBridge({},registry).discover(actor).capabilities.map(c=>c.name)).not.toContain(operation);
+      const {receipt}=await registry.readWithReceipt(operation,actor,{page:1,limit:2,search:'sensitive search'});
+      expect(receipt?.projection.rows).toHaveLength(3);
+      expect(JSON.stringify(receipt)).not.toContain('sensitive search');
+      await registry.verifyReadReceipt(operation,actor,receipt);
+      const removed=rows.splice(2,1)[0];
+      await expect(registry.verifyReadReceipt(operation,actor,receipt)).rejects.toMatchObject({status:403});
+      rows.splice(2,0,removed);
+    }
+  } finally {vendors.mockRestore();pos.mockRestore();}
+});

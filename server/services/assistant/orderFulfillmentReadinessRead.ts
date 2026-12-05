@@ -122,7 +122,7 @@ export async function verifyNativeReadAuthority(scope: OrderFulfillmentReadiness
   }).from(userOrganizations)
     .innerJoin(organizations, eq(organizations.id, userOrganizations.organizationId))
     .innerJoin(users, eq(users.id, userOrganizations.userId))
-    .where(and(eq(userOrganizations.organizationId, scope.organizationId), eq(userOrganizations.userId, scope.userId)))
+    .where(and(eq(userOrganizations.organizationId, scope.organizationId), eq(userOrganizations.userId, scope.userId), eq(userOrganizations.isActive, true)))
     .limit(1);
   if (!row || row.deleteState !== "active" || row.isArchived || isPortalCustomerIdentity(row)
     || !normalizeOrganizationRole(row.organizationRole)) return null;

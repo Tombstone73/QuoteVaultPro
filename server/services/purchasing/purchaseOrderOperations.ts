@@ -12,6 +12,7 @@ import { AccountingRepository } from '../../storage/accounting.repo';
 import { InventoryRepository } from '../../storage/inventory.repo';
 import { defineStaffRead, defineStaffProtected, staffOperationsFor, type StaffOperationActor, type StaffOperationTransaction, type StaffOperationTransport } from '../../operations';
 import { listVendorDocuments } from './vendorDocumentService';
+import { vendorSummarySchema, purchaseOrderSummarySchema, vendorSearchInputSchema, vendorSearchResultSchema, purchaseOrderSearchInputSchema, purchaseOrderSearchResultSchema } from '@shared/purchasingReadContracts';
 import {listReadEvidence,type ReadEvidencePolicy,type PureReadFields} from '../../operations/readEvidence';
 
 const id = z.string().min(1);
@@ -98,7 +99,7 @@ export function registerPurchaseOrderOperations(app: Express) {
   const registry = staffOperationsFor(app);
   const repo = new AccountingRepository();
   function read<S extends z.ZodType<Record<string,unknown>,z.ZodTypeDef,any>>(id:string, path:string,description:string,input:S,
-    run:(actor:Actor,input:z.output<S>)=>Promise<unknown>, adminOnly=false, replay?:{evidence:ReadEvidencePolicy}|{pureReadFields:PureReadFields}) {
+    run:(actor:Actor,input:z.output<S>)=>Promise<unknown>, adminOnly=false, replay?:{evidence:ReadEvidencePolicy;retainProjection?:boolean}|{pureReadFields:PureReadFields}) {
     registry.register(defineStaffRead({id,description,input,...replay,transports:[{method:'GET',path}],
       available:a=>!adminOnly || hasAdminOrOwnerOperationalRole(a.organizationRole),
       authorize:()=>{}, // Each native read scopes its query to the actor's organization.
@@ -107,6 +108,25 @@ export function registerPurchaseOrderOperations(app: Express) {
   read('vendors.list','/api/vendors','List vendors with staff search and pagination.',z.object({search:z.string().optional(),isActive:z.boolean().optional(),page:z.number().optional(),pageSize:z.number().optional()}).strict(),(a,i)=>repo.getVendors(a.organizationId,i),false,
     {evidence:listReadEvidence((a,ids)=>repo.getVendors(a.organizationId,{pageSize:Math.max(1,ids.length)},ids))});
   read('vendors.detail','/api/vendors/:id','Read a vendor in this organization.',z.object({vendorId:id}).strict(),(a,i)=>repo.getVendorById(a.organizationId,i.vendorId),false,{pureReadFields:{vendorId:'uuid'}});
+  const vendorSummary=({id,name,isActive,email,phone}:Awaited<ReturnType<typeof repo.getVendors>>[number])=>vendorSummarySchema.parse({id,name,isActive,email,phone,sourceLink:{label:name,href:`/vendors/${encodeURIComponent(id)}`}});
+  const poSummary=({id,poNumber,status,vendor,relatedOrder,issueDate,expectedDate,grandTotal,itemSummary}:Awaited<ReturnType<typeof repo.getPurchaseOrders>>[number])=>purchaseOrderSummarySchema.parse({id,poNumber,status,vendor,relatedOrder,issueDate:issueDate.toISOString(),expectedDate:expectedDate?.toISOString()??null,grandTotal,itemSummary,sourceLink:{label:poNumber,href:`/purchase-orders/${encodeURIComponent(id)}`}});
+  // The lookahead row also establishes a fact (there was another page). Keep its
+  // identity in the server receipt, not in the HTTP or provider result.
+  const pageRows=new WeakMap<object,Record<string,unknown>[]>();
+  function remembered<T extends object>(result:T,rows:Record<string,unknown>[]) {pageRows.set(result,rows);return result;}
+  const snapshot=(reload:(actor:Actor,ids:string[])=>Promise<Record<string,unknown>[]>)=>({retainProjection:true,evidence:listReadEvidence(async(a,ids)=>{
+    const result={};return remembered(result,ids.length ? await reload(a,ids) : []);
+  },value=>{const rows=pageRows.get(value as object);if(!rows) throw new Error('Missing procurement page');return {view:0,rows};})});
+  read('vendors.search','/api/vendors','Search one bounded vendor page by contact information or active state. Follow nextPage when present.',vendorSearchInputSchema,async(a,{limit,page,...filters})=>{
+    const rows=await repo.getVendors(a.organizationId,{...filters,page,pageSize:limit,lookahead:true});
+    const reduced=rows.map(vendorSummary);
+    return remembered(vendorSearchResultSchema.parse({page,nextPage:rows.length>limit?page+1:null,vendors:reduced.slice(0,limit)}),reduced);
+  },false,snapshot(async(a,ids)=>(await repo.getVendors(a.organizationId,{pageSize:ids.length},ids)).map(vendorSummary)));
+  read('purchase_orders.search','/api/purchase-orders','Search a bounded purchase order page by vendor, status, PO number, notes or issue dates. The summary excludes payment instructions.',purchaseOrderSearchInputSchema,async(a,{limit,page,...filters})=>{
+    const rows=await repo.getPurchaseOrders(a.organizationId,{...filters,page,pageSize:limit,lookahead:true});
+    const reduced=rows.map(poSummary);
+    return remembered(purchaseOrderSearchResultSchema.parse({page,nextPage:rows.length>limit?page+1:null,purchaseOrders:reduced.slice(0,limit)}),reduced);
+  },false,snapshot(async(a,ids)=>(await repo.getPurchaseOrders(a.organizationId,undefined,ids)).map(poSummary)));
   read('purchase_orders.list','/api/purchase-orders','List purchase orders with staff filters.',z.object({vendorId:id.optional(),status:z.string().optional(),search:z.string().optional(),startDate:z.string().optional(),endDate:z.string().optional()}).strict(),(a,i)=>repo.getPurchaseOrders(a.organizationId,i));
   read('purchase_orders.related_orders','/api/purchase-orders/related-orders/search','Find eligible related jobs and orders.',z.object({query:z.string().optional(),limit:z.number().optional(),recent:z.boolean().optional()}).strict(),(a,i)=>repo.searchPurchaseOrderRelatedOrders(a.organizationId,i));
   read('purchase_orders.detail','/api/purchase-orders/:id','Read a purchase order, its lines, revisions and timeline.',target,(a,i)=>repo.getPurchaseOrderWithLines(a.organizationId,i.purchaseOrderId));
