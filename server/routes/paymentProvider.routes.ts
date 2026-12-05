@@ -1,3 +1,4 @@
+import {epsBrowserStart,epsBrowserResult,recordHostedResultSchema} from '../operations/epsHostedCheckout';
 import type { Express } from "express";
 import { z } from "zod";
 import type { StripeReadinessSource } from '../services/stripeReadiness.service';
@@ -96,35 +97,6 @@ const paymentSettingsPatchSchema = z.object({
   epsSupportedModes: z.array(z.enum(["hosted_cnp", "token_cnp", "card_present", "ach", "gift_card"])).optional(),
 });
 
-const amountInvoiceSchema = z.object({
-  invoiceId: z.string().trim().min(1),
-  amountCents: z.coerce.number().int().positive(),
-  idempotencyKey: z.string().trim().optional().nullable(),
-});
-
-const hostedSessionSchema = amountInvoiceSchema.extend({
-  review:z.object({customerId:z.string().nullable(),contactId:z.string().nullable(),currency:z.string().regex(/^[A-Z]{3}$/)}),resumePaymentId:z.string().uuid().optional(),
-  idempotencyKey: z.string().trim().max(160).optional().nullable(),
-});
-
-const recordHostedResultSchema = z.object({
-  paymentId: z.string().trim().min(1),
-  epsTransactionId: z.string().trim().max(160).optional().nullable(),
-  authCode: z.string().trim().max(100).optional().nullable(),
-  tokenLast4: z.string().trim().regex(/^\d{4}$/, "EPS card last four digits must contain exactly four digits.").optional().nullable(),
-  approvedAmountCents: z.coerce.number().int().min(0),
-  responseCode: z.string().trim().max(100).optional().nullable(),
-  responseMessage: z.string().trim().max(500).optional().nullable(),
-  internalNote: z.string().trim().max(2000).optional().nullable(),
-  result: z.enum(["approved", "failed", "canceled"]),
-  amountOverride: z.boolean().optional(),
-}).superRefine((value, context) => {
-  if (value.result !== "approved") return;
-  if (!value.epsTransactionId) context.addIssue({ code: z.ZodIssueCode.custom, path: ["epsTransactionId"], message: "EPS transaction id is required for an approved hosted payment." });
-  if (!value.authCode) context.addIssue({ code: z.ZodIssueCode.custom, path: ["authCode"], message: "EPS auth code is required for an approved hosted payment." });
-  if (!value.tokenLast4) context.addIssue({ code: z.ZodIssueCode.custom, path: ["tokenLast4"], message: "EPS card last four digits are required for an approved hosted payment." });
-});
-
 export function registerPaymentProviderRoutes(
   app: Express,
   middleware: {
@@ -198,29 +170,9 @@ export function registerPaymentProviderRoutes(
     }
   });
 
-  app.post("/api/payments/eps/hosted-session", isAuthenticated, tenantContext, async (req: any, res) => {
-    const organizationId = getRequestOrganizationId(req);
-    if (!organizationId) return res.status(500).json({ success: false, error: "Missing organization context" });
-    try {
-      const body = hostedSessionSchema.parse(req.body || {});
-      const data = await createHostedSession({ ...body, organizationId, actor: getActor(req) });
-      return res.json({ success: true, data });
-    } catch (error: any) {
-      return sendPaymentError(res, error, { route: "POST /api/payments/eps/hosted-session", organizationId });
-    }
-  });
+  app.post("/api/payments/eps/hosted-session", isAuthenticated, tenantContext,operations.bindAttendedPost(epsBrowserStart));
 
-  app.post("/api/payments/eps/record-hosted-result", isAuthenticated, tenantContext, requirePaymentRecordPermission, async (req: any, res) => {
-    const organizationId = getRequestOrganizationId(req);
-    if (!organizationId) return res.status(500).json({ success: false, error: "Missing organization context" });
-    try {
-      const body = recordHostedResultSchema.parse(req.body || {});
-      const data = await recordHostedResult({ ...body, organizationId, actor: getActor(req) });
-      return res.json({ success: true, data });
-    } catch (error: any) {
-      return sendPaymentError(res, error, { route: "POST /api/payments/eps/record-hosted-result", organizationId });
-    }
-  });
+  app.post("/api/payments/eps/record-hosted-result", isAuthenticated, tenantContext, requirePaymentRecordPermission,operations.bindAttendedPost(epsBrowserResult));
 
   app.post("/api/payments/eps/token-sale", isAuthenticated, tenantContext, async (req: any, res) => {
     return sendEpsPhase1Disabled(res, "token-sale");

@@ -1,4 +1,5 @@
 import type { Express, RequestHandler } from "express";
+import {groupedBrowserStart,groupedBrowserConfirm,groupedBrowserStatus,recoverAttendedSelection} from '../operations/groupedCardCheckout';
 import { z } from "zod";
 import { staffActorFromRequest, staffOperationsFor, StaffOperationError } from '../operations';
 import { registerGroupedCardOperations, prepareGroupedCard, groupedCardStatus, startGroupedCard, reconcileGroupedCard, groupedRequestStatus,releaseGroupedCard } from '../operations/groupedCardCheckout';
@@ -49,20 +50,9 @@ export function registerGroupedStripePaymentRoutes(app: Express, deps: { isAuthe
     if (!config.ok) throw Object.assign(new Error(config.error), { statusCode: 409, code: config.code });
     return config.data;
   });
-  post("create-intent", async (req, organizationId, actorUserId) => {
-    const body = initiation.parse(req.body);
-    const config = await resolveStripeRuntimeConfig(organizationId);
-    if (!config.ok) throw Object.assign(new Error(config.error), { statusCode: 409, code: config.code });
-    return initiateFullBalanceStripePayment({ organizationId, actorUserId, invoiceIds: body.invoiceIds,
-      expectedCustomerId:body.expectedCustomerId,expectedCurrency:body.expectedCurrency,expectedRemainingCents: body.expectedRemainingCents, requestKey: body.idempotencyKey, restartUnsubmitted: body.restartCheckout, stripeAccountId: config.data.connectedAccountId });
-  });
+  app.post('/api/invoices/customer-payment/stripe/create-intent',...boundary,ops.bindAttendedPost(groupedBrowserStart));
   post("validate", async (req, organizationId) => validateGroupedStripePayment({ organizationId, ...intent.parse(req.body) }));
-  post("confirm", async (req, organizationId, actorUserId) => confirmGroupedStripePayment({ organizationId, actorUserId, ...intent.parse(req.body) }));
-  post("status", async (req, organizationId) => readGroupedStripePayment({ organizationId, ...intent.parse(req.body) }));
-  post("recover", async (req, organizationId) => {
-    const body = selection.parse(req.body);
-    const authorized = await previewCustomerPayment({ organizationId, invoiceIds: body.invoiceIds, amountCents: 1,
-      allocationMode: "oldest_first", staffSelection: true });
-    return recoverStripeInvoiceClaims({ organizationId, invoiceIds: body.invoiceIds, customerId: authorized.customerId as string, cancelUnfunded: true });
-  });
+  app.post('/api/invoices/customer-payment/stripe/confirm',...boundary,ops.bindAttendedPost(groupedBrowserConfirm));
+  app.post('/api/invoices/customer-payment/stripe/status',...boundary,ops.bindAttendedPost(groupedBrowserStatus));
+  post('recover',req=>recoverAttendedSelection(staffActorFromRequest(req),req.body));
 }

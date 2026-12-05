@@ -114,8 +114,8 @@ export async function reserveStripePaymentAttempt(input: {
   });
 }
 
-export async function findStripePaymentAttempt(organizationId: string, invoiceId: string, paymentIntentId: string) {
-  const [attempt] = await db.select().from(stripePaymentAttempts).where(and(
+export async function findStripePaymentAttempt(organizationId: string, invoiceId: string, paymentIntentId: string, store:Pick<typeof db,'select'>=db) {
+  const [attempt] = await store.select().from(stripePaymentAttempts).where(and(
     eq(stripePaymentAttempts.organizationId, organizationId),
     eq(stripePaymentAttempts.invoiceId, invoiceId),
     eq(stripePaymentAttempts.stripePaymentIntentId, paymentIntentId),

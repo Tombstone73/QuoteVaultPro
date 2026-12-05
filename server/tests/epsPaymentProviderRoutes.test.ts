@@ -6,7 +6,8 @@ const createHostedSession = jest.fn<(...args: any[]) => Promise<any>>();
 const getPaymentSettings = jest.fn<(...args: any[]) => Promise<any>>();
 const recordHostedResult = jest.fn<(...args: any[]) => Promise<any>>();
 const updatePaymentSettings = jest.fn<(...args: any[]) => Promise<any>>();
-jest.unstable_mockModule('../db',()=>({pool:{},hasQuoteAttachmentPagesTable:()=>true,hasPageCountStatusColumn:()=>true,probeDatabaseSchema:jest.fn(),db:{transaction:async(run:(tx:object)=>unknown)=>run({})}}));
+jest.unstable_mockModule('../operations/currentStaffMembership',()=>({hasCurrentStaffMembership:async()=>true}));
+jest.unstable_mockModule('../db',()=>({pool:{},hasQuoteAttachmentPagesTable:()=>true,hasPageCountStatusColumn:()=>true,probeDatabaseSchema:jest.fn(),db:{select:()=>({from:()=>({where:()=>({limit:async()=>[{role:'admin'}]})})}),transaction:async(run:(tx:object)=>unknown)=>run({})}}));
 
 class MockPaymentProviderError extends Error {
   statusCode: number;

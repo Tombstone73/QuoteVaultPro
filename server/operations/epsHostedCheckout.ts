@@ -1,3 +1,35 @@
+import {attendedPaymentDecision} from './index';
+import {PaymentProviderError} from '../services/payments/paymentProvider.service';
+const amountInvoiceSchema = z.object({
+  invoiceId: z.string().trim().min(1),
+  amountCents: z.coerce.number().int().positive(),
+  idempotencyKey: z.string().trim().optional().nullable(),
+});
+
+const hostedSessionSchema = amountInvoiceSchema.extend({
+  review:z.object({customerId:z.string().nullable(),contactId:z.string().nullable(),currency:z.string().regex(/^[A-Z]{3}$/)}),resumePaymentId:z.string().uuid().optional(),
+  idempotencyKey: z.string().trim().max(160).optional().nullable(),
+});
+
+export const recordHostedResultSchema = z.object({
+  paymentId: z.string().trim().min(1),
+  epsTransactionId: z.string().trim().max(160).optional().nullable(),
+  authCode: z.string().trim().max(100).optional().nullable(),
+  tokenLast4: z.string().trim().regex(/^\d{4}$/, "EPS card last four digits must contain exactly four digits.").optional().nullable(),
+  approvedAmountCents: z.coerce.number().int().min(0),
+  responseCode: z.string().trim().max(100).optional().nullable(),
+  responseMessage: z.string().trim().max(500).optional().nullable(),
+  internalNote: z.string().trim().max(2000).optional().nullable(),
+  result: z.enum(["approved", "failed", "canceled"]),
+  amountOverride: z.boolean().optional(),
+}).superRefine((value, context) => {
+  if (value.result !== "approved") return;
+  if (!value.epsTransactionId) context.addIssue({ code: z.ZodIssueCode.custom, path: ["epsTransactionId"], message: "EPS transaction id is required for an approved hosted payment." });
+  if (!value.authCode) context.addIssue({ code: z.ZodIssueCode.custom, path: ["authCode"], message: "EPS auth code is required for an approved hosted payment." });
+  if (!value.tokenLast4) context.addIssue({ code: z.ZodIssueCode.custom, path: ["tokenLast4"], message: "EPS card last four digits are required for an approved hosted payment." });
+});
+
+
 import { randomUUID } from 'node:crypto';
 import { and, eq, sql } from 'drizzle-orm';
 import { z } from 'zod';
@@ -11,7 +43,27 @@ import { encryptAiSecret,decryptAiSecret } from '../services/ai/aiSecretsEncrypt
 import { createHostedSession,prepareEpsCheckout,recordHostedResult,type RecordHostedResultInput } from '../services/payments/paymentProvider.service';
 
 const base='/api/payments/eps/';
-const post=(path:string)=>[{method:'POST' as const,path:base+path}];
+export const epsBrowserStart=attendedPaymentDecision('/api/payments/eps/hosted-session',hostedSessionSchema,async(actor,body,req:any,res)=>{
+    const organizationId = actor.organizationId;
+    if (!organizationId) return res.status(500).json({ success: false, error: "Missing organization context" });
+    try {
+      const data = await createHostedSession({ ...body, organizationId, actor: {userId:actor.userId,userName:[req.user?.firstName,req.user?.lastName].filter(Boolean).join(' ')||req.user?.email||null} });
+      return res.json({ success: true, data });
+    } catch (error: any) {
+      return res.status(error instanceof PaymentProviderError?error.statusCode:500).json({success:false,code:error instanceof PaymentProviderError?error.code:'PAYMENT_ERROR',error:error instanceof Error?error.message:'Payment request failed'});
+    }
+  });
+export const epsBrowserResult=attendedPaymentDecision('/api/payments/eps/record-hosted-result',recordHostedResultSchema,async(actor,body,req:any,res)=>{
+    const organizationId = actor.organizationId;
+    if (!organizationId) return res.status(500).json({ success: false, error: "Missing organization context" });
+    try {
+      const data = await recordHostedResult({ ...body, organizationId, actor: {userId:actor.userId,userName:[req.user?.firstName,req.user?.lastName].filter(Boolean).join(' ')||req.user?.email||null} });
+      return res.json({ success: true, data });
+    } catch (error: any) {
+      return res.status(error instanceof PaymentProviderError?error.statusCode:500).json({success:false,code:error instanceof PaymentProviderError?error.code:'PAYMENT_ERROR',error:error instanceof Error?error.message:'Payment request failed'});
+    }
+  });
+const post=(path:string)=>[{method:'POST' as const,path:base+path},...(path==='start-reviewed'?[epsBrowserStart]:path==='apply-attestation'?[epsBrowserResult]:[])];
 const id=z.string().uuid(), amount=z.number().int().positive().max(2147483647);
 const invoice=z.object({invoiceId:id,amountCents:amount}).strict();
 const reference=z.object({attestationId:id}).strict();

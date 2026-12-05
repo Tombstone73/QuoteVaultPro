@@ -1,5 +1,8 @@
 import { and, eq, sql } from 'drizzle-orm';
 import { z } from 'zod';
+import {attendedPaymentDecision} from './index';
+import {confirmGroupedStripePayment} from '../services/billing/groupedStripePaymentOperations';
+import {previewCustomerPayment} from '../services/billing/customerPaymentOperations';
 import { integrationConnections } from '@shared/schema';
 import { db } from '../db';
 import { invoiceBulkGrantsForActor } from '../lib/invoiceBulkActionAuthority';
@@ -12,7 +15,15 @@ import { hasCurrentStaffMembership } from './currentStaffMembership';
 import { fingerprint } from './readEvidence';
 
 const base='/api/invoices/customer-payment/stripe/';
-const post=(path:string)=>[{method:'POST' as const,path:base+path}];
+const browserIntent=z.object({paymentIntentId:z.string().trim().min(1)});
+const browserSelection=z.object({invoiceIds:z.array(z.string().trim().min(1)).min(1).max(50)});
+const jsonDecision=<S extends z.ZodTypeAny>(path:string,schema:S,work:(actor:StaffOperationActor,body:z.output<S>)=>Promise<unknown>)=>attendedPaymentDecision(base+path,schema,async(actor,body,_req,res)=>{try{return res.json({success:true,data:await work(actor,body)});}catch(error:any){return res.status(error.statusCode||500).json({success:false,error:error.message,code:error.code,blockedInvoice:error.blockedInvoice});}});
+export const groupedBrowserStart=jsonDecision('create-intent',browserSelection.extend({idempotencyKey:z.string().trim().min(8).max(200),restartCheckout:z.boolean().optional(),expectedCustomerId:z.string().uuid(),expectedCurrency:z.string().regex(/^[A-Z]{3}$/),expectedRemainingCents:z.record(z.string(),z.number().int().positive())}),async(a,b)=>{const config=await resolveStripeRuntimeConfig(a.organizationId);if(!config.ok)throw Object.assign(new Error(config.error),{statusCode:409,code:config.code});return initiateFullBalanceStripePayment({organizationId:a.organizationId,actorUserId:a.userId,invoiceIds:b.invoiceIds,expectedCustomerId:b.expectedCustomerId,expectedCurrency:b.expectedCurrency,expectedRemainingCents:b.expectedRemainingCents,requestKey:b.idempotencyKey,restartUnsubmitted:b.restartCheckout,stripeAccountId:config.data.connectedAccountId});});
+export const groupedBrowserConfirm=jsonDecision('confirm',browserIntent,(a,b)=>confirmGroupedStripePayment({organizationId:a.organizationId,actorUserId:a.userId,...b}));
+export const groupedBrowserStatus=jsonDecision('status',browserIntent,(a,b)=>readGroupedStripePayment({organizationId:a.organizationId,...b}));
+// Selection recovery may resume, cancel or settle several claims. It is not releaseGroupedCard.
+export async function recoverAttendedSelection(a:StaffOperationActor,raw:unknown){if(!await policy(a))throw new StaffOperationError(403,'Payment grant required.');const {invoiceIds}=browserSelection.parse(raw);const preview=await previewCustomerPayment({organizationId:a.organizationId,invoiceIds,amountCents:1,allocationMode:'oldest_first',staffSelection:true});return recoverStripeInvoiceClaims({organizationId:a.organizationId,invoiceIds,customerId:preview.customerId as string,cancelUnfunded:true});}
+const post=(path:string,attended?:ReturnType<typeof attendedPaymentDecision>)=>[{method:'POST' as const,path:base+path},...(attended?[attended]:[])];
 const id=z.string().uuid(), amount=z.number().int().positive().max(2147483647);
 const selection=z.object({invoiceIds:z.array(id).min(1).max(50)}).strict();
 const batch=z.object({paymentBatchId:id}).strict();
@@ -28,7 +39,7 @@ const requireExact=(input:z.infer<typeof exact>,current:{customerId:string;amoun
 export const prepareGroupedCard=defineStaffRead({id:'payments.prepareGroupedCard',description:'Review the payer, exact full balances, currency and invoice allocations for an attended card checkout. No processor call.',
   transports:post('prepare'),input:selection,available:policy,authorize:()=>{},read:async(a,i)=>{const {invoiceVersions,...details}=await prepareFullBalanceStripePayment(a.organizationId,i.invoiceIds);return details;}});
 export const groupedCardStatus=defineStaffRead({id:'payments.groupedCardStatus',description:'Check local settlement and allocations by internal payment batch ID. No processor lookup or checkout renewal.',
-  transports:post('batch-status'),input:batch,available:policy,authorize:()=>{},read:(a,i)=>readGroupedStripePayment({organizationId:a.organizationId,...i})});
+  transports:post('batch-status',groupedBrowserStatus),input:batch,available:policy,authorize:()=>{},read:(a,i)=>readGroupedStripePayment({organizationId:a.organizationId,...i})});
 export const startGroupedCard='payments.startGroupedCard', reconcileGroupedCard='payments.reconcileGroupedCard';
 export const releaseGroupedCard='payments.releaseUnpaidGroupedCard';
 export const groupedRequestStatus=defineStaffRead({id:'payments.groupedCardRequestStatus',description:'Inspect your reviewed checkout or reconciliation request without resubmitting it.',
@@ -54,7 +65,7 @@ export function registerGroupedCardOperations(ops:StaffOperationRegistry){
         if(!apply)throw new Error('No verified cancellation.');const save=apply;return async tx=>{await save(tx);return {paymentBatchId:b.id};};
       }};
     }});
-  registerDurableProviderSubmission(ops,{requireBoundGo:true,settledReceipt:true,id:startGroupedCard,input:exact,transports:post('start-reviewed'),available,
+  registerDurableProviderSubmission(ops,{requireBoundGo:true,settledReceipt:true,id:startGroupedCard,input:exact,transports:post('start-reviewed',groupedBrowserStart),available,
     description:'Initiate a new attended Stripe checkout for the exact reviewed allocation. This does not submit a card or move money.',
     effects:['After committed GO, reserve these invoices and create one unconfirmed intent. Existing claims block initiation. Inspect payments.groupedCardRequestStatus with requestId; continue card entry in Invoices.'],
     async prepare(a,i,tx){const invoiceIds=i.allocations.map(x=>x.invoiceId), prepared=await prepareFullBalanceStripePayment(a.organizationId,invoiceIds,tx);
@@ -69,7 +80,7 @@ export function registerGroupedCardOperations(ops:StaffOperationRegistry){
         return async()=>({paymentBatchId});
       }};
     }});
-  registerDurableProviderSubmission(ops,{requireBoundGo:true,settledReceipt:true,authorizeSettled,id:reconcileGroupedCard,input:exact.extend(batch.shape),transports:post('reconcile-reviewed'),available,
+  registerDurableProviderSubmission(ops,{requireBoundGo:true,settledReceipt:true,authorizeSettled,id:reconcileGroupedCard,input:exact.extend(batch.shape),transports:post('reconcile-reviewed',groupedBrowserConfirm),available,
     description:'Verify a single reviewed grouped Stripe payment and post its successful settlement. Cannot charge, expire or cancel a checkout.',
     effects:['After committed GO retrieve the recorded intent, then allocate only a verified success to the reviewed invoices. Use requestId to read the outcome.'],
     async prepare(a,i,tx){const {batch:b,allocations}=await authorizedBatch({organizationId:a.organizationId,paymentBatchId:i.paymentBatchId},tx);

@@ -1,3 +1,6 @@
+import {attendedPaymentDecision} from './index';
+import {ne} from 'drizzle-orm';import {auditLogs} from '@shared/schema';
+import {getInvoiceWithRelations} from '../invoicesService';import {recoverStripeInvoiceClaims,touchStripeCheckoutActivity} from '../services/stripeInvoicePaymentClaims.service';import {recordStripePaymentAttemptIntent,retireCanceledStripeAttempt} from '../services/stripePaymentAttempt.service';
 import { and,desc,eq,sql } from 'drizzle-orm';
 import { z } from 'zod';
 import {integrationConnections,invoices,payments,stripePaymentAttempts} from '@shared/schema';
@@ -17,7 +20,287 @@ import {getStripeClient} from '../lib/stripe';
 
 const id=z.string().uuid(),base='/api/invoices/:id/payments/stripe/',key=z.object({invoiceId:id}).strict();
 const review=key.extend({requestId:id,customerId:id,currency:z.string().regex(/^[A-Z]{3}$/),amountCents:z.number().int().positive().max(2147483647)});
-const post=(s:string)=>[{method:'POST' as const,path:base+s}];
+export const invoiceBrowserStart=attendedPaymentDecision('/api/invoices/:id/payments/stripe/create-intent',z.object({review:z.object({customerId:z.string(),currency:z.string(),amountCents:z.number().int()}),checkoutKey:z.string().optional(),restartCheckout:z.boolean().optional()}),async(actor,body,req:any,res)=>{
+    const paymentOrganizationId = actor.organizationId;
+    if (!paymentOrganizationId) return res.status(500).json({ success: false, error: "Missing organization context" });
+
+    try {
+      const organizationId = actor.organizationId;
+      if (!organizationId) return res.status(500).json({ success: false, error: "Missing organization context" });
+
+      // Defense in depth: this repeats the preflight used by the browser, so a
+      // direct request cannot create an intent without valid platform browser
+      // configuration or with a stale tenant account context.
+      const runtimeConfig = await resolveStripeRuntimeConfig(organizationId);
+      if (!runtimeConfig.ok) {
+        return res.status(409).json({ success: false, error: runtimeConfig.error, code: runtimeConfig.code });
+      }
+      const stripeAccountId = runtimeConfig.data.connectedAccountId;
+
+      const userId = actor.userId;
+      const userName = `${req.user?.firstName || ""} ${req.user?.lastName || ""}`.trim() || req.user?.email;
+      if (!userId) return res.status(401).json({ success: false, error: "Missing user" });
+
+      const rel = await getInvoiceWithRelations(req.params.id);
+      if (!rel) return res.status(404).json({ success: false, error: "Invoice not found" });
+      const inv: any = rel.invoice;
+      if (inv.organizationId !== organizationId) return res.status(404).json({ success: false, error: "Invoice not found" });
+
+      const reviewed=await invoiceCardSource({organizationId},inv.id);
+      if(!reviewed.eligible||body.review.customerId!==reviewed.details.customerId||body.review.currency!==reviewed.details.currency||body.review.amountCents!==reviewed.details.amountCents)return res.status(409).json({success:false,error:'Review the current payer, amount and currency before opening checkout.'});
+      await recoverStripeInvoiceClaims({ organizationId, invoiceIds: [inv.id],customerId:reviewed.details.customerId, retireInactive: true,
+         restartUnsubmitted: body.restartCheckout === true, requestKey: body.checkoutKey?.slice(0,200) });
+
+      const paymentRows = await db
+        .select()
+        .from(payments)
+        .where(and(eq(payments.invoiceId, inv.id), eq(payments.organizationId, organizationId)))
+        .orderBy(desc(payments.createdAt));
+
+      const importedPaymentBlockReason = reviewed.importedBlocked ? "Imported invoice requires accounting review." : null;
+      if (importedPaymentBlockReason) {
+        return res.status(409).json({
+          success: false,
+          error: importedPaymentBlockReason,
+          code: 'IMPORTED_QB_PAYMENT_RECONCILIATION_REQUIRED',
+        });
+      }
+
+      const amountDueCents=reviewed.details.amountCents;
+      const paymentEligibility = getInvoiceFinancialPaymentEligibility({ invoiceStatus: inv.status, remainingCents: amountDueCents });
+      if (!paymentEligibility.payable) {
+        return res.status(400).json({ success: false, error: paymentEligibility.blockedReason || "Invoice cannot accept payment" });
+      }
+
+      const currency = String(inv.currency || 'USD');
+
+      // A changed invoice balance does not make an earlier PaymentIntent safe
+      // to ignore. Verify its Stripe state before offering a second amount.
+      const [differentAmountPending] = await db
+        .select({ id: payments.id, stripePaymentIntentId: payments.stripePaymentIntentId, metadata: payments.metadata })
+        .from(payments)
+        .where(and(
+          eq(payments.organizationId, organizationId),
+          eq(payments.invoiceId, inv.id),
+          eq(payments.provider, 'stripe'),
+          eq(payments.status, 'pending'),
+          ne(payments.amountCents, amountDueCents),
+        ))
+        .orderBy(desc(payments.createdAt))
+        .limit(1);
+      if (differentAmountPending && (!differentAmountPending.stripePaymentIntentId || (differentAmountPending.metadata as any)?.stripeAccountId !== stripeAccountId)) { return res.status(409).json({ success: false, error: 'Previous Stripe payment requires account/identity review' }); }
+      if (differentAmountPending?.stripePaymentIntentId) {
+        try {
+          const stripe = getStripeClient();
+          const pi = await stripe.paymentIntents.retrieve(String(differentAmountPending.stripePaymentIntentId), { stripeAccount: stripeAccountId } as any);
+          const piStatus = String((pi as any).status || '').toLowerCase();
+          if (piStatus === 'succeeded') {
+            const receipt=await invoiceReceiptObservation(organizationId,inv.id,pi.id,stripeAccountId);const saved=await receipt.save();
+            if(saved?.reconciliationRequired)return res.status(409).json({success:false,code:'PAYMENT_RECEIVED_NOT_ALLOCATED',error:'Funds received and held for reconciliation. Do not collect again.'});
+            return res.status(409).json({ success: false, error: 'Invoice is already paid' });
+          }
+          if (piStatus !== 'canceled' && piStatus !== 'failed') {
+            return res.status(409).json({ success: false, code: 'STRIPE_PENDING_AMOUNT_MISMATCH', error: 'A previous Stripe payment is still awaiting completion.' });
+          }
+          const receipt=await invoiceReceiptObservation(organizationId,inv.id,pi.id,stripeAccountId);const saved=await receipt.save();if(!saved||!['failed','canceled'].includes(saved.effect))return res.status(409).json({success:false,error:'Previous payment needs reconciliation.'});
+        } catch (error: any) {
+          console.error('[StripeCreateIntent] failed to verify different-amount pending intent', { organizationId, invoiceId: inv.id, message: String(error?.message || error) });
+          return res.status(502).json({ success: false, error: 'Unable to verify the previous Stripe payment attempt; it was left unchanged.' });
+        }
+      }
+
+      // Idempotency: reuse existing pending Stripe payment for the same invoice + amountDue.
+      const [existingPending] = await db
+        .select()
+        .from(payments)
+        .where(
+          and(
+            eq(payments.organizationId, organizationId),
+            eq(payments.invoiceId, inv.id),
+            eq(payments.provider, 'stripe'),
+            eq(payments.status, 'pending'),
+            eq(payments.amountCents, amountDueCents)
+          )
+        )
+        .orderBy(desc(payments.createdAt))
+        .limit(1);
+
+      if (existingPending && (!existingPending.stripePaymentIntentId || (existingPending.metadata as any)?.stripeAccountId !== stripeAccountId)) { return res.status(409).json({ success: false, error: 'Previous Stripe payment requires account/identity review' }); }
+      if (existingPending) {
+        if(existingPending.metadata?.customerId!==reviewed.details.customerId||existingPending.currency!==reviewed.details.currency)return res.status(409).json({success:false,error:'Legacy checkout needs a payer-bound receipt review.'});
+        const existingIntentId = (existingPending as any).stripePaymentIntentId ? String((existingPending as any).stripePaymentIntentId) : '';
+        if (existingIntentId) {
+          try {
+            const stripe = getStripeClient();
+            const pi = await stripe.paymentIntents.retrieve(existingIntentId, { stripeAccount: stripeAccountId } as any);
+            const piStatus = String((pi as any).status || '').toLowerCase();
+
+            // If Stripe already succeeded, reconcile to avoid any double-charge path.
+            if (piStatus === 'succeeded') {
+              const receipt=await invoiceReceiptObservation(organizationId,inv.id,pi.id,stripeAccountId);const saved=await receipt.save();
+              if(saved?.reconciliationRequired)return res.status(409).json({success:false,code:'PAYMENT_RECEIVED_NOT_ALLOCATED',error:'Funds received and held for reconciliation. Do not collect again.'});
+              return res.status(400).json({ success: false, error: 'Invoice is already paid' });
+            }
+
+            if (['processing', 'requires_capture'].includes(piStatus)) return res.status(409).json({ success: false, error: 'Payment was submitted and is awaiting reconciliation. Check payment status before paying again.' });
+            if (piStatus !== 'canceled' && (pi as any).client_secret) {
+              await touchStripeCheckoutActivity(organizationId, inv.id, pi.id);
+
+              return res.json({
+                success: true,
+                data: {
+                  clientSecret: String((pi as any).client_secret),
+                  paymentId: (existingPending as any).id,
+                  stripeAccountId,
+                },
+              });
+            }
+
+            if (piStatus !== 'canceled') return res.status(409).json({ success: false, error: 'Existing Stripe attempt requires review' });
+            // Not usable: transition existing row out of pending, then continue to create a new PI.
+            const receipt=await invoiceReceiptObservation(organizationId,inv.id,pi.id,stripeAccountId);if((await receipt.save())?.effect!=='canceled')return res.status(409).json({success:false,error:'Previous payment needs reconciliation.'});
+          } catch (err: any) {
+            console.error('[StripeCreateIntent] failed to retrieve existing intent', {
+              organizationId,
+              invoiceId: inv.id,
+              paymentId: (existingPending as any).id,
+              stripePaymentIntentId: existingIntentId,
+              message: String(err?.message || err),
+            });
+            return res.status(502).json({ success: false, error: "Unable to verify the existing Stripe payment attempt; it was left unchanged." });
+          }
+        } else {
+          return res.status(409).json({ success: false, error: 'Previous payment requires processor review' });
+        }
+      }
+
+      // Reserve a durable collection attempt before contacting Stripe. Its
+      // identity survives a network retry, but a Stripe-confirmed success is
+      // terminal, so a later refund can reserve a distinct re-payment attempt.
+      const {attempt,pi}=await startStaffInvoiceAttempt(reviewed,userId,stripeAccountId,body.checkoutKey?.slice(0,200),false);
+      if (Number(attempt.amountCents) !== amountDueCents || String(attempt.stripeAccountId) !== stripeAccountId) {
+        return res.status(409).json({ success: false, code: 'STRIPE_PENDING_AMOUNT_MISMATCH', error: 'A previous Stripe payment is still awaiting completion.' });
+      }
+
+      assertStripeAttemptIntent(attempt, pi);
+      if (pi.status === 'canceled') {
+        await retireCanceledStripeAttempt(organizationId, attempt.id);
+        return res.status(409).json({ success: false, error: 'Previous payment was canceled. Reopen checkout.' });
+      }
+      if (['processing', 'requires_capture'].includes(pi.status)) {
+        return res.status(409).json({ success: false, error: 'Existing payment is still processing or awaiting capture.' });
+      }
+      if (!pi.client_secret) throw new Error('Stripe did not return client_secret');
+
+      const paymentIntentId = pi.id;
+      const clientSecret = pi.client_secret;
+
+      await recordStripePaymentAttemptIntent({
+        organizationId,
+        attemptId: attempt.id,
+        stripePaymentIntentId: paymentIntentId,
+      });
+
+      if (String((pi as any).status || '').toLowerCase() === 'succeeded') {
+        await captureAndApply({
+          eventId: `stripe-browser-create:${paymentIntentId}:payment_intent.succeeded`,
+          type: 'payment_intent.succeeded', organizationId, invoiceId: inv.id,
+          paymentIntentId, paymentAttemptId: attempt.id, stripeAccountId,
+          amountCents: Math.max(0, Math.round(Number((pi as any).amount_received ?? (pi as any).amount ?? amountDueCents))),
+          currency: String((pi as any).currency || currency), occurredAt: new Date(),
+        });
+        return res.status(409).json({ success: false, error: 'Invoice is already paid' });
+      }
+
+      // Initiation is non-financial; settlement owns the payments ledger.
+      const now = new Date();
+
+      try {
+        await db.insert(auditLogs).values({
+          organizationId,
+          userId: userId || null,
+          userName,
+          actionType: 'payment_intent_created',
+          entityType: 'invoice',
+          entityId: inv.id,
+          entityName: String(inv.invoiceNumber),
+          description: 'Stripe PaymentIntent created',
+          newValues: { provider: 'stripe', stripePaymentIntentId: paymentIntentId, stripePaymentAttemptId: attempt.id, amountCents: amountDueCents } as any,
+          createdAt: now,
+        } as any);
+      } catch {}
+
+      return res.json({ success: true, data: { clientSecret, paymentId: null, paymentAttemptId: attempt.id, stripeAccountId } });
+    } catch (error: any) {
+      console.error('[StripeCreateIntent] failed', {
+        invoiceId: String(req?.params?.id || ''),
+        organizationId: actor.organizationId || null,
+        message: String(error?.message || error),
+      });
+      return res.status(error.statusCode || 500).json({ success: false, error: error.message || 'Failed to create payment intent', code: error.code });
+    }
+
+  });
+export const invoiceBrowserConfirm=attendedPaymentDecision('/api/invoices/:id/payments/stripe/confirm',z.object({paymentIntentId:z.string().min(1)}),async(actor,body,req:any,res)=>{
+    try {
+      const organizationId = actor.organizationId;
+      if (!organizationId) return res.status(500).json({ success: false, error: "Missing organization context" });
+
+      const userId = actor.userId;
+      if (!userId) return res.status(401).json({ success: false, error: "Missing user" });
+
+      const rel = await getInvoiceWithRelations(req.params.id);
+      if (!rel) return res.status(404).json({ success: false, error: "Invoice not found" });
+      const inv: any = rel.invoice;
+      if (inv.organizationId !== organizationId) return res.status(404).json({ success: false, error: "Invoice not found" });
+      const { paymentIntentId } = body;
+      if (!paymentIntentId || typeof paymentIntentId !== 'string') {
+        return res.status(400).json({ success: false, error: "Missing paymentIntentId" });
+      }
+
+      const config=await resolveStripeRuntimeConfig(organizationId);if(!config.ok)return res.status(409).json({success:false,error:config.error,code:config.code});
+      const observation=await invoiceReceiptObservation(organizationId,inv.id,paymentIntentId,config.data.connectedAccountId);
+      const result=await observation.save();
+      if(result?.reconciliationRequired)return res.status(409).json({success:false,code:'PAYMENT_RECEIVED_NOT_ALLOCATED',error:'Funds received and held for reconciliation. Do not collect again.'});
+      const piStatus=observation.status,currentStatus=observation.prior;
+
+      // Fetch updated invoice with payments for rollup
+      const updatedInvoice = await getInvoiceWithRelations(inv.id);
+      const paymentRows = await db
+        .select()
+        .from(payments)
+        .where(and(eq(payments.invoiceId, inv.id), eq(payments.organizationId, organizationId)))
+        .orderBy(desc(payments.createdAt));
+
+      const rollup = computeInvoicePaymentRollup({
+        invoiceTotalCents: Number(inv.totalCents || 0),
+        payments: paymentRows.map((p: any) => ({
+          id: p.id,
+          status: String(p.status || 'succeeded'),
+          amountCents: Number(p.amountCents || 0),
+        })),
+      });
+
+      const response = {
+        success: true,
+        data: {
+          paymentStatus: piStatus,
+          updated: piStatus === 'succeeded' && currentStatus !== 'succeeded',
+          invoice: updatedInvoice?.invoice,
+          rollup,
+        },
+      };
+      return res.json(response);
+    } catch (error: any) {
+      console.error('[StripeConfirm] failed', {
+        invoiceId: String(req?.params?.id || ''),
+        organizationId: actor.organizationId || null,
+        message: String(error?.message || error),
+      });
+      return res.status(500).json({ success: false, error: error.message || 'Failed to confirm payment' });
+    }
+  });
+const post=(s:string)=>[{method:'POST' as const,path:base+s},...(s==='start-reviewed'?[invoiceBrowserStart]:s==='reconcile-reviewed'?[invoiceBrowserConfirm]:[])];
 export const singlePaths={prepare:'payments.prepareInvoiceCard',status:'payments.invoiceCardStatus','start-reviewed':'payments.startInvoiceCard','reconcile-reviewed':'payments.reconcileInvoiceCard'};
 export async function invoiceCardSource(a:Pick<StaffOperationActor,'organizationId'>,invoiceId:string,tx?:StaffOperationTransaction){
   const r=tx??db;

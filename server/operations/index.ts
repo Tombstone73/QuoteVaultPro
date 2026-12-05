@@ -1,4 +1,4 @@
-import type { Express, Request } from 'express';
+import type { Express, Request, Response, RequestHandler } from 'express';
 import { bindPlatformSession, type PlatformSessionAuthority } from '../services/platformSessionAuthority';
 import {bindPreviewLifecycle} from '../services/previewLifecycleAuthority';
 import { z } from 'zod';
@@ -60,7 +60,14 @@ export function staffActorFromRequest(req: Request & { user?: unknown; actorOrgR
 }
 
 type Result<T> = T | Promise<T>;
-export type StaffOperationTransport = { method: 'GET' | 'POST' | 'PATCH' | 'DELETE' | 'PUT'; path: string; kind?: 'authenticated-binary' | 'attended-selector' };
+export type StaffOperationTransport = { method: 'GET' | 'POST' | 'PATCH' | 'DELETE' | 'PUT'; path: string; kind?: 'authenticated-binary' | 'attended-selector' | 'attended-payment' };
+type BrowserDecision=(req:Request,res:Response,actor:StaffOperationActor)=>Promise<unknown>;
+const privateDecisions=new WeakMap<StaffOperationTransport,BrowserDecision>();
+export function attendedPaymentDecision<S extends z.ZodTypeAny>(path:string,schema:S,decide:(actor:StaffOperationActor,body:z.output<S>,req:Request,res:Response)=>Promise<unknown>){
+  const selector=Object.freeze({method:'POST' as const,path,kind:'attended-payment' as const});
+  privateDecisions.set(selector,async(req,res,actor)=>{const body=schema.safeParse(req.body??{});if(!body.success)return res.status(400).json({success:false,code:'INVALID_REQUEST',error:'Invalid request',details:body.error.flatten()});return decide(actor,body.data,req,res);});
+  return selector;
+}
 type Schema = z.ZodType<Record<string, unknown>, z.ZodTypeDef, any>;
 type Policy<S extends Schema> = {
   id: string;
@@ -162,6 +169,7 @@ function requireActor(actor: StaffOperationActor) {
 
 export class StaffOperationRegistry {
   private readonly operations = new Map<string, Operation>();
+  private readonly attendedPosts=new Map<string,string>();
   private checkMembership?: (actor: StaffOperationActor, tx?: StaffOperationTransaction) => Promise<boolean>;
 
   /** Installed on the production app registry, including reads during long-running turns. */
@@ -205,10 +213,22 @@ export class StaffOperationRegistry {
       mounted.available === def.available && mounted.authorize === def.authorize;
   }
   kindOf(id: string) { return this.operations.get(id)?.kind; }
+  /** Native HTTP branch only: policy lookup precedes private input parsing and delivery.
+   * No dispatch method can select this callback or get its unprojected browser response. */
+  bindAttendedPost(selector:ReturnType<typeof attendedPaymentDecision>):RequestHandler {
+    const {path}=selector,owners=Array.from(this.operations.values()).filter(op=>op.transports.includes(selector)),decide=privateDecisions.get(selector);
+    if(arguments.length!==1||owners.length!==1||!decide||this.attendedPosts.has(path))throw new Error(`Invalid native payment decision: ${path}`);
+    const id=owners[0].id;this.attendedPosts.set(path,id);
+    return async(req,res,next)=>{try{
+      if(req.method!=='POST'||req.route?.path!==path)throw new StaffOperationError(404,'Native payment route mismatch');
+      const actor=staffActorFromRequest(req);await this.lookup(id,actor);
+      await decide(req,res,actor);
+    }catch(e){if(e instanceof StaffOperationError)return res.status(e.status).json({success:false,error:e.message});next(e);}};
+  }
   retainsProjection(id: string) { const op = this.operations.get(id); return op?.kind === 'read' && op.retainProjection === true && !!op.evidence; }
 
   coverage() {
-    return Array.from(this.operations.values(), op => ({ id: op.id, transports: op.transports.map(t => ({ ...t })) }));
+    return Array.from(this.operations.values(), op => ({ id: op.id, transports: op.transports.filter(t=>t.kind!=='attended-payment'||this.attendedPosts.get(t.path)===op.id).map(t=>({...t})) }));
   }
 
   async discover(actor: StaffOperationActor) {

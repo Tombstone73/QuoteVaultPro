@@ -41,7 +41,7 @@ const retrieve = jest.fn<any>(async (id: string) => { if (!intents.has(id)) thro
 const cancel = jest.fn<any>(async (id: string) => { const intent = intents.get(id); if (intent.status === 'succeeded') throw new Error('Already succeeded'); intent.status = 'canceled'; return intent; });
 // Portal imports image services; native image processing is outside this payment test.
 jest.unstable_mockModule('sharp', () => ({ default: () => { throw new Error('Unexpected image processing in payment test'); } }));
-jest.unstable_mockModule('../lib/stripe', () => ({ assertStripeServerConfig:()=>{throw new Error('Unexpected processor probe');},getStripeClient: () => ({ paymentIntents: { create, retrieve, cancel }, checkout: { sessions: { list: listSessions, expire: expireSession } } }) }));
+jest.unstable_mockModule('../lib/stripe', () => ({getStripeWebhookSecret:()=>{throw new Error('Unexpected webhook request');}, assertStripeServerConfig:()=>{throw new Error('Unexpected processor probe');},getStripeClient: () => ({ paymentIntents: { create, retrieve, cancel }, checkout: { sessions: { list: listSessions, expire: expireSession } } }) }));
 let initiateGroupedStripePayment: typeof import('../services/groupedStripePaymentInitiation.service').initiateGroupedStripePayment;
 beforeAll(async () => { ({ initiateGroupedStripePayment } = await import('../services/groupedStripePaymentInitiation.service')); });
 let reserveStripePaymentAttempt: typeof import('../services/stripePaymentAttempt.service').reserveStripePaymentAttempt;
@@ -384,6 +384,25 @@ test('two distinct successful tenders concurrently received on one legacy invoic
   const events=ids.map(paymentIntentId=>({organizationId,invoiceId,paymentIntentId,eventId:randomUUID(),type:'payment_intent.succeeded',amountCents:10000,currency:'USD',stripeAccountId:'acct_test'}));
   const results=await Promise.all(events.map(e=>captureAndApply(e)));expect(results.filter(r=>r.reconciliationRequired)).toHaveLength(1);
   const rows=await db.select().from(payments).where(eq(payments.invoiceId,invoiceId));expect(rows.map(p=>p.status).sort()).toEqual(['pending','succeeded']);expect(rows.filter(p=>p.metadata?.reconciliationRequired)).toHaveLength(1);
+});
+
+test('original single HTTP branch resumes a legacy decline privately, blocks demotion and reports a held receipt',async()=>{
+  const {StaffOperationRegistry,attendedPaymentDecision}=await import('../operations');const {registerInvoiceCardOperations,invoiceBrowserStart}=await import('../operations/singleCardCheckout');const {z}=await import('zod');
+  const isolated=new StaffOperationRegistry();registerInvoiceCardOperations(isolated);
+  const bypass=attendedPaymentDecision(invoiceBrowserStart.path,z.object({}).passthrough(),async(_a,_input,_req,res)=>res.json({clientSecret:'bypass-without-row-policy'}));
+  expect(()=>isolated.bindAttendedPost(bypass)).toThrow();expect(isolated.coverage().flatMap(x=>x.transports).some(t=>t.path===invoiceBrowserStart.path)).toBe(false);
+  const f=await fixture(),invoiceId=f.invoiceIds[0],path=`/api/invoices/${invoiceId}/payments/stripe/`;
+  const {userOrganizations}=await import('@shared/schema');await db.insert(userOrganizations).values({organizationId,userId,role:'admin'}).onConflictDoNothing();
+  const {registerMvpInvoicingRoutes}=await import('../routes/mvpInvoicing.routes');const app=express();app.use(express.json());
+  const auth:express.RequestHandler=(req,_res,next)=>{Object.assign(req,{organizationId,orgRole:'admin',user:{id:userId,role:'admin'}});next();};await registerMvpInvoicingRoutes(app,{isAuthenticated:auth,tenantContext:auth});
+  const pi=await create({amount:10000,currency:'usd',metadata:{organizationId,invoiceId,customerId}},{idempotencyKey:randomUUID()});pi.client_secret='legacy_secret_fixture';pi.last_payment_error={code:'card_declined'};
+  await db.insert(payments).values({organizationId,invoiceId,amount:'100.00',amountCents:10000,currency:'USD',method:'credit_card',provider:'stripe',status:'pending',stripePaymentIntentId:pi.id,metadata:{customerId,stripeAccountId:'acct_test',checkoutLastActivityAt:new Date().toISOString()}});
+  const input={review:{customerId,currency:'USD',amountCents:10000},checkoutKey:randomUUID()};const count=create.mock.calls.length;
+  const resumed=await request(app).post(path+'create-intent').send(input).expect(200);expect(resumed.body.data.clientSecret).toBe(pi.client_secret);expect(create.mock.calls.length).toBe(count);
+  await db.update(userOrganizations).set({role:'member'}).where(eq(userOrganizations.userId,userId));expect((await request(app).post(path+'create-intent').send(input)).status).not.toBe(200);
+  await db.update(userOrganizations).set({role:'admin'}).where(eq(userOrganizations.userId,userId));await db.update(invoices).set({totalCents:9000}).where(eq(invoices.id,invoiceId));pi.status='succeeded';pi.amount_received=10000;
+  const held=await request(app).post(path+'confirm').send({paymentIntentId:pi.id}).expect(409);expect(held.body.code).toBe('PAYMENT_RECEIVED_NOT_ALLOCATED');expect(JSON.stringify(held.body)).not.toContain(pi.client_secret);
+  expect((await db.select().from(payments).where(eq(payments.stripePaymentIntentId,pi.id)))[0].metadata?.reconciliationRequired).toBe(true);
 });
 test('simultaneous single versus grouped has exactly one durable winner', async () => {
   const a = await fixture();
