@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { isStaffLinkDelivery } from '../../../operations/staffLinkDelivery';
+import { isPartialBatch, staffBatchSummary } from '../../../operations/staffBatchReceipt';
 import { isDeepStrictEqual } from 'node:util';
 import { and, eq } from 'drizzle-orm';
 import { aiConfirmations, aiMessages, aiMessageAttachments, organizationAiSettings, organizations, userOrganizations } from '@shared/schema';
@@ -54,8 +55,9 @@ export async function runNativeReview(registry: StaffOperationRegistry, actor: S
       execute: async () => {
         const writerResult = await registry.execute(review.operation, sourceActor, review.snapshot.input, tx, {humanChallenge:confirmation?.humanChallenge});
         if (isStaffLinkDelivery(writerResult)) deliveryHandle = writerResult;
-        const summary = `Completed ${review.operation}.`;
-        return {status: 'succeeded', summary, steps: [{commandName: review.operation, commandVersion: review.snapshot.version, status: 'succeeded', summary}]};
+        const summary = staffBatchSummary(writerResult)??`Completed ${review.operation}.`;
+        const partial = isPartialBatch(writerResult);
+        return {status: partial ? 'partially_failed' : 'succeeded', summary, steps: [{commandName: review.operation, commandVersion: review.snapshot.version, status: partial ? 'failed' : 'succeeded', summary}]};
       },
     };
     const repo = new DrizzleAssistantExecutionRepository(tx);
@@ -66,8 +68,9 @@ export async function runNativeReview(registry: StaffOperationRegistry, actor: S
     if (confirmation) {
       if (!plan || confirmation.planId !== plan.id) throw stale();
       // A native proposal is immutable. v1 is the initial preview and v2 the only issued review.
-      if (confirmation.expectedVersion !== 2 || (plan.status !== 'succeeded' && confirmation.expectedVersion !== plan.version)) throw stale();
-      if (plan.status === 'succeeded') {
+      const terminalReceipt = plan.status === 'succeeded' || plan.status === 'partially_failed';
+      if (confirmation.expectedVersion !== 2 || (!terminalReceipt && confirmation.expectedVersion !== plan.version)) throw stale();
+      if (terminalReceipt) {
         // A receipt may describe a row no longer present. Verify the consumed token, context, and current operation access before replay.
         await registry.authorizeReceipt(review.operation, actor, review.snapshot, tx);
         const [used] = await tx.select({id: aiConfirmations.id}).from(aiConfirmations).where(and(eq(aiConfirmations.planId, plan.id),

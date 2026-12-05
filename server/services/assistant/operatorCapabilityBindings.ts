@@ -1,8 +1,6 @@
 import type { AssistantOperatorSemanticTool as Tool } from './operatorToolExecutor';
 import { createOrderPreparationTools } from './orderPreparationTools';
-import { createAssistantAttachmentAnalysisTools } from './attachmentAnalysisTools';
 import { createProductCloneApplicationTool } from './productCloneApplicationTool';
-import { createMaterialPreparation } from './materialCapabilityBindings';
 import { createExistingProductCapabilityBinding } from './existingProductCapabilityBinding';
 import { operatorAnalysisInputSchema, runOperatorAnalysis } from './operatorAnalysisWorkspace';
 import { readInputJsonSchema } from './readToolDescriptor';
@@ -15,7 +13,6 @@ export type OperatorCapabilityBinding = {
   permits(permissions: readonly string[]): boolean;
   /** Scoped read bindings return live configuration choices; never embed tenant values in the catalog. */
   choiceReads?: readonly string[];
-  attachmentArgument?: string;
 };
 
 /** Portable bindings, assembled once per turn. Never infer grants from a name or a user message. */
@@ -33,8 +30,6 @@ export function createOperatorCapabilityBindings(options: { vision: boolean; sta
       },
     }, () => true)] : []),
     prep(createExistingProductCapabilityBinding(), 'product', requires('assistant.products.update_existing_product'), ['products.get_pricing']),
-    prep(createMaterialPreparation(), 'material', requires('assistant.materials.create'), ['materials.lookup']),
-    ...createAssistantAttachmentAnalysisTools({ vision: options.vision }).map(tool => ({ ...read(tool, requires(staff)), attachmentArgument: 'attachmentId' })),
     ...createOrderPreparationTools().map(tool => tool.name === 'orders.prepare_create' ? prep(tool, 'order', order, ['orders.inspect_configuration', 'orders.inspect_preparation']) : read(tool, order)),
     prep(createProductCloneApplicationTool(), 'product', requires('assistant.products.clone_to_inactive_draft')),
   ];

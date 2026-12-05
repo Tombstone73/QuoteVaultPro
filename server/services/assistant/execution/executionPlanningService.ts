@@ -153,7 +153,7 @@ export class ExecutionPlanningService {
     // A confirmed plan may be retried by a browser or network intermediary.
     // Return its durable original result rather than re-running the domain
     // mutation (or appending a second note).
-    if (plan.status === "succeeded") {
+    if (plan.status === "succeeded" || (plan.status === 'partially_failed' && plan.commandName === nativeReviewAction && this.options.savedNativeCommand)) {
       if (isPurchasingCommand(plan.commandName)) {
         const command = this.registry.get(plan.commandName);
         if (!command) throw new ExecutionPlanError("COMMAND_NOT_REGISTERED", "This action is not available.");
