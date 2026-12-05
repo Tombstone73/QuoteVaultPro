@@ -249,9 +249,9 @@ async function markUncertain(orgId: string, purchaseId: string, errorCode: strin
 }
 
 async function persistUpsPurchase(orgId: string, attempt: typeof upsLabelPurchases.$inferSelect,
-  normalized: UpsPurchaseResult, packageIds: string[], actorUserId?: string | null) {
+  normalized: UpsPurchaseResult, packageIds: string[], actorUserId?: string | null, runner: Pick<typeof db, 'transaction'> = db) {
   let stage = "lock_shipment";
-  try { await db.transaction(async tx => {
+  try { await runner.transaction(async tx => {
     const [locked] = await tx.select({ id: shipments.id, status: shipments.status }).from(shipments).where(and(
       eq(shipments.organizationId, orgId), eq(shipments.id, attempt.shipmentId))).for('update').limit(1);
     if (!locked || locked.status !== 'DRAFT') throw new FulfillmentHttpError(409, 'Shipment changed after the UPS response. Review the attempt and shipment before recovery.', 'UPS_RECOVERY_SHIPMENT_CHANGED');
@@ -545,13 +545,14 @@ export async function buyUpsLabel(orgId: string, shipmentId: string, input: {
 }
 
 /** Replays a previously captured provider response only; never calls UPS shipment creation again. */
-export async function recoverRecordedUpsPurchase(orgId: string, shipmentId: string, purchaseId: string, actorUserId?: string | null) {
-  const [attempt] = await db.select().from(upsLabelPurchases).where(and(eq(upsLabelPurchases.organizationId, orgId),
+export async function recoverRecordedUpsPurchase(orgId: string, shipmentId: string, purchaseId: string, actorUserId?: string | null,
+  runner: Pick<typeof db, 'select' | 'transaction'> = db) {
+  const [attempt] = await runner.select().from(upsLabelPurchases).where(and(eq(upsLabelPurchases.organizationId, orgId),
     eq(upsLabelPurchases.shipmentId, shipmentId), eq(upsLabelPurchases.id, purchaseId))).limit(1);
   if (!attempt) throw new FulfillmentHttpError(404, 'UPS attempt not found.', 'NOT_FOUND');
   if (attempt.status !== 'UNCERTAIN') throw new FulfillmentHttpError(409, 'Only an uncertain attempt can be recovered.', 'UPS_RECOVERY_UNAVAILABLE');
   const response = object(attempt.providerEvidence).response;
-  const allPackages = await db.select({ id: shipmentPackages.id }).from(shipmentPackages).where(and(
+  const allPackages = await runner.select({ id: shipmentPackages.id }).from(shipmentPackages).where(and(
     eq(shipmentPackages.organizationId, orgId), eq(shipmentPackages.shipmentId, shipmentId))).orderBy(shipmentPackages.ordinal);
   const packages = boxesInPurchase(allPackages, attempt.providerEvidence);
   const normalized = normalizeUpsPurchase(response, packages.length,
@@ -561,7 +562,7 @@ export async function recoverRecordedUpsPurchase(orgId: string, shipmentId: stri
   if (attempt.environment === 'live' && (isUpsPlaceholderTracking(normalized.providerShipmentId) ||
     normalized.labels.some(label => isUpsPlaceholderTracking(label.trackingNumber))))
     throw new FulfillmentHttpError(409, 'A live UPS attempt returned sample tracking. Investigate with UPS before recovery.', 'UPS_MANUAL_RECOVERY_REQUIRED');
-  try { await persistUpsPurchase(orgId, attempt, normalized, packages.map(pkg => pkg.id), actorUserId); }
+  try { await persistUpsPurchase(orgId, attempt, normalized, packages.map(pkg => pkg.id), actorUserId, runner); }
   catch (error) {
     if (error instanceof FulfillmentHttpError) throw error;
     throw new FulfillmentHttpError(409, `Local recovery for UPS attempt ${attempt.id} is not confirmed. Refresh its history; do not buy another label. Ask an administrator to review the persistence diagnostics.`, 'UPS_LOCAL_RECOVERY_REQUIRED');

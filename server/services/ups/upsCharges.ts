@@ -16,8 +16,8 @@ import { FulfillmentHttpError } from '../fulfillment/types';
 import { upsRateCredentials } from './upsConnection';
 import { resolveUpsShippingContext, selectedUpsQuoteRate, upsShippingFingerprint } from './upsRates';
 
-export async function getUpsCustomerCharges(organizationId: string, shipmentId: string) {
-  const charges = await db.select({ orderId: orders.id, orderNumber: orders.displayNumber,
+export async function getUpsCustomerCharges(organizationId: string, shipmentId: string, runner: Pick<typeof db, 'select'> = db) {
+  const charges = await runner.select({ orderId: orders.id, orderNumber: orders.displayNumber,
     shippingCents: orders.shippingCents, shippingChargeDecision: orders.shippingChargeDecision,
     shippingChargeRateQuoteId: orders.shippingChargeRateQuoteId,
     shippingChargeRateServiceCode: orders.shippingChargeRateServiceCode,
@@ -26,7 +26,7 @@ export async function getUpsCustomerCharges(organizationId: string, shipmentId: 
       eq(orders.organizationId, organizationId)))
     .where(and(eq(shipmentOrders.organizationId, organizationId), eq(shipmentOrders.shipmentId, shipmentId)));
   if (!charges.length) return [];
-  const linked = await db.select({ id: invoices.id, orderId: invoices.orderId, invoiceNumber: invoices.invoiceNumber,
+  const linked = await runner.select({ id: invoices.id, orderId: invoices.orderId, invoiceNumber: invoices.invoiceNumber,
     displayNumber: invoices.displayNumber, status: invoices.status, billingMilestone: invoices.billingMilestone,
     shippingCents: invoices.shippingCents }).from(invoices).where(and(eq(invoices.organizationId, organizationId),
     inArray(invoices.orderId, charges.map(row => row.orderId))));

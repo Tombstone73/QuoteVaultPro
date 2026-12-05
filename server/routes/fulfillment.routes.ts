@@ -1,5 +1,5 @@
-import { getShipmentUpsPayerView, parseUpsPayerInput, saveShipmentUpsPayer } from '../services/ups/upsPayers';
-import { hasAdminOrOwnerOperationalRole } from "@shared/roleAccess";
+import { parseUpsPayerInput, saveShipmentUpsPayer } from '../services/ups/upsPayers';
+import * as ups from '../operations/upsShipping';
 import { renderUpsLabelImage, renderUpsLabelPdf } from "../services/ups/upsLabelRendering";
 import { staffOperationsFor, staffActorFromRequest, StaffOperationError } from '../operations';
 import * as staff from '../services/fulfillment/staffOperations';
@@ -40,7 +40,6 @@ import { and, eq } from "drizzle-orm";
 import { orders } from "@shared/schema";
 import { db } from "../db";
 import { getRequestOrganizationId } from "../tenantContext";
-import { storage } from "../storage";
 import { updateOrderFulfillmentStatus, sendShipmentEmail } from "../fulfillmentService";
 import {
   createShipmentSchema as createFulfillmentShipmentSchema,
@@ -62,16 +61,14 @@ import { methodChangeAccountingBlock } from "../services/fulfillment/methodChang
 import { shippingDocumentTypeSchema } from '@shared/shippingDocuments';
 import { fulfillmentProductionOverrideSchema } from '@shared/fulfillmentProductionOverride';
 import { getUpsRates, UpsRateRejection, verifyUpsShipmentDestination } from '../services/ups/upsRates';
-import { getOrganizationTimezone } from '../services/orderDueDateService';
-import { organizationBusinessToday } from '../lib/orderDueDate';
 import archiver from 'archiver';
 import { buyUpsLabel, getUpsLabelHistory, readUpsLabelArchive, readUpsLabelEvidence, readUpsPackageLabel,
-  recoverRecordedUpsPurchase, retireUpsSampleLabel, UpsPurchaseRejectedError, verifyUpsPackageLabelMapping, voidUpsLabel } from '../services/ups/upsLabels';
+  retireUpsSampleLabel, UpsPurchaseRejectedError, verifyUpsPackageLabelMapping, voidUpsLabel } from '../services/ups/upsLabels';
 import { reportExternalUpsCancellation } from '../services/ups/upsLabels';
-import { applyUpsRateToCustomerCharge, billShipmentCustomerCharge, getUpsCustomerCharges, manualCustomerShippingCharge } from '../services/ups/upsCharges';
+import { applyUpsRateToCustomerCharge } from '../services/ups/upsCharges';
 import { getUpsProfitabilityReport, recordUpsCarrierAdjustment, upsProfitabilityCsv } from '../services/ups/upsProfitability';
-import { completeUpsAuthorization, disconnectUps, startUpsAuthorization, upsConnectionStatus,
-  upsEnvironmentMode, validUpsAuthorizationState, type UpsPendingAuthorization } from '../services/ups/upsConnection';
+import { completeUpsAuthorization, disconnectUps, startUpsAuthorization,
+  validUpsAuthorizationState, type UpsPendingAuthorization } from '../services/ups/upsConnection';
 
 // Handles both Replit auth (claims.sub) and local auth (id) formats
 const getUserId = (user: any): string | undefined => user?.claims?.sub || user?.id;
@@ -107,6 +104,7 @@ export function registerFulfillmentRoutes(
   registerBulkFulfillmentRoutes(app, { isAuthenticated, tenantContext });
   const operations = staffOperationsFor(app);
   staff.registerFulfillmentOperations(operations);
+  for (const op of Object.values(ups)) operations.register(op);
   async function invoke(req: any, op: { id: string; kind: 'read' | 'protected' }, input: unknown) {
     try {
       const actor = staffActorFromRequest(req);
@@ -119,13 +117,12 @@ export function registerFulfillmentRoutes(
   }
 
   app.get('/api/fulfillment/ups-environment', isAuthenticated, tenantContext, async (req: any, res) => {
-    try { return res.json({ success: true, data: { mode: upsEnvironmentMode(),
-      businessDate: organizationBusinessToday(new Date(), await getOrganizationTimezone(getRequestOrganizationId(req))) } }); }
+    try { return res.json({ success: true, data: await invoke(req, ups.environment, {}) }); }
     catch { return res.status(500).json({ success: false, message: 'Could not read the shop business date.' }); }
   });
 
   app.get('/api/integrations/ups/status', isAuthenticated, tenantContext, requireOrgOwnerAdmin, async (req: any, res) => {
-    try { return res.json({ success: true, data: await upsConnectionStatus(getRequestOrganizationId(req)) }); }
+    try { return res.json({ success: true, data: await invoke(req, ups.connection, {}) }); }
     catch { return res.status(500).json({ success: false, message: 'Could not read UPS connection status.' }); }
   });
   app.post('/api/integrations/ups/connect', isAuthenticated, tenantContext, requireOrgOwnerAdmin, async (req: any, res) => {
@@ -188,7 +185,7 @@ export function registerFulfillmentRoutes(
     }
   });
   app.get('/api/fulfillment/shipments/:shipmentId/ups-customer-charges', isAuthenticated, tenantContext, async (req: any, res) => {
-    try { return res.json({ success: true, data: await getUpsCustomerCharges(getRequestOrganizationId(req), req.params.shipmentId) }); }
+    try { return res.json({ success: true, data: await invoke(req, ups.charges, { shipmentId: req.params.shipmentId }) }); }
     catch (error) { return upsFailure(res, error, 'Could not load customer shipping charges.'); }
   });
   app.post('/api/fulfillment/shipments/:shipmentId/ups-customer-charge', isAuthenticated, tenantContext, async (req: any, res) => {
@@ -204,8 +201,7 @@ export function registerFulfillmentRoutes(
       if (!actorUserId) return res.status(401).json({ success: false, message: 'Authentication required.' });
       const context = { organizationId: getRequestOrganizationId(req), shipmentId: req.params.shipmentId, actorUserId };
       const data = input.intent === 'bill_manual'
-        ? await billShipmentCustomerCharge({ ...context, expectedOrderUpdatedAt: input.expectedOrderUpdatedAt,
-          charge: manualCustomerShippingCharge(input.shippingCents) })
+        ? await invoke(req, ups.manualCharge, { shipmentId: req.params.shipmentId, ...input })
         : await applyUpsRateToCustomerCharge({ ...context, ...input });
       return res.json({ success: true, data });
     } catch (error) {
@@ -237,7 +233,7 @@ export function registerFulfillmentRoutes(
   };
   app.get('/api/fulfillment/shipments/:shipmentId/ups-payer', isAuthenticated, tenantContext, async (req: any, res) => {
     res.set('Cache-Control', 'private, no-store');
-    try { return res.json({ success: true, data: await getShipmentUpsPayerView(getRequestOrganizationId(req), req.params.shipmentId) }); }
+    try { return res.json({ success: true, data: await invoke(req, ups.payer, { shipmentId: req.params.shipmentId }) }); }
     catch (error) { return upsFailure(res, error, 'Could not load the shipment UPS payer.'); }
   });
   app.patch('/api/fulfillment/shipments/:shipmentId/ups-payer', isAuthenticated, tenantContext, async (req: any, res) => {
@@ -250,9 +246,7 @@ export function registerFulfillmentRoutes(
   });
   app.get('/api/fulfillment/shipments/:shipmentId/ups-labels', isAuthenticated, tenantContext, async (req: any, res) => {
     try {
-      const history = await getUpsLabelHistory(getRequestOrganizationId(req), req.params.shipmentId);
-      const canRecoverRecordedPurchase = hasAdminOrOwnerOperationalRole(req.actorOrgRole ?? req.orgRole ?? req.user?.orgRole ?? req.user?.role);
-      return res.json({ success: true, data: history.map(row => ({ ...row, canRecoverRecordedPurchase })) });
+      return res.json({ success: true, data: await invoke(req, ups.history, { shipmentId: req.params.shipmentId }) });
     }
     catch (error) { return upsFailure(res, error, 'Could not load UPS label history.'); }
   });
@@ -272,8 +266,7 @@ export function registerFulfillmentRoutes(
     } catch (error) { return upsFailure(res, error, 'Could not verify UPS box labels.'); }
   });
   app.post('/api/fulfillment/shipments/:shipmentId/ups-labels/:purchaseId/recover', isAuthenticated, tenantContext, requireOrgOwnerAdmin, async (req: any, res) => {
-    try { return res.json({ success: true, data: await recoverRecordedUpsPurchase(getRequestOrganizationId(req),
-      req.params.shipmentId, req.params.purchaseId, getUserId(req.user)) }); }
+    try { return res.json({ success: true, data: await invoke(req, ups.recover, { shipmentId: req.params.shipmentId, purchaseId: req.params.purchaseId }) }); }
     catch (error) { return upsFailure(res, error, 'UPS attempt recovery requires review.'); }
   });
   app.post('/api/fulfillment/shipments/:shipmentId/ups-labels/:purchaseId/retire-sample', isAuthenticated, tenantContext, requireOrgOwnerAdmin, async (req: any, res) => {
@@ -320,10 +313,7 @@ export function registerFulfillmentRoutes(
     try {
       const query = z.object({ from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/), to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
         format: z.enum(['json', 'csv']).optional() }).parse(req.query);
-      const from = new Date(`${query.from}T00:00:00.000Z`);
-      const toExclusive = new Date(new Date(`${query.to}T00:00:00.000Z`).getTime() + 86_400_000);
-      if (Number.isNaN(from.getTime()) || Number.isNaN(toExclusive.getTime())) return res.status(400).json({ success: false, message: 'Invalid date range.' });
-      const report = await getUpsProfitabilityReport(getRequestOrganizationId(req), from, toExclusive);
+      const report = await invoke(req, ups.profitability, { from: query.from, to: query.to }) as Awaited<ReturnType<typeof getUpsProfitabilityReport>>;
       if (query.format === 'csv') {
         res.setHeader('Content-Type', 'text/csv; charset=utf-8');
         res.setHeader('Content-Disposition', `attachment; filename="ups-shipping-profitability-${query.from}-${query.to}.csv"`);
@@ -945,13 +935,17 @@ export function registerFulfillmentRoutes(
   // Get all shipments for an order
   app.get('/api/orders/:id/shipments', isAuthenticated, tenantContext, async (req: any, res) => {
     try {
-      const organizationId = getRequestOrganizationId(req);
-      const shipmentList = await storage.getShipmentsByOrder(organizationId, req.params.id);
+      const shipmentList = await invoke(req, ups.orderShipments, { orderId: req.params.id });
       res.json({ success: true, data: shipmentList });
     } catch (error) {
       console.error('Error fetching shipments:', error);
       res.status(500).json({ error: 'Failed to fetch shipments' });
     }
+  });
+
+  app.get('/api/fulfillment/shipments/:shipmentId/ups-handoff', isAuthenticated, tenantContext, async (req: any, res) => {
+    try { return res.json({ success: true, data: await invoke(req, ups.handoff, { shipmentId: req.params.shipmentId }) }); }
+    catch (error) { return upsFailure(res, error, 'Shipment unavailable.'); }
   });
 
   // Legacy shipment mutation path is intentionally blocked during fulfillment contract tightening.

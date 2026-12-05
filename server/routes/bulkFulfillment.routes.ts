@@ -11,6 +11,10 @@ import { z } from 'zod';
 
 export function registerBulkFulfillmentRoutes(app: Express, middleware: { isAuthenticated: RequestHandler; tenantContext: RequestHandler }) {
   const registry = staffOperationsFor(app);
+  const permissions = defineStaffRead({ id: 'fulfillment.bulkPermissions', description: 'Check current bulk fulfillment permissions without applying a bulk action.',
+    transports: [{ method: 'GET', path: '/api/fulfillment/bulk/permissions' }], input: z.object({}).strict(), available: () => true, authorize: () => {},
+    read: a => bulkFulfillmentOperations.permissions(a.organizationId, a.userId) });
+  registry.register(permissions);
   const context = defineStaffRead({ id: 'fulfillment.bulk_order_context', description: 'Inspect physical line quantities, delivery sources, and pending quantities for bulk selection.',
     transports: [{ method: 'GET', path: '/api/fulfillment/orders/:orderId/bulk-context' }], input: z.object({ orderId: z.string().min(1) }).strict(),
     available: actor => canEditFulfillmentHistoryNotes(actor.organizationRole), authorize: () => {},
@@ -42,7 +46,7 @@ export function registerBulkFulfillmentRoutes(app: Express, middleware: { isAuth
     }
   };
   const boundary = [middleware.isAuthenticated, middleware.tenantContext];
-  app.get('/api/fulfillment/bulk/permissions', ...boundary, handle((_req, org, actor) => bulkFulfillmentOperations.permissions(org, actor)));
+  app.get('/api/fulfillment/bulk/permissions', ...boundary, handle(req => registry.read(permissions.id, staffActorFromRequest(req), {})));
   app.get('/api/fulfillment/orders/:orderId/bulk-context', ...boundary, handle(req => registry.read(context.id, staffActorFromRequest(req), { orderId: req.params.orderId })));
   app.post('/api/fulfillment/bulk/preview', ...boundary, handle(req => registry.read(preview.id, staffActorFromRequest(req), req.body)));
   app.post('/api/fulfillment/bulk/execute', ...boundary, handle(req => withOperationalEventScope(() => db.transaction(tx => registry.execute(bulk.id,staffActorFromRequest(req),req.body,tx)), { origin:'staff' })));

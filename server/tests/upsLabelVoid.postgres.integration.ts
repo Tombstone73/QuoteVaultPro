@@ -4,7 +4,9 @@ import express from 'express';
 import request from 'supertest';
 import { and, eq, sql } from 'drizzle-orm';
 import { db, pool } from '../db';
-import { customers, fulfillmentEvents, invoices, orders, organizations, shipmentOrders, shipmentPackages, shipments,
+import { staffOperationsFor } from '../operations';
+import { resolveOrganizationRoleAuthority } from '@shared/organizationRoleAuthority';
+import { customers, fulfillmentEvents, invoices, orders, organizations, organizationAiSettings, userOrganizations, shipmentOrders, shipmentPackages, shipments,
   upsLabelPurchases, upsPackageLabels, upsShipmentRateQuotes, users } from '@shared/schema';
 
 const realConnection = await import('../services/ups/upsConnection');
@@ -24,7 +26,7 @@ function application(organizationId = org, authorized = true) {
   const instance = express(); instance.use(express.json());
   registerFulfillmentRoutes(instance, {
     isAuthenticated: (req: any, _res: any, next: any) => { req.user = { id: actor }; next(); },
-    tenantContext: (req: any, _res: any, next: any) => { req.organizationId = organizationId; next(); },
+    tenantContext: (req: any, _res: any, next: any) => { req.organizationId = organizationId; req.actorOrgRole = authorized ? 'admin' : 'member'; next(); },
     requireOrgOwnerAdmin: (_req: any, res: any, next: any) => authorized ? next() : res.status(403).json({ success: false }),
   }); return instance;
 }
@@ -46,6 +48,7 @@ beforeEach(async () => {
   fetchMock.mockReset(); fetchMock.mockResolvedValue(carrier(response())); globalThis.fetch = fetchMock;
   await db.insert(organizations).values({ id: org, name: 'UPS isolated QA', slug: org });
   await db.insert(users).values({ id: actor, email: `${actor}@example.invalid`, role: 'admin' });
+  await db.insert(userOrganizations).values({ organizationId: org, userId: actor, role: 'admin', isDefault: true });
   const [customer] = await db.insert(customers).values({ organizationId: org, companyName: 'UPS QA buyer' }).returning();
   await db.insert(orders).values({ id: orderId, organizationId: org, orderNumber: `QA-${randomUUID()}`, customerId: customer.id,
     status: 'completed', shippingMethod: 'ship', createdByUserId: actor, shippingCents: 1700 });
@@ -67,6 +70,65 @@ beforeEach(async () => {
   app = application();
 });
 afterAll(async () => { globalThis.fetch = originalFetch; await pool.end(); });
+
+async function mountReviews() {
+  const { registerAssistantExecutionRoutes } = await import('../routes/assistantExecution.routes');
+  const { dispatchNativeGoFixture } = await import('./helpers/nativeGoFixture');
+  const { createCleanCapabilityGateway } = await import('../services/assistant/cleanCapabilityGateway');
+  const identity: express.RequestHandler = (req, _res, next) => { Object.assign(req, { user: { id: actor, accountType: 'INTERNAL_USER' }, organizationId: org, actorOrgRole: 'admin', orgRole: 'admin' }); next(); };
+  registerAssistantExecutionRoutes(app, { isAuthenticated: identity, tenantContext: identity });
+  await db.insert(organizationAiSettings).values({ orgId: org, isEnabled: true, assistantEnabled: true });
+  const registry = staffOperationsFor(app), gateway = createCleanCapabilityGateway({ vision: false, staffOperations: registry });
+  const identityActor = { organizationId: org, userId: actor, organizationRole: 'admin', permissions: [...resolveOrganizationRoleAuthority('admin').grants] };
+  return (name: string, args: Record<string, unknown>) => dispatchNativeGoFixture(app, gateway, identityActor, name, args);
+}
+test('manual shipping decision stays unchanged until human GO; repeated GO does not rebill', async () => {
+  const prepare = await mountReviews();
+  await db.delete(invoices).where(eq(invoices.orderId, orderId));
+  const [before] = await db.select().from(orders).where(eq(orders.id, orderId));
+  const review = await prepare('ups.billManualShipping', { shipmentId, intent: 'bill_manual', shippingCents: 0, expectedOrderUpdatedAt: new Date(before.updatedAt).toISOString() });
+  expect((await db.select().from(orders).where(eq(orders.id, orderId)))[0].shippingCents).toBe(1700);
+  await review.go().expect(200); await review.go().expect(200);
+  expect((await db.select().from(orders).where(eq(orders.id, orderId)))[0]).toMatchObject({ shippingCents: 0, shippingChargeDecision: 'free' });
+  expect(fetchMock).not.toHaveBeenCalled(); expect(credentials).not.toHaveBeenCalled();
+});
+
+test('only human GO recovers saved carrier evidence, preserving authoritative costs and package labels on replay', async () => {
+  const prepare = await mountReviews();
+  await db.delete(upsPackageLabels).where(eq(upsPackageLabels.purchaseId, purchaseId));
+  await db.update(shipments).set({ status: 'DRAFT', trackingNumber: null, carrierShipmentId: null }).where(eq(shipments.id, shipmentId));
+  const response = { ShipmentResponse: { ShipmentResults: { ShipmentIdentificationNumber: tracks[0], ShipmentCharges: {TotalCharges: {CurrencyCode:'USD',MonetaryValue:'19.23'}},
+    PackageResults: tracks.map(TrackingNumber => ({ TrackingNumber, ShippingLabel: { ImageFormat: {Code:'GIF'}, GraphicImage:'R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7' } })) } } };
+  await db.update(upsLabelPurchases).set({ status:'UNCERTAIN', purchasedAt:null, carrierCostCents:null, environment:'test', providerEvidence:{ response } }).where(eq(upsLabelPurchases.id, purchaseId));
+  const review = await prepare('ups.recoverRecordedPurchase', { shipmentId, purchaseId });
+  expect(await labelRows()).toHaveLength(0);
+  await review.go().expect(200); await review.go().expect(200);
+  expect(await labelRows()).toHaveLength(2); expect(await purchase()).toMatchObject({ status:'MAPPING_REQUIRED', carrierCostCents:1923 });
+  expect((await db.select().from(orders).where(eq(orders.id, orderId)))[0].shippingCents).toBe(1700);
+  expect(fetchMock).not.toHaveBeenCalled(); expect(credentials).not.toHaveBeenCalled();
+});
+
+test('attended handoff, charge and profitability reads are scoped, redacted, and never talk to the carrier', async () => {
+  const ops = staffOperationsFor(app), identity = { organizationId: org, userId: actor, organizationRole: 'admin', permissions: [] };
+  const member = { ...identity, organizationRole: 'member' };
+  const range = { from: new Date().toISOString().slice(0, 10), to: new Date().toISOString().slice(0, 10) };
+  const start = await purchase();
+  const handoff = await ops.read('ups.shipmentHandoff', member, { shipmentId });
+  expect(handoff).toMatchObject({ attended: true, href: `/fulfillment/shipments/${shipmentId}`, adminRecovery: false });
+  await expect(ops.read('ups.shipmentHandoff', { ...member, organizationId: randomUUID() }, { shipmentId })).rejects.toMatchObject({ status: 404 });
+  await expect(ops.read('ups.shipmentHandoff', member, { shipmentId, accountNumber: 'not-accepted' })).rejects.toMatchObject({ status: 400 });
+  await expect(ops.read('ups.profitability', member, range)).rejects.toMatchObject({ status: 404 });
+  const released = await ops.readWithReceipt('ups.labelHistory', member, { shipmentId });
+  expect(released.data).toEqual([{ id: purchaseId, status: 'PURCHASED', canRecoverRecordedPurchase: false, savedPurchaseResponseAvailable: false }]);
+  const native = await request(app).get(`/api/reports/ups-shipping-profitability`).query(range).expect(200);
+  expect((await ops.readWithReceipt('ups.profitability', identity, range)).data).toMatchObject({ purchaseCount: 1, totals: native.body.data.totals });
+  expect(await ops.read('ups.customerCharges', identity, { shipmentId })).toMatchObject([{ orderId, shippingCents: 1700 }]);
+  expect((await ops.readWithReceipt('fulfillment.orderShipments', member, { orderId })).data).toMatchObject([{ id: shipmentId, status: 'SHIPPED' }]);
+  expect(await ops.read('fulfillment.bulkPermissions', identity, {})).toEqual({ canOperate:true, canReconcileLegacy:true });
+  await db.update(userOrganizations).set({role:'member'}).where(and(eq(userOrganizations.organizationId, org),eq(userOrganizations.userId, actor)));
+  await expect(ops.read('ups.profitability', identity, range)).rejects.toMatchObject({status:404});
+  expect(await purchase()).toEqual(start); expect(credentials).not.toHaveBeenCalled(); expect(fetchMock).not.toHaveBeenCalled();
+});
 
 test('route → canonical void → durable readback preserves shipped state, original labels, Order, Invoice and audit', async () => {
   const before = await shipment(); const labels = await labelRows();
