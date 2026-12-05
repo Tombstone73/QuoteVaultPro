@@ -4,6 +4,20 @@ import {nativeProxyTracer} from './native-proxy.mjs';
 import {loopMounts} from './loop-mounts.mjs';
 import {semanticDispatchCoverage} from './check-staff-surface.mjs';
 import {compositionFailures,nativeBranchMatches} from './check-staff-surface.mjs';
+import {reviewedHandler} from './reviewed-handlers.mjs';
+test('inspection failure cleanup is not the explicit impersonation-end action',()=>{
+  const file='server/routes/developerPortalImpersonation.routes.ts';const row=(method,selector)=>({method,path:'/api/portal/impersonation/session',guards:[],handlerEvidence:{calls:['ops.read','endDeveloperPortalImpersonation'],literalCalls:['ops.read:platform.portal_diagnostics.'+selector]}});
+  assert.equal(reviewedHandler(file,row('GET','inspect')).definition.variant,'inspect');
+  assert.ok(!reviewedHandler(file,row('GET','end')).definition);
+  assert.equal(reviewedHandler(file,{...row('POST','end'),path:'/api/portal/impersonation/end'}).definition.variant,'end');
+});
+test('platform authority cannot be inferred from registration, wrong role, selector or absent step-up',()=>{
+  const key='PATCH /api/platform/orgs/:orgId',id='platform.organizations.update',row={at:'server/routes/platform.ts:1',method:'PATCH',path:key.slice(6),guards:['requirePlatformOperatorOr404','requireStepUp'],handlerEvidence:{calls:['editPlatformOrganization']}};
+  const witness={id,transport:key,role:'operator',kind:'protected',selector:'editPlatformOrganization',stepUp:true};
+  const run=(r,ws)=>compare({routes:[r],issues:[]},{paths:[key],unresolved:[],platformAuthority:ws,contracts:[{id,kind:'protected',transports:[{method:r.method,path:r.path}]}]});
+  assert.deepEqual(run(row,[witness]).integrityErrors,[]);assert.deepEqual(run(row,[witness]).rows[0].ids,[]);
+  for(const [r,w] of [[row,[]],[row,[{...witness,role:'admin'}]],[row,[{...witness,selector:'wrong'}]],[{...row,guards:row.guards.slice(0,1)},[witness]]])assert.match(run(r,w).integrityErrors.join(),/separate platform-authority proof/);
+});
 import {reviewedExclusions,ownerGaps} from './strict-owner-gap.mjs';
 test('reviewed handoffs do not grant parity to business branches sharing a URL',()=>{
   const remainder=[{at:'s.ts:1',transport:'GET /api/x',disposition:'provider OAuth callback'},{at:'s.ts:2',transport:'GET /api/x',disposition:'conditional staff preview read'}];

@@ -88,7 +88,9 @@ export function compare(c, mounted, exclusions=new Map()) {
     let [category, why] = classify(r);
     const disposition=exclusions.get(r.at+'#'+k);
     if(disposition&&!declared.length&&['unknown','business-candidate'].includes(category)){category='reviewed-nonbusiness';why=disposition;}
-    if (r.at.includes('/platform.ts:') && declared.length) errors.push(`tenant registry declares platform transport without separate platform-authority proof: ${k}`);
+    if (r.at.includes('/platform.ts:'))for(const id of declared){const w=mounted.platformAuthority?.find(w=>w.transport===k&&w.id===id),e=r.handlerEvidence;
+      if(!w||!live.has(k)||kinds.get(id)!==w.kind||!r.guards.includes(w.role==='admin'?'requirePlatformAdminOr404':'requirePlatformOperatorOr404')||r.guards.includes('requireStepUp')!==w.stepUp||![...e?.calls??[],...e?.literalCalls??[]].includes(w.selector))errors.push(`tenant registry declares platform transport without separate platform-authority proof: ${k} -> ${id}`);
+    }
     if (ids.length && ['business-candidate','unknown'].includes(category)) { category='verified-proxy'; why='mounted handler dispatches the declared ID on the native per-app registry'; }
     return {key:k, category, why, at:r.at, live:live.has(k), ids, declared, proof, guards:r.guards.join(', ')};
   });

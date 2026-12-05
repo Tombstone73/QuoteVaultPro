@@ -65,8 +65,8 @@ group('orders',['client/src/pages/order-traveler.tsx','client/src/hooks/useProdu
 ]);
 
 // A fresh census supplies the source loader, including its in-memory mutation overrides.
-groups.push({files:['server/routes/me.ts','server/operations/organizationSelector.ts','server/operations/organizationDiscovery.ts','server/services/platformAuditLogService.ts','client/src/pages/SelectOrgPage.tsx','client/src/components/OrgSwitcher.tsx','client/src/lib/api/me.ts','client/src/lib/finishOrgSelection.ts'],
-  digest:'549d7c8060f32a2f03f863c5ee8fe045199429db1b8f651c49fcb8c876416a77',disposition:'source-pinned attended organization scope selection',
+groups.push({files:['server/routes/me.ts','server/operations/organizationSelector.ts','server/operations/organizationDiscovery.ts','server/services/platformAuditLogService.ts','client/src/pages/SelectOrgPage.tsx','client/src/components/OrgSwitcher.tsx','client/src/lib/api/me.ts','client/src/lib/finishOrgSelection.ts','server/operations/nativeBrowserDelivery.ts','shared/nativeBrowserRoutes.ts'],
+  digest:'32753c20b6a4fd4d041cec8349c882a5271cdad59f76caa557e2131058d19f1c',disposition:'source-pinned attended organization scope selection',
   rows:[['POST /api/me/active-org','Authenticated browser sets its user’s last active membership and audits the choice. GO opens the selector only; no tenant business write, change of authenticated identity, or switch dispatch credit.']]});
 // These are positive effect witnesses, never exclusions or shared-dispatch proof.
 const connectionEffects = [

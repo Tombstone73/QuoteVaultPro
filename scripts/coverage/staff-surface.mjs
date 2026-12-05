@@ -63,6 +63,11 @@ export function census(root, overrides = new Map(), { semantic = false } = {}) {
     if (ts.isArrayLiteralExpression(n)) return n.elements.flatMap(v => strings(v, scope, depth + 1).length ? strings(v, scope, depth + 1) : [`?${text(v)}`]);
     if (ts.isIdentifier(n)) {
       let result = [];
+      const sf=n.getSourceFile();for(const s of sf.statements.filter(ts.isImportDeclaration)){const binding=s.importClause?.namedBindings?.elements?.find(b=>b.name.text===n.text);if(!binding||!s.moduleSpecifier.text.startsWith('.'))continue;
+        // Do not confuse a shadowed local with the imported constant.
+        let shadow=false;walk(scope,v=>{if((ts.isVariableDeclaration(v)||ts.isParameter(v))&&text(v.name)===n.text)shadow=true;});if(shadow)continue;
+        const f=path.posix.join(path.posix.dirname(sf.fileName),s.moduleSpecifier.text)+'.ts';if(!fs.existsSync(path.join(root,f)))continue;
+        const d=source(f).statements.filter(v=>ts.isVariableStatement(v)&&v.declarationList.flags&ts.NodeFlags.Const&&v.modifiers?.some(m=>m.kind===ts.SyntaxKind.ExportKeyword)).flatMap(v=>[...v.declarationList.declarations]).find(v=>text(v.name)===(binding.propertyName??binding.name).text);if(d?.initializer&&ts.isStringLiteralLike(d.initializer))return [d.initializer.text];}
       for (let parent=n.parent; parent; parent=parent.parent) {
         if (ts.isForOfStatement(parent) && parent.initializer.declarations?.some(d => text(d.name) === n.text)) return strings(parent.expression, scope, depth+1);
         if(ts.isForOfStatement(parent)) {

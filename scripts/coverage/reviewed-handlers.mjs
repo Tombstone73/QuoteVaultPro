@@ -651,7 +651,8 @@ add('developerPortalImpersonation',`
 platform.portal_diagnostics.access listCustomerPortalAccess
 platform.portal_diagnostics.start startDeveloperPortalImpersonation
 platform.portal_diagnostics.inspect resolveDeveloperPortalImpersonation
-platform.portal_diagnostics.end endDeveloperPortalImpersonation !resolveDeveloperPortalImpersonation
+platform.portal_diagnostics.end POST ops.read:platform.portal_diagnostics.end endDeveloperPortalImpersonation
+platform.portal_diagnostics.inspect GET ops.read:platform.portal_diagnostics.inspect
 `);
 add('portal',`
 portal.preview.session portalGet(getPortalSession)

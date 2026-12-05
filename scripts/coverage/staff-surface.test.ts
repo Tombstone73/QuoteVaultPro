@@ -64,20 +64,20 @@ test('registered variant writers lose all proxy credit when only their native ha
 
 test('every mounted platform management route denies org owner without current DB platform flags',async(t)=>{
   const {registerPlatformRoutes}=await import('../../server/routes/platform'),{db}=await import('../../server/db');
-  const app=express();registerPlatformRoutes(app);
-  const denied=t.mock.method(db,'select',()=>({from:()=>({where:()=>({limit:async()=>[{isPlatformAdmin:false,isPlatformDeveloper:false}]})})}));
+  const app=express();staffOperationsFor(app).useMembershipCheck((await import('../../server/operations/currentStaffMembership')).hasCurrentStaffMembership);registerPlatformRoutes(app);
+  const {platformAuthority}=await import('./platform-authority');const receipts=await platformAuthority(app);assert.equal(receipts.length,16);
+  const denied=t.mock.method(db,'select',()=>({from:()=>({where:()=>({limit:async()=>[{admin:false,developer:false,accountType:'INTERNAL_USER',role:'employee'}]})})}));
   const routes=app._router.stack.find((s:any)=>s.handle?.stack)?.handle.stack.filter((s:any)=>s.route).map((s:any)=>s.route);
   assert.ok(routes.length>=20);
   for(const route of routes){
     if(['/bootstrap-admin','/reauth'].includes(route.path))continue;
     const gate=route.stack[0].handle;
-    assert.match(gate.name,/^requirePlatform(Admin|Operator)Or404$/);
     let status=0,advanced=false;
     await gate({user:{id:'tenant-owner',role:'owner',isPlatformAdmin:true},orgRole:'owner',isAuthenticated:()=>true},{status(n:number){status=n;return this;},json(){}},()=>{advanced=true;});
     assert.equal(status,404,route.path);assert.equal(advanced,false);
   }
   assert.equal(denied.mock.callCount(),routes.length-2);
-  assert.equal(staffOperationsFor(app).coverage().length,0);
+  assert.equal(staffOperationsFor(app).coverage().length,receipts.length);
 });
 
 test('real pricing and knowledge factories: registry calls through to tenant-scoped repository or input rejection',async(t)=>{

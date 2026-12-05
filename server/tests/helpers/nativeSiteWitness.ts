@@ -25,6 +25,8 @@ export function nativeSiteWitness() {
   }
   const read=registry.read.bind(registry), execute=registry.execute.bind(registry);
   registry.read=async (...args)=>{const call=capture(...args);const value=await read(...args);call.result=json(value);return value;};
+  const readWithReceipt=registry.readWithReceipt.bind(registry);
+  registry.readWithReceipt=async (...args)=>{const before=calls.length;const value=await readWithReceipt(...args);if(calls.length===before)capture(...args).result=json(value.data);return value;};
   registry.execute=async (...args)=>{const call=capture(args[0],args[1],args[2]);const value=await execute(...args);call.result=json(value);return value;};
   const preview=registry.preview.bind(registry);
   registry.preview=async(...args)=>{previews.push({id:args[0],actor:identity(args[1]),input:json(args[2])});return preview(...args);};
