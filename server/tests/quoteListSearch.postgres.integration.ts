@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "@jest/globals";
 import { randomUUID } from "node:crypto";
+import {eq} from 'drizzle-orm';
 import express from "express";
 import request from "supertest";
 import { db, pool } from "../db";
@@ -21,6 +22,7 @@ const repo = new QuotesRepository(db);
 
 function application(organizationId = org, role = "owner", userId = actor) {
     const app = express();
+    app.use(express.json());
     const context: express.RequestHandler = (req, _res, next) => {
         Object.assign(req, { organizationId, user: { id: userId }, actorOrgRole: role });
         next();
@@ -77,6 +79,29 @@ beforeAll(async () => {
 afterAll(async () => { await pool.end(); });
 
 describe("authorized Quote list search through route and real PostgreSQL", () => {
+    test('admin history, creator detail, and authenticated downloads retain separate boundaries', async()=>{
+        const [active]=await db.insert(quotes).values({organizationId:org,userId:otherActor,quoteNumber:30090,status:'active',customerName:'Admin export fixture'}).returning();
+        try {
+            const member=registryActor('member'),admin=registryActor('admin');
+            const fetch=(id:string,a=admin,i:Record<string,unknown>={})=>nativeOperations.read(id,a,i);
+            const native=await request(app).get('/api/admin/quotes').query({searchCustomer:'Admin export fixture'}).expect(200);
+            expect(native.body.map((r:any)=>r.id)).toEqual([active.id]);
+            expect(Object.keys(native.body[0].user).sort()).toEqual(['email','firstName','id','lastName']);
+            expect(JSON.parse(JSON.stringify(await fetch('quotes.admin_list',admin,{searchCustomer:'Admin export fixture'})))).toEqual(native.body);
+            await expect(fetch('quotes.admin_list',member)).rejects.toMatchObject({status:404});
+            await expect(fetch('quotes.admin_export',member)).rejects.toMatchObject({status:404});
+            const adminCsv=await fetch('quotes.admin_export') as {authenticatedUrl:string};
+            expect((await request(app).get(adminCsv.authenticatedUrl)).text).toContain('Selected Options,Options Cost');
+            await expect(fetch('quotes.detail',member,{quoteId:active.id})).rejects.toMatchObject({status:404});
+            await request(application(org,'member')).get(`/api/quotes/${active.id}`).expect(404);
+            const detail=await request(application(org,'employee')).get(`/api/quotes/${active.id}`).expect(200);
+            expect(Object.keys(detail.body.user).sort()).toEqual(['email','firstName','id','lastName']);
+            await expect(fetch('quotes.pdf',member,{quoteId:active.id})).rejects.toMatchObject({status:404});
+            expect(await fetch('quotes.pdf',admin,{quoteId:active.id,disposition:'download'})).toEqual({authenticatedUrl:`/api/quotes/${active.id}/pdf?disposition=download`});
+            const csv=await fetch('quotes.export',member,{search:'Admin export fixture',columns:'quoteNumber'}) as {authenticatedUrl:string};
+            expect((await request(application(org,'member')).get(csv.authenticatedUrl)).text).not.toContain('30090');
+        }finally{await db.delete(quotes).where(eq(quotes.id,active.id));}
+    });
     test.each(['member', 'admin'])('%s sees the same ordered rows and totals through native list and direct dispatch', async role => {
         for (const page of [1, 2]) {
             const native = await list('', { pageSize: 20, page }, application(org, role));
@@ -199,5 +224,26 @@ describe("authorized Quote list search through route and real PostgreSQL", () =>
         const unpaged = await request(http).get('/api/quotes').query({ status: 'pending_approval' });
         expect(unpaged.status).toBe(200);
         expect(unpaged.body).toHaveLength(3);
+    });
+    test('workflow decisions preserve native role and rollback boundaries', async () => {
+        const [quote] = await db.insert(quotes).values({ organizationId: org, userId: actor, quoteNumber: 32110, status: 'draft' }).returning();
+        const input = { quoteId: quote.id };
+        const admin = registryActor('admin');
+        const current = () => nativeOperations.read('quotes.workflow', admin, input);
+        const before = await nativeOperations.preview('quotes.approve', admin, input);
+        expect(await current()).toMatchObject({ data: null });
+        await expect(nativeOperations.preview('quotes.approve', registryActor('employee'), input)).rejects.toMatchObject({ status: 404 });
+        await expect(nativeOperations.preview('quotes.approve', { ...admin, organizationId: otherOrg }, input)).rejects.toMatchObject({ status: 404 });
+        expect((await request(application(org, 'member')).post(`/api/quotes/${quote.id}/approve`)).status).toBe(403);
+        await expect(db.transaction(async tx => {
+            await nativeOperations.execute('quotes.approve', admin, input, tx);
+            throw new Error('rollback workflow');
+        })).rejects.toThrow('rollback workflow');
+        expect(await current()).toMatchObject({ data: null });
+        const changes = await request(app).post(`/api/quotes/${quote.id}/request-changes`).send({ notes: 'check size' });
+        expect(changes.body).toMatchObject({ data: { status: 'change_requested', staffNotes: 'check size' } });
+        expect((await nativeOperations.preview('quotes.approve', admin, input)).revision).not.toBe(before.revision);
+        expect((await request(app).post(`/api/quotes/${quote.id}/reject`).send({ reason: 'too small' })).body).toMatchObject({ data: { rejectedByUserId: actor, rejectionReason: 'too small' } });
+        expect((await request(app).post(`/api/quotes/${quote.id}/approve`)).body).toMatchObject({ data: { status: 'staff_approved', approvedByStaffUserId: actor } });
     });
 });

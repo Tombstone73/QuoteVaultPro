@@ -938,7 +938,8 @@ export class QuotesRepository {
             .where(
                 and(
                     eq(quotes.organizationId, organizationId),
-                    eq(quotes.id, id)
+                    eq(quotes.id, id),
+                    userId === undefined ? undefined : eq(quotes.userId, userId)
                 )
             )
             .limit(1);

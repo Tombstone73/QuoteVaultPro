@@ -9,7 +9,7 @@ import { boundedStaffDocument } from '../operations/boundedStaffDocument';
 import { buildOrderCreationFingerprint } from './helpers/orderCreationIdempotency.helpers';
 import { createHash } from 'node:crypto';
 import { isQuoteLocked } from '@shared/quoteWorkflow';
-import { quoteListOperation, quoteListQuery } from "../operations/quotes";
+import { quoteListOperation, quoteListQuery, adminQuotes, adminQuoteCsv, quoteCsv, quotePdf, projectQuoteRow, internalQuoteRole, quoteTarget } from "../operations/quotes";
 import { quoteDecision, quoteWorkflowRead } from "../operations/quoteWorkflow";
 import { quoteDraftOperations } from "../operations/quoteDrafts";
 import { quoteConfiguration, quoteEditorState } from '../operations/quoteChoices';
@@ -1217,6 +1217,22 @@ export function registerQuoteRoutes(
   });
 
   operations.register(quoteListOperation);
+  for(const op of [adminQuotes,adminQuoteCsv,quoteCsv,quotePdf])operations.register(op);
+  const quoteDetail=defineStaffRead({id:'quotes.detail',description:'Read quote details and configured lines. Non-internal users can read only their own quote.',transports:[{method:'GET',path:'/api/quotes/:id'}],input:quoteTarget,available:()=>true,authorize:()=>{},
+    async read(a,{quoteId}){const creator=internalQuoteRole(a.organizationRole)?undefined:a.userId;
+      const quote=await storage.getQuoteById(a.organizationId,quoteId,creator);
+      if(!quote)throw new StaffOperationError(404,'Quote not found');
+      await refreshQuoteAggregateTotals(a.organizationId,quoteId);
+      return projectQuoteRow(await storage.getQuoteById(a.organizationId,quoteId,creator)??quote);
+    },
+  });
+  operations.register(quoteDetail);
+  function quoteRequestActor(req:any){
+    if(req.user?.accountType!=='PORTAL_CUSTOMER' && req.user?.role!=='customer' && (req.actorOrgRole??req.orgRole)!=='customer')return staffActorFromRequest(req);
+    const userId=getUserId(req.user),organizationId=getRequestOrganizationId(req);
+    if(!userId || !organizationId)throw new StaffOperationError(403,'Authenticated quote context required');
+    return {organizationId,userId,organizationRole:null,permissions:[]};
+  }
   const approvalPolicy = {
     input: z.object({}).strict(), available: (actor: { organizationRole: string | null }) => canListPendingApprovals(actor.organizationRole),
     authorize: () => {}, // lookup rechecks availability before every read.
@@ -1345,6 +1361,10 @@ export function registerQuoteRoutes(
 
   app.get("/api/quotes/export.csv", isAuthenticated, tenantContext, async (req: any, res) => {
     try {
+      const actor=quoteRequestActor(req);
+      const exportQuery=quoteCsv.input.strip().parse(req.query);
+      const descriptor=(actor.organizationRole?await operations.read(quoteCsv.id,actor,exportQuery):await quoteCsv.read(actor,exportQuery)) as {authenticatedUrl:string};
+      const query=Object.fromEntries(new URL(descriptor.authenticatedUrl,'http://localhost').searchParams);
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
       const userId = getUserId(req.user);
@@ -1353,28 +1373,23 @@ export function registerQuoteRoutes(
       // organization membership role resolved by tenantContext.
       const userRole = normalizeRole(req.actorOrgRole ?? req.orgRole);
 
-      const includeHeadersRaw = req.query.includeHeaders as string | undefined;
+      const includeHeadersRaw = query.includeHeaders;
       const includeHeaders = includeHeadersRaw !== 'false' && includeHeadersRaw !== '0';
-      const columnsRaw = (req.query.columns as string | undefined) || '';
+      const columnsRaw = query.columns || '';
       const columnKeys = columnsRaw
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean);
 
-      const sortBy = req.query.sortBy as string | undefined;
-      const sortDir = (req.query.sortDir as string | undefined) === 'asc' ? 'asc' : 'desc';
-      const status = req.query.status as any;
+      const sortBy = query.sortBy;
+      const sortDir = query.sortDir === 'asc' ? 'asc' : 'desc';
+      const status = query.status as any;
 
       const filters = {
-        search: typeof req.query.search === "string" ? req.query.search.trim() : undefined,
-        searchCustomer: req.query.searchCustomer as string | undefined,
-        searchProduct: req.query.searchProduct as string | undefined,
-        startDate: req.query.startDate as string | undefined,
-        endDate: req.query.endDate as string | undefined,
-        minPrice: req.query.minPrice as string | undefined,
-        maxPrice: req.query.maxPrice as string | undefined,
+        search: query.search?.trim(),searchCustomer:query.searchCustomer,searchProduct:query.searchProduct,
+        startDate:query.startDate,endDate:query.endDate,minPrice:query.minPrice,maxPrice:query.maxPrice,
         userRole,
-        source: req.query.source as string | undefined,
+        source: query.source,
         status: status as any,
       };
 
@@ -1483,6 +1498,7 @@ export function registerQuoteRoutes(
       const { id } = req.params;
       // Repair stale aggregate rows from older quote saves before rendering the
       // document. The aggregate resolver honors persisted line overrides.
+      await operations.read(quotePdf.id,staffActorFromRequest(req),{quoteId:id,disposition:req.query.disposition==='download'?'download':'inline'});
       await refreshQuoteAggregateTotals(organizationId, id);
       const quote = await storage.getQuoteById(organizationId, id);
       if (!quote) {
@@ -1506,6 +1522,7 @@ export function registerQuoteRoutes(
       res.setHeader("Content-Disposition", `${disposition}; filename="Quote-${safeQuoteNumber}.pdf"`);
       return res.status(200).send(Buffer.from(pdfBytes));
     } catch (error) {
+      if(error instanceof StaffOperationError)return res.status(error.status).json({message:error.message});
       if (error instanceof QuotePdfEligibilityError) {
         return res.status(error.statusCode).json({ message: error.message });
       }
@@ -1516,25 +1533,10 @@ export function registerQuoteRoutes(
 
   app.get("/api/quotes/:id", isAuthenticated, tenantContext, async (req: any, res) => {
     try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-      const userId = getUserId(req.user);
-      const userRole = normalizeRole(req.actorOrgRole ?? req.orgRole);
-      const isInternalUser = ['owner', 'admin', 'manager', 'employee'].includes(userRole);
-      const { id } = req.params;
-
-      // Internal users can access any quote, customers only their own
-      let quote = await storage.getQuoteById(organizationId, id, isInternalUser ? undefined : userId);
-
-      if (!quote) {
-        return res.status(404).json({ message: "Quote not found" });
-      }
-
-      await refreshQuoteAggregateTotals(organizationId, id);
-      quote = await storage.getQuoteById(organizationId, id, isInternalUser ? undefined : userId) ?? quote;
-
-      res.json(quote);
+      const actor=quoteRequestActor(req),input={quoteId:req.params.id};
+      return res.json(actor.organizationRole?await operations.read(quoteDetail.id,actor,input):await quoteDetail.read(actor,input));
     } catch (error) {
+      if(error instanceof StaffOperationError)return res.status(error.status).json({message:error.message});
       console.error("Error fetching quote:", error);
       res.status(500).json({ message: "Failed to fetch quote" });
     }
@@ -2260,27 +2262,10 @@ export function registerQuoteRoutes(
   // Quote Line Item CRUD
   // ────────────────────────────────────────────────────────────────────────────
 
-  app.post("/api/quotes/:id/line-items", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-      const userId = getUserId(req.user);
-      const userRole = normalizeRole(req.actorOrgRole ?? req.orgRole);
-      const isInternalUser = ['owner', 'admin', 'manager', 'employee'].includes(userRole);
-      const { id } = req.params;
-      const lineItem = req.body;
-
-      // Internal users can add line items to any quote, customers only their own
-      const quote = await storage.getQuoteById(organizationId, id, isInternalUser ? undefined : userId);
-      if (!quote) {
-        return res.status(404).json({ message: "Quote not found" });
-      }
-
-      const createScope = prepareLineCreateRequest({ organizationId, actorUserId: userId!, documentType: "quote", documentId: id }, req.header("Idempotency-Key"), req.body);
-      const replay = await readLineCreateResult(createScope);
-      if (replay) return res.json(enrichLineItemWithEffectivePricing(replay as any));
-      if (!assertQuoteEditable(res, quote)) return;
-
+  const addFields=editLine.partial().extend({quantity:z.union([z.number(),z.string()]),productId:z.string().min(1),width:numeric,height:numeric,parentLineItemId:text}).strict();
+  async function prepareLineAdd(a:ReturnType<typeof quoteRequestActor>,id:string,lineItem:any,executor?:StaffOperationTransaction){
+      const {organizationId,userId}=a;
+      const quote=await lineScope(a,id,executor);
       const requestedParentLineItemId = typeof lineItem.parentLineItemId === "string" && lineItem.parentLineItemId.trim()
         ? lineItem.parentLineItemId.trim()
         : null;
@@ -2290,20 +2275,20 @@ export function registerQuoteRoutes(
           .where(and(eq(quoteLineItems.id, requestedParentLineItemId), eq(quoteLineItems.quoteId, id)))
           .limit(1);
         if (!parent || parent.lineItemRole === "child") {
-          return res.status(400).json({ message: "Child items must belong to a parent line item on this quote." });
+          throw new StaffOperationError(400,'Child items must belong to a parent line item on this quote.');
         }
       }
 
       // Validate required fields for pricing
       if (!lineItem.productId || lineItem.quantity == null) {
-        return res.status(400).json({ message: "Missing required fields: productId, quantity" });
+        throw new StaffOperationError(400,'Missing required fields: productId, quantity');
       }
 
       const productForMeasurement = await storage.getProductById(organizationId, lineItem.productId);
-      if (!productForMeasurement) return res.status(404).json({ message: "Product not found" });
+      if (!productForMeasurement) throw new StaffOperationError(404,'Product not found');
       const { widthIn, heightIn } = dimensionsForProductPricing(productForMeasurement, lineItem.width, lineItem.height);
       if (!Number.isFinite(widthIn) || widthIn <= 0 || !Number.isFinite(heightIn) || heightIn <= 0) {
-        return res.status(400).json({ message: "width and height must be positive for this product" });
+        throw new StaffOperationError(400,'width and height must be positive for this product');
       }
 
       // Server-authoritative PBV2 pricing - call PricingService directly
@@ -2371,7 +2356,7 @@ export function registerQuoteRoutes(
         lineItemRole: requestedParentLineItemId ? "child" as const : "standalone" as const,
       };
 
-      const result = await runLineCreateRequest(createScope, async (tx) => {
+      return {quote,validatedLineItem,async apply(tx:StaffOperationTransaction){
         let proofManuallyOverridden = false;
         const createdLineItem = await new QuotesRepository(tx).addLineItem(id, validatedLineItem, {
           automaticProofDefault: workflowDefaults.requiresProofApproval,
@@ -2387,7 +2372,7 @@ export function registerQuoteRoutes(
           await createProofApprovalManualOverrideAuditLog({
             organizationId,
             userId,
-            userName: getAuditUserName(req.user),
+            userName:a.email,
             executor: tx,
             entityType: "quote_line_item",
             entityId: String(createdLineItem.id),
@@ -2396,9 +2381,20 @@ export function registerQuoteRoutes(
         }
         await refreshQuoteAggregateTotals(organizationId, id, tx);
         return createdLineItem;
-      });
-      res.json(enrichLineItemWithEffectivePricing(result.line as any));
+      }};
+  }
+  const addLine=defineStaffProtected({id:'quotes.line_add',version:'1',description:'Price and add a line to an editable quote.',transports:[{method:'POST',path:'/api/quotes/:id/line-items'}],effects:['Add a priced quote line, apply proof defaults and recalculate totals'],available:()=>true,authorize:()=>{},input:quoteTarget.extend({line:addFields}),
+    async preview(a,i,tx){const p=await prepareLineAdd(a,i.quoteId,i.line,tx);const {pricedAt,pbv2SnapshotJson,...details}=p.validatedLineItem;return {summary:`Add ${details.productName} to quote ${p.quote.quoteNumber}`,revision:String(p.quote.revision),details:projectQuoteRow(details)};},
+    async execute(a,i,tx){const p=await prepareLineAdd(a,i.quoteId,i.line,tx);return projectQuoteRow(enrichLineItemWithEffectivePricing(await p.apply(tx) as any));},
+  });operations.register(addLine);
+  app.post("/api/quotes/:id/line-items", isAuthenticated, tenantContext, async (req:any,res)=>{
+    try{const a=quoteRequestActor(req),id=req.params.id,input={quoteId:id,line:addFields.strip().parse(req.body)};
+      if(!await storage.getQuoteById(a.organizationId,id,internalQuoteRole(a.organizationRole)?undefined:a.userId))throw new StaffOperationError(404,'Quote not found');
+      const scope=prepareLineCreateRequest({organizationId:a.organizationId,actorUserId:a.userId,documentType:'quote',documentId:id},req.header('Idempotency-Key'),req.body);
+      const result=await runLineCreateRequest(scope,async tx=>a.organizationRole?await operations.execute(addLine.id,a,input,tx) as {id:string}:await addLine.execute(a,input,tx) as {id:string});
+      res.json(projectQuoteRow(enrichLineItemWithEffectivePricing(result.line as any)));
     } catch (error) {
+      if(error instanceof StaffOperationError || error instanceof z.ZodError)return res.status(error instanceof StaffOperationError?error.status:400).json({message:error.message});
       if ((error as any)?.statusCode) return res.status((error as any).statusCode).json({ message: (error as any).message, code: (error as any).code });
       console.error("Error adding line item:", error);
       if ((error as any)?.code === "PRODUCT_PRICE_NOT_CONFIGURED") {
@@ -2418,25 +2414,18 @@ export function registerQuoteRoutes(
 
   // One-level bundle operations. The wrapper uses the first selected product only
   // to satisfy the historical non-null product FK; it is explicitly non-production.
-  app.post("/api/quotes/:id/line-item-bundles", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-      const quoteId = String(req.params.id);
-      const payload = z.object({
+  const bundleCreateInput = quoteTarget.extend({
         lineItemIds: z.array(z.string().min(1)).min(2),
         name: z.string().trim().min(1).max(255),
         description: z.string().trim().max(2000).optional().nullable(),
         childDisplayMode: z.enum(["hidden", "visible_summary", "visible_detail"]).default("hidden"),
-      }).parse(req.body ?? {});
+      });
+  async function bundlePreview(a:ReturnType<typeof quoteRequestActor>,i:{quoteId:string},tx?:StaffOperationTransaction){const {quote,lines}=await lineSnapshot(a,i,tx,true);return {summary:`Update bundle on quote ${quote.quoteNumber}`,revision:String(quote.revision),details:{...i,before:lines.map(l=>({id:l.id,role:l.lineItemRole,parent:l.parentLineItemId,price:l.linePrice,name:l.productName,mode:l.parentPriceMode}))}};}
+  const groupLines=defineStaffProtected({id:'quotes.bundle_create',version:'1',input:bundleCreateInput,description:'Group standalone quote lines into a bundle.',effects:['Create a priced bundle parent, group its children and record the audit'],transports:[{method:'POST',path:'/api/quotes/:id/line-item-bundles'}],available:()=>true,authorize:()=>{},preview:bundlePreview,async execute(a,payload,tx){const {quoteId}=payload,organizationId=a.organizationId;
       if (new Set(payload.lineItemIds).size !== payload.lineItemIds.length) {
-        return res.status(400).json({ message: "A bundle cannot contain the same line item twice." });
+        throw new StaffOperationError(400,'A bundle cannot contain the same line item twice.');
       }
-      const quote = await storage.getQuoteById(organizationId, quoteId);
-      if (!quote) return res.status(404).json({ message: "Quote not found" });
-      if (!assertQuoteEditable(res, quote)) return;
-
-      const result = await db.transaction(async (tx) => {
+      await lineScope(a,quoteId,tx,true);
         const selected = await tx.select().from(quoteLineItems).where(and(
           eq(quoteLineItems.quoteId, quoteId),
           inArray(quoteLineItems.id, payload.lineItemIds),
@@ -2487,13 +2476,11 @@ export function registerQuoteRoutes(
           parentLineItemId: parent.id,
           lineItemRole: "child",
         }).where(inArray(quoteLineItems.id, payload.lineItemIds));
-        return parent;
-      });
-      await refreshQuoteAggregateTotals(organizationId, quoteId);
-      await db.insert(auditLogs).values({
+      const result=parent;
+      await refreshQuoteAggregateTotals(organizationId,quoteId,tx);
+      await tx.insert(auditLogs).values({
         organizationId,
-        userId: getUserId(req.user) ?? null,
-        userName: getAuditUserName(req.user),
+        userId:a.userId,userName:a.email,
         actionType: "CREATE",
         entityType: "quote_line_item_bundle",
         entityId: result.id,
@@ -2501,34 +2488,32 @@ export function registerQuoteRoutes(
         description: `Grouped ${payload.lineItemIds.length} quote line items`,
         newValues: { childCount: payload.lineItemIds.length, childDisplayMode: payload.childDisplayMode },
       } as any);
-      return res.status(201).json(result);
+      return projectQuoteRow(result);
+  }});operations.register(groupLines);
+  app.post("/api/quotes/:id/line-item-bundles", isAuthenticated, tenantContext, async (req:any,res)=>{
+    try{return res.status(201).json(await lineTransport(groupLines,req,{...req.body,quoteId:req.params.id}));
     } catch (error: any) {
       if (error instanceof z.ZodError) return res.status(400).json({ message: fromZodError(error).message });
-      return res.status(error?.statusCode ?? 500).json({ message: error?.message ?? "Failed to create line item bundle" });
+      return res.status(error.status??error?.statusCode ?? 500).json({ message: error?.message ?? "Failed to create line item bundle" });
     }
   });
 
-  app.patch("/api/quotes/:id/line-item-bundles/:parentId", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-      const payload = z.object({
+  const bundlePatchInput=quoteTarget.extend({ parentId:z.string().min(1),
         name: z.string().trim().min(1).max(255).optional(),
         description: z.string().trim().max(2000).nullable().optional(),
         childDisplayMode: z.enum(["hidden", "visible_summary", "visible_detail"]).optional(),
         parentPriceMode: z.enum(["sum_children", "manual_override"]).optional(),
         manualPriceCents: z.number().int().min(0).optional(),
-      }).parse(req.body ?? {});
+      });
+  const updateBundle=defineStaffProtected({id:'quotes.bundle_update',version:'1',input:bundlePatchInput,description:'Edit bundle price, name and child display.',effects:['Update bundle fields and refresh totals'],transports:[{method:'PATCH',path:'/api/quotes/:id/line-item-bundles/:parentId'}],available:()=>true,authorize:()=>{},preview:bundlePreview,async execute(a,payload,db){const organizationId=a.organizationId;
       if (payload.parentPriceMode === "manual_override" && payload.manualPriceCents === undefined) {
-        return res.status(400).json({ message: "manualPriceCents is required for a manual bundle price." });
+        throw new StaffOperationError(400,'manualPriceCents is required for a manual bundle price.');
       }
-      const quote = await storage.getQuoteById(organizationId, String(req.params.id));
-      if (!quote) return res.status(404).json({ message: "Quote not found" });
-      if (!assertQuoteEditable(res, quote)) return;
+      await lineScope(a,payload.quoteId,db,true);
       const [parent] = await db.select().from(quoteLineItems).where(and(
-        eq(quoteLineItems.id, String(req.params.parentId)), eq(quoteLineItems.quoteId, String(req.params.id)),
+        eq(quoteLineItems.id,payload.parentId),eq(quoteLineItems.quoteId,payload.quoteId),
       )).limit(1);
-      if (!parent || parent.lineItemRole !== "parent") return res.status(404).json({ message: "Bundle parent not found" });
+      if (!parent || parent.lineItemRole !== "parent") throw new StaffOperationError(404,'Bundle parent not found');
       const update: any = {};
       if (payload.name !== undefined) update.productName = payload.name;
       if (payload.description !== undefined) { update.description = payload.description; update.specsJson = { ...((parent as any).specsJson ?? {}), bundleDescription: payload.description }; }
@@ -2540,37 +2525,34 @@ export function registerQuoteRoutes(
         update.overridePriceCents = payload.manualPriceCents;
       }
       const [updated] = await db.update(quoteLineItems).set(update).where(eq(quoteLineItems.id, parent.id)).returning();
-      if (updated?.parentPriceMode === "sum_children") await recalculateQuoteBundleParent(updated.id);
-      await refreshQuoteAggregateTotals(organizationId, String(req.params.id));
-      return res.json(updated);
+      if (updated?.parentPriceMode === "sum_children") await recalculateQuoteBundleParent(updated.id,db);
+      await refreshQuoteAggregateTotals(organizationId,payload.quoteId,db);
+      return projectQuoteRow(updated);
+  }});operations.register(updateBundle);
+  app.patch("/api/quotes/:id/line-item-bundles/:parentId", isAuthenticated, tenantContext, async(req:any,res)=>{
+    try{return res.json(await lineTransport(updateBundle,req,{...req.body,quoteId:req.params.id,parentId:req.params.parentId}));
     } catch (error: any) {
       if (error instanceof z.ZodError) return res.status(400).json({ message: fromZodError(error).message });
-      return res.status(500).json({ message: error?.message ?? "Failed to update bundle" });
+      return res.status(error.status??500).json({ message: error?.message ?? "Failed to update bundle" });
     }
   });
 
-  app.delete("/api/quotes/:id/line-item-bundles/:parentId/children/:childId", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-      const quoteId = String(req.params.id);
-      const parentId = String(req.params.parentId);
-      const childId = String(req.params.childId);
-      const quote = await storage.getQuoteById(organizationId, quoteId);
-      if (!quote) return res.status(404).json({ message: "Quote not found" });
-      if (!assertQuoteEditable(res, quote)) return;
+  const ungroupLine=defineStaffProtected({id:'quotes.bundle_unlink',version:'1',input:quoteTarget.extend({parentId:z.string().min(1),childId:z.string().min(1)}),description:'Remove a child from its bundle.',effects:['Unlink the child, remove an empty parent or recalculate bundle totals'],available:()=>true,authorize:()=>{},transports:[{method:'DELETE',path:'/api/quotes/:id/line-item-bundles/:parentId/children/:childId'}],preview:bundlePreview,async execute(a,{quoteId,parentId,childId},db){const organizationId=a.organizationId;await lineScope(a,quoteId,db,true);
       const [child] = await db.select({ id: quoteLineItems.id }).from(quoteLineItems).where(and(
         eq(quoteLineItems.id, childId), eq(quoteLineItems.quoteId, quoteId), eq(quoteLineItems.parentLineItemId, parentId),
       )).limit(1);
-      if (!child) return res.status(404).json({ message: "Bundle child not found" });
+      if (!child) throw new StaffOperationError(404,'Bundle child not found');
       await db.update(quoteLineItems).set({ parentLineItemId: null, lineItemRole: "standalone" }).where(eq(quoteLineItems.id, childId));
       const remaining = await db.select({ id: quoteLineItems.id }).from(quoteLineItems).where(eq(quoteLineItems.parentLineItemId, parentId));
       if (remaining.length === 0) await db.delete(quoteLineItems).where(eq(quoteLineItems.id, parentId));
-      else await recalculateQuoteBundleParent(parentId);
-      await refreshQuoteAggregateTotals(organizationId, quoteId);
-      return res.json({ success: true });
+      else await recalculateQuoteBundleParent(parentId,db);
+      await refreshQuoteAggregateTotals(organizationId,quoteId,db);
+      return {success:true};
+  }});operations.register(ungroupLine);
+  app.delete("/api/quotes/:id/line-item-bundles/:parentId/children/:childId", isAuthenticated, tenantContext, async(req:any,res)=>{
+    try{return res.json(await lineTransport(ungroupLine,req,{quoteId:req.params.id,parentId:req.params.parentId,childId:req.params.childId}));
     } catch (error: any) {
-      return res.status(500).json({ message: error?.message ?? "Failed to remove bundle child" });
+      return res.status(error.status??500).json({ message: error?.message ?? "Failed to remove bundle child" });
     }
   });
 
@@ -2689,41 +2671,49 @@ export function registerQuoteRoutes(
     }
   });
 
-  app.patch("/api/quotes/:id/line-items/:lineItemId/parent", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-      const { parentLineItemId } = z.object({ parentLineItemId: z.string().min(1).nullable() }).parse(req.body ?? {});
-      const quoteId = String(req.params.id);
-      const childId = String(req.params.lineItemId);
-      const quote = await storage.getQuoteById(organizationId, quoteId);
-      if (!quote) return res.status(404).json({ message: "Quote not found" });
-      if (!assertQuoteEditable(res, quote)) return;
-      const lines = await db.select().from(quoteLineItems).where(eq(quoteLineItems.quoteId, quoteId));
+  const targetLine=quoteTarget.extend({lineItemId:z.string().min(1)});
+  async function lineScope(a:ReturnType<typeof quoteRequestActor>,id:string,tx?:StaffOperationTransaction,tenantWide=false){
+    const query=(tx??db).select().from(quotes).where(and(eq(quotes.organizationId,a.organizationId),eq(quotes.id,id),tenantWide||internalQuoteRole(a.organizationRole)?undefined:eq(quotes.userId,a.userId))).limit(1);
+    const [q]=await(tx?query.for('update'):query);
+    if(!q)throw new StaffOperationError(404,'Quote not found');
+    if(isQuoteLocked(getQuoteWorkflowState(q)))throw new StaffOperationError(409,'Quote is locked');
+    return q;
+  }
+  async function lineSnapshot(a:ReturnType<typeof quoteRequestActor>,i:{quoteId:string;lineItemId?:string},tx?:StaffOperationTransaction,tenantWide=false){
+    const quote=await lineScope(a,i.quoteId,tx,tenantWide);
+    const query=(tx??db).select().from(quoteLineItems).where(eq(quoteLineItems.quoteId,i.quoteId)).orderBy(quoteLineItems.displayOrder,quoteLineItems.id);
+    const lines=await(tx?query.for('update'):query);
+    if(i.lineItemId&&!lines.some(l=>l.id===i.lineItemId))throw new StaffOperationError(404,'Line item not found');
+    return {quote,lines};
+  }
+  const parentLine=defineStaffProtected({id:'quotes.line_parent',input:targetLine.extend({parentLineItemId:z.string().min(1).nullable()}),version:'1',transports:[{method:'PATCH',path:'/api/quotes/:id/line-items/:lineItemId/parent'}],available:()=>true,description:'Change the parent of a quote line.',effects:['Update the line hierarchy and affected bundle totals','Record the parent change'],authorize:()=>{},
+    async preview(a,i,tx){const {quote,lines}=await lineSnapshot(a,i,tx,true);assertValidParentLink(lines as any,i.lineItemId,i.parentLineItemId);return {summary:'Change quote line parent',revision:String(quote.revision),details:{...i,lines:lines.map(l=>({id:l.id,parent:l.parentLineItemId,price:l.linePrice}))}};},
+    async execute(a,i,db){const {lines}=await lineSnapshot(a,i,db,true),{quoteId,lineItemId:childId,parentLineItemId}=i,organizationId=a.organizationId;
       assertValidParentLink(lines as any, childId, parentLineItemId);
       const child = lines.find((line) => line.id === childId)!;
       const priorParentId = child.parentLineItemId ? String(child.parentLineItemId) : null;
-      if (priorParentId === parentLineItemId) return res.json({ success: true, data: child });
+      if (priorParentId === parentLineItemId) return { success: true, data: child };
       const [updated] = await db.update(quoteLineItems).set({
         parentLineItemId,
         lineItemRole: parentLineItemId ? "child" : "standalone",
       }).where(eq(quoteLineItems.id, childId)).returning();
       for (const parentId of Array.from(new Set([priorParentId, parentLineItemId].filter(Boolean) as string[]))) {
-        await recalculateQuoteBundleParent(parentId);
+        await recalculateQuoteBundleParent(parentId,db);
       }
-      await refreshQuoteAggregateTotals(organizationId, quoteId);
+      await refreshQuoteAggregateTotals(organizationId, quoteId,db);
       await db.insert(auditLogs).values({
-        organizationId, userId: getUserId(req.user) ?? null, userName: getAuditUserName(req.user),
+        organizationId, userId:a.userId, userName:a.email,
         actionType: parentLineItemId ? "QUOTE_LINE_ITEM_PARENT_LINKED" : "QUOTE_LINE_ITEM_PARENT_UNLINKED",
         entityType: "quote_line_item", entityId: childId, entityName: child.productName,
         description: parentLineItemId ? "Quote line item linked to a parent line item." : "Quote line item unlinked from its parent.",
         newValues: { parentLineItemId }, oldValues: { parentLineItemId: priorParentId },
       } as any);
-      return res.json({ success: true, data: updated });
-    } catch (error: any) {
-      return res.status(error?.statusCode ?? 400).json({ success: false, message: error?.message ?? "Failed to update line item parent" });
-    }
-  });
+      return { success:true,data:updated };
+    }});
+  const reorderLine=defineStaffProtected({id:'quotes.line_order',version:'1',input:quoteTarget.extend({orderedIds:z.array(z.string().min(1)).min(1),expectedIds:z.array(z.string().min(1)).min(1)}),description:'Reorder an editable quote without changing prices.',transports:[{method:'PATCH',path:'/api/quotes/:id/line-items/order'}],available:()=>true,authorize:()=>{},effects:['Change display order only'],async preview(a,i,tx){const {quote,lines}=await lineSnapshot(a,i,tx);return {summary:'Reorder quote lines',revision:String(quote.revision),details:{before:lines.map(l=>l.id),after:i.orderedIds}};},async execute(a,i,tx){return {success:true,data:await persistQuoteLineOrder(tx as unknown as typeof db,{...i,organizationId:a.organizationId,userId:internalQuoteRole(a.organizationRole)?undefined:a.userId})};}});
+  operations.register(parentLine);operations.register(reorderLine);
+  async function lineTransport(op:any,req:any,input:any){const a=quoteRequestActor(req);return db.transaction(async tx=>{if(a.organizationRole)return operations.execute(op.id,a,input,tx);const i=op.input.parse(input);await op.authorize(a,i,tx);return op.execute(a,i,tx);});}
+  app.patch('/api/quotes/:id/line-items/:lineItemId/parent',isAuthenticated,tenantContext,async(req:any,res)=>{try{return res.json(await lineTransport(parentLine,req,{parentLineItemId:req.body.parentLineItemId,quoteId:req.params.id,lineItemId:req.params.lineItemId}));}catch(e:any){return res.status(e.status??e.statusCode??400).json({message:e.message});}});
 
   app.patch("/api/quotes/:id/line-items/order", isAuthenticated, tenantContext, async (req: any, res) => {
     try {
@@ -2733,49 +2723,20 @@ export function registerQuoteRoutes(
       const internal = ['owner', 'admin', 'manager', 'employee'].includes(normalizeRole(req.actorOrgRole ?? req.orgRole));
       if (!internal && !userId) return res.status(403).json({ message: "Not authorized" });
       const body = z.object({ orderedIds: z.array(z.string().min(1)).min(1), expectedIds: z.array(z.string().min(1)).min(1) }).strict().parse(req.body);
-      const data = await persistQuoteLineOrder(db, { organizationId, quoteId: String(req.params.id), userId: internal ? undefined : userId!, ...body });
-      return res.json({ success: true, data });
+      return res.json(await lineTransport(reorderLine,req,{quoteId:req.params.id,...body}));
     } catch (error: any) {
-      return res.status(error instanceof z.ZodError ? 400 : error?.statusCode ?? 500).json({ message: error?.message ?? "Unable to save Quote line order" });
+      return res.status(error instanceof z.ZodError ? 400 : error.status??error?.statusCode ?? 500).json({ message: error?.message ?? "Unable to save Quote line order" });
     }
   });
 
-  app.patch("/api/quotes/:id/line-items/:lineItemId", isAuthenticated, tenantContext, async (req: any, res) => {
-    const patchDiagnostics: Record<string, unknown> = {
-      quoteId: req.params?.id,
-      lineItemId: req.params?.lineItemId,
-      hasPriceOverride: hasQuoteLineItemOverridePatch(req.body),
-      priceOverrideMode: req.body?.priceOverrideMode ?? req.body?.priceOverride?.mode ?? null,
-      priceOverrideValueCents: req.body?.priceOverrideValueCents ?? req.body?.priceOverride?.valueCents ?? null,
-      overridePriceCents: req.body?.overridePriceCents ?? null,
-      pricingDriversChanged: null,
-    };
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-      patchDiagnostics.organizationId = organizationId;
-      const userId = getUserId(req.user);
-      patchDiagnostics.userId = userId ?? null;
-      const userRole = normalizeRole(req.actorOrgRole ?? req.orgRole);
-      const isInternalUser = ['owner', 'admin', 'manager', 'employee'].includes(userRole);
-      const { id, lineItemId } = req.params;
-      const lineItem = req.body;
-
-      // Internal users can update line items in any quote, customers only their own
-      const quote = await storage.getQuoteById(organizationId, id, isInternalUser ? undefined : userId);
-      if (!quote) {
-        return res.status(404).json({ message: "Quote not found" });
-      }
-
-      if (!assertQuoteEditable(res, quote)) return;
-
+  const patchFields=editLine.partial().extend({productName:text,isTemporary:z.boolean().optional(),width:numeric,height:numeric,quantity:numeric,overrideAt:text}).strict();
+  async function prepareLinePatch(a:ReturnType<typeof quoteRequestActor>,id:string,lineItemId:string,lineItem:any,tx?:StaffOperationTransaction){
+      const {organizationId,userId}=a;
+      const {quote,lines}=await lineSnapshot(a,{quoteId:id,lineItemId},tx);
       const updateData: any = {};
       const allowedStatus = ["draft", "active", "canceled"];
 
-      const currentLineItem = quote.lineItems?.find((li: any) => li.id === lineItemId);
-      if (!currentLineItem) {
-        return res.status(404).json({ message: "Line item not found" });
-      }
+      const currentLineItem:any=lines.find(l=>l.id===lineItemId)!;
 
       // Check if pricing-relevant fields actually changed (require repricing).
       // Editor hydration/save payloads include pricing fields even when unchanged;
@@ -2793,8 +2754,6 @@ export function registerQuoteRoutes(
             pbv2ExplicitSelections: lineItem.optionSelectionsJson?.selected,
           })
         : false;
-      patchDiagnostics.pricingDriversChanged = pricingFieldsChanged;
-      patchDiagnostics.pricingFieldPresent = pricingFieldPresent;
 
       let repricedBaseTotalCents: number | null = null;
       let pricingProduct: Awaited<ReturnType<typeof storage.getProductById>> | null = null;
@@ -2803,14 +2762,14 @@ export function registerQuoteRoutes(
         const { priceLineItem } = await import("../services/pricing/PricingService");
         const pricingProductId = lineItem.productId ?? currentLineItem.productId;
         pricingProduct = pricingProductId ? await storage.getProductById(organizationId, pricingProductId) : null;
-        if (!pricingProduct) return res.status(404).json({ message: "Product not found" });
+        if (!pricingProduct) throw new StaffOperationError(404,'Product not found');
         const pricingDimensions = dimensionsForProductPricing(
           pricingProduct,
           lineItem.width !== undefined ? lineItem.width : currentLineItem.width,
           lineItem.height !== undefined ? lineItem.height : currentLineItem.height,
         );
         if (!Number.isFinite(pricingDimensions.widthIn) || pricingDimensions.widthIn <= 0 || !Number.isFinite(pricingDimensions.heightIn) || pricingDimensions.heightIn <= 0) {
-          return res.status(400).json({ message: "width and height must be positive for this product" });
+          throw new StaffOperationError(400,'width and height must be positive for this product');
         }
 
         const pricingResult = await priceLineItem({
@@ -2873,9 +2832,6 @@ export function registerQuoteRoutes(
       // Existing-line sequence is owned exclusively by the atomic order endpoint.
       // Autosave payloads (including older clients) may carry a stale displayOrder.
       if (lineItem.isTemporary !== undefined) updateData.isTemporary = lineItem.isTemporary;
-      if (lineItem.quoteId !== undefined) updateData.quoteId = lineItem.quoteId;
-      if (lineItem.isTemporary !== undefined) updateData.isTemporary = lineItem.isTemporary;
-      if (lineItem.quoteId !== undefined) updateData.quoteId = lineItem.quoteId;
       // Line item enhancements (migrations 0039, 0040)
       if (lineItem.description !== undefined) updateData.description = lineItem.description;
       if (lineItem.productionNotes !== undefined) updateData.productionNotes = lineItem.productionNotes;
@@ -2894,10 +2850,7 @@ export function registerQuoteRoutes(
           (lineItem as any).priceOverrideValuePercent !== undefined);
 
       if (hasMalformedPriceOverride) {
-        return res.status(422).json({
-          message: "Invalid price override payload",
-          code: "INVALID_PRICE_OVERRIDE",
-        });
+        throw Object.assign(new StaffOperationError(422,'Invalid price override payload'),{code:'INVALID_PRICE_OVERRIDE'});
       }
 
       if (clearsPriceOverride) {
@@ -2951,13 +2904,12 @@ export function registerQuoteRoutes(
         updateData.overridePriceCents = overridePatch.overridePriceCents;
         const incomingOverrideAt = coerceLineItemOverrideAt((lineItem as any).overrideAt);
         updateData.overrideAt = incomingOverrideAt === undefined ? new Date() : incomingOverrideAt;
-        updateData.overrideByUserId = (lineItem as any).overrideByUserId !== undefined ? (lineItem as any).overrideByUserId : userId ?? null;
+        updateData.overrideByUserId = userId;
       }
       if ((lineItem as any).overrideReason !== undefined) updateData.overrideReason = (lineItem as any).overrideReason;
       if ((lineItem as any).overrideAt !== undefined && !clearsPriceOverride && !hasExplicitPriceOverride) {
         updateData.overrideAt = coerceLineItemOverrideAt((lineItem as any).overrideAt);
       }
-      if ((lineItem as any).overrideByUserId !== undefined) updateData.overrideByUserId = (lineItem as any).overrideByUserId;
       // Canonical routing intent (migration 0015)
       if (lineItem.requiresDesign !== undefined) updateData.requiresDesign = lineItem.requiresDesign === true;
       if (lineItem.requiresPrepress !== undefined) updateData.requiresPrepress = typeof lineItem.requiresPrepress === 'boolean' ? lineItem.requiresPrepress : null;
@@ -2967,33 +2919,44 @@ export function registerQuoteRoutes(
       }
 
       if (Object.keys(updateData).length === 0) {
-        return res.status(400).json({ message: "No supported line item fields to update" });
+        throw new StaffOperationError(400,'No supported line item fields to update');
       }
 
-      let proofManuallyOverridden = false;
+      return {quote,currentLineItem,updateData,async apply(tx:StaffOperationTransaction){let proofManuallyOverridden = false;
       const updatedLineItem = updatesProof
-        ? await db.transaction((tx) => new QuotesRepository(tx).updateLineItem(lineItemId, updateData, () => {
+        ? await new QuotesRepository(tx).updateLineItem(lineItemId, updateData, () => {
             proofManuallyOverridden = Boolean(currentLineItem.requiresProofApproval) || lineItem.productId !== undefined;
-          }))
-        : await storage.updateLineItem(lineItemId, updateData);
+          })
+        : await new QuotesRepository(tx).updateLineItem(lineItemId, updateData);
       if ((updatedLineItem as any).parentLineItemId) {
-        await recalculateQuoteBundleParent(String((updatedLineItem as any).parentLineItemId));
+        await recalculateQuoteBundleParent(String((updatedLineItem as any).parentLineItemId),tx);
       }
       if (proofManuallyOverridden) {
         await createProofApprovalManualOverrideAuditLog({
           organizationId,
           userId,
-          userName: getAuditUserName(req.user),
+          userName:a.email,executor:tx,
           entityType: "quote_line_item",
           entityId: String(updatedLineItem.id),
           entityName: (updatedLineItem as any).productName ?? null,
         });
       }
-      await refreshQuoteAggregateTotals(organizationId, id);
-      res.json(updatedLineItem);
+      await refreshQuoteAggregateTotals(organizationId,id,tx);
+      return projectQuoteRow(updatedLineItem);
+      }};
+  }
+  const patchLine=defineStaffProtected({id:'quotes.line_update',input:targetLine.extend({changes:patchFields}),version:'1',description:'Update a quote line using native PBV2 pricing, proof rules and override handling.',effects:['Update the selected line, recalculate bundle and quote totals, and audit proof overrides'],transports:[{method:'PATCH',path:'/api/quotes/:id/line-items/:lineItemId'}],available:()=>true,authorize:()=>{},
+    async preview(a,i,tx){const p=await prepareLinePatch(a,i.quoteId,i.lineItemId,i.changes,tx);const {pricedAt,overrideAt,pbv2SnapshotJson,...changes}=p.updateData;return {revision:String(p.quote.revision),summary:`Update ${p.currentLineItem.productName}`,details:projectQuoteRow({quoteId:i.quoteId,lineId:i.lineItemId,before:p.currentLineItem,changes})};},
+    async execute(a,i,tx){return (await prepareLinePatch(a,i.quoteId,i.lineItemId,i.changes,tx)).apply(tx);},
+  });operations.register(patchLine);
+  app.patch("/api/quotes/:id/line-items/:lineItemId", isAuthenticated, tenantContext, async (req: any, res) => {
+    try {
+      if(req.body.quoteId!==undefined&&req.body.quoteId!==req.params.id)throw new StaffOperationError(400,'Use a quote-scoped line edit');
+      return res.json(await lineTransport(patchLine,req,{quoteId:req.params.id,lineItemId:req.params.lineItemId,changes:patchFields.strip().parse(req.body)}));
     } catch (error) {
+      if(error instanceof StaffOperationError)return res.status(error.status).json({message:error.message,code:(error as any).code});
       console.error("[QUOTE_LINE_ITEM_PATCH_ERROR]", {
-        ...patchDiagnostics,
+        quoteId:req.params.id,lineItemId:req.params.lineItemId,
         errorName: (error as any)?.name,
         errorCode: (error as any)?.code,
         errorMessage: (error as Error)?.message,
@@ -3020,34 +2983,24 @@ export function registerQuoteRoutes(
     }
   });
 
-  app.delete("/api/quotes/:id/line-items/:lineItemId", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-      const userId = getUserId(req.user);
-      const userRole = normalizeRole(req.actorOrgRole ?? req.orgRole);
-      const isInternalUser = ['owner', 'admin', 'manager', 'employee'].includes(userRole);
-      const { id, lineItemId } = req.params;
-
-      // Internal users can delete line items from any quote, customers only their own
-      const quote = await storage.getQuoteById(organizationId, id, isInternalUser ? undefined : userId);
-      if (!quote) {
-        return res.status(404).json({ message: "Quote not found" });
-      }
-
-      if (!assertQuoteEditable(res, quote)) return;
-
-      const existingLineItem = quote.lineItems?.find((line: any) => line.id === lineItemId);
-      await storage.deleteLineItem(lineItemId);
+  const deleteLine=defineStaffProtected({id:'quotes.line_delete',input:targetLine,version:'1',description:'Remove a quote line and recalculate affected bundle and quote totals.',effects:['Delete the selected line and its empty bundle if applicable','Recalculate quote totals'],transports:[{method:'DELETE',path:'/api/quotes/:id/line-items/:lineItemId'}],available:()=>true,authorize:()=>{},
+    async preview(a,i,tx){const {quote,lines}=await lineSnapshot(a,i,tx);return {revision:String(quote.revision),summary:'Delete quote line',details:{quoteId:quote.id,lines:lines.map(l=>({id:l.id,parent:l.parentLineItemId,product:l.productName,price:l.linePrice})),delete:i.lineItemId}};},
+    async execute(a,i,db){const {lines}=await lineSnapshot(a,i,db);const {quoteId:id,lineItemId}=i,organizationId=a.organizationId;const existingLineItem=lines.find(l=>l.id===lineItemId)!;
+      await new QuotesRepository(db).deleteLineItem(lineItemId);
       if ((existingLineItem as any)?.parentLineItemId) {
         const parentId = String((existingLineItem as any).parentLineItemId);
         const remaining = await db.select({ id: quoteLineItems.id }).from(quoteLineItems).where(eq(quoteLineItems.parentLineItemId, parentId));
         if (remaining.length === 0) await db.delete(quoteLineItems).where(eq(quoteLineItems.id, parentId));
-        else await recalculateQuoteBundleParent(parentId);
+        else await recalculateQuoteBundleParent(parentId,db);
       }
-      await refreshQuoteAggregateTotals(organizationId, id);
-      res.json({ success: true });
+      await refreshQuoteAggregateTotals(organizationId,id,db);
+      return {success:true};
+    }});
+  operations.register(deleteLine);
+  app.delete("/api/quotes/:id/line-items/:lineItemId", isAuthenticated, tenantContext, async (req: any, res) => {
+    try {return res.json(await lineTransport(deleteLine,req,{quoteId:req.params.id,lineItemId:req.params.lineItemId}));
     } catch (error) {
+      if(error instanceof StaffOperationError)return res.status(error.status).json({message:error.message});
       console.error("Error deleting line item:", error);
       res.status(500).json({ message: "Failed to delete line item" });
     }
@@ -3071,9 +3024,10 @@ export function registerQuoteRoutes(
         maxQuantity: req.query.maxQuantity as string | undefined,
       };
 
-      const quotes = await storage.getAllQuotes(organizationId, filters);
+      const quotes = await operations.read(adminQuotes.id,staffActorFromRequest(req),filters);
       res.json(quotes);
     } catch (error) {
+      if(error instanceof StaffOperationError)return res.status(error.status).json({message:error.message});
       console.error("Error fetching all quotes:", error);
       res.status(500).json({ message: "Failed to fetch quotes" });
     }
@@ -3083,7 +3037,9 @@ export function registerQuoteRoutes(
     try {
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-      const quotes = await storage.getAllQuotes(organizationId);
+      const actor=staffActorFromRequest(req);
+      await operations.read(adminQuoteCsv.id,actor,{});
+      const quotes = await operations.read(adminQuotes.id,actor,{}) as Awaited<ReturnType<typeof storage.getAllQuotes>>;
 
       const csvHeader = "Quote Date,Quote ID,User Email,Customer Name,Product,Variant,Width,Height,Quantity,Selected Options,Options Cost,Line Price,Quote Total\n";
       const csvRows: string[] = [];
@@ -3130,6 +3086,7 @@ export function registerQuoteRoutes(
       res.setHeader("Content-Disposition", "attachment; filename=quotes-export.csv");
       res.send(csv);
     } catch (error) {
+      if(error instanceof StaffOperationError)return res.status(error.status).json({message:error.message});
       console.error("Error exporting quotes:", error);
       res.status(500).json({ message: "Failed to export quotes" });
     }

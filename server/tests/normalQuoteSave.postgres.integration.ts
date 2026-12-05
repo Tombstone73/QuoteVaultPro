@@ -226,6 +226,14 @@ describe("Quote customer snapshot contracts", () => {
     const save=await prepare('quotes.editor_form',{quoteId:chat.id,form:edit(chat.revision)});
     await request(f.app).patch(`/api/quotes/${native.id}/editor-save`).send(edit(native.revision)).expect(200);
     await save();expect((await stored(chat.id)).quote.label).toBe((await stored(native.id)).quote.label);
+    const chatLine=(await stored(chat.id)).lines[0],nativeLine=(await stored(native.id)).lines[0];
+    const change={quoteId:chat.id,lineItemId:chatLine.id,changes:{description:'Reviewed individual line'}};
+    const lineGo=await prepare('quotes.line_update',change);
+    await expect(db.transaction(async tx=>{await ops.execute('quotes.line_update',actor,change,tx);throw Error('rollback line');})).rejects.toThrow('rollback line');
+    expect((await stored(chat.id)).lines[0].description).toBe(chatLine.description);
+    await request(f.app).delete(`/api/quotes/${native.id}/line-items/${chatLine.id}`).expect(404);
+    await request(f.app).patch(`/api/quotes/${native.id}/line-items/${nativeLine.id}`).send(change.changes).expect(200);
+    await lineGo();expect((await stored(chat.id)).lines[0].description).toBe((await stored(native.id)).lines[0].description);
     const message={recipientEmail:'quote@example.test',attachPdf:false,subject:'Reviewed subject',body:'Synthetic content'};
     const args={quoteId:chat.id,requestKey:randomUUID(),message};
     const jobs=async()=>(await db.execute(sql`select id,status from quote_email_queue where quote_id=${chat.id}`)).rows;
