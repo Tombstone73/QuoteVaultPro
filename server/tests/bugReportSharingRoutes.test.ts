@@ -38,7 +38,6 @@ function zipEntries(buffer: Buffer): Map<string, Buffer> {
 
 jest.unstable_mockModule("../db", () => ({ db: { select } }));
 jest.unstable_mockModule('../services/assistant/assistantToolAdapters',()=>({createStage2AssistantToolAdapters:()=>({})}));
-jest.unstable_mockModule('../services/assistant/operatorCapabilityBindings',()=>({createOperatorCapabilityBindings:()=>[]}));
 jest.unstable_mockModule("../tenantContext", () => ({ getRequestOrganizationId: (req: { organizationId: string }) => req.organizationId }));
 jest.unstable_mockModule("../supabaseStorage", () => ({
   isSupabaseConfigured: () => true,
@@ -140,7 +139,7 @@ describe("bug report sharing routes", () => {
     const app=appFor('org_1','admin'),ops=staffOperationsFor(app);
     const {createCleanCapabilityGateway}=await import('../services/assistant/cleanCapabilityGateway');
     const gateway=createCleanCapabilityGateway({vision:false,staffOperations:ops});
-    const dispatch=(operation:string,args:Record<string,unknown>,role='admin',org='org_1')=>gateway.execute({toolName:'application.dispatch',arguments:{operation,arguments:args},context:{scope:{organizationId:org,userId:'user_1'},actor:{organizationRole:role},permissions:['assistant.internal_staff'],conversationId:'test'} as any});
+    const dispatch=(operation:string,args:Record<string,unknown>,role='admin',org='org_1')=>gateway.execute({toolName:'application.dispatch',arguments:{operation,arguments:args},context:{scope:{organizationId:org,userId:'user_1'},actor:{userId:'user_1',organizationRole:role},permissions:['assistant.internal_staff'],conversationId:'test'} as any});
     const screens=await dispatch('bugReports.screenshots',{id:'bug_1'});
     expect(screens).toMatchObject({status:'succeeded',result:{data:[{url:'/api/bug-reports/bug_1/screenshots/0'}]}});
     for(const [op,args] of [['bugReports.package',{id:'bug_1'}],['bugReports.screenshotFile',{id:'bug_1',index:0}]] as const){

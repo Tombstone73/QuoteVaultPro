@@ -10,7 +10,6 @@ const enqueue = jest.fn();
 const getCapabilities = jest.fn<(...args: any[]) => Promise<any>>();
 jest.unstable_mockModule('../db',()=>({db:{transaction:async(fn:any)=>fn({})}}));
 jest.unstable_mockModule('../services/assistant/assistantToolAdapters',()=>({createStage2AssistantToolAdapters:()=>({})}));
-jest.unstable_mockModule('../services/assistant/operatorCapabilityBindings',()=>({createOperatorCapabilityBindings:()=>[]}));
 
 class MockAiTriageBriefServiceError extends Error {
   statusCode: number;
@@ -154,7 +153,7 @@ describe("AI triage brief routes", () => {
   test('gateway returns only an authenticated PDF handoff and never queues a preview',async()=>{
     const ops=staffOperationsFor(buildApp()),{createCleanCapabilityGateway}=await import('../services/assistant/cleanCapabilityGateway');
     const gateway=createCleanCapabilityGateway({vision:false,staffOperations:ops});
-    const dispatch=(operation:string,args:Record<string,unknown>,role:string)=>gateway.execute({toolName:'application.dispatch',arguments:{operation,arguments:args},context:{scope:{organizationId:'org_1',userId:'user_1'},actor:{organizationRole:role},permissions:['assistant.internal_staff'],conversationId:'brief'} as any});
+    const dispatch=(operation:string,args:Record<string,unknown>,role:string)=>gateway.execute({toolName:'application.dispatch',arguments:{operation,arguments:args},context:{scope:{organizationId:'org_1',userId:'user_1'},actor:{userId:'user_1',organizationRole:role},permissions:['assistant.internal_staff'],conversationId:'brief'} as any});
     expect(await dispatch('support.triageBriefPdf',{id:'brief_1'},'admin')).toMatchObject({status:'succeeded',result:{data:{href:'/api/bug-reports/ai-triage-briefs/brief_1/pdf',requiresAuthentication:true}}});
     expect((await dispatch('support.triageBriefPdf',{id:'brief_1'},'member')).status).not.toBe('succeeded');
     expect((await dispatch('support.generateTriageBrief',{filters:{}},'member')).status).not.toBe('succeeded');

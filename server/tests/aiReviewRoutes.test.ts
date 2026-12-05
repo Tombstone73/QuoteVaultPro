@@ -11,7 +11,6 @@ const enqueue = jest.fn();
 const getCapabilities = jest.fn<(...args: any[]) => Promise<any>>();
 jest.unstable_mockModule('../db',()=>({db:{transaction:async(fn:any)=>fn({})}}));
 jest.unstable_mockModule('../services/assistant/assistantToolAdapters',()=>({createStage2AssistantToolAdapters:()=>({})}));
-jest.unstable_mockModule('../services/assistant/operatorCapabilityBindings',()=>({createOperatorCapabilityBindings:()=>[]}));
 jest.unstable_mockModule('../tenantContext',()=>({getRequestOrganizationId:(req:{organizationId:string})=>req.organizationId}));
 
 class MockAiReviewServiceError extends Error {
@@ -177,7 +176,7 @@ describe("AI review routes", () => {
     const {createCleanCapabilityGateway}=await import('../services/assistant/cleanCapabilityGateway');
     const gateway=createCleanCapabilityGateway({vision:false,staffOperations:registry});
     const actor={organizationId:'quota-test',userId:'user_1',organizationRole:'admin',permissions:['assistant.internal_staff']};
-    const dispatch=(operation:string,role:string)=>gateway.execute({toolName:'application.dispatch',arguments:{operation,arguments:{id:'target'}},context:{scope:{organizationId:actor.organizationId,userId:actor.userId},actor:{organizationRole:role},permissions:actor.permissions,conversationId:'quota'} as any});
+    const dispatch=(operation:string,role:string)=>gateway.execute({toolName:'application.dispatch',arguments:{operation,arguments:{id:'target'}},context:{scope:{organizationId:actor.organizationId,userId:actor.userId},actor:{userId:actor.userId,organizationRole:role},permissions:actor.permissions,conversationId:'quota'} as any});
     for(const operation of ['support.startBugReview','support.rerunBugReview']) {
       expect((await dispatch(operation,'member')).status).not.toBe('succeeded');
       expect(await dispatch(operation,'admin')).toMatchObject({status:'succeeded',presentation:{cards:[{kind:'action_proposal'}]}});

@@ -9,7 +9,6 @@ let role='admin';
 const select=()=>({from:()=>({where:()=>({limit:async()=>[{role}]})})});
 // Isolate unrelated legacy adapters; native dispatch uses the mounted Express registry.
 jest.unstable_mockModule('../services/assistant/assistantToolAdapters',()=>({createStage2AssistantToolAdapters:()=>({})}));
-jest.unstable_mockModule('../services/assistant/operatorCapabilityBindings',()=>({createOperatorCapabilityBindings:()=>[]}));
 jest.unstable_mockModule('../db',()=>({db:{select,transaction:async(fn:any)=>fn({select})}}));
 jest.unstable_mockModule('../storage/assistantKnowledge.repo',()=>({DrizzleAssistantKnowledgeRepository:class {
   search=search;recordFeedback=recordFeedback;
@@ -25,7 +24,7 @@ describe('knowledge staff routes',()=>{
   it('dispatches through the gateway and only prepares writes for review',async()=>{
     const {createCleanCapabilityGateway}=await import('../services/assistant/cleanCapabilityGateway');
     const gateway=createCleanCapabilityGateway({vision:false,staffOperations:ops});
-    const context={scope:{userId:'staff',organizationId:'org'},actor:{organizationRole:'admin'},permissions:['assistant.internal_staff'],conversationId:'conversation'} as any;
+    const context={scope:{userId:'staff',organizationId:'org'},actor:{userId:'staff',organizationRole:'admin'},permissions:['assistant.internal_staff'],conversationId:'conversation'} as any;
     role='admin';
     const result=await gateway.execute({toolName:'application.dispatch',arguments:{operation:'knowledge.search',arguments:{q:'ink'}},context});
     expect(result).toMatchObject({status:'succeeded',result:{data:[{documentId:'visible'}]}});
