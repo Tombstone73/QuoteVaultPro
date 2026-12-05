@@ -8,33 +8,36 @@ const { aiProviderResolver } = await import("../services/ai/aiProviderResolver")
 
 test.each([{ grants: [] }, { grants: ["finance:read", "catalog.read", "assistant.quotes.update_draft", "assistant.orders.create"] }])("staff capability report matches every gateway discovery page for $grants", async ({ grants }) => {
   const permissions = ["assistant.internal_staff", ...grants];
-  const context = { permissions, scope: {organizationId: 'org', userId: 'staff'}, actor: {userId: 'staff', email: null} } as AssistantOperatorTrustedContext;
-  const gateway = createCleanCapabilityGateway({ vision: true });
+  const context = { permissions, scope: {organizationId: 'org', userId: 'staff'}, actor: {userId: 'staff', organizationRole:'employee', email: null} } as AssistantOperatorTrustedContext;
+  const registry = (await import('./helpers/mountedQuoteOperations')).mountedQuoteOperations();
+  const gateway = createCleanCapabilityGateway({ vision: true, staffOperations:registry });
   const operations: { name: string; kind: string }[] = [];
   let offset: number | null = 0;
   do {
-    const response = await gateway.execute({ toolName: "application.discover", arguments: { offset }, context });
+    const response = await gateway.execute({ toolName: "application.discover", arguments: { offset, limit:3 }, context });
     const page = response.result!.data as { operations: typeof operations; nextOffset: number | null };
     operations.push(...page.operations);
     offset = page.nextOffset;
   } while (offset !== null);
-  expect(await getAssistantCapabilityProjection({...context.scope, organizationRole: null, permissions})).toEqual({
+  expect(operations.length).toBeGreaterThan(3);
+  expect(await getAssistantCapabilityProjection({...context.scope, organizationRole: 'employee', permissions},registry)).toEqual({
     readTools: operations.filter(tool => tool.kind === "read").map(tool => tool.name),
     preparationTools: operations.filter(tool => tool.kind === "preparation").map(tool => tool.name),
   });
 });
 
-test("customer, product and pricing discovery rechecks the current grants", async () => {
-  const gateway = createCleanCapabilityGateway({ vision: false });
+test("mounting quotes never installs unrelated customer and product read views", async () => {
+  const registry = (await import('./helpers/mountedQuoteOperations')).mountedQuoteOperations();
+  const gateway = createCleanCapabilityGateway({ vision: false, staffOperations:registry });
   const staff = "assistant.internal_staff";
   const discover = async (query: string, permissions: string[]) => {
-    const context = { scope: { organizationId: "org", userId: "staff" }, actor: { userId: "staff", email: null }, permissions, context: {}, correlationId: "fixture", conversationId: "fixture", goal: "discover" } as AssistantOperatorTrustedContext;
+    const context = { scope: { organizationId: "org", userId: "staff" }, actor: { userId: "staff", organizationRole:'employee', email: null }, permissions, context: {}, correlationId: "fixture", conversationId: "fixture", goal: "discover" } as AssistantOperatorTrustedContext;
     const result = await gateway.execute({ toolName: "application.discover", arguments: { query }, context });
     expect(result.status).toBe("succeeded");
     return (result.result!.data as { operations: { name: string }[] }).operations.map(tool => tool.name);
   };
   for (const name of ["customers.get_summary", "products.get_summary", "products.get_pricing"]) {
-    expect(await discover(name, [staff, "catalog.read", "finance.read"])).toContain(name);
+    expect(await discover(name, [staff, "catalog.read", "finance.read"])).not.toContain(name);
     if (name.startsWith("products.")) expect(await discover(name, [staff])).not.toContain(name);
   }
 });
@@ -42,9 +45,6 @@ test("customer, product and pricing discovery rechecks the current grants", asyn
 test('native quote configuration policy governs both the report and preparation choice discovery', async () => {
   const { quoteConfiguration } = await import('../operations/quoteChoices');
   const registry = (await import('./helpers/mountedQuoteOperations')).mountedQuoteOperations();
-  const { createOperatorCapabilityBindings } = await import('../services/assistant/operatorCapabilityBindings');
-  expect(createOperatorCapabilityBindings({ vision: false, staffOperations: registry }).some(binding => binding.tool.name === quoteConfiguration.id)).toBe(false);
-  expect(createOperatorCapabilityBindings({ vision:false }).filter(binding => binding.tool.name.startsWith('quotes.'))).toEqual([]);
   const gateway = createCleanCapabilityGateway({ vision: false, staffOperations: registry });
   for (const [organizationRole, visible] of [['employee', true], ['member', false]] as const) {
     const actor = { organizationId: 'org', userId: 'staff', organizationRole, permissions: ['assistant.internal_staff', 'assistant.quotes.create_draft'] };
@@ -59,13 +59,11 @@ test('native quote configuration policy governs both the report and preparation 
   }
 });
 
-test("product preparation reports a native field error and does not infer a target for a corrected edit", async () => {
+test.each(['products.apply_existing_operations','products.clone_to_inactive_draft'])("retired product binding %s is never a fallback", async (operation) => {
   const gateway = createCleanCapabilityGateway({ vision: false });
-  const operation = "products.apply_existing_operations";
   const context = { scope: { organizationId: "org", userId: "staff" }, actor: { userId: "staff", email: null }, permissions: ["assistant.internal_staff", "assistant.products.update_existing_product"], context: {}, correlationId: "product", conversationId: "chat", goal: "Update a product" } as AssistantOperatorTrustedContext;
   const dispatch = (workflowIntent: string) => gateway.execute({ toolName: "application.dispatch", arguments: { operation, arguments: { operations: [{ op: "update_product_configuration", changes: { workflowIntent } }] } }, context });
-  expect(await dispatch("not-a-workflow")).toMatchObject({ status: "rejected", failureCode: "invalid_arguments", validationIssuePaths: expect.arrayContaining(["operations.0.changes.workflowIntent"]) });
-  expect(await dispatch("standard_production")).toMatchObject({ status: "rejected", failureCode: "existing_product_target_unresolved" });
+  expect(await dispatch("standard_production")).toMatchObject({ status: "rejected" });
 });
 
 test("provider configuration never advertises web research to the clean operator", async () => {

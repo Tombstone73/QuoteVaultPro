@@ -1,8 +1,5 @@
 import { z } from 'zod';
-import { AssistantOrchestrationService, type AssistantToolExecutionAudit } from './orchestration';
-import { createStage2AssistantToolAdapters } from './assistantToolAdapters';
-import { assistantToolRegistry, isAuthorizedForAssistantTool } from './toolRegistry';
-import { createOperatorCapabilityBindings, type OperatorCapabilityBinding } from './operatorCapabilityBindings';
+import type { AssistantToolExecutionAudit } from './orchestration';
 import type { AssistantOperatorToolExecutor, AssistantOperatorTrustedContext } from './operatorRuntime';
 import { readInputJsonSchema } from './readToolDescriptor';
 import { StaffInputValidationError, StaffOperationError, type StaffOperationActor, type StaffOperationRegistry } from '../../operations';
@@ -24,11 +21,12 @@ const doors = [
 
 type AuthorizedOperations = {
   discovered: Awaited<ReturnType<StaffOperationRegistry['discover']>>;
-  entries: { name: string; kind: OperatorCapabilityBinding['kind']; description: string }[];
+  entries: { name: string; kind: 'preparation' | 'read'; description: string }[];
 };
 
 function staffActor(context: AssistantOperatorTrustedContext): StaffOperationActor {
   return { ...context.scope, organizationRole: context.actor.organizationRole ?? null, email: context.actor.email,
+    currentOrderId: context.context?.entityType === 'order' ? context.context.entityId ?? undefined : undefined,
     previewReads: context.actor.userId === context.scope.userId ? context.actor.previewReads : undefined,
     permissions: context.permissions, releasedDataset: releasedObservation(context), sourceContext: { conversationId: context.conversationId, activeAttachmentIds: context.activeAttachmentIds ?? [] } };
 }
@@ -39,56 +37,11 @@ export function createCleanCapabilityGateway(options: {
   staffOperations?: StaffOperationRegistry;
   recordHistoryCheck?: (check: NativeHistoryCheck) => void;
 }): AssistantOperatorToolExecutor & { listAuthorized(actor: StaffOperationActor): Promise<AuthorizedOperations> } {
-  const reads = new AssistantOrchestrationService(createStage2AssistantToolAdapters(), options.writeAudit);
-  const bindings = createOperatorCapabilityBindings(options);
-  type Context = AssistantOperatorTrustedContext;
-  type Operation = { name: string; description: string; kind: OperatorCapabilityBinding['kind']; permitted(ctx: Pick<Context, 'permissions'>): boolean;
-    inspect(ctx: Context): Promise<Record<string, unknown>>; execute(args: Record<string, unknown>, ctx: Context): ReturnType<AssistantOperatorToolExecutor['execute']> };
-  const operations = new Map<string, Operation>();
-  function register(op: Operation) {
-    if (operations.has(op.name) || doors.some(d => d.name === op.name)) throw new Error(`Duplicate capability binding: ${op.name}`);
-    operations.set(op.name, op);
-  }
-  // Mounted applications get these contracts exclusively from procurement. An
-  // accidental same-ID registration cannot replace the approved projection.
-  for (const def of Array.from(assistantToolRegistry.values())) {
-    // Investigation and header search are installed by the staff application. The
-    // external MCP bridge has a separate contract; it is never an ordinary fallback.
-    if (def.name === 'search.global' || def.name.startsWith('investigation.')) continue;
-    if (options.staffOperations && def.nativeOwner) {
-      if (options.staffOperations.kindOf(def.name) && !def.nativeOwner(options.staffOperations)) throw new Error(`Unexpected owner for ${def.name}`);
-      continue;
-    }
-    register({ name: def.name, description: def.description, kind: 'read',
-    permitted: ctx => isAuthorizedForAssistantTool(def.requiredPermission, ctx),
-    inspect: async () => ({ inputSchema: def.providerInputSchema ?? readInputJsonSchema(def.inputSchema), confirmation: 'not_required', ...(def.readSemantics && { coverage: def.readSemantics }) }),
-    execute: (args, ctx) => reads.executeTool(def.name, args, ctx),
-    });
-  }
-  for (const { tool, kind, permits, choiceReads } of bindings) {
-    const operation = tool.name;
-    register({ name: operation, description: tool.description, kind,
-      permitted: ctx => permits(ctx.permissions),
-      inspect: async ctx => {
-        const catalog = choiceReads && await listAuthorized(staffActor(ctx));
-        const visible = catalog && new Set(catalog.entries.map(op => op.name));
-        const nativeChoices = catalog?.discovered.filter(op => choiceReads?.includes(op.id));
-        if (nativeChoices?.length) options.recordHistoryCheck?.(captureCatalogCheck(nativeChoices));
-        return { inputSchema: tool.inputSchema, confirmation: kind === 'preparation' ? 'GO after review' : 'not_required',
-          ...(choiceReads && { choiceReads: choiceReads.filter(id => visible?.has(id)) }) };
-      },
-      execute: async (args, context) => {
-        return { toolName: operation, ...await tool.execute({ context, arguments: args }) };
-      },
-    });
-  }
   async function listAuthorized(actor: StaffOperationActor) {
     const staff = options.staffOperations;
     const discovered = actor.permissions.includes('assistant.internal_staff') && staff ? await staff.discover(actor) : [];
-    const mounted = new Set(staff?.coverage().map(op => op.id));
-    const native = discovered.map(op => ({ name: op.id, kind: op.kind === 'protected' ? 'preparation' as const : 'read' as const, description: op.description }));
-    const remaining = actor.permissions.includes('assistant.internal_staff') ? Array.from(operations.values()).filter(op => !mounted.has(op.name) && op.permitted(actor)) : [];
-    return { discovered, entries: [...native, ...remaining.map(({ name, kind, description }) => ({ name, kind, description }))] };
+    const entries = discovered.map(op => ({ name: op.id, kind: op.kind === 'protected' ? 'preparation' as const : 'read' as const, description: op.description }));
+    return { discovered, entries };
   }
   return {
     listAuthorized,
@@ -156,11 +109,7 @@ export function createCleanCapabilityGateway(options: {
           return {toolName: id, status: 'failed', warning: 'PrintersHero could not complete this request. Check the inputs or try again.'};
         }
       }
-      const op = typeof args.operation === 'string' && operations.get(args.operation);
-      if (!op || !op.permitted(context)) return rejected;
-      if (toolName === 'application.inspect') return inspect.safeParse(args).success ? success({ name: op.name, kind: op.kind, description: op.description, ...await op.inspect(context) }) : rejected;
-      const parsed = dispatch.safeParse(args);
-      return parsed.success ? op.execute(parsed.data.arguments, context) : rejected;
+      return rejected;
     },
   };
 }

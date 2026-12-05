@@ -94,7 +94,7 @@ import { portalContext, tenantContext, getPortalCustomer } from "../tenantContex
 import { recomputeOrderBillingStatus } from "../services/orderBillingService";
 import { staffOperationsFor, staffActorFromRequest, StaffOperationError } from '../operations';
 import { quoteConversion, legacyQuoteConversion } from '../operations/quoteConversion';
-import { orderDetail, orderDeadline, orderCancellationEligibility, orderDesignBilling, orderListNote, setOrderListNote, projectStaffOrder, orderListInput, orderListContract, orderDiagnostic, reorderOrderLines, orderUpsPayer, voidOrderComponent, editOrderMetadata } from '../operations/orders';
+import { registerCurrentOrderStatus, orderDetail, orderDeadline, orderCancellationEligibility, orderDesignBilling, orderListNote, setOrderListNote, projectStaffOrder, orderListInput, orderListContract, orderDiagnostic, reorderOrderLines, orderUpsPayer, voidOrderComponent, editOrderMetadata } from '../operations/orders';
 import { getInitialWorkflowState, transitionLineItemWorkflowState } from "../services/lineItemWorkflowService";
 import { hasSavedLineProductChange, hasSavedLineRoutingChange, savedLineRequirementConflict } from "@shared/savedLineRouting";
 import { lockWorkflowLines } from "../services/workflowMutationLock";
@@ -225,7 +225,7 @@ import { shouldAutoScheduleCreatedOrderLineItem } from "../services/orderLineIte
 import { assignPromotedCustomerUpload, CustomerUploadReviewError, designateCustomerUploadArtworkSide, promoteCustomerUpload, reviewCustomerUpload, selectAssignedCustomerUploadForArtwork, selectCustomerUploadPrimaryArtworkCandidate } from "../services/customerUploadReview.service";
 import { duplicateMaterial, prepareDuplicateMaterial, DuplicateMaterialError } from "../services/materialDuplicationService";
 import { createHash, randomUUID } from 'node:crypto';
-import { orderEntryChoices, orderEntryInput, pricedOrderEntry } from '../operations/orderEntry';
+import { orderEntryChoices, orderEntryInput, pricedOrderEntry, investigateOrderEntry,previousOrderEntry } from '../operations/orderEntry';
 import { reopenStaffOrder, cancelStaffOrder, closeStaffOrder } from '../operations/orders';
 import { orderPayerHandoff } from '../operations/orders';
 import { commercialFields,orderCommercialHeaderOperation } from '../operations/orderCommercialHeader';
@@ -1324,6 +1324,7 @@ export async function registerOrderRoutes(
     staffOps.register(quoteConversion);
     staffOps.register(legacyQuoteConversion);
     for (const op of [orderDetail, orderDeadline, orderCancellationEligibility, orderDesignBilling, orderListNote, setOrderListNote, orderDiagnostic, reorderOrderLines, orderUpsPayer, voidOrderComponent, editOrderMetadata]) staffOps.register(op);
+    registerCurrentOrderStatus(staffOps);
     registerBillingOwnershipRoutes(app, { isAuthenticated, tenantContext });
 
     // This route family always runs after tenantContext. Keep saved-order line
@@ -2831,6 +2832,7 @@ export async function registerOrderRoutes(
     }
     const entryKey=(actor:StaffOperationActor,input:z.infer<typeof orderEntryInput>)=>JSON.stringify([actor.organizationId,actor.userId,input]);
     const configuredCreate = defineStaffProtected({id:'orders.createConfigured',description:'Create a staff order from current product configuration and exact commercial review.',version:'1',input:orderEntryInput,
+        choices:actor=>({choiceReads:[investigateOrderEntry.id,orderEntryChoices.id,...(actor.permissions.includes('assistant.orders.create')?[previousOrderEntry.id]:[])]}),
         transports:[{method:'POST',path:'/api/orders'}],available:()=>true,authorize:()=>{},effects:['Create one numbered commercial order with its priced lines and audits','Queue initial proof reconciliation, staged artwork promotion, and the reviewed routing choice'],
         authorizeReceipt:async(actor,input,tx)=>{
             const req=prepareStaffOrderCreateRequest(actor.organizationId,actor.userId,input.requestId,buildOrderCreationFingerprint({route:'POST /api/orders',body:input}));
@@ -2857,7 +2859,9 @@ export async function registerOrderRoutes(
             return {success:true,orderId:result.replayed?result.receipt.orderId:result.order.id,followUp:'See the saved order for artwork and routing status.'};
         }
     });
-    staffOps.register(configuredCreate);staffOps.register(orderEntryChoices);
+    staffOps.register(configuredCreate);staffOps.register(orderEntryChoices);staffOps.register(investigateOrderEntry);staffOps.register(previousOrderEntry);
+    app.post('/api/orders/check-entry-fields',isAuthenticated,tenantContext,async(req:any,res)=>{try{res.json(await staffOps.read(investigateOrderEntry.id,staffActorFromRequest(req),req.body));}catch(e){res.status(e instanceof StaffOperationError?e.status:500).json({message:'Could not check order fields.'});}});
+    app.get('/api/assistant/conversations/:conversationId/order-entry',isAuthenticated,tenantContext,async(req:any,res)=>{try{const actor=staffActorFromRequest(req);res.json(await staffOps.read(previousOrderEntry.id,{...actor,sourceContext:{conversationId:req.params.conversationId,activeAttachmentIds:[]}},{}));}catch(e){res.status(e instanceof StaffOperationError?e.status:500).json({message:'Order preparation unavailable.'});}});
     app.get('/api/orders/entry-choices/:productId',isAuthenticated,tenantContext,async(req:any,res)=>{try{const selections=req.query.selections?JSON.parse(req.query.selections):undefined;res.json(await staffOps.read(orderEntryChoices.id,staffActorFromRequest(req),{productId:req.params.productId,selections}));}catch(e){res.status(e instanceof StaffOperationError?e.status:400).json({message:'Order entry choices unavailable.'});}});
     app.post("/api/orders", isAuthenticated, tenantContext, async (req: any, res) => {
         try {

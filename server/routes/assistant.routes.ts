@@ -175,6 +175,9 @@ export interface AssistantRouteDependencies {
   enablement?: Parameters<typeof requireAssistantEnabled>[0];
   service?: AssistantService;
   repository?: AssistantRepository;
+  capabilities?: ConstructorParameters<typeof AssistantService>[1];
+  decisionProvider?: ConstructorParameters<typeof AssistantService>[2];
+  providerResolver?: ConstructorParameters<typeof AssistantService>[3];
 }
 
 import { staffActorFromRequest, staffOperationsFor, StaffOperationError } from '../operations';
@@ -192,8 +195,8 @@ export function registerAssistantRoutes(
   operations.register(compareAttachment);
   const service = dependencies.service ?? new AssistantService(
     repository,
-    new OrganizationAssistantCapabilityResolver(),
-    undefined, undefined, staffOperationsFor(app),
+    dependencies.capabilities ?? new OrganizationAssistantCapabilityResolver(),
+    dependencies.decisionProvider, dependencies.providerResolver, operations,
   );
   const { isAuthenticated, tenantContext } = middleware;
   const scoped = [isAuthenticated, tenantContext];

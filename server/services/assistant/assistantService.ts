@@ -412,7 +412,7 @@ export class AssistantService {
       if (!result?.provenance || observation.presentation?.cards.length || observation.status !== "succeeded" && observation.status !== "partial") continue;
       const links = result.provenance.sourceLinks.slice(0, 10);
       if (links.length) cards.push({ kind: "partial_result", title: observation.toolName, summary: "Sources used in this response.", sourceLinks: links });
-      if (registeredReadToolNames.has(observation.toolName) && mayPersistTrustedObservation(observation.toolName) && Buffer.byteLength(JSON.stringify(result.data) ?? "") <= MAX_TRUSTED_OPERATOR_OBSERVATION_BYTES) {
+      if ((registeredReadToolNames.has(observation.toolName) || this.staffOperations?.retainsProjection(observation.toolName)) && mayPersistTrustedObservation(observation.toolName) && Buffer.byteLength(JSON.stringify(result.data) ?? "") <= MAX_TRUSTED_OPERATOR_OBSERVATION_BYTES) {
         evidence.observations.push({ toolName: observation.toolName, data: result.data, capturedAt: result.provenance.freshness.capturedAt });
       }
     }

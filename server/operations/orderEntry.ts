@@ -1,17 +1,17 @@
-import { and, eq } from 'drizzle-orm';
+import { and, desc, eq, inArray } from 'drizzle-orm';
 import { z } from 'zod';
-import { customers, customerContacts, products, pbv2TreeVersions } from '@shared/schema';
+import { customers, customerContacts, products, pbv2TreeVersions,assistantOrderIntakeSessions } from '@shared/schema';
 import type { OptionTreeV2 } from '@shared/optionTreeV2';
 import { resolveProductMeasurement } from '@shared/productMeasurementMode';
 import { getPbv2SelectionKey } from '@shared/inboundOrderPbv2Options';
-import { dynamicChoiceEvidence, fingerprint } from './readEvidence';
+import { dynamicChoiceEvidence, fingerprint,pureReadEvidence } from './readEvidence';
 import { db } from '../db';
 import { priceLineItem } from '../services/pricing/PricingService';
 import { canonicalDefaultOrderSelections, orderIntakeOptionGroups } from '../services/assistant/orderIntakeSelections';
 import { orderPreparationHeaderSchema } from '../services/assistant/orderPreparationContract';
 import { boundedStaffDocument } from './boundedStaffDocument';
 import { orderDeadlineStateSchema } from '@shared/orderDeadline';
-import { defineStaffRead, StaffOperationError } from './index';
+import { defineStaffRead, StaffOperationError,type StaffOperationActor } from './index';
 
 const id = z.string().min(1).max(128);
 const selections = z.array(z.object({key:id,value:z.string().min(1).max(256)}).strict()).max(100);
@@ -25,6 +25,49 @@ const entryHeader=orderPreparationHeaderSchema.pick({customerId:true,contactId:t
 export const orderEntryInput = z.object({ requestId:z.string().uuid(), header:entryHeader, routeAfterSave:z.enum(['route_eligible','save_only']).optional(),
   lines:z.array(config.extend({quantity:z.number().int().positive().max(1000000),width:z.number().positive().optional(),height:z.number().positive().optional(),description:z.string().max(2000).optional(),uploads:z.array(upload).max(20).optional()})).min(1).max(100),
 }).strict();
+
+const entryGrant=(actor:StaffOperationActor)=>actor.permissions.includes('assistant.orders.create');
+const draftLine=orderEntryInput.shape.lines.element.partial();
+const draftInput=z.object({header:entryHeader.optional(),lines:z.array(draftLine).max(100).optional()}).strict();
+export const investigateOrderEntry=defineStaffRead({id:'orders.checkEntryFields',description:'Check incomplete order-entry fields. Returns missing or invalid field paths and visible configured choices; does not persist or price an order. Use orders.createConfigured for the final review.',input:draftInput,available:()=>true,authorize:()=>{},transports:[{method:'POST',path:'/api/orders/check-entry-fields'}],
+  async read(actor,{header,lines}){
+    const issues:{path:string;message:string}[]=[],choices:{index:number;groups:Awaited<ReturnType<typeof entryChoices>>['groups']}[]=[];
+    if(!header?.customerId&&!header?.contactId)issues.push({path:'header.customerId',message:'Select a customer or contact.'});
+    if(header?.customerId){const [row]=await db.select({id:customers.id}).from(customers).where(and(eq(customers.organizationId,actor.organizationId),eq(customers.id,header.customerId))).limit(1);if(!row)issues.push({path:'header.customerId',message:'Customer is unavailable.'});}
+    if(header?.contactId){const [row]=await db.select({customerId:customerContacts.customerId}).from(customerContacts).where(and(eq(customerContacts.organizationId,actor.organizationId),eq(customerContacts.id,header.contactId))).limit(1);if(!row||(header.customerId&&row.customerId!==header.customerId))issues.push({path:'header.contactId',message:'Contact is unavailable for this customer.'});}
+    if(!lines?.length)issues.push({path:'lines',message:'Add at least one line.'});
+    for(let index=0;index<(lines?.length??0);index++){const line=lines![index],path=`lines.${index}`;
+      if(!line.quantity)issues.push({path:`${path}.quantity`,message:'Specify a positive quantity.'});
+      if(!line.productId){issues.push({path:`${path}.productId`,message:'Select an active product.'});continue;}
+      try{const {groups,product,tree}=await configuration(actor.organizationId,{productId:line.productId,selections:line.selections});choices.push({index,groups});
+        for(const group of groups)if(!line.selections?.some(s=>s.key===group.selectionKey))issues.push({path:`${path}.selections`,message:`Select ${group.label}.`});
+        const size=resolveProductMeasurement(product,tree,line.width??null,line.height??null);if(size.requiresEnteredDimensions){if(!line.width)issues.push({path:`${path}.width`,message:'Supply finished width in inches.'});if(!line.height)issues.push({path:`${path}.height`,message:'Supply finished height in inches.'});}
+      }catch(e){if(!(e instanceof StaffOperationError))throw e;issues.push({path:`${path}.${e.status===404?'productId':'selections'}`,message:e.message});}
+    }
+    return {issues,choices,next:issues.length?'Collect the missing fields.':'Request a fresh orders.createConfigured review; prices, artwork and policy are checked there.'};
+  }});
+
+// Persisted conversations may predate the native review format. Do not execute, mutate,
+// or expose their raw intake JSON; in particular, do not turn an old ready card into a second order.
+async function pendingEntry(actor:StaffOperationActor){
+  const conversationId=actor.sourceContext?.conversationId;
+  if(!conversationId||!entryGrant(actor))throw new StaffOperationError(403,'Order preparation unavailable.');
+  const [row]=await db.select({id:assistantOrderIntakeSessions.id,intake:assistantOrderIntakeSessions.intakeJson,status:assistantOrderIntakeSessions.status}).from(assistantOrderIntakeSessions).where(and(eq(assistantOrderIntakeSessions.organizationId,actor.organizationId),eq(assistantOrderIntakeSessions.userId,actor.userId),eq(assistantOrderIntakeSessions.conversationId,conversationId),inArray(assistantOrderIntakeSessions.status,['collecting','preview_ready']))).orderBy(desc(assistantOrderIntakeSessions.updatedAt)).limit(1);
+  if(!row)return {status:'none'};
+  if(row.status==='preview_ready')return {status:'existing_review',next:'Use the existing review card in this conversation. Do not submit a new order.'};
+  const prior=row.intake as Record<string,any>;
+  if(prior?.kind!=='direct'||prior.purchaseOrder||prior.customerPoTotalCents!=null)return {status:'existing_workflow',next:'Resume the original proposal in its native review; do not discard document evidence or pricing decisions.'};
+  const header={...prior.header,customerId:prior.customerId,contactId:prior.contactId,dueDate:prior.dueDate};
+  const parsed=entryHeader.safeParse(header),rows=prior.preparationLines??prior.lines;
+  if(!parsed.success||!Array.isArray(rows)||rows.length>100)return {status:'existing_workflow',next:'The saved fields require the original order review.'};
+  const lines=[];
+  for(const row of rows){if(!row||row.overridePriceCents!=null||row.productionNotes||row.optionsText||row.entry?.overridePriceCents!=null||row.entry?.productionNotes||row.entry?.optionsText)return {status:'existing_workflow',next:'Preserve the saved pricing, notes or option instructions in the original order review.'};
+    const values=row.optionSelections??Object.fromEntries(Object.entries(row.pbv2Selections?.selected??{}).filter(([k])=>['explicit','default_accepted'].includes(row.pbv2SelectionSources?.[k])).map(([k,v])=>[k,(v as {value:unknown}).value]));
+    const line=draftLine.safeParse({productId:row.productId??undefined,quantity:row.quantity??undefined,width:row.width??undefined,height:row.height??undefined,description:row.description??row.entry?.description,selections:Object.entries(values).map(([key,value])=>({key,value}))});if(!line.success)return {status:'existing_workflow',next:'The saved configuration requires the original order review.'};lines.push(line.data);
+  }
+  return {status:'collecting',draft:{requestId:row.id,header:parsed.data,lines,routeAfterSave:'save_only'},next:'Keep the request ID. Verify fields and live choices with orders.checkEntryFields, fill only the missing information, then request a new native review.'};
+}
+export const previousOrderEntry=defineStaffRead({id:'orders.pendingEntry',description:'Read an earlier pending order in this same staff conversation without changing its historical command or approval.',available:entryGrant,authorize:()=>{},input:z.object({}).strict(),transports:[{method:'GET',path:'/api/assistant/conversations/:conversationId/order-entry'}],evidence:pureReadEvidence({},pendingEntry),read:pendingEntry});
 
 async function configuration(organizationId:string, input:z.infer<typeof config>, selectorHashes?:string[]) {
   const [row] = await db.select({product:products, tree:pbv2TreeVersions.treeJson}).from(products).innerJoin(pbv2TreeVersions,and(eq(pbv2TreeVersions.organizationId,products.organizationId),eq(pbv2TreeVersions.productId,products.id),eq(pbv2TreeVersions.id,products.pbv2ActiveTreeVersionId),eq(pbv2TreeVersions.status,'ACTIVE')))
