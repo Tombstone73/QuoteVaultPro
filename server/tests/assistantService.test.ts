@@ -303,7 +303,10 @@ describe("AssistantService", () => {
     const message = {turnId:'turn',structuredCards:[card]} as any;
     const registry = {preview:jest.fn(async () => snapshot), authorizeReceipt:jest.fn(async () => {}), execute:jest.fn()};
     await verifyNativeHistory(checks,message,staff,owner.conversationId,registry as any);
-    registry.authorizeReceipt.mockRejectedValueOnce(new Error('no longer owner'));
+    // A pending review must reauthorize the actual inputs and row in the
+    // native preview; there need not be a successful execution receipt yet.
+    expect(registry.authorizeReceipt).not.toHaveBeenCalled();
+    registry.preview.mockRejectedValueOnce(new Error('no longer owner'));
     await expect(verifyNativeHistory(checks,message,staff,owner.conversationId,registry as any)).rejects.toThrow();
     await expect(verifyNativeHistory([],message,staff,owner.conversationId,registry as any)).rejects.toThrow();
     expect(registry.execute).not.toHaveBeenCalled();

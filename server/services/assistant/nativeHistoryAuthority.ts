@@ -40,7 +40,8 @@ export async function verifyNativeHistory(checks: NativeHistoryCheck[], message:
       if (cards.length !== 1 || !message.turnId) throw new Error('Missing saved review');
       const review = readNativeReview(cards[0].plan, {...actor, conversationId, turnId: message.turnId});
       if (review.proposalId !== check.proposalId || review.operation !== check.operation) throw new Error('Review changed');
-      await staff.authorizeReceipt(review.operation, actor, review.snapshot);
+      // This card describes a proposal, not a completed receipt. Its target may
+      // not exist until GO. Native preview checks current authority, input and state.
       if (fingerprint(await staff.preview(review.operation, actor, review.snapshot.input)) !== fingerprint(review.snapshot)) throw new Error('Review no longer visible');
     } else if (fingerprint(await staff.inspect(check.operation,actor))!==check.digest) throw new Error('Historical operation changed');
   }
