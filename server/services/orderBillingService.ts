@@ -1,6 +1,6 @@
 import { db } from '../db';
 import { orders, orderLineItems, organizations, products } from '../../shared/schema';
-import { and, eq, sql } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 
 export type BillingReadyPolicy = 'all_line_items_done' | 'manual' | 'none';
 
@@ -73,15 +73,16 @@ export async function getBillingReadyPolicyForOrg(organizationId: string, execut
   return policy ?? 'all_line_items_done';
 }
 
-export async function recomputeOrderBillingStatus(params: {
+type BillingScope = {
   organizationId: string;
   orderId: string;
   executor?: any;
-}): Promise<{ updated: boolean; from?: OrderBillingStatus; to?: OrderBillingStatus } | { updated: false } > {
+};
+
+/** Calculation only. Timestamps are written by recomputeOrderBillingStatus, never by readers. */
+export async function readOrderBillingDecision(params: BillingScope) {
   const { organizationId, orderId } = params;
   const executor = params.executor ?? db;
-
-  const now = new Date();
 
   const [order] = await executor
     .select({
@@ -96,46 +97,15 @@ export async function recomputeOrderBillingStatus(params: {
     .where(and(eq(orders.id, orderId), eq(orders.organizationId, organizationId)))
     .limit(1);
 
-  if (!order) return { updated: false };
+  if (!order) return undefined;
 
   // Never auto-change once billed
-  if ((order.billingStatus as any) === 'billed') return { updated: false };
-
   const current = (order.billingStatus as OrderBillingStatus) ?? 'not_ready';
+  if (current === 'billed') return { order, current, target: current };
 
   // Override is a manual force-ready switch.
   // If override is active, ensure status + timestamps are consistent.
-  if (order.billingReadyOverride) {
-    const updates: any = { updatedAt: sql`now()` as any };
-    let changed = false;
-
-    if (current !== 'ready') {
-      updates.billingStatus = 'ready';
-      changed = true;
-    }
-
-    if (!order.billingReadyAt) {
-      updates.billingReadyAt = now as any;
-      changed = true;
-    }
-
-    if (!order.billingReadyOverrideAt) {
-      updates.billingReadyOverrideAt = now as any;
-      changed = true;
-    }
-
-    if (!changed) return { updated: false };
-
-    await executor
-      .update(orders)
-      .set(updates)
-      .where(and(eq(orders.id, orderId), eq(orders.organizationId, organizationId)));
-
-    return { updated: true, from: current, to: 'ready' };
-  }
-
-  // If override is not active, clear any lingering override timestamp (defensive).
-  const shouldClearOverrideAt = !!order.billingReadyOverrideAt;
+  if (order.billingReadyOverride) return { order, current, target: 'ready' as const };
 
   // Policy precedence: per-order column first; fallback to org default ONLY if NULL/empty.
   const rawOrderPolicy = typeof order.billingReadyPolicy === 'string' ? order.billingReadyPolicy.trim() : null;
@@ -169,11 +139,22 @@ export async function recomputeOrderBillingStatus(params: {
     target = 'not_ready';
   }
 
+  return { order, current, target };
+}
+
+export async function recomputeOrderBillingStatus(params: BillingScope): Promise<{ updated: boolean; from?: OrderBillingStatus; to?: OrderBillingStatus }> {
+  const decision = await readOrderBillingDecision(params);
+  if (!decision || decision.current === 'billed') return { updated: false };
+  const { current, order, target } = decision;
+  const { organizationId, orderId, executor = db } = params;
+  const now = new Date();
+  const shouldClearOverrideAt = !order.billingReadyOverride && !!order.billingReadyOverrideAt;
+  const shouldSetOverrideAt = order.billingReadyOverride && !order.billingReadyOverrideAt;
   const shouldUpdateStatus = current !== target;
   const shouldSetReadyAt = target === 'ready' && !order.billingReadyAt;
   const shouldClearReadyAt = target !== 'ready' && !!order.billingReadyAt;
 
-  if (!shouldUpdateStatus && !shouldSetReadyAt && !shouldClearReadyAt && !shouldClearOverrideAt) {
+  if (!shouldUpdateStatus && !shouldSetReadyAt && !shouldClearReadyAt && !shouldClearOverrideAt && !shouldSetOverrideAt) {
     return { updated: false };
   }
 
@@ -182,6 +163,7 @@ export async function recomputeOrderBillingStatus(params: {
   if (shouldSetReadyAt) updates.billingReadyAt = now as any;
   if (shouldClearReadyAt) updates.billingReadyAt = null;
   if (shouldClearOverrideAt) updates.billingReadyOverrideAt = null;
+  if (shouldSetOverrideAt) updates.billingReadyOverrideAt = now;
 
   await executor
     .update(orders)

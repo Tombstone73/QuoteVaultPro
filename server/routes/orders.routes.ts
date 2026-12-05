@@ -88,7 +88,7 @@ import { SupabaseStorageService, isSupabaseConfigured } from "../supabaseStorage
 import { ensureCustomerForUser } from "../db/syncUsersToCustomers";
 import { updateOrderFulfillmentStatus } from "../fulfillmentService";
 import { portalContext, tenantContext, getPortalCustomer } from "../tenantContext";
-import { recomputeOrderBillingStatus } from "../services/orderBillingService";
+import { readOrderBillingDecision, recomputeOrderBillingStatus } from "../services/orderBillingService";
 import { listOrderDesignBillingVisibility } from "../services/designCostSummaryService";
 import { getInitialWorkflowState, transitionLineItemWorkflowState } from "../services/lineItemWorkflowService";
 import { hasSavedLineProductChange, hasSavedLineRoutingChange, savedLineRequirementConflict } from "@shared/savedLineRouting";
@@ -2197,15 +2197,15 @@ export async function registerOrderRoutes(
         try {
             const organizationId = getRequestOrganizationId(req);
             if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-            // Billing readiness is derived from current line-item workflow and pricing.
-            // Recompute on read so service/fee lines cannot remain visibly stale after
-            // their product configuration or price was corrected.
-            await recomputeOrderBillingStatus({ organizationId, orderId: req.params.id });
             const order = await storage.getOrderById(organizationId, req.params.id);
             if (!order) {
                 return res.status(404).json({ message: "Order not found" });
             }
-            res.json((await projectOrderShipmentTracking(organizationId, await projectOrderCreditHolds(organizationId, [order])))[0]);
+            const billing = await readOrderBillingDecision({ organizationId, orderId: order.id });
+            // Financial eligibility can change after a product edit. Display today's
+            // decision, but never write the order or manufacture event times on GET.
+            const detail = { ...order, billingStatus: billing?.target ?? order.billingStatus };
+            res.json((await projectOrderShipmentTracking(organizationId, await projectOrderCreditHolds(organizationId, [detail])))[0]);
         } catch (error) {
             console.error("Error fetching order:", error);
             res.status(500).json({ message: "Failed to fetch order" });
