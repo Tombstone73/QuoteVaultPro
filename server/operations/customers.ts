@@ -201,10 +201,11 @@ export const profileFields = updateCustomerSchema.pick({companyName:true,email:t
   shippingStreet1: text.max(255).optional(), shippingStreet2: text.max(255).optional(), shippingCity: text.max(255).optional(), shippingState: text.max(255).optional(),
   shippingPostalCode: text.max(64).optional(), shippingCountry: text.max(255).optional() }).strict().refine(p => Object.keys(p).length > 0);
 
-export async function authorizeProfileReferences(actor:{organizationId:string},patch:{sourceContactId?:string|null;assignedTo?:string|null},tx?:StaffOperationTransaction){
+export async function authorizeProfileReferences(actor:{organizationId:string},patch:{sourceContactId?:string|null;assignedTo?:string|null;linkedAccountId?:string|null;mergedIntoCustomerId?:string|null;mergedByUserId?:string|null},tx?:StaffOperationTransaction){
   const runner=tx??db;
   if(patch.sourceContactId){const q=runner.select({id:customerContacts.id}).from(customerContacts).where(and(eq(customerContacts.id,patch.sourceContactId),eq(customerContacts.organizationId,actor.organizationId)));if(!(await(tx?q.for('share'):q)).length)throw new StaffOperationError(404,'Source contact unavailable in this organization.');}
-  if(patch.assignedTo){const q=runner.select({id:userOrganizations.userId}).from(userOrganizations).where(and(eq(userOrganizations.userId,patch.assignedTo),eq(userOrganizations.organizationId,actor.organizationId)));if(!(await(tx?q.for('share'):q)).length)throw new StaffOperationError(404,'Assignee unavailable in this organization.');}
+  for(const userId of Array.from(new Set([patch.assignedTo,patch.linkedAccountId,patch.mergedByUserId].filter((s):s is string=>!!s)))){const q=runner.select({id:userOrganizations.userId}).from(userOrganizations).where(and(eq(userOrganizations.userId,userId),eq(userOrganizations.organizationId,actor.organizationId)));if(!(await(tx?q.for('share'):q)).length)throw new StaffOperationError(404,'Referenced user unavailable in this organization.');}
+  if(patch.mergedIntoCustomerId){const q=runner.select({id:customers.id}).from(customers).where(and(eq(customers.id,patch.mergedIntoCustomerId),eq(customers.organizationId,actor.organizationId)));if(!(await(tx?q.for('share'):q)).length)throw new StaffOperationError(404,'Referenced customer unavailable in this organization.');}
 }
 export const customerProfile = defineStaffProtected({ id: 'customers.edit_profile', version: '2', description: 'Edit selected customer identity, address, assignment or notes fields.',
   transports: [{ method: 'PATCH', path: '/api/customers/:id' }],

@@ -54,6 +54,32 @@ test('mounted customer create, statement, notes, import and reviewed note cascad
   const app=express();app.use(express.json());const middleware={isAuthenticated:identity,tenantContext:identity,isAdmin:identity};
   registerCustomerRoutes(app,middleware);registerCustomerRelationsRoutes(app,middleware);registerAssistantExecutionRoutes(app,middleware);
   const reg=staffOperationsFor(app),gateway=createCleanCapabilityGateway({vision:false,staffOperations:reg});
+  const fields={companyName:'Form parity',customerType:'business',displayName:'Form Co',email:'office@example.invalid',phone:'123',website:'',billingStreet1:'1 Short St',billingStreet2:'',billingCity:'Boston',billingState:'MA',billingPostalCode:'02110',billingCountry:'US',shippingStreet1:'2 Long St',shippingCity:'Boston',shippingState:'MA',shippingPostalCode:'02111',shippingCountry:'US',pricingTier:'wholesale',defaultDiscountPercent:0,defaultMarkupPercent:null,defaultMarginPercent:12.5,productVisibilityMode:'linked-only',isTaxExempt:true,taxExemptReason:'resale',taxExemptCertificateRef:null,taxRateOverride:'0.0625',alwaysRequireProof:true,blindShipping:true,assignedTo:userId,notes:'full form',qbFieldOverrides:{phone:true},externalAccountingId:null};
+  const primaryContact={firstName:'Jo',lastName:'Form',email:'contact@example.invalid',phone:'456',title:'Buyer',isPrimary:true};
+  const full={...fields,primaryContact,creditLimit:'241.75',paymentTerms:'net_30'};
+  const {body:http}=await request(app).post('/api/customers').send(full).expect(200);
+  await expect(reg.preview('customers.create_profile',{...actor,organizationRole:'member'},full)).rejects.toMatchObject({status:403});
+  const failureName=`rollback-${organizationId}`;
+  const rejectAudit=sql.identifier(`form_${organizationId.replace(/-/g,'')}`);
+  await db.execute(sql`alter table audit_logs add constraint ${rejectAudit} check(action_type <> 'customer_credit_limit_updated' or entity_name <> ${sql.raw(`'${failureName}'`)}) not valid`);
+  try {
+    const rejected={...full,companyName:failureName,primaryContact:{...primaryContact,email:'rollback@example.invalid'}};
+    await request(app).post('/api/customers').send(rejected).expect(500);
+    const rejectedGo=await dispatchNativeGoFixture(app,gateway,actor,'customers.create_profile',rejected);expect((await rejectedGo.go()).status).not.toBe(200);
+    expect(await db.select().from(customers).where(and(eq(customers.organizationId,organizationId),eq(customers.companyName,failureName)))).toHaveLength(0);
+    expect((await db.execute(sql`select id from customer_contacts where organization_id=${organizationId} and email='rollback@example.invalid'`)).rows).toHaveLength(0);
+  }finally{await db.execute(sql`alter table audit_logs drop constraint ${rejectAudit}`);}
+  const go=await dispatchNativeGoFixture(app,gateway,actor,'customers.create_profile',full);await go.go().expect(200);
+  const both=await db.select().from(customers).where(and(eq(customers.organizationId,organizationId),eq(customers.companyName,fields.companyName)));expect(both).toHaveLength(2);
+  const other=both.find(r=>r.id!==http.id)!;
+  function comparable({id,createdAt,updatedAt,creditLimitConfiguredAt,...r}:typeof other){return {...r,creditConfigured:!!creditLimitConfiguredAt};}
+  expect(comparable(both[0])).toEqual(comparable(both[1]));expect(other).toMatchObject({creditLimit:'241.75',defaultMarginPercent:'12.50',taxRateOverride:'0.0625',qbFieldOverrides:{phone:true}});
+  const patch={...fields,companyName:'Edited parity',email:null,notes:'',defaultDiscountPercent:null,taxRateOverride:null,shippingStreet2:'Dock 2',qbFieldOverrides:{email:false},assignedTo:null};
+  await request(app).patch(`/api/customers/${http.id}`).send({...patch,creditLimit:'0',paymentTerms:'custom',localCompanyFolderPath:'/form/edited',primaryContact:{...primaryContact,firstName:'ignored by native PATCH'}}).expect(200);
+  await(await dispatchNativeGoFixture(app,gateway,actor,'customers.edit_form',{customerId:other.id,profile:patch,creditLimit:'0',paymentTerms:'custom',localCompanyFolderPath:'/form/edited'})).go().expect(200);
+  const editedPair=await db.select().from(customers).where(and(eq(customers.organizationId,organizationId),eq(customers.companyName,patch.companyName)));expect(editedPair).toHaveLength(2);expect(comparable(editedPair[0])).toEqual(comparable(editedPair[1]));
+  for(const customer of editedPair){const contacts=await request(app).get(`/api/customers/${customer.id}/contacts`).expect(200);expect(contacts.body).toHaveLength(1);expect(contacts.body[0]).toMatchObject({firstName:'Jo',email:primaryContact.email});
+    const actions=await db.select({action:auditLogs.actionType,actor:auditLogs.userId}).from(auditLogs).where(eq(auditLogs.entityId,customer.id));expect(actions.filter(x=>x.action==='customer_credit_limit_updated')).toHaveLength(2);expect(actions.every(x=>x.actor===userId)).toBe(true);}
   const {body:customer}=await request(app).post('/api/customers').send({companyName:'Disposable customer'}).expect(200);
   const customerId=customer.id,path=`/api/customers/${customerId}`;
   const {body:statement}=await request(app).get(`${path}/statement?includeInvoices=false`).expect(200);
@@ -68,7 +94,7 @@ test('mounted customer create, statement, notes, import and reviewed note cascad
   const csvData='Company Name,Phone\nCSV synthetic,123';
   const preview=await request(app).post('/api/customers/import').send({csvData,dryRun:true}).expect(200);expect(preview.body.imported.created).toBe(1);
   await (await dispatchNativeGoFixture(app,gateway,actor,'customers.import_csv',{csvData})).go().expect(200);
-  const [imported]=await db.select().from(customers).where(eq(customers.organizationId,organizationId));expect(imported.phone).toBe('123');
+  const [imported]=await db.select().from(customers).where(and(eq(customers.organizationId,organizationId),eq(customers.companyName,'CSV synthetic')));expect(imported.phone).toBe('123');
   const {body:c}=await request(app).post(`/api/customers/${imported.id}/contacts`).send({firstName:'Linked',lastName:'Person',email:'person@example.invalid'}).expect(200);
   const deletion=await reg.preview('customers.delete',actor,{customerId:imported.id});
   expect(deletion.preview.details.effects).toEqual(expect.arrayContaining([expect.objectContaining({table:'customer_contacts',id:c.id,action:'clear'}),expect.objectContaining({table:'customer_contact_links',action:'delete'})]));

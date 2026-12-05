@@ -37,6 +37,7 @@ import {
 } from "@shared/schema";
 import { CustomerProductionFolderReferenceRepository, customerProductionFolderReferenceRepository } from "../storage/customerProductionFolderReference.repo";
 import { mergeSelectableFields } from '../services/customerCanonicalIdentityService';
+import {editFields,nativeFormFields,wireFormFields} from '../operations/customerFormFields';
 import {
   CustomerIdentityConflictError,
   getCustomerMergePreview,
@@ -209,37 +210,8 @@ export function registerCustomerRoutes(
 
       const actorUserId = getUserId(req.user);
       if (!actorUserId) return res.status(401).json({ message: "Authenticated user is required" });
-      const basic = basicCustomerCreate.safeParse(req.body);
-      const result = basic.success ? await db.transaction(tx => operations.execute(createCustomer.id, staffActorFromRequest(req), basic.data, tx)) as Awaited<ReturnType<typeof canonicalCustomerContactOperations.createCustomer>> : await canonicalCustomerContactOperations.createCustomer({
-        organizationId,
-        actorUserId,
-        customer: customerData,
-        primaryContact: primaryContact || null,
-        portalAccessRole: primaryContact?.portalAccessRole,
-      });
-
-      if (requestedCreditLimit !== undefined) {
-        const creditLimit = z.coerce.number().finite().min(0).parse(requestedCreditLimit);
-        await db.transaction(async (tx) => {
-          const [updated] = await tx.update(customers).set({
-            creditLimit: creditLimit.toFixed(2),
-            creditLimitConfiguredAt: new Date(),
-            updatedAt: new Date(),
-          }).where(and(eq(customers.organizationId, organizationId), eq(customers.id, result.customer.id))).returning();
-          if (!updated) return;
-          await tx.insert(auditLogs).values({
-            organizationId,
-            userId: actorUserId,
-            actionType: "customer_credit_limit_updated",
-            entityType: "customer",
-            entityId: updated.id,
-            entityName: updated.companyName,
-            description: "Set customer credit limit during customer creation.",
-            oldValues: { creditLimit: null, creditLimitConfiguredAt: null } as any,
-            newValues: { creditLimit: updated.creditLimit, creditLimitConfiguredAt: updated.creditLimitConfiguredAt } as any,
-          } as any);
-        });
-      }
+      const args={...wireFormFields(customerData),primaryContact,paymentTerms:requestedPaymentTerms,creditLimit:requestedCreditLimit};
+      const result=await db.transaction(tx=>operations.execute(createCustomer.id,staffActorFromRequest(req),args,tx)) as Awaited<ReturnType<typeof canonicalCustomerContactOperations.createCustomer>>;
 
       res.json((await storage.getCustomerById(organizationId, result.customer.id)) ?? result.customer);
     } catch (error) {
@@ -251,6 +223,7 @@ export function registerCustomerRoutes(
         return res.status(error.statusCode).json({ message: error.message, code: error.code });
       }
       console.error("Error creating customer:", error);
+      if(error instanceof StaffOperationError)return res.status(error.status).json({message:error.message});
       res.status(500).json({ message: "Failed to create customer" });
     }
   });
@@ -304,68 +277,11 @@ export function registerCustomerRoutes(
 
       const customerData = updateCustomerSchema.parse(payload);
       const {paymentTerms,...profile}=customerData;
-      const compound={customerId:req.params.id,...(Object.keys(profile).length?{profile}:{}),paymentTerms,creditLimit:requestedCreditLimit===undefined?undefined:z.coerce.number().finite().min(0).parse(requestedCreditLimit),localCompanyFolderPath};
-      if ((paymentTerms!==undefined||requestedCreditLimit!==undefined||localCompanyFolderPath!==undefined)&&editForm.input.safeParse(compound).success) {
-        await db.transaction(tx=>operations.execute(editForm.id,staffActorFromRequest(req),compound,tx));
-        return res.json(await storage.getCustomerById(organizationId,req.params.id));
-      }
-      const currentCustomer = await storage.getCustomerById(organizationId, req.params.id);
-      if (!currentCustomer) {
-        return res.status(404).json({ message: "Customer not found" });
-      }
-
-      if (Object.keys(customerData).length > 0) {
-        const actorUserId = getUserId(req.user);
-        if (!actorUserId) return res.status(401).json({ message: "Authenticated user is required" });
-        if (profileFields.safeParse(customerData).success) {
-          await db.transaction(tx => operations.execute(customerProfile.id, staffActorFromRequest(req), { customerId: req.params.id, patch: customerData }, tx));
-        } else await canonicalCustomerContactOperations.updateCustomer({
-          organizationId,
-          actorUserId,
-          customerId: req.params.id,
-          patch: customerData,
-        });
-      }
-
-      if (localCompanyFolderPath !== undefined) {
-        await saveCustomerProductionFolderReference({
-          organizationId,
-          customerId: req.params.id,
-          companyName: currentCustomer.companyName,
-          pathOrUri: localCompanyFolderPath,
-        });
-      }
-
-      if (requestedCreditLimit !== undefined) {
-        const actorUserId = getUserId(req.user);
-        if (!actorUserId) return res.status(401).json({ message: "Authenticated user is required" });
-        const creditLimit = z.coerce.number().finite().min(0).parse(requestedCreditLimit);
-        const [updated] = await db.transaction(async (tx) => {
-          const [row] = await tx.update(customers).set({
-            creditLimit: creditLimit.toFixed(2),
-            creditLimitConfiguredAt: new Date(),
-            updatedAt: new Date(),
-          }).where(and(eq(customers.organizationId, organizationId), eq(customers.id, req.params.id)))
-            .returning();
-          if (!row) return [] as any[];
-          await tx.insert(auditLogs).values({
-            organizationId,
-            userId: actorUserId,
-            actionType: "customer_credit_limit_updated",
-            entityType: "customer",
-            entityId: row.id,
-            entityName: row.companyName,
-            description: "Updated customer credit limit.",
-            oldValues: { creditLimit: currentCustomer.creditLimit, creditLimitConfiguredAt: (currentCustomer as any).creditLimitConfiguredAt ?? null } as any,
-            newValues: { creditLimit: row.creditLimit, creditLimitConfiguredAt: row.creditLimitConfiguredAt } as any,
-          } as any);
-          return [row];
-        });
-        if (!updated) return res.status(404).json({ message: "Customer not found" });
-      }
-
-      const hydratedCustomer = await storage.getCustomerById(organizationId, req.params.id);
-      res.json(hydratedCustomer ?? currentCustomer);
+      const compound={customerId:req.params.id,profile:wireFormFields(profile),paymentTerms,creditLimit:requestedCreditLimit===undefined?undefined:z.coerce.number().finite().min(0).parse(requestedCreditLimit),localCompanyFolderPath};
+      if(paymentTerms===undefined&&requestedCreditLimit===undefined&&localCompanyFolderPath===undefined&&profileFields.safeParse(customerData).success){
+        await db.transaction(tx=>operations.execute(customerProfile.id,staffActorFromRequest(req),{customerId:req.params.id,patch:customerData},tx));
+      }else await db.transaction(tx=>operations.execute(editForm.id,staffActorFromRequest(req),compound,tx));
+      res.json(await storage.getCustomerById(organizationId,req.params.id));
     } catch (error) {
       if (error instanceof z.ZodError) {
         return res.status(400).json({ message: fromZodError(error).message });
@@ -634,15 +550,15 @@ export function registerCustomerRoutes(
     async execute(a,i,tx){const [row]=await tx.select({name:customers.companyName}).from(customers).where(and(eq(customers.organizationId,a.organizationId),eq(customers.id,i.customerId))).for('update');if(!row)throw new StaffOperationError(404,'Customer not found');
       return saveCustomerProductionFolderReference({organizationId:a.organizationId,customerId:i.customerId,companyName:row.name,pathOrUri:i.pathOrUri},new CustomerProductionFolderReferenceRepository(tx as any));}});
   operations.register(setFolder);
-  const formInput=z.object({customerId:z.string().min(1),profile:profileFields.optional(),paymentTerms:z.enum(['due_on_receipt','net_15','net_30','net_45','custom']).optional(),creditLimit:z.number().finite().min(0).optional(),localCompanyFolderPath:z.string().max(2048).nullable().optional()}).strict();
+  const formInput=z.object({customerId:z.string().min(1),profile:editFields.optional(),paymentTerms:z.enum(['due_on_receipt','net_15','net_30','net_45','custom']).optional(),creditLimit:z.coerce.number().finite().min(0).optional(),localCompanyFolderPath:z.string().nullable().optional()}).strict();
   const editForm=defineStaffProtected({id:'customers.edit_form',version:'1',description:'Save customer profile, folder reference and optional commercial changes together.',
     transports:[{method:'PATCH',path:'/api/customers/:id'}],available:()=>true,input:formInput,effects:['Apply selected profile and payment terms with the profile audit, save selected production reference, and record any credit-limit change with its own audit.'],
     async authorize(a,i,tx){if(i.profile)await authorizeProfileReferences(a,i.profile,tx);if(i.profile===undefined&&i.paymentTerms===undefined&&i.localCompanyFolderPath===undefined&&i.creditLimit===undefined)throw new StaffOperationError(400,'Provide a customer change.');
       if((i.paymentTerms!==undefined||i.creditLimit!==undefined)&&!canManageCustomerCommercialConfiguration(a.organizationRole))throw new StaffOperationError(403,'Owner or Admin required for commercial configuration.');},
     async preview(a,i,tx){const q=(tx??db).select().from(customers).where(and(eq(customers.organizationId,a.organizationId),eq(customers.id,i.customerId)));const [row]=await(tx?q.for('update'):q);if(!row)throw new StaffOperationError(404,'Customer not found');
-      const patch={...i.profile,...(i.paymentTerms===undefined?{}:{paymentTerms:i.paymentTerms})};const before=Object.fromEntries(Object.keys(patch).map(k=>[k,row[k as keyof typeof row]]));const folder=i.localCompanyFolderPath===undefined?null:await setFolder.preview(a,{customerId:i.customerId,pathOrUri:i.localCompanyFolderPath},tx);
+      const patch={...nativeFormFields(i.profile??{}),...(i.paymentTerms===undefined?{}:{paymentTerms:i.paymentTerms})};const before=Object.fromEntries(Object.keys(patch).map(k=>[k,row[k as keyof typeof row]]));const folder=i.localCompanyFolderPath===undefined?null:await setFolder.preview(a,{customerId:i.customerId,pathOrUri:i.localCompanyFolderPath},tx);
       return {summary:`Save changes to ${row.companyName}`,revision:createHash('sha256').update(JSON.stringify([row,folder])).digest('hex'),details:{before,patch,folder:folder?.details??null,credit:i.creditLimit===undefined?null:{before:row.creditLimit,after:i.creditLimit.toFixed(2),markConfigured:true}}};},
-    async execute(a,i,tx){const where=and(eq(customers.organizationId,a.organizationId),eq(customers.id,i.customerId));const [row]=await tx.select().from(customers).where(where).for('update');if(!row)throw new StaffOperationError(404,'Customer not found');const patch={...i.profile,...(i.paymentTerms===undefined?{}:{paymentTerms:i.paymentTerms})};
+    async execute(a,i,tx){const where=and(eq(customers.organizationId,a.organizationId),eq(customers.id,i.customerId));const [row]=await tx.select().from(customers).where(where).for('update');if(!row)throw new StaffOperationError(404,'Customer not found');const patch={...nativeFormFields(i.profile??{}),...(i.paymentTerms===undefined?{}:{paymentTerms:i.paymentTerms})};
       if(Object.keys(patch).length)await canonicalCustomerContactOperations.updateCustomerInTransaction(tx,{organizationId:a.organizationId,actorUserId:a.userId,customerId:i.customerId,patch});
       if(i.localCompanyFolderPath!==undefined)await saveCustomerProductionFolderReference({organizationId:a.organizationId,customerId:i.customerId,companyName:row.companyName,pathOrUri:i.localCompanyFolderPath},new CustomerProductionFolderReferenceRepository(tx as any));
       if(i.creditLimit!==undefined){const now=new Date();const [updated]=await tx.update(customers).set({creditLimit:i.creditLimit.toFixed(2),creditLimitConfiguredAt:now,updatedAt:now}).where(where).returning();await tx.insert(auditLogs).values({organizationId:a.organizationId,userId:a.userId,actionType:'customer_credit_limit_updated',entityType:'customer',entityId:i.customerId,entityName:updated.companyName,description:'Updated customer credit limit.',oldValues:{creditLimit:row.creditLimit,creditLimitConfiguredAt:row.creditLimitConfiguredAt},newValues:{creditLimit:updated.creditLimit,creditLimitConfiguredAt:now}});}

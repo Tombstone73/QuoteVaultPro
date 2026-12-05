@@ -1,7 +1,9 @@
 import {createHash} from 'node:crypto';
 import {and, eq, inArray, sql} from 'drizzle-orm';
 import {z} from 'zod';
-import {customerContacts, customerContactLinks, customerNotes, customerCreditTransactions, customers, externalIdentityMappings, invoices, customerPortalCompanySettings, customerVisibleProducts, insertCustomerSchema, insertCustomerContactSchema} from '@shared/schema';
+import {auditLogs,customerContacts, customerContactLinks, customerNotes, customerCreditTransactions, customers, externalIdentityMappings, invoices, customerPortalCompanySettings, customerVisibleProducts, insertCustomerContactSchema} from '@shared/schema';
+import {createFields,nativeFormFields} from './customerFormFields';
+import {authorizeProfileReferences} from './customers';
 import {CUSTOMER_PAYMENT_TERM_VALUES} from '@shared/customerCommercialConfiguration';
 import {PORTAL_ROLES} from '@shared/portalPermissions';
 import {db} from '../db';
@@ -26,16 +28,21 @@ export const mergePreview = defineStaffRead({ id:'customers.merge_preview',descr
   input:z.object({customerIds:z.array(id).min(2).max(20)}).strict(),read:(a,i)=>getCustomerMergePreview({organizationId:a.organizationId,...i}) });
 
 const primary = z.object({firstName:text.min(1), lastName:text.min(1), email:text.email(), phone:text.optional(), title:text.optional(), isPrimary:z.boolean().optional(), portalAccessRole:z.enum(PORTAL_ROLES).optional()}).strict();
-export const basicCustomerCreate = z.object({companyName:text.min(1), customerType:z.enum(['business','individual']).optional(), email:text.optional(), phone:text.optional(), website:text.optional(),
-  paymentTerms:z.enum(CUSTOMER_PAYMENT_TERM_VALUES).optional(), notes:text.optional(), primaryContact:primary.optional()}).strict();
-export const createCustomer = defineStaffProtected({ id:'customers.create_profile',version:'1',description:'Create a customer and optional primary contact.',
-  transports:[{method:'POST',path:'/api/customers'}],available,input:basicCustomerCreate,effects:['Create customer, optional contact and primary relationship, and customer audit.'],
-  authorize(actor,input) {
-    if ((input.paymentTerms !== undefined || input.primaryContact?.portalAccessRole !== undefined) && !canManageCustomerCommercialConfiguration(actor.organizationRole)) throw new StaffOperationError(403,'Owner or Admin required for terms or portal role.');
-    insertCustomerSchema.parse(input);
+export const basicCustomerCreate = createFields.extend({paymentTerms:z.enum(CUSTOMER_PAYMENT_TERM_VALUES).optional(),creditLimit:z.coerce.number().finite().min(0).optional(),primaryContact:primary.optional()}).strict();
+export const createCustomer = defineStaffProtected({ id:'customers.create_profile',version:'2',description:'Create a customer with the native form, including optional contact and credit configuration.',
+  transports:[{method:'POST',path:'/api/customers'}],available,input:basicCustomerCreate,effects:['Create customer, optional contact and primary relationship, and customer audit. If configured, set credit limit and audit the change.'],
+  async authorize(actor,input,tx) {
+    if ((input.paymentTerms !== undefined || input.creditLimit!==undefined || input.primaryContact?.portalAccessRole !== undefined) && !canManageCustomerCommercialConfiguration(actor.organizationRole)) throw new StaffOperationError(403,'Owner or Admin required for terms, credit limit or portal role.');
+    await authorizeProfileReferences(actor,input,tx);
   },
   preview(_a,input){return {summary:`Create ${input.companyName}`,details:{customer:input},revision:'new'};},
-  execute(a,{primaryContact,...customer},tx){return canonicalCustomerContactOperations.createCustomer({organizationId:a.organizationId,actorUserId:a.userId,customer,primaryContact,portalAccessRole:primaryContact?.portalAccessRole},tx);}
+  async execute(a,{primaryContact,creditLimit,...fields},tx){
+    const result=await canonicalCustomerContactOperations.createCustomer({organizationId:a.organizationId,actorUserId:a.userId,customer:nativeFormFields(fields),primaryContact,portalAccessRole:primaryContact?.portalAccessRole},tx);
+    if(creditLimit!==undefined){const now=new Date();const [updated]=await tx.update(customers).set({creditLimit:creditLimit.toFixed(2),creditLimitConfiguredAt:now,updatedAt:now}).where(and(eq(customers.id,result.customer.id),eq(customers.organizationId,a.organizationId))).returning();
+      await tx.insert(auditLogs).values({organizationId:a.organizationId,userId:a.userId,actionType:'customer_credit_limit_updated',entityType:'customer',entityId:updated.id,entityName:updated.companyName,description:'Set customer credit limit during customer creation.',oldValues:{creditLimit:null,creditLimitConfiguredAt:null},newValues:{creditLimit:updated.creditLimit,creditLimitConfiguredAt:now}});
+      return {...result,customer:updated};}
+    return result;
+  }
 });
 
 const person = insertCustomerContactSchema.omit({organizationId:true,customerId:true}).strict();
