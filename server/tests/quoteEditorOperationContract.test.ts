@@ -1,10 +1,12 @@
-import { describe, expect, test } from "@jest/globals";
-import { changedLineData, quoteEditorRequestSchema } from "../services/assistant/quoteEditorOperationService";
-import { quoteEditorInputSchema } from "../services/assistant/quoteApplicationTools";
+import { describe, expect, jest, test } from "@jest/globals";
+jest.unstable_mockModule('../db', () => ({db:{},pool:{},hasQuoteAttachmentPagesTable:()=>false,hasPageCountStatusColumn:()=>false}));
+const { changedLineData, quoteEditorRequestSchema } = await import('../services/assistant/quoteEditorOperationService');
+const { mountedQuoteOperations } = await import('./helpers/mountedQuoteOperations');
 
 describe("assistant Quote editor operation contract", () => {
-  test("discovers independent header, update, add, and removal inputs", () => {
-    const schema = quoteEditorInputSchema.properties;
+  test("discovers independent header, update, add, and removal inputs", async () => {
+    const inspection = await mountedQuoteOperations().inspect('quotes.editor_save', {organizationId:'org',userId:'user',organizationRole:'employee',permissions:[]});
+    const schema = (inspection.inputSchema as any).properties;
     expect(schema.header.properties).toHaveProperty("customerId");
     expect(schema.header.properties).toHaveProperty("requestedDueDate");
     expect(schema.header.properties).toHaveProperty("shipToAddress1");

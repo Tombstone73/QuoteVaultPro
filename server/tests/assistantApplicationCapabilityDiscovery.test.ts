@@ -40,15 +40,11 @@ test("customer, product and pricing discovery rechecks the current grants", asyn
 });
 
 test('native quote configuration policy governs both the report and preparation choice discovery', async () => {
-  const { StaffOperationRegistry } = await import('../operations');
   const { quoteConfiguration } = await import('../operations/quoteChoices');
-  const registry = new StaffOperationRegistry();
-  registry.register(quoteConfiguration);
+  const registry = (await import('./helpers/mountedQuoteOperations')).mountedQuoteOperations();
   const { createOperatorCapabilityBindings } = await import('../services/assistant/operatorCapabilityBindings');
   expect(createOperatorCapabilityBindings({ vision: false, staffOperations: registry }).some(binding => binding.tool.name === quoteConfiguration.id)).toBe(false);
-  const differentRead = new StaffOperationRegistry();
-  differentRead.register({ ...quoteConfiguration, read: async () => ({}) });
-  expect(createOperatorCapabilityBindings({ vision: false, staffOperations: differentRead }).some(binding => binding.tool.name === quoteConfiguration.id)).toBe(true);
+  expect(createOperatorCapabilityBindings({ vision:false }).filter(binding => binding.tool.name.startsWith('quotes.'))).toEqual([]);
   const gateway = createCleanCapabilityGateway({ vision: false, staffOperations: registry });
   for (const [organizationRole, visible] of [['employee', true], ['member', false]] as const) {
     const actor = { organizationId: 'org', userId: 'staff', organizationRole, permissions: ['assistant.internal_staff', 'assistant.quotes.create_draft'] };
@@ -56,7 +52,8 @@ test('native quote configuration policy governs both the report and preparation 
     const projection = await getAssistantCapabilityProjection(actor, registry);
     expect(projection.readTools.includes(quoteConfiguration.id)).toBe(visible);
     const inspect = await gateway.execute({ toolName: 'application.inspect', arguments: { operation: 'quotes.prepare_create' }, context });
-    expect(inspect.result?.data).toMatchObject({ choiceReads: visible ? [quoteConfiguration.id] : [] });
+    if (visible) expect(inspect.result?.data).toMatchObject({ choices:{choiceReads:[quoteConfiguration.id]} });
+    else expect(inspect.result).toBeUndefined();
     const withoutQuoteGrants = await getAssistantCapabilityProjection({ ...actor, permissions: ['assistant.internal_staff'] }, registry);
     expect(withoutQuoteGrants.readTools.includes(quoteConfiguration.id)).toBe(visible);
   }

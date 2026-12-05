@@ -14,6 +14,7 @@ import { materialFamilyAssignmentService, MaterialFamilyAssignmentError } from "
 import { materialFamilyLifecycleService, MaterialFamilyLifecycleError } from "../services/materialFamilyLifecycle.service";
 import { materialMutationService, MaterialMutationError } from "../services/materialMutation.service";
 import { materialFamilyCreationService } from "../services/materialFamilyCreation.service";
+import { materialLookup } from '../services/inventory/materialLookup';
 import { prepareLineCreateRequest, readLineCreateResult, runLineCreateRequest } from "../services/lineCreateRequests";
 import { registerBillingOwnershipRoutes } from './billingOwnership.routes';
 import { registerOrderStatusPillCatalogRoutes } from "./orderStatusPillCatalog.routes";
@@ -5803,6 +5804,7 @@ export async function registerOrderRoutes(
     const familyAdmin = (actor: { organizationRole: string | null }) => actor.organizationRole === 'owner' || actor.organizationRole === 'admin';
     const materialRevision = (value: unknown) => createHash('sha256').update(JSON.stringify(value, (_k, v) => v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.keys(v).sort().map(k => [k, v[k]])) : v)).digest('hex');
     registerInventoryOperations(inventoryOps);
+    inventoryOps.register(materialLookup);
     inventoryOps.register(defineStaffRead({ id: 'materials.list', description: 'List or search organization materials', transports: [{ method: 'GET', path: '/api/materials' }],
         input: z.object({ search: z.string().trim().optional(), includeInactive: z.boolean().optional(), limit: z.number().int().min(1).max(200).optional() }).strict(),
         available: () => true, authorize: () => {}, read: async ({ organizationId }, { search, includeInactive, limit }) => {
@@ -5890,6 +5892,9 @@ export async function registerOrderRoutes(
         } }));
     app.get('/api/materials', isAuthenticated, tenantContext, async (req: any, res) => {
         try {
+            if (req.query.materialName !== undefined || req.query.familyName !== undefined) {
+                return res.json({success:true,data:await inventoryOps.read(materialLookup.id,inventoryActor(req),req.query)});
+            }
             const limit = Number(req.query.limit);
             const data = await inventoryOps.read('materials.list', inventoryActor(req), { search: typeof req.query.search === 'string' ? req.query.search : undefined,
                 includeInactive: String(req.query.includeInactive).toLowerCase() === 'true', limit: req.query.limit === undefined ? undefined : Number.isFinite(limit) ? Math.max(1, Math.min(200, Math.floor(limit))) : 20 });

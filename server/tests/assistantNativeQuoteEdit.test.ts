@@ -53,7 +53,7 @@ const fakeDb = {
     const query = {
       where: (predicate: SQL) => { selected = matching(table, predicate); return query; },
       for: (mode: string) => { expect(mode).toBe("update"); locks.push(table); return query; },
-      limit: async (count: number) => clone(selected.slice(0, count)),
+      limit: (count: number) => { selected = selected.slice(0,count); return query; },
       then: (resolve: (value: Row[]) => unknown, reject: (error: unknown) => unknown) => Promise.resolve(clone(selected)).then(resolve, reject),
     };
     return query;
@@ -121,11 +121,9 @@ jest.unstable_mockModule("../storage/quotes.repo", () => ({ QuotesRepository: cl
 jest.unstable_mockModule("../services/pricing/PricingService", () => ({ priceLineItem, inspectProductPricing: priceLineItem, evaluatePricingPreviewFromTree: priceLineItem, getPbv2PricingVariableDefinitions: priceLineItem, loadCurrentPbv2DraftTreeVersion: priceLineItem, readablePbv2TreeVersionId: priceLineItem, ProductPricingReadError: Error }));
 jest.unstable_mockModule("../tenantContext", () => ({ DEFAULT_ORGANIZATION_ID: "org_synthetic", getRequestOrganizationId: (req: { organizationId: string }) => req.organizationId }));
 
-let createTools: typeof import("../services/assistant/quoteApplicationTools").createQuoteEditorApplicationTools;
 let intake: typeof import("../services/assistant/quoteDraftIntakeService").quoteDraftIntakeService;
 let registerQuoteRoutes: typeof import("../routes/quotes.routes").registerQuoteRoutes;
 beforeAll(async () => {
-  ({ createQuoteEditorApplicationTools: createTools } = await import("../services/assistant/quoteApplicationTools"));
   ({ quoteDraftIntakeService: intake } = await import("../services/assistant/quoteDraftIntakeService"));
   ({ registerQuoteRoutes } = await import("../routes/quotes.routes"));
 });
@@ -137,7 +135,7 @@ function actor(role = "employee", organizationId = "org_synthetic", userId = "us
   return { organizationId, userId, organizationRole: authority.organizationRole, authorityStatus: authority.status, permissions: authority.grants, environment: "test" };
 }
 const scope = actor();
-const edit = { quoteId: "quote_synthetic", header: { label: "Synthetic draft label after review" } };
+const edit = { quoteId: '024abefa-2644-4580-8b30-294557418ea9', header: { label: "Synthetic draft label after review" } };
 const nativeBody = { expectedRevision: 7, header: edit.header, lines: { update: [], create: [], delete: [] } };
 
 function seed() {
@@ -179,17 +177,14 @@ function executionService() {
 }
 
 async function review() {
-  const tool = createTools().find((tool) => tool.name === "quotes.editor_save")!;
-  const trusted: AssistantOperatorTrustedContext = { scope, actor: { userId: scope.userId, email: null }, conversationId: "conversation_synthetic", permissions: scope.permissions, context, correlationId: "correlation_synthetic", goal: `Change only this draft Quote's label to ${edit.header.label}` };
-  const prepared = await tool.execute({ arguments: edit, context: trusted });
-  expect(prepared.status).toBe("succeeded");
-  const card = prepared.presentation?.cards.find((card) => card.kind === "action_proposal");
-  if (!card || !("plan" in card)) throw new Error("Expected the real editor tool to return a GO proposal");
-  const proposal = card.plan as Record<string, unknown>;
-  expect(proposal.action).toBe("quotes.update_draft");
+  // Build the persisted pre-migration session to verify historical GO, not as
+  // an ordinary chat entry point.
+  const conversationId = 'conversation_synthetic';
+  const {quoteEditorOperationService,quoteEditorRequestSchema} = await import('../services/assistant/quoteEditorOperationService');
+  const prepared = await quoteEditorOperationService.prepare({...scope,conversationId,request:quoteEditorRequestSchema.parse(edit)});
+  const args = {quoteId:prepared.quote.id,quoteIntakeSessionId:prepared.quoteIntakeSessionId,proposalFingerprint:prepared.proposalFingerprint,expectedQuoteFingerprint:prepared.expectedQuoteFingerprint};
   const service = executionService();
-  const { action: _action, ...args } = proposal;
-  const plan = await service.createPlan(scope, { conversationId: trusted.conversationId, commandName: "quotes.update_draft", arguments: args, context });
+  const plan = await service.createPlan(scope, { conversationId, commandName: "quotes.update_draft", arguments: args, context });
   const issued = await service.issueConfirmation(scope, plan.id, plan.version);
   const go = (current = scope, token = issued.token) => service.confirmAndExecute(current, { planId: plan.id, expectedVersion: issued.plan.version, token, context });
   return { prepared, plan, issued, service, go };
@@ -209,7 +204,7 @@ describe("ordinary model-driven turns through the real Quote dispatcher", () => 
   afterEach(() => { jest.restoreAllMocks(); });
   const owner = { organizationId: scope.organizationId, userId: scope.userId };
   const conversationId = "conversation_synthetic";
-  const staff = { userId: owner.userId, email: null, ipAddress: null, userAgent: null, permissions: scope.permissions };
+  const staff = { userId: owner.userId, email: null, organizationRole:'employee', ipAddress: null, userAgent: null, permissions: scope.permissions };
   const dispatch = (operation: string, args: Record<string, unknown>) => ({ kind: "call_tools" as const, calls: [{ toolName: "application.dispatch", arguments: { operation, arguments: args } }] });
 
   async function ordinaryService(decide: AssistantOperatorDecisionProvider["decide"]) {
@@ -227,7 +222,8 @@ describe("ordinary model-driven turns through the real Quote dispatcher", () => 
         const conversation = load();
         const common = { conversationId, turnId: "synthetic_turn", createdAt: now };
         const userMessage = { ...common, id: "synthetic_user_message", role: "user" as const, content: input.message };
-        const assistantMessage = { ...common, id: "synthetic_response", role: "assistant" as const, content: input.response, structuredCards: input.structuredCards, cleanEvidence: input.cleanEvidence };
+        const {bindNativeReviewCards} = await import('../services/assistant/execution/nativeOperationReview');
+        const assistantMessage = { ...common, id: "synthetic_response", role: "assistant" as const, content: input.response, structuredCards: bindNativeReviewCards(input.structuredCards ?? [],{...owner,...common}), cleanEvidence: input.cleanEvidence };
         conversation.messages.push(userMessage, assistantMessage);
         saved = JSON.stringify(conversation);
         return { turnId: common.turnId, correlationId: input.correlationId, status: input.status ?? "responded", conversation, userMessage, assistantMessage };
@@ -235,7 +231,7 @@ describe("ordinary model-driven turns through the real Quote dispatcher", () => 
     } satisfies Pick<AssistantRepository, "createConversation" | "getConversation" | "createFoundationTurn" | "withTurnReservation">;
     const service = new AssistantService(repo as unknown as AssistantRepository,
       { getCapabilities: async () => ({ enabled: true, toolsEnabled: true, providerConfigured: true }) },
-      () => ({ decide }), { resolveProvider: async () => ({ enabled: true, provider: "openai", endpoint: "https://provider.invalid", apiKey: "synthetic", model: "gpt-4o-mini", providerMode: "printershero_managed" }) } as any);
+      () => ({ decide }), { resolveProvider: async () => ({ enabled: true, provider: "openai", endpoint: "https://provider.invalid", apiKey: "synthetic", model: "gpt-4o-mini", providerMode: "printershero_managed" }) } as any, (await import('../operations')).staffOperationsFor(nativeApp()));
     expect(await service.createConversation(owner, {})).toMatchObject({ operatorMode: "model_driven_v1" });
     return { service, repo };
   }
@@ -247,18 +243,18 @@ describe("ordinary model-driven turns through the real Quote dispatcher", () => 
       expect(toolCatalog.map(tool => tool.name).sort()).toEqual(["application.discover", "application.dispatch", "application.inspect"]);
       if (!observations.length) return dispatch("quotes.inspect_editor", { quoteId: edit.quoteId });
       expect(observations[0]).toMatchObject({ toolName: "quotes.inspect_editor", status: "succeeded", result: { data: { id: edit.quoteId, revision: 7, label: original[0].label } } });
+      if (observations.length > 1) return {kind:'complete',response:'Review the proposed label change.'};
       return dispatch("quotes.editor_save", edit);
     });
     const turn = await service.createTurn(owner, conversationId, staff, { message: `Review this quote and change its label to ${edit.header.label}.`, context, attachmentIds: [] });
     expect(getQuoteById).toHaveBeenCalledWith(owner.organizationId, edit.quoteId);
     expect(repo.createFoundationTurn).toHaveBeenCalledWith(expect.objectContaining({ ...owner, conversationId, mode: "model_driven_v1" }));
-    expect(rows(assistantQuoteIntakeSessions)).toEqual([expect.objectContaining({ ...owner, conversationId, quoteId: edit.quoteId, status: "preview_ready", intakeJson: expect.objectContaining({ kind: "editor_save", request: expect.objectContaining({ header: edit.header }), expectedRevision: 7 }) })]);
-    const session = rows(assistantQuoteIntakeSessions)[0];
+    expect(rows(assistantQuoteIntakeSessions)).toEqual([]);
     const reloaded = await service.getConversation(owner, conversationId, staff);
     const stored = reloaded.messages.find(message => message.role === "assistant" && message.turnId === turn.turnId);
     expect(stored?.structuredCards).toEqual(turn.assistantMessage.structuredCards);
     expect(stored?.structuredCards).toEqual(expect.arrayContaining([
-      expect.objectContaining({ kind: "action_proposal", plan: expect.objectContaining({ action: "quotes.update_draft", quoteId: edit.quoteId, quoteIntakeSessionId: session.id, proposalFingerprint: session.proposalFingerprint, expectedQuoteFingerprint: expect.stringMatching(/^[a-f0-9]{64}$/) }) }),
+      expect.objectContaining({ kind: "action_proposal", plan: expect.objectContaining({ action: 'native.reviewed_operation', operation:'quotes.editor_save' }) }),
     ]));
     expect(rows(quotes)).toEqual(original);
     expect(rows(quoteLineItems)).toEqual(lines);
@@ -386,10 +382,9 @@ describe("native Quote label edit through quotes.editor_save and protected quote
   });
 
   test("rejects injected identity and lifecycle fields before creating a proposal", async () => {
-    const tool = createTools().find((tool) => tool.name === "quotes.editor_save")!;
-    const trusted: AssistantOperatorTrustedContext = { scope, actor: { userId: scope.userId, email: null }, conversationId: "conversation_synthetic", permissions: scope.permissions, context, correlationId: "correlation_synthetic", goal: "Change label" };
+    const operations = (await import('../operations')).staffOperationsFor(nativeApp());
     for (const args of [{ ...edit, organizationId: "foreign_org" }, { ...edit, actorUserId: "foreign_user" }, { ...edit, header: { label: "Attempt", status: "accepted" } }, { ...edit, header: { label: "x".repeat(256) } }]) {
-      expect(await tool.execute({ arguments: args, context: trusted })).toMatchObject({ status: "rejected", failureCode: "quote_editor_arguments_invalid" });
+      await expect(operations.preview('quotes.editor_save',{...scope,organizationRole:'employee'},args)).rejects.toMatchObject({status:400});
     }
     expect(rows(assistantQuoteIntakeSessions)).toEqual([]);
     expect(updateQuote).not.toHaveBeenCalled();

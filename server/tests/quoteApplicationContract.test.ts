@@ -48,16 +48,17 @@ describe("shared Quote application contract", () => {
     process.env.DATABASE_URL ||= "postgres://localhost:5432/quote_contract_test_not_connected";
     try {
       const { createCleanCapabilityGateway } = await import("../services/assistant/cleanCapabilityGateway");
-      const gateway = createCleanCapabilityGateway({ vision: false });
-      const context = { scope: { organizationId: "org", userId: "user" }, actor: { userId: "user", email: null }, conversationId: "conversation", permissions: ["assistant.internal_staff", "assistant.quotes.create_draft"], context: {}, correlationId: "correlation", goal: "Quote PO 152878" } as never;
+      const { mountedQuoteOperations } = await import('./helpers/mountedQuoteOperations');
+      const gateway = createCleanCapabilityGateway({ vision: false, staffOperations:mountedQuoteOperations() });
+      const context = { scope: { organizationId: "org", userId: "user" }, actor: { userId: "user", organizationRole:'employee', email: null }, conversationId: "conversation", permissions: ["assistant.internal_staff"], context: {}, correlationId: "correlation", goal: "Quote PO 152878" } as never;
       const operation = "quotes.prepare_create";
       const listing = await gateway.execute({ toolName: "application.discover", arguments: { query: operation }, context });
       expect(listing.result?.data).toMatchObject({ operations: [{ name: operation, kind: "preparation" }] });
       const inspection = await gateway.execute({ toolName: "application.inspect", arguments: { operation }, context });
-      expect(inspection.result?.data).toMatchObject({ inputSchema: createInputSchema, confirmation: "GO after review" });
+      expect(inspection.result?.data).toMatchObject({ inputSchema: {properties:{customerId:expect.any(Object),lines:expect.any(Object)}}, choices:{choiceReads:['quotes.inspect_configuration']}, confirmation: "GO after review" });
       const rejected = await gateway.execute({ toolName: "application.dispatch", arguments: { operation, arguments: { customerId: "customer", lines: [] } }, context });
       expect(rejected.status).toBe("rejected");
-      expect(rejected.failureCode).toBe("quote_create_arguments_invalid");
+      expect(rejected.validationIssuePaths).toContain('lines');
     } finally {
       if (originalUrl === undefined) delete process.env.DATABASE_URL;
       else process.env.DATABASE_URL = originalUrl;

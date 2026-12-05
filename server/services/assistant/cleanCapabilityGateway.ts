@@ -28,6 +28,7 @@ type AuthorizedOperations = {
 
 function staffActor(context: AssistantOperatorTrustedContext): StaffOperationActor {
   return { ...context.scope, organizationRole: context.actor.organizationRole ?? null, email: context.actor.email,
+    previewReads: context.actor.userId === context.scope.userId ? context.actor.previewReads : undefined,
     permissions: context.permissions, releasedDataset: releasedObservation(context), sourceContext: { conversationId: context.conversationId, activeAttachmentIds: context.activeAttachmentIds ?? [] } };
 }
 

@@ -24,7 +24,7 @@ test('registered reads are all discoverable and inspectable without executing a 
   }
   expect(names.has('quotes.prepare_create')).toBe(false);
   const editor = await gateway.execute({ toolName: 'application.inspect', arguments: { operation: 'quotes.editor_save' }, context });
-  expect(editor.result?.data).toMatchObject({ choiceReads: ['quotes.inspect_editor', 'quotes.inspect_configuration'], confirmation: 'GO after review' });
+  expect(editor.status).toBe('rejected'); // no quote routes mounted
   for (const vision of [false, true]) {
     const inspect = await createCleanCapabilityGateway({ vision }).execute({ toolName: 'application.inspect', arguments: { operation: 'attachments.inspect' }, context });
     expect(Object.keys((inspect.result?.data as any).inputSchema.properties).includes('pages')).toBe(vision);
@@ -47,8 +47,6 @@ test('all portable native preparations expose review contracts only to actors wi
   const gateway = createCleanCapabilityGateway({ vision: false });
   const grantCases = [
     ['orders.prepare_create', 'assistant.orders.create'],
-    ['quotes.prepare_create', 'assistant.quotes.create_draft'],
-    ['quotes.editor_save', 'assistant.quotes.update_draft'],
     ['products.apply_existing_operations', 'assistant.products.update_existing_product'],
     ['products.clone_to_inactive_draft', 'assistant.products.clone_to_inactive_draft'],
     ['materials.prepare_action', 'assistant.materials.create'],

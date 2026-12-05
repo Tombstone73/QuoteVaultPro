@@ -2,7 +2,8 @@ import { orderPreparationRequestSchema } from "./orderPreparationContract";
 import type { AssistantOperatorSemanticTool } from "./operatorToolExecutor";
 import type { AssistantStructuredCard } from "@shared/assistantContracts";
 import type { OrderIntakeService } from "./orderIntakeService";
-import { createQuoteApplicationTools } from "./quoteApplicationTools";
+import { quoteConfiguration } from '../../operations/quoteChoices';
+import { readInputJsonSchema } from './readToolDescriptor';
 
 const nullableText = { type: ["string", "null"] };
 const lineFields = {
@@ -29,8 +30,16 @@ const deadline = { type: ["object", "null"], additionalProperties: false, requir
 export function createOrderPreparationTools(dependencies?: Pick<OrderIntakeService, "inspectPreparation" | "prepareStructuredOrder">): AssistantOperatorSemanticTool[] {
   const service = async () => dependencies ?? (await import("./orderIntakeService")).orderIntakeService;
   const permitted = (permissions: readonly string[]) => permissions.includes("assistant.orders.create") && permissions.includes("assistant.internal_staff");
-  const inspectConfiguration = createQuoteApplicationTools()[0]!;
-  return [{ ...inspectConfiguration, name: "orders.inspect_configuration", description: inspectConfiguration.description.replace(/Quote/g, "Order"), execute: input => permitted(input.context.permissions) ? inspectConfiguration.execute(input) : Promise.resolve({ status: "permission_denied" as const }) }, {
+  return [{ name: 'orders.inspect_configuration', description: 'Read tenant contact choices and active product pricing options before preparing an order.',
+    inputSchema: readInputJsonSchema(quoteConfiguration.input), async execute({ arguments: args, context }) {
+      if (!permitted(context.permissions)) return { status: 'permission_denied' };
+      const parsed = quoteConfiguration.input.safeParse(args);
+      if (!parsed.success) return { status: 'rejected', warning: 'Supply a resolved customerId or productId.' };
+      try {
+        const data = await quoteConfiguration.read({ ...context.scope, organizationRole: context.actor.organizationRole ?? null, permissions: context.permissions }, parsed.data);
+        return { status: 'succeeded', result: { status: 'succeeded', data, provenance: { sourceLinks: [], freshness: { capturedAt: new Date().toISOString() } } } };
+      } catch { return { status: 'rejected', warning: 'The requested customer or active product configuration is unavailable.' }; }
+    } }, {
     name: "orders.inspect_preparation",
     description: "Read the current actor/conversation Order proposal, its intake version and editableLines with stable zero-based indices before corrections. Use editableLines indices even when incomplete lines cannot yet be priced. Reuses conversational and PO proposals. Changes nothing; no attachment is required. Use orders.inspect_configuration for current tenant customer contacts and PBV2 choices, or products.get_pricing/catalog search to investigate products.",
     inputSchema: { type: "object", additionalProperties: false, properties: { sessionId: { type: "string" } } },

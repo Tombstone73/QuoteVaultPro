@@ -1,18 +1,9 @@
-import { z } from 'zod';
 import { assistantMaterialActionInputSchema, assistantMaterialActionService, AssistantMaterialActionError } from './materialActionService';
 import type { AssistantOperatorSemanticTool } from './operatorToolExecutor';
 import { readInputJsonSchema } from './readToolDescriptor';
 
-const lookup = z.object({ materialName: z.string().trim().min(1).max(255).optional(), familyName: z.string().trim().min(1).max(255).optional() }).strict().refine(v => v.materialName || v.familyName);
-export function createMaterialCapabilityTools(): AssistantOperatorSemanticTool[] {
-  return [{ name: 'materials.lookup', description: 'Resolve an exact current-tenant Material or Material Family. Returns canonical identifiers, active state, dimensions and concrete variant labels.',
-    inputSchema: readInputJsonSchema(lookup),
-    async execute({ arguments: args, context }) {
-      const parsed = lookup.safeParse(args);
-      if (!parsed.success) return { status: 'rejected', warning: 'Supply a Material or Family name.' };
-      return { status: 'succeeded', result: { status: 'succeeded', data: await assistantMaterialActionService.lookup(context.scope.organizationId, parsed.data) } };
-    },
-  }, { name: 'materials.prepare_action', description: 'Prepare a Material, Family, variant or assignment for review. Existing identifiers and dimension labels are available from materials.lookup. Native validation applies to units, packaging and costs. No Material changes until human GO.',
+export function createMaterialPreparation(): AssistantOperatorSemanticTool {
+  return { name: 'materials.prepare_action', description: 'Prepare a Material, Family, variant or assignment for review. Existing identifiers and dimension labels are available from materials.lookup. Native validation applies to units, packaging and costs. No Material changes until human GO.',
     inputSchema: readInputJsonSchema(assistantMaterialActionInputSchema),
     async execute({ arguments: args, context }) {
       try {
@@ -26,5 +17,5 @@ export function createMaterialCapabilityTools(): AssistantOperatorSemanticTool[]
         return { status: 'rejected', failureCategory: 'business_validation', failureCode: error instanceof AssistantMaterialActionError ? error.code : 'material_action_invalid', warning: error instanceof Error ? error.message : 'The Material action could not be prepared.' };
       }
     },
-  }];
+  };
 }
