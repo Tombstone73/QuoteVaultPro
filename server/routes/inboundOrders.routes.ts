@@ -420,14 +420,10 @@ export function registerInboundOrderRoutes(
       const actorUserId = getUserId(req.user);
       if (!actorUserId) return res.status(401).json({ success: false, message: "User ID not found" });
 
-      const input = inboundEmailPullLatestSchema.parse(req.body ?? {});
-      const result = await emailIngestionService.pullLatestEmails({
-        organizationId,
-        actorUserId,
-        limit: input.limit,
-      });
-
-      res.json({ success: true, data: result });
+      const {submissionIds}=await write('inbound.pull_latest',req,req.body??{}) as {submissionIds:string[]};
+      const result=await emailIngestionService.staffPullResult(organizationId,submissionIds);
+      if(!result)return res.status(202).json({success:true,data:{pending:true,submissionIds}});
+      res.json({success:true,data:result});
     } catch (error: any) {
       if (error instanceof z.ZodError) {
         return res.status(400).json({ success: false, message: fromZodError(error).message });
@@ -436,6 +432,9 @@ export function registerInboundOrderRoutes(
       if (error instanceof InboundEmailIngestionError) {
         return res.status(error.statusCode).json({ success: false, code: error.code, message: error.message });
       }
+
+      if(error instanceof StaffOperationError)return res.status(error.status).json({success:false,message:error.message});
+      if(error instanceof InboundEvidenceConflictError)return res.status(409).json({success:false,message:error.message});
 
       if (error?.statusCode === 404) {
         return res.status(404).json({ success: false, message: "Organization not found" });

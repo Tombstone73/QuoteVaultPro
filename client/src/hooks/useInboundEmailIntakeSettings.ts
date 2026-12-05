@@ -405,6 +405,7 @@ export function usePullLatestInboundEmails() {
           data: payload.data,
         });
       }
+      if(response.status===202 && (payload.data as {pending?:boolean})?.pending===true)return {pending:true as const};
       const parsed = inboundEmailPullResultSchema.safeParse(payload.data);
       if (!parsed.success) {
         throw new Error("Inbound email pull returned an invalid response.");

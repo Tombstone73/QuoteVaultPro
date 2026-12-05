@@ -573,6 +573,7 @@ describe("inbound order routes", () => {
     getPullGuard: jest.fn<(...args: any[]) => Promise<any>>(),
   };
   const inboundEmailIngestionService = {
+    staffPullResult: jest.fn<(...args:any[])=>Promise<any>>(),
     pullLatestEmails: jest.fn<(...args: any[]) => Promise<any>>(),
     getGmailPayloadDiagnosticsForSubject: jest.fn<(...args: any[]) => Promise<any>>(),
     approveAttachmentTrustAction: jest.fn<(...args: any[]) => Promise<any>>(),
@@ -666,13 +667,15 @@ describe("inbound order routes", () => {
         inboundEmailPullPaused: false,
       },
     });
-    inboundEmailIngestionService.pullLatestEmails.mockRejectedValue(new InboundEmailIngestionError(
+    const app=buildApp(service,{inboundEmailIntakeSettingsService,inboundEmailIngestionService});
+    const {staffOperationsFor}=await import('../operations');
+    jest.spyOn(staffOperationsFor(app),'preview').mockRejectedValueOnce(new InboundEmailIngestionError(
       "INBOUND_EMAIL_MAILBOX_NOT_CONFIGURED",
       "No enabled inbound mailbox is configured for this organization.",
       409,
     ));
 
-    const response = await request(buildApp(service, { inboundEmailIntakeSettingsService, inboundEmailIngestionService }))
+    const response = await request(app)
       .post("/api/inbound-orders/email/pull-latest")
       .send({ limit: 10 });
 
@@ -684,6 +687,13 @@ describe("inbound order routes", () => {
     });
   });
 
+  async function stubCommittedPull(app:ReturnType<typeof buildApp>){
+    const {staffOperationsFor}=await import('../operations'),{db}=await import('../db'),registry=staffOperationsFor(app);
+    jest.spyOn(db,'transaction').mockImplementationOnce(async(run:any)=>run({}));
+    jest.spyOn(registry,'preview').mockResolvedValue({} as any);
+    jest.spyOn(registry,'execute').mockImplementationOnce(async(id,actor)=>{expect(id).toBe('inbound.pull_latest');expect(actor.organizationId).toBe('org_1');return {submissionIds:['submission']};});
+  }
+
   test("manual email pull returns candidate creation summary", async () => {
     inboundEmailIntakeSettingsService.getPullGuard.mockResolvedValue({
       allowed: true,
@@ -692,7 +702,7 @@ describe("inbound order routes", () => {
         inboundEmailPullPaused: false,
       },
     });
-    inboundEmailIngestionService.pullLatestEmails.mockResolvedValue({
+    inboundEmailIngestionService.staffPullResult.mockResolvedValue({
       summary: { created: 2, skippedDuplicates: 1, ignored: 3, failed: 0 },
       createdRecordIds: ["inbound_quote", "inbound_order"],
       mailboxResults: [{
@@ -707,7 +717,9 @@ describe("inbound order routes", () => {
       }],
     });
 
-    const response = await request(buildApp(service, { inboundEmailIntakeSettingsService, inboundEmailIngestionService }))
+    const app=buildApp(service,{inboundEmailIntakeSettingsService,inboundEmailIngestionService});
+    await stubCommittedPull(app);
+    const response = await request(app)
       .post("/api/inbound-orders/email/pull-latest")
       .send({ limit: 7 });
 
@@ -719,11 +731,8 @@ describe("inbound order routes", () => {
         createdRecordIds: ["inbound_quote", "inbound_order"],
       },
     });
-    expect(inboundEmailIngestionService.pullLatestEmails).toHaveBeenCalledWith({
-      organizationId: "org_1",
-      actorUserId: "user_1",
-      limit: 7,
-    });
+    expect(inboundEmailIngestionService.staffPullResult).toHaveBeenCalledWith('org_1',['submission']);
+    expect(inboundEmailIngestionService.pullLatestEmails).not.toHaveBeenCalled();
     expect(service.convertInboundReviewDraftToOrder).not.toHaveBeenCalled();
   });
 
@@ -748,7 +757,7 @@ describe("inbound order routes", () => {
       createdAt: "2026-06-09T12:00:00.000Z",
       updatedAt: "2026-06-09T12:00:00.000Z",
     }]);
-    inboundEmailIngestionService.pullLatestEmails.mockResolvedValue({
+    inboundEmailIngestionService.staffPullResult.mockResolvedValue({
       summary: { created: 1, skippedDuplicates: 0, ignored: 0, failed: 0 },
       createdRecordIds: ["inbound_email_1"],
       mailboxResults: [{
@@ -763,21 +772,19 @@ describe("inbound order routes", () => {
       }],
     });
 
-    const response = await request(buildApp(service, {
+    const app=buildApp(service, {
       inboundEmailIntakeSettingsService,
       inboundEmailIngestionService,
       inboundEmailMailboxSettingsService,
-    }))
+    });await stubCommittedPull(app);
+    const response = await request(app)
       .post("/api/inbound-orders/email/pull-latest")
       .send({});
 
     expect(response.status).toBe(200);
     expect(response.body.data.summary.created).toBe(1);
-    expect(inboundEmailIngestionService.pullLatestEmails).toHaveBeenCalledWith({
-      organizationId: "org_1",
-      actorUserId: "user_1",
-      limit: undefined,
-    });
+    expect(inboundEmailIngestionService.staffPullResult).toHaveBeenCalledWith('org_1',['submission']);
+    expect(inboundEmailIngestionService.pullLatestEmails).not.toHaveBeenCalled();
     expect(service.convertInboundReviewDraftToOrder).not.toHaveBeenCalled();
   });
 

@@ -27,7 +27,8 @@ import { registerInboundRuleOperations } from './inboundRuleStaffOperations';
 import { inboundArchiveResolutionService } from './InboundArchiveResolutionService';
 import { resolveInboundDownload } from './inboundDownload';
 import type { InboundEmailIngestionService } from '../inboundEmailIngestionService';
-import { stageStaffMailboxDiscovery,inboundGmailDiscoveryOptions } from '../inboundEmailIngestionService';
+import { stageStaffMailboxDiscovery,inboundGmailDiscoveryOptions,InboundEmailIngestionError } from '../inboundEmailIngestionService';
+import { afterOperationalCommit } from '../operationalDependencyEvents';
 import { archiveEvidenceIdentity, isQuarantinedArchive } from './inboundArchiveResolution';
 import { readCurrentDocumentOriginal } from '../purchasing/currentDocumentOriginal';
 import { inboundGmailAcknowledgements as ackJobs, type InboundOrderParseAttempt, inboundOrderWarnings, inboundOrderDecisionFlags } from '@shared/schema';
@@ -85,12 +86,15 @@ export function registerInboundStaffOperations(app:Express, deps:{service:typeof
   const pullInput=z.object({limit:z.coerce.number().int().min(1).max(100).default(50)}).strict();
   const pullMailboxes=async(org:string,tx?:StaffOperationTransaction)=>{
     const guard=await deps.settings.getPullGuard(org);if(!guard.allowed)throw new StaffOperationError(409,guard.message);
+    if(tx)await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`inbound-evidence:${org}`}))`);
     const query=(tx??db).select().from(inboundEmailMailboxes).where(and(eq(inboundEmailMailboxes.organizationId,org),eq(inboundEmailMailboxes.enabled,true))).orderBy(inboundEmailMailboxes.id);
-    const rows=tx?await query.for('update'):await query;if(!rows.length)throw new StaffOperationError(409,'No enabled inbound mailbox is configured for this organization.');return rows;
+    const rows=tx?await query.for('update'):await query;if(!rows.length)throw new InboundEmailIngestionError('INBOUND_EMAIL_MAILBOX_NOT_CONFIGURED','No enabled inbound mailbox is configured for this organization.',409);return rows;
   };
-  registry.register(defineStaffProtected({id:'inbound.pull_latest',version:'1',available:()=>true,authorize:()=>{},description:'Stage bounded Gmail discovery for enabled organization inboxes.',transports:[{method:'POST',path:prefix+'/email/pull-latest'}],input:pullInput,effects:['Freeze discovery windows and stage durable mailbox imports; enabled recovery workers fetch provider data later'],
+  registry.register(defineStaffProtected({id:'inbound.pull_latest',version:'2',available:()=>true,authorize:()=>{},description:'Submit bounded mailbox pulls with durable discovery, message imports and mailbox status.',transports:[{method:'POST',path:prefix+'/email/pull-latest'}],input:pullInput,effects:['Process the reviewed mailboxes after commit and publish mailbox pull results once'],
     preview:async(a,i,tx)=>{const mailboxes=(await pullMailboxes(a.organizationId,tx)).map(m=>({id:m.id,address:m.emailAddress,options:inboundGmailDiscoveryOptions(m,Math.max(1,Math.min(100,Number(m.settingsJson?.maxMessages??i.limit))))}));const details={mailboxes};return {summary:'Pull latest inbound mail',details,revision:revision(details)};},
-    execute:async(a,i,tx)=>{const repo=new InboundEmailImportRepository(tx as unknown as typeof db),mailboxes=await pullMailboxes(a.organizationId,tx);for(const m of mailboxes)await stageStaffMailboxDiscovery(repo,m,a.userId,i.limit);return {staged:true,mailboxIds:mailboxes.map(m=>m.id)};}}));
+    execute:async(a,i,tx)=>{const repo=new InboundEmailImportRepository(tx as unknown as typeof db),mailboxes=await pullMailboxes(a.organizationId,tx),submissionIds:string[]=[];
+      for(const m of mailboxes){const id=await stageStaffMailboxDiscovery(repo,m,a.userId,i.limit);if(!id)throw new StaffOperationError(409,'Discovery could not be submitted');submissionIds.push(id);}
+      afterOperationalCommit(async()=>{for(const id of submissionIds)await deps.ingestion.completeStaffPull(a.organizationId,id);});return {submissionIds};}}));
   registerInboundRuleOperations(app,tx=>tx?onTransaction(tx):deps.service);
   // The inbox routes require internal tenant membership, not mailbox-administration or AI grants.
   const policy={available:()=>true, authorize:()=>{},authorizeReceipt:async(a:StaffOperationActor,i:Record<string,unknown>,tx?:StaffOperationTransaction)=>{

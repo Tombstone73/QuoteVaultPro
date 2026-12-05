@@ -76,6 +76,29 @@ function service(adapter=provider(),database:any=db){
 }
 const pull=(s:InboundEmailIngestionService)=>s.pullLatestEmails({organizationId:org,actorUserId:user});
 
+test('native staff pull and persisted GO resume the same durable discovery and mailbox publication',async()=>{
+  const list=jest.fn(provider().listRecentMessages),get=jest.fn(provider().getMessage!),adapter=provider({listRecentMessages:list,getMessage:get});
+  const ingestion=service(adapter),app=express();app.use(express.json());const identity:express.RequestHandler=(req,_res,next)=>{Object.assign(req,{organizationId:org,orgRole:'member',user:{id:user,accountType:'INTERNAL_USER'}});next();};
+  registerInboundOrderRoutes(app,{isAuthenticated:identity,tenantContext:identity,assertInternalUser:()=>true,inboundEmailIngestionService:ingestion});
+  await db.insert(schema.userOrganizations).values({organizationId:org,userId:user,role:'member'});await db.insert(schema.organizationAiSettings).values({orgId:org,mode:'printershero_managed',isEnabled:true,assistantEnabled:true});
+  const registry=staffOperationsFor(app),gateway=createCleanCapabilityGateway({vision:false,staffOperations:registry}),actor={organizationId:org,userId:user,organizationRole:'member',permissions:['assistant.internal_staff']};
+  const native=await request(app).post('/api/inbound-orders/email/pull-latest').send({limit:5});expect(native.body).toMatchObject({success:true,data:{summary:{created:1,failed:0}}});expect(get).toHaveBeenCalledTimes(1);
+  const {turn,context}=await saveNativeGoFixture(app,gateway,actor,'inbound.pull_latest',{limit:5}),card=turn.assistantMessage.structuredCards?.map(c=>assistantStructuredCardSchema.parse(c)).find(c=>c.kind==='action_proposal');if(card?.kind!=='action_proposal')throw Error('No review');
+  const conversationId=turn.assistantMessage.conversationId,review=readNativeReview(card.plan,{...actor,conversationId,turnId:turn.turnId}),p=await runNativeReview(registry,actor,conversationId,turn.turnId,review,context);if(p.kind!=='prepared')throw Error('No confirmation');
+  const go=()=>runNativeReview(registry,actor,conversationId,turn.turnId,review,context,{planId:p.plan.id,expectedVersion:p.plan.version,token:p.token});message={...message,messageId:randomUUID()};
+  // Lose the in-process notification after GO commits, then restart without rollout enabled.
+  jest.spyOn(ingestion,'completeStaffPull').mockResolvedValueOnce(null);await go();expect(list).toHaveBeenCalledTimes(1);
+  process.env.WORKER_INBOUND_EMAIL_IMPORTS_ENABLED='false';const restarted=service(adapter,second);
+  const childEnv={...process.env,INBOUND_STAFF_PULL_CHILD:'fixture',INBOUND_STAFF_PULL_ORG:org,INBOUND_STAFF_PULL_MESSAGE:JSON.stringify(message)};
+  for(const key of ['DATABASE_URL','DIRECT_DATABASE_URL','MIGRATION_DATABASE_URL'])delete (childEnv as NodeJS.ProcessEnv)[key];
+  const restart=()=>new Promise<number[]>((resolve,reject)=>{const child=spawn(process.execPath,['--experimental-vm-modules','node_modules/jest/bin/jest.js','--config','jest.local-postgres.config.js','--runInBand','--testMatch','**/inboundStaffPullRestart.ts','--runTestsByPath','server/tests/helpers/inboundStaffPullRestart.ts'],{env:childEnv,stdio:['ignore','pipe','pipe'],timeout:60000});let output='';child.stdout.on('data',c=>output+=c);child.stderr.on('data',c=>output+=c);child.on('error',reject);child.on('close',code=>{const m=/STAFF_PULL_COUNTS:(\d+),(\d+)/.exec(output);if(code!==0||!m)return reject(Error(output.slice(-2000)));resolve([Number(m[1]),Number(m[2])]);});});
+  const counts=await Promise.all([restart(),restart()]);expect(counts[0].map((v,i)=>v+counts[1][i])).toEqual([1,1]);
+  const mailboxState=async()=>(await db.select().from(schema.inboundEmailMailboxes).where(eq(schema.inboundEmailMailboxes.id,mailbox.id)))[0];
+  const completed=await mailboxState();expect(completed).toMatchObject({lastPullStatus:'success',settingsJson:{latestPullSummary:{result:{created:1,failed:0}}}});
+  await go();await restarted.recoverStaffPulls(org);expect((await mailboxState()).lastPulledAt).toEqual(completed.lastPulledAt);expect(list).toHaveBeenCalledTimes(1);expect(get).toHaveBeenCalledTimes(1);expect(await inbound()).toHaveLength(2);
+  const submissions=await db.select().from(schema.inboundEmailImportJobs).where(and(eq(schema.inboundEmailImportJobs.organizationId,org),eq(schema.inboundEmailImportJobs.workKind,'discovery')));expect(submissions).toHaveLength(2);for(const s of submissions)expect(s.discoveryJson?.staffPull?.result?.summary).toEqual(native.body.data.summary);
+},90000);
+
 test('staff HTTP and persisted GO agree on explicit learning, partial bulk outcomes and no repeated writes',async()=>{
   const app=express();app.use(express.json());const identity:express.RequestHandler=(req,_res,next)=>{Object.assign(req,{organizationId:org,orgRole:'member',user:{id:user,accountType:'INTERNAL_USER'}});next();};
   registerInboundOrderRoutes(app,{isAuthenticated:identity,tenantContext:identity,assertInternalUser:()=>true});
