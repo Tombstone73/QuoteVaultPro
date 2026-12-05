@@ -22,6 +22,29 @@ test('without mounted routes the generic doors have no business operations', asy
   }
 });
 
+test('discovery history covers only the returned page, regardless of catalog size', async () => {
+  const {StaffOperationRegistry, defineStaffRead} = await import('../operations');
+  const {verifyNativeHistory} = await import('../services/assistant/nativeHistoryAuthority');
+  const {z} = await import('zod');
+  const registry = new StaffOperationRegistry();
+  let mayRead = true;
+  const register = (i:number) => registry.register(defineStaffRead({id:`test.item${String(i).padStart(3,'0')}`,description:`Item ${i}`, transports:[{method:'GET',path:`/api/test/${i}`}],
+    input:z.object({}).strict(),available:()=> i!==25 || mayRead,authorize:()=>{},read:async()=>i}));
+  for(let i=0;i<110;i++) register(i);
+  const checks: import('@shared/assistantOperatorEvidence').NativeHistoryCheck[]=[];
+  const gateway=createCleanCapabilityGateway({vision:false,staffOperations:registry,recordHistoryCheck:check=>checks.push(check)});
+  const staffContext={...context,actor:{...context.actor,organizationRole:'admin'}};
+  const obs=await gateway.execute({toolName:'application.discover',arguments:{offset:25,limit:1},context:staffContext});
+  expect(obs.result?.data).toMatchObject({total:110,nextOffset:26,operations:[{name:'test.item025'}]});
+  expect(checks).toMatchObject([{kind:'catalogEntries',entries:[{id:'test.item025'}]}]);
+  const actor={...context.scope,organizationRole:'admin',permissions:context.permissions};
+  const verify=()=>verifyNativeHistory(checks,{structuredCards:[]} as Parameters<typeof verifyNativeHistory>[1],actor,'conv',registry);
+  register(110);
+  await expect(verify()).resolves.toBeUndefined();
+  mayRead=false;
+  await expect(verify()).rejects.toThrow('no longer available');
+});
+
 test('exclusions are not dispatch addresses; old attachments are not active evidence', async () => {
   const gateway = createCleanCapabilityGateway({ vision: true });
   const ctx = { ...context, permissions: [...context.permissions, 'assistant.production.update_job_status'], activeAttachmentIds: ['new-document'] };

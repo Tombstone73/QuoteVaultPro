@@ -4,8 +4,8 @@ import { aiProviderResolver } from "../ai/aiProviderResolver";
 import type { StaffOperationActor, StaffOperationRegistry } from '../../operations';
 
 export async function getAssistantCapabilityProjection(actor: StaffOperationActor, staffOperations?: StaffOperationRegistry) {
-  const { createCleanCapabilityGateway } = await import('./cleanCapabilityGateway');
-  const { entries } = await createCleanCapabilityGateway({ vision: false, staffOperations }).listAuthorized(actor);
+  const { listAuthorizedStaffOperations } = await import('./cleanCapabilityGateway');
+  const { entries } = await listAuthorizedStaffOperations(actor, staffOperations);
   return { readTools: entries.filter(op => op.kind === 'read').map(op => op.name),
     preparationTools: entries.filter(op => op.kind === 'preparation').map(op => op.name) };
 }

@@ -24,6 +24,12 @@ type AuthorizedOperations = {
   entries: { name: string; kind: 'preparation' | 'read'; description: string }[];
 };
 
+/** Shared by the capability report and every discovery page, against the same app instance. */
+export async function listAuthorizedStaffOperations(actor: StaffOperationActor, staff?: StaffOperationRegistry): Promise<AuthorizedOperations> {
+  const discovered = actor.permissions.includes('assistant.internal_staff') && staff ? await staff.discover(actor) : [];
+  return { discovered, entries: discovered.map(op => ({ name: op.id, kind: op.kind === 'protected' ? 'preparation' : 'read', description: op.description })) };
+}
+
 function staffActor(context: AssistantOperatorTrustedContext): StaffOperationActor {
   return { ...context.scope, organizationRole: context.actor.organizationRole ?? null, email: context.actor.email,
     currentOrderId: context.context?.entityType === 'order' ? context.context.entityId ?? undefined : undefined,
@@ -37,12 +43,7 @@ export function createCleanCapabilityGateway(options: {
   staffOperations?: StaffOperationRegistry;
   recordHistoryCheck?: (check: NativeHistoryCheck) => void;
 }): AssistantOperatorToolExecutor & { listAuthorized(actor: StaffOperationActor): Promise<AuthorizedOperations> } {
-  async function listAuthorized(actor: StaffOperationActor) {
-    const staff = options.staffOperations;
-    const discovered = actor.permissions.includes('assistant.internal_staff') && staff ? await staff.discover(actor) : [];
-    const entries = discovered.map(op => ({ name: op.id, kind: op.kind === 'protected' ? 'preparation' as const : 'read' as const, description: op.description }));
-    return { discovered, entries };
-  }
+  const listAuthorized = (actor: StaffOperationActor) => listAuthorizedStaffOperations(actor, options.staffOperations);
   return {
     listAuthorized,
     catalog: () => doors,
@@ -62,12 +63,12 @@ export function createCleanCapabilityGateway(options: {
         const { discovered, entries } = await listAuthorized(actor);
         const matches = entries.filter(op => terms.every(t => `${op.name} ${op.description}`.toLowerCase().includes(t)));
         const total = matches.length;
+        const page = matches.slice(offset, offset + limit);
         if (staff) {
-          const ids = new Set(matches.map(match => match.name));
-          const matched = discovered.filter(op => ids.has(op.id));
-          options.recordHistoryCheck?.(captureCatalogCheck(matched.length <= 100 ? matched : discovered));
+          const ids = new Set(page.map(match => match.name));
+          options.recordHistoryCheck?.(captureCatalogCheck(discovered.filter(op => ids.has(op.id))));
         }
-        return success({ operations: matches.slice(offset, offset + limit).map(({ name, description, kind }) => ({ name, description, kind })), total, nextOffset: offset + limit < total ? offset + limit : null });
+        return success({ operations: page, total, nextOffset: offset + limit < total ? offset + limit : null });
       }
       if (toolName !== 'application.inspect' && toolName !== 'application.dispatch') return rejected;
       if (staff && typeof args.operation === 'string' && staff.kindOf(args.operation)) {
