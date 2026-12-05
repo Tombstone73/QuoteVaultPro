@@ -1,4 +1,9 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import {mkdtemp,writeFile,rm} from 'node:fs/promises';
+import path from 'node:path';
+import {assistantContextEnvelopeSchema} from '@shared/assistantContracts';
+import {aiMessageAttachments,fileRecords,storagePlacements,storageProviderConfigs} from '@shared/schema';
+import {DrizzleAssistantRepository} from '../storage/assistant.repo';
 import express from 'express';
 import { eq,sql } from 'drizzle-orm';
 import { expect, jest, test } from '@jest/globals';
@@ -142,6 +147,50 @@ test('legacy CSV template and export are native delivery; staged GO rolls back l
   expect(JSON.stringify(await registry.readWithReceipt('products.export_csv',actor,{}))).not.toContain('Lamination');
   const bad='Type,Product Name,Measurement Mode\nPRODUCT,First,quantity_only\nPRODUCT,Second,bad';
   await request(app).post('/api/products/import').send({csvData:bad}).expect(400);expect(await load()).toHaveLength(2);
+});
+
+test('product manifest stage is independently discoverable and executable through native HTTP and selected-original GO',async()=>{
+  const {app,actor,registry,gateway,organizationId,userId}=await staffFixture();
+  const operation='products.stage_csv',endpoint='/api/products/import/stage';
+  expect((await registry.inspect(operation,actor)).id).toBe(operation);
+  expect(registry.coverage().find(o=>o.id===operation)?.transports).toContainEqual({method:'POST',path:endpoint});
+  const csv=(await request(app).get('/api/products/csv-template').expect(200)).text;
+  const native=(text:string)=>request(app).post(endpoint).send({csvData:text});
+  const sources=async()=>(await db.execute(sql`select id from product_csv_sources where organization_id=${organizationId} and user_id=${userId} order by id`)).rows;
+  const live=()=>db.select({id:products.id}).from(products).where(eq(products.organizationId,organizationId));
+  const repo=new DrizzleAssistantRepository(),scope={userId,organizationId},conversationId=(await repo.createConversation(scope)).id;
+  const attachmentId=randomUUID(),fileId=randomUUID(),provider=randomUUID(),filename='product-groups.csv',mimeType='text/csv',bytes=Buffer.from(csv);
+  const root=await mkdtemp(path.join(process.cwd(),'.tmp-product-original-')),prevRoot=process.env.FILE_STORAGE_ROOT;
+  process.env.FILE_STORAGE_ROOT=root;
+  try{
+    await writeFile(path.join(root,filename),bytes);
+    await db.insert(storageProviderConfigs).values({id:provider,organizationId,providerType:'local_filesystem',role:'canonical',displayName:'Test catalog storage',status:'validated',configJson:{}});
+    await db.insert(fileRecords).values({id:fileId,organizationId,createdByUserId:userId,originalFilename:filename,mimeType,sizeBytes:bytes.length,checksum:createHash('sha256').update(bytes).digest('hex'),lifecycleState:'stored_hot'});
+    await db.insert(storagePlacements).values({fileRecordId:fileId,providerConfigId:provider,localPathRef:filename,sizeBytes:bytes.length});
+    await db.insert(aiMessageAttachments).values({id:attachmentId,orgId:organizationId,conversationId,uploadedByUserId:userId,fileRecordId:fileId,originalFilename:filename,mimeType,sizeBytes:bytes.length});
+    const staff={...actor,email:null,ipAddress:null,userAgent:null};
+    const context=assistantContextEnvelopeSchema.parse({contextVersion:'v1',route:'/',pageTitle:'Staff',capturedAt:new Date().toISOString(),unsavedChanges:false});
+    const correlationId=randomUUID(),goal='Stage the attached product manifest, do not import it';
+    const bound={...staff,sourceContext:{conversationId,activeAttachmentIds:[attachmentId]}};
+    await expect(registry.preview(operation,actor,{attachmentId})).rejects.toThrow();
+    await expect(registry.preview(operation,bound,{attachmentId,path:filename})).rejects.toThrow();
+    await expect(registry.preview(operation,{...bound,userId:randomUUID()},{attachmentId})).rejects.toThrow();
+    const reviewed=await gateway.execute({toolName:'application.dispatch',arguments:{operation,arguments:{attachmentId}},context:{scope,actor:staff,context,correlationId,conversationId,activeAttachmentIds:[attachmentId],permissions:actor.permissions,goal}});
+    expect(reviewed.status).toBe('succeeded');
+    const turn=await repo.createFoundationTurn({...scope,actor:staff,conversationId,correlationId,context,message:goal,response:'Prepared manifest',attachmentIds:[attachmentId],structuredCards:reviewed.presentation!.cards});
+    const prepared=(await request(app).post(`/api/assistant/conversations/${conversationId}/plans`).send({turnId:turn!.turnId,context}).expect(201)).body.data;
+    const go=()=>request(app).post(`/api/assistant/plans/${prepared.plan.id}/confirmations`).send({expectedPlanVersion:prepared.plan.planVersion,confirmationToken:prepared.confirmationToken,context});
+    expect(await sources()).toEqual([]);expect(await live()).toEqual([]);
+    await writeFile(path.join(root,filename),Buffer.alloc(bytes.length,65));await go().expect(409);expect(await sources()).toEqual([]);
+    await writeFile(path.join(root,filename),bytes);await go().expect(200);const staged=await sources();expect(staged).toHaveLength(1);
+    await go().expect(200);const same=(await native(csv).expect(201)).body;expect(same.sourceId).toBe(staged[0].id);expect(same.groups.length).toBe(2);expect(await sources()).toEqual(staged);
+    const snapshot=await registry.preview(operation,bound,{attachmentId});
+    expect(snapshot.preview.details.batches).toEqual([{counts:same.counts,groups:same.groups}]);
+    const replaced=(await native(csv.replaceAll('Business Cards','Different Cards')).expect(201)).body;
+    expect(replaced.sourceId).not.toBe(same.sourceId);expect(await sources()).toEqual([{id:replaced.sourceId}]);
+    expect((await registry.preview(operation,bound,{attachmentId})).revision).not.toBe(snapshot.revision);
+    await expect(registry.preview('products.import_csv',actor,{sourceId:same.sourceId})).rejects.toThrow();expect(await live()).toEqual([]);
+  }finally{if(prevRoot===undefined)delete process.env.FILE_STORAGE_ROOT;else process.env.FILE_STORAGE_ROOT=prevRoot;await rm(root,{recursive:true,force:true});}
 });
 
 test('native patch and options share tenant-targeted execution, reject foreign parents, roll back field combinations',async()=>{

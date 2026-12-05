@@ -4,7 +4,7 @@ import {planningSubmissionResult} from '../services/productPlanningProviderSubmi
 import {withOperationalEventScope} from '../services/operationalDependencyEvents';
 import { productSummary } from '../operations/productInspection';
 import { registerProductAdministration } from '../operations/productAdministration';
-import {registerLegacyProductOperations, stageProductCsv, OverrideError} from '../services/products/legacyProductOperations';
+import {registerLegacyProductOperations, nativeCsvForm, OverrideError} from '../services/products/legacyProductOperations';
 /**
  * products.routes.ts
  *
@@ -278,8 +278,14 @@ export function registerProductRoutes(
   registerProductCloneOperations(app);
   registerCatalogMaintenanceOperations(app);
   registerLegacyProductOperations(app);
-  app.post('/api/products/import/stage',isAuthenticated,tenantContext,isAdmin,async(req,res)=>{try{return res.status(201).json(await db.transaction(tx=>stageProductCsv(staffActorFromRequest(req),req.body?.csvData,tx)));}catch(e){return res.status(e instanceof StaffOperationError?e.status:400).json({message:e instanceof Error?e.message:'Invalid CSV'});}});
   const nativeProducts = staffOperationsFor(app);
+  const stageNativeForm=(actor:ReturnType<typeof staffActorFromRequest>,csvData:unknown,tx:Parameters<Parameters<typeof db.transaction>[0]>[0])=>{
+    const bound=nativeCsvForm(actor,csvData);return nativeProducts.execute('products.stage_csv',bound.actor,bound.input,tx) as Promise<{sourceId:string|null;batches:Array<{sourceId:string}>}>;
+  };
+  app.post('/api/products/import/stage',isAuthenticated,tenantContext,isAdmin,async(req,res)=>{
+    try {const bound=nativeCsvForm(staffActorFromRequest(req),req.body?.csvData);return res.status(201).json(await db.transaction(tx=>nativeProducts.execute('products.stage_csv',bound.actor,bound.input,tx)));}
+    catch(e){return res.status(e instanceof StaffOperationError?e.status:400).json({message:e instanceof Error?e.message:'Invalid CSV'});}
+  });
   nativeProducts.register(productSandboxPreview);
   registerProductDescriptionSubmission(nativeProducts,descriptionGenerator);
   nativeProducts.register(productSummary);
@@ -406,7 +412,7 @@ export function registerProductRoutes(
   app.post("/api/products/import", isAuthenticated, tenantContext, isAdmin, async (req: any, res) => {
     try {
       const actor=staffActorFromRequest(req);
-      const result=await db.transaction(async tx=>{const staged=req.body?.sourceId?null:await stageProductCsv(actor,req.body?.csvData,tx);if(staged&&!staged.sourceId)return {approvalRequired:true,batches:staged.batches};const sourceId=req.body?.sourceId??staged?.sourceId;return nativeProducts.execute('products.import_csv',actor,{sourceId},tx);},{isolationLevel:'serializable'});
+      const result=await db.transaction(async tx=>{const staged=req.body?.sourceId?null:await stageNativeForm(actor,req.body?.csvData,tx);if(staged&&!staged.sourceId)return {approvalRequired:true,batches:staged.batches};const sourceId=req.body?.sourceId??staged?.sourceId;return nativeProducts.execute('products.import_csv',actor,{sourceId},tx);},{isolationLevel:'serializable'});
       res.json(result);
     } catch (error) {
       if(error instanceof StaffOperationError) return res.status(error.status).json({success:false,message:error.message,...(error instanceof OverrideError?{findings:error.findings}:{})});

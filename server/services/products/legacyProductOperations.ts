@@ -1,8 +1,8 @@
 import type {Express} from 'express';
 import {createHash, randomUUID} from 'node:crypto';
-import {and,eq,sql} from 'drizzle-orm';
+import {and,desc,eq,sql} from 'drizzle-orm';
 import {z} from 'zod';
-import {insertProductSchema,insertProductOptionSchema,insertProductVariantSchema,materials,pbv2TreeVersions,products} from '@shared/schema';
+import {auditLogs,insertProductSchema,insertProductOptionSchema,insertProductVariantSchema,materials,pbv2TreeVersions,products} from '@shared/schema';
 import {DEFAULT_VALIDATE_OPTS,validateTreeForPublish} from '@shared/pbv2/validator';
 import {db} from '../../db';
 import {defineStaffRead,defineStaffProtected,staffOperationsFor,StaffOperationError,type StaffOperationActor as Actor,type StaffOperationTransaction as Tx} from '../../operations';
@@ -36,15 +36,47 @@ async function csvPlan(text:string){
   if(groups.length>100)throw new StaffOperationError(413,'Stage batches of up to 100 PRODUCT groups, keeping every VARIANT and OPTION with its PRODUCT');
   return {counts:result.imported,groups};
 }
-export async function stageProductCsv(a:Actor,text:unknown,tx:Tx){
-  if(!productAdmin(a))throw new StaffOperationError(403,'Catalog administration required');
+function checkedCsv(text:unknown):string {
   if(typeof text!=='string'||!text.length||text.includes('\0'))throw new StaffOperationError(400,'CSV data is required');
   if(Buffer.byteLength(text)>3145728)throw new StaffOperationError(413,'Stage complete product groups in batches under 3 MB');
-  const inputs=productCsvBatches(text);
-  await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${a.organizationId+':'+a.userId+':product-csv'},0))`);
-  await tx.execute(sql`delete from product_csv_sources where expires_at<=now() or (organization_id=${a.organizationId} and user_id=${a.userId})`);
-  const batches=[];for(const csv of inputs){const manifest=await csvPlan(csv),sourceId=randomUUID();await tx.execute(sql`insert into product_csv_sources(id,organization_id,user_id,csv_text,expires_at) values (${sourceId},${a.organizationId},${a.userId},${csv},now()+interval '1 hour')`);batches.push({sourceId,...manifest});}
-  return batches.length===1?{...batches[0],batches}:{sourceId:null,batches};
+  return text;
+}
+
+const stageId='products.stage_csv';
+const browserCsv=new WeakMap<Actor,{attachmentId:string;text:string}>();
+export function nativeCsvForm(actor:Actor,csvData:unknown){
+  const bound={...actor},attachmentId=randomUUID();
+  browserCsv.set(bound,{attachmentId,text:checkedCsv(csvData)});
+  return {actor:bound,input:{attachmentId}};
+}
+async function stagePlan(actor:Actor,attachmentId:string,tx?:Tx){
+  const local=browserCsv.get(actor);
+  let text:string,identity:string;
+  if(local?.attachmentId===attachmentId){text=local.text;identity='browser';}
+  else {
+    if(!actor.sourceContext?.activeAttachmentIds.includes(attachmentId))throw new StaffOperationError(409,'Select a current product CSV original');
+    const {readCurrentDocumentOriginal}=await import('../purchasing/currentDocumentOriginal');
+    const f=await readCurrentDocumentOriginal(actor,attachmentId,tx);
+    if(!('fileRecordId' in f)||!f.fileName.toLowerCase().endsWith('.csv')||f.bytes.length>3145728)throw new StaffOperationError(400,'Select a product CSV original under 3 MB');
+    try{text=checkedCsv(new TextDecoder('utf-8',{fatal:true}).decode(f.bytes));}catch{throw new StaffOperationError(400,'Expected UTF-8 CSV text');}
+    identity=fingerprint([actor.sourceContext.conversationId,attachmentId,f.fileRecordId,f.sha256]);
+  }
+  if(tx)await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${actor.organizationId+':'+actor.userId+':product-csv'},0))`);
+  const database=tx??db;
+  const [last]=await database.select({id:auditLogs.id,data:auditLogs.newValues}).from(auditLogs).where(and(eq(auditLogs.organizationId,actor.organizationId),eq(auditLogs.userId,actor.userId),eq(auditLogs.entityType,'product_csv_stage'))).orderBy(desc(auditLogs.createdAt),desc(auditLogs.id)).limit(1);
+  const stored=(await database.execute(sql`select id, expires_at>now() as active from product_csv_sources where organization_id=${actor.organizationId} and user_id=${actor.userId} order by id`)).rows;
+  const prior=stored.filter(r=>r.active).map(r=>String(r.id));
+  const parts=await Promise.all(productCsvBatches(text).map(async csv=>({csv,manifest:await csvPlan(csv)})));
+  const digest=fingerprint(parts.map(p=>p.csv));
+  const receipt=last?.data as {digest?:string;ids?:string[]}|undefined;
+  let reuse:string[]|undefined;
+  if(receipt?.digest===digest){
+    // Imports delete their source row. Expiration alone leaves the row, so a
+    // completely unconsumed expired manifest can be safely staged again.
+    if(!receipt.ids||receipt.ids.length!==parts.length||!receipt.ids.every(id=>stored.some(r=>r.id===id)))throw new StaffOperationError(409,'This manifest contains an already consumed batch; do not recreate imported batches.');
+    if(receipt.ids.every(id=>prior.includes(id)))reuse=receipt.ids;
+  }
+  return {parts,digest,reuse,prior,revision:fingerprint([identity,digest,last?.id??null,prior])};
 }
 async function csvSource(a:Actor,sourceId:string,tx?:Tx){
   const {rows}=await (tx??db).execute(sql`select csv_text from product_csv_sources where id=${sourceId} and organization_id=${a.organizationId} and user_id=${a.userId} and expires_at>now()`);
@@ -60,10 +92,24 @@ async function validateOverride(p:typeof products.$inferSelect,tree:any,tx?:Tx){
 export function registerLegacyProductOperations(app:Express){
   const ops=staffOperationsFor(app),empty=z.object({}).strict();
   registerProductPatch(app);
+  ops.register(defineStaffProtected({id:stageId,version:'1',description:'Review and stage the selected original as complete product, variant and option import batches. Does not import catalog records.',transports:[{method:'POST',path:'/api/products/import/stage'}],input:z.object({attachmentId:z.string().uuid()}).strict(),available:productAdmin,authorize:()=>{},choices:async a=>({attachmentIds:a.sourceContext?.activeAttachmentIds??[]}),effects:['Reuse identical active batches or replace this administrator\'s staged batches','No product, variant or option is created'],preview:async(a,{attachmentId},tx)=>{
+    const plan=await stagePlan(a,attachmentId,tx);return {summary:`Stage ${plan.parts.length} product import batch(es)`,revision:plan.revision,details:{batches:plan.parts.map(p=>p.manifest),sourceDigest:plan.digest,reused:plan.reuse??[],replaced:plan.reuse?[]:plan.prior}};
+  },execute:async(a,{attachmentId},tx)=>{
+    const plan=await stagePlan(a,attachmentId,tx);
+    const ids=plan.reuse??plan.parts.map(()=>randomUUID());
+    if(!plan.reuse){
+      await tx.execute(sql`delete from product_csv_sources where organization_id=${a.organizationId} and user_id=${a.userId}`);
+      for(const [i,p] of plan.parts.entries())await tx.execute(sql`insert into product_csv_sources(id,organization_id,user_id,csv_text,expires_at) values (${ids[i]},${a.organizationId},${a.userId},${p.csv},now()+interval '1 hour')`);
+      await tx.insert(auditLogs).values({organizationId:a.organizationId,userId:a.userId,entityType:'product_csv_stage',entityId:ids[0],actionType:'CREATE',description:'Staged product import batches',newValues:{digest:plan.digest,ids}});
+    }
+    const batches=plan.parts.map((p,i)=>({sourceId:ids[i],...p.manifest}));return batches.length===1?{...batches[0],batches}:{sourceId:null,batches};
+  }}));
   for(const [op,path,produce] of [['products.csv_template','/api/products/csv-template',async(_a:Actor)=>productCsvTemplate()],['products.export_csv','/api/products/export',(a:Actor)=>productCsvExport(new SharedRepository(),a.organizationId)]] as const){
     ops.register(defineStaffRead({id:op,transports:[{method:'GET',path}],description:'Native product CSV download',available:productAdmin,authorize:()=>{},input:empty,read:produce,projectForDispatch:()=>({delivery:'native_download',path})}));
   }
-  ops.register(defineStaffProtected({id:'products.import_csv',description:'Import a staged product CSV with its variants and options.',version:'1',effects:['Create all reviewed product groups atomically and consume the staged file'],available:productAdmin,input:z.object({sourceId:z.string().uuid()}).strict(),authorize:async(a,i,tx)=>{await csvSource(a,i.sourceId,tx);},authorizeReceipt:()=>{},transports:[{method:'POST',path:'/api/products/import'}],preview:async(a,i,tx)=>{const text=await csvSource(a,i.sourceId,tx),details=await csvPlan(text);return {summary:`Create ${details.counts.products} products with ${details.counts.variants} variants and ${details.counts.options} options`,revision:fingerprint(text),details};},execute:async(a,i,tx)=>{const text=await csvSource(a,i.sourceId,tx);await csvPlan(text);const repo=new SharedRepository(tx);const result=await processProductCsv(text,{product:v=>repo.createProduct(a.organizationId,v),variant:v=>repo.createProductVariant(v),option:v=>repo.createProductOption(v)});await tx.execute(sql`delete from product_csv_sources where id=${i.sourceId} and organization_id=${a.organizationId} and user_id=${a.userId}`);return result;}}));
+  ops.register(defineStaffProtected({id:'products.import_csv',description:'Import a staged product CSV with its variants and options.',version:'1',effects:['Create all reviewed product groups atomically and consume the staged file'],available:productAdmin,
+    choices:async a=>({batches:(await db.execute(sql`select id as "sourceId", expires_at as "expiresAt" from product_csv_sources where organization_id=${a.organizationId} and user_id=${a.userId} and expires_at>now() order by id`)).rows}),
+    input:z.object({sourceId:z.string().uuid()}).strict(),authorize:async(a,i,tx)=>{await csvSource(a,i.sourceId,tx);},authorizeReceipt:()=>{},transports:[{method:'POST',path:'/api/products/import'}],preview:async(a,i,tx)=>{const text=await csvSource(a,i.sourceId,tx),details=await csvPlan(text);return {summary:`Create ${details.counts.products} products with ${details.counts.variants} variants and ${details.counts.options} options`,revision:fingerprint(text),details};},execute:async(a,i,tx)=>{const text=await csvSource(a,i.sourceId,tx);await csvPlan(text);const repo=new SharedRepository(tx);const result=await processProductCsv(text,{product:v=>repo.createProduct(a.organizationId,v),variant:v=>repo.createProductVariant(v),option:v=>repo.createProductOption(v)});await tx.execute(sql`delete from product_csv_sources where id=${i.sourceId} and organization_id=${a.organizationId} and user_id=${a.userId}`);return result;}}));
   ops.register(defineStaffRead({...policy,available:()=>true,id:'products.options',description:'Read legacy options for a catalog product.',input:target,transports:[{method:'GET',path:'/api/products/:id/options'}],read:(_a,i)=>new SharedRepository().getProductOptions(i.productId),projectForDispatch:(_a,rows)=>(rows as {id:string;name:string;type:string}[]).map(({id,name,type})=>({id,name,type}))}));
   const options=target.extend({change:optionChange});
   async function optionPlan(a:Actor,{productId,change}:z.infer<typeof options>,tx?:Tx){const repo=new SharedRepository(tx??db);const rows=await repo.getProductOptions(productId);const before=change.kind==='create'?null:rows.find(r=>r.id===change.id);if(before===undefined)throw new StaffOperationError(404,'Product option not found');if(change.kind!=='delete'&&change.form.parentOptionId){let parent:string|null=change.form.parentOptionId;const seen=new Set<string>(before?[before.id]:[]);while(parent){const found=rows.find(r=>r.id===parent);if(!found||seen.has(parent))throw new StaffOperationError(400,'Parent must be a non-cyclic option on this product');seen.add(parent);parent=found.parentOptionId;}}const children=before?rows.filter(r=>r.parentOptionId===before.id).map(r=>r.id).sort():[];return {repo,children,revision:fingerprint(rows.slice().sort((a,b)=>a.id.localeCompare(b.id))),before};}
