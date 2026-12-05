@@ -3161,7 +3161,7 @@ export default function InvoiceDetailPage() {
                               if (!invoiceId) return;
                               sendReminder.mutate(invoiceId, {
                                 onSuccess: () => {
-                                  toast({ title: "Reminder sent", description: "The customer has been emailed." });
+                                  toast({ title: "Reminder queued", description: "Delivery will appear in reminder history after the email is sent." });
                                 },
                                 onError: (err: any) => {
                                   toast({ title: "Could not send reminder", description: err?.message || "An error occurred.", variant: "destructive" });

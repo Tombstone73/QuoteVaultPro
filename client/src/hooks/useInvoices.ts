@@ -991,7 +991,7 @@ export function useSendInvoiceReminder() {
       if (!res.ok || !data.success) {
         throw new Error(data.error || 'Failed to send reminder');
       }
-      return data as { success: true; lastReminderSentAt: string | null; reminderCount: number };
+      return data as { success: true; data: { queued: number; jobIds: string[] } };
     },
     onSuccess: (_, invoiceId) => {
       invalidateInvoiceListAndDetail(queryClient, invoiceId);

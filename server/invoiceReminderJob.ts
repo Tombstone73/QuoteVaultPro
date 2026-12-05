@@ -17,6 +17,7 @@
  */
 
 import { and, desc, eq, inArray, sql } from 'drizzle-orm';
+import { createHash } from 'node:crypto';
 import { db } from './db';
 import { emailService } from './emailService';
 import { createInvoiceEmailLog } from './invoicesService';
@@ -154,24 +155,25 @@ export function buildReminderEmailHtml(opts: {
 // Core per-invoice reminder send
 // ---------------------------------------------------------------------------
 
-async function sendReminderForInvoice(opts: {
+type ReminderOptions = {
   inv: CandidateInvoice;
   organizationId: string;
   settings: InvoiceReminderSettings;
   reminderNumber: number;
   now: Date;
   deps: ReminderJobDeps;
-}): Promise<{ sent: boolean; messageId: string | null; failureReason?: string }> {
+};
+async function prepareReminderEmail(opts: ReminderOptions) {
   const { inv, organizationId, settings, reminderNumber, now, deps } = opts;
 
   if (!inv.recipientEmail) {
-    return { sent: false, messageId: null, failureReason: 'No recipient email on customer record' };
+    throw new Error('No recipient email on customer record');
   }
 
   // Load full invoice row for PDF generation
   const [fullInv] = await db.select().from(invoices).where(and(eq(invoices.id, inv.id), eq(invoices.organizationId, organizationId)));
   if (!fullInv) {
-    return { sent: false, messageId: null, failureReason: 'Invoice not found' };
+    throw new Error('Invoice not found');
   }
 
   const [orgCompany] = await db
@@ -235,7 +237,7 @@ async function sendReminderForInvoice(opts: {
       job,
     });
   } catch (pdfErr: any) {
-    return { sent: false, messageId: null, failureReason: `PDF generation failed: ${pdfErr?.message}` };
+    throw new Error(`PDF generation failed: ${pdfErr?.message}`);
   }
 
   const invoiceNumber = String((fullInv as any).displayNumber || fullInv.invoiceNumber || fullInv.id);
@@ -257,6 +259,13 @@ async function sendReminderForInvoice(opts: {
   });
 
   const subject = `REMINDER: Invoice #${invoiceNumber} — Balance Due $${balanceDue}`;
+  return {fullInv,filename,pdfBase64,emailHtml,subject,details:{invoiceId:inv.id,invoiceNumber,invoiceVersion:inv.invoiceVersion,customerId:inv.customerId,recipient:inv.recipientEmail,copy:settings.sendCopyToInternalEmail?settings.internalCopyEmail:null,subject,html:emailHtml,pdfSha256:createHash('sha256').update(pdfBytes).digest('hex'),reminderNumber}};
+}
+async function sendReminderForInvoice(opts:ReminderOptions, prepared?:Awaited<ReturnType<typeof prepareReminderEmail>>): Promise<{sent:boolean;messageId:string|null;failureReason?:string}> {
+  const { inv, organizationId, settings, now, deps }=opts;
+  if(!inv.recipientEmail)return {sent:false,messageId:null,failureReason:'No recipient email on customer record'};
+  try {prepared??=await prepareReminderEmail(opts);}catch(error){return {sent:false,messageId:null,failureReason:error instanceof Error?error.message:'Unable to prepare reminder'};}
+  const {fullInv,filename,pdfBase64,emailHtml,subject}=prepared;
   let messageId: string | null = null;
 
   try {
@@ -367,13 +376,14 @@ export interface ManualReminderResult {
  * - Both sent and failed outcomes are logged.
  * - The userId is written to the audit log.
  */
-export async function sendManualInvoiceReminder(opts: {
+type ManualOptions={
   invoiceId: string;
   organizationId: string;
   userId: string;
   userName: string;
   deps?: ReminderJobDeps;
-}): Promise<ManualReminderResult> {
+};
+async function loadManualReminder(opts:ManualOptions) {
   const { invoiceId, organizationId, userId, userName } = opts;
   const deps = opts.deps ?? makeDefaultDeps();
   const now = new Date();
@@ -463,14 +473,22 @@ export async function sendManualInvoiceReminder(opts: {
   };
 
   // --- Send -------------------------------------------------------------------
-  const result = await sendReminderForInvoice({
+  const sendOptions = {
     inv: candidate,
     organizationId,
     settings: settingsForSend,
     reminderNumber,
     now,
     deps,
-  });
+  };
+  return { sendOptions,fullInv,recipientEmail,reminderNumber,now };
+}
+export async function reviewManualReminder(opts:ManualOptions){const state=await loadManualReminder(opts);if(!state.sendOptions)throw Object.assign(new Error(state.message),{statusCode:409});return (await prepareReminderEmail(state.sendOptions)).details;}
+export async function sendManualInvoiceReminder(opts:ManualOptions & { verifyPrepared?:(details:Awaited<ReturnType<typeof reviewManualReminder>>)=>void }):Promise<ManualReminderResult>{
+  const {organizationId,invoiceId,userId,userName}=opts;const state=await loadManualReminder(opts);if(!state.sendOptions)return {success:false,message:state.message,lastReminderSentAt:state.lastReminderSentAt,reminderCount:state.reminderCount};
+  const {sendOptions,fullInv,recipientEmail,reminderNumber,now}=state;
+  const prepared=opts.verifyPrepared?await prepareReminderEmail(sendOptions):undefined;if(prepared)opts.verifyPrepared!(prepared.details);
+  const result=await sendReminderForInvoice(sendOptions,prepared);
 
   if (result.sent) {
     await createInvoiceReminderLog({
@@ -531,7 +549,7 @@ export async function sendManualInvoiceReminder(opts: {
 // ---------------------------------------------------------------------------
 
 /** Default production dependencies. */
-function makeDefaultDeps(): ReminderJobDeps {
+export function makeDefaultDeps(): ReminderJobDeps {
   return {
     sendEmail: (orgId, opts) => emailService.sendEmail(orgId, opts),
     writeEmailLog: createInvoiceEmailLog,

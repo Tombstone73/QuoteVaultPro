@@ -33,11 +33,14 @@ async function assignedCapabilities(organizationId: string, userId: string): Pro
   return Array.from(rows as Array<{ id: string }>, (row) => String(row.id));
 }
 
+export async function invoiceBulkGrantsForActor(organizationId:string,userId:string,role:unknown) {
+  return invoiceBulkActionPermissions(role, await assignedCapabilities(organizationId,userId));
+}
 export async function resolveInvoiceBulkActionPermissions(req: any): Promise<InvoiceBulkActionPermissions> {
   const organizationId = getRequestOrganizationId(req);
   const userId = String(req.user?.claims?.sub ?? req.user?.id ?? "");
   if (!userId) return invoiceBulkActionPermissions(null, []);
-  return invoiceBulkActionPermissions(req.actorOrgRole ?? req.orgRole, await assignedCapabilities(organizationId, userId));
+  return invoiceBulkGrantsForActor(organizationId,userId,req.actorOrgRole ?? req.orgRole);
 }
 
 export function requireInvoiceBulkAction(action: InvoiceBulkAction): RequestHandler {

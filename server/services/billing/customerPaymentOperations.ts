@@ -8,7 +8,7 @@ import { resolveCanonicalInvoiceCustomerOwnership } from "../../../shared/invoic
 import { lockInvoicePaymentContext } from "../invoicePaymentSession.service";
 import { isCanceledOrder } from "../../../shared/operationalState";
 import { resolveHistoricalArState } from "../../../shared/historicalArAuthority";
-import { withOperationalEventScope } from '../operationalDependencyEvents';
+import { afterOperationalCommit, withOperationalEventScope } from '../operationalDependencyEvents';
 import { stageInvoiceTransition } from '../invoiceOperationalDependencies';
 
 type BlockedInvoice = { invoiceId: string; invoiceNumber: string | number | null };
@@ -85,9 +85,10 @@ function allocations(rows: any[], input: Input) {
     throw new CustomerPaymentOperationError(error.message === "Overpayment not allowed." ? "OVERPAYMENT_NOT_ALLOWED" : "ALLOCATION_INVALID", error.message, 400);
   }
 }
-export async function previewCustomerPayment(input: Omit<Input, "actorUserId" | "idempotencyKey" | "method" | "appliedAt">) {
+export async function previewCustomerPayment(input: Omit<Input, "actorUserId" | "idempotencyKey" | "method" | "appliedAt">,runner:Pick<typeof db,'transaction'>=db) {
   assertInput({ ...input, actorUserId: "preview", idempotencyKey: "preview", method: "other", appliedAt: new Date() });
-  return db.transaction(async (tx) => {
+  return runner.transaction(async (tx) => {
+    if(runner!==db)await lockInvoicePaymentContext(tx,input.organizationId,input.invoiceIds);
     const selected = await load(tx, input.organizationId, input.invoiceIds, input.staffSelection);
     const { rows, ...selection } = selectPayable(selected, input);
     const totalOutstandingCents = rows.reduce((sum, row) => sum + row.rollup.amountDueCents, 0);
@@ -99,12 +100,12 @@ export async function previewCustomerPayment(input: Omit<Input, "actorUserId" | 
     return { ...selection, customerName: billingCustomer?.companyName ?? null, customerId: selected[0].owner.customerId, message: rows.length ? null : "No selected invoices have an open balance.", totalOutstandingCents, tenderedAmountCents: input.amountCents, appliedAmountCents, allocations: result, invoices: rows.map((x) => ({ invoiceId: x.invoice.id, invoiceNumber: x.invoice.invoiceNumber, invoiceDisplayNumber: x.invoice.displayNumber, remainingCents: x.rollup.amountDueCents, currency: x.invoice.currency || "USD", status: x.invoice.status, dueDate: x.invoice.dueDate, issueDate: x.invoice.issueDate })) };
   });
 }
-export async function recordCustomerPayment(input: Input) {
+export async function recordCustomerPayment(input: Input,runner:Pick<typeof db,'transaction'>=db) {
   assertInput(input);
   // Only the staff route opts into tendered-money recomputation. Provider batches
   // retain their exact frozen allocations and strict stale/overpayment guards.
   const staffSelection = input.staffSelection === true && input.provider !== "stripe" && !input.existingBatchId;
-  const outcome = await withOperationalEventScope(() => db.transaction(async (tx) => {
+  const outcome = await withOperationalEventScope(() => runner.transaction(async (tx) => {
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`customer-payment:${input.organizationId}:${[...input.invoiceIds].sort().join(",")}`}))`);
     if (staffSelection) {
       await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`customer-payment-key:${input.organizationId}:${input.idempotencyKey}`}))`);
@@ -168,6 +169,7 @@ export async function recordCustomerPayment(input: Input) {
     await tx.insert(auditLogs).values({ organizationId: input.organizationId, userId: input.actorUserId, actionType: "customer_payment_allocated", entityType: "customer_payment_batch", entityId: batch.id, entityName: String(customerId), description: `Allocated one customer payment across ${created.length} invoices.`, newValues: { customerId, amountCents: appliedAmountCents, ...(staffSelection ? { tenderedAmountCents: input.amountCents, changeDueCents: input.amountCents - appliedAmountCents, selectedInvoiceIds: input.invoiceIds, excludedInvoices: selection.excludedInvoices } : {}), allocationMode: input.allocationMode, invoiceIds: result.map((x) => x.invoiceId), allocations: result, quickBooksSync: "held_for_accounting_review" } as any } as any);
     return { batch, payments: created, newlyPaid, reused: false, appliedAmountCents, changeDueCents: input.amountCents - appliedAmountCents };
   }), { origin: input.provider === 'stripe' ? 'integration' : 'staff' });
-  if (!outcome.reused) for (const paid of outcome.newlyPaid) if (paid.orderId) { try { const { applyWorkflowStatusPillFailSoft } = await import("../workflowStatusPillService"); await applyWorkflowStatusPillFailSoft({ organizationId: input.organizationId, orderId: paid.orderId, triggerKey: "payment_received", actorUserId: input.actorUserId, actorUserName: "System", source: "system", reason: "Invoice paid", metadata: { invoiceId: paid.invoiceId, paymentId: paid.paymentId, customerPaymentBatchId: outcome.batch.id } }); const { reconcileOrderAutoCloseFailSoft } = await import("../orderAutoCloseService"); await reconcileOrderAutoCloseFailSoft({ organizationId: input.organizationId, orderId: paid.orderId, actorUserId: input.actorUserId, actorUserName: "System", source: "manual_payment", metadata: { invoiceId: paid.invoiceId, paymentId: paid.paymentId, customerPaymentBatchId: outcome.batch.id } }); } catch (error) { console.error("Customer payment auto-close reconciliation failed", error); } }
+  const reconcile=async()=>{for (const paid of outcome.newlyPaid) if (paid.orderId) { try { const { applyWorkflowStatusPillFailSoft } = await import("../workflowStatusPillService"); await applyWorkflowStatusPillFailSoft({ organizationId: input.organizationId, orderId: paid.orderId, triggerKey: "payment_received", actorUserId: input.actorUserId, actorUserName: "System", source: "system", reason: "Invoice paid", metadata: { invoiceId: paid.invoiceId, paymentId: paid.paymentId, customerPaymentBatchId: outcome.batch.id } }); const { reconcileOrderAutoCloseFailSoft } = await import("../orderAutoCloseService"); await reconcileOrderAutoCloseFailSoft({ organizationId: input.organizationId, orderId: paid.orderId, actorUserId: input.actorUserId, actorUserName: "System", source: "manual_payment", metadata: { invoiceId: paid.invoiceId, paymentId: paid.paymentId, customerPaymentBatchId: outcome.batch.id } }); } catch (error) { console.error("Customer payment auto-close reconciliation failed", error); } }};
+  if(!outcome.reused && outcome.newlyPaid.length){if(runner===db)await reconcile();else afterOperationalCommit(reconcile);}
   return outcome;
 }

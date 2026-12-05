@@ -37,6 +37,7 @@ export {
 } from "./invoiceEmailDeliveryFailure";
 
 type CanonicalInvoiceEmailSender = (input: {
+  reviewedPdfSha256?: string | null;
   organizationId: string;
   invoiceId: string;
   userId?: string | null;
@@ -60,6 +61,7 @@ type CanonicalCustomerStatementEmailSender = (input: {
 }) => Promise<{ messageId?: string | null }>;
 
 export type BulkInvoiceEmailCandidate = {
+  reviewedPdfSha256?: string;
   invoiceId: string;
   invoiceVersion: number;
   recipientEmail: string;
@@ -244,6 +246,7 @@ type InvoiceEmailDeliveryReviewMetadata = {
 };
 
 type InvoiceEmailDeliveryMetadata = {
+  reviewedPdfSha256?: string;
   kind?: "customer_email" | "customer_portal" | "staff_email";
   body?: string;
   deliveryMode?: "individual_invoice_messages" | "individual_invoice_message" | "interactive_invoice_message";
@@ -286,8 +289,8 @@ export async function resolveInvoiceEmailDeliveryNeedsReview(input: {
   reviewedByUserId?: string | null;
   reviewedByUserName?: string | null;
   retryThroughQueue?: boolean;
-}) {
-  return db.transaction(async (tx) => {
+}, runner: Pick<typeof db,'transaction'> = db) {
+  return runner.transaction(async (tx) => {
     const locked: any = await tx.execute(sql`
       SELECT id, organization_id AS "organizationId", campaign_id AS "campaignId",
              invoice_id AS "invoiceId", invoice_version AS "invoiceVersion",
@@ -392,6 +395,7 @@ export async function resolveInvoiceEmailDeliveryNeedsReview(input: {
         createdByUserName: input.reviewedByUserName || null,
         retryOfNeedsReviewJobId: original.id,
         allowUnapproved: originalMetadata.allowUnapproved === true,
+        reviewedPdfSha256: originalMetadata.reviewedPdfSha256 ?? null,
         subject: typeof originalMetadata.subject === "string" ? originalMetadata.subject : null,
         message: typeof originalMetadata.message === "string" ? originalMetadata.message : null,
       },
@@ -428,8 +432,8 @@ export async function enqueueBulkInvoiceEmailCampaign(input: {
   candidates: BulkInvoiceEmailCandidate[];
   skipped: BulkInvoiceEmailSkip[];
   idempotencyKey: string;
-}) {
-  return enqueueInvoiceEmailCampaign({ ...input, deliveryMode: "bulk" });
+}, runner:Pick<typeof db,'transaction'>=db) {
+  return enqueueInvoiceEmailCampaign({ ...input, deliveryMode: "bulk" },runner);
 }
 
 /**
@@ -444,7 +448,7 @@ export async function enqueueInteractiveInvoiceEmailCampaign(input: {
   invoiceId: string;
   candidates: BulkInvoiceEmailCandidate[];
   idempotencyKey: string;
-}) {
+}, runner:Pick<typeof db,'transaction'>=db) {
   return enqueueInvoiceEmailCampaign({
     organizationId: input.organizationId,
     createdByUserId: input.createdByUserId,
@@ -457,7 +461,7 @@ export async function enqueueInteractiveInvoiceEmailCampaign(input: {
     // violating the persistence constraint.
     idempotencyKey: `interactive:${input.idempotencyKey.slice(0, 220)}`,
     deliveryMode: "interactive",
-  });
+  },runner);
 }
 
 async function enqueueInvoiceEmailCampaign(input: {
@@ -469,13 +473,13 @@ async function enqueueInvoiceEmailCampaign(input: {
   skipped: BulkInvoiceEmailSkip[];
   idempotencyKey: string;
   deliveryMode: "bulk" | "interactive";
-}) {
+}, runner:Pick<typeof db,'transaction'>) {
   const config = getBulkInvoiceEmailQueueConfig();
   if (input.invoiceIds.length > config.maxBatchSize) {
     throw Object.assign(new Error(`Select no more than ${config.maxBatchSize} invoices at a time`), { statusCode: 400 });
   }
 
-  const campaign = await db.transaction(async (tx) => {
+  const campaign = await runner.transaction(async (tx) => {
     const [created] = await tx.insert(invoiceEmailCampaigns).values({
       organizationId: input.organizationId,
       createdByUserId: input.createdByUserId || null,
@@ -545,6 +549,7 @@ async function enqueueInvoiceEmailCampaign(input: {
           createdByUserId: input.createdByUserId || null,
           createdByUserName: input.createdByUserName || null,
           allowUnapproved: Boolean(candidate.allowUnapproved),
+          ...(candidate.reviewedPdfSha256 && { reviewedPdfSha256: candidate.reviewedPdfSha256 }),
           subject: candidate.subject?.trim() || null,
           message: candidate.message?.trim() || null,
         },
@@ -955,7 +960,7 @@ export async function processClaimedBulkInvoiceEmailJob(job: ClaimedBulkInvoiceE
     if (!outcome && isStatement) {
       outcome = await canonicalCustomerStatementEmailSender!({ organizationId: job.organizationId, statementSnapshotId: job.customerStatementSnapshotId || "", userId: job.metadata?.createdByUserId || null, userName: job.metadata?.createdByUserName || null, toEmail: job.recipientEmail, deliveryJobId: job.id, subject: job.metadata?.subject || null, message: job.metadata?.message || null });
     } else if (!outcome) {
-      outcome = await canonicalInvoiceEmailSender!({ organizationId: job.organizationId, invoiceId: job.invoiceId || "", userId: job.metadata?.createdByUserId || null, userName: job.metadata?.createdByUserName || null, toEmail: job.recipientEmail, deliveryJobId: job.id, allowUnapproved: job.metadata?.allowUnapproved === true, subject: job.metadata?.subject || undefined, message: job.metadata?.message || undefined });
+      outcome = await canonicalInvoiceEmailSender!({ organizationId: job.organizationId, invoiceId: job.invoiceId || "", userId: job.metadata?.createdByUserId || null, userName: job.metadata?.createdByUserName || null, toEmail: job.recipientEmail, deliveryJobId: job.id, allowUnapproved: job.metadata?.allowUnapproved === true, subject: job.metadata?.subject || undefined, message: job.metadata?.message || undefined, ...(job.metadata?.reviewedPdfSha256 && {reviewedPdfSha256:job.metadata.reviewedPdfSha256}) });
     }
     await db.update(invoiceEmailDeliveryJobs).set({
       status: "sent",
@@ -1023,6 +1028,8 @@ export async function runBulkInvoiceEmailQueueWorker(): Promise<{ processed: num
     await deliverQueuedQuoteEmail().catch(()=>console.warn('[QuoteEmail] Check the delivery queue.'));
     const {deliverOrganizationEmail}=await import('./organizationEmailQueue');
     await deliverOrganizationEmail().catch(()=>console.warn('[OrganizationEmail] Check the delivery queue.'));
+    const {deliverReviewedReminder}=await import('../operations/invoiceReminders');
+    await deliverReviewedReminder().catch(()=>console.warn('[InvoiceReminders] Check the delivery queue.'));
     let processed = 0;
     let sent = 0;
     let failed = 0;
