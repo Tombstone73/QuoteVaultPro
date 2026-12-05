@@ -1,0 +1,74 @@
+import {randomUUID} from 'node:crypto';
+import {writeFileSync} from 'node:fs';
+import {afterAll,expect,test} from '@jest/globals';
+import type {RequestHandler} from 'express';
+import request from 'supertest';
+import {eq} from 'drizzle-orm';
+import {resolveOrganizationRoleAuthority} from '@shared/organizationRoleAuthority';
+import {aiReports,customers,invoices,invoiceReminderSettings,organizations,users,userOrganizations,organizationAiSettings,vendors} from '@shared/schema';
+import {db,pool} from '../db';
+import {tenantContext} from '../tenantContext';
+import {registerAccountsReceivableReportRoutes} from '../routes/accountsReceivableReport.routes';
+import {registerAiReportsRoutes} from '../routes/aiReports.routes';
+import {registerMvpInvoicingRoutes} from '../routes/mvpInvoicing.routes';
+import {registerProcurementRoutes} from '../routes/procurement.routes';
+import {registerAssistantExecutionRoutes} from '../routes/assistantExecution.routes';
+import {nativeSiteWitness} from './helpers/nativeSiteWitness';
+
+afterAll(()=>pool.end());
+test('paired native HTTP and independent chat observations survive only exact behavior',async()=>{
+  const org=randomUUID(), owner=randomUUID(), peer=randomUUID();
+  const actor=(userId:string,role:'owner'|'member')=>({userId,organizationId:org,organizationRole:role,permissions:[...resolveOrganizationRoleAuthority(role).grants]});
+  const staff=actor(owner,'owner'), member=actor(peer,'member');
+  await db.insert(organizations).values({id:org,slug:org,name:'Native parity fixture'});
+  await db.insert(users).values([owner,peer].map(id=>({id,email:`${id}@example.invalid`})));
+  await db.insert(userOrganizations).values([staff,member].map(a=>({userId:a.userId,organizationId:org,role:a.organizationRole,isDefault:true})));
+  await db.insert(organizationAiSettings).values({orgId:org,isEnabled:true,assistantEnabled:true});
+  const w=nativeSiteWitness(), api=request(w.app), rows=[];
+  w.app.use((req,res,next)=>{
+    if(req.get('X-Fixture-Corrupt-Response')) {
+      const send=res.json.bind(res);
+      res.json=value=>send({...value,data:{...value.data,extraIncorrectRow:'fixture'}});
+    }
+    next();
+  });
+  const auth:RequestHandler=(req,_res,next)=>{Object.assign(req,{user:{id:req.get('X-Fixture-Peer')?peer:owner}});next();};
+  const guards={isAuthenticated:auth,tenantContext,isAdminOrOwner:((req,res,next)=>req.orgRole==='member'?res.sendStatus(403):next()) as RequestHandler};
+  registerAccountsReceivableReportRoutes(w.app,guards);registerAiReportsRoutes(w.app,guards);registerProcurementRoutes(w.app,guards);
+  await registerMvpInvoicingRoutes(w.app,guards);registerAssistantExecutionRoutes(w.app,guards);
+  const [included,excluded]=await db.insert(customers).values(['Included','Excluded'].map(companyName=>({organizationId:org,companyName}))).returning();
+  await db.insert(invoices).values([included,included,excluded].map((c,i)=>({organizationId:org,customerId:c.id,invoiceNumber:1001+i,displayNumber:`AR-${i}`,createdByUserId:owner,accountingApprovedAt:new Date(),accountingApprovedVersion:1,invoiceVersion:1,status:'billed' as const,total:'100',totalCents:10000,balanceDue:'100',dueDate:new Date('2020-02-01')})));
+  const filters={customerId:included.id,page:'1',pageSize:'1',sortBy:'invoiceNumber',sortDir:'desc'};
+  const report=()=>api.get('/api/reports/accounts-receivable').query(filters);
+  const reportOracle=(v:any)=>expect(v).toMatchObject({totalCount:2,pageRows:[{invoiceNumber:'AR-1'}],summary:{totalOutstandingCents:20000}});
+  rows.push(await w.inspect(report,staff,'reports.accounts_receivable',filters,reportOracle));
+  // A real alternative input / principal must not be credited merely because it hits the same operation.
+  await expect(w.inspect(report,staff,'reports.accounts_receivable',{...filters,pageSize:'2'},reportOracle)).rejects.toThrow('native arguments');
+  await expect(w.inspect(report,member,'reports.accounts_receivable',filters,reportOracle)).rejects.toThrow('native actor');
+  await expect(w.inspect(()=>report().set('X-Fixture-Corrupt-Response','1'),staff,'reports.accounts_receivable',filters,reportOracle)).rejects.toThrow('native response');
+
+  const reportId=randomUUID(), title='Reviewed',args={title,reportId};
+  const definition={version:'v1',title:'Monthly',audience:'private',timezone:'UTC',dataSnapshotAt:new Date().toISOString(),filters:{},sources:[],sections:[{kind:'kpi_grid',title:'Summary',items:[{label:'Count',value:'3'}]}]};
+  await db.insert(aiReports).values({id:reportId,organizationId:org,ownerUserId:owner,title:'Monthly',definitionJson:definition,dataSnapshotAt:new Date()});
+  const reportState=async()=>(await db.select({title:aiReports.title}).from(aiReports).where(eq(aiReports.id,reportId)))[0];
+  const rename=()=>api.patch(`/api/ai-reports/${reportId}`).send({title});
+  await rename().set('X-Fixture-Peer','1').expect(403);expect((await w.dispatch(member,'reports.saved_update',args)).status).toBe('permission_denied');
+  expect(await reportState()).toEqual({title:'Monthly'});
+  rows.push(await w.change(rename,staff,'reports.saved_update',args,reportState,async()=>{await db.update(aiReports).set({title:'Monthly'}).where(eq(aiReports.id,reportId));},s=>expect(s).toEqual({title})));
+
+  const [vendor]=await db.insert(vendors).values({organizationId:org,name:'Independent purchasing fixture'}).returning();
+  const detail=()=>api.get(`/api/vendors/${vendor.id}`), vendorOracle=(v:any)=>expect(v).toMatchObject({id:vendor.id,name:vendor.name});
+  rows.push(await w.inspect(detail,staff,'vendors.detail',{vendorId:vendor.id},vendorOracle));
+  await expect(w.inspect(detail,staff,'vendors.list',{},vendorOracle)).rejects.toThrow('native target');
+  const vendorState=async()=>(await db.select({phone:vendors.phone}).from(vendors).where(eq(vendors.id,vendor.id)))[0];
+  const phone='5550101010',vendorArgs={vendorId:vendor.id,body:{phone}},edit=()=>api.patch(`/api/vendors/${vendor.id}`).send({phone});
+  await edit().set('X-Fixture-Peer','1').expect(403);expect((await w.dispatch(member,'vendors.edit',vendorArgs)).status).toBe('rejected');
+  expect(await vendorState()).toEqual({phone:vendor.phone});
+  rows.push(await w.change(edit,staff,'vendors.edit',vendorArgs,vendorState,async()=>{await db.update(vendors).set({phone:vendor.phone}).where(eq(vendors.id,vendor.id));},s=>expect(s).toEqual({phone})));
+
+  const settings={enabled:false,maxReminders:2}, path='/api/invoices/reminder-settings';
+  const settingsState=()=>db.select({enabled:invoiceReminderSettings.enabled,maxReminders:invoiceReminderSettings.maxReminders}).from(invoiceReminderSettings).where(eq(invoiceReminderSettings.organizationId,org));
+  rows.push(await w.change(()=>api.put(path).send(settings),staff,'invoices.replaceReminderSettings',settings,settingsState,async()=>{await db.delete(invoiceReminderSettings).where(eq(invoiceReminderSettings.organizationId,org));},s=>expect(s).toEqual([settings])));
+  rows.push(await w.inspect(()=>api.get(path),staff,'invoices.reminderSettings',{},s=>expect(s).toMatchObject(settings)));
+  if(process.env.PH_NATIVE_SITE_OUTPUT)writeFileSync(process.env.PH_NATIVE_SITE_OUTPUT,JSON.stringify(rows,null,2)+'\n',{flag:'wx'});
+},90000);
