@@ -84,6 +84,7 @@ function promotionTagToPrepressLabel(tag: string): PrepressFileLabel {
 }
 
 type LineItemFile = {
+  suggestedQuantity?: number | null;
   id: string;
   role: "original" | "final" | "reference";
   originalFilename: string;
@@ -889,6 +890,11 @@ export default function PrepressProductionPageV2() {
   });
 
   // Line Item Files Query
+  const applyAllocationDefaults = useMutation({mutationFn: async (lineId:string) => {
+    const response = await fetch(`/api/prepress/line-item/${encodeURIComponent(lineId)}/normalize-allocations`,{method:'POST',credentials:'include'});
+    if (!response.ok) throw Error('Could not apply allocation defaults');
+  },onSuccess:(_,lineId)=>queryClient.invalidateQueries({queryKey:['/api/prepress/line-item',lineId,'files']}),
+    onError:()=>toast({title:'Could not apply allocation defaults',variant:'destructive'})});
   const { data: filesData } = useQuery({
     queryKey: ["/api/prepress/line-item", selectedLineItemId, "files"],
     queryFn: async () => {
@@ -3610,6 +3616,7 @@ export default function PrepressProductionPageV2() {
                                     {finalArtworkAllocation.issue ? (
                                       <div className="mt-2 rounded border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[11px] text-amber-800 dark:text-amber-100">
                                         {finalArtworkAllocation.issue}
+                                        {filesData?.finals.some(f=>f.suggestedQuantity!=null) && <Button type="button" size="sm" variant="outline" disabled={applyAllocationDefaults.isPending} onClick={()=>applyAllocationDefaults.mutate(selectedItem.lineItemId)}>Apply suggested quantities</Button>}
                                       </div>
                                     ) : null}
                                     <div className="mt-2 space-y-1">

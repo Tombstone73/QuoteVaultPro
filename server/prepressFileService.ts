@@ -10,6 +10,8 @@ import {afterOperationalCommit} from './services/operationalDependencyEvents';
  */
 
 import { db } from "./db";
+import { prepressSessions } from '@shared/schema';
+import { StaffOperationError } from './operations';
 import type { StaffOperationTransaction } from './operations';
 import { auditLogs, lineItemArtwork, lineItemFiles, orders, orderLineItems, orderAttachments, organizations, productionJobs, localFileDestinations, localFileCopyJobs } from "../shared/schema";
 import { eq, and, desc } from "drizzle-orm";
@@ -476,7 +478,18 @@ type PrepressUpload = {
   mimeType: string;
   createdByUserId: string;
 };
-export async function uploadLineItemFile(params: PrepressUpload): Promise<LineItemFile> {
+export async function assertPrepressUploadScope(scope: Pick<PrepressUpload, 'organizationId'|'orderId'|'lineItemId'|'prepressSessionId'>, tx?: StaffOperationTransaction) {
+  const { organizationId, orderId, lineItemId, prepressSessionId } = scope;
+  const runner = tx ?? db;
+  const q = runner.select({ id: orderLineItems.id }).from(orderLineItems).innerJoin(orders, eq(orders.id, orderLineItems.orderId))
+    .where(and(eq(orders.organizationId, organizationId), eq(orders.id, orderId), eq(orderLineItems.id, lineItemId))).limit(1);
+  if (!(await (tx ? q.for('share') : q)).length) throw new StaffOperationError(404, 'Line item not found');
+  if (!prepressSessionId) return;
+  const s = runner.select({ id: prepressSessions.id }).from(prepressSessions).where(and(eq(prepressSessions.organizationId, organizationId),
+    eq(prepressSessions.id, prepressSessionId), eq(prepressSessions.orderId, orderId), eq(prepressSessions.lineItemId, lineItemId))).limit(1);
+  if (!(await (tx ? s.for('share') : s)).length) throw new StaffOperationError(404, 'Prepress session not found for this line');
+}
+export async function uploadLineItemFile(params: PrepressUpload, replacing?: LineItemFile): Promise<LineItemFile> {
   const {
     organizationId,
     orderId,
@@ -499,6 +512,7 @@ export async function uploadLineItemFile(params: PrepressUpload): Promise<LineIt
     throw new Error(`File size exceeds maximum allowed size of ${MAX_FILE_SIZE_MB}MB`);
   }
 
+  await assertPrepressUploadScope(params);
   const stored = await storageApplicationService.finalizeUpload({
     organizationId,
     createdByUserId,
@@ -515,14 +529,15 @@ export async function uploadLineItemFile(params: PrepressUpload): Promise<LineIt
       mimeType: mimeType || "application/octet-stream",
     },
     persistLink: (tx, result) => linkPrepressOriginal(tx, params, { fileRecordId: result.fileRecord.id, storagePath: result.legacyRelativePath ?? result.legacyFileUrl,
-      storageKey: result.storedObject.objectKey ?? result.storedObject.localPathRef, bucket: result.storedObject.bucket, sizeBytes: result.storedObject.sizeBytes, mimeType: result.storedObject.mimeType }),
+      storageKey: result.storedObject.objectKey ?? result.storedObject.localPathRef, bucket: result.storedObject.bucket, sizeBytes: result.storedObject.sizeBytes, mimeType: result.storedObject.mimeType }, replacing),
   });
 
   if (role === 'final') await queueLineItemFilePreviewRepair({ fileId: stored.linkedRecord.id, organizationId, actorUserId: createdByUserId }).completion;
   return stored.linkedRecord;
 }
 export async function linkPrepressOriginal(tx: StaffOperationTransaction, params: Omit<PrepressUpload, 'buffer' | 'mimeType'>,
-  stored: { fileRecordId: string; storagePath: string; storageKey: string | null; bucket: string | null; sizeBytes: number; mimeType: string }) {
+  stored: { fileRecordId: string; storagePath: string; storageKey: string | null; bucket: string | null; sizeBytes: number; mimeType: string }, replacing?: LineItemFile) {
+      await assertPrepressUploadScope(params, tx);
       const { organizationId, orderId, lineItemId, productionRunId, prepressSessionId, role, tag, productionQuantity, productionGroupId, sourceArtworkSide,
         sourceArtworkOrigin, originalFilename, createdByUserId } = params;
       if (role === "original") {
@@ -562,6 +577,7 @@ export async function linkPrepressOriginal(tx: StaffOperationTransaction, params
         supersedesFileId: null,
         createdByUserId,
       }).returning();
+      if (replacing) await supersedePrepressFile(tx, replacing, inserted, createdByUserId);
       return inserted;
 }
 
@@ -1362,9 +1378,7 @@ export async function replaceLineItemFile(params: {
     originalFilename,
     mimeType,
     createdByUserId,
-  });
-
-  await db.transaction(tx => supersedePrepressFile(tx, existingFile, newFile, createdByUserId));
+  }, existingFile);
   return newFile;
 }
 export async function supersedePrepressFile(tx: StaffOperationTransaction, existingFile: LineItemFile, newFile: LineItemFile, createdByUserId: string) {

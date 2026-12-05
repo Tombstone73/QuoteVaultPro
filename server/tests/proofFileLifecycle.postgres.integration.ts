@@ -144,6 +144,69 @@ test('scoped staged originals link and replace atomically without exposing stora
   expect(links.find(row => row.id === file.fileId)?.status).toBe('superseded');
   expect(links.find(row => row.status === 'active')?.supersedesFileId).toBe(file.fileId);
 }, 120000);
+test('prepress HTTP and reviewed writes enforce session scope, pure GETs and atomic replacement', async () => {
+  const { staffOperationsFor } = await import('../operations');
+  const { withOperationalEventScope } = await import('../services/operationalDependencyEvents');
+  const { registerPrepressFileRoutes } = await import('../routes/prepressFiles.routes');
+  const { stagePrepressOriginal } = await import('../operations/prepressOriginals');
+  const api = express(); api.use(express.json());
+  api.use((req:any,_res,next)=>{req.user={id:actor,role:'admin'};req.organizationId=org;req.orgRole='admin';next();});
+  const pass = (_req:any,_res:any,next:any)=>next();
+  registerPrepressFileRoutes(api,{isAuthenticated:pass,tenantContext:pass,assertInternalUser:()=>true});
+  const { registerAssistantExecutionRoutes }=await import('../routes/assistantExecution.routes');
+  const { createCleanCapabilityGateway }=await import('../services/assistant/cleanCapabilityGateway');
+  const { dispatchNativeGoFixture }=await import('./helpers/nativeGoFixture');
+  registerAssistantExecutionRoutes(api,{isAuthenticated:pass,tenantContext:pass});
+  await db.insert(schema.organizationAiSettings).values({orgId:org,mode:'printershero_managed',isEnabled:true,assistantEnabled:true}).onConflictDoNothing();
+  const registry=staffOperationsFor(api), principal={organizationId:org,userId:actor,organizationRole:'admin',permissions:['assistant.internal_staff']};
+  const gateway=createCleanCapabilityGateway({vision:false,staffOperations:registry});
+  const save=(op:string,input:Record<string,unknown>)=>dispatchNativeGoFixture(api,gateway,principal,op,input);
+  const go=(op:string,input:Record<string,unknown>,rollback=false)=>withOperationalEventScope(()=>db.transaction(async tx=>{
+    await registry.preview(op,principal,input,tx); const result=await registry.execute(op,principal,input,tx);
+    if(rollback)throw Error('forced rollback'); return result;
+  }));
+  const f=await fixture(), other=await fixture(), lineItemId=f.line.id;
+  const session=(organizationId:string,orderId:string,lineId:string)=>db.insert(schema.prepressSessions).values({organizationId,orderId,lineItemId:lineId,status:'active',startedByUserId:actor,lockOwnerUserId:actor}).returning();
+  const [valid]=await session(org,f.order.id,lineItemId);
+  const foreign=randomUUID();await db.insert(schema.organizations).values({id:foreign,name:'Synthetic tenant',slug:foreign});
+  const invalid=[(await session(foreign,f.order.id,lineItemId))[0],(await session(org,other.order.id,lineItemId))[0],(await session(org,f.order.id,other.line.id))[0]];
+  const stage=await stagePrepressOriginal(principal,lineItemId,Buffer.from('original'),'original.txt','text/plain');
+  const upload=(sessionId:string)=>request(api).post('/api/prepress/files/upload').field('lineItemId',lineItemId).field('sessionId',sessionId).field('role','reference').attach('file',Buffer.from('original'),'original.txt');
+  for(const bad of invalid){expect((await upload(bad.id)).status).toBe(404);await expect(go('prepress.uploadFile',{lineItemId,sessionId:bad.id,role:'reference',sourceId:stage.sourceId})).rejects.toMatchObject({status:404});}
+  const native=await upload(valid.id);expect(native.status).toBe(200);const nativeId=native.body.data.id;
+  const reviewed=await go('prepress.uploadFile',{lineItemId,sessionId:valid.id,role:'reference',sourceId:stage.sourceId}) as {fileId:string};
+  const links=()=>db.select().from(schema.lineItemFiles).where(eq(schema.lineItemFiles.lineItemId,lineItemId));
+  expect((await links()).map(f=>f.prepressSessionId)).toEqual([valid.id,valid.id]);
+  const replacement=await stagePrepressOriginal(principal,lineItemId,Buffer.from('replacement'),'replacement.txt','text/plain');
+  const httpReplace=()=>request(api).post(`/api/prepress/files/${nativeId}/replace`).attach('file',Buffer.from('replacement'),'replacement.txt');
+  const saveReplacement=()=>save('prepress.replaceFile',{fileId:reviewed.fileId,sourceId:replacement.sourceId});
+  // A late DB error after link insertion must leave neither a successor nor a superseded predecessor.
+  const trigger='qa_replace_'+randomUUID().replace(/-/g,'');
+  await pool.query(`create function ${trigger}() returns trigger language plpgsql as $$begin raise exception 'synthetic supersession failure'; end;$$; create trigger ${trigger} before update of status on line_item_files for each row when (old.line_item_id = '${lineItemId}' and new.status = 'superseded') execute function ${trigger}()`);
+  try { expect((await httpReplace()).status).toBe(500);expect((await (await saveReplacement()).go()).status).toBeGreaterThanOrEqual(400);expect((await links()).map(f=>f.status)).toEqual(['active','active']); }
+  finally {await pool.query(`drop trigger ${trigger} on line_item_files; drop function ${trigger}()`);}
+  expect((await httpReplace()).status).toBe(200);const replacementReview=await saveReplacement();await replacementReview.go().expect(200);await replacementReview.go().expect(200);
+  expect((await links()).filter(f=>f.status==='active').map(f=>f.supersedesFileId).sort()).toEqual([nativeId,reviewed.fileId].sort());
+  const [final]=await db.insert(schema.lineItemFiles).values({organizationId:org,orderId:f.order.id,lineItemId,role:'final',originalFilename:'legacy.png',mimeType:'image/png',sizeBytes:1,storagePath:'synthetic/legacy.png',createdByUserId:actor}).returning();
+  const readFile=async()=>(await links()).find(f=>f.id===final.id)!;
+  const audits=()=>db.select().from(schema.orderAuditLog).where(and(eq(schema.orderAuditLog.orderLineItemId,lineItemId),eq(schema.orderAuditLog.actionType,'production_artwork_allocation_normalized')));
+  const path=`/api/prepress/line-item/${lineItemId}`;
+  expect((await request(api).get(`${path}/files`)).body.data.finals[0]).toMatchObject({productionQuantity:null,suggestedQuantity:1});
+  expect(await registry.read('prepress.fileInventory',principal,{lineItemId})).toMatchObject({finals:[{productionQuantity:null,suggestedQuantity:1}]});
+  await expect(go('prepress.normalizeAllocations',{lineItemId},true)).rejects.toThrow('forced rollback');
+  expect((await readFile()).productionQuantity).toBeNull();expect(await audits()).toHaveLength(0);
+  expect((await request(api).post(`${path}/normalize-allocations`)).status).toBe(200);expect((await readFile()).productionQuantity).toBe(1);expect(await audits()).toHaveLength(1);
+  await db.update(schema.lineItemFiles).set({productionQuantity:null}).where(eq(schema.lineItemFiles.id,final.id));
+  const allocationReview=await save('prepress.normalizeAllocations',{lineItemId});await allocationReview.go().expect(200);await allocationReview.go().expect(200);expect((await readFile()).productionQuantity).toBe(1);expect(await audits()).toHaveLength(2);
+  const thumb=await request(api).get(`/api/prepress/files/${final.id}/thumbnail`);
+  expect(thumb.body.data).toMatchObject({thumbnailStatus:'missing',repairAvailable:true});
+  expect(await registry.read('prepress.thumbnailAvailability',principal,{fileId:final.id})).toMatchObject({status:'missing'});
+  await expect(go('prepress.repairPreview',{fileId:final.id},true)).rejects.toThrow('forced rollback');
+  expect((await readFile()).fileRecordId).toBeNull();
+  await db.update(schema.lineItemFiles).set({status:'retired'}).where(eq(schema.lineItemFiles.id,final.id));
+  expect((await request(api).post(`/api/prepress/files/${final.id}/ensure-preview`)).status).toBe(409);
+  await expect(go('prepress.repairPreview',{fileId:final.id})).rejects.toMatchObject({status:409});
+},120000);
 test('reviewed uploaded revision commits on success and rolls back the version, supersession and audit together', async () => {
   const { staffOperationsFor } = await import('../operations');
   const { withOperationalEventScope } = await import('../services/operationalDependencyEvents');

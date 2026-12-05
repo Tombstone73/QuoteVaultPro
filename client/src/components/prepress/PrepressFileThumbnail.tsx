@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import { Loader2, ZoomIn } from "lucide-react";
 
 import { resolveObjectsPublicUrl } from "@/lib/apiConfig";
@@ -27,16 +27,17 @@ export function PrepressFileThumbnail({
   const [resolvedThumbnailFailed, setResolvedThumbnailFailed] = useState(false);
   const thumbnailIdentityRef = useRef(`${fileId ?? ""}:${thumbnailUrl ?? ""}`);
 
-  const { data: resolvedThumbnail } = useQuery({
+  const { data: resolvedThumbnail, refetch } = useQuery({
     queryKey: ["/api/prepress/files", fileId, "thumbnail"],
     queryFn: async () => {
-      if (!fileId) return { url: null as string | null, status: "missing" as const };
+      if (!fileId) return { url: null, status: "missing" as const, processingStartedAt: null, repairAvailable: false };
       const res = await fetch(`/api/prepress/files/${fileId}/thumbnail`, { credentials: "include" });
-      if (!res.ok) return { url: null as string | null, status: "missing" as const };
+      if (!res.ok) return { url: null, status: "missing" as const, processingStartedAt: null, repairAvailable: false };
       const json = await res.json().catch(() => ({}));
       return {
         url: (json?.data?.thumbnailUrl as string | null) || null,
         status: (json?.data?.thumbnailStatus as FilePreviewUiStatus) || "missing",
+        ...(json?.data?.repairAvailable === true ? {repairAvailable:true} : {}),
         processingStartedAt: (json?.data?.processingStartedAt as string | null) || null,
       };
     },
@@ -50,6 +51,9 @@ export function PrepressFileThumbnail({
     gcTime: 5 * 60_000,
     retry: 1,
   });
+  const repair = useMutation({ mutationFn: async () => {
+    if (!(await fetch(`/api/prepress/files/${fileId}/ensure-preview`, {method:'POST',credentials:'include'})).ok) throw Error('Preview repair failed');
+  }, onSuccess: () => { void refetch(); } });
 
   const normalizeThumbnailUrl = (value?: string | null): string | undefined => {
     if (!value) return undefined;
@@ -116,6 +120,7 @@ export function PrepressFileThumbnail({
       <div className="absolute inset-0 flex items-center justify-center bg-black/40 opacity-0 transition-opacity group-hover:opacity-100">
         <ZoomIn className="h-5 w-5 text-white" />
       </div>
+      {resolvedThumbnail?.repairAvailable && <button type="button" className="absolute inset-x-0 bottom-0 bg-slate-800 text-[10px] text-white" disabled={repair.isPending} onClick={e=>{e.stopPropagation();repair.mutate();}}>{repair.isPending?'Preparing...':repair.isError?'Retry preview':'Prepare preview'}</button>}
     </div>
   );
 }

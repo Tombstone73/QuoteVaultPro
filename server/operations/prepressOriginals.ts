@@ -3,7 +3,7 @@ import { and, eq, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { auditLogs, fileRecords, lineItemFiles, orderLineItems, orders, prepressSessions, storagePlacements } from '@shared/schema';
 import { db } from '../db';
-import { getFileUploadNamingPolicy, linkPrepressOriginal, queueLineItemFilePreviewRepair, supersedePrepressFile } from '../prepressFileService';
+import { assertPrepressUploadScope, getFileUploadNamingPolicy, linkPrepressOriginal, queueLineItemFilePreviewRepair } from '../prepressFileService';
 import { readCurrentDocumentOriginal } from '../services/purchasing/currentDocumentOriginal';
 import { readArtworkFileForOrganization } from '../services/artwork/ArtworkFileAccessService';
 import { assertArtworkHeaderNotExecutable } from '../services/artworkUploadValidation';
@@ -78,10 +78,7 @@ async function target(actor: StaffOperationActor, i: Input, tx?: StaffOperationT
   const context = await line(org, 'lineItemId' in i ? i.lineItemId : old!.lineItemId, tx);
   if (old && old.orderId !== context.orderId) throw unavailable();
   const sessionId = 'lineItemId' in i ? i.sessionId : old?.prepressSessionId;
-  if (sessionId) {
-    const [s] = await r.select({ id: prepressSessions.id }).from(prepressSessions).where(and(eq(prepressSessions.organizationId, org), eq(prepressSessions.id, sessionId), eq(prepressSessions.lineItemId, context.lineItemId), eq(prepressSessions.orderId, context.orderId))).limit(1);
-    if (!s) throw new StaffOperationError(404, 'Prepress session not found for this line');
-  }
+  await assertPrepressUploadScope({ organizationId: org, ...context, prepressSessionId: sessionId ?? undefined }, tx);
   const role = 'role' in i ? i.role : old!.role, tag = 'lineItemId' in i ? i.tag : old?.tag;
   if ('role' in i && role === 'final' && (!tag || tag === 'none') && (await getFileUploadNamingPolicy(org)).prepressFileLabelMode === 'required') throw new StaffOperationError(400, 'Final artwork requires a file label');
   const source = await original(actor, i.sourceId, context.lineItemId, tx).catch(() => { throw unavailable(); });
@@ -100,8 +97,7 @@ export function prepressOriginalOperation(replacement: boolean) {
       if (old?.fileRecordId === source.fileRecordId) throw new StaffOperationError(409, 'The selected original is already linked to this file');
       const file = await linkPrepressOriginal(tx, { organizationId: actor.organizationId, orderId: context.orderId, lineItemId: context.lineItemId, productionRunId: old?.productionRunId, prepressSessionId: sessionId ?? undefined,
         role, tag: tag ?? undefined, productionQuantity: old?.productionQuantity, productionGroupId: old?.productionGroupId, sourceArtworkSide: old?.sourceArtworkSide as 'front'|'back'|'both'|'na'|null,
-        originalFilename: source.name, createdByUserId: actor.userId }, { fileRecordId: source.fileRecordId, storagePath: source.key || source.path!, storageKey: source.key || source.path!, bucket: source.bucket, mimeType: source.mimeType, sizeBytes: source.sizeBytes });
-      if (old) await supersedePrepressFile(tx, old, file, actor.userId);
+        originalFilename: source.name, createdByUserId: actor.userId }, { fileRecordId: source.fileRecordId, storagePath: source.key || source.path!, storageKey: source.key || source.path!, bucket: source.bucket, mimeType: source.mimeType, sizeBytes: source.sizeBytes }, old);
       if (role === 'final') afterOperationalCommit(async () => { await queueLineItemFilePreviewRepair({ organizationId: actor.organizationId, fileId: file.id, actorUserId: actor.userId }).completion; });
       return { fileId: file.id, authenticatedUrl: `/api/prepress/files/${encodeURIComponent(file.id)}/download` };
     } });

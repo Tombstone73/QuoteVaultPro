@@ -49,4 +49,8 @@ export const removeFinal=defineStaffProtected({id:'prepress.removeFinal',version
 export const previewRepair=defineStaffProtected({id:'prepress.repairPreview',version:'1',input:fileInput,description:'Repair private preview derivatives of the selected file after commit.',transports:[{method:'POST',path:'/api/prepress/files/:fileId/ensure-preview'}],available:()=>true,authorize:async(a,i,tx)=>{await fileTarget(a.organizationId,i.fileId,tx);},effects:['Run the native preview repair for this file after commit; the original file is preserved.'],
   async preview(a,i,tx){const file=await fileTarget(a.organizationId,i.fileId,tx);if(file.status!=='active')throw new StaffOperationError(409,'Select an active file');const effect=file.fileRecordId?'Repair derivatives for the existing canonical file.':'Canonicalize the legacy storage reference before repairing derivatives.';const details={...file,effect};return {summary:`Prepare preview and thumbnail for ${file.originalFilename}`,details,revision:JSON.stringify(details)};},
   async execute(a,i){afterOperationalCommit(async()=>{await repairFile(a.organizationId,a.userId,i.fileId);});return {fileId:i.fileId};}});
-export const repairFile=(organizationId:string,actorUserId:string,fileId:string)=>queueLineItemFilePreviewRepair({organizationId,actorUserId,fileId}).completion;
+export async function repairFile(organizationId:string,actorUserId:string,fileId:string){
+  const file = await fileTarget(organizationId,fileId);
+  if(file.status!=='active')throw new StaffOperationError(409,'Select an active file');
+  return queueLineItemFilePreviewRepair({organizationId,actorUserId,fileId}).completion;
+}

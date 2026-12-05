@@ -1,5 +1,5 @@
 import { useMemo, useState, type ReactNode } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import { Download, ExternalLink, FileText } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
@@ -66,7 +66,7 @@ export function ProductionFilePreviewPanel({
   const { toast } = useToast();
   const primaryFile = files?.[0] ?? null;
   const hasPreviewMetadata = Boolean(primaryFile?.thumbnailUrl || primaryFile?.previewUrl);
-  const { data: repairedPreview } = useQuery({
+  const { data: repairedPreview, refetch } = useQuery({
     queryKey: ["/api/prepress/files", primaryFile?.id, "thumbnail", "production"],
     queryFn: async () => {
       if (!primaryFile) return null;
@@ -79,10 +79,12 @@ export function ProductionFilePreviewPanel({
           thumbnailUrl?: string | null;
           thumbnailStatus?: FilePreviewUiStatus;
           processingStartedAt?: string | null;
+          repairAvailable?: boolean;
         };
       };
       return {
         thumbnailUrl: payload.data?.thumbnailUrl ?? null,
+        ...(payload.data?.repairAvailable ? {repairAvailable:true} : {}),
         status: payload.data?.thumbnailStatus ?? "missing",
         processingStartedAt: payload.data?.processingStartedAt ?? null,
       };
@@ -96,6 +98,9 @@ export function ProductionFilePreviewPanel({
     staleTime: 0,
     retry: 1,
   });
+  const repair = useMutation({mutationFn:async (id:string)=>{
+    if(!(await apiFetch(`/api/prepress/files/${id}/ensure-preview`,{method:'POST',credentials:'include'})).ok)throw Error('Preview repair failed');
+  },onSuccess:()=>{void refetch();},onError:()=>toast({title:'Preview repair failed',variant:'destructive'})});
   const effectiveFile = useMemo(() => primaryFile ? {
     ...primaryFile,
     thumbnailUrl: primaryFile.thumbnailUrl ?? repairedPreview?.thumbnailUrl ?? null,
@@ -179,6 +184,7 @@ export function ProductionFilePreviewPanel({
             </div>
           </div>
           <div className="flex shrink-0 gap-2">
+            {repairedPreview?.repairAvailable && <Button type="button" size="sm" variant="outline" disabled={repair.isPending} onClick={()=>repair.mutate(primaryFile.id)}>Prepare preview</Button>}
             <Button
               type="button"
               size="sm"
