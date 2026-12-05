@@ -2,7 +2,7 @@ import { assistantOrderSearchInputSchema, assistantOrderSearchResultSchema, type
 import type { OrdersRepository } from "../../storage/orders.repo";
 import type { AssistantToolAdapter, AssistantToolAdapters } from "./toolRegistry";
 import type { z } from "zod";
-import { businessDateForOrderDueFilter } from "../../lib/orderDueDate";
+import { readOrderPage } from "../orders/readOrderPage";
 type OrderSearchRepository = Pick<OrdersRepository, "getAllOrdersPaginated">;
 interface OrderSearchDependencies {
   now?: () => Date;
@@ -54,14 +54,7 @@ export function createAssistantOrderSearchTool(repository?: OrderSearchRepositor
     const input = assistantOrderSearchInputSchema.parse(rawInput);
     const activeRepository = repository ?? new (await import("../../storage/orders.repo")).OrdersRepository();
     const now = (dependencies.now ?? (() => new Date()))();
-    // Exactly the native paginated Orders route's tenant-calendar resolution.
-    // Never substitute production due dates, infer active jobs from a pill, or
-    // filter a bounded page locally before claiming a ranked population.
-    const dueDatePart = input.due
-      ? businessDateForOrderDueFilter(input.due, now, await (dependencies.getOrganizationTimezone
-        ?? (await import("../orderDueDateService")).getOrganizationTimezone)(context.scope.organizationId))
-      : undefined;
-    const result = await activeRepository.getAllOrdersPaginated(context.scope.organizationId, {
+    const result = await readOrderPage(activeRepository, context.scope.organizationId, {
       ...(input.query ? { search: input.query } : {}),
       ...(input.status ? { status: input.status } : {}),
       ...(input.state ? { state: input.state } : {}),
@@ -71,9 +64,9 @@ export function createAssistantOrderSearchTool(repository?: OrderSearchRepositor
       ...(input.priority ? { priority: input.priority } : {}),
       ...(input.customerId ? { customerId: input.customerId } : {}),
       ...(input.createdAtRange ? { startDate: input.createdAtRange.start, endDate: input.createdAtRange.end } : {}),
-      ...(input.due ? { dueFilter: input.due, dueDatePart } : {}),
+      ...(input.due ? { dueFilter: input.due } : {}),
       ...sorts[input.sort], page: input.page, pageSize: input.limit, includeThumbnails: false,
-    });
+    }, now, dependencies.getOrganizationTimezone);
     const capturedAt = now.toISOString();
     const rows: SearchRow[] = result.items.map((item: any) => {
       const order = item.order ?? item;

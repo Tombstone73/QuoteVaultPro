@@ -122,11 +122,11 @@ class CanonicalOrderOperations {
     return storage.createOrder(input.organizationId, payload);
   }
 
-  async auditCreatedOrder(input: OrderCreationActor, order: Pick<OrderWithRelations, "id" | "displayNumber" | "orderNumber">) {
-    await db.insert(auditLogs).values({ organizationId: input.organizationId, userId: input.actorUserId, actionType: "CREATE", entityType: "order", entityId: order.id, entityName: order.displayNumber || order.orderNumber, description: input.auditDescription ?? `Created order ${order.displayNumber || order.orderNumber}.` });
+  async auditCreatedOrder(input: OrderCreationActor, order: Pick<OrderWithRelations, "id" | "displayNumber" | "orderNumber">, executor: OrderTransaction | typeof db = db) {
+    await executor.insert(auditLogs).values({ organizationId: input.organizationId, userId: input.actorUserId, actionType: "CREATE", entityType: "order", entityId: order.id, entityName: order.displayNumber || order.orderNumber, description: input.auditDescription ?? `Created order ${order.displayNumber || order.orderNumber}.` });
   }
 
-  async updateEditableHeader(input: { organizationId: string; actorUserId: string; actorOrgRole?: string | null; creditOverride?: boolean; creditOverrideReason?: string | null; orderId: string; changes: UpdateOrderPayload; upsPayer?: UpsTransportationPayerInput; expectedUpdatedAt?: Date | string | null; billingOwnershipOverride?: BillingOwnershipOverrideContext & { reason: string; confirmed: boolean }; allowNonNew?: boolean; requireInvoiceParity?: boolean; auditDescription?: string }) {
+  async updateEditableHeader(input: { organizationId: string; actorUserId: string; actorOrgRole?: string | null; creditOverride?: boolean; creditOverrideReason?: string | null; orderId: string; changes: UpdateOrderPayload; upsPayer?: UpsTransportationPayerInput; expectedUpdatedAt?: Date | string | null; billingOwnershipOverride?: BillingOwnershipOverrideContext & { reason: string; confirmed: boolean }; allowNonNew?: boolean; requireInvoiceParity?: boolean; auditDescription?: string }, transaction?: OrderTransaction) {
     if (input.changes.discount !== undefined && !hasAdminOrOwnerOperationalRole(input.actorOrgRole)) {
       throw new CanonicalOrderOperationError("ORDER_DISCOUNT_FORBIDDEN", "Only an Admin or Owner can change a saved Order discount.", undefined, 403);
     }
@@ -137,12 +137,13 @@ class CanonicalOrderOperations {
       if (override.confirmed !== true || !override.reason?.trim()) throw new BillingOwnershipReviewError('Confirm the ownership override and provide a reason.', 400);
       if (Object.keys(input.changes).some(key => !['customerId', 'contactId'].includes(key))) throw new BillingOwnershipReviewError('The override may change only Customer and Contact.', 400);
     }
-    const [existing] = await db.select().from(orders).where(and(eq(orders.id, input.orderId), eq(orders.organizationId, input.organizationId))).limit(1);
+    const query = (transaction ?? db).select().from(orders).where(and(eq(orders.id, input.orderId), eq(orders.organizationId, input.organizationId))).limit(1);
+    const [existing] = await (transaction ? query.for('update') : query);
     if (!existing) throw new CanonicalOrderOperationError("ORDER_NOT_FOUND", "Order not found.");
     if (!input.allowNonNew && existing.status !== "new") throw new CanonicalOrderOperationError("ORDER_NOT_EDITABLE", "Only new orders can be changed by this operation.");
     if (input.expectedUpdatedAt && String(existing.updatedAt) !== String(input.expectedUpdatedAt)) throw new CanonicalOrderOperationError("ORDER_STALE", "The order changed after this proposal was prepared.");
     const ownerTouched = input.changes.customerId !== undefined || input.changes.contactId !== undefined;
-    const identity = ownerTouched ? await resolveOrderCustomerContactIds({ organizationId: input.organizationId, customerId: input.changes.customerId !== undefined ? input.changes.customerId as string | null : existing.customerId, contactId: input.changes.contactId !== undefined ? input.changes.contactId as string | null : existing.contactId, preserveExplicitCustomerClear: input.changes.customerId === null || (existing.customerId === null && input.changes.customerId === undefined) }) : null;
+    const identity = ownerTouched ? await resolveOrderCustomerContactIds({ organizationId: input.organizationId, customerId: input.changes.customerId !== undefined ? input.changes.customerId as string | null : existing.customerId, contactId: input.changes.contactId !== undefined ? input.changes.contactId as string | null : existing.contactId, preserveExplicitCustomerClear: input.changes.customerId === null || (existing.customerId === null && input.changes.customerId === undefined) }, transaction) : null;
     const nextCustomerId = identity ? identity.customerId : existing.customerId;
     const nextContactId = identity ? identity.contactId : existing.contactId;
     if (override && (nextCustomerId !== input.changes.customerId || nextContactId !== input.changes.contactId)) throw new BillingOwnershipReviewError('The selected Contact does not match the requested Customer. Review the intended billing owner.', 400);
@@ -150,7 +151,7 @@ class CanonicalOrderOperations {
     const billingOwnerChanges = nextCustomerId !== existing.customerId || (!nextCustomerId && nextContactId !== existing.contactId);
     if (override && (!billingOwnerChanges || !Number.isFinite(Date.parse(override.orderUpdatedAt)))) throw new BillingOwnershipReviewError('Select a different billing owner and retry normal Save first.', 400);
     // Credit controls forward physical release, never commercial Order capture.
-    return withOperationalEventScope(() => db.transaction(async (tx) => {
+    const persist = async (tx: OrderTransaction) => {
       if (input.changes.shippingCents !== undefined && !ownerTouched) {
         await tx.execute(sql`select id from ${orders} where ${orders.id} = ${input.orderId} and ${orders.organizationId} = ${input.organizationId} for update`);
         const [lockedOrder] = await tx.select({ updatedAt: orders.updatedAt }).from(orders).where(and(
@@ -269,7 +270,8 @@ class CanonicalOrderOperations {
       await tx.insert(auditLogs).values({ organizationId: input.organizationId, userId: input.actorUserId, actionType: "UPDATE", entityType: "order", entityId: order.id, entityName: order.displayNumber || order.orderNumber, description: input.auditDescription ?? `Updated order ${order.displayNumber || order.orderNumber}.`,
         ...(ownerTouched ? { oldValues: { customerId: existing.customerId, contactId: existing.contactId }, newValues: { customerId: nextCustomerId, contactId: nextContactId } } : {}) });
       return order;
-    }), { origin: 'staff' }).catch((error: unknown) => {
+    };
+    return (transaction ? persist(transaction) : withOperationalEventScope(() => db.transaction(persist), { origin: 'staff' })).catch((error: unknown) => {
       if (error instanceof InvoicePaymentContextError) {
         if (input.changes.discount !== undefined) {
           throw new CanonicalOrderOperationError('ORDER_DISCOUNT_INVOICE_BLOCKED', error.message, undefined, 409);
@@ -321,7 +323,8 @@ class CanonicalOrderOperations {
     } as any);
     return updated;
   }
-  async convertQuoteToOrder(input: { organizationId: string; actorUserId: string; quoteId: string; options?: CanonicalQuoteConversionOptions }) {
+  async convertQuoteToOrder(input: { organizationId: string; actorUserId: string; quoteId: string; options?: CanonicalQuoteConversionOptions }, tx?: OrderTransaction) {
+    if (tx) return new OrdersRepository(tx, true).convertQuoteToOrder(input.organizationId, input.quoteId, input.actorUserId, input.options);
     return storage.convertQuoteToOrder(input.organizationId, input.quoteId, input.actorUserId, input.options);
   }
 }

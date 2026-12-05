@@ -274,8 +274,8 @@ export async function reopenOrder(args: {
   actorUserName?: string;
   reason: string; // REQUIRED
   targetState?: OrderState; // Optional, defaults to 'production_complete'
-}): Promise<Order> {
-  return withOperationalEventScope(async () => {
+}, transaction?: Parameters<Parameters<typeof db.transaction>[0]>[0]): Promise<Order> {
+  const persist = async (tx: Parameters<Parameters<typeof db.transaction>[0]>[0]) => {
   const { organizationId, orderId, actorUserId, actorUserName, reason, targetState = 'production_complete' } = args;
 
   if (!reason || reason.trim().length === 0) {
@@ -283,11 +283,11 @@ export async function reopenOrder(args: {
   }
 
   // Load order with org scope
-  const [order] = await db
+  const [order] = await tx
     .select()
     .from(orders)
     .where(and(eq(orders.id, orderId), eq(orders.organizationId, organizationId)))
-    .limit(1);
+    .limit(1).for('update');
 
   if (!order) {
     throw new Error('Order not found');
@@ -316,7 +316,7 @@ export async function reopenOrder(args: {
   // Store reopen metadata in audit log only for now
 
   // Execute update
-  const [updatedOrder] = await db
+  const [updatedOrder] = await tx
     .update(orders)
     .set(updateData)
     .where(eq(orders.id, orderId))
@@ -328,8 +328,7 @@ export async function reopenOrder(args: {
   }
 
   // Create audit log entry with reopen context
-  try {
-    await db.insert(orderAuditLog).values({
+    await tx.insert(orderAuditLog).values({
       orderId,
       userId: actorUserId,
       userName: actorUserName || 'System',
@@ -344,11 +343,8 @@ export async function reopenOrder(args: {
         previousClosedAt: order.closedAt,
       },
     });
-  } catch (auditError) {
-    console.error('[OrderStateService] Failed to create reopen audit log:', auditError);
-    // Don't fail the reopen if audit fails
-  }
 
   return updatedOrder;
-  });
+  };
+  return transaction ? persist(transaction) : withOperationalEventScope(() => db.transaction(persist));
 }

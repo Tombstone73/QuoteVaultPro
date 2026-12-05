@@ -40,16 +40,18 @@ export async function readStaffOrderCreateReceipt(request: StaffOrderCreateReque
     return receipt;
 }
 
+export async function runStaffOrderCreateInTransaction(tx: Executor, request: StaffOrderCreateRequest, create: (tx: Executor) => Promise<OrderWithRelations>) {
+    const scope = JSON.stringify([request.organizationId, request.actorUserId, request.operation, request.keyHash]);
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${scope}, 0))`);
+    const receipt = await readStaffOrderCreateReceipt(request, tx);
+    if (receipt) return { receipt, replayed: true } as const;
+    const order = await create(tx);
+    await tx.insert(staffOrderCreateRequests).values({ ...request, orderId: order.id });
+    return { order, replayed: false } as const;
+}
+
 export async function runStaffOrderCreateRequest(request: StaffOrderCreateRequest, create: (tx: Executor) => Promise<OrderWithRelations>) {
-    return withOperationalEventScope(() => db.transaction(async tx => {
-        const scope = JSON.stringify([request.organizationId, request.actorUserId, request.operation, request.keyHash]);
-        await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${scope}, 0))`);
-        const receipt = await readStaffOrderCreateReceipt(request, tx);
-        if (receipt) return { receipt, replayed: true } as const;
-        const order = await create(tx);
-        await tx.insert(staffOrderCreateRequests).values({ ...request, orderId: order.id });
-        return { order, replayed: false } as const;
-    }));
+    return withOperationalEventScope(() => db.transaction(tx => runStaffOrderCreateInTransaction(tx, request, create)));
 }
 
 export async function recoverStaffOrderCreateResult(organizationId: string, receipt: StaffOrderCreateReceipt) {

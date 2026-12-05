@@ -868,6 +868,7 @@ export class OrdersRepository {
     }
 
     async getAllOrdersPaginated(organizationId: string, opts: {
+        onlyIds?: string[];
         search?: string;
         status?: string;
         state?: string;
@@ -916,6 +917,7 @@ export class OrdersRepository {
 
         const conditions = [eq(orders.organizationId, organizationId)] as any[];
         conditions.push(...buildOrderSearchConditions(organizationId, opts.search));
+        if (opts.onlyIds) conditions.push(inArray(orders.id, opts.onlyIds));
         if (opts.states !== undefined) conditions.push(opts.states.length > 0 ? inArray(orders.state, opts.states) : sql`false`);
         if (opts.status) conditions.push(eq(orders.status, opts.status));
         if (opts.state === "open") {
@@ -1276,6 +1278,7 @@ export class OrdersRepository {
     }
 
     async getAllOrders(organizationId: string, filters?: {
+        onlyIds?: string[];
         search?: string;
         status?: string;
         priority?: string;
@@ -1285,6 +1288,7 @@ export class OrdersRepository {
         invoice?: "no_invoice" | "has_invoice";
     }): Promise<Array<OrderWithProofSummary & { productionSummary?: OrderProductionSummary }>> {
         const conditions = [eq(orders.organizationId, organizationId)] as any[];
+        if (filters?.onlyIds) conditions.push(inArray(orders.id, filters.onlyIds));
         if (filters?.search) {
             const pattern = `%${filters.search}%`;
             conditions.push(or(
