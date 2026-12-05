@@ -1,7 +1,44 @@
 import assert from 'node:assert/strict';
 import ts from 'typescript';
 import {nativeProxyTracer} from './native-proxy.mjs';
+import {loopMounts} from './loop-mounts.mjs';
 import {semanticDispatchCoverage} from './check-staff-surface.mjs';
+import {compositionFailures,nativeBranchMatches} from './check-staff-surface.mjs';
+test('override and option writes require the actual selector of the mounted action',()=>{
+  const override={method:'POST',path:'/api/products/:productId/pbv2/override/save'},option={method:'PATCH',path:'/api/products/:productId/options/:id'};
+  for(const [r,id,right,wrong] of [[override,'products.edit_override','save','toggle'],[option,'products.edit_option','update','delete']]){
+    assert.ok(nativeBranchMatches(r,{id,literals:{'change.kind':right}}));assert.ok(!nativeBranchMatches(r,{id,literals:{'change.kind':wrong}}));assert.ok(!nativeBranchMatches(r,{id}));
+  }
+});
+
+test('compositions require source edges, installed read leaves and independent staff handler traces',()=>{
+  const source={routes:[{method:'GET',path:'/api/native',guards:['isAuthenticated','tenantContext']}]};
+  const projected={id:'projection',transports:[],kind:'read'},leaf={id:'native',transports:[{method:'GET',path:'/api/native'}],kind:'read'};
+  const trace={edges:{projection:['native']},staff:{native:['GET /api/native']},errors:[]};
+  const mounted={contracts:[projected,leaf],compositionTrace:trace,paths:['GET /api/native']};
+  const expected={edges:{projection:['native']},errors:[]};
+  assert.deepEqual(compositionFailures(source,mounted,expected),[]);
+  for(const m of [{...mounted,contracts:[projected]}, {...mounted,paths:[]},{...mounted,compositionTrace:{...trace,staff:{}}},{...mounted,contracts:[...mounted.contracts,{...projected,id:'invented'}]},
+    {...mounted,compositionTrace:{...trace,edges:{projection:['projection']}}}, {...mounted,contracts:[projected,{...leaf,kind:'protected'}]}]) assert.ok(compositionFailures(source,m,expected).length);
+  assert.ok(compositionFailures(source,mounted,{edges:{projection:['native','untested']},errors:[]}).length);
+  assert.ok(compositionFailures({...source,routes:[{...source.routes[0],guards:[]}]},mounted,expected).length);
+});
+
+test('loop mounts follow handler attachment, not declared paths, verbs or unselected entries',()=>{
+  const fixture=`import {defineStaffRead} from '../operations';
+    const a=defineStaffRead({transports:[{method:'GET',path:'/active'},{method:'POST',path:'/metadata-only'}]});
+    const b=defineStaffRead({transports:[{method:'GET',path:'/not-mounted'}]});
+    function mount(app){for(const op of [a,b]){registry.register(op);if(op===b)continue;
+      const t=op.transports[0];const route=app.route(t.path);
+      route[t.method.toLowerCase()](async(req,res)=>res.json(read(req)));}}`;
+  function scan(src){const sf=ts.createSourceFile('server/routes/fixture.ts',src,ts.ScriptTarget.Latest,true);return loopMounts(sf.statements.at(-1),'app',()=>assert.fail('unexpected import'));}
+  const original=scan(fixture);assert.deepEqual(original.issues,[]);assert.deepEqual(original.sites.map(s=>[s.method,s.path]),[['GET','/active']]);
+  assert.deepEqual(scan(fixture.replace('route[t.method.toLowerCase()](async(req,res)=>res.json(read(req)));','')).sites,[]);
+  assert.deepEqual(scan(fixture.replace('route[t.method.toLowerCase()]','route.post')).sites.map(s=>s.method),['POST']);
+  assert.deepEqual(scan(fixture.replace('app.route(t.path)','app.route("/different")')).sites.map(s=>s.path),['/different']);
+  assert.match(scan(fixture.replace('read(req)','different(req)')).sites[0].handler.getText(),/different\(req\)/);
+  assert.ok(scan(fixture.replace('async(req,res)=>res.json(read(req))','missingHandler')).issues.length);
+});
 
 test('semantic numerator excludes unmapped selectors, body-dispatch ambiguity, and unverified aliases',()=>{
   const a={at:'file:1',transport:'POST /first'},b={at:'file:2',transport:'POST /alias'},c={at:'file:3',transport:'POST /decision'};

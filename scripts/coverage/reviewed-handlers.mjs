@@ -709,7 +709,8 @@ artwork.assets.thumbnail resolveDerivativeFileAccess
 artwork.quote_files.list GET enrichAttachmentWithUrls !listQuoteAttachments
 artwork.upload.chunk writeUploadChunkFromStream
 artwork.upload.finalize finalizeUploadSession
-artwork.quote_attachments.list listQuoteAttachments
+artwork.quote_attachments.list listQuoteAttachments listQuoteAttachments(quoteId)
+artwork.quote_files.list listQuoteAttachments listQuoteAttachments(req.params.id)
 artwork.quote_attachments.review reviewCustomerUpload
 artwork.quote_attachments.promote promoteCustomerUpload
 artwork.quote_attachments.download resolveAttachmentDownloadTarget !archive.finalize
@@ -798,7 +799,8 @@ catalog.overrides.disable update:products writePbv2OverrideConfig !readPbv2Overr
 `);
 add('quoteLineItemFiles',`
 artwork.quote_line.asset_list assetRepository.listAssetsForParent enrichAssetsWithRoles
-artwork.quote_line.legacy_list GET enrichAttachmentWithUrls !assetRepository.listAssetsForParent
+artwork.quote_line.legacy_list GET enrichAttachmentWithUrls temporaryLineFiles
+artwork.quote_line.asset_list GET listLineArtwork enrichAssetsWithRoles
 artwork.quote_line.derivatives resolveDerivativeFileAccess
 `);
 add('printerProfiles',`
@@ -989,6 +991,203 @@ organization.staff.list handle(directory.id)
 organization.staff.admin_directory handle(adminDirectory.id)
 organization.staff.edit_role handle(changeMemberRole.id)
 organization.staff.remove_membership handle(removeMembership.id)
+`);
+add('orders',`shipping.payer.editor staffOps.read(orderPayerHandoff.id)`);
+add('aiTriageBriefs',`
+support.triage.pdf operations.read(pdfOperation.id) generateAiTriageBriefPdfBytes pdf.take
+support.triage.request operations.execute:support.generateTriageBrief triageBriefFilterSchema.safeParse quota.prepaid
+`);
+add('bugReports.ts',`
+support.bugs.package operations.read(reportPackage.id) archive.finalize packageDelivery.take
+support.bugs.screenshot_urls operations.read(screens.id)
+support.bugs.screenshot_bytes operations.read(screen.id) image.take scopedLocalScreenshot
+`);
+add('aiReviews',`
+support.reviews.request operations.execute:support.startBugReview quota.prepaid
+support.reviews.rerun operations.execute:support.rerunBugReview quota.prepaid
+`);
+add('quotes',`
+quotes.bundles.create lineTransport(groupLines)
+quotes.bundles.edit lineTransport(updateBundle)
+quotes.bundles.remove_child lineTransport(ungroupLine)
+quotes.lines.reparent lineTransport(parentLine)
+quotes.lines.edit lineTransport(patchLine)
+quotes.lines.remove lineTransport(deleteLine)
+`);
+add('productionRuns',`
+production.runs.list operations.read:production.runs.list
+production.runs.create write:create deps.assertInternalUser
+production.runs.create_prepress write:createPrepress deps.assertInternalUser
+production.run_files.list operations.read:production.runs.files
+production.run_files.upload write:uploadFile stageRunOriginal
+production.run_files.replace write:replaceFile stageRunOriginal
+production.run_files.retire write:retireFile deps.assertInternalUser
+production.runs.transition write(input.action) deps.assertInternalUser
+production.runs.reconcile_canceled write:reconcile actorIsAdmin
+production.runs.return_to_prepress write:returnPrepress deps.assertInternalUser
+production.runs.complete_return write:repairReturn actorIsAdmin
+production.runs.reopen_completed write:reopen actorIsAdmin
+production.runs.repair_handoff write:repairHandoff actorIsAdmin
+production.runs.record_outcome write:outcomes deps.assertInternalUser
+production.runs.return_selected write:returnMembers deps.assertInternalUser
+production.runs.record_progress write:sheetProgress deps.assertInternalUser
+`);
+add('productionAlerts',`
+production.alert_presets.list handle:production.alert_presets.list
+production.alert_presets.seed handle:production.alert_presets.seed
+production.alert_presets.create handle:production.alert_presets.create
+production.alert_presets.edit handle:production.alert_presets.update
+production.alerts.list handle:production.alerts.list
+production.alerts.create handle:production.alerts.create
+`);
+add('inboundOrders',`intake.processing.resume write:inbound.resume_submission`);
+add('procurement',`
+purchasing.payments.check_pdf operations.read:purchase_orders.check_pdf renderNativePurchasePdf
+purchasing.payments.check_preview checkPreview staffActorFromRequest
+purchasing.documents.current_pdf operations.read:purchase_orders.pdf renderNativePurchasePdf
+`);
+add('adminStorage',`
+storage.settings.read ops.read:storage.settings nativeBrowserData
+storage.settings.validate ops.read:storage.validate storageDrafts.capture
+storage.settings.save ops.execute:storage.save storageDrafts.capture
+storage.settings.activate ops.execute:storage.activate nativeBrowserData
+`);
+add('jobs',`production.line_workflow.transition staffOps.execute(workflow.id) withOperationalEventScope`);
+add('users',`
+organization.staff.invite handle(inviteStaff.id)
+organization.staff.admin_create handle(createStaff.id)
+organization.staff.reset_password handle(resetStaff.id)
+`);
+add('customerRelations',`
+crm.credit_transactions.create operations.execute(addLedger.id)
+crm.credit_transactions.edit operations.execute(editLedger.id)
+crm.credit_transactions.apply operations.execute(adjustBalance.id)
+`);
+add('customers',`
+crm.customers.create operations.execute(createCustomer.id) canManageCustomerCredit
+crm.customers.update operations.execute(editForm.id) operations.execute(customerProfile.id)
+`);
+add('system',`
+artwork.media.list media.read:media.list nativeBrowserData
+artwork.media.create media.execute:media.create mediaUploads.capture
+artwork.media.remove media.execute:media.delete mediaActor
+`);
+add('quotes',`
+quotes.draft.edit_header lineTransport(patchHeader) legacyHeader.strip
+quotes.draft.delete lifecycleRoute(deleteQuoteOperation)
+quotes.list_note.read lifecycleRoute(getListNote)
+quotes.list_note.save lifecycleRoute(setListNote)
+quotes.workflow.transition lifecycleRoute(transitionQuote)
+quotes.copy.revision lifecycleRoute(revise)
+quotes.lines.temporary operations.execute(tempLine.id) prepareLineCreateRequest
+`);
+add('bugReports.ts',`support.bugs.screenshot_file scopedLocalScreenshot imageExtension fs.readFile !operations.read`);
+add('search',`organization.search.cross_entity operations.read:search.global`);
+add('pricingAudit',`pricing.audit.inspect ops.read(audit.id)`);
+add('bulkFileRenamer',`
+artwork.rename.check_enabled registry.read(ops.status.id) middleware.assertInternalUser
+artwork.rename.download_helper registry.read(ops.handoff.id) path.resolve
+`);
+add('portalFollowUps',`
+crm.portal_followup.list ops.read(list.id) filter.catch
+crm.portal_followup.set_status ops.execute(update.id)
+`);
+add('email',`
+communications.email.test reviewedSend(testEmail)
+orders.email.send reviewedSend(orderEmail)
+communications.gmail.connection staffOps.read(connectionStatus.id)
+communications.gmail.disconnect staffOps.execute(disconnectEmail.id)
+communications.gmail.from_name staffOps.execute(updateFromName.id)
+`);
+add('jobs',`production.line_workflow.return_upstream staffOps.execute(upstream.id) withOperationalEventScope`);
+add('timeline',`
+organization.timeline.aggregate registry.read(timeline.id)
+organization.audit.list registry.read(audit.id)
+`);
+add('customerStatements',`billing.statement.queue_email registry.execute:statements.queueEmail`);
+add('importJobs',`
+imports.staged.capture stageMaterialCsv !operations.execute
+imports.staged.validate operations.execute:importJobs.validate
+imports.staged.inspect operations.read:importJobs.read
+imports.staged.apply operations.execute:importJobs.apply
+`);
+add('orderStatusPillCatalog',`
+orders.status_configuration.create effect:createStatusPill
+orders.status_configuration.edit effect:updateStatusPill
+orders.status_configuration.remove effect:deleteStatusPill
+orders.status_configuration.set_default effect:setDefaultPill
+`);
+add('inkMaster',`
+printing.ink_printers.list GET effect:service.listInkMasterPrinters
+printing.ink_printers.initialize POST effect:service.listInkMasterPrinters effect:service.createInkMasterPrinter
+printing.ink_printers.edit PATCH effect:service.updateInkMasterPrinter
+printing.ink_printers.activate POST effect:service.setInkMasterPrinterActive
+printing.ink_printers.deactivate DELETE effect:service.setInkMasterPrinterActive
+printing.ink_specs.list GET effect:service.listInkMasterSpecs
+printing.ink_specs.edit PATCH effect:service.updateInkMasterSpec
+printing.ink_specs.remove DELETE effect:service.deleteInkMasterSpec
+`);
+add('jobs',`
+production.job_status.list GET effect:repo().getJobStatuses
+production.job_status.create POST effect:repo(tx).createJobStatus
+production.job_status.edit PATCH effect:repo(tx).updateJobStatus
+production.job_status.delete DELETE effect:repo(tx).deleteJobStatus
+production.jobs.list GET effect:repo().getJobs
+production.jobs.detail GET effect:jobRow
+production.jobs.edit PATCH effect:repo(tx).updateJob
+production.jobs.add_note POST effect:repo(tx).addJobNote
+`);
+add('pbv2OptionGroupTemplates',`
+catalog.option_group_template.clone effect:cloneTemplateIntoTree
+catalog.option_group_template.extract effect:extractOptionGroupTemplateTree
+`);
+add('design',`
+design.queue.list GET effect:resolveActiveProductionOwners
+design.workspace.detail GET effect:buildDesignWorkspacePayload
+design.workspace.complete POST effect:completeLineItemDesign
+`);
+add('productionItemLabels',`
+printing.item_labels.destinations operations.read(readId)
+printing.item_labels.preview operations.read(previewId)
+printing.item_labels.queue operations.execute(printId)
+`);
+add('orderLineItemFiles',`
+artwork.order_line.archive registry.read:orderArtwork.archive sendScopedFileArchive
+artwork.order_line.list registry.read:orderArtwork.list
+artwork.order_line.download registry.read:orderArtwork.source
+artwork.order_line.assign_side editRoute:orderArtwork.side
+artwork.order_line.attach editRoute:orderArtwork.attach
+artwork.order_line.remove editRoute:orderArtwork.remove
+artwork.order_line.allocate editRoute:orderArtwork.allocation
+`);
+add('billingOwnership',`billing.ownership.override operations.execute(overrideOp.id)`);
+add('catalogMigrationLab',`
+catalog.intake.diagnostics read:product_intake.diagnostics !read:product_intake.inspect
+catalog.intake.detail read:product_intake.inspect read:product_intake.diagnostics
+catalog.intake.readiness read:product_intake.readiness
+`);
+add('products',`
+catalog.exchange.stage_csv stageProductCsv
+catalog.exchange.csv_template nativeProducts.read:products.csv_template
+catalog.products.import_csv nativeProducts.execute:products.import_csv
+catalog.options.save_draft writeProduct:products.edit_draft_configuration
+catalog.overrides.inspect nativeProducts.read:products.override
+catalog.overrides.validate nativeProducts.read:products.validate_override
+catalog.products.export_csv nativeProducts.read:products.export_csv
+catalog.product_options.list nativeProducts.read:products.options
+catalog.product_options.create POST writeProduct:products.edit_option kind=create
+catalog.product_options.edit PATCH writeProduct:products.edit_option kind=update
+catalog.product_options.delete DELETE writeProduct:products.edit_option kind=delete
+catalog.overrides.save POST writeProduct:products.edit_override kind=save
+catalog.overrides.toggle POST writeProduct:products.edit_override kind=toggle
+catalog.overrides.disable POST writeProduct:products.edit_override kind=disable
+`);
+add('products',`catalog.products.clone_candidates nativeProducts.read:products.clone_candidates`);
+add('pbv2OptionGroupTemplates',`
+catalog.option_group_template.list GET effect:listTemplates
+catalog.option_group_template.inspect GET effect:activeTemplate
+catalog.option_group_template.edit PATCH effect:prepareUpdate
+catalog.option_group_template.archive POST effect:mutable !effect:prepareUpdate !effect:cloneTemplateIntoTree
 `);
 export function reviewedHandler(file,row) {
   if(file.endsWith('/platform.ts') && !row.guards.some(g=>g==='requirePlatformAdminOr404'||g==='requirePlatformOperatorOr404'))return {ambiguous:[]};

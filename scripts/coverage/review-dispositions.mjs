@@ -21,6 +21,19 @@ const reviews = [
 export function reviewedDisposition(file,r) {
   const {calls,reference,literalCalls:lits}=r.handlerEvidence;
   const has=k=>calls.includes(k)||lits.includes(k)||reference===k;
+  const pending=why=>'classified, semantic equivalence pending: '+why;
+  if(file.endsWith('/inkMaster.routes.ts')&&r.method==='POST'&&has('effect:apply')&&has('registry.execute'))return pending('calculator create command; captured service callback target is not yet verified end to end');
+  if(file.endsWith('/staffPortalPreview.routes.ts')&&has('bindPreviewReads')&&has('staffActorFromRequest'))return pending('session-bound preview handoff read. No start/end/payment effect demonstrated');
+  if(file.endsWith('/attachments.routes.ts')&&has('allocateQuoteArtwork'))return pending('validated line attachment allocation; direct helper path, not registry execution');
+  if(file.endsWith('/attachments.routes.ts')&&has('applyQuoteVisibility'))return pending('staff-only visibility edit through direct helper; confirm matching registry actor and response');
+  if(file.endsWith('/products.routes.ts')&&has('writeProduct:products.patch'))return pending('generic product form PATCH; enumerate combinations of allowed metadata, lifecycle, pricing and material changes');
+  if(file.endsWith('/products.routes.ts')&&has('nativeProducts.execute:products.import_csv'))return pending('staged CSV apply; distinguish artifact stage, validation and commit');
+  if(file.endsWith('/quotes.routes.ts')&&has('lifecycleRoute(duplicate)'))return pending('quote duplication via copyQuoteOperation(false); source and artwork mode still require individual selector witnesses');
+  if(file.endsWith('/bulkFileRenamer.routes.ts')&&reference==='servePlan(true)')return pending('approved plan token issuance after conflict checks; preview alone cannot authorize rename');
+  if(file.endsWith('/bulkFileRenamer.routes.ts')&&reference==='servePlan(false)')return pending('preview only, collision checks return 422; no authorization token');
+  if(file.endsWith('/orderStatusPillCatalog.routes.ts')&&has('effect:listStatusPills'))return pending(r.guards.includes('isAdminOrOwner')?'settings catalog with org admin gate, includes inactive pills':'state-filtered active catalog; confirm identical projected output for alias');
+  if(file.endsWith('/design.routes.ts')&&has('effect:executeExplicitLineItemWorkflowAction'))return pending('design transition with runtime from-state preconditions; verify transition-specific target before proxy credit');
+  if(file.endsWith('/design.routes.ts')&&has('effect:insertDesignAuditLog'))return pending('design session/note/time write; source audit emission visible, action-specific effect not yet verified');
   if(file.endsWith('/prepress.routes.ts') && has('finalized=false') && has('from:orderLineItems') && !lits.some(k=>/^(insert|update|delete):/.test(k)))return 'compatibility acknowledgement after scoped line lookup; no artwork finalized';
   for(const [owner,witness,reason] of reviews) if(file.endsWith('/'+owner+'.ts') && has(witness))return 'classified, semantic equivalence pending: '+reason;
   if(file.endsWith('/productionJobs.routes.ts') && !calls.length && has('assertInternalUser(req)') && (has('res.status:410')||has('res.status:409')))return 'guarded deprecated production write; authorized request still refused';

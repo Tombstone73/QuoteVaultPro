@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { census } from './staff-surface.mjs';
+import {compositionSource} from './composition-source.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 export function normalRegistration({testDirectMount=false} = {}) {
@@ -33,11 +34,36 @@ export function classify(r) {
 }
 
 const key = r => `${r.method} ${r.path}`;
+export function nativeBranchMatches(r,p){
+  if(['products.edit_variant','products.edit_option'].includes(p.id))return !!p.literals?.['change.kind']&&p.literals['change.kind']==={POST:'create',PATCH:'update',DELETE:'delete'}[r.method];
+  if(p.id==='products.edit_override')return r.method==='POST'&&['save','disable','toggle'].includes(p.literals?.['change.kind'])&&r.path.endsWith('/override/'+p.literals['change.kind']);
+  return true;
+}
+// Transportless projections must have observed, one-hop leaves. Never use a
+// composition or its own registration as an HTTP witness for another node.
+export function compositionFailures(source,mounted,sourceEvidence){
+  const trace=mounted.compositionTrace??{edges:{},staff:{},errors:[]},errors=[...trace.errors];
+  const contracts=new Map(mounted.contracts.map(c=>[c.id,c]));
+  const expected=sourceEvidence??(mounted.compositionTrace?compositionSource():{edges:{},errors:[]});errors.push(...expected.errors);
+  for(const c of mounted.contracts.filter(c=>!c.transports?.length)){
+    const deps=trace.edges[c.id];
+    if(c.kind!=='read'||!deps?.length){errors.push(`contract has no native transport or independently traced composition: ${c.id}`);continue;}
+    if(!expected.edges[c.id]?.length||JSON.stringify([...deps].sort())!==JSON.stringify([...expected.edges[c.id]].sort()))errors.push(`composition dependency trace differs from source: ${c.id}`);
+    for(const dep of deps){const leaf=contracts.get(dep);
+      if(!leaf||leaf.kind!=='read'||!leaf.transports?.length||Object.hasOwn(trace.edges,dep)){errors.push(`missing or circular composition dependency: ${c.id} -> ${dep}`);continue;}
+      const witness=trace.staff[dep]?.some(k=>leaf.transports.some(t=>key(t)===k)&&mounted.paths.filter(p=>p===k).length===1&&source.routes.some(r=>key(r)===k&&r.guards.some(g=>/isAuthenticated/.test(g))&&r.guards.some(g=>/tenantContext/.test(g))));
+      if(!witness)errors.push(`no independent mounted staff witness: ${c.id} -> ${dep}`);
+    }
+  }
+  for(const id of Object.keys(trace.edges))if(!contracts.has(id)||contracts.get(id).transports?.length)errors.push(`composition trace is not bound to installed projection: ${id}`);
+  for(const id of Object.keys(expected.edges))if(!Object.hasOwn(trace.edges,id))errors.push(`source composition not observed: ${id}`);
+  return errors;
+}
 export function compare(c, mounted) {
-  const staticKeys = new Set(c.routes.map(key)), live = new Set(mounted.paths), owners = new Map(), errors = [...c.issues, ...mounted.unresolved];
+  const staticKeys = new Set(c.routes.map(key)), live = new Set(mounted.paths), owners = new Map(), errors = [...c.issues, ...mounted.unresolved,...compositionFailures(c,mounted)];
   const kinds = new Map(mounted.contracts.map(op=>[op.id,op.kind]));
+  for(const sample of mounted.selectors??[])if(sample.comparedId&&![403,404].includes(sample.registryStatus)) errors.push(`HTTP denies ${sample.role} but registry denial not established: ${sample.path} -> ${sample.comparedId}`);
   for (const op of mounted.contracts) {
-    if (!op.transports?.length) errors.push(`contract has no native transport: ${op.id}`);
     for (const t of op.transports ?? []) {
       const k = key(t);
       if (!staticKeys.has(k) || !live.has(k)) errors.push(`contract without confirmed native mount: ${op.id} -> ${k}`);
@@ -45,9 +71,10 @@ export function compare(c, mounted) {
     }
   }
   for (const k of live) if (!staticKeys.has(k)) errors.push(`mounted but missing from source census: ${k}`);
+  for(const row of c.routes.filter(r=>r.allocation)){const sites=(mounted.runtimeSites??[]).filter(s=>s.at===row.allocation&&s.transport===key(row));if(sites.length!==1||!sites[0].stack.length||sites[0].stack.length!==row.guards.length+1)errors.push(`computed source handler differs from runtime attachment: ${key(row)} @ ${row.allocation}`);}
   const rows = c.routes.map(r => {
     const k = key(r), declared = owners.get(k) ?? (r.aliasOf && owners.get(r.aliasOf)) ?? [];
-    const proof = (r.proxy ?? []).filter(p=>declared.includes(p.id) && p.kind===kinds.get(p.id) && live.has(k) && mounted.paths.filter(path=>path===k).length===1 && !r.at.includes('/platform.ts:') && (p.id!=='products.edit_variant'||p.literals?.['change.kind']==={POST:'create',PATCH:'update',DELETE:'delete'}[r.method] && !!p.literals?.['change.kind']));
+    const proof = (r.proxy ?? []).filter(p=>declared.includes(p.id) && p.kind===kinds.get(p.id) && live.has(k) && mounted.paths.filter(path=>path===k).length===1 && !r.at.includes('/platform.ts:') && nativeBranchMatches(r,p));
     const ids = [...new Set(proof.map(p=>p.id))];
     let [category, why] = classify(r);
     if (r.at.includes('/platform.ts:') && declared.length) errors.push(`tenant registry declares platform transport without separate platform-authority proof: ${k}`);
@@ -111,11 +138,13 @@ async function main() {
   const mountOK = !mounted.unresolved.includes('NORMAL MOUNT FAILED: contract coverage unavailable');
   const summary = {occurrences:rows.length, distinctTransports:new Set(rows.map(r=>r.key)).size, liveTransports:mountOK ? new Set(mounted.paths).size : null, declaredContracts:mountOK ? mounted.contracts.length : null, verifiedProxyTransports:mountOK ? new Set(rows.filter(r=>r.ids.length).map(r=>r.key)).size : null, distinctStaffCandidateTransports:new Set(rows.filter(r=>['unknown','business-candidate','verified-proxy'].includes(r.category)).map(r=>r.key)).size, routeClasses:counts(rows.map(r=>r.category)), uiSites:counts(c.ui.map(r=>r[0])), uiClasses:counts(ui.map(r=>r[0])), routeCheckFailures:errors.length};
   summary.inventoryDigest=inventoryDigest;
+  summary.tracedCompositions=mountOK?Object.keys(mounted.compositionTrace.edges).length:null;
+  summary.tracedCompositionLeaves=mountOK?Object.keys(mounted.compositionTrace.staff).length:null;
   console.log(JSON.stringify(summary,null,2));
   console.log(JSON.stringify(mountOK?semantics.summary:{semanticDispatchCoverage:null}));
   const semanticReport=[JSON.stringify(mountOK?semantics.summary:{semanticDispatchCoverage:null}),...semantics.records.map(r=>JSON.stringify(r))].join('\n')+'\n';
   const semanticDest=new URL('./semantic-dispatch.evidence.jsonl',import.meta.url);
-  const report = [JSON.stringify(summary), ...rows.map(r => JSON.stringify(['route',r.key,r.category,r.at,r.why,r.guards,mountOK ? r.live : null,r.ids,r.declared,r.proof])), ...mounted.contracts.map(op=>JSON.stringify(['contract',op])), ...c.middleware.map(r=>JSON.stringify(['middleware',...r])), ...ui.map(r=>JSON.stringify(['ui',...r])), ...errors.map(e=>JSON.stringify(['gap',e]))].join('\n')+'\n';
+  const report = [JSON.stringify(summary),...Object.entries(mounted.compositionTrace?.edges??{}).map(([id,deps])=>JSON.stringify(['composition',id,deps.map(dep=>[dep,mounted.compositionTrace.staff[dep]])])), ...rows.map(r => JSON.stringify(['route',r.key,r.category,r.at,r.why,r.guards,mountOK ? r.live : null,r.ids,r.declared,r.proof])), ...mounted.contracts.map(op=>JSON.stringify(['contract',op])), ...c.middleware.map(r=>JSON.stringify(['middleware',...r])), ...ui.map(r=>JSON.stringify(['ui',...r])), ...errors.map(e=>JSON.stringify(['gap',e]))].join('\n')+'\n';
   const dest = new URL('./staff-surface.evidence.jsonl',import.meta.url);
   for(const [file,content] of [[new URL('./native-intents.evidence.jsonl',import.meta.url),intentReport],[semanticDest,semanticReport],[dest,report]]){
     if(process.argv.includes('--write-evidence')&&mountOK&&!integrityErrors.length){const tmp=new URL(file.href+'.'+process.pid+'.tmp');fs.writeFileSync(tmp,content);fs.renameSync(tmp,file);}

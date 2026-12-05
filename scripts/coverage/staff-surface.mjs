@@ -3,6 +3,7 @@ import path from 'node:path';
 import ts from 'typescript';
 import {nativeProxyTracer} from './native-proxy.mjs';
 import {adapterDecision} from './adapter-decisions.mjs';
+import {loopMounts} from './loop-mounts.mjs';
 
 const walk = (node, visit) => { visit(node); ts.forEachChild(node, child => walk(child, visit)); };
 const text = n => n?.getText().replace(/\s+/g, ' ') ?? '';
@@ -126,6 +127,11 @@ export function census(root, overrides = new Map(), { semantic = false } = {}) {
       }
     }
     const traceProxy=nativeProxyTracer(scope,receiver,imports);
+    const loopMount=loopMounts(scope,receiver,source);issues.push(...loopMount.issues);
+    for(const s of loopMount.sites){const calls=new Set();for(const node of [s.handler,s.callback].filter(Boolean))walk(node,n=>{if(ts.isCallExpression(n))calls.add(text(n.expression));});
+      // Secondary evidence only: the handler must reference this iteration's op.id.
+      const dispatch=[s.handler,s.callback].filter(Boolean).some(node=>/\.(?:execute|read)\(op\.id\s*,/.test(node.getText()));
+      routes.push({method:s.method,path:s.path,at:s.at,guards:s.guards,registrar:key,handler:'loop-bound handler',aliasOf:null,allocation:s.allocation,proxy:[],handlerEvidence:{at:loc(s.handler),reference:'loop-bound handler',calls:[...calls].sort(),literalCalls:dispatch?s.effects.map(x=>'effect:'+x):[],effectAt:s.effectAt,discriminators:[]}});}
     walk(scope, n => {
       if (!ts.isCallExpression(n) || text(n.expression) !== `${receiver}.use`) return;
       const [p, child] = n.arguments;
@@ -134,6 +140,7 @@ export function census(root, overrides = new Map(), { semantic = false } = {}) {
     });
     walk(scope, n => {
       if (!ts.isCallExpression(n)) return;
+      for(let p=n.parent;p&&p!==scope;p=p.parent)if(loopMount.handled.has(p))return;
       const expr = n.expression, args = n.arguments;
       if (ts.isPropertyAccessExpression(expr) || ts.isElementAccessExpression(expr)) {
         const prefix = receivers.get(text(expr.expression));
@@ -180,7 +187,7 @@ export function census(root, overrides = new Map(), { semantic = false } = {}) {
               }
               walk(boundHandler?.body ?? handler, c => {
                 if(ts.isPropertyAssignment(c) && text(c.name)==='finalized' && c.initializer.kind===ts.SyntaxKind.FalseKeyword)literalCalls.add('finalized=false');
-                if(ts.isPropertyAssignment(c) && ['type','toState','deleteState','actionType','action','mode','status','provider','service'].includes(text(c.name)) && ts.isStringLiteralLike(c.initializer)) literalCalls.add(`${text(c.name)}=${c.initializer.text}`);
+                if(ts.isPropertyAssignment(c) && ['kind','type','toState','deleteState','actionType','action','mode','status','provider','service'].includes(text(c.name)) && ts.isStringLiteralLike(c.initializer)) literalCalls.add(`${text(c.name)}=${c.initializer.text}`);
                 if (!ts.isCallExpression(c)) return;
                 const fn = text(c.expression);
                 if(fn==='res.status' && c.arguments[0] && ts.isNumericLiteral(c.arguments[0]))literalCalls.add(`res.status:${c.arguments[0].text}`);
