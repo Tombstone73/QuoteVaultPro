@@ -25,7 +25,7 @@ export async function getOrderTravelerSource(
   organizationId: string,
   orderId: string,
   pickupPrintContext?: PickupTravelerPrintContext | null,
-  executor: typeof db = db,
+  executor: Pick<typeof db, 'select'> = db,
 ): Promise<OrderTravelerSource | null> {
   let handoffId = pickupPrintContext?.pickupHandoffId;
   if (pickupPrintContext?.reprintOf) {

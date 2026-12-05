@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
-import { directPrintJobs, localBridgeAgents, printerProfiles } from "@shared/schema";
+import { directPrintJobs, localBridgeAgents, orders, printerProfiles } from "@shared/schema";
 import {
   buildProductionLabelDocument, productionLabelConfirmationThreshold, productionLabelMediaSchema, productionLabelPrintContextSchema,
   productionLabelSource, summarizeProductionLabels, type ProductionLabelDestination, type ProductionLabelOptions,
@@ -13,10 +13,11 @@ import { buildOrderCreationFingerprint } from "../routes/helpers/orderCreationId
 import { getOrderTravelerSource } from "./orderTravelerSourceService";
 import { canAgentServeQueue } from "./printAgentQueueMapping";
 import { publishPrintAgentWake } from "./printAgentWake";
+import { afterOperationalCommit } from "./operationalDependencyEvents";
+import { StaffOperationError, type StaffOperationTransaction } from "../operations";
+type Store = StaffOperationTransaction | typeof db;
 
-export class ProductionLabelError extends Error {
-  constructor(readonly status: number, message: string) { super(message); }
-}
+export class ProductionLabelError extends StaffOperationError {}
 
 const documentType = "production_item_label";
 const fingerprint = (value: unknown) => createHash("sha256").update(buildOrderCreationFingerprint(value)).digest("hex");
@@ -38,8 +39,8 @@ function availableProfile(profile: typeof printerProfiles.$inferSelect, agent: t
   return destination;
 }
 
-async function loadProfiles(organizationId: string, id?: string) {
-  return db.select({ profile: printerProfiles, agent: localBridgeAgents }).from(printerProfiles)
+async function loadProfiles(organizationId: string, id?: string, store: Store = db) {
+  return store.select({ profile: printerProfiles, agent: localBridgeAgents }).from(printerProfiles)
     .leftJoin(localBridgeAgents, and(eq(localBridgeAgents.id, printerProfiles.printAgentId), eq(localBridgeAgents.organizationId, organizationId)))
     .where(and(eq(printerProfiles.organizationId, organizationId), eq(printerProfiles.isActive, true),
       sql`${printerProfiles.supportedDocuments} ? 'production_item_label'`, id ? eq(printerProfiles.id, id) : undefined));
@@ -51,8 +52,8 @@ export async function listProductionLabelDestinations(organizationId: string) {
     Number(right.isDefault) - Number(left.isDefault) || left.name.localeCompare(right.name) || left.id.localeCompare(right.id));
 }
 
-async function resolveProductionLabelDestination(organizationId: string, id: string) {
-  const [row] = await loadProfiles(organizationId, id);
+async function resolveProductionLabelDestination(organizationId: string, id: string, store: Store = db) {
+  const [row] = await loadProfiles(organizationId, id, store);
   if (!row) throw new ProductionLabelError(409, "Choose an active printer profile enabled for production item labels.");
   const destination = availableProfile(row.profile, row.agent);
   if (destination.unavailableReason || !row.agent || !destination.media || !destination.queueName) {
@@ -61,8 +62,8 @@ async function resolveProductionLabelDestination(organizationId: string, id: str
   return { destination, agent: row.agent, media: destination.media, queueName: destination.queueName };
 }
 
-export async function loadProductionLabelSource(organizationId: string, orderId: string) {
-  const traveler = await getOrderTravelerSource(organizationId, orderId);
+export async function loadProductionLabelSource(organizationId: string, orderId: string, store: Store = db) {
+  const traveler = await getOrderTravelerSource(organizationId, orderId, undefined, store);
   if (!traveler) throw new ProductionLabelError(404, "No saved Order lines are available for production labels.");
   return productionLabelSource(traveler);
 }
@@ -70,9 +71,14 @@ export async function loadProductionLabelSource(organizationId: string, orderId:
 export async function previewProductionLabels(
   organizationId: string, orderId: string, options: ProductionLabelOptions,
   target: { type: "browser"; media: ProductionLabelMedia } | { type: "printer"; id: string },
+  store: Store = db,
 ) {
-  const source = await loadProductionLabelSource(organizationId, orderId);
-  const printer = target.type === "printer" ? await resolveProductionLabelDestination(organizationId, target.id) : null;
+  const source = await loadProductionLabelSource(organizationId, orderId, store);
+  const [order] = await store.select({status: orders.status, state: orders.state, workflow: orders.workflowStatusId,
+    canonicalState: orders.canonicalState, updatedAt: sql<string>`${orders.updatedAt}::text`}).from(orders)
+    .where(and(eq(orders.organizationId, organizationId), eq(orders.id, orderId))).limit(1);
+  if (!order) throw new ProductionLabelError(404, "Order not found.");
+  const printer = target.type === "printer" ? await resolveProductionLabelDestination(organizationId, target.id, store) : null;
   const media = target.type === "browser" ? target.media : printer!.media;
   let document;
   try {
@@ -82,16 +88,17 @@ export async function previewProductionLabels(
   }
   const summary = summarizeProductionLabels(document);
   const previewFingerprint = fingerprint({
-    orderId, options, document, printerId: printer?.destination.id, queue: printer?.queueName, agentId: printer?.agent.id,
+    organizationId, orderId, order, source, options, document,
+    printerId: printer?.destination.id, printerName: printer?.destination.name, queue: printer?.queueName, agentId: printer?.agent.id,
   });
   return { document, summary, previewFingerprint, printer };
 }
 
 export async function queueProductionLabels(organizationId: string, orderId: string, userId: string, request: {
   destinationId: string; options: ProductionLabelOptions; previewFingerprint: string; confirmedLargeJob: boolean; requestKey: string;
-}) {
+}, tx: StaffOperationTransaction) {
   const requestFingerprint = fingerprint({ orderId, userId, ...request });
-  const findExisting = async () => (await db.select().from(directPrintJobs).where(and(
+  const findExisting = async () => (await tx.select().from(directPrintJobs).where(and(
     eq(directPrintJobs.organizationId, organizationId), eq(directPrintJobs.requestKey, request.requestKey),
   )).limit(1))[0];
   async function report(job: typeof directPrintJobs.$inferSelect, duplicate: boolean) {
@@ -99,21 +106,21 @@ export async function queueProductionLabels(organizationId: string, orderId: str
     if (job.documentType !== documentType || !saved.success || saved.data.requestFingerprint !== requestFingerprint)
       throw new ProductionLabelError(409, "This print request key belongs to a different submission.");
     // The existing queue is authoritative even if a wake cannot be delivered.
-    const [agent] = job.status === "queued" ? await db.select({ tokenHash: localBridgeAgents.tokenHash }).from(localBridgeAgents).where(and(
+    const [agent] = !duplicate && job.status === "queued" ? await tx.select({ tokenHash: localBridgeAgents.tokenHash }).from(localBridgeAgents).where(and(
       eq(localBridgeAgents.organizationId, organizationId), eq(localBridgeAgents.id, job.agentId), eq(localBridgeAgents.status, "active"),
     )).limit(1) : [];
-    if (agent) await publishPrintAgentWake(agent.tokenHash);
+    if (agent) afterOperationalCommit(async () => { await publishPrintAgentWake(agent.tokenHash); });
     return { id: job.id, status: job.status, duplicate, labelCount: saved.data.labelCount };
   }
   const existing = await findExisting();
   if (existing) return report(existing, true);
-  const preview = await previewProductionLabels(organizationId, orderId, request.options, { type: "printer", id: request.destinationId });
+  const preview = await previewProductionLabels(organizationId, orderId, request.options, { type: "printer", id: request.destinationId }, tx);
   if (preview.previewFingerprint !== request.previewFingerprint)
     throw new ProductionLabelError(409, "The saved Order or printer changed. Preview the labels again.");
   if (preview.summary.labelCount > productionLabelConfirmationThreshold && !request.confirmedLargeJob)
     throw new ProductionLabelError(400, "Confirm the number of labels before sending this large print job.");
   const printer = preview.printer!;
-  const [created] = await db.insert(directPrintJobs).values({
+  const [created] = await tx.insert(directPrintJobs).values({
     organizationId, orderId, destinationId: printer.destination.id, agentId: printer.agent.id,
     documentType, copies: 1, requestKey: request.requestKey, createdByUserId: userId,
     printContext: { ...preview.summary, document: preview.document, queueName: printer.queueName, destinationName: printer.destination.name,
@@ -126,7 +133,7 @@ export async function queueProductionLabels(organizationId: string, orderId: str
 
 export async function validateClaimedProductionLabelDestination(job: typeof directPrintJobs.$inferSelect) {
   const saved = productionLabelPrintContextSchema.safeParse(job.printContext);
-  if (!saved.success) return false;
+  if (!saved.success || job.documentType !== documentType || job.copies !== 1 || saved.data.labelCount !== saved.data.document.labels.length) return false;
   try {
     const { agent, queueName, media } = await resolveProductionLabelDestination(job.organizationId, job.destinationId);
     return job.agentId === agent.id && saved.data.queueName === queueName
