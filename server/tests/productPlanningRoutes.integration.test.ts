@@ -20,6 +20,7 @@ import {
   productPlanningReleases,
   productPlanningWorkItems,
   users,
+  userOrganizations,
 } from "../../shared/schema";
 
 type AppOptions = {
@@ -97,6 +98,7 @@ async function createFixture() {
     role: "admin",
   }).returning();
   cleanupUserIds.push(user.id);
+  await db.insert(userOrganizations).values({userId:user.id,organizationId:org.id,role:'admin'});
 
   return { org, user, app: buildApp({ orgId: org.id, userId: user.id }) };
 }

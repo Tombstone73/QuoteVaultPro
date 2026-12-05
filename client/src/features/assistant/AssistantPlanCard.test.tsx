@@ -180,6 +180,18 @@ describe("AssistantPlanCard", () => {
     expect(Array.from(container.querySelectorAll("button")).some(b=>b.textContent?.includes("GO"))).toBe(false);
   });
 
+  it.each([['productPlanning.reset','RESET PRODUCT PLANNING'],['fixture.close','CLOSE FIXTURE']])('requests fresh human input at GO for %s', (operation,phrase) => {
+    const context=buildSafeAssistantContext('/assistant','Assistant'),onConfirm=jest.fn();
+    const card={kind:'action_plan',plan:{id:'reset',action:'native.reviewed_operation',status:'awaiting_confirmation',planVersion:1,confirmationAvailable:true,confirmationToken:'saved-token',preview:{summary:'Confirm',sideEffects:[{description:'Reviewed change'}],nativeReview:{operation,input:{},details:{humanChallenge:phrase},humanChallenge:{kind:'type_phrase',phrase},revision:'one'}}}};
+    const prompt=jest.spyOn(window,'prompt').mockReturnValueOnce(null).mockReturnValueOnce('wrong').mockReturnValueOnce(phrase);
+    try {
+      act(()=>root.render(<AssistantPlanCard card={card} context={context} allowGenericConfirmation onConfirm={onConfirm}/>));
+      const go=Array.from(container.querySelectorAll('button')).find(b=>b.textContent?.includes('GO'))!;
+      act(()=>go.click());act(()=>go.click());expect(onConfirm).not.toHaveBeenCalled();
+      act(()=>go.click());expect(onConfirm).toHaveBeenCalledWith({planId:'reset',expectedPlanVersion:1,confirmationToken:'saved-token',context,humanChallenge:phrase});
+    } finally {prompt.mockRestore();}
+  });
+
   it('shows native input, details and effects before sending only the saved confirmation', () => {
     const context = buildSafeAssistantContext('/assistant', 'Assistant'), onConfirm = jest.fn(() => undefined);
     const card = {kind: 'action_plan', plan: {id: 'saved', action: 'native.reviewed_operation', status: 'awaiting_confirmation', planVersion: 2,

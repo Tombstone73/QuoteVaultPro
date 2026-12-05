@@ -13,7 +13,7 @@ import { ExecutionPlanError, type ExecutionCommandDefinition } from './types';
 import { withOperationalEventScope } from '../../operationalDependencyEvents';
 
 export async function runNativeReview(registry: StaffOperationRegistry, actor: StaffOperationActor, conversationId: string, turnId: string,
-  review: NativeReview, context: AssistantContextEnvelope, confirmation?: {planId: string; token: string; expectedVersion: number}) {
+  review: NativeReview, context: AssistantContextEnvelope, confirmation?: {planId: string; token: string; expectedVersion: number; humanChallenge?: string}) {
   const stale = () => new ExecutionPlanError('PLAN_STALE', 'The operation or its reviewed state changed. Request a fresh proposal.');
   const transaction = () => db.transaction(async tx => {
     const owner = {...actor, conversationId, turnId};
@@ -42,7 +42,7 @@ export async function runNativeReview(registry: StaffOperationRegistry, actor: S
       if (!isDeepStrictEqual(normalizeNativeSnapshot(actual), review.snapshot)) throw stale();
     };
     const presentation = {title: review.operation, summary: review.snapshot.preview.summary,
-      nativeReview: {operation: review.operation, input: review.snapshot.input, details: review.snapshot.preview.details, revision: review.snapshot.revision}, sideEffects: review.snapshot.effects, affectedRecords: []};
+      nativeReview: {operation: review.operation, input: review.snapshot.input, details: review.snapshot.preview.details, revision: review.snapshot.revision, ...(review.snapshot.humanChallenge && {humanChallenge:review.snapshot.humanChallenge})}, sideEffects: review.snapshot.effects, affectedRecords: []};
     // Never include a writer response in a plan, execution result, or audit.
     // Only the fresh invocation can hand a private delivery handle to HTTP.
     let deliveryHandle: unknown;
@@ -52,7 +52,7 @@ export async function runNativeReview(registry: StaffOperationRegistry, actor: S
       buildPreview: async () => ({arguments: review, preview: presentation}),
       revalidate: async () => { await current(); return {valid: true}; },
       execute: async () => {
-        const writerResult = await registry.execute(review.operation, sourceActor, review.snapshot.input, tx);
+        const writerResult = await registry.execute(review.operation, sourceActor, review.snapshot.input, tx, {humanChallenge:confirmation?.humanChallenge});
         if (isStaffLinkDelivery(writerResult)) deliveryHandle = writerResult;
         const summary = `Completed ${review.operation}.`;
         return {status: 'succeeded', summary, steps: [{commandName: review.operation, commandVersion: review.snapshot.version, status: 'succeeded', summary}]};
@@ -75,7 +75,7 @@ export async function runNativeReview(registry: StaffOperationRegistry, actor: S
           eq(aiConfirmations.tokenHash, createHash('sha256').update(confirmation.token).digest('hex'))));
         if (!used || plan.contextHash !== createHash('sha256').update(JSON.stringify(context)).digest('hex')) throw stale();
       }
-      const executed = await service.confirmAndExecute(scope, {...confirmation, context});
+      const executed = await service.confirmAndExecute(scope, {planId:confirmation.planId, expectedVersion:confirmation.expectedVersion,token:confirmation.token,context});
       return {kind: 'executed' as const, ...executed, deliveryHandle: executed.plan.status === 'succeeded' ? deliveryHandle : undefined};
     }
     await current();

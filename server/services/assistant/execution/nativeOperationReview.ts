@@ -1,10 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
+import { nativeHumanChallengeSchema } from '@shared/nativeHumanChallenge';
 import type { AssistantStructuredCard } from '@shared/assistantContracts';
 import { ExecutionPlanError } from './types';
 
 export const nativeReviewAction = 'native.reviewed_operation';
 const snapshot = z.object({
+  humanChallenge: nativeHumanChallengeSchema.optional(),
   version: z.string().min(1).max(64), revision: z.string().min(1).max(2048), input: z.record(z.unknown()),
   effects: z.array(z.string().min(1).max(1000)).min(1).max(25), preview: z.object({summary: z.string().min(1).max(2000), details: z.record(z.unknown())}).strict(),
 }).strict();

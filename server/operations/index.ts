@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { zodToJsonSchema } from 'zod-to-json-schema';
 import { normalizeOrganizationRole, resolveOrganizationRoleAuthority } from '@shared/organizationRoleAuthority';
 import type { db } from '../db';
+import { nativeHumanChallengeSchema, type NativeHumanChallenge } from '@shared/nativeHumanChallenge';
 import { isBoundedStaffDocument } from './boundedStaffDocument';
 import {fingerprint,readReceiptSchema,readProjectionSchema,type ReadEvidencePolicy,type ReadReceipt} from './readEvidence';
 
@@ -62,6 +63,7 @@ type Read<S extends Schema> = Policy<S> & {
 };
 type Preview = { summary: string; details: Record<string, unknown> };
 type Protected<S extends Schema> = Policy<S> & {
+  humanChallenge?: Readonly<NativeHumanChallenge>;
   /** Read access to the actor's receipt, NOT permission to repeat the write. Prefer current row ownership;
    * if the write deleted the row, use only server-reviewed ownership evidence and current grants. */
   authorizeReceipt?(actor: StaffOperationActor, input: z.output<S>, tx: StaffOperationTransaction | undefined, reviewedDetails: Readonly<Record<string, unknown>>): Result<void>;
@@ -73,7 +75,13 @@ type Protected<S extends Schema> = Policy<S> & {
 export function defineStaffRead<S extends Schema>(definition: Read<S>) { return { ...definition, kind: 'read' as const }; }
 export function defineStaffProtected<S extends Schema>(definition: Protected<S>) { return { ...definition, kind: 'protected' as const }; }
 type Operation = ReturnType<typeof defineStaffRead> | ReturnType<typeof defineStaffProtected>;
-export type StaffOperationPreview = { version: string; revision: string; effects: string[]; input: Record<string, unknown>; preview: Preview };
+export type StaffOperationPreview = { version: string; revision: string; effects: string[]; input: Record<string, unknown>; preview: Preview; humanChallenge?: NativeHumanChallenge };
+
+function verifyHumanChallenge(required: NativeHumanChallenge | undefined, go?: {humanChallenge?: unknown}) {
+  if (!required) return;
+  if (!go) throw new StaffOperationError(403,'Human confirmation required.');
+  if (go.humanChallenge !== required.phrase) throw new StaffOperationError(400,`Confirmation must exactly match "${required.phrase}".`);
+}
 
 // Reject stripping/passthrough objects, arbitrary records and opaque input nodes even inside arrays or unions.
 function checkSchema(schema: z.ZodTypeAny, root = false): void {
@@ -134,7 +142,7 @@ export class StaffOperationRegistry {
     if (op.kind === 'protected' && (!op.version.trim() || !op.effects.length || op.effects.some(e => !e.trim()))) {
       throw new Error(`Protected operation ${op.id} must declare a version and effects`);
     }
-    this.operations.set(op.id, Object.freeze(op.kind === 'protected' ? { ...op, effects: Object.freeze([...op.effects]) } : { ...op }));
+    this.operations.set(op.id, Object.freeze(op.kind === 'protected' ? { ...op, effects: Object.freeze([...op.effects]), ...(op.humanChallenge && {humanChallenge:Object.freeze(nativeHumanChallengeSchema.parse(op.humanChallenge))}) } : { ...op }));
   }
 
   /** Composition diagnostics only; not a caller-facing discovery surface. */
@@ -213,15 +221,17 @@ export class StaffOperationRegistry {
     const input = await this.authorizedInput(op, actor, raw, tx);
     const { revision, summary, details } = await op.preview(actor, input, tx);
     if (!revision?.trim() || !summary?.trim() || !details || Array.isArray(details) || typeof details !== 'object') throw new Error('Invalid protected operation preview');
-    return { version: op.version, revision, input: reviewRecord(input), preview: { summary, details: reviewRecord(details) }, effects: [...op.effects] };
+    return { version: op.version, revision, input: reviewRecord(input), preview: { summary, details: reviewRecord(details) }, effects: [...op.effects], ...(op.humanChallenge && {humanChallenge:op.humanChallenge}) };
   }
 
   /** For authenticated native routes and the confirmed review transaction only. */
-  async execute(id: string, actor: StaffOperationActor, raw: unknown, tx: StaffOperationTransaction) {
+  async execute(id: string, actor: StaffOperationActor, raw: unknown, tx: StaffOperationTransaction, go?: {humanChallenge?: unknown}) {
     if (!tx) throw new Error('Protected execution requires a transaction');
     const op = await this.lookup(id, actor, tx);
     if (op.kind !== 'protected') throw new StaffOperationError(400, 'Operation is not protected');
-    return op.execute(actor, await this.authorizedInput(op, actor, raw, tx), tx);
+    const input = await this.authorizedInput(op, actor, raw, tx);
+    verifyHumanChallenge(op.humanChallenge,go);
+    return op.execute(actor,input,tx);
   }
 }
 

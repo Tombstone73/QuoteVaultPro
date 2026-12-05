@@ -594,6 +594,11 @@ export async function persistAiSuggestions(
   tx?: StaffOperationTransaction,
 ): Promise<Array<typeof productPlanningAiSuggestions.$inferSelect>> {
   if (suggestions.length === 0) return [];
+  const targetIds = Array.from(new Set(suggestions.flatMap(s => s.workItemId ? [s.workItemId] : [])));
+  if (targetIds.length) {
+    const q = (tx ?? db).select({id:productPlanningWorkItems.id}).from(productPlanningWorkItems).where(and(eq(productPlanningWorkItems.organizationId,organizationId),inArray(productPlanningWorkItems.id,targetIds)));
+    if ((await (tx ? q.for('share') : q)).length !== targetIds.length) throw new StaffOperationError(404,'Planning suggestion target unavailable.');
+  }
   const textValue = (value: unknown): string | null => {
     if (value == null) return null;
     if (typeof value === "string") return value;
@@ -699,13 +704,13 @@ const planningListSchema = listQuerySchema.extend({
   includeArchived: z.boolean().optional(),
 }).strict();
 
-async function planningAvailable(actor: StaffOperationActor, tx?: StaffOperationTransaction) {
+export async function planningAvailable(actor: StaffOperationActor, tx?: StaffOperationTransaction) {
   if (actor.organizationRole === "owner" || actor.organizationRole === "admin") return true;
   const [row] = await (tx ?? db).select({ admin: users.isPlatformAdmin, developer: users.isPlatformDeveloper }).from(users).where(eq(users.id, actor.userId));
   return Boolean(row?.admin || row?.developer);
 }
 
-async function itemChoices(actor: StaffOperationActor) {
+export async function itemChoices(actor: StaffOperationActor) {
   const items = await db.select({id: productPlanningWorkItems.id, reference: productPlanningWorkItems.reference, title: productPlanningWorkItems.title}).from(productPlanningWorkItems).where(eq(productPlanningWorkItems.organizationId, actor.organizationId)).orderBy(desc(productPlanningWorkItems.updatedAt), asc(productPlanningWorkItems.id)).limit(100);
   return { items, statuses: productPlanningStatusValues, phases: productPlanningPhaseValues };
 }
@@ -824,7 +829,7 @@ async function reviewBug(organizationId: string, id: string, tx?: StaffOperation
   return bug;
 }
 
-async function bugChoices(actor: StaffOperationActor) {
+export async function bugChoices(actor: StaffOperationActor) {
   return {bugs: await db.select({id: bugReports.id, reference: bugReports.referenceNumber, title: bugReports.title}).from(bugReports).where(eq(bugReports.orgId, actor.organizationId)).orderBy(desc(bugReports.createdAt), asc(bugReports.id)).limit(100)};
 }
 

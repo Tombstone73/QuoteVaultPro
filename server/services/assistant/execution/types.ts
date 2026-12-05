@@ -40,7 +40,7 @@ export interface ExecutionAffectedRecord {
 }
 
 export interface ExecutionPlanPreview {
-  nativeReview?: {operation: string; input: Record<string, unknown>; details: Record<string, unknown>; revision?: string};
+  nativeReview?: {operation: string; input: Record<string, unknown>; details: Record<string, unknown>; revision?: string; humanChallenge?: import('@shared/nativeHumanChallenge').NativeHumanChallenge};
   purchasingReview?: {label:string; value:string}[];
   title: string;
   summary: string;

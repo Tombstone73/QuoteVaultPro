@@ -482,7 +482,7 @@ export function registerAssistantExecutionRoutes(app: Express, middleware: { isA
        verifyPlan(plan, proposal, plan.conversationId, plan.turnId);
        if (proposal.native) {
          const result = await runNativeReview(native, staffActorFromRequest(req), plan.conversationId, plan.turnId, proposal.native, input.context,
-           {planId: plan.id, expectedVersion: input.expectedPlanVersion, token: input.confirmationToken});
+            {planId: plan.id, expectedVersion: input.expectedPlanVersion, token: input.confirmationToken, humanChallenge:input.humanChallenge});
          if (result.kind !== 'executed') throw freshProposal();
           const staffDelivery = takeStaffLinkDelivery(result.deliveryHandle);
           return res.set('Cache-Control', 'private, no-store').json({success: true, data: {plan: planDto(result.plan), result: result.result, accepted: true, executionStarted: Boolean(result.result), ...(staffDelivery && { staffDelivery })}});

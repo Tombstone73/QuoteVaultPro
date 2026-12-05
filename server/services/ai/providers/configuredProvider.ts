@@ -70,6 +70,20 @@ function trimTrailingSlashes(value: string): string {
   return value.replace(/\/+$/, "");
 }
 
+/** Native wire description shared by durable request review and delivery. No credentials. */
+export function describeConfiguredJsonRequest(request: AiProviderRequest, config: NonNullable<AiProviderRequest['providerConfig']>) {
+  const endpoint = composeOpenAiChatCompletionsEndpoint(config.endpoint ?? '',config.provider);
+  const requestPolicy = resolveOpenAiCompatibleRequestPolicy(endpoint);
+  const maxTokens = resolveAiJsonMaxTokens(request.maxTokens,process.env,request.feature);
+  const body: Record<string,unknown> = {model:config.model,temperature:0.1,messages:[{role:'system',content:request.system},...buildAssistantVisionMessages({surface:'chat',history:request.conversationMessages,currentText:request.user,currentImages:request.currentImages})],response_format:{type:'json_object'},max_tokens:maxTokens};
+  if (requestPolicy.disableThinking) {
+    const effort=resolveAiProviderCapabilities(config).reasoning==='deepseek_toggle' ? request.reasoning ?? 'none' : 'none';
+    body.thinking={type:effort==='none'?'disabled':'enabled'};
+    if (effort!=='none') body.reasoning_effort=effort;
+  }
+  return {endpoint,body,maxTokens,requestPolicy,timeoutMs:resolveAiProviderTimeoutMs(request.timeoutMs)};
+}
+
 export function composeOpenAiChatCompletionsEndpoint(endpoint: string, provider: string | null): string {
   const trimmed = endpoint.trim();
   if (!trimmed) return trimmed;
@@ -253,36 +267,18 @@ export class OpenAiCompatibleBugReviewProvider implements AiProviderAdapter {
     if ((request.currentImages?.length || request.conversationMessages?.some(message => message.images?.length)) && !capabilities.vision) {
       throw new AiProviderUnavailableError("The configured provider/model has no validated image-reading capability. Select a validated vision model or review the original document manually; no visual contents were inferred.");
     }
-    const endpoint = composeOpenAiChatCompletionsEndpoint(config.endpoint, config.provider);
-    const requestPolicy = resolveOpenAiCompatibleRequestPolicy(endpoint);
+    const {endpoint, body: requestBody, timeoutMs,maxTokens,requestPolicy} = describeConfiguredJsonRequest(request, config);
     const controller = new AbortController();
     const onExternalAbort = () => controller.abort();
     request.signal?.addEventListener("abort", onExternalAbort, { once: true });
     if (request.signal?.aborted) controller.abort();
-    const timeoutMs = resolveAiProviderTimeoutMs(request.timeoutMs);
-    const maxTokens = resolveAiJsonMaxTokens(request.maxTokens, process.env, request.feature);
     const timeout = setTimeout(() => controller.abort(), timeoutMs);
     const started = Date.now();
 
     try {
-      const requestBody: Record<string, unknown> = {
-        model: config.model,
-        temperature: 0.1,
-        messages: [
-          { role: "system", content: request.system },
-          ...buildAssistantVisionMessages({ surface: "chat", history: request.conversationMessages, currentText: request.user, currentImages: request.currentImages }),
-        ],
-        response_format: { type: "json_object" },
-        max_tokens: maxTokens,
-      };
-      if (requestPolicy.disableThinking) {
-        const effort = capabilities.reasoning === "deepseek_toggle" ? request.reasoning ?? "none" : "none";
-        requestBody.thinking = { type: effort === "none" ? "disabled" : "enabled" };
-        if (effort !== "none") requestBody.reasoning_effort = effort;
-      }
-
       const response = await fetch(endpoint, {
         method: "POST",
+        ...(request.feature === 'feature_review' && {redirect:'error' as const}),
         headers: {
           "Content-Type": "application/json",
           Authorization: `Bearer ${config.apiKey}`,

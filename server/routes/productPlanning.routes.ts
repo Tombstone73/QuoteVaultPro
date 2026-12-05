@@ -1,36 +1,22 @@
 import type { Express, Request, RequestHandler, Response } from "express";
 import { z } from "zod";
 import { fromZodError } from "zod-validation-error";
-import { and, eq, isNull, or } from "drizzle-orm";
 import { staffActorFromRequest, staffOperationsFor, StaffOperationError } from "../operations";
 import { db } from "../db";
-import { getRequestOrganizationId } from "../tenantContext";
-import { bugReports, globalVariables, productPlanningAiAnalyses, productPlanningAiAnalysisTypeValues, productPlanningAiSuggestions, productPlanningDependencies, productPlanningEvents, productPlanningImportBatches, productPlanningReleases, productPlanningWorkItems } from "@shared/schema";
-import { parseProductPlanningCsv } from "../services/productPlanningCsv";
-import { findSimilarProductPlanningItems, ProductPlanningAiAssistant } from "../services/productPlanningAi";
 import { registerProductPlanningOperations,
   AlreadyPushedError,
-  DbExecutor,
   createEpicDraftSchema,
   createFromBugSummarySchema,
   createReleaseSchema,
   createWorkItemSchema,
   csvPreviewSchema,
-  findDuplicateByTitleModule,
-  getWorkItemForOrg,
-  listAiCandidateWorkItems,
   listQuerySchema,
-  nullableString,
-  persistAiSuggestions,
-  recordPlanningEvent,
-  recordProductPlanningAudit,
-  scoreMetricSchema,
-  tagsSchema
 } from "../services/productPlanningOperations";
 
-const productPlanningAiAssistant = new ProductPlanningAiAssistant();
+import {registerPlanningAnalysisOperations} from "../services/productPlanningAnalysisOperations";
+import {type PlanningProviderDependencies, planningSubmissionResult, registerPlanningSubmissionStatus} from "../services/productPlanningProviderSubmissions";
+import {withOperationalEventScope} from "../services/operationalDependencyEvents";
 
-const PRODUCT_PLANNING_RESET_CONFIRMATION = "RESET PRODUCT PLANNING";
 
 const updateWorkItemSchema = createWorkItemSchema.partial();
 
@@ -39,15 +25,8 @@ const csvCommitSchema = csvPreviewSchema.extend({
   rows: z.array(z.unknown()).optional(),
 });
 
-const productPlanningResetSchema = z.object({
-  confirmation: z.literal(PRODUCT_PLANNING_RESET_CONFIRMATION),
-});
 
 const updateReleaseSchema = createReleaseSchema.partial();
-
-function getUserId(user: any): string | undefined {
-  return user?.claims?.sub ?? user?.id;
-}
 
 function canAccessProductPlanning(req: Request): boolean {
   const user = req.user as any;
@@ -67,51 +46,10 @@ function requireProductPlanningAccess(req: Request, res: Response): boolean {
   return true;
 }
 
-async function persistProductPlanningAnalysis(params: {
-  organizationId: string;
-  analysisType: typeof productPlanningAiAnalysisTypeValues[number];
-  source: "live_ai" | "rule_based_fallback";
-  fallbackReason?: string | null;
-  results: Record<string, unknown>;
-  actorUserId?: string | null;
-}) {
-  const [analysis] = await db
-    .insert(productPlanningAiAnalyses)
-    .values({
-      organizationId: params.organizationId,
-      analysisType: params.analysisType,
-      source: params.source,
-      fallbackReason: params.fallbackReason ?? null,
-      results: params.results,
-      generatedByUserId: params.actorUserId ?? null,
-    })
-    .returning();
-  return analysis;
-}
-
-async function getWorkItemAiContext(organizationId: string, id: string) {
-  const item = await getWorkItemForOrg(organizationId, id);
-  if (!item) return null;
-  const [dependsOn, blockedBy] = await Promise.all([
-    db
-      .select({ id: productPlanningDependencies.id })
-      .from(productPlanningDependencies)
-      .where(and(eq(productPlanningDependencies.organizationId, organizationId), eq(productPlanningDependencies.workItemId, id))),
-    db
-      .select({ id: productPlanningDependencies.id })
-      .from(productPlanningDependencies)
-      .where(and(eq(productPlanningDependencies.organizationId, organizationId), eq(productPlanningDependencies.dependsOnWorkItemId, id))),
-  ]);
-  return {
-    ...item,
-    dependencyCount: dependsOn.length,
-    blockedByCount: blockedBy.length,
-  };
-}
-
 export function registerProductPlanningRoutes(
   app: Express,
   middleware: {
+    planningProvider?: PlanningProviderDependencies;
     isAuthenticated: RequestHandler;
     tenantContext: RequestHandler;
     assertInternalUser: (req: any, res: any) => boolean;
@@ -120,6 +58,15 @@ export function registerProductPlanningRoutes(
   const { isAuthenticated, tenantContext, assertInternalUser } = middleware;
   const operations = staffOperationsFor(app);
   registerProductPlanningOperations(operations);
+  registerPlanningAnalysisOperations(operations,middleware.planningProvider);
+  registerPlanningSubmissionStatus(operations);
+  app.get('/api/product-planning/provider-submissions',isAuthenticated,tenantContext,async(req,res)=>{
+    if (!assertInternalUser(req,res) || !requireProductPlanningAccess(req,res)) return;
+    try {
+      const data = await operations.read('productPlanning.submissionStatus',staffActorFromRequest(req),req.query);
+      res.json({success:true,data});
+    } catch (error) {res.status(error instanceof StaffOperationError ? error.status : 500).json({success:false,message:'Could not inspect planning submissions.'});}
+  });
 
   app.get("/api/product-planning/ai/readiness", isAuthenticated, tenantContext, async (req: Request, res: Response) => {
     try {
@@ -265,25 +212,12 @@ export function registerProductPlanningRoutes(
   app.post(["/api/product-planning/work-items/:id/ai/analyze", "/api/product-planning/work-items/:id/ai-review"], isAuthenticated, tenantContext, async (req: Request, res: Response) => {
     try {
       if (!assertInternalUser(req, res) || !requireProductPlanningAccess(req, res)) return;
-      const organizationId = getRequestOrganizationId(req);
-      const id = String(req.params.id);
-      const item = await getWorkItemAiContext(organizationId, id);
-      if (!item) return res.status(404).json({ success: false, message: "Product Planning work item not found." });
-      const candidates = await listAiCandidateWorkItems(organizationId);
-      const analysis = await productPlanningAiAssistant.analyzeWorkItem(organizationId, item, candidates);
-      const suggestions = await persistAiSuggestions(organizationId, analysis.data.suggestions);
-      for (const suggestion of suggestions) {
-        await recordPlanningEvent({
-          organizationId,
-          workItemId: id,
-          eventType: "ai_suggestion_created",
-          message: `AI suggested ${suggestion.suggestionType.replace(/_/g, " ")} for ${item.reference}`,
-          metadata: { suggestionId: suggestion.id, confidence: suggestion.confidence, source: analysis.source, fallbackReason: analysis.fallbackReason },
-          actorUserId: getUserId(req.user) ?? null,
-        });
-      }
-      res.status(201).json({ success: true, data: { ...analysis.data, suggestions, source: analysis.source, fallbackReason: analysis.fallbackReason }, message: "AI review suggestions generated." });
+      const actor = staffActorFromRequest(req);
+      const ticket = await withOperationalEventScope(() => db.transaction(tx => operations.execute('productPlanning.analyzeWorkItem', actor, {id: req.params.id}, tx))) as {submissionId: string};
+      const data = await planningSubmissionResult(actor,ticket.submissionId);
+      res.status(201).json({success:true, data, message: "AI review suggestions generated."});
     } catch (error) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({success:false,message:error.message});
       console.error("[ProductPlanning] AI review failed:", error);
       res.status(500).json({ success: false, message: "Failed to generate Product Planning AI review." });
     }
@@ -305,22 +239,12 @@ export function registerProductPlanningRoutes(
   app.post("/api/product-planning/work-items/:id/generate-implementation-notes", isAuthenticated, tenantContext, async (req: Request, res: Response) => {
     try {
       if (!assertInternalUser(req, res) || !requireProductPlanningAccess(req, res)) return;
-      const organizationId = getRequestOrganizationId(req);
-      const id = String(req.params.id);
-      const item = await getWorkItemForOrg(organizationId, id);
-      if (!item) return res.status(404).json({ success: false, message: "Product Planning work item not found." });
-      const analysis = await productPlanningAiAssistant.generateImplementationNotes(organizationId, item);
-      const [suggestion] = await persistAiSuggestions(organizationId, [analysis.data]);
-      await recordPlanningEvent({
-        organizationId,
-        workItemId: id,
-        eventType: "ai_implementation_notes_generated",
-        message: `AI generated implementation notes for ${item.reference}`,
-        metadata: { suggestionId: suggestion.id, source: analysis.source, fallbackReason: analysis.fallbackReason },
-        actorUserId: getUserId(req.user) ?? null,
-      });
-      res.status(201).json({ success: true, data: { ...suggestion, source: analysis.source, fallbackReason: analysis.fallbackReason }, message: "Implementation notes suggestion generated." });
+      const actor = staffActorFromRequest(req);
+      const ticket = await withOperationalEventScope(() => db.transaction(tx => operations.execute('productPlanning.generateImplementationNotes', actor, {id: req.params.id}, tx))) as {submissionId: string};
+      const data = await planningSubmissionResult(actor,ticket.submissionId);
+      res.status(201).json({success:true, data, message: "Implementation notes suggestion generated."});
     } catch (error) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({success:false,message:error.message});
       console.error("[ProductPlanning] Implementation notes generation failed:", error);
       res.status(500).json({ success: false, message: "Failed to generate implementation notes." });
     }
@@ -329,28 +253,12 @@ export function registerProductPlanningRoutes(
   app.post("/api/product-planning/work-items/:id/suggest-epic", isAuthenticated, tenantContext, async (req: Request, res: Response) => {
     try {
       if (!assertInternalUser(req, res) || !requireProductPlanningAccess(req, res)) return;
-      const organizationId = getRequestOrganizationId(req);
-      const id = String(req.params.id);
-      const actorUserId = getUserId(req.user) ?? null;
-      const item = await getWorkItemForOrg(organizationId, id);
-      if (!item) return res.status(404).json({ success: false, message: "Product Planning work item not found." });
-      const candidates = await listAiCandidateWorkItems(organizationId);
-      const analysis = await productPlanningAiAssistant.suggestEpics(organizationId, candidates);
-      const drafts = analysis.data.suggestions.map((suggestion) => ({
-        ...suggestion,
-        workItemId: suggestion.workItemId ?? id,
-      })).slice(0, 5);
-      const suggestions = await persistAiSuggestions(organizationId, drafts);
-      await recordPlanningEvent({
-        organizationId,
-        workItemId: id,
-        eventType: "ai_suggestion_created",
-        message: `AI suggested epic placement for ${item.reference}`,
-        metadata: { suggestionIds: suggestions.map((suggestion) => suggestion.id), source: analysis.source, fallbackReason: analysis.fallbackReason },
-        actorUserId,
-      });
-      res.status(201).json({ success: true, data: { ...analysis.data, suggestions, source: analysis.source, fallbackReason: analysis.fallbackReason }, message: "Epic suggestion generated." });
+      const actor = staffActorFromRequest(req);
+      const ticket = await withOperationalEventScope(() => db.transaction(tx => operations.execute('productPlanning.suggestWorkItemEpic', actor, {id: req.params.id}, tx))) as {submissionId: string};
+      const data = await planningSubmissionResult(actor,ticket.submissionId);
+      res.status(201).json({success:true, data, message: "Epic suggestion generated."});
     } catch (error) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({success:false,message:error.message});
       console.error("[ProductPlanning] Epic suggestion failed:", error);
       res.status(500).json({ success: false, message: "Failed to generate epic suggestion." });
     }
@@ -553,41 +461,12 @@ export function registerProductPlanningRoutes(
   app.post("/api/product-planning/ai/analyze-backlog", isAuthenticated, tenantContext, async (req: Request, res: Response) => {
     try {
       if (!assertInternalUser(req, res) || !requireProductPlanningAccess(req, res)) return;
-      const organizationId = getRequestOrganizationId(req);
-      const actorUserId = getUserId(req.user) ?? null;
-      const items = await listAiCandidateWorkItems(organizationId);
-      const analysis = await productPlanningAiAssistant.analyzeBacklog(organizationId, items);
-      const suggestions = await persistAiSuggestions(organizationId, analysis.data.suggestions);
-      const data = { ...analysis.data, suggestions, source: analysis.source, fallbackReason: analysis.fallbackReason };
-      const storedAnalysis = await persistProductPlanningAnalysis({
-        organizationId,
-        analysisType: "backlog_analysis",
-        source: analysis.source,
-        fallbackReason: analysis.fallbackReason,
-        results: data as Record<string, unknown>,
-        actorUserId,
-      });
-      await recordProductPlanningAudit({
-        organizationId,
-        actorUserId,
-        actionType: "ai_backlog_analysis_generated",
-        entityType: "product_planning_backlog",
-        description: "AI backlog analysis generated for Product Planning.",
-        newValues: {
-          counts: analysis.data.counts,
-          healthScore: analysis.data.healthScore,
-          suggestionCount: suggestions.length,
-          nextActions: analysis.data.nextActions,
-          source: analysis.source,
-          fallbackReason: analysis.fallbackReason,
-        },
-      });
-      res.status(201).json({
-        success: true,
-        data: { ...data, analysisId: storedAnalysis.id, generatedAt: storedAnalysis.generatedAt, generatedByUserId: storedAnalysis.generatedByUserId },
-        message: "Backlog analysis generated.",
-      });
+      const actor = staffActorFromRequest(req);
+      const ticket = await withOperationalEventScope(() => db.transaction(tx => operations.execute('productPlanning.analyzeBacklog', actor, {}, tx))) as {submissionId: string};
+      const data = await planningSubmissionResult(actor,ticket.submissionId);
+      res.status(201).json({success:true, data, message: "Backlog analysis generated."});
     } catch (error) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({success:false,message:error.message});
       console.error("[ProductPlanning] Backlog AI analysis failed:", error);
       res.status(500).json({ success: false, message: "Failed to generate backlog analysis." });
     }
@@ -596,30 +475,12 @@ export function registerProductPlanningRoutes(
   app.post("/api/product-planning/ai/suggest-epics", isAuthenticated, tenantContext, async (req: Request, res: Response) => {
     try {
       if (!assertInternalUser(req, res) || !requireProductPlanningAccess(req, res)) return;
-      const organizationId = getRequestOrganizationId(req);
-      const actorUserId = getUserId(req.user) ?? null;
-      const items = await listAiCandidateWorkItems(organizationId);
-      const analysis = await productPlanningAiAssistant.suggestEpics(organizationId, items);
-      const suggestions = await persistAiSuggestions(organizationId, analysis.data.suggestions);
-      const data = { ...analysis.data, suggestions, source: analysis.source, fallbackReason: analysis.fallbackReason };
-      const storedAnalysis = await persistProductPlanningAnalysis({
-        organizationId,
-        analysisType: "epic_suggestions",
-        source: analysis.source,
-        fallbackReason: analysis.fallbackReason,
-        results: data as Record<string, unknown>,
-        actorUserId,
-      });
-      await recordProductPlanningAudit({
-        organizationId,
-        actorUserId,
-        actionType: "ai_epic_suggestions_generated",
-        entityType: "product_planning_backlog",
-        description: "AI epic discovery suggestions generated for Product Planning.",
-        newValues: { suggestionCount: suggestions.length, source: analysis.source, fallbackReason: analysis.fallbackReason },
-      });
-      res.status(201).json({ success: true, data: { ...data, analysisId: storedAnalysis.id, generatedAt: storedAnalysis.generatedAt, generatedByUserId: storedAnalysis.generatedByUserId }, message: "Epic suggestions generated." });
+      const actor = staffActorFromRequest(req);
+      const ticket = await withOperationalEventScope(() => db.transaction(tx => operations.execute('productPlanning.suggestEpics', actor, {}, tx))) as {submissionId: string};
+      const data = await planningSubmissionResult(actor,ticket.submissionId);
+      res.status(201).json({success:true, data, message: "Epic suggestions generated."});
     } catch (error) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({success:false,message:error.message});
       console.error("[ProductPlanning] Epic discovery failed:", error);
       res.status(500).json({ success: false, message: "Failed to generate epic suggestions." });
     }
@@ -643,28 +504,12 @@ export function registerProductPlanningRoutes(
   app.post("/api/product-planning/ai/go-live-readiness", isAuthenticated, tenantContext, async (req: Request, res: Response) => {
     try {
       if (!assertInternalUser(req, res) || !requireProductPlanningAccess(req, res)) return;
-      const organizationId = getRequestOrganizationId(req);
-      const actorUserId = getUserId(req.user) ?? null;
-      const analysis = await productPlanningAiAssistant.analyzeBacklog(organizationId, await listAiCandidateWorkItems(organizationId));
-      const data = { ...analysis.data.goLiveReadiness, liveAi: analysis.data.liveAi, source: analysis.source, fallbackReason: analysis.fallbackReason };
-      const storedAnalysis = await persistProductPlanningAnalysis({
-        organizationId,
-        analysisType: "go_live_readiness",
-        source: analysis.source,
-        fallbackReason: analysis.fallbackReason,
-        results: data as Record<string, unknown>,
-        actorUserId,
-      });
-      await recordProductPlanningAudit({
-        organizationId,
-        actorUserId,
-        actionType: "ai_go_live_readiness_generated",
-        entityType: "product_planning_backlog",
-        description: "AI go-live readiness analysis generated for Product Planning.",
-        newValues: data,
-      });
-      res.status(201).json({ success: true, data: { ...data, analysisId: storedAnalysis.id, generatedAt: storedAnalysis.generatedAt, generatedByUserId: storedAnalysis.generatedByUserId }, message: "Go-live readiness generated." });
+      const actor = staffActorFromRequest(req);
+      const ticket = await withOperationalEventScope(() => db.transaction(tx => operations.execute('productPlanning.goLiveReadiness', actor, {}, tx))) as {submissionId: string};
+      const data = await planningSubmissionResult(actor,ticket.submissionId);
+      res.status(201).json({success:true, data, message: "Go-live readiness generated."});
     } catch (error) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({success:false,message:error.message});
       console.error("[ProductPlanning] Go-live readiness failed:", error);
       res.status(500).json({ success: false, message: "Failed to generate go-live readiness." });
     }
@@ -673,20 +518,12 @@ export function registerProductPlanningRoutes(
   app.post("/api/product-planning/ai/backlog-health", isAuthenticated, tenantContext, async (req: Request, res: Response) => {
     try {
       if (!assertInternalUser(req, res) || !requireProductPlanningAccess(req, res)) return;
-      const organizationId = getRequestOrganizationId(req);
-      const actorUserId = getUserId(req.user) ?? null;
-      const analysis = await productPlanningAiAssistant.analyzeBacklog(organizationId, await listAiCandidateWorkItems(organizationId));
-      const data = { healthScore: analysis.data.healthScore, issues: analysis.data.issues, suggestedFixes: analysis.data.nextActions, counts: analysis.data.counts, source: analysis.source, fallbackReason: analysis.fallbackReason };
-      await recordProductPlanningAudit({
-        organizationId,
-        actorUserId,
-        actionType: "ai_backlog_health_generated",
-        entityType: "product_planning_backlog",
-        description: "AI backlog health score generated for Product Planning.",
-        newValues: data,
-      });
-      res.status(201).json({ success: true, data, message: "Backlog health generated." });
+      const actor = staffActorFromRequest(req);
+      const ticket = await withOperationalEventScope(() => db.transaction(tx => operations.execute('productPlanning.backlogHealth', actor, {}, tx))) as {submissionId: string};
+      const data = await planningSubmissionResult(actor,ticket.submissionId);
+      res.status(201).json({success:true, data, message: "Backlog health generated."});
     } catch (error) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({success:false,message:error.message});
       console.error("[ProductPlanning] Backlog health failed:", error);
       res.status(500).json({ success: false, message: "Failed to generate backlog health." });
     }
@@ -695,29 +532,12 @@ export function registerProductPlanningRoutes(
   app.post("/api/product-planning/roadmap/analyze", isAuthenticated, tenantContext, async (req: Request, res: Response) => {
     try {
       if (!assertInternalUser(req, res) || !requireProductPlanningAccess(req, res)) return;
-      const organizationId = getRequestOrganizationId(req);
-      const actorUserId = getUserId(req.user) ?? null;
-      const analysis = await productPlanningAiAssistant.analyzeRoadmap(organizationId, await listAiCandidateWorkItems(organizationId));
-      const suggestions = await persistAiSuggestions(organizationId, analysis.data.suggestions);
-      const data = { ...analysis.data, suggestions, source: analysis.source, fallbackReason: analysis.fallbackReason };
-      const storedAnalysis = await persistProductPlanningAnalysis({
-        organizationId,
-        analysisType: "roadmap_analysis",
-        source: analysis.source,
-        fallbackReason: analysis.fallbackReason,
-        results: data as Record<string, unknown>,
-        actorUserId,
-      });
-      await recordProductPlanningAudit({
-        organizationId,
-        actorUserId,
-        actionType: "ai_roadmap_analysis_generated",
-        entityType: "product_planning_roadmap",
-        description: "AI roadmap analysis generated for Product Planning.",
-        newValues: { recommendations: analysis.data.recommendations, suggestionCount: suggestions.length, source: analysis.source, fallbackReason: analysis.fallbackReason },
-      });
-      res.status(201).json({ success: true, data: { ...data, analysisId: storedAnalysis.id, generatedAt: storedAnalysis.generatedAt, generatedByUserId: storedAnalysis.generatedByUserId }, message: "Roadmap analysis generated." });
+      const actor = staffActorFromRequest(req);
+      const ticket = await withOperationalEventScope(() => db.transaction(tx => operations.execute('productPlanning.analyzeRoadmap', actor, {}, tx))) as {submissionId: string};
+      const data = await planningSubmissionResult(actor,ticket.submissionId);
+      res.status(201).json({success:true, data, message: "Roadmap analysis generated."});
     } catch (error) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({success:false,message:error.message});
       console.error("[ProductPlanning] Roadmap analysis failed:", error);
       res.status(500).json({ success: false, message: "Failed to generate roadmap analysis." });
     }
@@ -726,93 +546,11 @@ export function registerProductPlanningRoutes(
   app.post("/api/product-planning/admin/reset", isAuthenticated, tenantContext, async (req: Request, res: Response) => {
     try {
       if (!assertInternalUser(req, res) || !requireProductPlanningAccess(req, res)) return;
-      const input = productPlanningResetSchema.parse(req.body ?? {});
-      const organizationId = getRequestOrganizationId(req);
-      const actorUserId = getUserId(req.user) ?? null;
-
-      const result = await db.transaction(async (tx) => {
-        const deletedAiAnalyses = await tx
-          .delete(productPlanningAiAnalyses)
-          .where(eq(productPlanningAiAnalyses.organizationId, organizationId))
-          .returning({ id: productPlanningAiAnalyses.id });
-        const deletedAiSuggestions = await tx
-          .delete(productPlanningAiSuggestions)
-          .where(eq(productPlanningAiSuggestions.organizationId, organizationId))
-          .returning({ id: productPlanningAiSuggestions.id });
-        const deletedEvents = await tx
-          .delete(productPlanningEvents)
-          .where(eq(productPlanningEvents.organizationId, organizationId))
-          .returning({ id: productPlanningEvents.id });
-        const deletedDependencies = await tx
-          .delete(productPlanningDependencies)
-          .where(eq(productPlanningDependencies.organizationId, organizationId))
-          .returning({ id: productPlanningDependencies.id });
-        const deletedWorkItems = await tx
-          .delete(productPlanningWorkItems)
-          .where(eq(productPlanningWorkItems.organizationId, organizationId))
-          .returning({ id: productPlanningWorkItems.id });
-        const deletedImportBatches = await tx
-          .delete(productPlanningImportBatches)
-          .where(eq(productPlanningImportBatches.organizationId, organizationId))
-          .returning({ id: productPlanningImportBatches.id });
-        const deletedReleases = await tx
-          .delete(productPlanningReleases)
-          .where(eq(productPlanningReleases.organizationId, organizationId))
-          .returning({ id: productPlanningReleases.id });
-        const deletedReferenceCounters = await tx
-          .delete(globalVariables)
-          .where(and(
-            eq(globalVariables.organizationId, organizationId),
-            eq(globalVariables.name, "product_planning_next_reference"),
-          ))
-          .returning({ id: globalVariables.id });
-
-        return {
-          counts: {
-            productPlanningAiSuggestions: deletedAiSuggestions.length,
-            productPlanningAiAnalyses: deletedAiAnalyses.length,
-            productPlanningEvents: deletedEvents.length,
-            productPlanningDependencies: deletedDependencies.length,
-            productPlanningWorkItems: deletedWorkItems.length,
-            productPlanningImportBatches: deletedImportBatches.length,
-            productPlanningReleases: deletedReleases.length,
-            productPlanningReferenceCounters: deletedReferenceCounters.length,
-          },
-          referenceCounterReset: deletedReferenceCounters.length > 0,
-          confirmation: input.confirmation,
-        };
-      });
-
-      await recordProductPlanningAudit({
-        organizationId,
-        actorUserId,
-        actionType: "product_planning_reset",
-        entityType: "product_planning_admin",
-        description: "Product Planning data reset for current organization.",
-        newValues: {
-          counts: result.counts,
-          referenceCounterReset: result.referenceCounterReset,
-        },
-      });
-      console.warn("[ProductPlanning] Product Planning data reset completed.", {
-        organizationId,
-        actorUserId,
-        counts: result.counts,
-        referenceCounterReset: result.referenceCounterReset,
-      });
-
-      res.status(200).json({
-        success: true,
-        data: result,
-        message: "Product Planning data reset completed for the current organization.",
-      });
+      const actor = staffActorFromRequest(req);
+      const data = await db.transaction(tx => operations.execute('productPlanning.reset',actor,{},tx,{humanChallenge:req.body?.confirmation}),{isolationLevel:'serializable'});
+      res.json({success:true,data,message:'Product Planning data reset completed for the current organization.'});
     } catch (error) {
-      if (error instanceof z.ZodError) {
-        return res.status(400).json({
-          success: false,
-          message: `Confirmation must exactly match "${PRODUCT_PLANNING_RESET_CONFIRMATION}".`,
-        });
-      }
+      if (error instanceof StaffOperationError) return res.status(error.status).json({success:false,message:error.message});
       console.error("[ProductPlanning] Reset failed:", error);
       res.status(500).json({ success: false, message: "Failed to reset Product Planning data." });
     }
@@ -835,46 +573,12 @@ export function registerProductPlanningRoutes(
   app.post("/api/product-planning/import/csv/ai-review", isAuthenticated, tenantContext, async (req: Request, res: Response) => {
     try {
       if (!assertInternalUser(req, res) || !requireProductPlanningAccess(req, res)) return;
-      const { csv } = csvPreviewSchema.parse(req.body ?? {});
-      const organizationId = getRequestOrganizationId(req);
-      const actorUserId = getUserId(req.user) ?? null;
-      const preview = parseProductPlanningCsv(csv);
-      const duplicateWarnings = [];
-
-      for (const row of preview.validRows) {
-        const duplicate = await findDuplicateByTitleModule(organizationId, row.title, row.module);
-        if (duplicate) {
-          duplicateWarnings.push({
-            rowNumber: row.rowNumber,
-            message: `Possible duplicate of ${duplicate.reference}: ${duplicate.title}`,
-            existingWorkItemId: duplicate.id,
-            existingReference: duplicate.reference,
-          });
-        }
-      }
-
-      const analysis = await productPlanningAiAssistant.analyzeImportCleanup(organizationId, { mappedRows: preview.mappedRows, duplicateWarnings });
-      const suggestions = await persistAiSuggestions(organizationId, analysis.data.suggestions);
-      await recordProductPlanningAudit({
-        organizationId,
-        actorUserId,
-        actionType: "ai_import_review_generated",
-        entityType: "product_planning_import_preview",
-        description: "AI import cleanup review generated for Product Planning CSV preview.",
-        newValues: {
-          suggestionCount: suggestions.length,
-          duplicateWarningCount: duplicateWarnings.length,
-          parsedRowCount: preview.counts.parsed,
-          source: analysis.source,
-          fallbackReason: analysis.fallbackReason,
-        },
-      });
-      res.status(201).json({
-        success: true,
-        data: { ...analysis.data, suggestions, counts: { suggestions: suggestions.length, duplicateWarnings: duplicateWarnings.length }, source: analysis.source, fallbackReason: analysis.fallbackReason },
-        message: "Import cleanup suggestions generated.",
-      });
+      const actor = staffActorFromRequest(req);
+      const ticket = await withOperationalEventScope(() => db.transaction(tx => operations.execute('productPlanning.reviewCsvImport', actor, req.body, tx))) as {submissionId: string};
+      const data = await planningSubmissionResult(actor,ticket.submissionId);
+      res.status(201).json({success:true, data, message: "Import cleanup suggestions generated."});
     } catch (error) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({success:false,message:error.message});
       if (error instanceof z.ZodError) return res.status(400).json({ success: false, message: fromZodError(error).message });
       console.error("[ProductPlanning] Import AI review failed:", error);
       res.status(500).json({ success: false, message: "Failed to generate import cleanup suggestions." });
@@ -884,55 +588,12 @@ export function registerProductPlanningRoutes(
   app.post("/api/product-planning/imports/:batchId/analyze", isAuthenticated, tenantContext, async (req: Request, res: Response) => {
     try {
       if (!assertInternalUser(req, res) || !requireProductPlanningAccess(req, res)) return;
-      const organizationId = getRequestOrganizationId(req);
-      const actorUserId = getUserId(req.user) ?? null;
-      const batchId = String(req.params.batchId);
-      const [batch] = await db
-        .select()
-        .from(productPlanningImportBatches)
-        .where(and(eq(productPlanningImportBatches.organizationId, organizationId), eq(productPlanningImportBatches.id, batchId)))
-        .limit(1);
-      if (!batch) return res.status(404).json({ success: false, message: "Product Planning import batch not found." });
-      const importedItems = await db
-        .select()
-        .from(productPlanningWorkItems)
-        .where(and(
-          eq(productPlanningWorkItems.organizationId, organizationId),
-          eq(productPlanningWorkItems.importedBatchId, batchId),
-          isNull(productPlanningWorkItems.archivedAt),
-        ))
-        .limit(250);
-      const allItems = await listAiCandidateWorkItems(organizationId);
-      const importedIds = new Set(importedItems.map((item) => item.id));
-      const analysis = await productPlanningAiAssistant.analyzeBacklog(organizationId, importedItems);
-      const duplicateSuggestions = importedItems.flatMap((item) =>
-        findSimilarProductPlanningItems(item, allItems.filter((candidate) => !importedIds.has(candidate.id)), 2).map((candidate) => ({
-          workItemId: item.id,
-          suggestionType: "duplicate_candidate" as const,
-          currentValue: { id: item.id, reference: item.reference, title: item.title },
-          suggestedValue: {
-            id: candidate.item.id,
-            reference: candidate.item.reference,
-            title: candidate.item.title,
-            similarity: candidate.similarity,
-          },
-          confidence: candidate.similarity,
-          reasoning: candidate.reasoning,
-        }))
-      );
-      const suggestions = await persistAiSuggestions(organizationId, [...analysis.data.suggestions, ...duplicateSuggestions].slice(0, 100));
-      await recordProductPlanningAudit({
-        organizationId,
-        actorUserId,
-        actionType: "ai_import_analysis_generated",
-        entityType: "product_planning_import_batch",
-        entityId: batchId,
-        entityName: batch.filename ?? "CSV import",
-        description: "AI imported backlog analysis generated for Product Planning.",
-        newValues: { counts: analysis.data.counts, suggestionCount: suggestions.length, source: analysis.source, fallbackReason: analysis.fallbackReason },
-      });
-      res.status(201).json({ success: true, data: { ...analysis.data, suggestions, source: analysis.source, fallbackReason: analysis.fallbackReason }, message: "Imported backlog analysis generated." });
+      const actor = staffActorFromRequest(req);
+      const ticket = await withOperationalEventScope(() => db.transaction(tx => operations.execute('productPlanning.analyzeImportBatch', actor, {batchId: req.params.batchId}, tx))) as {submissionId: string};
+      const data = await planningSubmissionResult(actor,ticket.submissionId);
+      res.status(201).json({success:true, data, message: "Imported backlog analysis generated."});
     } catch (error) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({success:false,message:error.message});
       console.error("[ProductPlanning] Import batch analysis failed:", error);
       res.status(500).json({ success: false, message: "Failed to analyze imported backlog." });
     }
@@ -969,33 +630,12 @@ export function registerProductPlanningRoutes(
   app.post("/api/bug-reports/:id/product-planning-summary", isAuthenticated, tenantContext, async (req: Request, res: Response) => {
     try {
       if (!assertInternalUser(req, res) || !requireProductPlanningAccess(req, res)) return;
-      const organizationId = getRequestOrganizationId(req);
-      const id = String(req.params.id);
-      const [bugReport] = await db
-        .select()
-        .from(bugReports)
-        .where(and(eq(bugReports.orgId, organizationId), eq(bugReports.id, id)))
-        .limit(1);
-      if (!bugReport) return res.status(404).json({ success: false, message: "Bug report not found." });
-
-      const analysis = await productPlanningAiAssistant.summarizeBugPlanning(organizationId, bugReport);
-      const summary = analysis.data;
-      const [suggestion] = await persistAiSuggestions(organizationId, [{
-        workItemId: null,
-        suggestionType: "implementation_notes",
-        currentValue: {
-          bugReportId: bugReport.id,
-          referenceNumber: bugReport.referenceNumber,
-          title: bugReport.title,
-          severity: bugReport.severity,
-        },
-        suggestedValue: summary,
-        confidence: analysis.source === "live_ai" ? 84 : 74,
-        reasoning: summary.reasoning,
-      }]);
-
-      res.status(201).json({ success: true, data: { summary: { ...summary, source: analysis.source, fallbackReason: analysis.fallbackReason }, suggestion: { ...suggestion, source: analysis.source, fallbackReason: analysis.fallbackReason }, source: analysis.source, fallbackReason: analysis.fallbackReason }, message: "Planning summary generated for review." });
+      const actor = staffActorFromRequest(req);
+      const ticket = await withOperationalEventScope(() => db.transaction(tx => operations.execute('productPlanning.bugSummary', actor, {id: req.params.id}, tx))) as {submissionId: string};
+      const data = await planningSubmissionResult(actor,ticket.submissionId);
+      res.status(201).json({success:true, data, message: "Planning summary generated for review."});
     } catch (error) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({success:false,message:error.message});
       console.error("[ProductPlanning] Bug summary generation failed:", error);
       res.status(500).json({ success: false, message: "Failed to generate Product Planning summary." });
     }

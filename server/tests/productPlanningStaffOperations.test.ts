@@ -53,7 +53,8 @@ test('shared planning review is side-effect free, scoped and invalidated by the 
 test('no arbitrary routes, provider requests or credentials in readiness contract inputs', async () => {
   const ops = await registry.discover(actor);
   expect(ops).toContainEqual(expect.objectContaining({id: 'productPlanning.previewCsvImport', kind: 'read'}));
-  expect(ops).not.toContainEqual(expect.objectContaining({id: 'productPlanning.reset'}));
+  expect(ops).toContainEqual(expect.objectContaining({id: 'productPlanning.reset',kind:'protected'}));
+  await expect(registry.preview('productPlanning.reset', actor, {confirmation:'RESET PRODUCT PLANNING'})).rejects.toMatchObject({status:400});
   const readiness = await registry.inspect('productPlanning.inspectAiReadiness', actor);
   expect(readiness.inputSchema).toMatchObject({additionalProperties: false, properties: {}});
   await expect(registry.read(readiness.id, actor, {apiKey: 'sentinel'})).rejects.toMatchObject({status: 400});

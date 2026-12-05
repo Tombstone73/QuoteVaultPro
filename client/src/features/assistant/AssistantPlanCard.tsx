@@ -1,4 +1,5 @@
 import * as React from "react";
+import { nativeHumanChallengeSchema, type NativeHumanChallenge } from '@shared/nativeHumanChallenge';
 import { isPurchasingCommand, purchasingCommandNames, purchasingReviewSchema } from "@shared/purchasingAssistantCommands";
 import { getProductAllowRotation } from "@shared/pbv2/productPricingRotation";
 import { AlertTriangle, CheckCircle2, CircleAlert, Clock3, ListChecks, ShieldAlert, XCircle } from "lucide-react";
@@ -77,7 +78,7 @@ export type AssistantPlanCardModel = {
   } | null;
   affectedEntities: Array<{ id: string; type: string; label: string; href: string | null }>;
   sideEffects: string[];
-  nativeReview?: {operation: string; input: Record<string, unknown>; details: Record<string, unknown>; revision: string | null};
+  nativeReview?: {operation: string; input: Record<string, unknown>; details: Record<string, unknown>; revision: string | null; humanChallenge?: NativeHumanChallenge};
   purchasingReview?: Array<{label:string; value:string}>;
   missingInformation: string[];
   undo: { available: boolean; label: string | null; expiresAt: string | null } | null;
@@ -514,10 +515,11 @@ export function toAssistantPlanCardModel(card: unknown): AssistantPlanCardModel 
   const completedQuote = asRecord(executionDetails?.quote);
   const completedQuotePath = asText(completedQuote?.sourceLink);
   const native = asRecord(previewRecord?.nativeReview);
+  const challenge = nativeHumanChallengeSchema.optional().safeParse(native?.humanChallenge);
   const operation = asText(native?.operation), input = asRecord(native?.input), details = asRecord(native?.details);
   return {
     id,
-    nativeReview: action === 'native.reviewed_operation' && operation && input && details ? {operation, input, details, revision: asText(native?.revision)} : undefined,
+    nativeReview: action === 'native.reviewed_operation' && operation && input && details && challenge.success ? {operation, input, details, revision: asText(native?.revision), humanChallenge:challenge.data} : undefined,
     title: asText(cardRecord.title) ?? asText(plan.title) ?? "Proposed action",
     action,
     status: asText(plan.status) ?? asText(cardRecord.status) ?? "preview_ready",
@@ -769,7 +771,7 @@ export function AssistantPlanCard({
   card: unknown;
   context: AssistantContextEnvelope;
   onCancel?: (planId: string, expectedPlanVersion: number) => Promise<unknown> | void;
-  onConfirm?: (input: { planId: string; expectedPlanVersion: number; confirmationToken: string; context: AssistantContextEnvelope }) => Promise<unknown> | void;
+  onConfirm?: (input: { planId: string; expectedPlanVersion: number; confirmationToken: string; context: AssistantContextEnvelope; humanChallenge?: string }) => Promise<unknown> | void;
   onResume?: () => Promise<unknown> | void;
   cancelling?: boolean;
   confirming?: boolean;
@@ -814,7 +816,10 @@ export function AssistantPlanCard({
   };
   const confirm = () => {
     if (onConfirm && plan.planVersion && plan.confirmationToken) {
-      void onConfirm({ planId: plan.id, expectedPlanVersion: plan.planVersion, confirmationToken: plan.confirmationToken, context });
+      const challenge = plan.nativeReview?.humanChallenge;
+      const humanChallenge = challenge ? window.prompt(`Type ${challenge.phrase} to confirm the reviewed action.`) : undefined;
+      if (challenge && humanChallenge !== challenge.phrase) return;
+      void onConfirm({ planId: plan.id, expectedPlanVersion: plan.planVersion, confirmationToken: plan.confirmationToken, context, ...(humanChallenge && {humanChallenge}) });
     }
   };
   const actionLabel = plan.quoteInternalNote ? "Add internal quote note" : isPbv2PricingEdit ? (plan.pbv2PricingEdit?.kind === "matrix" ? "Replace inactive pricing matrix" : "Replace inactive quantity tiers") : isCloneInactiveDraft ? "Clone to inactive product draft" : isConfigurableProduct ? "Create configurable inactive product draft" : isProductPricingRollback ? "Roll back product pricing" : isProductPricingChangeSet ? "Adjust product pricing" : isQuoteDraftUpdate ? "Update draft quote" : isQuoteDraft ? "Create draft quote" : isProductDraftUpdate ? "Update inactive product draft" : isCanonicalProductDraft ? "Create canonical inactive product draft" : isProductDraft ? "Create inactive product draft" : genericActionLabel ?? "Proposed action";

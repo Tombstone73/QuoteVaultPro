@@ -258,16 +258,19 @@ export function useConfirmAssistantQuoteInternalNote(onPrivateLink?: (url: strin
       expectedPlanVersion,
       confirmationToken,
       context,
+      humanChallenge,
     }: {
       planId: string;
       expectedPlanVersion: number;
       confirmationToken: string;
       context: AssistantContextEnvelope;
+      humanChallenge?: string;
     }): Promise<{ plan?: unknown; result?: unknown }> => {
       const response = await apiRequest("POST", `/api/assistant/plans/${encodeURIComponent(planId)}/confirmations`, {
         expectedPlanVersion,
         confirmationToken,
         context,
+        ...(humanChallenge && {humanChallenge}),
       });
       const data = unwrap<{ plan?: unknown; result?: unknown; staffDelivery?: { url?: unknown } }>(await response.json());
       const url = data.staffDelivery?.url;

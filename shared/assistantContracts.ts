@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { nativeHumanChallengeSchema } from './nativeHumanChallenge';
 import { purchasingReviewSchema } from "./purchasingAssistantCommands";
 import { purchaseChargeAmount } from './purchaseOrderWorkflow';
 export { productionJobListInputSchema, productionJobListResultSchema } from "./productionJobList";
@@ -1298,7 +1299,7 @@ export const assistantUndoAvailabilitySchema = z.object({
   expiresAt: assistantIsoDateTimeSchema.nullable(),
 }).strict();
 export const assistantExecutionPreviewSchema = z.object({
-  nativeReview: z.object({operation: z.string(), input: z.record(z.unknown()), details: z.record(z.unknown())}).strict().optional(),
+  nativeReview: z.object({operation: z.string(), input: z.record(z.unknown()), details: z.record(z.unknown()), revision:z.string().optional(), humanChallenge:nativeHumanChallengeSchema.optional()}).strict().optional(),
   purchasingReview: purchasingReviewSchema.optional(),
   title: z.string().trim().min(1).max(240),
   summary: z.string().trim().min(1).max(2_000),
@@ -1414,6 +1415,7 @@ export const assistantCancelExecutionPlanRequestSchema = z.object({
   expectedPlanVersion: z.number().int().positive(),
 }).strict();
 export const assistantConfirmationRequestSchema = z.object({
+  humanChallenge: z.string().max(80).optional(),
   confirmationToken: z.string().trim().min(32).max(256),
   expectedPlanVersion: z.number().int().positive(),
   context: assistantContextEnvelopeSchema,
