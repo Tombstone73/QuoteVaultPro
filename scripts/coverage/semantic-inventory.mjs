@@ -35,7 +35,7 @@ export function semanticInventory(source, definitions = reviewed) {
     const transfer=source.transfers?.get(row.at+'#'+transport);
     if (transfer && unique && !row.aliasOf) {
       used.add(selector);
-      remainder.push({transport,nativeOwner:file,at:row.at,classification:'transfer',disposition:'source-pinned attended transfer',transfer,handler:row.handlerEvidence,guards:row.guards,ui});
+      remainder.push({transport,nativeOwner:file,at:row.at,classification:transfer.disposition.includes('customer checkout')?'customer-only':'transfer',disposition:transfer.disposition,transfer,handler:row.handlerEvidence,guards:row.guards,ui});
       continue;
     }
     if (!definition) {

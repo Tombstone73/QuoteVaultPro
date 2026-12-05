@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import test from 'node:test';
+import {fileURLToPath} from 'node:url';
+import {census} from './staff-surface.mjs';
 import {groups,transferReviews} from './transfer-review.mjs';
 import {semanticInventory} from './semantic-inventory.mjs';
 import {reviewedExclusions} from './strict-owner-gap.mjs';
+import {checkoutCallers} from './checkout-callers.mjs';
 
 const read = file => readFileSync(new URL('../../'+file,import.meta.url),'utf8');
 const routes=groups.flatMap(({files,rows})=>rows.map(([k])=>{
@@ -17,22 +20,60 @@ test('pinned evidence removes transport from the intent denominator, not a verif
   assert.deepEqual(inventory.operations,[]);
   assert.equal(reviewedExclusions(inventory).size,routes.length);
 });
-test('handler, downstream effect and caller changes invalidate the exact disposition',()=>{
-  const row=routes.find(r=>r.path.endsWith('/finalize'));
-  for (const [file,from,to] of [
-    ['server/routes/attachments.routes.ts','const finalized = await finalizeUploadSession','await approveAttachment(); const finalized = await finalizeUploadSession'],
+test('actual guarded attachment sites stay in the denominator, including after authorization and effect mutations',()=>{
+  const registrar='server/routes/attachments.routes.ts';
+  const targets=new Map([
+    ['GET /objects/:objectPath(*)',['storage.objects.stream','objectReadContext','canPortalAccessStorefrontImage']],
+    ['POST /api/uploads/init',['storage.chunks.preflight','tenantContext','storageApplicationService.preflightCanonicalUpload']],
+    ['PUT /api/uploads/:uploadId/chunks/:chunkIndex',['artwork.upload.chunk','tenantContext','loadOwnedUpload']],
+    ['POST /api/uploads/:uploadId/finalize',['artwork.upload.finalize','tenantContext','finalizeUploadSession']],
+  ]);
+  const root=fileURLToPath(new URL('../../',import.meta.url));
+  const changed=new Map();
+  for(const [file,from,to] of [
+    [registrar,'const finalized = await finalizeUploadSession','await approveAttachment(); const finalized = await finalizeUploadSession'],
+    [registrar,'return objectStorageService.downloadObject(objectFile, res);','await changeAcl(); return objectStorageService.downloadObject(objectFile, res);'],
     ['server/services/chunkedUploads.ts','meta.status = "finalized"','await linkOrder(); meta.status = "finalized"'],
+    ['server/tenantContext.ts','if (!user?.id)','if (false)'],
     ['client/src/lib/uploads/chunkedAttachmentUpload.ts','fetch(args.linkUrl','fetch("/api/new-workflow"'],
-  ]) {
-    const original=read(file),mutated=original.replace(from,to);
-    assert.notEqual(mutated,original);
-    assert.equal(transferReviews([row],f=>f===file?mutated:read(f)).size,0);
+  ]){
+    const original=changed.get(file)??read(file),mutated=original.replace(from,to);
+    assert.notEqual(mutated,original);changed.set(file,mutated);
+  }
+  for(const overrides of [new Map(),changed]) {
+    const source=census(root,overrides,{semantic:true});
+    const inventory=semanticInventory(source), exclusions=reviewedExclusions(inventory);
+    for(const [transport,[id,guard,call]] of targets){
+      const rows=source.routes.filter(r=>`${r.method} ${r.path}`===transport);
+      assert.equal(rows.length,1,transport);
+      const [row]=rows,key=row.at+'#'+transport;
+      assert.equal(row.at.split(':')[0],registrar);
+      assert.ok(row.guards.includes('isAuthenticated') && row.guards.includes(guard),transport);
+      assert.ok(row.handlerEvidence.calls.includes(call),call);
+      assert.ok(inventory.operations.some(o=>o.semanticId===id && o.native.some(n=>n.at===row.at && n.transport===transport)),id);
+      assert.equal(source.transfers.has(key)||exclusions.has(key),false,key);
+    }
   }
 });
 test('no inheritance by shadow, alias, sibling endpoint or another registrar',()=>{
   const row=routes.find(r=>r.path.endsWith('/authorize'));
   for(const candidates of [[row,{...row,at:'other.ts:1'}],[{...row,aliasOf:'POST /api/other'}],[{...row,path:row.path+'/extra'}],[{...row,at:'other.ts:1'}]]) {
     assert.equal(transferReviews(candidates,read).size,0);
+  }
+});
+test('import source pins the file selection, validate/apply controls, native stage handler and CSV write, not EPS settings',()=>{
+  const row=routes.find(r=>r.path==='/api/import/jobs/source'),page='client/src/pages/settings/integrations.tsx';
+  for(const [file,from,to,expected] of [
+    [page,'Save EPS Settings','Save processor settings',1],
+    [page,'setImportCsvText(text);','setImportCsvText(text.trim());',0],
+    [page,'onClick={() => validateImportMutation.mutate()}','onClick={() => applyImportMutation.mutate()}',0],
+    [page,"fetch('/api/import/jobs/validate'","fetch('/api/import/jobs/source'",0],
+    ['server/routes/importJobs.routes.ts','await stageMaterialCsv(a,body.csvData,body.sourceFilename)}','await applyImport(a,body)}',0],
+    ['server/services/materialCsvSource.ts','await executor.insert(sources)','await executor.insert(materials)',0],
+  ]) {
+    const original=read(file),mutated=original.replace(from,to);
+    assert.notEqual(mutated,original);
+    assert.equal(transferReviews([row],f=>f===file?mutated:read(f)).size,expected,from);
   }
 });
 test('provider effect under an OAuth callback is not ceremony, nor is a lookalike route',()=>{
@@ -66,4 +107,17 @@ test('grouped checkout validation remains an open intent, including if it gains 
     assert.deepEqual(i.operations.map(o=>o.semanticId),['portal.preview.grouped_validate']);
     assert.equal(reviewedExclusions(i).size,0);
   }
+});
+
+test('customer checkout exclusions fail closed on broader access or siblings',()=>{
+  for(const [path,file,before,after] of [
+    ['/api/portal/cart','server/tenantContext.ts','req.portalAccess = null','req.portalAccess = syntheticAccess'],
+    ['/api/portal/payments/stripe/create-intent','server/services/portalPaymentAvailability.ts','if (req.staffPortalPreview) throw new PortalPermissionError();','if (false) throw new PortalPermissionError();'],
+  ]){const r=routes.find(r=>r.path===path),s=read(file);assert.ok(s.includes(before));assert.equal(transferReviews([r],read).size,1);assert.equal(transferReviews([r],p=>p===file?s.replace(before,after):read(p)).size,0);}
+  for(const path of ['/api/portal/payments/stripe/confirm','/api/artwork/file-records/:fileRecordId/content','/api/objects/acl'])assert.equal(transferReviews([{method:'POST',path,at:'server/routes/attachments.routes.ts:1'}],read).size,0);
+});
+test('only an exact original checkout caller counts; a reviewed sibling is not its replacement',()=>{
+  const original=checkoutCallers(read),k='POST /api/invoices/customer-payment/stripe/confirm';assert.ok(original.some(r=>r.transport===k));
+  const mutant=checkoutCallers(p=>p.endsWith('/StripePayDialog.tsx')?read(p).replace("'/api/portal/payments/stripe'}/confirm`","'/api/portal/payments/stripe'}/reconcile-reviewed`"):read(p));
+  assert.ok(!mutant.some(r=>r.transport===k));assert.ok(mutant.some(r=>r.transport.endsWith('/reconcile-reviewed')));
 });

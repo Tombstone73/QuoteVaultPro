@@ -70,6 +70,9 @@ export function compare(c, mounted, exclusions=new Map()) {
     for (const t of op.transports ?? []) {
       const k = key(t);
       if (!staticKeys.has(k) || !live.has(k)) errors.push(`contract without confirmed native mount: ${op.id} -> ${k}`);
+      // Opening the selector is not dispatch of the browser's chosen org. The
+      // route still needs its independent source-pinned disposition below.
+      if (t.kind==='attended-selector' && op.id==='organization.openMembershipSelector' && k==='POST /api/me/active-org') continue;
       owners.set(k,[...(owners.get(k) ?? []),op.id]);
     }
   }

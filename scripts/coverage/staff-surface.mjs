@@ -4,6 +4,7 @@ import ts from 'typescript';
 import {nativeProxyTracer} from './native-proxy.mjs';
 import {adapterDecision} from './adapter-decisions.mjs';
 import {loopMounts} from './loop-mounts.mjs';
+import {checkoutCallers} from './checkout-callers.mjs';
 import {createUiEventAnalyzer} from './ui-event-analysis.mjs';
 
 const walk = (node, visit) => { visit(node); ts.forEachChild(node, child => walk(child, visit)); };
@@ -66,6 +67,13 @@ export function census(root, overrides = new Map(), { semantic = false } = {}) {
         if (ts.isForOfStatement(parent) && parent.initializer.declarations?.some(d => text(d.name) === n.text)) return strings(parent.expression, scope, depth+1);
         if(ts.isForOfStatement(parent)) {
           const binding=parent.initializer.declarations?.[0]?.name, tuples=unwrap(parent.expression);
+          if(binding&&ts.isArrayBindingPattern(binding)&&text(binding.elements[0]?.name)===n.text&&ts.isCallExpression(tuples)&&text(tuples.expression)==='Object.entries'&&ts.isIdentifier(tuples.arguments[0]??{})){
+            const sf=n.getSourceFile(),name=tuples.arguments[0].text;
+            for(const imp of sf.statements.filter(ts.isImportDeclaration)){const spec=imp.importClause?.namedBindings?.elements?.find(e=>e.name.text===name);if(!spec||!imp.moduleSpecifier.text.startsWith('.'))continue;
+              const f=path.posix.join(path.posix.dirname(sf.fileName),imp.moduleSpecifier.text)+'.ts';const exp=source(f).statements.filter(s=>ts.isVariableStatement(s)&&s.declarationList.flags&ts.NodeFlags.Const&&s.modifiers?.some(m=>m.kind===ts.SyntaxKind.ExportKeyword)).flatMap(s=>[...s.declarationList.declarations]).find(d=>text(d.name)===(spec.propertyName??spec.name).text);
+              const obj=unwrap(exp?.initializer);if(obj&&ts.isObjectLiteralExpression(obj)&&obj.properties.every(p=>ts.isPropertyAssignment(p)&&(ts.isIdentifier(p.name)||ts.isStringLiteralLike(p.name))&&ts.isStringLiteralLike(p.initializer)))return obj.properties.map(p=>p.name.text);
+            }
+          }
           if(binding && ts.isArrayBindingPattern(binding) && ts.isArrayLiteralExpression(tuples)) {
             const i=binding.elements.findIndex(e=>text(e.name)===n.text);
             if(i>=0)return tuples.elements.flatMap(tuple=>ts.isArrayLiteralExpression(tuple)?strings(tuple.elements[i],scope,depth+1):[]);
@@ -282,6 +290,7 @@ export function census(root, overrides = new Map(), { semantic = false } = {}) {
     }
   }
   client('client/src');
+  if(semantic&&fs.existsSync(path.join(root,'client/src/components/payments/StripePayDialog.tsx')))uiRequests.push(...checkoutCallers(f=>overrides.get(f)??fs.readFileSync(path.join(root,f),'utf8')));
   const transfers = semantic ? transferReviews(routes, file => overrides.get(file) ?? fs.readFileSync(path.join(root,file),'utf8')) : undefined;
   return { routes, ui, middleware, issues, registrars: [...visited].sort(), uiRequests, transfers };
 }
