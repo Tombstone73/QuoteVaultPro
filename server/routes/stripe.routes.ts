@@ -14,7 +14,11 @@
 
 import type { Express } from "express";
 import { and, eq, sql } from "drizzle-orm";
-import { integrationConnections, auditLogs, organizationPaymentSettings } from "@shared/schema";
+import { integrationConnections, auditLogs, organizationPaymentSettings, organizations } from "@shared/schema";
+import { hasAdminOrOwnerOperationalRole } from '@shared/roleAccess';
+import { z } from 'zod';
+import { defineStaffProtected, staffActorFromRequest, staffOperationsFor, StaffOperationError } from '../operations';
+import { fingerprint } from '../operations/readEvidence';
 import { db } from "../db";
 import { getRequestOrganizationId } from "../tenantContext";
 import { assertStripeServerConfig, getStripeClient } from "../lib/stripe";
@@ -216,63 +220,56 @@ export function registerStripeRoutes(
     }
   });
 
-  app.post('/api/integrations/stripe/disconnect', isAuthenticated, tenantContext, isAdminOrOwner, async (req: any, res) => {
-    const organizationId = getRequestOrganizationId(req);
-    const userId = req.user?.claims?.sub || req.user?.id;
-    const userName = `${req.user?.firstName || ''} ${req.user?.lastName || ''}`.trim() || req.user?.email;
-    const now = new Date();
-
-    try {
-      await db.transaction(async (tx) => {
-        await tx
-          .insert(integrationConnections)
-          .values({
-            organizationId,
-            provider: 'stripe',
-            status: 'disconnected',
-            mode: assertStripeServerConfig().mode === 'live' ? 'live' : 'test',
-            lastError: null,
-            disconnectedAt: now,
-            updatedAt: now,
-            createdAt: now,
-          } as any)
-          .onConflictDoUpdate({
-            target: [integrationConnections.organizationId, integrationConnections.provider],
-            set: {
-              externalAccountId: null,
-              status: 'disconnected',
-              lastError: null,
-              disconnectedAt: now,
-              updatedAt: now,
-            } as any,
-          });
-
-        await tx.update(organizationPaymentSettings).set({
-          stripeEnabled: false,
-          provider: sql`CASE WHEN ${organizationPaymentSettings.provider} = 'stripe' THEN 'none' ELSE ${organizationPaymentSettings.provider} END`,
-          updatedAt: now,
-        } as any).where(eq(organizationPaymentSettings.organizationId, organizationId));
+  const operations = staffOperationsFor(app);
+  const disconnect = defineStaffProtected({
+    id: 'payments.disconnectStripe', version: '1', description: 'Disconnect the shop from Stripe locally without closing the external account.',
+    transports: [{ method: 'POST', path: '/api/integrations/stripe/disconnect' }], input: z.object({}).strict(),
+    available: actor => hasAdminOrOwnerOperationalRole(actor.organizationRole), authorize: () => {},
+    effects: ['Clear the local Stripe account connection and disable Stripe payments', 'Clear the default provider only if it is Stripe; record an audit entry'],
+    async preview({organizationId}, _input, tx) {
+      const runner = tx ?? db;
+      // At confirmation also protect the absence of a child row against a concurrent initial link/configuration.
+      if (tx) await tx.select({ id: organizations.id }).from(organizations).where(eq(organizations.id, organizationId)).for('update', { noWait: true });
+      const conn = runner.select({ account: integrationConnections.externalAccountId, status: integrationConnections.status, mode: integrationConnections.mode, updated: integrationConnections.updatedAt })
+        .from(integrationConnections).where(and(eq(integrationConnections.organizationId, organizationId), eq(integrationConnections.provider, 'stripe')));
+      const config = runner.select({ provider: organizationPaymentSettings.provider, enabled: organizationPaymentSettings.stripeEnabled })
+        .from(organizationPaymentSettings).where(eq(organizationPaymentSettings.organizationId, organizationId));
+      const [connection] = await (tx ? conn.for('update') : conn);
+      const [settings] = await (tx ? config.for('update') : config);
+      return { summary: 'Disconnect Stripe for this organization', revision: fingerprint([organizationId, connection, settings]),
+        details: { accountLinked: !!connection?.account, accountSuffix: connection?.account?.slice(-4) ?? null, mode: connection?.mode ?? null,
+          stripeEnabled: settings?.enabled ?? false, clearsDefaultProvider: settings?.provider === 'stripe' } };
+    },
+    async execute({organizationId, userId, email}, _input, tx) {
+      const now = new Date();
+      await tx.insert(integrationConnections).values({
+        organizationId, provider: 'stripe', status: 'disconnected',
+        mode: assertStripeServerConfig().mode === 'live' ? 'live' : 'test',
+        lastError: null, disconnectedAt: now, updatedAt: now, createdAt: now,
+      }).onConflictDoUpdate({
+        target: [integrationConnections.organizationId, integrationConnections.provider],
+        set: { externalAccountId: null, status: 'disconnected', lastError: null, disconnectedAt: now, updatedAt: now },
       });
-
-      try {
-        await db.insert(auditLogs).values({
-          organizationId,
-          userId: userId || null,
-          userName,
-          actionType: 'stripe.disconnect',
-          entityType: 'organization',
-          entityId: organizationId,
-          entityName: String(organizationId),
-          description: 'Stripe disconnected for organization',
-          createdAt: now,
-        } as any);
-      } catch (logErr: any) {
-        console.error('[Stripe Disconnect] audit log failed:', { organizationId, message: String(logErr?.message || logErr) });
-      }
-
-      return res.json({ success: true });
+      await tx.update(organizationPaymentSettings).set({
+        stripeEnabled: false,
+        provider: sql`CASE WHEN ${organizationPaymentSettings.provider} = 'stripe' THEN 'none' ELSE ${organizationPaymentSettings.provider} END`,
+        updatedAt: now,
+      }).where(eq(organizationPaymentSettings.organizationId, organizationId));
+      await tx.insert(auditLogs).values({
+        organizationId, userId, userName: email, actionType: 'stripe.disconnect', entityType: 'organization',
+        entityId: organizationId, entityName: organizationId, description: 'Stripe disconnected for organization', createdAt: now,
+      });
+      return { success: true };
+    },
+  });
+  operations.register(disconnect);
+  app.post('/api/integrations/stripe/disconnect', isAuthenticated, tenantContext, isAdminOrOwner, async (req: any, res) => {
+    try {
+      const actor = staffActorFromRequest(req);
+      return res.json(await db.transaction(tx => operations.execute(disconnect.id, actor, req.body ?? {}, tx)));
     } catch (error: any) {
-      console.error('[Stripe Disconnect] Error:', { organizationId, message: String(error?.message || error) });
+      if (error instanceof StaffOperationError) return res.status(error.status).json({success:false,error:error.message});
+      console.error('[Stripe Disconnect] Error:', { organizationId: getRequestOrganizationId(req), message: String(error?.message || error) });
       return res.status(500).json({ success: false, error: 'Failed to disconnect Stripe' });
     }
   });

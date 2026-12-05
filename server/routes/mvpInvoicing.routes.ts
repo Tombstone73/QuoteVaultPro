@@ -13,7 +13,7 @@ import { registerGroupedStripePaymentRoutes } from "./groupedStripePayments.rout
 import { registerInvoiceCustomerReleaseRoutes } from './invoiceCustomerRelease.routes';
 import { getInvoiceCustomerReleaseDisplay, isInvoiceCustomerVisible } from '../lib/invoiceCustomerRelease';
 import { getInvoiceCustomerPaymentEligibility } from '../lib/invoiceCustomerPaymentEligibility';
-import { requireInvoiceBulkAction, resolveInvoiceBulkActionPermissions } from '../lib/invoiceBulkActionAuthority';
+import { invoiceBulkGrantsForActor, requireInvoiceBulkAction, resolveInvoiceBulkActionPermissions } from '../lib/invoiceBulkActionAuthority';
 import { InvoicePaymentContextError } from '../services/invoicePaymentSession.service';
 import type { Express } from "express";
 import { createHash, randomUUID } from "node:crypto";
@@ -1500,9 +1500,13 @@ export async function registerMvpInvoicingRoutes(
   // This route deliberately never delegates to the single-invoice payment route.
   // ------------------------------------------------------------
   const customerPaymentSchema = z.object({ expectedCustomerId: z.string().min(1).optional(), invoiceIds: z.array(z.string().min(1)).min(1).max(100), amountCents: z.coerce.number().int().positive(), allocationMode: z.enum(customerPaymentAllocationModes), customAllocations: z.array(z.object({ invoiceId: z.string().min(1), amountCents: z.coerce.number().int().nonnegative() })).optional(), method: manualPaymentMethodSchema.optional(), appliedAt: z.string().optional(), notes: z.string().max(5000).optional(), reference: z.string().max(255).optional(), expectedRemainingCents: z.record(z.string(), z.coerce.number().int().nonnegative()).optional(), expectedAllocations: z.array(z.object({ invoiceId: z.string().min(1), amountCents: z.coerce.number().int().positive() })).min(1).max(100).optional() });
+  const bulkPermissions = defineStaffRead({ id: 'invoices.bulkActionPermissions', description: 'Inspect the current staff member’s permissions for bulk invoice actions.',
+    transports: [{method:'GET', path:'/api/invoices/bulk-action-permissions'}], input:z.object({}).strict(), available:()=>true,
+    authorize:()=>{}, pureReadFields:{}, read:a=>invoiceBulkGrantsForActor(a.organizationId,a.userId,a.organizationRole) });
+  operations.register(bulkPermissions);
   app.get('/api/invoices/bulk-action-permissions', isAuthenticated, tenantContext, async (req: any, res) => {
-    try { return res.json({ success: true, data: await resolveInvoiceBulkActionPermissions(req) }); }
-    catch (error) { return res.status(500).json({ success: false, error: 'Unable to resolve Invoice permissions.' }); }
+    try { return res.json({ success: true, data: await operations.read(bulkPermissions.id,staffActorFromRequest(req),{}) }); }
+    catch (error) { return res.status(error instanceof StaffOperationError ? error.status : 500).json({ success: false, error: 'Unable to resolve Invoice permissions.' }); }
   });
   app.post('/api/invoices/customer-payment/preview', isAuthenticated, tenantContext, requireInvoiceBulkAction('payment'), async (req: any, res) => {
     try { const body = customerPaymentSchema.omit({ method: true, appliedAt: true, notes: true, reference: true, expectedRemainingCents: true, expectedAllocations: true }).parse(req.body || {}); return res.json({ success: true, data: await operations.read(previewInvoicePayment.id,staffActorFromRequest(req),body) }); }

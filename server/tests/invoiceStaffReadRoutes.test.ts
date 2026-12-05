@@ -4,12 +4,22 @@ import { expect, jest, test } from '@jest/globals';
 import { staffOperationsFor } from '../operations';
 
 const select = jest.fn<any>(() => ({ from: () => ({ where: async () => [] }) }));
-jest.unstable_mockModule('../db', () => ({ db: { select }, pool: {}, hasPageCountStatusColumn: () => false, hasQuoteAttachmentPagesTable: () => false, probeDatabaseSchema: jest.fn() }));
+const execute = jest.fn(async () => ({rows:[{assignments:null}]}));
+jest.unstable_mockModule('../db', () => ({ db: { select, execute }, pool: {}, hasPageCountStatusColumn: () => false, hasQuoteAttachmentPagesTable: () => false, probeDatabaseSchema: jest.fn() }));
 const { registerMvpInvoicingRoutes } = await import('../routes/mvpInvoicing.routes');
 const app = express();
 const auth = (req: any, _res: any, next: any) => { req.user = { id: 'u' }; req.organizationId = 'org'; req.orgRole = 'employee'; next(); };
 await registerMvpInvoicingRoutes(app, { isAuthenticated: auth, tenantContext: auth });
 const registry = staffOperationsFor(app);
+
+test('invoice bulk permissions come from the native actor, not operation arguments', async () => {
+  const actor = {organizationId:'org',userId:'u',organizationRole:'employee',permissions:['assistant.internal_staff']};
+  const response = await request(app).get('/api/invoices/bulk-action-permissions').expect(200);
+  expect(response.body.data).toEqual({send:false,markSent:false,approve:false,payment:false});
+  expect(await registry.read('invoices.bulkActionPermissions',actor,{})).toEqual(response.body.data);
+  expect(await registry.read('invoices.bulkActionPermissions',{...actor,organizationRole:'manager'},{})).toMatchObject({payment:true,approve:false});
+  await expect(registry.read('invoices.bulkActionPermissions',actor,{organizationRole:'owner'})).rejects.toMatchObject({status:400});
+});
 
 test('normal detail route dispatches the scoped operation and preserves an opaque 404', async () => {
   const invoked = jest.spyOn(registry, 'read');
