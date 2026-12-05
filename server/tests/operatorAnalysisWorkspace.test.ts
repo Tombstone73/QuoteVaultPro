@@ -1,6 +1,7 @@
 import { describe, expect, test } from "@jest/globals";
 import { runOperatorAnalysis } from "../services/assistant/operatorAnalysisWorkspace";
-import { AssistantOperatorRuntime, type AssistantOperatorDecisionProvider } from "../services/assistant/operatorRuntime";
+import type { AssistantOperatorDecisionProvider } from "../services/assistant/operatorRuntime";
+import { CleanAssistantOperatorRuntime } from "../services/assistant/cleanOperatorRuntime";
 
 const context: any = {
   scope: { organizationId: "org_1", userId: "user_1" },
@@ -90,7 +91,7 @@ describe("operator analysis workspace", () => {
       expect(observations[1]?.result?.data).toMatchObject({ summary: { total: 17.76 } });
       return { kind: "complete", response: "The authorized invoice total is $17.76." };
     } };
-    const runtime = new AssistantOperatorRuntime(provider, {
+    const runtime = new CleanAssistantOperatorRuntime(provider, {
       catalog: () => [{ name: "authorized.invoices", description: "Released invoice rows." }, { name: "analysis.run", description: "Declarative analysis." }],
       execute: async ({ toolName, arguments: args, context: executionContext }) => toolName === "authorized.invoices"
         ? { toolName, status: "succeeded", result: { status: "succeeded", data: { invoices: [{ total: 8.88 }, { total: 8.88 }] }, provenance: { sourceLinks: [], freshness: { capturedAt: "2026-08-07T12:00:00.000Z" } } } as any }

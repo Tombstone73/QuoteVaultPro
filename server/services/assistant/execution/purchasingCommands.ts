@@ -23,7 +23,7 @@ type Operations = {
 const operations: Operations = {
   async load(scope, args) {
     const owner = { organizationId:scope.organizationId,userId:scope.userId,conversationId:args.conversationId };
-    const { loadVendorPurchasingProposal } = await import("../vendorPurchasingBinding");
+    const { loadVendorPurchasingProposal } = await import("../historicalPurchasingProposal");
     const { readAssistantOriginal } = await import("../../assistantImageAttachments");
     const review = await loadVendorPurchasingProposal(owner,args.proposalId,args.proposalFingerprint);
     const file = await readAssistantOriginal(owner,review.original.attachmentId);

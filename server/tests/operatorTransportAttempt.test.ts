@@ -69,9 +69,9 @@ test("preflight serialization failure is internal, not a network attempt", async
 test("real decision recovery records exactly the two fetches and flags only the retry", async () => {
   // Importing the default resolver requires a URL; this test injects its own resolver.
   process.env.DATABASE_URL ??= "postgresql://unused:unused@127.0.0.1:1/unused_test";
-  const { ConfiguredAssistantOperatorDecisionProvider } = await import("../services/assistant/operatorDecisionProvider");
+  const { CleanAssistantOperatorDecisionProvider } = await import("../services/assistant/operatorDecisionProvider");
   const config = request(false).providerConfig!;
-  const provider = new ConfiguredAssistantOperatorDecisionProvider("fixture", adapter, { resolveProvider: async () => config } as any);
+  const provider = new CleanAssistantOperatorDecisionProvider("fixture", adapter, { resolveProvider: async () => config } as any);
   let n = 0;
   stub(async () => Response.json({ status: "completed", output: [{ type: "message", content: ++n === 1 ? "<think>" : "Finished." }] }));
   await measureOperatorTurn("fixture", async () => {

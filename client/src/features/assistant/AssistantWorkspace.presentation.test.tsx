@@ -7,10 +7,8 @@ jest.mock("@/lib/apiConfig", () => ({ apiUrl: (path: string) => path }));
 import { apiFetchBlob } from "@/lib/queryClient";
 jest.mock("@/lib/queryClient", () => ({ ...jest.requireActual<typeof import("@/lib/queryClient")>("@/lib/queryClient"), apiFetchBlob: jest.fn() }));
 jest.mock("./AssistantWorkspaceProvider", () => ({ useAssistantWorkspace: () => ({}) }));
-const submitOrderSelection = jest.fn();
-jest.mock("@/hooks/useAssistantApi", () => ({ useSubmitAssistantOrderOptionSelections: () => ({ mutate: submitOrderSelection, isPending: false, isSuccess: false, isError: false }) }));
 
-import { AssistantMessageContent, pendingPickupConfirmationForReply, ResultCards, responsePresentationForCards } from "./AssistantWorkspace";
+import { AssistantMessageContent, ResultCards, responsePresentationForCards } from "./AssistantWorkspace";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -26,7 +24,7 @@ function toggleLookups(container: HTMLElement) {
   act(() => button.click());
 }
 
-function render(cards: any[], options: { diagnosticsEnabled?: boolean; correlationId?: string; presentation?: any; responseState?: any; onRetry?: () => void; onSubmitSuggestion?: (prompt: string) => void; onCreatePlan?: (turnId: string) => Promise<unknown>; onConfirmPlan?: (input: any) => Promise<unknown>; executionPlans?: Record<string, any>; conversationId?: string } = {}) {
+function render(cards: any[], options: { diagnosticsEnabled?: boolean; correlationId?: string; presentation?: any; responseState?: any; onRetry?: () => void; onCreatePlan?: (turnId: string) => Promise<unknown>; onConfirmPlan?: (input: any) => Promise<unknown>; executionPlans?: Record<string, any>; conversationId?: string } = {}) {
   const container = document.createElement("div");
   document.body.appendChild(container);
   const root = createRoot(container);
@@ -34,13 +32,6 @@ function render(cards: any[], options: { diagnosticsEnabled?: boolean; correlati
   return { container, root };
 }
 
-test("a plain yes binds only one awaiting governed pickup plan", () => {
-  const plans = { turn_pickup: { turnId: "turn_pickup", confirmationToken: "token", plan: { id: "plan_pickup", action: "fulfillment.record_pickup", status: "awaiting_confirmation", planVersion: 1 } } };
-  expect(pendingPickupConfirmationForReply("yes", plans)).toEqual({ planId: "plan_pickup", expectedPlanVersion: 1, confirmationToken: "token" });
-  expect(pendingPickupConfirmationForReply("yes", plans, [{kind:"missing_information", details:{reviewKind:"vendor_purchasing"}} as any])).toBeNull();
-  expect(pendingPickupConfirmationForReply("yes", { ...plans, second: { turnId: "second", confirmationToken: "token2", plan: { id: "plan_second", action: "fulfillment.record_pickup", status: "awaiting_confirmation", planVersion: 1 } } })).toBeNull();
-  expect(pendingPickupConfirmationForReply("yes", { turn_quote: { turnId: "turn_quote", confirmationToken: "token", plan: { id: "plan_quote", action: "quotes.add_internal_note", status: "awaiting_confirmation", planVersion: 1 } } })).toBeNull();
-});
 
 describe("Assistant workspace presentation", () => {
   afterEach(() => document.body.innerHTML = "");
@@ -199,29 +190,11 @@ describe("Assistant workspace presentation", () => {
     expect(container.textContent).toContain("ACM Tester · Quantity: 1 · 12 × 12 in");
     expect(container.textContent).toContain("Thickness");
     expect(container.textContent).toContain("Contour Cutting");
+    expect(container.querySelector('button, input, select, [role="radio"]')).toBeNull();
     expect(container.textContent).toContain("Default");
-    expect(container.textContent).toContain("Use remaining defaults");
-    expect(container.querySelector("button")?.textContent).not.toContain("session_1");
     act(() => root.unmount());
   });
 
-
-  test("a clickable print-side answer continues the same versioned PO proposal without error treatment", () => {
-    submitOrderSelection.mockClear();
-    const { container, root } = render([orderLookup, { kind: "order_option_selection", title: "Order options needed", summary: "Should these signs be single-sided or double-sided?", sourceLinks: [], details: { orderOptionSelection: {
-      orderIntakeSessionId: "same_po_session", expectedIntakeVersion: "a".repeat(64), lineIndex: 1, productId: "yard", productName: "Yard Signs", pbv2TreeVersionId: "yard_tree", quantity: 28,
-      dimensions: { widthIn: 24, heightIn: 18, unit: "in" }, helperText: "Choose below or type your answer in this conversation.", groups: [{ nodeId: "actual_print_node", label: "Print Sides", question: "Should these signs be single-sided or double-sided?", choices: [{ valueId: "front_only", label: "Single-Sided", isDefault: true }, { valueId: "front_back", label: "Double-Sided" }] }],
-    } } }], { conversationId: "conversation_1" });
-    expect(container.textContent).toContain("Should these signs be single-sided or double-sided?");
-    expect(container.textContent).not.toContain(orderLookup.summary);
-    expect(container.querySelectorAll('[role="radio"][aria-checked="true"]')).toHaveLength(0);
-    expect(container.textContent).not.toContain("Try again");
-    expect(container.textContent).not.toContain("yard_tree");
-    act(() => (container.querySelectorAll('[role="radio"]')[1] as HTMLButtonElement).click());
-    expect(submitOrderSelection).toHaveBeenCalledTimes(1);
-    expect(submitOrderSelection).toHaveBeenCalledWith(expect.objectContaining({ conversationId: "conversation_1", orderIntakeSessionId: "same_po_session", expectedIntakeVersion: "a".repeat(64), lineIndex: 1, productId: "yard", pbv2TreeVersionId: "yard_tree", selections: [{ nodeId: "actual_print_node", valueId: "front_back" }], useRemainingDefaults: false }));
-    act(() => root.unmount());
-  });
 
   test("renders search results as compact rows while retaining server presentation metadata", () => {
     const cards = [
@@ -234,9 +207,10 @@ describe("Assistant workspace presentation", () => {
     act(() => root.unmount());
   });
 
-  test("keeps diagnostic tool names and correlation IDs behind authorized disclosure", () => {
+  test("keeps diagnostic tool names and correlation IDs behind authorized disclosure", async () => {
+    (globalThis as any).fetch = jest.fn(async () => ({ ok: true, json: async () => ({ success: true, data: [{ referenceId: "corr_123", operatorRuntime: { toolName: "navigation.get_current_context" } }] }) }));
     const cards = [
-      { kind: "provider_unavailable", title: "navigation.get_current_context", summary: "I couldn't safely interpret that request.", sourceLinks: [], toolStatus: "failed" },
+      { kind: "provider_unavailable", title: "navigation.get_current_context", summary: "I couldn't safely interpret that request.", sourceLinks: [], toolStatus: "failed", details: { diagnosticReference: "corr_123" } },
     ];
     const normal = render(cards, { presentation: "diagnostic", responseState: { kind: "retryable_failure", retryable: true, diagnosticsAvailable: true } });
     expect(normal.container.textContent).not.toContain("navigation.get_current_context");
@@ -246,7 +220,7 @@ describe("Assistant workspace presentation", () => {
     const authorized = render(cards, { diagnosticsEnabled: true, correlationId: "corr_123", presentation: "diagnostic", responseState: { kind: "retryable_failure", retryable: true, diagnosticsAvailable: true } });
     expect(authorized.container.textContent).toContain("Technical diagnostics");
     const button = authorized.container.querySelector("button") as HTMLButtonElement;
-    act(() => button.click());
+    await act(async () => button.click());
     expect(authorized.container.textContent).toContain("navigation.get_current_context");
     expect(authorized.container.textContent).toContain("corr_123");
     act(() => authorized.root.unmount());
@@ -329,7 +303,7 @@ describe("Assistant workspace presentation", () => {
     const { container, root } = render(cards, { diagnosticsEnabled: true, responseState: { kind: "validation_error", retryable: false, diagnosticsAvailable: true } });
     const button = Array.from(container.querySelectorAll("button")).find((candidate) => candidate.textContent === "Technical diagnostics") as HTMLButtonElement;
     await act(async () => { button.click(); await Promise.resolve(); });
-    expect(container.textContent).toContain("Technical diagnostics are unavailable. Reference: pic-2957ab77-f9bc-4cc5-a18b-bfc8cb421aca");
+    expect(container.textContent).toContain("Technical diagnostics could not be loaded. Reference: pic-2957ab77-f9bc-4cc5-a18b-bfc8cb421aca");
     expect(container.textContent).not.toContain("Loading technical diagnostics");
     act(() => root.unmount());
   });
@@ -408,8 +382,7 @@ describe("Assistant workspace presentation", () => {
     act(() => root.unmount());
   });
 
-  test("renders a useful operational order card and submits suggested prompts as normal messages", () => {
-    const onSubmitSuggestion = jest.fn();
+  test("renders a useful operational order card without specialist actions", () => {
     const { container, root } = render([
       {
         kind: "order_summary", title: "Order summary", summary: "Order 20002 is in production.", sourceLinks: [{ label: "Order 20002", href: "/orders/order-1" }],
@@ -422,28 +395,10 @@ describe("Assistant workspace presentation", () => {
           suggestedPrompts: [{ id: "show_line_item_details", label: "Show line-item details", prompt: "Show line-item details for Order 20002.", intent: "lookup", presentationPriority: 1 }],
         },
       },
-    ], { presentation: "record_summary", onSubmitSuggestion });
+    ], { presentation: "record_summary" });
     toggleLookups(container);
     expect(container.textContent).toContain("24 finished sq ft");
-    const button = Array.from(container.querySelectorAll("button")).find((candidate) => candidate.textContent === "Show line-item details") as HTMLButtonElement;
-    act(() => button.click());
-    expect(onSubmitSuggestion).toHaveBeenCalledWith("Show line-item details for Order 20002.");
     expect(container.textContent).toContain("Authoritative print completion is unavailable.");
-    act(() => root.unmount());
-  });
-
-  test("submits server-provided due-summary suggestions as normal messages", () => {
-    const onSubmitSuggestion = jest.fn();
-    const { container, root } = render([
-      {
-        kind: "order_due_summary", title: "Order due summary", summary: "2 orders are overdue.", sourceLinks: [{ label: "Order ORD-20002", href: "/orders/order-1" }],
-        details: { suggestedPrompts: [{ id: "show-incomplete-lines", label: "Show incomplete line items", prompt: "Show incomplete line items for overdue orders.", intent: "production_reporting", presentationPriority: 1 }] },
-      },
-    ], { presentation: "analytical", onSubmitSuggestion });
-    toggleLookups(container);
-    const button = Array.from(container.querySelectorAll("button")).find((candidate) => candidate.textContent === "Show incomplete line items") as HTMLButtonElement;
-    act(() => button.click());
-    expect(onSubmitSuggestion).toHaveBeenCalledWith("Show incomplete line items for overdue orders.");
     act(() => root.unmount());
   });
 
@@ -464,7 +419,7 @@ describe("Assistant workspace presentation", () => {
     expect(container.textContent).toContain("Inactive · PBV2 DRAFT · Unpublished");
     expect(container.textContent).toContain("48 × 96 in");
     expect(container.textContent).toContain("Rotation: Allowed");
-    expect(container.textContent).toContain("Route: Flatbed");
+    expect(container.textContent).toContain("Production route: Flatbed");
     expect(container.textContent).toContain("$25.00");
     expect(container.textContent).toContain("$14.75");
     expect(container.querySelectorAll("tbody tr")).toHaveLength(4);

@@ -1,7 +1,7 @@
 import {
   ASSISTANT_OPERATOR_MAX_STEPS, cleanOperatorDecisionSchema, resolveAiOperatorMaxSteps,
   type AssistantOperatorDecisionProvider, type AssistantOperatorObservation, type AssistantOperatorRunResult,
-  type AssistantOperatorRuntime, type AssistantOperatorToolExecutor,
+  type AssistantOperatorRunInput, type AssistantOperatorToolExecutor,
 } from "./operatorRuntime";
 import { measureOperatorTool, recordFinalDecisionDuration, recordResponseParseFailure, recordToolEvidence } from "./operatorTurnMetrics";
 
@@ -13,7 +13,7 @@ export class CleanAssistantOperatorRuntime {
     private readonly maxSteps = resolveAiOperatorMaxSteps(),
   ) {}
 
-  async run(input: Parameters<AssistantOperatorRuntime["run"]>[0]): Promise<AssistantOperatorRunResult> {
+  async run(input: AssistantOperatorRunInput): Promise<AssistantOperatorRunResult> {
     const { trustedContext, signal, taskId } = input;
     const observations: AssistantOperatorObservation[] = [];
     const released: AssistantOperatorObservation[] = [];

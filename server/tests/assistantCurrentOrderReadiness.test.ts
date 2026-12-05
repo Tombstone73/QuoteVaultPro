@@ -2,7 +2,7 @@ import { expect, jest, test } from "@jest/globals";
 import { assistantContextEnvelopeSchema } from "@shared/assistantContracts";
 import { createCurrentOrderReadinessTool, currentReadinessResult, describeCurrentReadiness } from "../services/assistant/currentOrderReadinessTool";
 import { AssistantOrchestrationService } from "../services/assistant/orchestration";
-import { AssistantOperatorRuntime } from "../services/assistant/operatorRuntime";
+import { CleanAssistantOperatorRuntime } from "../services/assistant/cleanOperatorRuntime";
 
 const name = "orders.current_readiness";
 const goal = "Why are these lights red?";
@@ -15,7 +15,7 @@ const order = { id: "one", orderNumber: "15", displayNumber: null, proofStatus: 
 test("the operator's answer is grounded in the current order, not a guessed cause or an inferred override", async () => {
   const read = jest.fn(async () => order);
   const service = new AssistantOrchestrationService({ [name]: createCurrentOrderReadinessTool(read) });
-  const runtime = new AssistantOperatorRuntime({ decide: async ({ observations }) => {
+  const runtime = new CleanAssistantOperatorRuntime({ decide: async ({ observations }) => {
     if (!observations.length) return { kind: "call_tools", calls: [{ toolName: name, arguments: {} }] };
     return { kind: "complete", response: describeCurrentReadiness(observations[0].result?.data) };
   } }, { catalog: ctx => service.catalog(ctx), execute: ({ toolName, arguments: args, context: ctx }) => service.executeTool(toolName, args, ctx) });

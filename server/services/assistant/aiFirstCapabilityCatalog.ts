@@ -1,13 +1,74 @@
 import { z } from "zod";
 import { assistantProductionCommandAllowlist } from "./execution/commandRegistry";
 import { assistantToolNameValues } from "@shared/assistantContracts";
-import {
-  assistantIntentCapabilityIdValues,
-  assistantIntentDomainValues,
-  assistantIntentModeValues,
-  assistantIntentOperationValues,
-  type AssistantIntentCapabilityId,
-} from "./aiFirstIntentPlannerContract";
+export const assistantIntentOperationValues = [
+  "lookup",
+  "report",
+  "explain",
+  "create",
+  "update",
+  "continue_session",
+  "correct",
+  "select_candidate",
+  "accept_recommendation",
+  "request_confirmation",
+  "execute_go",
+  "general_conversation",
+  "unrelated_conversation",
+  "clarify",
+  "unsupported",
+] as const;
+export type AssistantIntentOperation = (typeof assistantIntentOperationValues)[number];
+
+export const assistantIntentDomainValues = [
+  "products",
+  "quotes",
+  "orders",
+  "production",
+  "fulfillment",
+  "billing",
+  "payments",
+  "customers",
+  "reporting",
+  "system",
+  "conversation",
+  "unknown",
+] as const;
+export type AssistantIntentDomain = (typeof assistantIntentDomainValues)[number];
+
+export const assistantIntentModeValues = ["read", "mutation", "none"] as const;
+export type AssistantIntentMode = (typeof assistantIntentModeValues)[number];
+
+/** These values are capability identifiers, not model-callable tool names. */
+export const assistantIntentCapabilityIdValues = [
+  "assistant_capabilities",
+  "system_guide",
+  "search_customers",
+  "search_products",
+  "search_orders",
+  "operational_summary",
+  "read_tooling",
+  "canonical_product_intent_compiler",
+  "products_workflow",
+  "clone_product",
+  "update_inactive_product",
+  "update_existing_product",
+  "replace_product_matrix",
+  "replace_product_tiers",
+  "create_quote",
+  "update_quote",
+  "convert_quote",
+  "create_order",
+  "update_order",
+  "orders_workflow",
+  "production_operations",
+  "fulfillment_operations",
+  "billing_operations",
+  "payment_operations",
+  "crm_management",
+  "general_conversation",
+] as const;
+export type AssistantIntentCapabilityId = (typeof assistantIntentCapabilityIdValues)[number];
 
 export const assistantCapabilityInputContractValues = ["original_message", "trusted_context", "structured_action"] as const;
 export const assistantCapabilityContextRequirementValues = ["none", "current_entity", "active_session"] as const;

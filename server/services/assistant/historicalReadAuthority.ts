@@ -1,5 +1,4 @@
 import type { AssistantConversationDetailRecord } from './assistantService';
-import type { AssistantOperatorTask } from './operatorTaskContext';
 import { assistantToolRegistry, isAuthorizedForAssistantTool } from './toolRegistry';
 
 const record = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -7,7 +6,7 @@ const definitions = Array.from(assistantToolRegistry.values());
 
 /** Check the whole history before releasing any part: a cardless later turn,
  * user reply, or task summary can repeat facts from a previous tool. */
-export function mayReplayRegisteredReads(conversation: AssistantConversationDetailRecord, task: AssistantOperatorTask | null, permissions: readonly string[], title: (toolName: string) => string): boolean {
+export function mayReplayRegisteredReads(conversation: AssistantConversationDetailRecord, task: { workingSummary: string | null; semanticChanges: Record<string, unknown> } | null, permissions: readonly string[], title: (toolName: string) => string): boolean {
   const finance = isAuthorizedForAssistantTool('finance_read', { permissions });
   const allReadPolicies = definitions.every(tool => isAuthorizedForAssistantTool(tool.requiredPermission, { permissions }));
   // The repository returns at most 500 messages. Missing ancestors can carry
@@ -25,7 +24,7 @@ export function mayReplayRegisteredReads(conversation: AssistantConversationDeta
     if (message.role !== 'assistant') continue;
     // Older planner/continuation responses can be prose without the Operator
     // read-result cards. Missing origin is not evidence of a public answer.
-    if (!allReadPolicies && message.provider !== 'operator_runtime' && !message.structuredCards?.length) return false;
+    if (!allReadPolicies && (!task || !message.structuredCards?.length)) return false;
     for (const value of message.structuredCards ?? []) {
       const card = record(value);
       if ((record(card.details).reviewKind === 'vendor_purchasing' || String(record(card.plan).action ?? '').startsWith('purchasing.')) &&

@@ -74,6 +74,20 @@ describe("Assistant composer", () => {
     }
   });
 
+  test.each([
+    ["new_chat_required", 409, "New chat"],
+    ["turn_busy", 409, "Wait for it to finish"],
+    ["turn_stale", 409, "Review the latest messages"],
+    ["history_forbidden", 403, "access to this history"],
+    ["reservation_unavailable", 503, "before retrying"],
+    ["replay_unavailable", 503, "before retrying"],
+  ] as const)("shows safe recovery for %s", (code, status, hint) => {
+    const message = assistantTurnFailureMessage(new ApiRequestError("internal details", status, code, "ref_123"));
+    expect(message).toContain(hint);
+    expect(message).toContain("ref_123");
+    expect(message).not.toContain("internal details");
+  });
+
   test("preserves pasted Markdown-table rows and submits the original multiline body", () => {
     const view = renderComposer();
     const textarea = view.container.querySelector("textarea") as HTMLTextAreaElement;

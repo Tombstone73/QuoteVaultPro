@@ -14,7 +14,7 @@ const reread = jest.fn(async()=>({buffer:bytes}));
 const source = jest.fn(async()=>({...original,buffer:bytes}));
 const write = jest.fn(async()=>({outcome:"associated",purchaseOrderId:"po",poNumber:"PO-1",documentId:"receipt"}));
 const apply = jest.fn(async(_input:unknown,precondition:(trx:typeof tx)=>Promise<void>)=>{await precondition(tx);return write();});
-jest.unstable_mockModule("../services/assistant/vendorPurchasingBinding",()=>({loadVendorPurchasingProposal:async()=>review}));
+jest.unstable_mockModule("../services/assistant/historicalPurchasingProposal",()=>({loadVendorPurchasingProposal:async()=>review}));
 jest.unstable_mockModule("../services/assistant/vendorPurchasingStore",()=>({lockVendorPurchasingProposal:lock}));
 jest.unstable_mockModule("../services/assistantImageAttachments",()=>({readAssistantOriginal:source}));
 jest.unstable_mockModule("../services/artwork/ArtworkFileAccessService",()=>({readArtworkFileForOrganization:reread}));

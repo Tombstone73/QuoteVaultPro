@@ -8,14 +8,15 @@ const { DrizzleAssistantRepository } = await import("../storage/assistant.repo")
 const dialect = new PgDialect();
 
 describe("persisted Assistant conversation history", () => {
-  test.each([undefined, "model_driven_v1"] as const)("writes mode %s only on explicit creation and reads the owned pin", async operatorMode => {
+  test("ordinary creation always stores the evidence format and reads it in owner scope", async () => {
+    const operatorMode = "model_driven_v1";
     const scope = { organizationId: "org_1", userId: "user_1" };
-    const row = { id: "conversation_1", orgId: scope.organizationId, userId: scope.userId, operatorMode: operatorMode ?? null };
+    const row = { id: "conversation_1", orgId: scope.organizationId, userId: scope.userId, operatorMode };
     const values = jest.fn(() => ({ returning: async () => [row] }));
     insert.mockReturnValueOnce({ values });
     const repo = new DrizzleAssistantRepository();
-    expect((await repo.createConversation({ ...scope, operatorMode })).operatorMode).toBe(operatorMode);
-    expect(values).toHaveBeenCalledWith({ orgId: scope.organizationId, userId: scope.userId, ...(operatorMode ? { operatorMode } : {}) });
+    expect((await repo.createConversation(scope)).operatorMode).toBe(operatorMode);
+    expect(values).toHaveBeenCalledWith({ orgId: scope.organizationId, userId: scope.userId, operatorMode });
     const where = jest.fn(() => ({ limit: async () => [row] }));
     select.mockReturnValueOnce({ from: () => ({ where }) }).mockReturnValueOnce({ from: () => ({ where: () => ({ orderBy: () => ({ limit: async () => [] }) }) }) });
     expect((await repo.getConversation({ ...scope, conversationId: row.id }))?.operatorMode).toBe(operatorMode);

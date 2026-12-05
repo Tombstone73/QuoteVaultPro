@@ -1,8 +1,8 @@
 import { expect, jest, test } from "@jest/globals";
 import { assistantContextEnvelopeSchema } from "@shared/assistantContracts";
 import { OpenAiCompatibleBugReviewProvider } from "../services/ai/providers/configuredProvider";
-import { ConfiguredAssistantOperatorDecisionProvider } from "../services/assistant/operatorDecisionProvider";
-import { AssistantOperatorRuntime } from "../services/assistant/operatorRuntime";
+import { CleanAssistantOperatorDecisionProvider } from "../services/assistant/operatorDecisionProvider";
+import { CleanAssistantOperatorRuntime } from "../services/assistant/cleanOperatorRuntime";
 import { AssistantOrchestrationService } from "../services/assistant/orchestration";
 import { createAssistantOrderSearchToolAdapters } from "../services/assistant/orderSearchTools";
 import { measureOperatorTurn } from "../services/assistant/operatorTurnMetrics";
@@ -10,8 +10,8 @@ import { measureOperatorTurn } from "../services/assistant/operatorTurnMetrics";
 test("native Chat calls page through an authorized PH read and finish with plain text", async () => {
   const list = jest.fn(async (_org: string, { page }: { page: number }) => ({ items: [{ id: `order-${page}`, orderNumber: `TEST-${page}`, state: "open", status: "new", total: "9.00", createdAt: new Date("2026-01-01"), priority: "normal", customer: { id: "customer-a", companyName: "Fixture" } }], totalCount: 2, page, pageSize: 1, totalPages: 2, hasNext: page === 1, hasPrev: page === 2 }));
   const service = new AssistantOrchestrationService(createAssistantOrderSearchToolAdapters({ getAllOrdersPaginated: list } as any));
-  const provider = new ConfiguredAssistantOperatorDecisionProvider("org-a", new OpenAiCompatibleBugReviewProvider(), { resolveProvider: async () => ({ enabled: true, provider: "openai", endpoint: "https://api.openai.com/v1/chat/completions", model: "gpt-4o-mini", apiKey: "synthetic", providerMode: "printershero_managed" }) } as any);
-  const runtime = new AssistantOperatorRuntime(provider, { catalog: c => service.catalog(c).filter(t => t.name === "orders.search"), execute: ({ toolName, arguments: args, context }) => service.executeTool(toolName, args, context) });
+  const provider = new CleanAssistantOperatorDecisionProvider("org-a", new OpenAiCompatibleBugReviewProvider(), { resolveProvider: async () => ({ enabled: true, provider: "openai", endpoint: "https://api.openai.com/v1/chat/completions", model: "gpt-4o-mini", apiKey: "synthetic", providerMode: "printershero_managed" }) } as any);
+  const runtime = new CleanAssistantOperatorRuntime(provider, { catalog: c => service.catalog(c).filter(t => t.name === "orders.search"), execute: ({ toolName, arguments: args, context }) => service.executeTool(toolName, args, context) });
   const trace = jest.spyOn(console, "info").mockImplementation(() => {});
   let step = 0;
   const wire = jest.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {

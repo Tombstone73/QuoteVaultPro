@@ -1,6 +1,6 @@
 import { types } from "node:util";
 import { buildAssistantVisionMessages } from "./assistantVisionPayload";
-import { clarificationFunction, genericClarificationFunction, decodeClarification } from "./operatorClarification";
+import { clarificationFunction, decodeClarification } from "./operatorClarification";
 import {
   AiProviderResponseError,
   AiProviderTimeoutError,
@@ -487,8 +487,8 @@ export class OpenAiCompatibleBugReviewProvider implements AiProviderAdapter {
       const providerFunctions = request.toolCatalog.map((tool, index) => ({ providerName: nativeFunctionName(index, tool.name), tool }));
       const providerFunctionNames = new Map(providerFunctions.map(({ providerName, tool }) => [providerName, tool.name]));
       const functions = providerFunctions.map(({ providerName: name, tool }) => ({ name, description: `${tool.name}: ${tool.description}`, parameters: chat ? tool.inputSchema ?? { type: "object", properties: {} } : deepSeekFunctionParameters(tool.inputSchema) }));
-      if (request.clarificationSource !== undefined) {
-        functions.push(request.genericClarification ? genericClarificationFunction : clarificationFunction);
+      if (request.allowClarification) {
+        functions.push(clarificationFunction);
         providerFunctionNames.set(clarificationFunction.name, clarificationFunction.name);
       }
       const messages = [{ role: "system", content: request.system }, ...buildAssistantVisionMessages({ surface: chat ? "chat" : "responses", history: request.conversationMessages, currentText: request.user, currentImages: request.currentImages })];
@@ -534,7 +534,7 @@ export class OpenAiCompatibleBugReviewProvider implements AiProviderAdapter {
         const choice = body?.choices?.[0];
         attempt.reason = diagnosticEnum(choice?.finish_reason, ["stop", "length", "content_filter", "tool_calls", "function_call"]);
         attempt.outputItemTypes = Array.isArray(choice?.message?.tool_calls) ? choice.message.tool_calls.slice(0, 32).map((call: any) => diagnosticEnum(call?.type, ["function"])) : choice?.message ? ["message"] : [];
-        const result = parseNativeChat(body, providerFunctionNames, attempt.model, attempt.requestSequence ?? undefined, request.clarificationSource, request.genericClarification);
+        const result = parseNativeChat(body, providerFunctionNames, attempt.model, attempt.requestSequence ?? undefined, request.allowClarification);
         attempt.responseStatus = "completed";
         result.requestMetadata.transportAttempt = attempt;
         result.model = config.model;
@@ -608,7 +608,7 @@ export class OpenAiCompatibleBugReviewProvider implements AiProviderAdapter {
       }
       const ask = functionCalls.findIndex(call => call.name === clarificationFunction.name);
       if (ask !== -1) return { provider: config.provider, model: config.model, operatorClarification: true,
-        rawText: decodeClarification(decodedFunctionCalls[ask]!.arguments, request.clarificationSource, functionCalls.length, request.genericClarification), requestMetadata: { ...responseMetadata, transportAttempt: attempt } };
+        rawText: decodeClarification(decodedFunctionCalls[ask]!.arguments, request.allowClarification, functionCalls.length), requestMetadata: { ...responseMetadata, transportAttempt: attempt } };
       const rawText = functionCalls.length
         ? JSON.stringify({ kind: "call_tools", calls: decodedFunctionCalls.map((call) => ({ toolName: call.toolName, arguments: call.arguments })), workingSummary: "Continuing authorized investigation." })
         : terminalText ? JSON.stringify({ kind: "complete", response: terminalText }) : "";
@@ -679,7 +679,7 @@ function validCallId(id: unknown): id is string {
   return typeof id === "string" && /^[A-Za-z0-9_.:-]{1,256}$/.test(id);
 }
 
-function parseNativeChat(body: any, names: Map<string, string>, model: string, sequence?: number, clarificationSource?: string, genericClarification?: boolean): AiProviderResponse {
+function parseNativeChat(body: any, names: Map<string, string>, model: string, sequence?: number, allowClarification?: boolean): AiProviderResponse {
   const reject = (kind: "malformed_response" | "truncated_output" | "provider_protocol_failure" = "malformed_response"): never => {
     throw new AiProviderResponseError({ provider: "openai", model, kind, message: "Invalid native Chat Completions response." });
   };
@@ -707,7 +707,7 @@ function parseNativeChat(body: any, names: Map<string, string>, model: string, s
     return { toolName: names.get(fn.name)!, arguments: decoded.arguments };
   });
   const ask = batch.findIndex(call => call.function.name === clarificationFunction.name);
-  if (ask !== -1) return { ...result, operatorClarification: true, rawText: decodeClarification(calls[ask]!.arguments, clarificationSource, calls.length, genericClarification) };
+  if (ask !== -1) return { ...result, operatorClarification: true, rawText: decodeClarification(calls[ask]!.arguments, allowClarification, calls.length) };
   result.rawText = JSON.stringify({ kind: "call_tools", calls });
   const continuation = { functionCalls: batch.map((call, i) => ({ callId: call.id, toolName: calls[i]!.toolName })) };
   const tool_calls = batch.map(({ id, function: fn }) => ({ id, type: "function", function: { name: fn.name, arguments: fn.arguments } }));

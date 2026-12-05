@@ -22,11 +22,10 @@ import { canonicalOrderOperations } from "../orders/canonicalOrderOperations";
 import { calculateQuoteOrderTotals, getOrganizationTaxSettings } from "../../quoteOrderPricing";
 import { resolveProductMeasurement } from "@shared/productMeasurementMode";
 import { priceLineItem } from "../pricing/PricingService";
-import { directOrderRequestText, isDirectOrderRequest, parseOrderQuantity } from "./orderIntakeParsing";
 import { orderIntakePricingFailure } from "./orderIntakePricing";
-import { acceptAssistantOrderDefaults, assistantOrderOptionQuestion, acceptsAssistantOrderDefaults, canonicalDefaultOrderSelections, isAssistantOrderOptionQuestion, orderIntakeOptionGroups, resolveAssistantOrderSelections, unresolvedAssistantOrderOptionGroups, type AssistantOrderOptionGroup, type AssistantOrderSelectionSource } from "./orderIntakeSelections";
+import { acceptAssistantOrderDefaults, assistantOrderOptionQuestion, canonicalDefaultOrderSelections, orderIntakeOptionGroups, resolveAssistantOrderSelections, unresolvedAssistantOrderOptionGroups, type AssistantOrderOptionGroup, type AssistantOrderSelectionSource } from "./orderIntakeSelections";
 import { fingerprintDirectOrderProposal } from "./orderProposalFingerprint";
-import { purchaseOrderCorrection, purchaseOrderLineTotal, type PurchaseOrderPrice, type PurchaseOrderRequestedLine } from "./purchaseOrderCorrections";
+import { purchaseOrderLineTotal, type PurchaseOrderPrice, type PurchaseOrderRequestedLine } from "./purchaseOrderCorrections";
 import { hasAdminOrOwnerOperationalRole } from "@shared/roleAccess";
 import { resolveLineItemEffectivePricing } from "@shared/lineItemPriceOverrides";
 import { mergePricingIntoSpecsJson } from "../../lib/lineItemPricingPersistence";
@@ -83,22 +82,6 @@ const configuredSelectionsForPlan = (result: Awaited<ReturnType<typeof priceLine
   });
   return selections.sort((left, right) => left.groupId.localeCompare(right.groupId) || left.valueId.localeCompare(right.valueId));
 };
-const parseDimensions = (message: string) => {
-  const match = message.match(/(\d+(?:\.\d+)?)\s*(?:in(?:ches)?|\")?\s*(?:x|×)\s*(\d+(?:\.\d+)?)\s*(?:in(?:ches)?|\")?/i);
-  return match ? { width: Number(match[1]), height: Number(match[2]) } : null;
-};
-const parseDueDate = (message: string) => {
-  const match = message.match(/\bdue\s+(\d{4}-\d{2}-\d{2})\b/i);
-  return match && !Number.isNaN(Date.parse(match[1])) ? new Date(`${match[1]}T00:00:00.000Z`).toISOString() : null;
-};
-
-function findNamed<T extends { id: string; name?: string | null; companyName?: string | null }>(message: string, rows: T[], field: "name" | "companyName") {
-  const text = normalized(message);
-  const matches = rows.filter((row) => typeof row[field] === "string" && text.includes(normalized(String(row[field]))))
-    .sort((a, b) => String(b[field]).length - String(a[field]).length);
-  return matches.length === 1 || (matches.length > 1 && String(matches[0][field]).length > String(matches[1][field]).length) ? matches[0] : null;
-}
-
 export type AssistantOrderCard = { kind: "order_intake_summary" | "missing_information" | "order_option_selection" | "action_proposal"; title: string; summary: string; sourceLinks: Array<{ label: string; href: string }>; plan?: Record<string, unknown>; details?: Record<string, unknown> };
 
 /**
@@ -164,7 +147,8 @@ export class OrderIntakeService {
     const optionQuestions: Array<{ line: DirectLine; groups: AssistantOrderOptionGroup[] }> = [];
     if (!intake.customerId && !intake.contactId) missing.push("Select the customer or contact.");
     if (!wanted.length) missing.push("Add at least one Order line.");
-    for (const [index, entry] of wanted.entries()) {
+    for (let index = 0; index < wanted.length; index++) {
+      const entry = wanted[index]!;
       if (!entry.productId || !entry.quantity) { missing.push(`Line ${index + 1}: select an active product and positive quantity.`); continue; }
       if (entry.overridePriceCents != null && !entry.overrideReason) { missing.push(`Line ${index + 1}: confirm the manual price override reason.`); continue; }
       try {
@@ -272,102 +256,6 @@ export class OrderIntakeService {
     return this.directPreview(session.id, validation.proposal);
   }
 
-  async respond(input: { organizationId: string; userId: string; conversationId: string; message: string; pendingRequest?: string | null }): Promise<{ handled: boolean; response: string; cards: AssistantOrderCard[] }> {
-    const po = await this.continuePurchaseOrder(input);
-    if (po.handled) return po;
-    if (/\b(?:update|change|edit)\b[\s\S]{0,40}\border\b/i.test(input.message)) return this.prepareUpdate(input);
-    if (/\b(?:convert|turn)\b[\s\S]{0,40}\bquote\b[\s\S]{0,40}\b(?:order|into)\b|\bconvert\s+quote\s+\S+\s+(?:to|into)\s+order\b/i.test(input.message)) return this.prepareConversion(input);
-    if (input.pendingRequest && !isDirectOrderRequest(input.message)) {
-      const session = await this.latestCollectingDirectSession(input);
-      if (session) return this.continueDirect(input, session);
-    }
-    const message = directOrderRequestText(input.message, input.pendingRequest);
-    if (!message) return { handled: false, response: "", cards: [] };
-    const [customerRows, contactRows, productRows] = await Promise.all([
-      db.select({ id: customers.id, companyName: customers.companyName }).from(customers).where(eq(customers.organizationId, input.organizationId)),
-      db.select({ id: customerContacts.id, firstName: customerContacts.firstName, lastName: customerContacts.lastName, email: customerContacts.email, customerId: customerContacts.customerId }).from(customerContacts).where(eq(customerContacts.organizationId, input.organizationId)),
-      db.select({ id: products.id, name: products.name }).from(products).where(and(eq(products.organizationId, input.organizationId), eq(products.isActive, true))),
-    ]);
-    const customer = findNamed(message, customerRows, "companyName");
-    const contact = contactRows.find((row) => normalized(message).includes(normalized(`${row.firstName} ${row.lastName}`))) ?? null;
-    const product = findNamed(message, productRows, "name");
-    const dimensions = parseDimensions(message);
-    const quantity = parseOrderQuantity(message);
-    const missing = [!customer && !contact && "Customer/company or contact", !product && "Product", !dimensions && "Finished width and height", !quantity && "Quantity"].filter(Boolean) as string[];
-    if (missing.length) return { handled: true, response: `I need ${missing.join(", ")} before I can prepare an order preview. I will not guess records or dimensions.`, cards: [{ kind: "missing_information", title: "Order information needed", summary: `Please provide: ${missing.join(", ")}.`, sourceLinks: [], details: { missing } }] };
-    let line: DirectLine;
-    let optionResolutionFailure: { code: string; summary: string; groups: AssistantOrderOptionGroup[] } | null = null;
-    let unresolvedOptionGroups: AssistantOrderOptionGroup[] = [];
-    try {
-      line = await this.newDirectLine(input.organizationId, product!.id, product!.name ?? "Product", quantity!, dimensions!.width, dimensions!.height);
-      const snapshot = await this.loadDirectSnapshot(input.organizationId, line);
-      const resolved = resolveAssistantOrderSelections({ tree: snapshot.tree, existingSelections: line.pbv2Selections, message });
-      if (resolved.ok) {
-        line = {
-          ...line,
-          pbv2Selections: resolved.selections,
-          pbv2SelectionSources: Object.fromEntries(resolved.resolvedSelectionKeys.map((key) => [key, "explicit" as const])),
-        };
-        if (acceptsAssistantOrderDefaults(message)) {
-          const accepted = acceptAssistantOrderDefaults({ tree: snapshot.tree, selections: line.pbv2Selections, selectionSources: line.pbv2SelectionSources });
-          line = { ...line, pbv2Selections: accepted.selections, pbv2SelectionSources: accepted.selectionSources };
-        }
-        unresolvedOptionGroups = unresolvedAssistantOrderOptionGroups({ tree: snapshot.tree, selections: line.pbv2Selections, selectionSources: line.pbv2SelectionSources });
-      }
-      else optionResolutionFailure = { code: resolved.code, summary: resolved.summary, groups: resolved.groups };
-    } catch (error) {
-      const summary = error instanceof AssistantOrderIntakeError ? error.message : "This product's active pricing configuration is unavailable. No order proposal was created.";
-      return { handled: true, response: summary, cards: [{ kind: "missing_information", title: "Order pricing information needed", summary, sourceLinks: [], details: { code: "ORDER_PRICING_UNAVAILABLE" } }] };
-    }
-    const session = await this.createSession(input, { kind: "direct", customerId: customer?.id ?? null, customerName: customer?.companyName ?? `${contact!.firstName} ${contact!.lastName}`.trim(), contactId: contact?.id ?? null, dueDate: parseDueDate(message), lines: [line] });
-    if (optionResolutionFailure) return this.directPricingBlocker(input.organizationId, line, { valid: false, code: optionResolutionFailure.code, summary: optionResolutionFailure.summary }, optionResolutionFailure.groups);
-    if (unresolvedOptionGroups.length > 0) return this.unresolvedOptionsBlocker(input.organizationId, session.id, line, unresolvedOptionGroups);
-    const proposal = await this.revalidateCreateProposal({ organizationId: input.organizationId, orderIntakeSessionId: session.id, expectedProposalFingerprint: "" });
-    if (!proposal.valid) {
-      return this.directPricingBlocker(input.organizationId, line, proposal);
-    }
-    return this.directPreview(session.id, proposal.proposal);
-  }
-
-  async continuePurchaseOrder(input: { organizationId: string; userId: string; conversationId: string; message: string }): Promise<{ handled: boolean; response: string; cards: AssistantOrderCard[] }> {
-    const correction = purchaseOrderCorrection(input.message);
-    const [session] = await db.select().from(assistantOrderIntakeSessions).where(and(
-      eq(assistantOrderIntakeSessions.organizationId, input.organizationId), eq(assistantOrderIntakeSessions.userId, input.userId),
-      eq(assistantOrderIntakeSessions.conversationId, input.conversationId), inArray(assistantOrderIntakeSessions.status, ["collecting", "preview_ready"]),
-      sql`${assistantOrderIntakeSessions.intakeJson}->'purchaseOrder' is not null`,
-    )).orderBy(desc(assistantOrderIntakeSessions.updatedAt)).limit(1);
-    const intake = session?.intakeJson as DirectIntake | undefined;
-    if (!session || intake?.kind !== "direct" || !intake.purchaseOrder) return { handled: false, response: "", cards: [] };
-    if (!correction.explicit) {
-      if (session.status === "collecting" && intake.lines.length === 1) {
-        const line = intake.lines[0]!;
-        const snapshot = await this.loadDirectSnapshot(input.organizationId, line);
-        const resolved = resolveAssistantOrderSelections({ tree: snapshot.tree, existingSelections: line.pbv2Selections, message: input.message });
-        if (!resolved.ok || resolved.resolvedSelectionKeys.length || acceptsAssistantOrderDefaults(input.message) || isAssistantOrderOptionQuestion(input.message)) return this.continueDirect(input, session);
-      }
-      return { handled: false, response: "", cards: [] };
-    }
-    const source = { ...intake.purchaseOrder, pricingChoice: correction.usePoPricing ? "po" as const : intake.purchaseOrder.pricingChoice };
-    if (correction.productName && source.requestedLines?.length === 1) {
-      // Resolve the requested name against this tenant's active catalog anew.
-      // Rebuild selections from the PO, never carry another product's schema.
-      return this.prepareFromPurchaseOrder({ ...input, customerName: intake.customerName, dueDate: intake.dueDate, source,
-        lines: source.requestedLines.map(line => ({ ...line, productName: correction.productName! })) });
-    }
-    const productClarification = source.requestedLines ? "Identify which PO line should use that product." : "Reinspect the attached PO to rebuild its requested items and price basis; this older proposal did not retain that evidence.";
-    if (correction.productName) source.optionConflict = productClarification;
-    const next = await this.createPurchaseOrderSession(input, { ...intake, purchaseOrder: source });
-    if (correction.productName) return { handled: true, response: `${productClarification} The previous GO proposal is no longer valid.`, cards: [{ kind: "missing_information", title: "PO line needed", summary: productClarification, sourceLinks: [] }] };
-    const validation = await this.revalidateCreateProposal({ organizationId: input.organizationId, orderIntakeSessionId: next.id, expectedProposalFingerprint: "" });
-    if (!validation.valid && validation.code === "ORDER_OPTIONS_UNRESOLVED" && intake.lines.length === 1) {
-      const line = intake.lines[0]!;
-      const snapshot = await this.loadDirectSnapshot(input.organizationId, line);
-      return this.unresolvedOptionsBlocker(input.organizationId, next.id, line, unresolvedAssistantOrderOptionGroups({ tree: snapshot.tree, selections: line.pbv2Selections, selectionSources: line.pbv2SelectionSources }));
-    }
-    if (!validation.valid) return { handled: true, response: validation.summary, cards: [{ kind: "missing_information", title: "Purchase order information needed", summary: validation.summary, sourceLinks: [], details: { code: validation.code } }] };
-    return this.directPreview(next.id, validation.proposal);
-  }
-
   private async assertPurchaseOrderPricingPermission(organizationId: string, userId: string, database: Pick<typeof db, "select"> = db) {
     const [membership] = await database.select({ role: userOrganizations.role }).from(userOrganizations).where(and(eq(userOrganizations.organizationId, organizationId), eq(userOrganizations.userId, userId))).limit(1);
     if (!hasAdminOrOwnerOperationalRole(membership?.role)) throw new AssistantOrderIntakeError("ORDER_PRICE_OVERRIDE_FORBIDDEN", "Using PO selling prices requires the existing Order pricing override permission. No canonical-price GO proposal will replace this charge decision.");
@@ -386,17 +274,6 @@ export class OrderIntakeService {
       if (!session) throw new AssistantOrderIntakeError("SESSION_CREATE_FAILED", "Unable to store the PO proposal.");
       return session;
     });
-  }
-
-  private async latestCollectingDirectSession(input: { organizationId: string; userId: string; conversationId: string }) {
-    const rows = await db.select().from(assistantOrderIntakeSessions).where(and(
-      eq(assistantOrderIntakeSessions.organizationId, input.organizationId),
-      eq(assistantOrderIntakeSessions.userId, input.userId),
-      eq(assistantOrderIntakeSessions.conversationId, input.conversationId),
-      eq(assistantOrderIntakeSessions.status, "collecting"),
-    )).orderBy(desc(assistantOrderIntakeSessions.updatedAt)).limit(1);
-    const session = rows[0];
-    return session && (session.intakeJson as Intake)?.kind === "direct" ? session : null;
   }
 
   private async loadDirectSnapshot(organizationId: string, line: DirectLine) {
@@ -424,37 +301,6 @@ export class OrderIntakeService {
     const physical = measurement.physicalDimensions;
     if (measurement.requiresEnteredDimensions && (!(physical.widthIn>0) || !(physical.heightIn>0))) throw new AssistantOrderIntakeError("ORDER_DIMENSIONS_REQUIRED","This product requires valid finished dimensions.");
     return { productId, productName, quantity, width:physical.widthIn, height:physical.heightIn, pbv2TreeVersionId: treeVersion.id, pbv2Selections: canonicalDefaultOrderSelections(treeVersion.treeJson as OptionTreeV2) };
-  }
-
-  private async continueDirect(input: { organizationId: string; userId: string; conversationId: string; message: string }, session: AssistantOrderIntakeSessionRow): Promise<{ handled: boolean; response: string; cards: AssistantOrderCard[] }> {
-    const intake = session.intakeJson as DirectIntake;
-    if (intake.lines.length !== 1) return { handled: true, response: "This order configuration is incomplete. Start a fresh order request.", cards: [{ kind: "missing_information", title: "Order pricing information needed", summary: "The pending order has an unsupported line configuration.", sourceLinks: [], details: { code: "ORDER_INTAKE_INVALID" } }] };
-    const line = intake.lines[0];
-    const snapshot = await this.loadDirectSnapshot(input.organizationId, line);
-    const unresolved = unresolvedAssistantOrderOptionGroups({ tree: snapshot.tree, selections: line.pbv2Selections, selectionSources: line.pbv2SelectionSources });
-    if (unresolved.length === 0) {
-      const ready = await this.revalidateCreateProposal({ organizationId: input.organizationId, orderIntakeSessionId: session.id, expectedProposalFingerprint: "" });
-      return ready.valid ? this.directPreview(session.id, ready.proposal) : this.directPricingBlocker(input.organizationId, line, ready);
-    }
-    if (isAssistantOrderOptionQuestion(input.message)) return this.unresolvedOptionsBlocker(input.organizationId, session.id, line, unresolved);
-    const resolution = resolveAssistantOrderSelections({ tree: snapshot.tree, existingSelections: line.pbv2Selections, message: input.message, requiredSelectionKeys: unresolved.map((group) => group.selectionKey) });
-    if (!resolution.ok) return this.unresolvedOptionsBlocker(input.organizationId, session.id, line, unresolved, resolution.summary);
-    let nextLine: DirectLine = {
-      ...line,
-      pbv2Selections: resolution.selections,
-      pbv2SelectionSources: { ...(line.pbv2SelectionSources ?? {}), ...Object.fromEntries(resolution.resolvedSelectionKeys.map((key) => [key, "explicit" as const])) },
-    };
-    if (acceptsAssistantOrderDefaults(input.message) && !intake.purchaseOrder?.optionConflict) {
-      const accepted = acceptAssistantOrderDefaults({ tree: snapshot.tree, selections: nextLine.pbv2Selections, selectionSources: nextLine.pbv2SelectionSources });
-      nextLine = { ...nextLine, pbv2Selections: accepted.selections, pbv2SelectionSources: accepted.selectionSources };
-    }
-    const remaining = unresolvedAssistantOrderOptionGroups({ tree: snapshot.tree, selections: nextLine.pbv2Selections, selectionSources: nextLine.pbv2SelectionSources });
-    const nextIntake: DirectIntake = { ...intake, lines: [nextLine], ...(intake.purchaseOrder ? { purchaseOrder: this.reconcileOptionConflict(intake.purchaseOrder, nextLine) } : {}) };
-    await this.saveClarifiedIntake(input, session, nextIntake);
-    if (remaining.length > 0) return this.unresolvedOptionsBlocker(input.organizationId, session.id, nextLine, remaining);
-    const after = await this.revalidateCreateProposal({ organizationId: input.organizationId, orderIntakeSessionId: session.id, expectedProposalFingerprint: "" });
-    if (!after.valid) return this.directPricingBlocker(input.organizationId, nextLine, after);
-    return this.directPreview(session.id, after.proposal);
   }
 
   private async unresolvedOptionsBlocker(organizationId: string, sessionId: string, line: DirectLine, groups: AssistantOrderOptionGroup[], explanation?: string) {
@@ -568,38 +414,6 @@ export class OrderIntakeService {
       { kind: "order_intake_summary" as const, title: "Order preview", summary: proposal.summary, sourceLinks: [], details: proposal },
       { kind: "action_proposal" as const, title: "Create order", summary: "Creates one Order and its canonical linked draft Invoice. Production intake remains deferred until a separate scheduling action.", sourceLinks: [], plan: { action: "orders.create", orderIntakeSessionId: sessionId, proposalFingerprint: proposal.proposalFingerprint } },
     ] };
-  }
-
-  private async prepareUpdate(input: { organizationId: string; userId: string; conversationId: string; message: string }) {
-    const orderNumber = input.message.match(/\border\s*#?([A-Za-z0-9-]+)\b/i)?.[1];
-    const dueDate = parseDueDate(input.message);
-    if (!orderNumber || !dueDate) return { handled: true, response: "Please provide the order number and a due date (for example, update order 20015 due 2026-08-01).", cards: [{ kind: "missing_information" as const, title: "Editable order update needed", summary: "An order number and due date are required.", sourceLinks: [] }] };
-    const order = await storage.getOrderById(input.organizationId, orderNumber).catch(() => null) as any;
-    const resolved = order ?? (await db.select({ id: orders.id, displayNumber: orders.displayNumber, orderNumber: orders.orderNumber, status: orders.status }).from(orders).where(and(eq(orders.organizationId, input.organizationId), eq(orders.displayNumber, orderNumber))).limit(1))[0];
-    if (!resolved || String(resolved.status).toLowerCase() !== "new") return { handled: true, response: "Only orders still in the canonical new state can be edited through the assistant.", cards: [{ kind: "missing_information" as const, title: "Order is not editable", summary: "Open the order editor for non-new orders.", sourceLinks: [] }] };
-    const session = await this.createSession(input, { kind: "update", orderId: resolved.id, orderNumber: resolved.displayNumber ?? String(resolved.orderNumber), dueDate });
-    const fingerprint = hash({ kind: "update", orderId: resolved.id, dueDate, status: resolved.status });
-    await db.update(assistantOrderIntakeSessions).set({ status: "preview_ready", proposalFingerprint: fingerprint, updatedAt: new Date() }).where(eq(assistantOrderIntakeSessions.id, session.id));
-    return { handled: true, response: "I prepared one editable-order due-date update. Production, fulfillment, billing, and line items will remain unchanged.", cards: [{ kind: "order_intake_summary" as const, title: "Order update preview", summary: `Order ${resolved.displayNumber ?? resolved.orderNumber} due date will change to ${dueDate.slice(0, 10)}.`, sourceLinks: [{ label: `Open Order ${resolved.displayNumber ?? resolved.orderNumber}`, href: `/orders/${resolved.id}` }], details: { orderId: resolved.id, dueDate } }, { kind: "action_proposal" as const, title: "Update editable order", summary: "Updates only this order’s due date.", sourceLinks: [], plan: { action: "orders.update_editable", orderIntakeSessionId: session.id, proposalFingerprint: fingerprint } }] };
-  }
-
-  private async prepareConversion(input: { organizationId: string; userId: string; conversationId: string; message: string }) {
-    const quoteNumber = input.message.match(/\bquote\s*#?([A-Za-z0-9-]+)\b/i)?.[1];
-    if (!quoteNumber) return { handled: true, response: "Please identify the quote number to convert. I will prepare a deferred-production order preview without repricing it.", cards: [{ kind: "missing_information" as const, title: "Quote number needed", summary: "Provide the quote number to convert.", sourceLinks: [] }] };
-    const [quote] = await db.select({ id: quotes.id, quoteNumber: quotes.quoteNumber, displayNumber: quotes.displayNumber, convertedToOrderId: quotes.convertedToOrderId })
-      .from(quotes).where(and(eq(quotes.organizationId, input.organizationId), eq(quotes.displayNumber, quoteNumber))).limit(1);
-    if (!quote || quote.convertedToOrderId) return { handled: true, response: "That quote is unavailable for conversion. Open the quote to review its current state.", cards: [{ kind: "missing_information" as const, title: "Convertible quote needed", summary: "The selected quote was not found or is already converted.", sourceLinks: [] }] };
-    const session = await this.createSession(input, { kind: "conversion", quoteId: quote.id, quoteNumber: quote.displayNumber ?? String(quote.quoteNumber), dueDate: parseDueDate(input.message) });
-    const proposal = await this.revalidateCreateProposal({ organizationId: input.organizationId, orderIntakeSessionId: session.id, expectedProposalFingerprint: "" });
-    if (!proposal.valid) throw new AssistantOrderIntakeError(proposal.code, proposal.summary);
-    await db.update(assistantOrderIntakeSessions).set({ status: "preview_ready", proposalFingerprint: proposal.proposal.proposalFingerprint, updatedAt: new Date() }).where(eq(assistantOrderIntakeSessions.id, session.id));
-    return { handled: true, response: "I prepared a quote-conversion preview. It preserves the quote’s price, tax, options, and line grouping and creates no production jobs.", cards: [{ kind: "order_intake_summary" as const, title: "Quote conversion preview", summary: proposal.proposal.summary, sourceLinks: [{ label: `Open Quote ${quote.displayNumber ?? quote.quoteNumber}`, href: `/quotes/${quote.id}` }], details: proposal.proposal }, { kind: "action_proposal" as const, title: "Convert quote to order", summary: "Converts this quote once with production explicitly deferred.", sourceLinks: [], plan: { action: "quotes.convert_to_order", orderIntakeSessionId: session.id, proposalFingerprint: proposal.proposal.proposalFingerprint } }] };
-  }
-
-  private async createSession(input: { organizationId: string; userId: string; conversationId: string }, intake: Intake) {
-    const [session] = await db.insert(assistantOrderIntakeSessions).values({ organizationId: input.organizationId, userId: input.userId, conversationId: input.conversationId, quoteId: intake.kind === "conversion" ? intake.quoteId : null, createdByUserId: input.userId, intakeJson: intake }).returning();
-    if (!session) throw new AssistantOrderIntakeError("SESSION_CREATE_FAILED", "Unable to store the order proposal.");
-    return session;
   }
 
   private async load(organizationId: string, id: string): Promise<AssistantOrderIntakeSessionRow> {

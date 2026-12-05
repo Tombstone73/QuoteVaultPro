@@ -1,6 +1,4 @@
 import {
-  assistantProviderPlanSchema,
-  type AssistantProviderPlan,
   type AssistantToolName,
   type AssistantToolResultEnvelope,
 } from "@shared/assistantContracts";
@@ -14,9 +12,6 @@ import {
   type AssistantToolDefinition,
   type AssistantTrustedToolContext,
 } from "./toolRegistry";
-import { canonicalOrderNumberLookup } from "@shared/documentNumbering";
-
-export const ASSISTANT_MAX_TOOL_CALLS_PER_TURN = 5;
 
 export type AssistantToolFailureCategory =
   | "timeout"
@@ -114,11 +109,6 @@ export interface AssistantToolExecution {
   coreResultSucceeded?: boolean;
 }
 
-export interface AssistantOrchestrationResult {
-  plan: AssistantProviderPlan;
-  executions: AssistantToolExecution[];
-}
-
 function safeOperationalMetadata(toolName: AssistantToolName, result: AssistantToolResultEnvelope): AssistantToolExecutionAudit["operationalMetadata"] | undefined {
   if (!toolName.startsWith("investigation.") || !result.data || typeof result.data !== "object") return undefined;
   const data = result.data as Record<string, any>;
@@ -129,24 +119,6 @@ function safeOperationalMetadata(toolName: AssistantToolName, result: AssistantT
 }
 
 export type AssistantToolAuditWriter = (event: AssistantToolExecutionAudit) => Promise<void> | void;
-
-/** Keep compatibility coercion at the one provider-boundary field that needs
- * it.  Shared tool schemas remain strict and no other assistant argument gains
- * number-to-string coercion. */
-export function normalizeAssistantToolArguments(toolName: AssistantToolName, value: unknown): unknown {
-  if (toolName !== "orders.get_summary" || !value || typeof value !== "object" || Array.isArray(value)) return value;
-  const args = value as Record<string, unknown>;
-  const orderId = typeof args.orderId === "string" ? args.orderId : undefined;
-  const candidate = args.orderNumber ?? args.number ?? args.displayNumber ?? args.order;
-  const normalized = canonicalOrderNumberLookup(candidate);
-  if (normalized) return { ...(orderId ? { orderId } : {}), orderNumber: normalized.databaseValue };
-  if (typeof args.orderNumber === "number") {
-    const orderNumber = args.orderNumber;
-    if (!Number.isFinite(orderNumber) || !Number.isSafeInteger(orderNumber) || orderNumber < 0) return args;
-    return { ...(orderId ? { orderId } : {}), orderNumber: String(orderNumber) };
-  }
-  return orderId ? { orderId } : args;
-}
 
 function primitiveType(value: unknown): string {
   if (value === null) return "null";
@@ -189,60 +161,24 @@ export class AssistantOrchestrationService {
   catalog(context?: Pick<AssistantTrustedToolContext, "permissions">): Array<{ name: AssistantToolName; description: string; inputSchema?: Record<string, unknown> }> {
     return Array.from(this.registry.values()).filter((tool) => !context || isAuthorizedForAssistantTool(tool.requiredPermission, context)).map((tool) => ({
       name: tool.name,
-      description: tool.name === "search.global"
-        ? `${tool.description} Use search only for genuinely unresolved discovery; never rediscover an entity already supplied by trusted task or page context. For known product discovery, set entityType to product.`
-        : tool.description,
+      description: tool.description,
       ...(tool.providerInputSchema ? { inputSchema: tool.providerInputSchema } : {}),
     }));
   }
 
-  /** Low-level bounded read invocation for the iterative Operator Runtime.
-   * Unlike executePlan, this lets the runtime request the next step only after
-   * observing the prior result. It cannot execute mutations because the
-   * registry contains read-only tools only. */
+  /** Dispatch one read through its registered schema, authorization and deadline. */
   async executeTool(
     toolName: string,
     args: Record<string, unknown>,
     trustedContext: Omit<AssistantTrustedToolContext, "signal">,
   ): Promise<AssistantToolExecution> {
-    return this.executeCall(toolName as AssistantToolName, args, trustedContext);
-  }
-
-  /**
-   * A provider plan gets one bounded, non-recursive execution pass.  A tool is
-   * never given access to the registry, so it cannot invoke another tool.
-   */
-  async executePlan(rawPlan: unknown, trustedContext: Omit<AssistantTrustedToolContext, "signal">): Promise<AssistantOrchestrationResult> {
-    const plan = assistantProviderPlanSchema.parse(rawPlan);
-    if (plan.toolCalls.length > ASSISTANT_MAX_TOOL_CALLS_PER_TURN) {
-      // Defensive in case the shared plan schema changes later.
-      throw new Error(`Assistant plan exceeds the ${ASSISTANT_MAX_TOOL_CALLS_PER_TURN}-tool limit.`);
-    }
-    if (plan.intent === "unsupported_write" || plan.clarificationRequired) {
-      return { plan, executions: [] };
-    }
-
-    const executions: AssistantToolExecution[] = [];
-    for (const call of plan.toolCalls) {
-      // Intentionally sequential: the hard turn bound and adapters' individual
-      // timeouts are easier to audit and cannot turn into a fan-out DoS.
-      executions.push(await this.executeCall(call.toolName, call.arguments, trustedContext));
-    }
-    return { plan, executions };
-  }
-
-  private async executeCall(
-    toolName: AssistantToolName,
-    args: Record<string, unknown>,
-    trustedContext: Omit<AssistantTrustedToolContext, "signal">,
-  ): Promise<AssistantToolExecution> {
     const started = Date.now();
-    const tool = this.registry.get(toolName);
+    const tool = this.registry.get(toolName as AssistantToolName);
     if (!tool) {
       await this.audit({
         correlationId: trustedContext.correlationId,
-        toolName,
-        ...readAuditIdentity(toolName),
+        toolName: toolName as AssistantToolName,
+        ...readAuditIdentity(toolName as AssistantToolName),
         toolVersion: "v1",
         auditCategory: "assistant_rejected_tool",
         status: "rejected",
@@ -256,8 +192,7 @@ export class AssistantOrchestrationService {
     }
     // Identity-shaped model arguments are discarded rather than accepted; the
     // adapter sees only server-derived scope, actor, and permission context.
-    const normalizedArgs = normalizeAssistantToolArguments(tool.name, stripUntrustedModelIdentity(args));
-    const parsedInput = tool.inputSchema.safeParse(normalizedArgs);
+    const parsedInput = tool.inputSchema.safeParse(stripUntrustedModelIdentity(args));
     if (!parsedInput.success) {
       return this.reject(tool, trustedContext, started, "invalid_arguments", "The tool request could not be validated.", "rejected", safeValidationDiagnostic(parsedInput.error));
     }

@@ -22,35 +22,7 @@ jest.unstable_mockModule("../storage/assistant.repo", () => ({
 }));
 jest.unstable_mockModule("../services/assistant/assistantCapabilities", () => ({
   OrganizationAssistantCapabilityResolver: class {},
-  getAssistantCapabilityProjection: async () => ({
-    productionCommands: ["quotes.add_internal_note", "products.create_inactive_draft", "products.update_inactive_draft"],
-    commandPermissions: {
-      "quotes.add_internal_note": "assistant.quotes.add_internal_note",
-      "products.create_inactive_draft": "assistant.products.create_inactive_draft",
-      "products.update_inactive_draft": "assistant.products.update_inactive_draft",
-    },
-    readTools: ["search.global", "customers.get_summary", "orders.get_summary", "products.get_summary", "reports.operational_summary", "navigation.get_current_context"],
-  }),
-  assistantCapabilityProductionCommands: ["quotes.add_internal_note", "products.create_inactive_draft", "products.update_inactive_draft"],
-  assistantCapabilityCommandPermissions: {
-    "quotes.add_internal_note": "assistant.quotes.add_internal_note",
-    "products.create_inactive_draft": "assistant.products.create_inactive_draft",
-    "products.update_inactive_draft": "assistant.products.update_inactive_draft",
-  },
-  assistantCapabilityCommandDescriptions: {
-    "quotes.add_internal_note": "add an internal quote note after your confirmation",
-    "products.create_inactive_draft": "help create an inactive product draft after your confirmation",
-    "products.update_inactive_draft": "update an inactive product draft after your confirmation",
-  },
-  isAssistantCapabilityProductionCommand: (value: string) => ["quotes.add_internal_note", "products.create_inactive_draft", "products.update_inactive_draft"].includes(value),
-  assistantCapabilityReadTools: [
-    "search.global",
-    "customers.get_summary",
-    "orders.get_summary",
-    "products.get_summary",
-    "reports.operational_summary",
-    "navigation.get_current_context",
-  ],
+  getAssistantCapabilityProjection: async () => ({ readTools: [], preparationTools: [] }),
 }));
 
 let registerAssistantRoutes: any;
@@ -102,7 +74,7 @@ function buildService() {
   };
 }
 
-function buildApp(service: any, options: { authenticated?: boolean; withTenant?: boolean; admin?: boolean; orgRole?: string; orgId?: string; reportResolutionService?: any; repository?: any; canonicalProductIntentRouter?: any } = {}) {
+function buildApp(service: any, options: { authenticated?: boolean; withTenant?: boolean; admin?: boolean; orgRole?: string; orgId?: string } = {}) {
   const app = express();
   app.use(express.json({ limit: INVOICE_LOGO_JSON_BODY_LIMIT_BYTES, verify: (req, _res, body) => { (req as express.Request & { rawBody?: Buffer }).rawBody = body; } }));
   const authenticated = jest.fn((req: any, res: any, next: any) => {
@@ -123,9 +95,6 @@ function buildApp(service: any, options: { authenticated?: boolean; withTenant?:
   registerAssistantRoutes(app, { isAuthenticated: authenticated, tenantContext, isAdmin }, {
     enablement: { isEnabled: async () => true },
     service,
-    reportResolutionService: options.reportResolutionService,
-    repository: options.repository,
-    canonicalProductIntentRouter: options.canonicalProductIntentRouter,
   });
   return { app, authenticated, tenantContext, isAdmin };
 }
@@ -157,41 +126,36 @@ describe("assistant routes", () => {
     const ordinary = { ...conversation, id: "ordinary", lastMessagePreview: "legacy excerpt" };
     service.listConversations.mockResolvedValueOnce([pinned, ordinary]);
     const listed = (await request(app).get("/api/assistant/conversations").expect(200)).body.data;
-    expect(listed[0]).toMatchObject({ title: "Staff title", operatorMode: "model_driven_v1", lastMessagePreview: null });
-    expect(listed[1].lastMessagePreview).toBe("legacy excerpt");
+    expect(listed[0]).toMatchObject({ title: "Staff title", lastMessagePreview: null });
+    expect(listed[1].lastMessagePreview).toBeNull();
   });
 
-  test("model-driven opt-in requires DEV, rollout, and trusted staff; neither updates nor turns can set a pin", async () => {
-    const env = jest.replaceProperty(process, "env", { ...process.env, APP_ENV: "development", RAILWAY_ENVIRONMENT: "dev", RAILWAY_ENVIRONMENT_NAME: "dev", APP_PUBLIC_WEB_ORIGIN: "https://dev.printershero.com", AI_MODEL_DRIVEN_OPERATOR_ENABLED: "true" });
-    try {
-      const service = buildService(), { app } = buildApp(service, { orgRole: "employee" });
-      const url = "/api/assistant/conversations", pin = { operatorMode: "model_driven_v1" };
-      const capabilities = async () => (await request(app).get("/api/assistant/capabilities").expect(200)).body.data;
-      expect((await capabilities()).modelDrivenChatAvailable).toBe(true);
-      service.createConversation.mockResolvedValueOnce({ ...conversation, ...pin });
-      expect((await request(app).post(url).send(pin).expect(201)).body.data.operatorMode).toBe(pin.operatorMode);
-      expect(service.createConversation).toHaveBeenCalledWith({ organizationId: "org_1", userId: "user_1" }, pin);
-      await request(app).post(url).send(pin).expect(503);
-      await request(app).patch(`${url}/conversation_1`).send(pin).expect(400);
-      await request(app).post(`${url}/conversation_1/turns`).send({ ...turnBody(), ...pin }).expect(400);
-      await request(app).post(url).send({ operatorMode: "unknown" }).expect(400);
-      expect(service.updateConversation).not.toHaveBeenCalled();
-      expect(service.createTurn).not.toHaveBeenCalled();
-      await request(buildApp(service).app).post(url).send(pin).expect(403);
-      process.env.AI_MODEL_DRIVEN_OPERATOR_ENABLED = "false";
-      await request(app).post(url).send(pin).expect(403);
-      expect((await capabilities()).modelDrivenChatAvailable).toBeUndefined();
-      process.env.AI_MODEL_DRIVEN_OPERATOR_ENABLED = "true";
-      process.env.DB_ENV = "production";
-      await request(app).post(url).send(pin).expect(403);
-      delete process.env.DB_ENV;
-      process.env.RAILWAY_ENVIRONMENT_NAME = "production";
-      await request(app).post(url).set("Host", "dev.printershero.com").send(pin).expect(403);
-      delete process.env.RAILWAY_ENVIRONMENT_NAME;
-      await request(app).post(url).send(pin).expect(403);
-      expect(service.createConversation).toHaveBeenCalledTimes(2);
-      expect((await request(app).post(url).send({}).expect(201)).body.data.operatorMode).toBeUndefined();
-    } finally { env.restore(); }
+  test("ordinary creation needs no mode and rejects client opt-in", async () => {
+    const service = buildService(), { app } = buildApp(service);
+    await request(app).post("/api/assistant/conversations").send({ operatorMode: "model_driven_v1" }).expect(400);
+    await request(app).post("/api/assistant/conversations").send({}).expect(201);
+    expect(service.createConversation).toHaveBeenCalledTimes(1);
+  });
+
+  test("historical turns tell the client to start a new chat", async () => {
+    const service = buildService(), { app } = buildApp(service);
+    service.createTurn.mockRejectedValueOnce(new AssistantServiceError("ASSISTANT_NEW_CHAT_REQUIRED", "Historical conversation", 409));
+    const response = await request(app).post("/api/assistant/conversations/conversation_1/turns").send(turnBody()).expect(409);
+    expect(response.body.error).toMatchObject({ code: "new_chat_required", retryable: false });
+  });
+
+  test.each([
+    ["ASSISTANT_TURN_BUSY", 409, "turn_busy", true],
+    ["ASSISTANT_TURN_STALE", 409, "turn_stale", false],
+    ["ASSISTANT_READ_HISTORY_FORBIDDEN", 403, "history_forbidden", false],
+    ["ASSISTANT_REPLAY_UNAVAILABLE", 503, "replay_unavailable", true],
+    ["ASSISTANT_RESERVATION_UNAVAILABLE", 503, "reservation_unavailable", true],
+  ] as const)("returns a distinct actionable response for %s", async (serviceCode, status, code, retryable) => {
+    const service = buildService(), { app } = buildApp(service);
+    service.createTurn.mockRejectedValueOnce(new AssistantServiceError(serviceCode, "Turn rejected", status));
+    const response = await request(app).post("/api/assistant/conversations/conversation_1/turns").send(turnBody()).expect(status);
+    expect(response.body.error).toMatchObject({ code, retryable });
+    expect(response.headers["x-assistant-correlation-id"]).toBeTruthy();
   });
 
   test.each([13, 100])("forwards the complete %i-line Order and all attachment references through the real bounded JSON parser", async lineCount => {
@@ -229,56 +193,6 @@ describe("assistant routes", () => {
     expect(response.body.error.message).toContain("retained");
   });
 
-
-  test("requires a proposal version and passes scoped clickable answers to the existing continuation", async () => {
-    const service = buildService();
-    const result = await service.createTurn();
-    const submitOrderOptionSelections = jest.fn(async () => ({ ...result, status: "responded" }));
-    const { app } = buildApp({ ...service, submitOrderOptionSelections });
-    const body = { lineIndex: 1, productId: "product_1", pbv2TreeVersionId: "tree_1", expectedIntakeVersion: "a".repeat(64), selections: [{ nodeId: "sides", valueId: "front_back" }], useRemainingDefaults: false, context: { contextVersion: "v1", route: "/orders", pageTitle: "Orders", selectedRecordIds: [], activeFilters: [], capturedAt: NOW, unsavedChanges: false } };
-    await request(app).post("/api/assistant/conversations/conversation_1/order-option-selections/session_1").send({ ...body, expectedIntakeVersion: undefined }).expect(400);
-    expect(submitOrderOptionSelections).not.toHaveBeenCalled();
-    await request(app).post("/api/assistant/conversations/conversation_1/order-option-selections/session_1").send(body).expect(200);
-    expect(submitOrderOptionSelections).toHaveBeenCalledWith(expect.objectContaining({ organizationId: "org_1", userId: "user_1" }), "conversation_1", expect.objectContaining({ userId: "user_1" }), expect.objectContaining({ orderIntakeSessionId: "session_1", lineIndex: 1, expectedIntakeVersion: body.expectedIntakeVersion, selections: body.selections }));
-    for (const code of ["ORDER_OPTION_SELECTION_STALE", "ORDER_PROPOSAL_STALE", "ORDER_PRICING_UNAVAILABLE"]) {
-      submitOrderOptionSelections.mockImplementationOnce(async () => { throw Object.assign(new Error("stale"), { code }); });
-      const stale = await request(app).post("/api/assistant/conversations/conversation_1/order-option-selections/session_1").send(body).expect(409);
-      expect(stale.body.error.retryable).toBe(false);
-    }
-    await request(buildApp({ ...service, submitOrderOptionSelections }, { authenticated: false }).app).post("/api/assistant/conversations/conversation_1/order-option-selections/session_1").send(body).expect(401);
-  });
-
-  test("persists and returns the latest turn-bound canonical Product review after an interaction", async () => {
-    const proposalId = "11111111-1111-4111-8111-111111111111";
-    const fingerprint = "a".repeat(64);
-    const replaceCanonicalProductIntentCards = jest.fn(async (input: any) => ({
-      id: "message_2", conversationId: "conversation_1", turnId: "turn_1", role: "assistant", content: "Product draft updated.", createdAt: NOW,
-      structuredCards: input.cards,
-    }));
-    const canonicalProductIntentRouter = { interact: jest.fn(async () => ({
-      ok: true,
-      session: { proposalId, conversationId: "conversation_1" },
-      issues: [],
-      card: { title: "Create inactive draft: Yard Signs", revision: 5, fingerprint, readiness: { ready: true, blockers: [], questions: [] } },
-    })) };
-    const repository = { getConversation: jest.fn(async () => ({ ...conversation, messages: [{ role: "assistant", structuredCards: [{ kind: "canonical_product_intent_proposal", details: { proposalId } }] }] })), replaceCanonicalProductIntentCards };
-    const { app } = buildApp(buildService(), { repository, canonicalProductIntentRouter });
-
-    const response = await request(app).post("/api/assistant/conversations/conversation_1/product-intent-interactions").send({ proposalId, action: "dismiss_recommendation", actionId: "recommendation_1" }).expect(200);
-
-    expect(replaceCanonicalProductIntentCards).toHaveBeenCalledWith(expect.objectContaining({ organizationId: "org_1", userId: "user_1", conversationId: "conversation_1", proposalId }));
-    expect(response.body.data.cards).toEqual(expect.arrayContaining([expect.objectContaining({ kind: "action_proposal", proposal: expect.objectContaining({ turnId: "turn_1", proposalId, revision: 5, fingerprint }) })]));
-  });
-
-  test("rejects a canonical Product interaction bound to a different conversation", async () => {
-    const proposalId = "11111111-1111-4111-8111-111111111111";
-    const repository = { getConversation: jest.fn(async () => ({ ...conversation, messages: [{ role: "assistant", structuredCards: [{ kind: "canonical_product_intent_proposal", details: { proposalId } }] }] })), replaceCanonicalProductIntentCards: jest.fn() };
-    const canonicalProductIntentRouter = { interact: jest.fn(async () => ({ ok: true, session: { proposalId, conversationId: "conversation_other" }, issues: [], card: { title: "Draft", revision: 1, fingerprint: "b".repeat(64), readiness: { ready: false, blockers: [], questions: [] } } })) };
-    const { app } = buildApp(buildService(), { repository, canonicalProductIntentRouter });
-
-    await request(app).post("/api/assistant/conversations/conversation_1/product-intent-interactions").send({ proposalId, action: "dismiss_recommendation", actionId: "recommendation_1" }).expect(404);
-    expect(repository.replaceCanonicalProductIntentCards).not.toHaveBeenCalled();
-  });
 
   test("rejects diagnostic lookup before database access for unauthenticated, non-admin, and malformed requests", async () => {
     const service = buildService();
@@ -464,71 +378,4 @@ describe("assistant routes", () => {
     expect(service.createTurn).toHaveBeenCalledTimes(1);
   });
 
-  test("selects an opaque persisted candidate using only authenticated scope and server-derived actor", async () => {
-    const service = buildService();
-    const reportResolutionService = {
-      selectReportResolution: jest.fn(async () => ({
-        resolution: {
-          resolutionId: "resolution_1", conversationId: "conversation_1", version: 3, status: "resumed",
-          expiresAt: "2026-07-22T13:00:00.000Z", candidates: [
-            { candidateId: "candidate_1", companyName: "Bright Signs Marketing", matchReason: "Exact company match", companyLink: { label: "Open company", href: "/customers/customer_1", entityType: "customer", entityId: "customer_1" } },
-            { candidateId: "candidate_2", companyName: "Bright Signs of Ohio", matchReason: "Exact company match", companyLink: { label: "Open company", href: "/customers/customer_2", entityType: "customer", entityId: "customer_2" } },
-          ], cancellationAvailable: false,
-        },
-        continuation: {
-          resolutionId: "resolution_1", version: 3, status: "resumed", turnId: "turn_2", correlationId: "correlation_2",
-          message: { id: "message_3", role: "assistant", content: "Bright Signs Marketing's report is ready.", structuredCards: [], provider: "local", model: "analytics", correlationId: "correlation_2", createdAt: NOW },
-        },
-      })),
-    };
-    const { app } = buildApp(service, { reportResolutionService });
-
-    const response = await request(app)
-      .post("/api/assistant/report-resolutions/resolution_1/select")
-      .send({ candidateId: "candidate_1", expectedVersion: 2 })
-      .expect(200);
-
-    expect(response.body.success).toBe(true);
-    expect(reportResolutionService.selectReportResolution).toHaveBeenCalledWith(
-      { organizationId: "org_1", userId: "user_1" },
-      "resolution_1",
-      expect.objectContaining({ userId: "user_1" }),
-      { candidateId: "candidate_1", expectedVersion: 2 },
-    );
-  });
-
-  test("rejects company ids and identity-shaped selection input before continuation", async () => {
-    const service = buildService();
-    const reportResolutionService = { selectReportResolution: jest.fn() };
-    const { app } = buildApp(service, { reportResolutionService });
-
-    const response = await request(app)
-      .post("/api/assistant/report-resolutions/resolution_1/select")
-      .send({ candidateId: "candidate_1", expectedVersion: 2, companyId: "customer_attacker", organizationId: "org_attacker" })
-      .expect(400);
-
-    expect(response.body.error.code).toBe("context_invalid");
-    expect(reportResolutionService.selectReportResolution).not.toHaveBeenCalled();
-  });
-
-  test("returns the same safe error for tenant/user-hidden report resolutions", async () => {
-    const service = buildService();
-    const reportResolutionService = {
-      selectReportResolution: jest.fn(async () => {
-        throw { code: "REPORT_RESOLUTION_NOT_FOUND" };
-      }),
-    };
-    const { app } = buildApp(service, { reportResolutionService });
-
-    const response = await request(app)
-      .post("/api/assistant/report-resolutions/resolution_other_tenant/select")
-      .send({ candidateId: "candidate_1", expectedVersion: 2 })
-      .expect(404);
-
-    expect(response.body.error).toEqual({
-      code: "report_resolution_not_found",
-      message: "Report selection not found.",
-      retryable: false,
-    });
-  });
 });

@@ -2,7 +2,7 @@ import { expect, jest, test } from "@jest/globals";
 import { assistantContextEnvelopeSchema, assistantCurrentOrderStatusResultSchema } from "@shared/assistantContracts";
 import { createCurrentOrderStatusTool } from "../services/assistant/currentOrderStatusTool";
 import { AssistantOrchestrationService } from "../services/assistant/orchestration";
-import { AssistantOperatorRuntime } from "../services/assistant/operatorRuntime";
+import { CleanAssistantOperatorRuntime } from "../services/assistant/cleanOperatorRuntime";
 
 const name = "orders.current_status";
 const goal = "What is the status of this order?";
@@ -19,7 +19,7 @@ const row = { id: "order_fixture", orderNumber: "103", displayNumber: "O-103", s
 test("an order-page turn answers from the scoped PH result, not model arguments", async () => {
   const read = jest.fn(async (_org: string, _id: string) => row);
   const service = new AssistantOrchestrationService({ [name]: createCurrentOrderStatusTool(read) });
-  const runtime = new AssistantOperatorRuntime({ decide: async ({ observations }) => {
+  const runtime = new CleanAssistantOperatorRuntime({ decide: async ({ observations }) => {
     if (!observations.length) return { kind: "call_tools", calls: [{ toolName: name, arguments: {} }] };
     const data = assistantCurrentOrderStatusResultSchema.parse(observations[0].result?.data);
     return { kind: "complete", response: `Order ${data.orderNumber}: ${data.state} (${data.statusPillValue}).` };

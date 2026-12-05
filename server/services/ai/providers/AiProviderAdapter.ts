@@ -51,9 +51,8 @@ export interface AiProviderResponse {
 }
 
 export interface AiProviderOperatorRequest extends AiProviderRequest {
-  genericClarification?: boolean;
-  /** Original goal for source-span validation. Omitted for final synthesis. */
-  clarificationSource?: string;
+  /** Final synthesis must not offer any native functions, including clarification. */
+  allowClarification?: boolean;
   toolCatalog: ReadonlyArray<{ name: string; description: string; inputSchema?: Record<string, unknown> }>;
   /** Safe, in-memory sequence number for one bounded Operator turn. */
   operatorRequestSequence?: number;

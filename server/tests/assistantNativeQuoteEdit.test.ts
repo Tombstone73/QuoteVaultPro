@@ -206,7 +206,6 @@ function nativeApp(role = "employee", organizationId = scope.organizationId, aut
 }
 
 describe("ordinary model-driven turns through the real Quote dispatcher", () => {
-  beforeEach(() => { jest.replaceProperty(process, "env", { ...process.env, APP_ENV: "development", RAILWAY_ENVIRONMENT_NAME: "development", RAILWAY_ENVIRONMENT: "development", APP_PUBLIC_WEB_ORIGIN: "https://dev.printershero.com" }); });
   afterEach(() => { jest.restoreAllMocks(); });
   const owner = { organizationId: scope.organizationId, userId: scope.userId };
   const conversationId = "conversation_synthetic";
@@ -215,12 +214,14 @@ describe("ordinary model-driven turns through the real Quote dispatcher", () => 
 
   async function ordinaryService(decide: AssistantOperatorDecisionProvider["decide"]) {
     const { AssistantService } = await import("../services/assistant/assistantService");
-    const initial = { ...owner, id: conversationId, title: "Synthetic quote", status: "active", operatorMode: "model_driven_v1", lastActivityAt: now, createdAt: now, updatedAt: now, messages: [] };
+    const initial = { ...owner, id: conversationId, title: "New chat", status: "active" as const, lastActivityAt: now, createdAt: now, updatedAt: now, messages: [] };
     // Serialize at the storage boundary so reloading cannot read the provider's
     // in-process card or the original response object by reference.
-    let saved = JSON.stringify(initial);
+    let saved: string;
     const load = (): AssistantConversationDetailRecord => JSON.parse(saved);
     const repo = {
+      createConversation: async input => { const conversation = { ...initial, ...input, title: input.title ?? initial.title }; saved = JSON.stringify(conversation); return conversation; },
+      withTurnReservation: (_key, run) => run(new AbortController().signal),
       getConversation: async (key) => key.organizationId === owner.organizationId && key.userId === owner.userId && key.conversationId === conversationId ? load() : null,
       createFoundationTurn: jest.fn<AssistantRepository["createFoundationTurn"]>(async input => {
         const conversation = load();
@@ -231,12 +232,11 @@ describe("ordinary model-driven turns through the real Quote dispatcher", () => 
         saved = JSON.stringify(conversation);
         return { turnId: common.turnId, correlationId: input.correlationId, status: input.status ?? "responded", conversation, userMessage, assistantMessage };
       }),
-    } satisfies Pick<AssistantRepository, "getConversation" | "createFoundationTurn">;
-    const service = new AssistantService(repo as AssistantRepository,
+    } satisfies Pick<AssistantRepository, "createConversation" | "getConversation" | "createFoundationTurn" | "withTurnReservation">;
+    const service = new AssistantService(repo as unknown as AssistantRepository,
       { getCapabilities: async () => ({ enabled: true, toolsEnabled: true, providerConfigured: true }) },
-      undefined, undefined, undefined, undefined, undefined, () => ({ decide }),
-      undefined,
-      undefined, undefined, { resolveProvider: async () => ({ enabled: true, provider: "openai", endpoint: "https://provider.invalid", apiKey: "synthetic", model: "gpt-4o-mini", providerMode: "printershero_managed" }) } as any);
+      () => ({ decide }), { resolveProvider: async () => ({ enabled: true, provider: "openai", endpoint: "https://provider.invalid", apiKey: "synthetic", model: "gpt-4o-mini", providerMode: "printershero_managed" }) } as any);
+    expect(await service.createConversation(owner, {})).toMatchObject({ operatorMode: "model_driven_v1" });
     return { service, repo };
   }
 
@@ -281,6 +281,17 @@ describe("ordinary model-driven turns through the real Quote dispatcher", () => 
     expect(getQuoteById).toHaveBeenCalledWith(owner.organizationId, foreign.id);
     expect(turn.assistantMessage.content).toBe("That quote was not available.");
     expect(JSON.stringify(turn)).not.toContain(foreign.label);
+    expect(rows(assistantQuoteIntakeSessions)).toEqual([]);
+    expect(updateQuote).not.toHaveBeenCalled();
+  });
+
+  test("a provider failure produces a failed turn without preparing or editing a quote", async () => {
+    const original = clone(rows(quotes));
+    const { service, repo } = await ordinaryService(async () => { throw new Error("Provider unavailable"); });
+    const result = await service.createTurn(owner, conversationId, staff, { message: "Change the quote label.", context, attachmentIds: [] });
+    expect(result.status).toBe("failed");
+    expect(repo.createFoundationTurn).toHaveBeenCalledWith(expect.objectContaining({ mode: "model_driven_v1", status: "failed", structuredCards: [expect.objectContaining({kind: "tool_warning"})] }));
+    expect(rows(quotes)).toEqual(original);
     expect(rows(assistantQuoteIntakeSessions)).toEqual([]);
     expect(updateQuote).not.toHaveBeenCalled();
   });

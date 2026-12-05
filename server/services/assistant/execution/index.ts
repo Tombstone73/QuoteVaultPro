@@ -1,6 +1,5 @@
 export * from "./commandRegistry";
 export * from "./executionPlanningService";
-export * from "./intentDetection";
 export * from "./productInactiveDraftCommand";
 export * from "./productInactiveDraftExecutionCommand";
 export * from "./productInactiveDraftUpdateCommand";

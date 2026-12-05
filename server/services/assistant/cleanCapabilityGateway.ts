@@ -2,7 +2,6 @@ import { z } from 'zod';
 import { AssistantOrchestrationService, type AssistantToolExecutionAudit } from './orchestration';
 import { createStage2AssistantToolAdapters } from './assistantToolAdapters';
 import { assistantToolRegistry, isAuthorizedForAssistantTool } from './toolRegistry';
-import { createApplicationOperationTools } from './applicationOperationTools';
 import { createOperatorCapabilityBindings, nonPortableOperations, type OperatorCapabilityBinding } from './operatorCapabilityBindings';
 import type { AssistantOperatorToolExecutor, AssistantOperatorTrustedContext } from './operatorRuntime';
 import { readInputJsonSchema } from './readToolDescriptor';
@@ -20,13 +19,11 @@ const doors = [
 
 /** An operation has one source of execution and inspection. Only generic doors are provider functions. */
 export function createCleanCapabilityGateway(options: {
-  vision: boolean; message?: string; writeAudit?: (event: AssistantToolExecutionAudit) => void | Promise<void>;
+  vision: boolean; writeAudit?: (event: AssistantToolExecutionAudit) => void | Promise<void>;
   bindings?: typeof createOperatorCapabilityBindings;
 }): AssistantOperatorToolExecutor {
   const reads = new AssistantOrchestrationService(createStage2AssistantToolAdapters(), options.writeAudit);
-  const assembled = (options.bindings ?? createOperatorCapabilityBindings)(options);
-  const bindings = assembled.filter(b => !b.cleanExclusion);
-  const [description, preparation] = createApplicationOperationTools(bindings.filter(b => b.kind === 'preparation').map(b => b.tool));
+  const bindings = (options.bindings ?? createOperatorCapabilityBindings)(options);
   type Context = AssistantOperatorTrustedContext;
   type Operation = { name: string; description: string; kind: OperatorCapabilityBinding['kind']; permitted(ctx: Context): boolean;
     inspect(ctx: Context): Promise<Record<string, unknown>>; execute(args: Record<string, unknown>, ctx: Context): ReturnType<AssistantOperatorToolExecutor['execute']> };
@@ -41,19 +38,15 @@ export function createCleanCapabilityGateway(options: {
     execute: (args, ctx) => reads.executeTool(def.name, args, ctx),
   });
   for (const { tool, kind, permits, choiceReads, attachmentArgument } of bindings) {
-    const operation = tool.action?.operation ?? tool.name;
+    const operation = tool.name;
     register({ name: operation, description: tool.description, kind,
-      permitted: ctx => permits(ctx.permissions) && (tool.action?.requiredPermissions ?? []).every(p => ctx.permissions.includes(p)) && (tool.conditionalPreparation?.requiredPermissions ?? []).every(p => ctx.permissions.includes(p)) && (!tool.action || !!tool.conditionalPreparation || tool.action.contextAvailable(ctx)),
-      inspect: async ctx => {
-        const details = kind === 'preparation' ? (await description.execute({ context: ctx, arguments: { operation } })).result?.data as Record<string, unknown> : { inputSchema: tool.inputSchema, confirmation: 'not_required' };
-        const { nextTool: _legacyDoor, ...contract } = details;
-        return { ...contract, ...(choiceReads && { choiceReads: choiceReads.filter(id => operations.get(id)?.permitted(ctx)) }) };
-      },
+      permitted: ctx => permits(ctx.permissions),
+      inspect: async ctx => ({ inputSchema: tool.inputSchema, confirmation: kind === 'preparation' ? 'GO after review' : 'not_required', ...(choiceReads && { choiceReads: choiceReads.filter(id => operations.get(id)?.permitted(ctx)) }) }),
       execute: async (args, context) => {
         if (attachmentArgument && (typeof args[attachmentArgument] !== 'string' || !context.activeAttachmentIds?.includes(args[attachmentArgument] as string))) {
           return { toolName: operation, status: 'rejected', warning: 'Select an active attachment from this conversation.' };
         }
-        return { toolName: operation, ...(kind === 'preparation' ? await preparation.execute({ context, arguments: { operation, arguments: args } }) : await tool.execute({ context, arguments: args })) };
+        return { toolName: operation, ...await tool.execute({ context, arguments: args }) };
       },
     });
   }
@@ -70,7 +63,6 @@ export function createCleanCapabilityGateway(options: {
         const terms = query.toLowerCase().split(/[\s./_-]+/).filter(Boolean);
         const matches = Array.from(operations.values()).filter(op => op.permitted(context) && terms.every(t => `${op.name} ${op.description}`.toLowerCase().includes(t)));
         const exclusions = [
-          ...assembled.filter(b => b.cleanExclusion && b.permits(context.permissions)).map(b => ({ name: b.tool.action?.operation ?? b.tool.name, reason: b.cleanExclusion! })),
           ...nonPortableOperations.filter(b => b.grants.every(p => context.permissions.includes(p))).map(({ name, reason }) => ({ name, reason })),
         ];
         const represented = new Set([...Array.from(operations.keys()), ...exclusions.map(e => e.name)]);

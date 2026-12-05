@@ -134,7 +134,8 @@ export const assistantCapabilitySchema = z.object({
   /** True only when the configured provider can serve the internal assistant. */
   providerConfigured: z.boolean(),
   readToolsEnabled: z.boolean(),
-  registeredReadTools: z.array(z.enum(assistantToolNameValues)).max(128),
+  registeredReadTools: z.array(z.string().min(1).max(120)).max(128),
+  preparationTools: z.array(z.string().min(1).max(120)).max(128).optional(),
   /** Whether the reviewed confirmation framework is available to this organization. */
   writeFrameworkEnabled: z.boolean(),
   // Stage 4 enables a server-owned, explicitly allowlisted write action. The
@@ -161,7 +162,6 @@ export const assistantCapabilitySchema = z.object({
   activeProductEditingEnabled: z.boolean(),
   /** Enables expandable implementation details for authorized staff only. */
   diagnosticsEnabled: z.boolean(),
-  modelDrivenChatAvailable: z.literal(true).optional(),
   /** Presentation text derived from this exact server object. */
   composerHelperText: z.string().trim().min(1).max(240),
   assistantVersion: z.string().trim().min(1).max(64),
@@ -983,26 +983,6 @@ export const assistantNavigationCurrentContextResultSchema = z.object({
   contextFreshness: assistantIsoDateTimeSchema,
 }).strict();
 
-export const assistantPlannerToolCallSchema = z.object({
-  toolName: z.enum(assistantToolNameValues),
-  arguments: z.record(z.unknown()),
-}).strict();
-export const assistantProviderPlanSchema = z.object({
-  intent: z.enum(assistantPlannerIntentValues),
-  selectedSkill: z.string().trim().min(1).max(120).nullable(),
-  toolCalls: z.array(assistantPlannerToolCallSchema).max(5),
-  clarificationRequired: z.boolean(),
-  clarificationQuestion: z.string().trim().min(1).max(500).nullable(),
-  responseStyle: z.enum(["concise", "standard"]).default("standard"),
-}).strict().superRefine((plan, ctx) => {
-  if (plan.clarificationRequired && !plan.clarificationQuestion) {
-    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["clarificationQuestion"], message: "Clarification question is required." });
-  }
-  if (plan.intent === "unsupported_write" && plan.toolCalls.length > 0) {
-    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["toolCalls"], message: "Write intent cannot invoke tools." });
-  }
-});
-export type AssistantProviderPlan = z.infer<typeof assistantProviderPlanSchema>;
 
 const assistantStage1StructuredCardSchema = z.discriminatedUnion("kind", [
   z.object({
@@ -1168,16 +1148,6 @@ export const assistantCustomerResolutionSelectionCardSchema = z.object({
 }).strict();
 export type AssistantCustomerResolutionSelectionCard = z.infer<typeof assistantCustomerResolutionSelectionCardSchema>;
 
-export const assistantReportResolutionSelectionRequestSchema = z.object({
-  candidateId: assistantSafeIdentifierSchema,
-  expectedVersion: z.number().int().positive(),
-}).strict();
-export type AssistantReportResolutionSelectionRequest = z.infer<typeof assistantReportResolutionSelectionRequestSchema>;
-
-export const assistantReportResolutionCancelRequestSchema = z.object({
-  expectedVersion: z.number().int().positive(),
-}).strict();
-export type AssistantReportResolutionCancelRequest = z.infer<typeof assistantReportResolutionCancelRequestSchema>;
 
 
 export const assistantUsageCorrelationSchema = z.object({
@@ -1231,14 +1201,8 @@ export const assistantReportResolutionContinuationResultSchema = z.object({
 }).strict();
 export type AssistantReportResolutionContinuationResult = z.infer<typeof assistantReportResolutionContinuationResultSchema>;
 
-export const assistantReportResolutionSelectionResponseSchema = z.object({
-  resolution: assistantPendingReportResolutionSchema,
-  continuation: assistantReportResolutionContinuationResultSchema.optional(),
-}).strict();
-export type AssistantReportResolutionSelectionResponse = z.infer<typeof assistantReportResolutionSelectionResponseSchema>;
 
 export const assistantConversationSummarySchema = z.object({
-  operatorMode: z.literal("model_driven_v1").optional(),
   id: assistantSafeIdentifierSchema,
   title: z.string().trim().min(1).max(240),
   status: z.enum(assistantConversationStatusValues),
@@ -1255,7 +1219,6 @@ export const assistantConversationDetailSchema = assistantConversationSummarySch
 export type AssistantConversationDetail = z.infer<typeof assistantConversationDetailSchema>;
 
 export const assistantCreateConversationRequestSchema = z.object({
-  operatorMode: z.literal("model_driven_v1").optional(),
   title: z.string().trim().min(1).max(240).optional(),
 }).strict();
 export type AssistantCreateConversationRequest = z.infer<typeof assistantCreateConversationRequestSchema>;
@@ -1481,6 +1444,17 @@ export const assistantErrorCodeValues = [
   "assistant_unavailable",
   "assistant_disabled",
   "conversation_not_found",
+  "assistant_image_error",
+  "new_chat_required",
+  "turn_busy",
+  "turn_stale",
+  "history_forbidden",
+  "replay_unavailable",
+  "reservation_unavailable",
+  "request_id_conflict",
+  "message_persistence_failed",
+  "task_persistence_failed",
+  "message_too_long",
   "context_invalid",
   "turn_failed",
   "plan_not_found",
@@ -1491,11 +1465,6 @@ export const assistantErrorCodeValues = [
   "confirmation_expired",
   "confirmation_used",
   "plan_transition_invalid",
-  "report_resolution_not_found",
-  "report_resolution_expired",
-  "report_resolution_cancelled",
-  "report_resolution_stale",
-  "report_resolution_invalid_candidate",
 ] as const;
 
 export const assistantErrorResponseSchema = z.object({

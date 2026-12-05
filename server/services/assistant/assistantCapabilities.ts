@@ -1,36 +1,20 @@
 import { DrizzleAiFoundationRepository, type AiFoundationRepository } from "../../storage/aiFoundation.repo";
 import type { AssistantCapabilityResolver } from "./assistantService";
 import { aiProviderResolver } from "../ai/aiProviderResolver";
-import { assistantProductionCommandAllowlist } from "./execution/commandRegistry";
-
-/**
- * Compatibility exports for existing AssistantService consumers. They are
- * projections of canonical metadata, never independent capability, authority,
- * or AI-eligibility policy.
- */
-export type AssistantCapabilityProductionCommand = (typeof assistantProductionCommandAllowlist)[number];
-
-export type AssistantCapabilityProjection = {
-  productionCommands: readonly AssistantCapabilityProductionCommand[];
-  commandPermissions: Readonly<Record<AssistantCapabilityProductionCommand, string>>;
-  readTools: readonly string[];
-};
-
-/** Lazy so a consumer that only needs organization/provider configuration does
- * not initialize the read-tool implementation graph. The loaded values remain
- * registry projections and are revalidated by the registry itself. */
-export async function getAssistantCapabilityProjection(): Promise<AssistantCapabilityProjection> {
-  const { canonicalCapabilityRegistry, getCanonicalCapabilityForCommand } = await import("./canonicalCapabilityRegistry");
-  const commandPermissions = Object.fromEntries(assistantProductionCommandAllowlist.map((command) => {
-    const capability = getCanonicalCapabilityForCommand(command);
-    if (!capability?.requiredGrant || capability.aiEligibility !== "eligible") throw new Error(`Canonical command capability missing reviewed eligibility metadata: ${command}`);
-    return [command, capability.requiredGrant];
-  })) as Record<AssistantCapabilityProductionCommand, string>;
-  return {
-    productionCommands: assistantProductionCommandAllowlist,
-    commandPermissions: Object.freeze(commandPermissions),
-    readTools: Object.freeze(canonicalCapabilityRegistry.filter((capability) => capability.source === "read_tool" && capability.aiEligibility === "eligible" && capability.sourceId).map((capability) => capability.sourceId!)),
-  };
+export async function getAssistantCapabilityProjection(permissions: readonly string[]) {
+  const readTools: string[] = [], preparationTools: string[] = [];
+  if (permissions.includes("assistant.internal_staff")) {
+    const { assistantToolRegistry, isAuthorizedForAssistantTool } = await import("./toolRegistry");
+    const { createOperatorCapabilityBindings } = await import("./operatorCapabilityBindings");
+    for (const def of Array.from(assistantToolRegistry.values())) {
+      if (isAuthorizedForAssistantTool(def.requiredPermission, { permissions })) readTools.push(def.name);
+    }
+    // Vision changes attachment arguments, not the available operation names.
+    for (const binding of createOperatorCapabilityBindings({ vision: false })) {
+      if (binding.permits(permissions)) (binding.kind === "read" ? readTools : preparationTools).push(binding.tool.name);
+    }
+  }
+  return { readTools, preparationTools };
 }
 
 /**
@@ -55,14 +39,11 @@ export class OrganizationAssistantCapabilityResolver implements AssistantCapabil
       const provider = await aiProviderResolver.resolveProvider({ orgId: organizationId, feature: "assistant" });
       const toolsEnabled = Boolean(provider.enabled && provider.endpoint && provider.apiKey && provider.model
         && (provider.provider === "openai" || provider.provider === "openai_compatible"));
-      // Public URL opening needs no search subscription. The tool catalog
-      // separately omits web.search until its provider is configured.
-      const externalResearchEnabled = toolsEnabled;
       return {
         enabled: true,
         toolsEnabled,
         providerConfigured: toolsEnabled,
-        externalResearchEnabled,
+        externalResearchEnabled: false,
         unavailableReason: toolsEnabled ? null : "Business questions are unavailable until a compatible AI provider is configured.",
       };
     } catch {

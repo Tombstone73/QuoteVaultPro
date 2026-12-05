@@ -2,7 +2,6 @@ import { describe, expect, jest, test } from "@jest/globals";
 import { assistantContextEnvelopeSchema } from "@shared/assistantContracts";
 import { assistantProductionCommandRegistry } from "../services/assistant/execution/commandRegistry";
 import { ExecutionPlanningService } from "../services/assistant/execution/executionPlanningService";
-import { hasMutationIntent, isFreeTextGo } from "../services/assistant/execution/intentDetection";
 import { ExecutionPlanError, type ExecutionCommandDefinition, type ExecutionPlanRepository } from "../services/assistant/execution/types";
 
 const now = new Date("2026-07-21T12:00:00.000Z");
@@ -102,12 +101,6 @@ describe("Stage 3 execution planning service", () => {
   });
   test("production command registry intentionally contains zero mutating commands", () => {
     expect(assistantProductionCommandRegistry.list()).toEqual([]);
-  });
-
-  test("free-text GO remains a message and mutation intent never picks a command", () => {
-    expect(isFreeTextGo("GO")).toBe(true);
-    expect(hasMutationIntent("Please update the order")).toBe(true);
-    expect(hasMutationIntent("Where is order 123?")).toBe(false);
   });
 
   test("requires an injected registered command and server-side permissions", async () => {

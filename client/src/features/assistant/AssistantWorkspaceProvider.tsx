@@ -193,6 +193,7 @@ export function AssistantWorkspaceProvider({ children }: { children: React.React
       setDraft(current => current || message);
       if (error instanceof ApiRequestError && error.code === "conversation_not_found") {
         setActiveConversationId(null);
+        conversationId = null;
         retryTurnRef.current = null;
       }
       if (error instanceof ApiRequestError && error.code === "request_id_conflict") retryTurnRef.current = null;

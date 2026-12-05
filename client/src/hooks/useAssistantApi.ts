@@ -3,14 +3,12 @@ import { isPurchasingCommand } from "@shared/purchasingAssistantCommands";
 import { apiRequest, ApiRequestError } from "@/lib/queryClient";
 import { invalidateFulfillment } from "./useFulfillment";
 import { ASSISTANT_MESSAGE_MAX_CONTENT_CHARS, ASSISTANT_MESSAGE_TOO_LONG_MESSAGE } from "@shared/assistantContracts";
-import type { AssistantCreateConversationRequest, AssistantExecutionPlan, VendorPurchasingInteraction } from "@shared/assistantContracts";
+import type { AssistantExecutionPlan } from "@shared/assistantContracts";
 import type {
   AssistantCapabilities,
   AssistantContextEnvelope,
   AssistantConversationDetail,
   AssistantConversationSummary,
-  AssistantMessage,
-  AssistantReportResolutionSelectionResponse,
 } from "@/features/assistant/types";
 
 const capabilitiesKey = ["/api/assistant/capabilities"] as const;
@@ -25,7 +23,11 @@ export function assistantTurnFailureMessage(error: unknown): string {
     if (error.code === "conversation_not_found") return `This conversation is no longer available. Your message is preserved; retry to start a new conversation.${reference}`;
     if (error.code === "request_id_conflict") return `This request was already used for another message. Your draft is preserved; refresh the conversation before retrying.${reference}`;
     if (error.code === "context_invalid") return `The page context was rejected. Refresh the page and try again.${reference}`;
-    if (error.code === "operator_mode_unavailable") return `The model-driven operator is unavailable for this chat. Your draft was kept; no other operator was used.${reference}`;
+    if (error.code === "new_chat_required") return `This conversation is available for review only. Copy your draft, start a New chat, and reattach any files there.${reference}`;
+    if (error.code === "turn_busy") return `Another turn is in progress. Wait for it to finish before retrying.${reference}`;
+    if (error.code === "turn_stale") return `The conversation changed. Review the latest messages before sending your draft again.${reference}`;
+    if (error.code === "history_forbidden") return `Your access to this history has changed. Start a New chat or contact your administrator.${reference}`;
+    if (error.code === "reservation_unavailable" || error.code === "replay_unavailable") return `The assistant could not safely start this turn. Check the conversation before retrying; contact support if this continues.${reference}`;
     if (error.status === 401 || error.status === 403) return `Your session cannot send this turn. Sign in again or check access.${reference}`;
     if (error.status >= 500) return `The assistant request failed on the server. Retry after checking the conversation.${reference}`;
     return `The assistant rejected this request (HTTP ${error.status}).${reference}`;
@@ -79,8 +81,8 @@ export function useAssistantConversation(conversationId: string | null, enabled:
   return useQuery({
     queryKey: [...conversationsKey, conversationId],
     enabled: enabled && Boolean(conversationId),
-    staleTime: query => query.state.data?.operatorMode ? 0 : Infinity,
-    refetchOnWindowFocus: query => Boolean(query.state.data?.operatorMode),
+    staleTime: 0,
+    refetchOnWindowFocus: true,
     retry: false,
     queryFn: async (): Promise<AssistantConversationDetail> => {
       const response = await apiRequest("GET", `/api/assistant/conversations/${conversationId}`);
@@ -105,10 +107,9 @@ export function useAssistantConversationPlans(conversationId: string | null, ena
 export function useCreateAssistantConversation() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: async (input: AssistantCreateConversationRequest | void): Promise<AssistantConversationDetail> => {
-      const response = await apiRequest("POST", "/api/assistant/conversations", input ?? {});
+    mutationFn: async (): Promise<AssistantConversationDetail> => {
+      const response = await apiRequest("POST", "/api/assistant/conversations", {});
       const conversation = unwrap<AssistantConversationDetail>(await response.json());
-      if (input?.operatorMode && conversation.operatorMode !== input.operatorMode) throw new Error("The server did not confirm the requested operator mode.");
       return conversation;
     },
     onSuccess: () => queryClient.invalidateQueries({ queryKey: conversationsKey }),
@@ -194,76 +195,11 @@ export function useSendAssistantTurn() {
   });
 }
 
-/** Submits canonical PBV2 IDs to the server-bound pending order session. */
-export function useSubmitAssistantOrderOptionSelections() {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: async ({ conversationId, orderIntakeSessionId, expectedIntakeVersion, lineIndex, productId, pbv2TreeVersionId, selections, useRemainingDefaults, context }: {
-      conversationId: string;
-      orderIntakeSessionId: string;
-      expectedIntakeVersion: string;
-      lineIndex?: number;
-      productId: string;
-      pbv2TreeVersionId: string;
-      selections: Array<{ nodeId: string; valueId: string }>;
-      useRemainingDefaults: boolean;
-      context: AssistantContextEnvelope;
-    }) => {
-      const response = await apiRequest("POST", `/api/assistant/conversations/${encodeURIComponent(conversationId)}/order-option-selections/${encodeURIComponent(orderIntakeSessionId)}`, { expectedIntakeVersion, lineIndex, productId, pbv2TreeVersionId, selections, useRemainingDefaults, context });
-      return response.json();
-    },
-    onSuccess: (_result, variables) => {
-      queryClient.invalidateQueries({ queryKey: conversationsKey });
-      queryClient.invalidateQueries({ queryKey: [...conversationsKey, variables.conversationId] });
-    },
-  });
-}
-
 /** The assistant turn body deliberately keeps all internal whitespace intact;
  * Markdown tables and CSV-style messages depend on their original newlines. */
 export function assistantTurnRequestBody(message: string, context: AssistantContextEnvelope, clientRequestId?: string, attachmentIds: string[] = []) {
   if (message.length > ASSISTANT_MESSAGE_MAX_CONTENT_CHARS) throw new ApiRequestError(ASSISTANT_MESSAGE_TOO_LONG_MESSAGE, 400, "message_too_long", null);
   return { message, context, attachmentIds, ...(clientRequestId ? { clientRequestId } : {}) };
-}
-
-/** Selects an opaque candidate from a server-persisted report-resolution set.
- * No company ID, report arguments, or plan data ever crosses this boundary. */
-export function useSelectAssistantReportResolution() {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: async ({
-      resolutionId,
-      candidateId,
-      expectedVersion,
-    }: {
-      resolutionId: string;
-      candidateId: string;
-      expectedVersion: number;
-    }): Promise<AssistantReportResolutionSelectionResponse> => {
-      const response = await apiRequest("POST", `/api/assistant/report-resolutions/${encodeURIComponent(resolutionId)}/select`, {
-        candidateId,
-        expectedVersion,
-      });
-      return unwrap<AssistantReportResolutionSelectionResponse>(await response.json());
-    },
-    onSuccess: (_result, variables) => {
-      queryClient.invalidateQueries({ queryKey: conversationsKey });
-      // The route is conversation-scoped server-side, so broadly invalidating
-      // assistant conversation details also covers refresh/reopen state.
-      queryClient.invalidateQueries({ queryKey: ["/api/assistant/conversations"] });
-    },
-  });
-}
-
-export function useCancelAssistantReportResolution() {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: async ({ resolutionId, expectedVersion }: { resolutionId: string; expectedVersion: number }) => {
-      const response = await apiRequest("POST", `/api/assistant/report-resolutions/${encodeURIComponent(resolutionId)}/cancel`, { expectedVersion });
-      return response.json();
-    },
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: conversationsKey }),
-  });
 }
 
 /**
@@ -307,46 +243,6 @@ export function useCreateAssistantExecutionPlan() {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: conversationsKey });
     },
-  });
-}
-
-/** Applies an opaque canonical Product Intent interaction. The browser sends
- * only the action ID (and an explicitly typed rename value when required). */
-export function useCanonicalProductIntentInteraction() {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: async ({ conversationId, proposalId, action, actionId, newProductName }: { conversationId: string; proposalId: string; action: "accept_recommendation" | "dismiss_recommendation" | "apply_candidate"; actionId: string; newProductName?: string }) => {
-      const response = await apiRequest("POST", `/api/assistant/conversations/${encodeURIComponent(conversationId)}/product-intent-interactions`, { proposalId, action, actionId, ...(newProductName ? { newProductName } : {}) });
-      return unwrap<{ card?: unknown; cards?: unknown[]; turnId?: string; navigation?: { href: string; abandon: boolean; cloneProductId?: string } }>(await response.json());
-    },
-    onSuccess: () => { queryClient.invalidateQueries({ queryKey: conversationsKey }); },
-  });
-}
-
-/** Refresh the same persisted review after a choice, including version conflicts. */
-export function useVendorPurchasingInteraction() {
-  const queryClient = useQueryClient();
-  return useMutation({
-    retry: false,
-    mutationFn: async ({ conversationId, interaction }: { conversationId: string; interaction: VendorPurchasingInteraction; message: AssistantMessage; onContinuePreparation?: () => void }) => {
-      const response = await apiRequest("POST", `/api/assistant/conversations/${encodeURIComponent(conversationId)}/vendor-purchasing-interactions`, interaction);
-      return unwrap<{ cards: AssistantMessage["structuredCards"]; content: string }>(await response.json());
-    },
-    onSuccess: (result, { conversationId, message, interaction, onContinuePreparation }) => {
-      // The endpoint revises the last message in place. Never replace a newer
-      // message or revision delivered while this request was in flight.
-      const key = [...conversationsKey, conversationId];
-      const detail = queryClient.getQueryData<AssistantConversationDetail>(key);
-      if (!detail || detail.messages.at(-1) !== message) return;
-      queryClient.setQueryData<AssistantConversationDetail>(key, { ...detail, messages: [...detail.messages.slice(0, -1), { ...message, structuredCards: result.cards, content: result.content }] });
-      const steps = result.cards.filter(card => card.kind === "missing_information" || card.kind === "action_proposal" || card.kind === "action_plan");
-      const step = steps.length === 1 ? steps[0] : undefined;
-      if (detail.status === "active" && step?.kind === "missing_information" && !step.plan
-        && step.details?.reviewKind === "vendor_purchasing" && step.details.continuePreparation === true
-        && step.details.reviewId === interaction.reviewId && step.details.sourceAttachmentId === interaction.sourceAttachmentId
-        && step.details.expectedVersion === interaction.expectedVersion + 1) onContinuePreparation?.();
-    },
-    onSettled: (_data, _error, { conversationId }) => queryClient.invalidateQueries({ queryKey: [...conversationsKey, conversationId], exact: true }),
   });
 }
 

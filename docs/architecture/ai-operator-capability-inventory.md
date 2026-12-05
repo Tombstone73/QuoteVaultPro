@@ -223,4 +223,4 @@ None.
 
 | Provisional capability | Mode | UI | AI | Tool / command | Permission | Parity |
 |---|---|---|---|---|---|---|
-| ai.public_research | read | none | provider_native_tool | — | assistant_enabled_and_provider_capability | partial_or_indirect |
+| ai.public_research | read | none | none | — | not_available | deliberately_ai_ineligible |

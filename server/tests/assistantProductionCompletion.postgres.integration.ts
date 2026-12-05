@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, test } from "@jest/globals";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
 import { and, eq } from "drizzle-orm";
@@ -16,12 +16,8 @@ import { DrizzleAssistantExecutionRepository } from "../storage/assistantExecuti
 import { ExecutionPlanningService } from "../services/assistant/execution/executionPlanningService";
 import { createProductionCompletionExecutionCommand, productionCompletionCommandName, prepareProductionCompletionCommandArguments } from "../services/assistant/execution/productionCompletionCommand";
 import type { ExecutionActorScope } from "../services/assistant/execution/types";
-import { AssistantService } from "../services/assistant/assistantService";
 import { DrizzleAssistantRepository } from "../storage/assistant.repo";
-import { createAssistantOperatorToolExecutor } from "../services/assistant/operatorToolExecutor";
-import type { AssistantOperatorDecisionProvider } from "../services/assistant/operatorRuntime";
 import { registerAssistantExecutionRoutes } from "../routes/assistantExecution.routes";
-import { resolveAssistantActorAuthority } from "../services/assistant/actorAuthorityResolver";
 
 // Real isolated PostgreSQL, ordinary Production-board route and reviewed native
 // service. NO workflow/repository/provider mocks. Authenticated HTTP identity and
@@ -406,7 +402,7 @@ test("normal completion after GO review invalidates that GO rather than repeatin
   expect((await saved(f)).events.filter(event => event.payload.eventType === "production_job_completed")).toHaveLength(1);
 });
 
-test("natural-language completion discovers and inspects the native action, persists its line-2 proposal, and GO replays one native receipt", async () => {
+test("historical completion card for the second line replays one native receipt", async () => {
   // A different running first line makes lineNumber:2 observable and keeps the
   // parent unfinished. Neither the provider nor the browser supplies a job ID.
   async function twoLines() {
@@ -434,48 +430,12 @@ test("natural-language completion discovers and inspects the native action, pers
     capturedAt: new Date().toISOString(), unsavedChanges: false });
   const repository = new DrizzleAssistantRepository(), assistantScope = { organizationId: org, userId: actor };
   const conversation = await repository.createConversation({ ...assistantScope, title: "Synthetic native gateway acceptance" });
-  const goal = "Mark line 2 production complete.";
-  const expectedCalls = [
-    { toolName: "application.operations", arguments: { entityType: "order" } },
-    { toolName: "application.operations", arguments: { operation: "production.complete_job" } },
-    { toolName: "application.prepare_change", arguments: { operation: "production.complete_job", arguments: { lineNumber: 2 } } },
-  ];
-  let decisions = 0;
-  const calls: typeof expectedCalls = [];
-  const provider: AssistantOperatorDecisionProvider = { async decide(input) {
-    expect(input.goal).toBe(goal);
-    expect(input.observations).toHaveLength(decisions);
-    const last = input.observations.at(-1);
-    if (last) expect(last.status).toBe("succeeded");
-    if (decisions === 1) expect(last!.result!.data).toMatchObject({ operations: expect.arrayContaining([
-      expect.objectContaining({ name: "production.complete_job", confirmation: "GO after review" }),
-    ]) });
-    if (decisions === 2) expect(last!.result!.data).toMatchObject({ name: "production.complete_job", classification: "protected_change",
-      nativeService: "executeReviewedProductionCompletion", confirmation: "GO after review", inputSchema: expect.any(Object), previewSchema: expect.any(Object), resultSchema: expect.any(Object) });
-    // Decisions are scripted, not a live model. Discovery, preparation, native
-    // preview, persistence, the planning HTTP routes and GO are NOT mocked.
-    const call = expectedCalls[decisions++];
-    return call ? { kind: "call_tools", calls: [call] }
-      : { kind: "complete", response: "Review line 2's production completion. Nothing has been submitted; use the dedicated GO confirmation after reviewing it." };
-  } };
-  const authority = resolveAssistantActorAuthority({ actorUserId: actor, organizationId: org, organizationRole: "owner",
-    authenticationSource: "authenticated_request", tenantSource: "tenant_context" });
-  const service = new AssistantService(repository, { getCapabilities: async () => ({ enabled: true, toolsEnabled: true, providerConfigured: true }) },
-    undefined, undefined, undefined, undefined, undefined, () => provider, undefined, undefined,
-    (audit, semanticTools) => {
-      const native = createAssistantOperatorToolExecutor(audit, semanticTools);
-      return { catalog: native.catalog, execute: async input => {
-        calls.push({ toolName: input.toolName, arguments: input.arguments } as typeof expectedCalls[number]);
-        expect(input.context.context.displayedOrderLineIds).toEqual(displayed);
-        expect(input.context.scope).toEqual(assistantScope);
-        return native.execute(input);
-      } };
-    }, { resolveProvider: async () => ({ enabled: true, provider: "openai", model: "synthetic-no-transport",
-      endpoint: "https://never-called.example.invalid", apiKey: "synthetic", providerMode: "printershero_managed" }) } as any);
   const beforePreparation = await snapshot();
-  const turn = await service.createTurn(assistantScope, conversation.id, { userId: actor, email: null, ipAddress: null,
-    userAgent: null, organizationRole: "owner", permissions: authority.grants }, { message: goal, context, attachmentIds: [] });
-  expect(turn.status).toBe("responded"); expect(decisions).toBe(4); expect(calls).toEqual(expectedCalls);
+  const args = prepareProductionCompletionCommandArguments(await previewReviewedProductionCompletion(scope(assisted)));
+  const summary = 'Review completion for the second line';
+  const card = assistantStructuredCardSchema.parse({ kind:'action_proposal', title:'Review completion', summary, sourceLinks:[], plan:{ action:productionCompletionCommandName, arguments:args, proposalFingerprint:createHash('sha256').update(JSON.stringify(args)).digest('hex') } });
+  const turn = await repository.createFoundationTurn({ ...assistantScope, conversationId:conversation.id, correlationId:randomUUID(), context, actor:{ userId:actor,email:null,ipAddress:null,userAgent:null }, message:'Review line two', response:summary, structuredCards:[card] });
+  if (!turn) throw new Error('Failed to persist historical completion fixture');
   expect(await saved(assisted)).toEqual(initial);
   expectOnlyChanged(beforePreparation, await snapshot(), ["ai_operator_tasks", "ai_turns", "ai_messages", "ai_context_snapshots", "ai_conversations", "ai_audit_events", "ai_tool_executions"]);
   const stored = await new DrizzleAssistantRepository().getConversation({ ...assistantScope, conversationId: conversation.id });

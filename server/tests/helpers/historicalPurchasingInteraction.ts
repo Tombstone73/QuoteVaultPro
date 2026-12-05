@@ -1,10 +1,11 @@
+// Test fixture for interactions persisted before retirement.
 import { and, desc, eq, inArray, isNull, notInArray, or, sql } from 'drizzle-orm';
 import { aiConversations, aiMessageAttachments, aiMessages, aiOperatorTasks, materials } from '@shared/schema';
 import { assistantStructuredCardSchema, purchasingFieldDecisionSchema, purchasingMaterialSelectionSchema, purchasingUnitDecisionSchema, type VendorPurchasingInteraction } from '@shared/assistantContracts';
 import { db } from '../../db';
-import { runPurchasingReview, type PurchasingState, type Scope } from './vendorPurchasingBinding';
-import { catalogFor } from './vendorPurchasingStore';
-import { purchasingMaterialCandidate } from './vendorPurchasingPreparation';
+import { runPurchasingReview, type PurchasingState, type Scope } from './historicalPurchasingReview';
+import { catalogFor } from '../../services/assistant/vendorPurchasingStore';
+import { purchasingMaterialCandidate } from '../../services/assistant/vendorPurchasingPreparation';
 
 export class PurchasingInteractionUnavailable extends Error {}
 const stale = () => new PurchasingInteractionUnavailable('This purchasing question is no longer available. Refresh the conversation.');

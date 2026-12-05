@@ -17,8 +17,8 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run build
-      - run: npx jest --runInBand --runTestsByPath server/tests/canonicalCapabilityRegistry.test.ts server/tests/assistantCapabilityInventory.test.ts server/tests/finalMigrationInventory.test.ts server/tests/assistantCommandRegistry.test.ts server/tests/operatorIndex.test.ts server/tests/operatorSkillLoader.test.ts server/tests/assistantActorAuthorityResolver.test.ts server/tests/canonicalOperationalChain.contract.test.ts server/tests/canonicalFinancialCrmOperations.contract.test.ts
-      - run: npx jest --runInBand --runTestsByPath server/tests/assistantDiscoveryExecution.integration.test.ts server/tests/assistantOperatorRuntime.test.ts server/tests/assistantOperatorToolExecutor.test.ts
+      - run: npx jest --runInBand --runTestsByPath server/tests/canonicalCapabilityRegistry.test.ts server/tests/assistantCapabilityInventory.test.ts server/tests/finalMigrationInventory.test.ts server/tests/assistantCommandRegistry.test.ts server/tests/operatorIndex.test.ts server/tests/assistantActorAuthorityResolver.test.ts server/tests/canonicalOperationalChain.contract.test.ts server/tests/canonicalFinancialCrmOperations.contract.test.ts
+      - run: npx jest --runInBand --runTestsByPath server/tests/assistantDiscoveryExecution.integration.test.ts server/tests/cleanOperatorRuntime.test.ts server/tests/cleanCapabilityGateway.test.ts
       - name: Conversation continuity regressions
         run: npx jest --runInBand --runTestsByPath server/tests/assistantConversationHistoryRepository.test.ts server/tests/assistantOperatorService.integration.test.ts server/tests/assistantOperatorDecisionProvider.test.ts server/tests/aiConfiguredProvider.test.ts
         env:
@@ -28,7 +28,6 @@ jobs:
       - run: npx tsx scripts/generate-ai-operator-canonical-capability-registry.ts
       - run: npx tsx scripts/generate-ai-operator-capability-inventory.ts
       - run: npx tsx scripts/generate-ai-operator-index.ts
-      - run: npx tsx scripts/generate-ai-operator-skill-inventory.ts
       - run: npx tsx scripts/generate-ai-operator-authority-divergence-report.ts
       - run: npx tsx scripts/generate-ai-operator-final-migration-inventory.ts
       - run: git diff --exit-code

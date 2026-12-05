@@ -2,10 +2,8 @@ import * as React from "react";
 import { Bot, Expand, Maximize2, Minus, PanelBottom, PanelLeft, PanelRight, RefreshCw, Send, Square } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
-import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { cn } from "@/lib/utils";
-import { useArchiveAssistantConversations, useAssistantConversation, useAssistantConversationPlans, useAssistantConversations, useCancelAssistantPlan, useCancelAssistantReportResolution, useCanonicalProductIntentInteraction, useConfirmAssistantQuoteInternalNote, useCreateAssistantConversation, useCreateAssistantExecutionPlan, useSelectAssistantReportResolution, useSubmitAssistantOrderOptionSelections, useUpdateAssistantConversation } from "@/hooks/useAssistantApi";
+import { useArchiveAssistantConversations, useAssistantConversation, useAssistantConversationPlans, useAssistantConversations, useCancelAssistantPlan, useConfirmAssistantQuoteInternalNote, useCreateAssistantConversation, useCreateAssistantExecutionPlan, useUpdateAssistantConversation } from "@/hooks/useAssistantApi";
 import { useAssistantWorkspace } from "./AssistantWorkspaceProvider";
 import { useConversationSelection } from "./useConversationSelection";
 import type { AssistantPresentation } from "./types";
@@ -25,9 +23,6 @@ import { useAssistantConversationScroll } from "./useAssistantConversationScroll
 import { AssistantConversationSidebar } from "./AssistantConversationManagement";
 import { AssistantWorkingIndicator, resolveAssistantWorkingState, TurnElapsed } from "./AssistantWorkingIndicator";
 import { AssistantComposerInputs, AssistantImagePreviews } from "./AssistantComposerInputs";
-import { AssistantFieldDecision, AssistantMaterialChoice, AssistantUnitDecision, focusReviewStep } from "./AssistantMaterialChoice";
-import { useVendorPurchasingInteraction } from "@/hooks/useAssistantApi";
-import { purchasingFieldDecisionSchema, purchasingMaterialSelectionSchema, purchasingUnitDecisionSchema, type VendorPurchasingInteraction } from "@shared/assistantContracts";
 import { assistantImageUrl, type AssistantDraftImage } from "./useAssistantDraftImages";
 import { apiFetchBlob } from "@/lib/queryClient";
 import type { AssistantResponseState } from "@shared/assistantContracts";
@@ -107,21 +102,6 @@ function actionErrorMessage(error: unknown, fallback: string) {
 
 /** A typed "yes" can only consume the one server-issued confirmation token
  * for the exact pending pickup plan. It never creates or selects a command. */
-export function pendingPickupConfirmationForReply(message: string, executionPlans: Record<string, { turnId: string; plan: unknown; confirmationToken: string | null }>, latestCards: readonly AssistantStructuredCard[] = []) {
-  if (latestCards.some(card => "details" in card && card.details?.reviewKind === "vendor_purchasing")) return null;
-  if (!/^\s*(?:yes|yep|yeah|confirm|confirmed|correct)\b[\s.!]*$/i.test(message)) return null;
-  const candidates = Object.values(executionPlans).flatMap((entry) => {
-    const plan = isRecord(entry.plan) ? entry.plan : null;
-    const planId = text(plan?.id);
-    const action = text(plan?.action);
-    const expectedPlanVersion = typeof plan?.planVersion === "number" ? plan.planVersion : null;
-    return planId && action === "fulfillment.record_pickup" && plan?.status === "awaiting_confirmation" && expectedPlanVersion !== null && entry.confirmationToken
-      ? [{ planId, expectedPlanVersion, confirmationToken: entry.confirmationToken }]
-      : [];
-  });
-  return candidates.length === 1 ? candidates[0]! : null;
-}
-
 export function responsePresentationForCards(presentation: AssistantResponsePresentation | undefined): AssistantResponsePresentation {
   return presentation === "collection" || presentation === "record_summary" || presentation === "analytical" || presentation === "proposed_action" || presentation === "execution_result" || presentation === "diagnostic"
     ? presentation
@@ -161,35 +141,13 @@ function AnalyticalDetails({ details }: { details: unknown }) {
   })}</div>;
 }
 
-type SuggestedPrompt = { id: string; label: string; prompt: string; presentationPriority: number };
-
-function suggestedPrompts(details: unknown): SuggestedPrompt[] {
-  if (!isRecord(details) || !Array.isArray(details.suggestedPrompts)) return [];
-  return details.suggestedPrompts.flatMap((candidate) => {
-    if (!isRecord(candidate)) return [];
-    const id = text(candidate.id);
-    const label = text(candidate.label);
-    const prompt = text(candidate.prompt);
-    const priority = numericValue(candidate.presentationPriority);
-    return id && label && prompt && priority !== null ? [{ id, label, prompt, presentationPriority: priority }] : [];
-  }).sort((left, right) => left.presentationPriority - right.presentationPriority).slice(0, 4);
-}
-
-function SuggestedPromptChips({ details, onSubmit }: { details: unknown; onSubmit?: (prompt: string) => void }) {
-  const prompts = suggestedPrompts(details);
-  if (!prompts.length || !onSubmit) return null;
-  return <div className="mt-3 flex flex-wrap gap-2" aria-label="Suggested follow-up questions">
-    {prompts.map((suggestion) => <Button key={suggestion.id} type="button" variant="outline" size="sm" className="h-auto min-h-8 whitespace-normal px-2.5 py-1.5 text-left text-xs" onClick={() => onSubmit(suggestion.prompt)}>{suggestion.label}</Button>)}
-  </div>;
-}
-
 function formatSquareFeet(value: unknown): string | null {
   const squareFeet = numericValue(value);
   return squareFeet === null ? null : `${new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 }).format(squareFeet)} finished sq ft`;
 }
 
-function OperationalOrderSummaryDetails({ details, sources, onSubmitSuggestion }: { details: unknown; sources: Array<{ href: string; label: string }>; onSubmitSuggestion?: (prompt: string) => void }) {
-  if (!isRecord(details) || !isRecord(details.operational)) return <><SourceActions sources={sources} /><SuggestedPromptChips details={details} onSubmit={onSubmitSuggestion} /></>;
+function OperationalOrderSummaryDetails({ details, sources }: { details: unknown; sources: Array<{ href: string; label: string }> }) {
+  if (!isRecord(details) || !isRecord(details.operational)) return <SourceActions sources={sources} />;
   const operational = details.operational;
   const lineItems = Array.isArray(operational.lineItems) ? operational.lineItems.filter(isRecord) : [];
   const production = isRecord(operational.production) ? operational.production : null;
@@ -219,7 +177,6 @@ function OperationalOrderSummaryDetails({ details, sources, onSubmitSuggestion }
     })}</div></section> : null}
     {production ? <section className="rounded-lg border border-border/60 bg-card/30 px-3 py-2.5 text-sm"><p className="font-medium">Production</p><p className="mt-0.5 text-xs text-muted-foreground">{[`${numericValue(production.totalJobs) ?? 0} jobs`, `${numericValue(production.queuedJobs) ?? 0} queued`, `${numericValue(production.inProductionJobs) ?? 0} in production`, `${numericValue(production.completedJobs) ?? 0} completed`].join(" · ")}</p>{stations.length ? <p className="mt-1 text-xs text-muted-foreground">{stations.map((station) => `${text(station.stationLabel) ?? "Station"}: ${numericValue(station.jobCount) ?? 0}`).join(" · ")}</p> : null}{printProgressWarning ? <p className="mt-1 text-xs text-muted-foreground">{printProgressWarning}</p> : null}</section> : null}
     <SourceActions sources={sources} />
-    <SuggestedPromptChips details={details} onSubmit={onSubmitSuggestion} />
   </div>;
 }
 
@@ -235,10 +192,6 @@ function CustomerProductSalesDetails({ details, sources }: { details: unknown; s
  * as presentation text; selection sends only the opaque candidate ID and the
  * optimistic resolution version back to the server. */
 function CustomerResolutionSelectionCard({ card }: { card: AssistantStructuredCard }) {
-  const [selectedCandidateId, setSelectedCandidateId] = React.useState<string | null>(null);
-  const [cancelled, setCancelled] = React.useState(false);
-  const selectResolution = useSelectAssistantReportResolution();
-  const cancelResolution = useCancelAssistantReportResolution();
   const rawCard = card as unknown as Record<string, unknown>;
   const details = isRecord(rawCard.details) ? rawCard.details : null;
   const resolution = details && isRecord(details.resolution)
@@ -250,9 +203,7 @@ function CustomerResolutionSelectionCard({ card }: { card: AssistantStructuredCa
       : null;
   const resolutionId = text(resolution?.resolutionId);
   const version = numericValue(resolution?.version);
-  const status = text(resolution?.status) ?? "awaiting_entity_resolution";
   const candidates: Record<string, unknown>[] = Array.isArray(resolution?.candidates) ? resolution.candidates.filter(isRecord) : [];
-  const isSelectable = !cancelled && status === "awaiting_entity_resolution" && Boolean(resolutionId) && version !== null;
   if (!resolutionId || version === null || !candidates.length) return null;
 
   return <section className="rounded-xl border border-border/70 bg-card/45 px-3 py-3 text-sm shadow-sm" data-testid="assistant-customer-resolution-card">
@@ -272,67 +223,36 @@ function CustomerResolutionSelectionCard({ card }: { card: AssistantStructuredCa
             : null;
         const relatedContacts = Array.isArray(candidate.relatedContactNames) ? candidate.relatedContactNames.map(text).filter((name: string | null): name is string => Boolean(name)) : [];
         if (!candidateId) return null;
-        const pending = selectResolution.isPending && selectedCandidateId === candidateId;
         return <div key={candidateId} className="rounded-lg border border-border/60 bg-background/30 px-3 py-2.5">
           <div className="flex flex-wrap items-start justify-between gap-2"><div className="min-w-0"><p className="font-medium">{companyName}</p><p className="mt-0.5 text-xs text-muted-foreground">{[companyStatus, location].filter(Boolean).join(" · ")}</p></div></div>
           {reason ? <p className="mt-1 text-xs text-muted-foreground">{reason}</p> : null}
           {relatedContacts.length ? <p className="mt-1 text-xs text-muted-foreground">Related contacts: {relatedContacts.join(", ")}</p> : null}
           <div className="mt-2 flex flex-wrap gap-2">
-            <Button type="button" size="sm" disabled={!isSelectable || Boolean(selectedCandidateId) || selectResolution.isPending} onClick={() => {
-              setSelectedCandidateId(candidateId);
-              selectResolution.mutate({ resolutionId, candidateId, expectedVersion: version }, { onError: () => setSelectedCandidateId(null) });
-            }}>{pending ? "Selecting…" : selectedCandidateId ? "Selected" : "Select company"}</Button>
             {companyLink ? <Button asChild type="button" size="sm" variant="outline"><a href={companyLink.href}>Open company</a></Button> : null}
           </div>
         </div>;
       })}
     </div>
-    {isSelectable ? <Button type="button" size="sm" variant="ghost" className="mt-2 text-muted-foreground" disabled={cancelResolution.isPending || Boolean(selectedCandidateId)} onClick={() => {
-      setCancelled(true);
-      cancelResolution.mutate({ resolutionId, expectedVersion: version }, { onError: () => setCancelled(false) });
-    }}>{cancelResolution.isPending ? "Cancelling…" : "Cancel report"}</Button> : null}
-    {!isSelectable || selectedCandidateId ? <p className="mt-3 text-xs text-muted-foreground">{selectedCandidateId || status === "resuming" ? "Continuing the saved report…" : status === "resumed" ? "Report continued." : "This selection is no longer available."}</p> : null}
   </section>;
 }
 
-function OrderOptionSelectionCard({ card, conversationId, context }: { card: AssistantStructuredCard; conversationId: string | null; context: AssistantContextEnvelope }) {
-  const submitSelection = useSubmitAssistantOrderOptionSelections();
+function OrderOptionSelectionCard({ card }: { card: AssistantStructuredCard }) {
   const raw = card as unknown as Record<string, unknown>;
   const details = isRecord(raw.details) ? raw.details : null;
   const payload = details && isRecord(details.orderOptionSelection) ? details.orderOptionSelection : null;
-  const sessionId = text(payload?.orderIntakeSessionId); const productId = text(payload?.productId); const productName = text(payload?.productName); const treeId = text(payload?.pbv2TreeVersionId);
-  const expectedIntakeVersion = text(payload?.expectedIntakeVersion);
+  const productName = text(payload?.productName);
   const quantity = numericValue(payload?.quantity); const dimensions = isRecord(payload?.dimensions) ? payload.dimensions : null;
   const width = numericValue(dimensions?.widthIn); const height = numericValue(dimensions?.heightIn); const unit = text(dimensions?.unit) ?? "in";
   const groups = Array.isArray(payload?.groups) ? payload.groups.filter(isRecord) : [];
-  const [values, setValues] = React.useState<Record<string, string>>({});
-  const [useDefaults, setUseDefaults] = React.useState(false);
-  if (!conversationId || !sessionId || !productId || !productName || !treeId || !groups.length) return null;
-  const complete = groups.every((group) => Boolean(values[text(group.nodeId) ?? ""]));
-  const locked = submitSelection.isPending || submitSelection.isSuccess || !expectedIntakeVersion;
-  const submit = (selected = values) => {
-    if (locked || !expectedIntakeVersion) return;
-    submitSelection.mutate({ conversationId, orderIntakeSessionId: sessionId, expectedIntakeVersion, ...(Number.isInteger(payload?.lineIndex) ? { lineIndex: Number(payload?.lineIndex) } : {}), productId, pbv2TreeVersionId: treeId, selections: Object.entries(selected).map(([nodeId, valueId]) => ({ nodeId, valueId })), useRemainingDefaults: useDefaults, context });
-  };
-  const choose = (nodeId: string, valueId: string) => {
-    if (locked) return;
-    const next = { ...values, [nodeId]: valueId }; setValues(next);
-    if (groups.every(group => Boolean(next[text(group.nodeId) ?? ""]))) submit(next);
-  };
   return <section className="mt-3 rounded-xl border border-primary/30 bg-primary/5 px-3 py-3 text-sm shadow-sm" data-testid="assistant-order-option-selection-card">
     <p className="font-medium text-foreground">{text(raw.title) ?? "Order options needed"}</p>
     <p className="mt-1 text-muted-foreground">{productName}{quantity !== null ? ` · Quantity: ${quantity}` : ""}{width !== null && height !== null ? ` · ${width} × ${height} ${unit}` : ""}</p>
     <p className="mt-2 text-foreground">{text(raw.summary)}</p>
-    <p className="mt-1 text-xs text-muted-foreground">{text(payload?.helperText)}</p>
     <div className="mt-3 space-y-3">{groups.map((group) => {
       const nodeId = text(group.nodeId); const label = text(group.label) ?? "Option"; const choices = Array.isArray(group.choices) ? group.choices.filter(isRecord) : [];
       if (!nodeId || !choices.length) return null;
-      const value = values[nodeId] ?? "";
-      return <fieldset key={nodeId} disabled={locked} className="rounded-lg border border-border/60 bg-background/70 p-3"><legend className="px-1 font-medium">{text(group.question) ?? label}</legend>{choices.length <= 4 ? <RadioGroup disabled={locked} value={value} onValueChange={(next) => choose(nodeId, next)} className="mt-2 gap-2">{choices.map((choice) => { const valueId = text(choice.valueId); const choiceLabel = text(choice.label); if (!valueId || !choiceLabel) return null; return <label key={valueId} className="flex cursor-pointer items-center gap-2 rounded px-1 py-1 hover:bg-muted/60"><RadioGroupItem value={valueId} /><span>{choiceLabel}</span>{choice.isDefault === true ? <span className="text-xs text-muted-foreground">Default</span> : null}</label>; })}</RadioGroup> : <Select disabled={locked} value={value} onValueChange={(next) => choose(nodeId, next)}><SelectTrigger className="mt-2"><SelectValue placeholder={`Choose ${label}`} /></SelectTrigger><SelectContent>{choices.map((choice) => { const valueId = text(choice.valueId); const choiceLabel = text(choice.label); return valueId && choiceLabel ? <SelectItem key={valueId} value={valueId}>{choiceLabel}{choice.isDefault === true ? " (Default)" : ""}</SelectItem> : null; })}</SelectContent></Select>}</fieldset>;
+      return <div key={nodeId}><p>{text(group.question) ?? label}</p><ul>{choices.map(choice => <li key={text(choice.valueId)}>{text(choice.label)}{choice.isDefault === true ? " (Default)" : ""}</li>)}</ul></div>;
     })}</div>
-    <div className="mt-3 flex flex-wrap gap-2">{payload?.allowDefaults !== false ? <Button type="button" size="sm" variant={useDefaults ? "secondary" : "outline"} disabled={locked} onClick={() => setUseDefaults((value) => !value)}>{useDefaults ? "Remaining defaults will be used" : "Use remaining defaults"}</Button> : null}<Button type="button" size="sm" disabled={locked || (!complete && !useDefaults)} onClick={() => submit()}>{submitSelection.isPending ? "Continuing…" : submitSelection.isSuccess ? "Continued" : "Continue"}</Button></div>
-    {!expectedIntakeVersion ? <p className="mt-2 text-muted-foreground">This older question has no current proposal version. Ask the Assistant to show the current options before choosing.</p> : null}
-    {submitSelection.isError ? <p role="status" className="mt-2 text-xs text-destructive">These choices changed or could not be saved. Continue from the latest question; your existing PO proposal is retained.</p> : null}
   </section>;
 }
 
@@ -475,7 +395,6 @@ export function ResultCards({
   onCancelPlan,
   onConfirmPlan,
   onCreatePlan,
-  onCanonicalInteraction,
   executionPlans,
   cancellingPlanId,
   confirmingPlanId,
@@ -484,10 +403,7 @@ export function ResultCards({
   presentation: serverPresentation,
   responseState,
   onRetry,
-  onSubmitSuggestion,
   conversationId,
-  onMaterialChoice,
-  materialDisabledReason,
   historical = false,
 }: {
   cards: AssistantStructuredCard[];
@@ -495,7 +411,6 @@ export function ResultCards({
   onCancelPlan: (planId: string, expectedPlanVersion: number) => Promise<unknown>;
   onConfirmPlan: (input: { planId: string; expectedPlanVersion: number; confirmationToken: string; context: AssistantContextEnvelope }) => Promise<unknown>;
   onCreatePlan: (turnId: string) => Promise<unknown>;
-  onCanonicalInteraction?: (input: { proposalId: string; action: "accept_recommendation" | "dismiss_recommendation" | "apply_candidate"; actionId: string; newProductName?: string }) => Promise<unknown>;
   executionPlans: Record<string, { turnId: string; plan: unknown; confirmationToken: string | null }>;
   cancellingPlanId?: string;
   confirmingPlanId?: string;
@@ -505,10 +420,7 @@ export function ResultCards({
   presentation?: AssistantResponsePresentation;
   responseState?: AssistantResponseState;
   onRetry?: () => void;
-  onSubmitSuggestion?: (prompt: string) => void;
   conversationId?: string | null;
-  onMaterialChoice?: (input: VendorPurchasingInteraction) => Promise<unknown>;
-  materialDisabledReason?: string;
   historical?: boolean;
 }) {
   const [diagnosticsOpen, setDiagnosticsOpen] = React.useState(false);
@@ -519,7 +431,12 @@ export function ResultCards({
   const [technicalDiagnosticsCopyStatus, setTechnicalDiagnosticsCopyStatus] = React.useState<"copied" | "failed" | null>(null);
   // A turn correlation ID is not proof that a diagnostic record was saved.
   const publicDiagnosticReference = cards.map((card: any) => card.details?.diagnosticReference).find((value) => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{7,159}$/.test(value)) ?? null;
-  const correlationId = diagnosticReference ?? publicDiagnosticReference;
+  // Historical planner cards carried their diagnostic reference in the saved
+  // error text instead of a dedicated field. Accept only that bounded format.
+  const historicalDiagnosticReference = cards.flatMap(card => card.kind === "provider_unavailable" ? [card.summary]
+    : card.kind === "product_validation_errors" && Array.isArray(card.details?.errors) ? card.details.errors : [])
+    .flatMap(value => typeof value === "string" ? value.match(/\b(?:aip|pic|pso)-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\b/i)?.[0] ?? [] : [])[0];
+  const correlationId = diagnosticReference ?? publicDiagnosticReference ?? historicalDiagnosticReference;
   const diagnosticLookupReference = correlationId;
   const setTechnicalDiagnosticsError = (message: string | null) => setTechnicalDiagnosticsErrorState(message ? (message.includes("Reference:") ? message : `${message} Reference: ${diagnosticLookupReference ?? "Unavailable"}`) : null);
   const fetch = ((input: RequestInfo | URL, init?: RequestInit) => Promise.race([
@@ -535,14 +452,6 @@ export function ResultCards({
   // Defense in depth for turns persisted before the response-contract fix.
   const visibleCards = cards.filter((card) => (card as { kind: string }).kind !== "response_presentation");
   const cardList = React.useRef<HTMLDivElement>(null);
-  React.useLayoutEffect(() => {
-    const article = cardList.current?.closest("article");
-    const origin = document.activeElement;
-    if (!historical && article && origin?.matches("article[data-review-focus]") && origin.parentElement === article.parentElement) {
-      const selector = origin === article ? 'button[aria-label^="GO:"]:not(:disabled)' : '[data-review-question],button[aria-label^="GO:"]:not(:disabled)';
-      focusReviewStep(cardList.current?.querySelector<HTMLElement>(selector));
-    }
-  }, [cards, executionPlans, historical]);
   const latestCanonicalRevision = new Map<string, { revision: number; fingerprint: string }>();
   for (const card of visibleCards) {
     const canonical = toCanonicalProductIntentCard(card);
@@ -606,36 +515,14 @@ export function ResultCards({
       const { rows, incomplete, unverified, question } = clarification;
       const original = rows.find(row => row.label === "Original")?.value;
       const attachmentId = text(card.details?.sourceAttachmentId);
-      const parsed = purchasingMaterialSelectionSchema.safeParse(card.details?.materialSelection);
-      const selection = !incomplete && parsed.success && parsed.data.sourceAttachmentId === attachmentId ? parsed.data : null;
-      const parsedUnit = purchasingUnitDecisionSchema.safeParse(card.details?.unitDecision);
-      const parsedField = purchasingFieldDecisionSchema.safeParse(card.details?.fieldDecision);
-      const field = !incomplete && parsedField.success && parsedField.data.sourceAttachmentId === attachmentId ? parsedField.data : null;
       const acknowledgement = text(card.details?.acknowledgement);
-      const conflict = selection?.lines[0]?.candidates.some(option => option.dimensionConflict && parsedUnit.success && option.materialId === parsedUnit.data.materialId);
-      const unit = !incomplete && !conflict && parsedUnit.success && parsedUnit.data.sourceAttachmentId === attachmentId ? parsedUnit.data : null;
-      const disabledReason = materialDisabledReason ?? (!onMaterialChoice || !conversationId ? "This review is read-only." : unit && !rows.some(row => row.label === `Line ${unit.lineIndex + 1}`) ? "The document line is unavailable. Request a fresh review." : undefined);
-      const line = selection?.lines[0];
-      const contextRows = unit ? rows.filter(({label}) => ["Transcription", "Original", "Matched vendor", "Vendor reference / PO number", `Line ${unit.lineIndex + 1}`].includes(label)) : [];
-      const materialRows = unit ? rows.filter(({label}) => label.startsWith("Material: ")).map(({label,value}) => ({label:label.slice("Material: ".length), value})) : [];
-      const documentLine = line && rows.find(row => row.label === `Line ${line.lineIndex + 1}`)?.value;
-      const excerpt = documentLine?.split("\nSource excerpt: ").at(-1);
       const fields = <dl className="divide-y">{rows.filter(row => !incomplete || row.label !== "Still needed").map(({ label, value }, i) => <div key={i} className="py-1">
         <dt className="break-words font-medium">{label}</dt><dd className="whitespace-pre-wrap break-words">{value}</dd>
       </div>)}</dl>;
       return <section key={index} className="space-y-2 rounded-xl border border-border/70 bg-card px-3 py-3 text-sm">
         <h3 className="font-semibold">{card.title}</h3>
         {acknowledgement && <p role="status" className="text-sm">{acknowledgement}</p>}
-        {historical ? <p className="text-muted-foreground">Earlier review. Continue with the latest message.</p> : unit ? <AssistantUnitDecision key={`${conversationId}:${unit.reviewId}:${unit.expectedVersion}:${unit.lineIndex}:${unit.materialId}`} unit={unit} disabledReason={disabledReason} onChoice={action => onMaterialChoice!(action)}>
-          <div className="grid gap-2 lg:grid-cols-2">
-            {[{title:"Document context", entries:contextRows}, {title:"Material catalog", entries:materialRows}].map(({title,entries}) => <div key={title} className="min-w-0 rounded-md border bg-muted/30 p-3"><h5 className="font-semibold">{title}</h5>
-              {entries.length ? <dl>{entries.map(({label,value}) => <div key={label} className="mt-1.5"><dt className="text-xs text-muted-foreground">{label}</dt><dd className="whitespace-pre-wrap break-words">{value}</dd></div>)}</dl> : <p>Details unavailable. Request a fresh review.</p>}
-            </div>)}
-          </div>
-        </AssistantUnitDecision> : field ? <AssistantFieldDecision key={`${conversationId}:${field.reviewId}:${field.expectedVersion}:${field.field}`} field={field} disabledReason={disabledReason} onChoice={action => onMaterialChoice!(action)} /> : selection && line ? <AssistantMaterialChoice key={`${selection.reviewId}:${selection.expectedVersion}:${line.lineIndex}`} line={`Document line ${line.lineIndex + 1}: ${excerpt || "Source wording unavailable. Check the original document."}`} candidates={line.candidates}
-          disabledReason={disabledReason}
-          onChoice={action => onMaterialChoice!({ ...action, reviewId: selection.reviewId, expectedVersion: selection.expectedVersion, sourceAttachmentId: selection.sourceAttachmentId, lineIndex: line.lineIndex })} />
-          : <p>{incomplete ? "The full transcription is unavailable. Request a fresh review before verifying it." : question ?? card.summary}</p>}
+        <p>{incomplete ? "The full transcription is unavailable. Request a fresh review before verifying it." : question ?? card.summary}</p>
         <details><summary className="cursor-pointer font-medium">Review original and all document fields</summary>
           {unverified && <p>Compare the entries below with every page, including fields marked not supplied. Checking the transcription is not GO.</p>}
           {conversationId && attachmentId && original ? <PurchasingOriginal conversationId={conversationId} attachmentId={attachmentId} fileName={original} /> : <p>Use the original attachment in this conversation for comparison.</p>}
@@ -655,7 +542,7 @@ export function ResultCards({
     const configurableBlocked = toConfigurableProductConfirmation((card as any)?.details?.configurableProduct);
     if (configurableBlocked && !configurableBlocked.ready) return <ConfigurableProductConfirmationCardView key={`configurable-blocked-${index}`} confirmation={configurableBlocked} />;
     const canonicalProductIntent = toCanonicalProductIntentCard(card);
-    if (canonicalProductIntent) return <CanonicalProductIntentCardView key={`canonical-product-intent-${canonicalProductIntent.revision}-${index}`} card={canonicalProductIntent} onInteraction={onCanonicalInteraction} onCreatePlan={createGenericPlan} />;
+    if (canonicalProductIntent) return <CanonicalProductIntentCardView key={`canonical-product-intent-${canonicalProductIntent.revision}-${index}`} card={canonicalProductIntent} />;
     const canonicalProductIntentProposal = toCanonicalProductIntentProposal(card);
     if (canonicalProductIntentProposal) {
       const created = executionPlans[canonicalProductIntentProposal.turnId];
@@ -773,10 +660,10 @@ export function ResultCards({
         {Array.isArray(preview.warnings) && preview.warnings.length ? <p className="mt-2 text-muted-foreground">{preview.warnings.join(" ")}</p> : null}
       </section>;
     }
-    if (card.kind === "order_option_selection") return <OrderOptionSelectionCard key={`${card.kind}-${index}`} card={card} conversationId={conversationId ?? null} context={context} />;
+    if (card.kind === "order_option_selection") return <OrderOptionSelectionCard key={`${card.kind}-${index}`} card={card} />;
     if (["production_queue_summary", "station_comparison", "attention_summary", "urgent_job_list"].includes(card.kind)) return <ProductionReportingDetails key={`${card.kind}-${index}`} details={card.details} sources={card.sourceLinks} />;
     if (card.kind === "customer_product_sales") return <CustomerProductSalesDetails key={`${card.kind}-${index}`} details={card.details} sources={card.sourceLinks} />;
-    if (card.kind === "order_summary") return <OperationalOrderSummaryDetails key={`${card.kind}-${index}`} details={card.details} sources={card.sourceLinks} onSubmitSuggestion={onSubmitSuggestion} />;
+    if (card.kind === "order_summary") return <OperationalOrderSummaryDetails key={`${card.kind}-${index}`} details={card.details} sources={card.sourceLinks} />;
     if (card.kind === "search_results") return <CollectionRows key={`${card.kind}-${index}`} details={card.details} sources={card.sourceLinks} />;
     if (card.kind === "operational_metrics") return <AnalyticalDetails key={`${card.kind}-${index}`} details={card.details} />;
     if (["conversational", "record_summary"].includes(presentation) && ["current_context", "customer_summary", "order_summary", "product_summary"].includes(card.kind)) return <SourceActions key={`${card.kind}-${index}`} sources={card.sourceLinks} />;
@@ -784,7 +671,6 @@ export function ResultCards({
       <p className="font-medium text-foreground">{card.title}</p>
       {clarification?.question ? <><p>{clarification.question}</p><details><summary className="cursor-pointer font-medium">Review all requested information</summary><ul className="list-disc pl-5">{clarification.missing.map((item, i) => <li key={i}>{item}</li>)}</ul><p>{card.summary}</p></details></> : !isLookupCard(card) && <p>{card.summary}</p>}
       <SourceActions sources={card.sourceLinks} />
-      <SuggestedPromptChips details={card.details} onSubmit={onSubmitSuggestion} />
       {card.freshness ? <p className="mt-2 text-xs text-muted-foreground">Updated {new Date(card.freshness).toLocaleString()}</p> : null}
     </section>;
   };
@@ -953,22 +839,18 @@ function ConversationContent() {
     }
     return restored;
   }, [executionPlans, persistedPlans.data]);
-  const canonicalInteraction = useCanonicalProductIntentInteraction();
-  const materialInteraction = useVendorPurchasingInteraction();
   // A pending click does not follow the user to another chat, another turn,
   // or a remounted workspace. Persisted markers are display-only.
-  const reviewScope = React.useRef(0);
-  React.useLayoutEffect(() => () => { reviewScope.current++; }, [activeConversationId, activeTurn, enabled, toolsEnabled, capabilities?.actorScope]);
   useConversationSelection(capabilities?.actorScope, enabled ? conversations.data : undefined, activeConversationId, setActiveConversationId);
 
   const [createError, setCreateError] = React.useState("");
-  const createNew = async (operatorMode?: "model_driven_v1") => {
+  const createNew = async () => {
     setCreateError("");
     let conversation;
     try {
-      conversation = await createConversation.mutateAsync(operatorMode ? { operatorMode } : undefined);
+      conversation = await createConversation.mutateAsync();
     } catch {
-      setCreateError(operatorMode ? "Could not start a model-driven chat. Your current chat has not changed." : "Could not start a new chat.");
+      setCreateError("Could not start a new chat. Your current chat has not changed.");
       return;
     }
     setActiveConversationId(conversation.id);
@@ -980,17 +862,6 @@ function ConversationContent() {
     const message = draft;
     const attachmentIds = draftImages.filter(image => image.state === "ready" && image.attachment).map(image => image.attachment!.id);
     if ((!message.trim() && !attachmentIds.length) || message.length > ASSISTANT_MESSAGE_MAX_CONTENT_CHARS || draftImages.some(image => image.state !== "ready") || activeTurn || !toolsEnabled) return;
-    const pickupConfirmation = detail.data?.operatorMode === "model_driven_v1" ? null : pendingPickupConfirmationForReply(message, executionPlans, persistedMessages[persistedMessages.length-1]?.structuredCards ?? []);
-    if (pickupConfirmation && !attachmentIds.length) {
-      try {
-        await confirmQuoteNotePlan({ ...pickupConfirmation, context });
-        setDraft("");
-      } catch {
-        // The server result preserves the plan state and reports stale,
-        // expired, or authorization failures through the normal plan card.
-      }
-      return;
-    }
     await sendOrdinaryTurn(message, true, attachmentIds);
   };
 
@@ -999,27 +870,11 @@ function ConversationContent() {
     void submitCurrentDraft();
   };
 
-  const submitSuggestedPrompt = async (prompt: string) => {
-    const message = prompt.trim();
-    if (!message || activeTurn || !toolsEnabled) return;
-    // Suggestions intentionally travel through the same normal-message path
-    // as typed text. They cannot call a tool, confirm a plan, or bypass the
-    // server's tenant, authorization, and planning checks.
-    await sendOrdinaryTurn(message, false);
-  };
-
   const createPlanFromProposal = async (turnId: string) => {
     if (!activeConversationId) return;
     const result = await createExecutionPlan.mutateAsync({ conversationId: activeConversationId, turnId, context });
     saveExecutionPlan({ turnId, plan: result.plan, confirmationToken: result.confirmationToken });
   };
-  const applyCanonicalInteraction = async (input: { proposalId: string; action: "accept_recommendation" | "dismiss_recommendation" | "apply_candidate"; actionId: string; newProductName?: string }) => {
-    if (!activeConversationId) return;
-    const result = await canonicalInteraction.mutateAsync({ conversationId: activeConversationId, ...input });
-    if (result.navigation?.href) window.location.assign(result.navigation.href);
-    return result;
-  };
-
   const confirmQuoteNotePlan = async (input: { planId: string; expectedPlanVersion: number; confirmationToken: string; context: AssistantContextEnvelope }) => {
     const result = await confirmPlan.mutateAsync(input);
     const data = result && typeof result === "object" ? result as { plan?: unknown; result?: unknown } : null;
@@ -1031,8 +886,8 @@ function ConversationContent() {
     if (!activeConversationId || activeTurn) return;
     await sendOrdinaryTurn(message, false);
   };
-  const recheckingPinnedHistory = detail.data?.operatorMode && (detail.isFetching || detail.isError || detail.isPaused);
-  const persistedMessages = recheckingPinnedHistory ? [] : detail.data?.messages ?? [];
+  const recheckingHistory = detail.isFetching || detail.isError || detail.isPaused;
+  const persistedMessages = recheckingHistory ? [] : detail.data?.messages ?? [];
   const visibleTurnNotice = turnNotice?.conversationId === activeConversationId ? turnNotice?.message : null;
   const visibleOptimisticMessage = optimisticConversationId === activeConversationId ? optimisticUserMessage : null;
   const optimisticMessagePersisted = Boolean(visibleOptimisticMessage && persistedMessages.some((message) => message.role === "user"
@@ -1069,10 +924,8 @@ function ConversationContent() {
         conversations={conversationItems}
         archivedConversations={archivedConversations.data ?? []}
         activeConversationId={activeConversationId}
-        creating={createConversation.isPending}
         updatingConversationId={updateConversation.isPending ? updateConversation.variables.conversationId : null}
         archivedLoading={archivedConversations.isLoading}
-        onCreate={() => void createNew()}
         onSelect={setActiveConversationId}
         onRename={(conversationId, title) => updateConversation.mutateAsync({ conversationId, patch: { title } })}
         onArchive={(conversationId) => updateConversation.mutateAsync({ conversationId, patch: { status: "archived" } })}
@@ -1094,12 +947,9 @@ function ConversationContent() {
         </div>
       */}
       <section className="flex min-h-0 min-w-0 flex-1 flex-col overflow-clip">
-        {capabilities?.modelDrivenChatAvailable || detail.data?.operatorMode ? <div className="flex shrink-0 flex-wrap items-center justify-between gap-1 border-b px-3 py-1 text-xs">
-          {detail.data?.operatorMode === "model_driven_v1" ? <span>Model-driven chat (DEV)</span> : null}
-          {capabilities?.modelDrivenChatAvailable ? <Button type="button" variant="outline" size="sm" disabled={createConversation.isPending || Boolean(activeTurn)} onClick={() => void createNew("model_driven_v1")}>New model-driven chat (DEV)</Button> : null}
-        </div> : null}
         {createError ? <p role="alert" className="px-3 py-1 text-sm text-destructive">{createError}</p> : null}
         <div className="flex shrink-0 items-center justify-between border-b px-3 py-2 text-xs text-muted-foreground">
+          <Button type="button" variant="outline" size="sm" className="h-7 shrink-0" disabled={Boolean(activeTurn) || createConversation.isPending} onClick={() => void createNew()} aria-label="New chat">New chat</Button>
           <span className="truncate">Context: {context.pageTitle}{context.entityType ? ` · ${context.entityType}${context.entityId ? ` ${context.entityId}` : ""}` : ""}</span>
           <Button type="button" variant="ghost" size="sm" className="h-7 gap-1 px-2" onClick={refreshContext} title="Refresh page context">
             <RefreshCw className="h-3.5 w-3.5" /> Refresh
@@ -1109,8 +959,8 @@ function ConversationContent() {
           <div ref={conversationScroll.containerRef} onScroll={conversationScroll.onScroll} className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain" aria-live="polite" data-review-history data-testid="assistant-message-history">
             <div ref={conversationScroll.contentRef} className="flow-root space-y-5 px-4 py-5 sm:px-6">
               {detail.isLoading ? <p className="text-sm text-muted-foreground">Loading conversation…</p> : null}
-              {recheckingPinnedHistory ? <p role="status" className="text-sm text-muted-foreground">{detail.isFetching ? "Checking access to chat history..." : "Chat history is unavailable."}</p> : null}
-              {!messages.length && !detail.isLoading && !recheckingPinnedHistory ? (
+              {recheckingHistory ? <p role="status" className="text-sm text-muted-foreground">{detail.isFetching ? "Checking access to chat history..." : "Chat history is unavailable."}</p> : null}
+              {!messages.length && !detail.isLoading && !recheckingHistory ? (
                 <div className="mx-auto mt-8 max-w-sm text-center">
                   <Bot className="mx-auto mb-3 h-8 w-8 text-primary" />
                   <h3 className="text-sm font-medium">PrintersHero assistant</h3>
@@ -1123,17 +973,8 @@ function ConversationContent() {
                 const reviewFirst = clarifications.length > 0;
                 const narrative = <AssistantMessageContent content={message.content} />;
                 const content = clarifications.some(view => view.incomplete || (view.purchasing && message.content === view.question)) ? null : reviewFirst && message.content ? <details className="mt-2 text-sm"><summary className="cursor-pointer font-medium">Full assistant response</summary>{narrative}</details> : narrative;
-                const materialDisabledReason = index !== messages.length - 1 ? "Earlier review. Continue with the latest message."
-                  : !toolsEnabled || detail.data?.status !== "active" || message.responseState?.kind === "permission_denied" ? "This review is read-only."
-                  : activeTurn ? "Wait for the current response before updating this review." : undefined;
                 return <article key={message.id} className="max-w-3xl">{!reviewFirst && content}<ResultCards cards={message.structuredCards ?? []} presentation={message.presentation} responseState={message.responseState} context={context} conversationId={activeConversationId}
-                  historical={index !== messages.length - 1} materialDisabledReason={materialDisabledReason} onMaterialChoice={activeConversationId && !materialDisabledReason ? interaction => {
-                    const scope = reviewScope.current;
-                    return materialInteraction.mutateAsync({ conversationId: activeConversationId, message, interaction, onContinuePreparation: () => {
-                      if (scope === reviewScope.current) void sendOrdinaryTurn("Continue preparing this draft.", false);
-                    } });
-                  } : undefined}
-                  onCancelPlan={(planId, expectedPlanVersion) => cancelPlan.mutateAsync({ planId, expectedPlanVersion })} onConfirmPlan={confirmQuoteNotePlan} onCreatePlan={createPlanFromProposal} onCanonicalInteraction={applyCanonicalInteraction} executionPlans={restoredExecutionPlans} cancellingPlanId={cancelPlan.isPending ? cancelPlan.variables.planId : undefined} confirmingPlanId={confirmPlan.isPending ? confirmPlan.variables.planId : undefined} diagnosticsEnabled={Boolean(capabilities?.diagnosticsEnabled)} correlationId={message.correlationId} onRetry={previousUserMessage ? () => void retry(previousUserMessage) : undefined} onSubmitSuggestion={(prompt) => void submitSuggestedPrompt(prompt)} />{reviewFirst && content}<time className="mt-2 block text-[11px] text-muted-foreground">{new Date(message.createdAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</time><TurnElapsed timing={turnTimings?.[`${activeConversationId}:${message.id}`]} /></article>;
+                  onCancelPlan={(planId, expectedPlanVersion) => cancelPlan.mutateAsync({ planId, expectedPlanVersion })} onConfirmPlan={confirmQuoteNotePlan} onCreatePlan={createPlanFromProposal} historical={index !== messages.length - 1} executionPlans={restoredExecutionPlans} cancellingPlanId={cancelPlan.isPending ? cancelPlan.variables.planId : undefined} confirmingPlanId={confirmPlan.isPending ? confirmPlan.variables.planId : undefined} diagnosticsEnabled={Boolean(capabilities?.diagnosticsEnabled)} correlationId={message.correlationId} onRetry={previousUserMessage ? () => void retry(previousUserMessage) : undefined} />{reviewFirst && content}<time className="mt-2 block text-[11px] text-muted-foreground">{new Date(message.createdAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</time><TurnElapsed timing={turnTimings?.[`${activeConversationId}:${message.id}`]} /></article>;
               })}
               <AssistantWorkingIndicator active={assistantWorking.active} label={assistantWorking.label} startedAt={visibleTurn?.startedAt} />
               {visibleTurnNotice ? <p role="status" className="rounded-md border border-destructive/30 bg-destructive/5 p-3 text-sm text-destructive">{visibleTurnNotice}<TurnElapsed timing={turnNotice?.timing} /></p> : null}

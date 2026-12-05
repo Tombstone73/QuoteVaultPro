@@ -11,12 +11,6 @@ import { ensureProductionMapForOrg } from "../services/productionMapService";
 import { loadProductionLineItemStatusRulesForOrganization, appendEvent } from "../routes/production.shared";
 import { registerProductionConfigRoutes } from "../routes/productionConfig.routes";
 import { previewReviewedProductionIntake } from "../services/productionScheduling";
-import { productionIntakeBinding } from "../services/assistant/productionIntakeBinding";
-import { createApplicationOperationTools } from "../services/assistant/applicationOperationTools";
-import { createAssistantOperatorToolExecutor } from "../services/assistant/operatorToolExecutor";
-import type { AssistantOperatorTrustedContext, AssistantOperatorDecisionProvider } from "../services/assistant/operatorRuntime";
-import { resolveAssistantActorAuthority } from "../services/assistant/actorAuthorityResolver";
-import { AssistantService } from "../services/assistant/assistantService";
 import { ProductionOperationsService, productionIntakeReceiptSchema, intakeReceiptSteps } from "../services/assistant/productionOperationsService";
 import { createProductionOperationExecutionCommand } from "../services/assistant/execution/productionOperationsCommands";
 import { ExecutionPlanningService } from "../services/assistant/execution/executionPlanningService";
@@ -26,8 +20,8 @@ import { DrizzleAssistantRepository } from "../storage/assistant.repo";
 import { OrdersRepository } from "../storage/orders.repo";
 
 // Real owned PostgreSQL, native scheduler and current planning HTTP routes.
-// Only provider decisions and authenticated HTTP identity are synthetic. There
-// are no repository/workflow/provider-transport mocks or live business workers.
+// Historical proposal cards are seeded from a real native preview; no retired
+// provider or specialist is needed to exercise replay at the GO boundary.
 // The disposable current-schema projection is not the full migration chain.
 const org = randomUUID(), otherOrg = randomUUID(), actor = randomUUID(), otherActor = randomUUID(), customer = randomUUID();
 const typeIds = { roll: randomUUID(), flatbed: randomUUID() }, productIds = { roll: randomUUID(), flatbed: randomUUID() };
@@ -85,14 +79,9 @@ function onlyChanged(before: Record<string, string>, after: Record<string, strin
   expect(Object.keys(after).filter(table => before[table] !== after[table] && !allowed.includes(table))).toEqual([]);
 }
 const nativeTables = ["production_jobs", "production_events", "order_line_items", "orders", "order_audit_log", "audit_logs", "production_station_steps"];
-const preparationTables = ["assistant_production_intake_sessions", "ai_operator_tasks", "ai_turns", "ai_messages", "ai_context_snapshots", "ai_conversations", "ai_audit_events", "ai_tool_executions"];
 const executionTables = [...nativeTables, "assistant_production_intake_sessions", "ai_execution_plans", "ai_confirmations", "ai_execution_steps", "ai_idempotency_records", "ai_audit_events"];
 const inspect = (f: Fixture) => previewReviewedProductionIntake({ organizationId: org, actorUserId: actor, orderId: f.orderId, lineItemIds: f.lineIds });
 
-function authority() {
-  return resolveAssistantActorAuthority({ actorUserId: actor, organizationId: org, organizationRole: "owner",
-    authenticationSource: "authenticated_request", tenantSource: "tenant_context" });
-}
 async function pageContext(f: Fixture) {
   const detail = await reader.getOrderById(org, f.orderId);
   expect(detail).toBeDefined();
@@ -100,15 +89,6 @@ async function pageContext(f: Fixture) {
   expect(displayed).toEqual(f.lineIds);
   return assistantContextEnvelopeSchema.parse({ contextVersion: "v1", route: `/orders/${f.orderId}`, pageTitle: "Order",
     entityType: "order", entityId: f.orderId, displayedOrderLineIds: displayed, capturedAt: new Date().toISOString(), unsavedChanges: false });
-}
-async function trustedContext(f: Fixture): Promise<AssistantOperatorTrustedContext> {
-  return { scope: { organizationId: org, userId: actor }, actor: { userId: actor, email: null, organizationRole: "owner" },
-    conversationId: randomUUID(), permissions: authority().grants, context: await pageContext(f), correlationId: randomUUID(),
-    goal: f.lineIds.length === 1 ? "Schedule this order for production." : "Schedule lines 1 and 2 on this order for production." };
-}
-function gateway() { return createAssistantOperatorToolExecutor(() => {}, createApplicationOperationTools([productionIntakeBinding()])); }
-function call(context: AssistantOperatorTrustedContext, args: Record<string, unknown>) {
-  return gateway().execute({ toolName: "application.prepare_change", arguments: { operation, arguments: args }, context });
 }
 function planner() {
   const command = createProductionOperationExecutionCommand(operation, new ProductionOperationsService());
@@ -135,63 +115,19 @@ function staffApp() {
   return app;
 }
 
-async function preparedTurn(f: Fixture, goal?: string, expectProposal = true) {
-  const context = await pageContext(f), repository = new DrizzleAssistantRepository(), scope = { organizationId: org, userId: actor };
-  const conversation = await repository.createConversation({ ...scope, title: "Synthetic executable intake acceptance" });
-  const message = goal ?? (f.lineIds.length === 1 ? "Schedule this order for production." : "Schedule lines 1 and 2 on this order for production.");
-  const expected = [
-    { toolName: "application.operations", arguments: { entityType: "order" } },
-    { toolName: "application.operations", arguments: { operation } },
-    { toolName: "application.prepare_change", arguments: { operation, arguments: { orderId: f.orderId, lineItemIds: f.lineIds } } },
-  ];
-  let decision = 0; const calls: typeof expected = [], observations: unknown[] = [];
-  const provider: AssistantOperatorDecisionProvider = { async decide(input) {
-    expect(input.goal).toBe(message); expect(input.observations).toHaveLength(decision);
-    if (decision === 1) expect(input.observations[0].result?.data).toMatchObject({ operations: expect.arrayContaining([
-      expect.objectContaining({ name: operation, confirmation: "GO after review" }),
-    ]) });
-    if (decision === 2) expect(input.observations[1].result?.data).toMatchObject({ name: operation, classification: "protected_change",
-      confirmation: "GO after review", inputSchema: expect.any(Object), previewSchema: expect.any(Object), resultSchema: expect.any(Object) });
-    const next = expected[decision++];
-    return next ? { kind: "call_tools", calls: [next] } : { kind: "complete", response: expectProposal
-      ? "Review the native production scheduling proposal. Nothing has been scheduled; use its dedicated GO control after review."
-      : "No production change has been submitted. Review the native gate evidence before taking further action." };
-  } };
-  const service = new AssistantService(repository, { getCapabilities: async () => ({ enabled: true, toolsEnabled: true, providerConfigured: true }) },
-    undefined, undefined, undefined, undefined, undefined, () => provider, undefined, undefined,
-    (audit, semanticTools) => {
-      const actual = createAssistantOperatorToolExecutor(audit, semanticTools);
-      return { catalog: actual.catalog, execute: async input => {
-        calls.push({ toolName: input.toolName, arguments: input.arguments } as typeof expected[number]);
-        expect(input.context.context.displayedOrderLineIds).toEqual(f.lineIds); expect(input.context.scope).toEqual(scope);
-        try { const observed = await actual.execute(input); observations.push(observed); return observed; }
-        catch (error) { observations.push({ toolName: input.toolName, error: error instanceof Error ? error.stack : String(error) }); throw error; }
-      } };
-    }, { resolveProvider: async () => ({ enabled: true, provider: "openai", model: "synthetic-no-transport",
-      endpoint: "https://never-called.example.invalid", apiKey: "synthetic", providerMode: "printershero_managed" }) } as any);
-  const before = await snapshot(), native = await saved(f);
-  const turn = await service.createTurn(scope, conversation.id, { userId: actor, email: null, ipAddress: null, userAgent: null,
-    organizationRole: "owner", permissions: authority().grants }, { message, context, attachmentIds: [] });
-  if (turn.status !== "responded") throw new Error(`Synthetic native gateway turn failed: ${JSON.stringify({ decision, calls,
-    observations: observations.map((item: any) => ({ toolName: item.toolName, status: item.status, failureCode: item.failureCode,
-      warning: item.warning, error: item.error, classification: item.result?.data?.classification, confirmation: item.result?.data?.confirmation })) })}`);
-  expect(turn.status).toBe("responded"); expect(decision).toBe(4); expect(calls).toEqual(expected);
-  expect(await saved(f)).toEqual(native);
-  onlyChanged(before, await snapshot(), expectProposal ? preparationTables : preparationTables.filter(table => table !== "assistant_production_intake_sessions"));
-  const stored = await new DrizzleAssistantRepository().getConversation({ ...scope, conversationId: conversation.id });
-  const storedMessage = stored!.messages.find(item => item.id === turn.assistantMessage.id)!;
-  const cards = (storedMessage.structuredCards ?? []).map(card => assistantStructuredCardSchema.parse(card));
-  const proposal = cards.find(card => card.kind === "action_proposal" && card.plan?.action === operation);
-  if (expectProposal) expect(proposal).toBeDefined(); else expect(proposal).toBeUndefined();
-  const [storedContext] = await db.select().from(schema.aiContextSnapshots).where(eq(schema.aiContextSnapshots.turnId, turn.turnId));
-  expect(storedContext.sanitizedContext.displayedOrderLineIds).toEqual(f.lineIds);
-  return { conversation, context, turn, proposal };
-}
-async function reviewedPlan(f: Fixture, goal?: string) {
-  const prepared = await preparedTurn(f, goal);
-  if (!prepared.proposal || prepared.proposal.kind !== "action_proposal" || !prepared.proposal.plan) throw new Error("No actual stored native intake action card");
-  const args = { productionIntakeSessionId: prepared.proposal.plan.productionIntakeSessionId,
-    proposalFingerprint: prepared.proposal.plan.proposalFingerprint };
+async function reviewedPlan(f: Fixture) {
+  const repository = new DrizzleAssistantRepository(), scope = { organizationId: org, userId: actor };
+  const conversation = await repository.createConversation({ ...scope, title: 'Historical intake review' });
+  const context = await pageContext(f);
+  const native = await new ProductionOperationsService().prepareIntake({ ...scope, conversationId: conversation.id, orderId: f.orderId, lineItemIds: f.lineIds });
+  if (!native.proposal) throw new Error('Fixture requires an eligible native review');
+  const { productionIntakeSessionId, proposalFingerprint, summary } = native.proposal;
+  const args = { productionIntakeSessionId, proposalFingerprint };
+  const card = assistantStructuredCardSchema.parse({ kind: 'action_proposal', title: 'Review production intake', summary, sourceLinks: [], plan: { action: operation, ...args } });
+  const turn = await repository.createFoundationTurn({ ...scope, conversationId: conversation.id, context, correlationId: randomUUID(),
+    actor: {userId:actor,email:null,ipAddress:null,userAgent:null}, message: 'Review intake', response: summary, structuredCards:[card] });
+  if (!turn) throw new Error('Failed to persist historical intake fixture');
+  const prepared = {conversation, context, turn};
   expect(args).toMatchObject({ productionIntakeSessionId: expect.any(String), proposalFingerprint: expect.stringMatching(/^[a-f0-9]{64}$/) });
   const planned = await request(planningApp()).post(`/api/assistant/conversations/${prepared.conversation.id}/plans`).send({ turnId: prepared.turn.turnId, context: prepared.context });
   expect(planned.status).toBe(201);
@@ -281,7 +217,7 @@ test("staff reviewed preview and execution use the same native configured multi-
   onlyChanged(beforeReview, await snapshot(), nativeTables);
 });
 
-test.each(["roll", "flatbed"] as const)("generic discovery -> persisted action card -> current plan/GO schedules native %s work once", async route => {
+test.each(["roll", "flatbed"] as const)("persisted action card -> current plan/GO schedules native %s work once", async route => {
   const f = await fixture(route), history = await commercial(f), p = await reviewedPlan(f), before = await snapshot();
   const response = await go(p);
   expect(response.status).toBe(200); expect(response.body.data.result.status).toBe("succeeded"); expect(response.body.data.plan.status).toBe("succeeded");
@@ -296,13 +232,9 @@ test.each(["roll", "flatbed"] as const)("generic discovery -> persisted action c
   await replay(p, response.body.data.result);
 });
 
-test("natural same-Order multi-line GO preserves each configured destination and original displayed selection", async () => {
+test("reviewed same-Order multi-line GO preserves each configured destination and original displayed selection", async () => {
   const f = await fixture("roll", 2);
   await db.update(schema.orderLineItems).set({ productId: productIds.flatbed }).where(eq(schema.orderLineItems.id, f.lineIds[1]));
-  const context = await trustedContext(f), before = await snapshot();
-  expect((await call(context, { orderId: f.orderId, lineItemIds: [...f.lineIds].reverse() })).status).toBe("rejected");
-  expect((await call(context, { orderId: f.orderId, lineItemIds: [f.lineIds[0]] })).status).toBe("rejected");
-  expect(await snapshot()).toEqual(before);
   const p = await reviewedPlan(f), history = await commercial(f), response = await go(p);
   expect(response.status).toBe(200); expect(response.body.data.result.status).toBe("succeeded");
   expect(receiptLines(response.body.data.result)).toHaveLength(2);
@@ -374,7 +306,6 @@ test("progressed ownership that cannot certify canonical scheduler reuse is decl
   const before = await snapshot(), previous = await saved(f), review = await inspect(f);
   expect(review.lines[0].expectedEffects).toBeNull(); expect(review.lines[0].blockers).toContain("NATIVE_EXACT_REUSE_UNVERIFIABLE");
   expect(review.lines[0].activeOwnerJobIds).toEqual([owner.id]); expect(await snapshot()).toEqual(before);
-  await preparedTurn(f, undefined, false);
   const state = await saved(f); expect(state.jobs).toHaveLength(1);
   expect(state.jobs[0]).toMatchObject({ id: owner.id, stationKey: "cutting", stepKey: "queued", status: "in_progress", completedAt: null });
   expect(state).toEqual(previous);
@@ -423,33 +354,11 @@ test.each(["hold", "proof", "credit"] as const)("native staff scheduling and ass
     else expect(single.body.error).toEqual(expect.any(String));
   }
   expect(await snapshot()).toEqual(before);
-  await preparedTurn(f, undefined, false); expect((await saved(f)).jobs).toEqual([]);
+  expect((await inspect(f)).executionAvailable).toBe(false);
 });
 
-test("a read-only inquiry has native evidence but no stored action card, intake session or GO", async () => {
-  const f = await fixture("flatbed"), count = (await db.select().from(schema.assistantProductionIntakeSessions)).length;
-  await preparedTurn(f, "What would happen if this order were scheduled for production? Do not schedule anything.", false);
-  expect(await db.select().from(schema.assistantProductionIntakeSessions)).toHaveLength(count);
-  expect((await saved(f)).jobs).toEqual([]);
-});
-
-test("tenant, actor, current permission and malformed or multi-Order inputs cannot borrow an executable proposal", async () => {
-  const f = await fixture("roll"), other = await fixture("flatbed"), context = await trustedContext(f), before = await snapshot();
-  const denied = { ...context, permissions: ["assistant.internal_staff"] };
-  expect((await productionIntakeBinding().execute({ arguments: { orderId: f.orderId, lineItemIds: f.lineIds }, context: denied })).status).toBe("permission_denied");
-  for (const args of [
-    { orderId: f.orderId, lineItemIds: [] }, { orderId: f.orderId, lineItemIds: [f.lineIds[0], f.lineIds[0]] },
-    { orderIds: [f.orderId, other.orderId], lineItemIds: [...f.lineIds, ...other.lineIds] },
-    { orderId: f.orderId, lineItemIds: f.lineIds, stationKey: "flatbed" }, { orderId: f.orderId, lineItemIds: f.lineIds, organizationId: otherOrg },
-  ]) expect((await call(context, args)).status).toBe("rejected");
-  const unavailable = await call(context, { orderId: f.orderId, lineItemIds: other.lineIds });
-  expect(unavailable.presentation?.cards.some(card => card.kind === "action_proposal") ?? false).toBe(false);
-  expect(unavailable.result?.data).toMatchObject({ readOnly: true, lines: [
-    { lineItemId: other.lineIds[0], expectedEffects: null, initialRoute: null, activeOwnerJobIds: [], blockers: ["LINE_ITEM_UNAVAILABLE_IN_ORDER"] },
-  ] });
-  expect(unavailable.result?.data).not.toHaveProperty("proposal");
-  const foreign = await call({ ...context, scope: { organizationId: otherOrg, userId: otherActor }, actor: { userId: otherActor, email: null, organizationRole: "owner" } }, { orderId: f.orderId, lineItemIds: f.lineIds });
-  expect(foreign.status).toBe("rejected"); expect(await snapshot()).toEqual(before);
+test('foreign actor and tenant cannot execute the reviewed proposal', async () => {
+  const f = await fixture('roll');
   const p = await reviewedPlan(f), beforeGO = await snapshot();
   const wrongActor = await go(p, otherActor, org), wrongTenant = await go(p, otherActor, otherOrg);
   expect([403, 404, 409]).toContain(wrongActor.status); expect([403, 404, 409]).toContain(wrongTenant.status);

@@ -33,9 +33,9 @@ test.each([
   { name: "requested scan with validated vision", scan: true, vision: true, pages: true },
   { name: "two inspections in one batch render six pages but supply only four", scan: true, vision: true, pages: true, batch: true },
 ])("native PDF continuation: $name", async ({ scan, vision, pages, batch = false }) => {
-  const { AssistantOperatorRuntime } = await import("../services/assistant/operatorRuntime");
-  const { ConfiguredAssistantOperatorDecisionProvider } = await import("../services/assistant/operatorDecisionProvider");
-  const { createAssistantOperatorToolExecutor } = await import("../services/assistant/operatorToolExecutor");
+  const { CleanAssistantOperatorRuntime } = await import("../services/assistant/cleanOperatorRuntime");
+  const { CleanAssistantOperatorDecisionProvider } = await import("../services/assistant/operatorDecisionProvider");
+  const { createCleanCapabilityGateway } = await import("../services/assistant/cleanCapabilityGateway");
   const pdf = await PDFDocument.create();
   const pageCount = batch ? 6 : 1;
   for (let n = 1; n <= pageCount; n++) {
@@ -47,12 +47,13 @@ test.each([
   const extracted = await extractAssistantAttachment(bytes, fileName);
   const readFile = jest.fn(async () => ({ attachment: { id: attachmentId, fileName, mimeType: "application/pdf" as const, sizeBytes: bytes.length }, extracted }));
   const readPdfPages = jest.fn(async (_scope: unknown, _id: string, selected: readonly number[]) => renderAssistantPdfPages(bytes, selected));
-  const tools = createAssistantOperatorToolExecutor(undefined, createAssistantAttachmentAnalysisTools({ readFile, readPdfPages, vision: resolveAiProviderCapabilities(config(vision)).vision }));
-  const decision = new ConfiguredAssistantOperatorDecisionProvider(scope.organizationId, new OpenAiCompatibleBugReviewProvider(), { resolveProvider: async () => config(vision) });
-  const runtime = new AssistantOperatorRuntime(decision, tools, 5);
+  const tools = createCleanCapabilityGateway({ vision: resolveAiProviderCapabilities(config(vision)).vision, bindings: ({ vision }) =>
+    createAssistantAttachmentAnalysisTools({ readFile, readPdfPages, vision }).map(tool => ({ tool, kind: "read", permits: p => p.includes("assistant.internal_staff"), attachmentArgument: "attachmentId" })) });
+  const decision = new CleanAssistantOperatorDecisionProvider(scope.organizationId, new OpenAiCompatibleBugReviewProvider(), { resolveProvider: async () => config(vision) });
+  const runtime = new CleanAssistantOperatorRuntime(decision, tools, 5);
   const selections = batch ? [[1, 2, 3], [4, 5, 6]] : [[1]];
-  const rounds = [[{ tool: "application.capabilities", args: { query: "attachments.inspect" } }],
-    selections.map(selection => ({ tool: "attachments.inspect", args: { attachmentId, ...(pages ? { pages: selection } : {}) } }))];
+  const rounds = [[{ tool: "application.inspect", args: { operation: "attachments.inspect" } }],
+    selections.map(selection => ({ tool: "application.dispatch", args: { operation: "attachments.inspect", arguments: { attachmentId, ...(pages ? { pages: selection } : {}) } } }))];
   const answer = scan && !vision ? "Visual inspection was unavailable." : "Inspection complete.";
   const wire = jest.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
     const body = JSON.parse(String(init?.body)), index = wire.mock.calls.length - 1;
@@ -64,9 +65,9 @@ test.each([
   });
   const goal = `Inspect the attached PDF ${attachmentId}. Do not make changes.`;
   const result = await runtime.run({ taskId: "pdf-task", goal, trustedContext: { goal, conversationId, scope, correlationId: "pdf-turn",
-    actor: { userId: scope.userId, email: null }, permissions: ["assistant.internal_staff"],
+    actor: { userId: scope.userId, email: null }, permissions: ["assistant.internal_staff"], activeAttachmentIds: [attachmentId],
     context: assistantContextEnvelopeSchema.parse({ contextVersion: "v1", route: "/assistant", pageTitle: "Assistant", capturedAt: "2026-12-01T00:00:00Z", unsavedChanges: false }) } });
-  expect(result.observations.map(o => [o.toolName, o.status])).toEqual(rounds.flat().map(c => [c.tool, "succeeded"]));
+  expect(result.observations.map(o => [o.toolName, o.status])).toEqual(["application.inspect", ...selections.map(() => "attachments.inspect")].map(name => [name, "succeeded"]));
   expect(result).toMatchObject({ status: "completed", response: answer });
   expect(readFile.mock.calls).toEqual(selections.map(() => [{ ...scope, conversationId }, attachmentId]));
   expect(readPdfPages.mock.calls).toEqual(vision ? selections.map(s => [{ ...scope, conversationId }, attachmentId, s]) : []);

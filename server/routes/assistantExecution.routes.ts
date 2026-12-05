@@ -1,7 +1,9 @@
 import type { Express, Request, RequestHandler, Response } from "express";
+import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { isPurchasingCommand, purchasingCommandNames } from "@shared/purchasingAssistantCommands";
-import { createPurchasingCommandDefinition, createPurchasingExecutionCommand, purchasingPlanArguments } from "../services/assistant/execution/purchasingCommands";
+import { createPurchasingCommandDefinition, createPurchasingExecutionCommand } from "../services/assistant/execution/purchasingCommands";
 import { and, eq, inArray } from "drizzle-orm";
 import { aiIdempotencyRecords } from "@shared/schema";
 import { db } from "../db";
@@ -22,7 +24,6 @@ import { createProductionAssistantCommandRegistry } from "../services/assistant/
 import { createQuoteInternalNoteCommandDefinition } from "../services/assistant/execution/quoteInternalNoteCommand";
 import { createQuoteInternalNoteExecutionCommand } from "../services/assistant/execution/quoteInternalNoteExecutionCommand";
 import { quoteInternalNoteCommandName } from "../services/assistant/execution/quoteInternalNoteCommand";
-import { resolveQuoteInternalNoteIntent } from "../services/assistant/execution/quoteInternalNoteIntent";
 import { quoteInternalNotesService } from "../services/quoteInternalNotesService";
 import { createProductInactiveDraftCommandDefinition } from "../services/assistant/execution/productInactiveDraftCommand";
 import { createProductInactiveDraftCanonicalService, createProductInactiveDraftExecutionCommand } from "../services/assistant/execution/productInactiveDraftExecutionCommand";
@@ -193,19 +194,19 @@ export interface AssistantExecutionRouteDependencies {
 function compositePlanDto(plan: any) {
   return {
     id: plan.id, conversationId: plan.conversationId, turnId: null, action: "composite_protected_mutation", commandVersion: "v1",
-    status: plan.status, riskLevel: "low", planVersion: plan.version, contextVersion: "v1",
+    status: plan.status === "awaiting_confirmation" ? "expired" : plan.status, riskLevel: "low", planVersion: plan.version, contextVersion: "v1",
     preview: {
       title: `${plan.operations.length} approved operations`, summary: "One confirmation covers the displayed internal-only note operations.",
       affectedEntities: plan.operations.flatMap((operation: any) => operation.affectedRecords.map((record: any) => ({ entityType: record.entityType, entityId: record.entityId, label: `${record.entityType} ${record.entityId}` }))),
       sideEffects: plan.operations.map((operation: any) => ({ label: operation.commandName, description: operation.summary, affectedRecordCount: operation.affectedRecords.length, reversible: false })),
       undo: { available: false, label: null, expiresAt: null },
     },
-    missingInformation: [], executable: plan.status === "awaiting_confirmation", confirmationAvailable: plan.status === "awaiting_confirmation", cancellationAvailable: false,
+    missingInformation: [], executable: false, confirmationAvailable: false, cancellationAvailable: false,
     expiresAt: plan.expiresAt.toISOString(), staleReason: plan.status === "invalidated" ? "Plan inputs changed." : null, failureSummary: null, steps: [], correlationId: plan.correlationId, createdAt: null, updatedAt: null,
   };
 }
 
-function createProductionExecutionService(): ExecutionPlanningService {
+function createProductionExecution() {
   const productService = createProductInactiveDraftCanonicalService();
   const productBatchService = createProductInactiveDraftBatchCanonicalService(productService);
   const productUpdateService = createProductInactiveDraftUpdateCanonicalService();
@@ -282,15 +283,67 @@ function createProductionExecutionService(): ExecutionPlanningService {
       return execution ? [execution] : [];
     }),
   };
-  return new ExecutionPlanningService(
+  const service = new ExecutionPlanningService(
     new DrizzleAssistantExecutionRepository(),
     executionRegistry,
     { allowProductionExecution: true, enablement: new OrganizationAssistantCapabilityResolver() },
   );
+  return { service, metadataRegistry };
+}
+
+const freshProposal = () => new ExecutionPlanError("PLAN_EXPIRED", "This proposal cannot be verified. Request a fresh proposal before using GO.");
+const supersedeBy = new Map<string, string>([
+  ...purchasingCommandNames.map((name): [string, string] => [name, "proposalId"]),
+  [quoteDraftCreateCommandName, "quoteIntakeSessionId"], [quoteDraftUpdateCommandName, "quoteIntakeSessionId"],
+  [existingProductEditCommandName, "productId"], [configurableProductDraftCommandName, "proposalId"],
+  [canonicalProductIntentDraftCommandName, "proposalId"], [cloneInactiveProductDraftCommandName, "proposalId"],
+  [inactivePbv2PricingMatrixEditCommandName, "proposalId"], [inactivePbv2QuantityTierEditCommandName, "proposalId"],
+]);
+
+// A turn, not conversation mode or an existing token, is the source of GO authority.
+function reviewedProposal(registry: ReturnType<typeof createProductionAssistantCommandRegistry>, conversation: Awaited<ReturnType<DrizzleAssistantRepository["getConversation"]>>, conversationId: string, turnId: string) {
+  const messages = conversation?.messages.filter(message => message.turnId === turnId) ?? [];
+  const replies = messages.filter(message => message.role === "assistant");
+  if (replies.length !== 1 || messages.filter(message => message.role === "user").length !== 1) throw freshProposal();
+  const cards = Array.isArray(replies[0].structuredCards) ? replies[0].structuredCards.filter((card): card is {kind: string; plan?: unknown} =>
+    typeof card === "object" && card !== null && "kind" in card && (card.kind === "action_proposal" || card.kind === "action_plan")) : [];
+  if (cards.length !== 1 || cards[0].kind !== "action_proposal") throw freshProposal();
+  const parsed = z.object({ action: z.string() }).catchall(z.unknown()).safeParse(cards[0].plan);
+  if (!parsed.success) throw freshProposal();
+  const { action, ...fields } = parsed.data;
+  const command = registry.get(action);
+  if (!command || action === quoteInternalNoteCommandName) throw freshProposal(); // No supported single-note proposal producer.
+  const readiness = action === physicalReadinessCommandName || action === productionCompletionCommandName;
+  const material = assistantMaterialActionCommandNames.some(name => name === action);
+  let raw: unknown = fields;
+  if (readiness || material) {
+    if (Object.keys(fields).length !== 2 || typeof fields.proposalFingerprint !== "string") throw freshProposal();
+    raw = fields.arguments;
+  } else if (isPurchasingCommand(action)) {
+    if ("conversationId" in fields || (action === purchasingCommandNames[0]) !== (typeof fields.purchaseOrderId === "string")) throw freshProposal();
+    raw = { ...fields, conversationId };
+  }
+  // Parse with the actual command schema; do not strip extras, insert defaults or normalize an old payload into an executable one.
+  const result = command.inputSchema.safeParse(raw);
+  if (!result.success || !isDeepStrictEqual(result.data, raw)) throw freshProposal();
+  const args = result.data;
+  if (material && args.action !== action) throw freshProposal();
+  if (readiness && createHash("sha256").update(JSON.stringify(args)).digest("hex") !== fields.proposalFingerprint) throw freshProposal();
+  const key = supersedeBy.get(action);
+  const supersedeAwaitingProposal = key ? { proposalId: args[key], fingerprint: args.proposalFingerprint ?? args.fingerprint } : undefined;
+  return { commandName: action, commandVersion: command.version, arguments: args, readiness, supersedeAwaitingProposal, materialFingerprint: material ? fields.proposalFingerprint : undefined,
+    reuseAwaitingPlan: Boolean(key) || readiness || action === productionIntakeCommandName };
+}
+
+function verifyPlan(plan: ExecutionPlanRecord, proposal: ReturnType<typeof reviewedProposal>, conversationId: string, turnId: string) {
+  if (plan.conversationId !== conversationId || plan.turnId !== turnId || plan.commandName !== proposal.commandName || plan.normalizedAction !== proposal.commandName || plan.commandVersion !== proposal.commandVersion || !isDeepStrictEqual(plan.sanitizedArguments, proposal.arguments)) throw freshProposal();
+  // The native material planner fingerprints its canonical material shape. JSONB does not preserve the key order of free-form material fields.
+  if (proposal.materialFingerprint !== undefined && (plan.affectedRecords.length !== 1 || plan.affectedRecords[0].entityType !== "material" || plan.affectedRecords[0].fingerprint !== proposal.materialFingerprint)) throw freshProposal();
 }
 
 export function registerAssistantExecutionRoutes(app: Express, middleware: { isAuthenticated: RequestHandler; tenantContext: RequestHandler }, dependencies: AssistantExecutionRouteDependencies = {}): void {
-  const service = dependencies.service ?? createProductionExecutionService();
+  const production = createProductionExecution();
+  const service = dependencies.service ?? production.service;
   const compositeService = dependencies.compositeService ?? createQuoteInternalNoteCompositeExecutionService();
   const conversationRepository = dependencies.conversationRepository ?? new DrizzleAssistantRepository();
   const guarded = [middleware.isAuthenticated, middleware.tenantContext, requireAssistantEnabled(dependencies.enablement)];
@@ -308,233 +361,33 @@ export function registerAssistantExecutionRoutes(app: Express, middleware: { isA
         userId: actor.userId,
         conversationId: req.params.conversationId,
       });
-      const userMessage = conversation?.messages.find((message) => message.turnId === input.turnId && message.role === "user");
-      const assistantMessage = conversation?.messages.find((message) => message.turnId === input.turnId && message.role === "assistant");
-      if (!userMessage || !assistantMessage) throw new ExecutionPlanError("PLAN_PROPOSAL_NOT_FOUND", "The proposed action is no longer available.");
-      const purchase = Array.isArray(assistantMessage.structuredCards) && assistantMessage.structuredCards.find((card: any) => card?.kind === "action_proposal" && isPurchasingCommand(card.plan?.action)) as any;
-      if (purchase) {
-        const { action, proposalId, proposalFingerprint, vendorId, purchaseOrderId } = purchase.plan;
-        const args = purchasingPlanArguments.parse({ conversationId: req.params.conversationId, proposalId, proposalFingerprint, vendorId, ...(purchaseOrderId ? { purchaseOrderId } : {}) });
-        const plan = await service.createPlan(actor, { conversationId: args.conversationId, turnId: input.turnId, commandName: action, arguments: args, context: input.context, reuseAwaitingPlan: true, supersedeAwaitingProposal: { proposalId, fingerprint: proposalFingerprint } });
-        const confirmation = await service.issueConfirmation(actor, plan.id, plan.version);
-        return res.status(201).json({ success: true, data: { plan: planDto(confirmation.plan), confirmationToken: confirmation.token } });
-      }
-      const productProposal = Array.isArray(assistantMessage.structuredCards)
-        ? (assistantMessage.structuredCards as any[]).find((card: any) => card?.kind === "action_proposal" && card?.plan?.action === productInactiveDraftCommandName)?.plan
-        : null;
-      const productBatchProposal = Array.isArray(assistantMessage.structuredCards)
-        ? (assistantMessage.structuredCards as any[]).find((card: any) => card?.kind === "action_proposal" && card?.plan?.action === productInactiveDraftBatchCommandName)?.plan
-        : null;
-      const productUpdateProposal = Array.isArray(assistantMessage.structuredCards)
-        ? (assistantMessage.structuredCards as any[]).find((card: any) => card?.kind === "action_proposal" && card?.plan?.action === productInactiveDraftUpdateCommandName)?.plan
-        : null;
-      const existingProductEditProposal = Array.isArray(assistantMessage.structuredCards)
-        ? (assistantMessage.structuredCards as any[]).find((card: any) => card?.kind === "action_proposal" && card?.plan?.action === existingProductEditCommandName)?.plan
-        : null;
-      const productBulkUpdateProposal = Array.isArray(assistantMessage.structuredCards)
-        ? (assistantMessage.structuredCards as any[]).find((card: any) => card?.kind === "action_proposal" && card?.plan?.action === productInactiveDraftBulkUpdateCommandName)?.plan
-        : null;
-      const productPricingChangeSetProposal = Array.isArray(assistantMessage.structuredCards)
-        ? (assistantMessage.structuredCards as any[]).find((card: any) => card?.kind === "action_proposal" && card?.plan?.action === productPricingChangeSetCommandName)?.plan
-        : null;
-      const productPricingRollbackProposal = Array.isArray(assistantMessage.structuredCards)
-        ? (assistantMessage.structuredCards as any[]).find((card: any) => card?.kind === "action_proposal" && card?.plan?.action === productPricingRollbackCommandName)?.plan
-        : null;
-      const configurableProductProposal = Array.isArray(assistantMessage.structuredCards)
-        ? (assistantMessage.structuredCards as any[]).find((card: any) => card?.kind === "action_proposal" && card?.plan?.action === configurableProductDraftCommandName)?.plan
-        : null;
-      const canonicalProductIntentProposal = Array.isArray(assistantMessage.structuredCards)
-        ? (assistantMessage.structuredCards as any[]).find((card: any) => card?.kind === "action_proposal" && card?.plan?.action === canonicalProductIntentDraftCommandName)?.plan
-        : null;
-      const cloneInactiveDraftProposal = Array.isArray(assistantMessage.structuredCards)
-        ? (assistantMessage.structuredCards as any[]).find((card: any) => card?.kind === "action_proposal" && card?.plan?.action === cloneInactiveProductDraftCommandName)?.plan
-        : null;
-      const matrixProposal = Array.isArray(assistantMessage.structuredCards)
-        ? (assistantMessage.structuredCards as any[]).find((card: any) => card?.kind === "action_proposal" && card?.plan?.action === inactivePbv2PricingMatrixEditCommandName)?.plan
-        : null;
-      const tierProposal = Array.isArray(assistantMessage.structuredCards)
-        ? (assistantMessage.structuredCards as any[]).find((card: any) => card?.kind === "action_proposal" && card?.plan?.action === inactivePbv2QuantityTierEditCommandName)?.plan
-        : null;
-      const quoteDraftCreateProposal = Array.isArray(assistantMessage.structuredCards)
-        ? (assistantMessage.structuredCards as any[]).find((card: any) => card?.kind === "action_proposal" && card?.plan?.action === quoteDraftCreateCommandName)?.plan
-        : null;
-      const quoteDraftUpdateProposal = Array.isArray(assistantMessage.structuredCards)
-        ? (assistantMessage.structuredCards as any[]).find((card: any) => card?.kind === "action_proposal" && card?.plan?.action === quoteDraftUpdateCommandName)?.plan
-        : null;
-      const directOrderProposal = Array.isArray(assistantMessage.structuredCards)
-        ? (assistantMessage.structuredCards as any[]).find((card: any) => card?.kind === "action_proposal" && card?.plan?.action === assistantOrderCreateCommandName)?.plan
-        : null;
-      const conversionProposal = Array.isArray(assistantMessage.structuredCards)
-        ? (assistantMessage.structuredCards as any[]).find((card: any) => card?.kind === "action_proposal" && card?.plan?.action === assistantQuoteConvertOrderCommandName)?.plan
-        : null;
-      const orderUpdateProposal = Array.isArray(assistantMessage.structuredCards)
-        ? (assistantMessage.structuredCards as any[]).find((card: any) => card?.kind === "action_proposal" && card?.plan?.action === assistantOrderUpdateEditableCommandName)?.plan
-        : null;
-      const crmProposal = Array.isArray(assistantMessage.structuredCards)
-        ? (assistantMessage.structuredCards as any[]).find((card: any) => card?.kind === "action_proposal" && typeof card?.plan?.action === "string" && crmCommandNames.includes(card.plan.action) && typeof card?.plan?.crmIntakeSessionId === "string" && typeof card?.plan?.proposalFingerprint === "string")?.plan
-        : null;
-      const productionProposal = Array.isArray(assistantMessage.structuredCards)
-        ? (assistantMessage.structuredCards as any[]).find((card: any) => card?.kind === "action_proposal" && typeof card?.plan?.action === "string" && productionOperationCommandNames.includes(card.plan.action) && typeof card?.plan?.productionIntakeSessionId === "string" && typeof card?.plan?.proposalFingerprint === "string")?.plan
-        : null;
-      const fulfillmentProposal = Array.isArray(assistantMessage.structuredCards)
-        ? (assistantMessage.structuredCards as any[]).find((card: any) => card?.kind === "action_proposal" && typeof card?.plan?.action === "string" && fulfillmentOperationCommandNames.includes(card.plan.action) && typeof card?.plan?.fulfillmentIntakeSessionId === "string" && typeof card?.plan?.proposalFingerprint === "string")?.plan
-        : null;
-      const billingProposal = Array.isArray(assistantMessage.structuredCards)
-        ? (assistantMessage.structuredCards as any[]).find((card: any) => card?.kind === "action_proposal" && typeof card?.plan?.action === "string" && billingInvoiceOperationCommandNames.includes(card.plan.action) && typeof card?.plan?.billingIntakeSessionId === "string" && typeof card?.plan?.proposalFingerprint === "string")?.plan
-        : null;
-      const paymentProposal = Array.isArray(assistantMessage.structuredCards)
-        ? (assistantMessage.structuredCards as any[]).find((card: any) => card?.kind === "action_proposal" && typeof card?.plan?.action === "string" && paymentOperationCommandNames.includes(card.plan.action) && typeof card?.plan?.paymentIntakeSessionId === "string" && typeof card?.plan?.proposalFingerprint === "string")?.plan
-        : null;
-      const materialProposal = Array.isArray(assistantMessage.structuredCards)
-        ? (assistantMessage.structuredCards as any[]).find((card: any) => card?.kind === "action_proposal" && typeof card?.plan?.action === "string" && assistantMaterialActionCommandNames.includes(card.plan.action) && card?.plan?.arguments && typeof card.plan.arguments === "object")?.plan
-        : null;
-      const readinessProposal = Array.isArray(assistantMessage.structuredCards) && assistantMessage.structuredCards.find((card: any) => card?.kind === "action_proposal" && [physicalReadinessCommandName, productionCompletionCommandName].includes(card.plan?.action)) as any;
-      if (readinessProposal) {
-        const args = readinessProposal.plan.arguments;
-        const expectedOrder = args?.preview?.scope?.orderId;
-        if (!expectedOrder || input.context.entityType !== "order" || input.context.entityId !== expectedOrder) throw new ExecutionPlanError("READINESS_CONTEXT_CHANGED", "Reopen the reviewed order before creating this plan.");
-        const plan = await service.createPlan(actor, { conversationId: req.params.conversationId, turnId: input.turnId, commandName: readinessProposal.plan.action, arguments: args, context: input.context, reuseAwaitingPlan: true });
-        const confirmation = await service.issueConfirmation(actor, plan.id, plan.version);
-        return res.status(201).json({ success: true, data: { plan: planDto(confirmation.plan), confirmationToken: confirmation.token } });
-      }
-      if (materialProposal) {
-        const plan = await service.createPlan(actor, { conversationId: req.params.conversationId, turnId: input.turnId, commandName: materialProposal.action, arguments: materialProposal.arguments, context: input.context });
-        const confirmation = await service.issueConfirmation(actor, plan.id, plan.version);
-        return res.status(201).json({ success: true, data: { plan: planDto(confirmation.plan), confirmationToken: confirmation.token } });
-      }
-      if (paymentProposal) { const plan = await service.createPlan(actor, { conversationId: req.params.conversationId, turnId: input.turnId, commandName: paymentProposal.action, arguments: { paymentIntakeSessionId: paymentProposal.paymentIntakeSessionId, proposalFingerprint: paymentProposal.proposalFingerprint }, context: input.context }); const confirmation = await service.issueConfirmation(actor, plan.id, plan.version); return res.status(201).json({ success: true, data: { plan: planDto(confirmation.plan), confirmationToken: confirmation.token } }); }
-      if (billingProposal) { const plan = await service.createPlan(actor, { conversationId: req.params.conversationId, turnId: input.turnId, commandName: billingProposal.action, arguments: { billingIntakeSessionId: billingProposal.billingIntakeSessionId, proposalFingerprint: billingProposal.proposalFingerprint }, context: input.context }); const confirmation = await service.issueConfirmation(actor, plan.id, plan.version); return res.status(201).json({ success: true, data: { plan: planDto(confirmation.plan), confirmationToken: confirmation.token } }); }
-      if (fulfillmentProposal) { const plan = await service.createPlan(actor, { conversationId: req.params.conversationId, turnId: input.turnId, commandName: fulfillmentProposal.action, arguments: { fulfillmentIntakeSessionId: fulfillmentProposal.fulfillmentIntakeSessionId, proposalFingerprint: fulfillmentProposal.proposalFingerprint }, context: input.context }); const confirmation = await service.issueConfirmation(actor, plan.id, plan.version); return res.status(201).json({ success: true, data: { plan: planDto(confirmation.plan), confirmationToken: confirmation.token } }); }
-      if (productionProposal) {
-        const plan = await service.createPlan(actor, { conversationId: req.params.conversationId, turnId: input.turnId, commandName: productionProposal.action, arguments: { productionIntakeSessionId: productionProposal.productionIntakeSessionId, proposalFingerprint: productionProposal.proposalFingerprint }, context: input.context, reuseAwaitingPlan: productionProposal.action === productionIntakeCommandName });
-        const confirmation = await service.issueConfirmation(actor, plan.id, plan.version);
-        return res.status(201).json({ success: true, data: { plan: planDto(confirmation.plan), confirmationToken: confirmation.token } });
-      }
-      if (crmProposal) {
-        const plan = await service.createPlan(actor, { conversationId: req.params.conversationId, turnId: input.turnId, commandName: crmProposal.action, arguments: { crmIntakeSessionId: crmProposal.crmIntakeSessionId, proposalFingerprint: crmProposal.proposalFingerprint }, context: input.context });
-        const confirmation = await service.issueConfirmation(actor, plan.id, plan.version);
-        return res.status(201).json({ success: true, data: { plan: planDto(confirmation.plan), confirmationToken: confirmation.token } });
-      }
-      if (orderUpdateProposal && typeof orderUpdateProposal.orderIntakeSessionId === "string" && typeof orderUpdateProposal.proposalFingerprint === "string") {
-        const plan = await service.createPlan(actor, { conversationId: req.params.conversationId, turnId: input.turnId, commandName: assistantOrderUpdateEditableCommandName, arguments: { orderIntakeSessionId: orderUpdateProposal.orderIntakeSessionId, proposalFingerprint: orderUpdateProposal.proposalFingerprint }, context: input.context });
-        const confirmation = await service.issueConfirmation(actor, plan.id, plan.version);
-        return res.status(201).json({ success: true, data: { plan: planDto(confirmation.plan), confirmationToken: confirmation.token } });
-      }
-      if (conversionProposal && typeof conversionProposal.orderIntakeSessionId === "string" && typeof conversionProposal.proposalFingerprint === "string") {
-        const plan = await service.createPlan(actor, { conversationId: req.params.conversationId, turnId: input.turnId, commandName: assistantQuoteConvertOrderCommandName, arguments: { orderIntakeSessionId: conversionProposal.orderIntakeSessionId, proposalFingerprint: conversionProposal.proposalFingerprint }, context: input.context });
-        const confirmation = await service.issueConfirmation(actor, plan.id, plan.version);
-        return res.status(201).json({ success: true, data: { plan: planDto(confirmation.plan), confirmationToken: confirmation.token } });
-      }
-      if (directOrderProposal && typeof directOrderProposal.orderIntakeSessionId === "string" && typeof directOrderProposal.proposalFingerprint === "string") {
-        const plan = await service.createPlan(actor, { conversationId: req.params.conversationId, turnId: input.turnId, commandName: assistantOrderCreateCommandName, arguments: { orderIntakeSessionId: directOrderProposal.orderIntakeSessionId, proposalFingerprint: directOrderProposal.proposalFingerprint }, context: input.context });
-        const confirmation = await service.issueConfirmation(actor, plan.id, plan.version);
-        return res.status(201).json({ success: true, data: { plan: planDto(confirmation.plan), confirmationToken: confirmation.token } });
-      }
-      if (quoteDraftUpdateProposal && typeof quoteDraftUpdateProposal.quoteId === "string" && typeof quoteDraftUpdateProposal.quoteIntakeSessionId === "string" && typeof quoteDraftUpdateProposal.proposalFingerprint === "string" && typeof quoteDraftUpdateProposal.expectedQuoteFingerprint === "string") {
-        const plan = await service.createPlan(actor, { conversationId: req.params.conversationId, turnId: input.turnId, commandName: quoteDraftUpdateCommandName, arguments: { quoteId: quoteDraftUpdateProposal.quoteId, quoteIntakeSessionId: quoteDraftUpdateProposal.quoteIntakeSessionId, proposalFingerprint: quoteDraftUpdateProposal.proposalFingerprint, expectedQuoteFingerprint: quoteDraftUpdateProposal.expectedQuoteFingerprint }, context: input.context, reuseAwaitingPlan: true, supersedeAwaitingProposal: { proposalId: quoteDraftUpdateProposal.quoteIntakeSessionId, fingerprint: quoteDraftUpdateProposal.proposalFingerprint } });
-        const confirmation = await service.issueConfirmation(actor, plan.id, plan.version);
-        return res.status(201).json({ success: true, data: { plan: planDto(confirmation.plan), confirmationToken: confirmation.token } });
-      }
-      if (quoteDraftCreateProposal && typeof quoteDraftCreateProposal.quoteIntakeSessionId === "string" && typeof quoteDraftCreateProposal.proposalFingerprint === "string") {
-        const plan = await service.createPlan(actor, { conversationId: req.params.conversationId, turnId: input.turnId, commandName: quoteDraftCreateCommandName, arguments: { quoteIntakeSessionId: quoteDraftCreateProposal.quoteIntakeSessionId, proposalFingerprint: quoteDraftCreateProposal.proposalFingerprint }, context: input.context, reuseAwaitingPlan: true, supersedeAwaitingProposal: { proposalId: quoteDraftCreateProposal.quoteIntakeSessionId, fingerprint: quoteDraftCreateProposal.proposalFingerprint } });
-        const confirmation = await service.issueConfirmation(actor, plan.id, plan.version);
-        return res.status(201).json({ success: true, data: { plan: planDto(confirmation.plan), confirmationToken: confirmation.token } });
-      }
-      if (productUpdateProposal && typeof productUpdateProposal.productIntakeSessionId === "string" && typeof productUpdateProposal.proposalFingerprint === "string" && productUpdateProposal.patch && typeof productUpdateProposal.patch === "object") {
-        const plan = await service.createPlan(actor, { conversationId: req.params.conversationId, turnId: input.turnId, commandName: productInactiveDraftUpdateCommandName, arguments: { productIntakeSessionId: productUpdateProposal.productIntakeSessionId, proposalFingerprint: productUpdateProposal.proposalFingerprint, patch: productUpdateProposal.patch }, context: input.context });
-        const confirmation = await service.issueConfirmation(actor, plan.id, plan.version);
-        return res.status(201).json({ success: true, data: { plan: planDto(confirmation.plan), confirmationToken: confirmation.token } });
-      }
-      if (existingProductEditProposal && typeof existingProductEditProposal.productId === "string" && Array.isArray(existingProductEditProposal.operations) && typeof existingProductEditProposal.proposalFingerprint === "string") {
-        const plan = await service.createPlan(actor, { conversationId: req.params.conversationId, turnId: input.turnId, commandName: existingProductEditCommandName, arguments: { productId: existingProductEditProposal.productId, operations: existingProductEditProposal.operations, proposalFingerprint: existingProductEditProposal.proposalFingerprint }, context: input.context, reuseAwaitingPlan: true, supersedeAwaitingProposal: { proposalId: existingProductEditProposal.productId, fingerprint: existingProductEditProposal.proposalFingerprint } });
-        const confirmation = await service.issueConfirmation(actor, plan.id, plan.version);
-        return res.status(201).json({ success: true, data: { plan: planDto(confirmation.plan), confirmationToken: confirmation.token } });
-      }
-      if (productBulkUpdateProposal && typeof productBulkUpdateProposal.bulkUpdateId === "string" && typeof productBulkUpdateProposal.bulkFingerprint === "string") {
-        const plan = await service.createPlan(actor, { conversationId: req.params.conversationId, turnId: input.turnId, commandName: productInactiveDraftBulkUpdateCommandName, arguments: { bulkUpdateId: productBulkUpdateProposal.bulkUpdateId, bulkFingerprint: productBulkUpdateProposal.bulkFingerprint }, context: input.context });
-        const confirmation = await service.issueConfirmation(actor, plan.id, plan.version);
-        return res.status(201).json({ success: true, data: { plan: planDto(confirmation.plan), confirmationToken: confirmation.token } });
-      }
-      if (productPricingChangeSetProposal && typeof productPricingChangeSetProposal.changeSetId === "string" && typeof productPricingChangeSetProposal.fingerprint === "string") {
-        const plan = await service.createPlan(actor, { conversationId: req.params.conversationId, turnId: input.turnId, commandName: productPricingChangeSetCommandName, arguments: { changeSetId: productPricingChangeSetProposal.changeSetId, fingerprint: productPricingChangeSetProposal.fingerprint }, context: input.context });
-        const confirmation = await service.issueConfirmation(actor, plan.id, plan.version);
-        return res.status(201).json({ success: true, data: { plan: planDto(confirmation.plan), confirmationToken: confirmation.token } });
-      }
-      if (productPricingRollbackProposal && typeof productPricingRollbackProposal.changeSetId === "string" && typeof productPricingRollbackProposal.fingerprint === "string") {
-        const plan = await service.createPlan(actor, { conversationId: req.params.conversationId, turnId: input.turnId, commandName: productPricingRollbackCommandName, arguments: { changeSetId: productPricingRollbackProposal.changeSetId, fingerprint: productPricingRollbackProposal.fingerprint }, context: input.context });
-        const confirmation = await service.issueConfirmation(actor, plan.id, plan.version); return res.status(201).json({ success: true, data: { plan: planDto(confirmation.plan), confirmationToken: confirmation.token } });
-      }
-      if (configurableProductProposal && typeof configurableProductProposal.proposalId === "string" && typeof configurableProductProposal.fingerprint === "string") {
-        const plan = await service.createPlan(actor, { conversationId: req.params.conversationId, turnId: input.turnId, commandName: configurableProductDraftCommandName, arguments: { proposalId: configurableProductProposal.proposalId, fingerprint: configurableProductProposal.fingerprint }, context: input.context, reuseAwaitingPlan: true, supersedeAwaitingProposal: { proposalId: configurableProductProposal.proposalId, fingerprint: configurableProductProposal.fingerprint } });
-        const confirmation = await service.issueConfirmation(actor, plan.id, plan.version); return res.status(201).json({ success: true, data: { plan: planDto(confirmation.plan), confirmationToken: confirmation.token } });
-      }
-      if (canonicalProductIntentProposal && typeof canonicalProductIntentProposal.proposalId === "string" && typeof canonicalProductIntentProposal.revision === "number" && typeof canonicalProductIntentProposal.fingerprint === "string") {
-        const plan = await service.createPlan(actor, { conversationId: req.params.conversationId, turnId: input.turnId, commandName: canonicalProductIntentDraftCommandName, arguments: { proposalId: canonicalProductIntentProposal.proposalId, revision: canonicalProductIntentProposal.revision, fingerprint: canonicalProductIntentProposal.fingerprint }, context: input.context, reuseAwaitingPlan: true, supersedeAwaitingProposal: { proposalId: canonicalProductIntentProposal.proposalId, fingerprint: canonicalProductIntentProposal.fingerprint } });
-        const confirmation = await service.issueConfirmation(actor, plan.id, plan.version); return res.status(201).json({ success: true, data: { plan: planDto(confirmation.plan), confirmationToken: confirmation.token } });
-      }
-      if (cloneInactiveDraftProposal && typeof cloneInactiveDraftProposal.proposalId === "string" && typeof cloneInactiveDraftProposal.proposalFingerprint === "string") {
-        const plan = await service.createPlan(actor, { conversationId: req.params.conversationId, turnId: input.turnId, commandName: cloneInactiveProductDraftCommandName, arguments: { proposalId: cloneInactiveDraftProposal.proposalId, proposalFingerprint: cloneInactiveDraftProposal.proposalFingerprint }, context: input.context, reuseAwaitingPlan: true, supersedeAwaitingProposal: { proposalId: cloneInactiveDraftProposal.proposalId, fingerprint: cloneInactiveDraftProposal.proposalFingerprint } });
-        const confirmation = await service.issueConfirmation(actor, plan.id, plan.version);
-        return res.status(201).json({ success: true, data: { plan: planDto(confirmation.plan), confirmationToken: confirmation.token } });
-      }
-      if (matrixProposal && typeof matrixProposal.proposalId === "string" && typeof matrixProposal.proposalFingerprint === "string") {
-        const plan = await service.createPlan(actor, { conversationId: req.params.conversationId, turnId: input.turnId, commandName: inactivePbv2PricingMatrixEditCommandName, arguments: { proposalId: matrixProposal.proposalId, proposalFingerprint: matrixProposal.proposalFingerprint }, context: input.context, reuseAwaitingPlan: true, supersedeAwaitingProposal: { proposalId: matrixProposal.proposalId, fingerprint: matrixProposal.proposalFingerprint } });
-        const confirmation = await service.issueConfirmation(actor, plan.id, plan.version); return res.status(201).json({ success: true, data: { plan: planDto(confirmation.plan), confirmationToken: confirmation.token } });
-      }
-      if (tierProposal && typeof tierProposal.proposalId === "string" && typeof tierProposal.proposalFingerprint === "string") {
-        const plan = await service.createPlan(actor, { conversationId: req.params.conversationId, turnId: input.turnId, commandName: inactivePbv2QuantityTierEditCommandName, arguments: { proposalId: tierProposal.proposalId, proposalFingerprint: tierProposal.proposalFingerprint }, context: input.context, reuseAwaitingPlan: true, supersedeAwaitingProposal: { proposalId: tierProposal.proposalId, fingerprint: tierProposal.proposalFingerprint } });
-        const confirmation = await service.issueConfirmation(actor, plan.id, plan.version); return res.status(201).json({ success: true, data: { plan: planDto(confirmation.plan), confirmationToken: confirmation.token } });
-      }
-      if (productProposal && typeof productProposal.intakeSessionId === "string" && typeof productProposal.proposalFingerprint === "string") {
-        const plan = await service.createPlan(actor, {
-          conversationId: req.params.conversationId,
-          turnId: input.turnId,
-          commandName: productInactiveDraftCommandName,
-          arguments: { intakeSessionId: productProposal.intakeSessionId, proposalFingerprint: productProposal.proposalFingerprint },
-          context: input.context,
-        });
-        const confirmation = await service.issueConfirmation(actor, plan.id, plan.version);
-        return res.status(201).json({ success: true, data: { plan: planDto(confirmation.plan), confirmationToken: confirmation.token } });
-      }
-      if (productBatchProposal && typeof productBatchProposal.batchFingerprint === "string" && Array.isArray(productBatchProposal.children)) {
-        const plan = await service.createPlan(actor, { conversationId: req.params.conversationId, turnId: input.turnId, commandName: productInactiveDraftBatchCommandName, arguments: { ...(typeof productBatchProposal.batchId === "string" ? { batchId: productBatchProposal.batchId } : {}), sharedDefaults: productBatchProposal.sharedDefaults && typeof productBatchProposal.sharedDefaults === "object" ? productBatchProposal.sharedDefaults : {}, batchFingerprint: productBatchProposal.batchFingerprint, children: productBatchProposal.children }, context: input.context });
-        const confirmation = await service.issueConfirmation(actor, plan.id, plan.version);
-        return res.status(201).json({ success: true, data: { plan: planDto(confirmation.plan), confirmationToken: confirmation.token } });
-      }
-      if (conversation?.operatorMode === "model_driven_v1") throw new ExecutionPlanError("PLAN_PROPOSAL_NOT_FOUND", "This turn has no supported stored proposal.");
-      const intent = resolveQuoteInternalNoteIntent(userMessage.content, input.context);
-      if (intent.kind !== "resolved") throw new ExecutionPlanError("PLAN_CLARIFICATION_REQUIRED", "The quote note needs clarification before a plan can be created.");
-      const resolved = await quoteInternalNotesService.resolveQuoteReference({
-        organizationId: actor.organizationId,
-        quoteId: intent.quoteId,
-        expectedQuoteNumber: intent.expectedQuoteNumber,
-      });
-      if (!resolved) throw new ExecutionPlanError("QUOTE_NOT_FOUND", "Quote not found.");
-      const plan = await service.createPlan(actor, {
-        conversationId: req.params.conversationId,
-        turnId: input.turnId,
-        commandName: quoteInternalNoteCommandName,
-        arguments: {
-          quoteId: resolved.id,
-          noteText: intent.noteText,
-          ...(intent.expectedQuoteNumber ? { expectedQuoteNumber: intent.expectedQuoteNumber } : {}),
-        },
-        context: input.context,
-      });
+      const conversationId = req.params.conversationId;
+      const proposal = reviewedProposal(production.metadataRegistry, conversation, conversationId, input.turnId);
+      if (proposal.readiness && (input.context.entityType !== "order" || input.context.entityId !== proposal.arguments.preview.scope.orderId)) throw new ExecutionPlanError("CONTEXT_CHANGED", "Reopen the reviewed order before creating this plan.");
+      const plan = await service.createPlan(actor, { conversationId, turnId: input.turnId, commandName: proposal.commandName, arguments: proposal.arguments, context: input.context,
+        reuseAwaitingPlan: proposal.reuseAwaitingPlan, supersedeAwaitingProposal: proposal.supersedeAwaitingProposal });
+      verifyPlan(plan, proposal, conversationId, input.turnId);
       const confirmation = await service.issueConfirmation(actor, plan.id, plan.version);
-      return res.status(201).json({
-        success: true,
-        data: { plan: planDto(confirmation.plan), confirmationToken: confirmation.token },
-      });
+      return res.status(201).json({ success: true, data: { plan: planDto(confirmation.plan), confirmationToken: confirmation.token } });
     } catch (error) { return safeError(res, error); }
   });
 
   const hasReadinessOutcome = (plan: ExecutionPlanRecord) => hasNativeOutcomeCommand(plan) && ["failed", "succeeded", "partially_failed"].includes(plan.status);
   const isExecutingIntake = (plan: ExecutionPlanRecord) => plan.commandName === productionIntakeCommandName && plan.status === "executing";
-  async function restoredDtos(actor: ExecutionActorScope, plans: ExecutionPlanRecord[]) {
+  async function restoredDtos(actor: ExecutionActorScope, plans: ExecutionPlanRecord[], conversation?: Awaited<ReturnType<DrizzleAssistantRepository["getConversation"]>>) {
     const ids = plans.filter(hasReadinessOutcome).map(plan => plan.id);
     const results = ids.length ? await (dependencies.readReadinessResults ?? readReadinessResults)(actor, ids) : null;
     return Promise.all(plans.map(async plan => {
+      if (plan.status === "awaiting_confirmation") {
+        try {
+          if (!plan.turnId) throw freshProposal();
+          const owner = conversation ?? await conversationRepository.getConversation({ organizationId: actor.organizationId, userId: actor.userId, conversationId: plan.conversationId });
+          verifyPlan(plan, reviewedProposal(production.metadataRegistry, owner, plan.conversationId, plan.turnId), plan.conversationId, plan.turnId);
+        } catch (error) {
+          if (!(error instanceof ExecutionPlanError) || error.code !== "PLAN_EXPIRED") throw error;
+          return planDto({ ...plan, status: "expired", failureSummary: error.message });
+        }
+      }
       const result = results?.get(plan.id);
       if (result) return { ...planDto(plan), executionResult: result };
       if (isExecutingIntake(plan) || (plan.commandName === productionIntakeCommandName && hasReadinessOutcome(plan))) {
@@ -553,7 +406,7 @@ export function registerAssistantExecutionRoutes(app: Express, middleware: { isA
   async function restoredPlan(req: Request) {
     const actor = scope(req);
     const plan = await service.getPlan(actor, req.params.planId);
-    if (!hasNativeOutcomeCommand(plan)) return planDto(plan);
+    if (!hasNativeOutcomeCommand(plan)) return (await restoredDtos(actor, [plan]))[0];
     // The individual lookup checks ownership; the conversation lookup also checks current command authority.
     const authorized = await service.listConversationPlans(actor, plan.conversationId);
     const current = authorized.find(candidate => candidate.id === plan.id);
@@ -566,7 +419,7 @@ export function registerAssistantExecutionRoutes(app: Express, middleware: { isA
       const conversation = await conversationRepository.getConversation({ organizationId: actor.organizationId, userId: actor.userId, conversationId: req.params.conversationId });
       if (!conversation) throw new ExecutionPlanError("PLAN_NOT_FOUND", "Conversation plans are not available.");
       const plans = await service.listConversationPlans(actor, req.params.conversationId);
-      return res.json({ success: true, data: await restoredDtos(actor, plans.filter(plan => hasReadinessOutcome(plan) || isExecutingIntake(plan) || plan.commandName === quoteDraftCreateCommandName || plan.commandName === quoteDraftUpdateCommandName)) });
+      return res.json({ success: true, data: await restoredDtos(actor, plans.filter(plan => hasReadinessOutcome(plan) || isExecutingIntake(plan) || plan.commandName === quoteDraftCreateCommandName || plan.commandName === quoteDraftUpdateCommandName), conversation) });
     } catch (error) { return safeError(res, error); }
   });
   app.get("/api/assistant/plans/:planId", ...guarded, async (req, res) => {
@@ -586,14 +439,18 @@ export function registerAssistantExecutionRoutes(app: Express, middleware: { isA
   const confirm = async (req: Request, res: Response) => {
     try {
       const input = assistantConfirmationRequestSchema.parse(req.body ?? {});
-      const result = await service.confirmAndExecute(scope(req), { planId: req.params.planId, expectedVersion: input.expectedPlanVersion, token: input.confirmationToken, context: input.context });
+      const actor = scope(req);
+      const plan = await service.getPlan(actor, req.params.planId);
+      if (!plan.turnId) throw freshProposal();
+      const conversation = await conversationRepository.getConversation({ organizationId: actor.organizationId, userId: actor.userId, conversationId: plan.conversationId });
+      verifyPlan(plan, reviewedProposal(production.metadataRegistry, conversation, plan.conversationId, plan.turnId), plan.conversationId, plan.turnId);
+      const result = await service.confirmAndExecute(actor, { planId: req.params.planId, expectedVersion: input.expectedPlanVersion, token: input.confirmationToken, context: input.context });
       return res.json({ success: true, data: { plan: planDto(result.plan, Boolean(result.result)), result: result.result ?? null, accepted: true, executionStarted: Boolean(result.result) } });
     } catch (error) {
       if (!(error instanceof ExecutionPlanError) || error.code !== "PLAN_NOT_FOUND") return safeError(res, error);
       try {
-        const input = assistantConfirmationRequestSchema.parse(req.body ?? {});
-        const result = await compositeService.confirmAndExecute(scope(req), { planId: req.params.planId, expectedVersion: input.expectedPlanVersion, token: input.confirmationToken, context: input.context });
-        return res.json({ success: true, data: { plan: compositePlanDto(result.plan), result: result.result, accepted: true, executionStarted: true } });
+        await compositeService.getPlan(scope(req), req.params.planId);
+        return safeError(res, freshProposal()); // Composite records have no originating turn contract.
       } catch (compositeError) { return safeError(res, compositeError); }
     }
   };

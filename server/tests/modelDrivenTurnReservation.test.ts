@@ -1,10 +1,14 @@
-import { afterEach, beforeEach, expect, jest, test } from "@jest/globals";
+import { afterEach, beforeAll, beforeEach, expect, jest, test } from "@jest/globals";
 import { Client } from "@neondatabase/serverless";
 import type { AssistantRepository } from "../services/assistant/assistantService";
 
 jest.unstable_mockModule("../db", () => ({ db: {}, pool: {}, hasPageCountStatusColumn: () => false, hasQuoteAttachmentPagesTable: () => false }));
-const { AssistantService } = await import("../services/assistant/assistantService");
-const { DrizzleAssistantRepository } = await import("../storage/assistant.repo");
+let AssistantService: typeof import("../services/assistant/assistantService").AssistantService;
+let DrizzleAssistantRepository: typeof import("../storage/assistant.repo").DrizzleAssistantRepository;
+beforeAll(async () => {
+  ({ AssistantService } = await import("../services/assistant/assistantService"));
+  ({ DrizzleAssistantRepository } = await import("../storage/assistant.repo"));
+});
 const key = { organizationId: "org", userId: "user" }, conversationId = "conversation";
 const actor = { userId: "user", permissions: ["assistant.internal_staff"], email: null, ipAddress: null, userAgent: null };
 const request = { message: "Review this", clientRequestId: "request1", attachmentIds: [], context: { contextVersion: "v1" as const, route: "/", pageTitle: "Home", selectedRecordIds: [], activeFilters: [], capturedAt: new Date().toISOString(), unsavedChanges: false } };
@@ -28,13 +32,13 @@ function fixture() {
   const replay = jest.spyOn(repo, "getTurnByClientRequestId").mockImplementation(async () => { expect(held).toBe(true); return null; });
   const service = new AssistantService(repo as AssistantRepository, { getCapabilities: async () => ({ enabled: true }) });
   jest.spyOn(service, "getCapabilities").mockResolvedValue({ conversationsEnabled: true, toolsEnabled: true } as any);
-  const load = jest.spyOn(service, "getConversation").mockResolvedValue(conversation as any);
+  const load = jest.spyOn(repo, "getConversation").mockResolvedValue(conversation as any);
   const run = jest.spyOn(service as any, "createModelDrivenTurn");
   const send = (id = "request1", message = "Review this") => service.createTurn(key, conversationId, actor, { ...request, message, clientRequestId: id } as any);
   return { send, load, run, replay, conversation };
 }
 
-beforeEach(() => { jest.replaceProperty(process, "env", { ...process.env, DIRECT_DATABASE_URL: "postgres://localhost/test", APP_ENV: "development", RAILWAY_ENVIRONMENT_NAME: "development", APP_PUBLIC_WEB_ORIGIN: "https://dev.printershero.com" }); });
+beforeEach(() => { jest.replaceProperty(process, "env", { ...process.env, DIRECT_DATABASE_URL: "postgres://localhost/test" }); });
 afterEach(() => { jest.restoreAllMocks(); });
 
 test("a transaction pooler cannot silently run unguarded", async () => {

@@ -10,11 +10,11 @@ import { purchasingMaterialSelectionSchema } from "@shared/assistantContracts";
 import { db, pool } from "../db";
 import { purchasingCatalog, readPurchasingState } from "../services/assistant/vendorPurchasingStore";
 import { resolvePurchasingReview, type Evidence } from "../services/assistant/vendorPurchasingPreparation";
-import { createVendorPurchasingBinding } from "../services/assistant/vendorPurchasingBinding";
+import { createVendorPurchasingBinding } from "./helpers/historicalPurchasingReview";
 import { createPurchasingExecutionCommand } from "../services/assistant/execution/purchasingCommands";
 import { ExecutionPlanningService } from "../services/assistant/execution/executionPlanningService";
 import { DrizzleAssistantExecutionRepository } from "../storage/assistantExecution.repo";
-import { interactWithPurchasingReview } from "../services/assistant/vendorPurchasingInteraction";
+import { interactWithPurchasingReview } from "./helpers/historicalPurchasingInteraction";
 import type { ExecutionActorScope } from "../services/assistant/execution/types";
 
 // Synthetic tenant/catalog/originals only. Real SQL, native preparation, durable
@@ -182,7 +182,7 @@ async function sourceReview(sku: string) {
   if (response.status !== "succeeded") throw new Error(`Initial extraction failed: ${JSON.stringify(response)}`);
   const saved = await readPurchasingState({ ...trusted.scope, conversationId });
   if (saved?.state.candidateNumbers?.length) {
-    const {runPurchasingReview}=await import('../services/assistant/vendorPurchasingBinding');
+    const {runPurchasingReview}=await import('./helpers/historicalPurchasingReview');
     response = await runPurchasingReview({attachmentIds:[attachmentId]}, {}, {mode:'resume_review'},trusted,{input:{action:'separate',reviewId:saved.id,expectedVersion:saved.state.version,sourceAttachmentId:attachmentId},choices:async()=>[]});
   }
   const verification = response.pendingQuestion;

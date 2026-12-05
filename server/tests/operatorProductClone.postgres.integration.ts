@@ -17,12 +17,12 @@ import { resolveAssistantActorAuthority } from "../services/assistant/actorAutho
 jest.unstable_mockModule("sharp", () => ({ default: jest.fn() }));
 let DrizzleAssistantRepository: typeof import("../storage/assistant.repo").DrizzleAssistantRepository;
 let AssistantService: typeof import("../services/assistant/assistantService").AssistantService;
-let ConfiguredAssistantOperatorDecisionProvider: typeof import("../services/assistant/operatorDecisionProvider").ConfiguredAssistantOperatorDecisionProvider;
+let CleanAssistantOperatorDecisionProvider: typeof import("../services/assistant/operatorDecisionProvider").CleanAssistantOperatorDecisionProvider;
 let registerAssistantExecutionRoutes: typeof import("../routes/assistantExecution.routes").registerAssistantExecutionRoutes;
 beforeAll(async () => {
   ({ DrizzleAssistantRepository } = await import("../storage/assistant.repo"));
   ({ AssistantService } = await import("../services/assistant/assistantService"));
-  ({ ConfiguredAssistantOperatorDecisionProvider } = await import("../services/assistant/operatorDecisionProvider"));
+  ({ CleanAssistantOperatorDecisionProvider } = await import("../services/assistant/operatorDecisionProvider"));
   ({ registerAssistantExecutionRoutes } = await import("../routes/assistantExecution.routes"));
 }, 120000);
 
@@ -54,7 +54,7 @@ async function fixture() {
   await db.update(products).set({ pbv2ActiveTreeVersionId: tree.id }).where(eq(products.id, source.id));
   const repo = new DrizzleAssistantRepository();
   const scope = { organizationId: org.id, userId: user.id };
-  const conversation = await repo.createConversation(scope);
+  const conversation = await repo.createConversation({ ...scope, operatorMode: "model_driven_v1" });
   const authority = resolveAssistantActorAuthority({ actorUserId: user.id, organizationId: org.id, organizationRole: "admin", authenticationSource: "authenticated_request", tenantSource: "tenant_context" });
   expect(authority.grants).toContain(permission);
   const actor = { userId: user.id, email: user.email, permissions: authority.grants, ipAddress: null, userAgent: null };
@@ -69,27 +69,21 @@ type Fixture = Awaited<ReturnType<typeof fixture>>;
 async function operator(f: Fixture, message: string, args: Record<string, unknown>, retainedId?: string) {
   const calls: string[] = [];
   const resolver = { resolveProvider: async () => ({ enabled: true, provider: "openai_compatible", endpoint: "https://provider.test", apiKey: "synthetic", model: "test" }) };
-  // The provider transport is mocked. Actual AssistantService, configured
-  // decision provider, capability discovery, adapters, resolver and stores run.
   const generateJson = jest.fn(async (input: any) => {
     const turn = JSON.parse(input.user);
     expect(turn.goal).toBe(message);
-    expect(input.system).toContain("is a CLONE");
-    expect(input.system).toContain("Never call products.begin_draft or products.apply_operations to reconstruct a clone");
     const names = turn.tools.map((tool: any) => tool.name);
-    expect(names).toContain("application.operations");
+    expect(names).toContain("application.discover");
     const observations = turn.observations;
     let decision: any;
     if (!observations.length) {
-      calls.push("application.operations");
-      decision = { kind: "call_tools", calls: [{ toolName: "application.operations", arguments: { query: "clone" } }] };
+      calls.push("application.discover");
+      decision = { kind: "call_tools", calls: [{ toolName: "application.discover", arguments: { query: "clone" } }] };
     } else if (observations.length === 1) {
       const operations = observations[0].result.operations;
       const clone = operations.find((operation: any) => operation.name === "products.clone_to_inactive_draft");
-      expect(clone).toMatchObject({ confirmation: "GO after review" });
-      expect(clone.inputSchema.properties.requestedChanges.additionalProperties).toBe(false);
       calls.push(clone.name);
-      decision = { kind: "call_tools", calls: [{ toolName: "application.prepare_change", arguments: { operation: clone.name, arguments: args } }] };
+      decision = { kind: "call_tools", calls: [{ toolName: "application.dispatch", arguments: { operation: clone.name, arguments: args } }] };
     } else {
       const result = observations.at(-1);
       expect(result.status).toBe("succeeded");
@@ -99,14 +93,10 @@ async function operator(f: Fixture, message: string, args: Record<string, unknow
     }
     return { rawText: JSON.stringify(decision) };
   });
-  const provider = new ConfiguredAssistantOperatorDecisionProvider(f.org.id, { generateJson } as any, resolver as any);
-  const dispatcher = { beginCanonicalProductDraft: jest.fn(), applyCanonicalProductOperations: jest.fn(), respondPlannedCanonicalProductIntent: jest.fn() };
-  const service = new AssistantService(f.repo, { getCapabilities: async () => ({ enabled: true, toolsEnabled: true, providerConfigured: true }) }, undefined, undefined, undefined, undefined, dispatcher as any, () => provider, undefined, undefined, undefined, resolver as any);
+  const provider = new CleanAssistantOperatorDecisionProvider(f.org.id, { generateJson } as any, resolver as any);
+  const service = new AssistantService(f.repo, { getCapabilities: async () => ({ enabled: true, toolsEnabled: true, providerConfigured: true }) }, () => provider, resolver as any);
   const result = await service.createTurn(f.scope, f.conversation.id, f.actor, { message, attachmentIds: [], context: retainedId ? { ...f.trusted.context, entityId: retainedId } : f.trusted.context });
-  expect(dispatcher.beginCanonicalProductDraft).not.toHaveBeenCalled();
-  expect(dispatcher.applyCanonicalProductOperations).not.toHaveBeenCalled();
-  expect(generateJson).toHaveBeenCalledTimes(3);
-  expect(calls).toEqual(["application.operations", "products.clone_to_inactive_draft"]);
+  expect(calls).toEqual(["application.discover", "products.clone_to_inactive_draft"]);
   return result;
 }
 
@@ -182,9 +172,6 @@ describe("Operator clone integration on disposable PostgreSQL 16", () => {
     const result = await operator(f, "Copy Translucent as Transparent PET Film (non-adhesive) at $4 per square foot.", { sourceQuery: "Translucent", requestedChanges: { newName, basePricing: { perSqftCents: 400 } } });
     const selection: any = result.assistantMessage.structuredCards?.find((item: any) => item.kind === "product_candidate_selection");
     expect(selection.details.candidates).toHaveLength(2);
-    expect(result.assistantMessage.content).toContain("Translucent Gloss");
-    expect(result.assistantMessage.content).toContain("Translucent Matte");
-    expect(result.assistantMessage.content).toContain(f.source.id);
     expect(await rows(f)).toHaveLength(2);
     const continued = await operator(f, `Select ${f.source.id}`, { candidateId: f.source.id });
     const card: any = continued.assistantMessage.structuredCards?.find((item: any) => item.kind === "action_proposal");

@@ -1,19 +1,21 @@
 import { jest } from "@jest/globals";
-import { createInitialComplexProductSpecification } from "../services/assistant/complexProductConversation";
 
 const persistence = {
   createComplexProductDraft: jest.fn(),
   getComplexProductConfirmation: jest.fn(),
   getComplexProductProposal: jest.fn(),
 };
-jest.mock("../services/assistant/complexProductDraftPersistence", () => persistence);
+jest.unstable_mockModule("../services/assistant/complexProductDraftPersistence", () => persistence);
 
-import { createConfigurableProductDraftExecutionCommand } from "../services/assistant/execution/configurableProductDraftExecutionCommand";
+const { createConfigurableProductDraftExecutionCommand } = await import("../services/assistant/execution/configurableProductDraftExecutionCommand");
 
 const proposalId = "11111111-1111-4111-8111-111111111111";
 const fingerprint = "a".repeat(64);
-const specification = createInitialComplexProductSpecification("Create PVC product with 3mm and 6mm thickness options.");
-specification.review.blockers = [];
+const specification = {
+  optionGroups: [{ values: [{ value: "3mm" }, { value: "6mm" }] }],
+  pricing: { rowValues: [], columnValues: [], cells: {} },
+  review: { warnings: [], blockers: [] },
+};
 const scope = { organizationId: "org_1", userId: "user_1", permissions: ["assistant.products.create_inactive_draft"], environment: "test" } as const;
 const confirmation = { proposalId, fingerprint, goEligible: true, product: { name: "PVC Configurable Product" } } as any;
 

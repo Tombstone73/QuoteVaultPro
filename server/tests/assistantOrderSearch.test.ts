@@ -151,12 +151,12 @@ describe("orders.search", () => {
     const getAllOrdersPaginated = jest.fn(async () => ({ items: [order("authorized", null)], totalCount: 1, page: 1, pageSize: 5, totalPages: 1, hasNext: false, hasPrev: false }));
     const audit = jest.fn(async () => undefined);
     const service = new AssistantOrchestrationService(createAssistantOrderSearchToolAdapters({ getAllOrdersPaginated } as any), audit);
-    const plan = { intent: "lookup" as const, selectedSkill: "order" as const, clarificationRequired: false, clarificationQuestion: null, responseStyle: "standard" as const, toolCalls: [{ toolName: "orders.search" as const, arguments: { state: "open", sort: "newest" } }] };
+    const args = { state: "open", sort: "newest" };
     const trusted = { ...context, permissions: ["assistant.internal_staff"] };
-    const allowed = await service.executePlan(plan, trusted);
-    expect(allowed.executions[0]).toMatchObject({ status: "succeeded", result: { data: { orders: [{ orderId: "authorized" }], pagination: { page: 1 } } } });
-    const denied = await service.executePlan(plan, { ...trusted, permissions: [] });
-    expect(denied.executions[0]).toMatchObject({ status: "permission_denied" });
+    const allowed = await service.executeTool("orders.search", args, trusted);
+    expect(allowed).toMatchObject({ status: "succeeded", result: { data: { orders: [{ orderId: "authorized" }], pagination: { page: 1 } } } });
+    const denied = await service.executeTool("orders.search", args, { ...trusted, permissions: [] });
+    expect(denied).toMatchObject({ status: "permission_denied" });
     expect(getAllOrdersPaginated).toHaveBeenCalledTimes(1);
     expect(audit).toHaveBeenCalledWith(expect.objectContaining({ toolName: "orders.search", auditCategory: "assistant_order_search", status: "succeeded" }));
     expect(audit).toHaveBeenCalledWith(expect.objectContaining({ toolName: "orders.search", status: "permission_denied" }));

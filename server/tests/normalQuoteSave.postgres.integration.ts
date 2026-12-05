@@ -4,6 +4,7 @@ import { and, eq } from "drizzle-orm";
 import type { PgSelectBase } from "drizzle-orm/pg-core";
 import express from "express";
 import request from "supertest";
+import { Client } from "pg";
 import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
 
 import { assistantQuoteIntakeSessions, auditLogs, customerContacts, customers, organizations, pbv2TreeVersions, products, quoteLineItems, quotes, users } from "@shared/schema";
@@ -12,6 +13,7 @@ import { registerQuoteRoutes } from "../routes/quotes.routes";
 import { registerEmailRoutes } from "../routes/email.routes";
 import { emailService } from "../emailService";
 import { quoteDraftIntakeService } from "../services/assistant/quoteDraftIntakeService";
+import { quoteEditorOperationService } from "../services/assistant/quoteEditorOperationService";
 import { snapshotCustomerData } from "../services/quotes/quoteCustomerSnapshot";
 import type { ProofingPolicy } from "@shared/proofApprovalLock";
 import { QuotesRepository } from "../storage/quotes.repo";
@@ -461,6 +463,56 @@ test("concurrent explicit Quote contact saves create only one non-primary contac
 });
 
 describe("normal Quote editor save on isolated PostgreSQL", () => {
+  test("reviewed native save commits; unreviewed line drift rolls back the entire edit", async () => {
+    const f = await fixture();
+    const prepare = (notes: string, quantity: number) => quoteEditorOperationService.prepare({
+      organizationId: f.organization.id, userId: f.user.id, conversationId: randomUUID(),
+      request: { quoteId: f.quote.id, header: { customerNotes: notes }, lines: { update: [{ id: f.line.id, changes: { quantity } }] } },
+    });
+    const execute = (review: Awaited<ReturnType<typeof prepare>>) => quoteEditorOperationService.execute({
+      organizationId: f.organization.id, actorUserId: f.user.id, quoteId: f.quote.id,
+      quoteIntakeSessionId: review.quoteIntakeSessionId, proposalFingerprint: review.proposalFingerprint,
+      expectedQuoteFingerprint: review.expectedQuoteFingerprint,
+    });
+    const observer = new Client({ connectionString: process.env.TEST_DATABASE_URL });
+    await observer.connect();
+    const snapshot = async () => (await observer.query(`SELECT to_jsonb(q) AS quote,
+      (SELECT jsonb_agg(l ORDER BY l.id) FROM quote_line_items l WHERE l.quote_id=q.id) AS lines,
+      (SELECT jsonb_agg(s ORDER BY s.id) FROM assistant_quote_intake_sessions s WHERE s.quote_id=q.id) AS proposals,
+      (SELECT jsonb_agg(a ORDER BY a.id) FROM audit_logs a WHERE a.organization_id=q.organization_id) AS audits
+      FROM quotes q WHERE q.id=$1`, [f.quote.id])).rows[0];
+    try {
+      // Start from a line with workflow and pricing snapshots written by the editor.
+      const seeded = await request(f.app).patch(`/api/quotes/${f.quote.id}/editor-save`).send({
+        expectedRevision: (await snapshot()).quote.revision, header: {},
+        lines: { create: [], delete: [], update: [{ id: f.line.id, data: lineData(f.product.id, { quantity: 4 }) }] },
+      });
+      expect(seeded.status).toBe(200);
+      const baseline = await snapshot();
+      const first = await prepare("Reviewed", 2);
+      await execute(first);
+      const committed = await snapshot();
+      expect(committed.quote.customer_notes).toBe("Reviewed");
+      expect(committed.quote.revision).toBeGreaterThan(first.expectedRevision);
+      expect(committed.lines).toMatchObject([{ id: f.line.id, quantity: 2 }]);
+      expect(committed.proposals).toMatchObject([{ id: first.quoteIntakeSessionId, status: "created" }]);
+      expect(committed.audits).toHaveLength(baseline.audits.length + 1);
+
+      const next = await prepare("Must not persist", 3);
+      const before = await snapshot();
+      expect(before.proposals).toContainEqual(expect.objectContaining({ id: next.quoteIntakeSessionId, status: "preview_ready" }));
+      const update = QuotesRepository.prototype.updateLineItem;
+      const drift = jest.spyOn(QuotesRepository.prototype, "updateLineItem").mockImplementation(function (this: QuotesRepository, id, data) {
+        return update.call(this, id, { ...data, description: "Not reviewed" });
+      });
+      try {
+        await expect(execute(next)).rejects.toMatchObject({ code: "QUOTE_READBACK_MISMATCH" });
+        expect(drift).toHaveBeenCalled();
+      } finally { drift.mockRestore(); }
+      expect(await snapshot()).toEqual(before);
+    } finally { await observer.end(); }
+  });
+
   test("required-option products reject premature draft creation but configured additions persist and reload", async () => {
     const f = await fixture();
     const treeJson = {

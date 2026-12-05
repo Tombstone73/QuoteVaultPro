@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { aiConversations, aiMessageAttachments, fileRecords, storagePlacements } from "@shared/schema";
 import type { VendorDocumentTransaction } from "../../purchasing/vendorDocumentService";
 import { readArtworkFileForOrganization } from "../../artwork/ArtworkFileAccessService";
-import type { Scope } from "../vendorPurchasingBinding";
+import type { Scope } from "../historicalPurchasingProposal";
 
 /** Hold the same source association through commit, then re-read the original
  * via the canonical file resolver. Database checksums are not always populated. */

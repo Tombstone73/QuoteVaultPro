@@ -10,9 +10,8 @@ const mockConversations = [
   { id: "conversation_2", title: "Second chat", lastMessagePreview: "Earlier message", status: "active", createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z" },
 ];
 const mockMutation = () => ({ mutateAsync: jest.fn(async () => undefined), isPending: false, variables: undefined });
-let mockModelDrivenAvailable = false;
-let mockPinnedHistoryDenied = false;
-const mockCreateChat = jest.fn(async (_input?: { operatorMode: string }) => ({ id: "conversation_1" }));
+let mockHistoryDenied = false;
+const mockCreateChat = jest.fn(async () => ({ id: "conversation_1" }));
 jest.mock("@/lib/apiConfig", () => ({ apiUrl: (path: string) => path, resolveCanonicalApiRequestUrl: (path: string) => path }));
 jest.mock("react-router-dom", () => ({ useLocation: () => ({ pathname: "/products" }) }));
 jest.mock("@/hooks/useAuth", () => ({ useAuth: () => ({ isAuthenticated: true, isPortalCustomer: false }) }));
@@ -20,9 +19,9 @@ jest.mock("@/hooks/use-mobile", () => ({ useIsMobile: () => false }));
 jest.mock("@/hooks/useAssistantApi", () => ({
   ...jest.requireActual<typeof import("@/hooks/useAssistantApi")>("@/hooks/useAssistantApi"),
   assistantTurnFailureMessage: () => "Turn failed",
-  useAssistantCapabilities: () => ({ data: { enabled: true, conversationsEnabled: true, toolsEnabled: true, modelDrivenChatAvailable: mockModelDrivenAvailable }, error: null, isLoading: false }),
+  useAssistantCapabilities: () => ({ data: { enabled: true, conversationsEnabled: true, toolsEnabled: true }, error: null, isLoading: false }),
   useAssistantConversations: (_enabled: boolean, status?: string) => ({ data: status === "archived" ? [] : mockConversations, isLoading: false }),
-  useAssistantConversation: () => mockPinnedHistoryDenied ? { data: { operatorMode: "model_driven_v1", messages: [{ id: "cached", role: "assistant", content: "sensitive cached answer" }] }, isError: true } : { data: { messages: [] }, isLoading: false },
+  useAssistantConversation: () => mockHistoryDenied ? { data: { messages: [{ id: "cached", role: "assistant", content: "sensitive cached answer" }] }, isError: true } : { data: { messages: [] }, isLoading: false },
   useAssistantConversationPlans: () => ({ data: [], isLoading: false }),
   useCreateAssistantConversation: () => ({ ...mockMutation(), mutateAsync: mockCreateChat }),
   useUpdateAssistantConversation: mockMutation,
@@ -30,10 +29,6 @@ jest.mock("@/hooks/useAssistantApi", () => ({
   useCancelAssistantPlan: mockMutation,
   useConfirmAssistantQuoteInternalNote: mockMutation,
   useCreateAssistantExecutionPlan: mockMutation,
-  useCanonicalProductIntentInteraction: mockMutation,
-  useCancelAssistantReportResolution: mockMutation,
-  useSelectAssistantReportResolution: mockMutation,
-  useSubmitAssistantOrderOptionSelections: mockMutation,
 }));
 
 import { AssistantWorkspaceProvider, useAssistantWorkspace } from "./AssistantWorkspaceProvider";
@@ -137,7 +132,7 @@ test("the rendered Stop button aborts the active request and keeps a new turn is
   container.remove();
 });
 
-test("staff opt in with a separate new-chat action; a rejected admission is never retried as legacy", async () => {
+test("New chat uses only ordinary creation and denied history is never displayed", async () => {
   let workspace!: ReturnType<typeof useAssistantWorkspace>;
   function Harness() { workspace = useAssistantWorkspace(); return <AssistantOverlay />; }
   const container = document.createElement("div"), root = createRoot(container), client = new QueryClient();
@@ -147,22 +142,19 @@ test("staff opt in with a separate new-chat action; a rejected admission is neve
     await act(async () => render());
     await act(async () => workspace.setPresentation("floating"));
     expect(findOptIn()).toBeUndefined();
-    mockModelDrivenAvailable = true;
-    await act(async () => render());
     const original = workspace.activeConversationId;
     mockCreateChat.mockClear().mockRejectedValueOnce(new Error("not admitted"));
-    await act(async () => findOptIn()!.click());
-    expect(mockCreateChat).toHaveBeenCalledTimes(1);
-    expect(mockCreateChat).toHaveBeenCalledWith({ operatorMode: "model_driven_v1" });
+    const buttons = container.querySelectorAll<HTMLButtonElement>('button[aria-label="New chat"]');
+    expect(buttons).toHaveLength(1);
+    await act(async () => buttons[0].click());
+    expect(mockCreateChat.mock.calls).toEqual([[]]);
     expect(workspace.activeConversationId).toBe(original);
-    expect(container.querySelector('[role="alert"]')?.textContent).toContain("Could not start a model-driven chat");
-    mockPinnedHistoryDenied = true;
+    mockHistoryDenied = true;
     await act(async () => render());
     expect(container.textContent).toContain("Chat history is unavailable.");
     expect(container.textContent).not.toContain("sensitive cached answer");
   } finally {
-    mockModelDrivenAvailable = false;
-    mockPinnedHistoryDenied = false;
+    mockHistoryDenied = false;
     await act(async () => root.unmount());
     client.clear();
   }

@@ -1,11 +1,10 @@
 import { describe, expect, jest, test } from "@jest/globals";
-import { assistantProviderPlanSchema } from "@shared/assistantContracts";
 import {
   ASSISTANT_PLATFORM_MAX_TOOL_TIMEOUT_MS,
   createAssistantToolRegistry,
   validateAssistantToolResult,
 } from "../services/assistant/toolRegistry";
-import { AssistantOrchestrationService, AssistantToolExecutionError, normalizeAssistantToolArguments } from "../services/assistant/orchestration";
+import { AssistantOrchestrationService, AssistantToolExecutionError } from "../services/assistant/orchestration";
 
 const capturedAt = "2026-07-21T12:00:00.000Z";
 const trustedContext = {
@@ -125,6 +124,9 @@ describe("assistant tool registry", () => {
 
   test("publishes the same simple search.global contract used by runtime validation", () => {
     const search = createAssistantToolRegistry().get("search.global")!;
+    expect(new AssistantOrchestrationService({}).catalog(trustedContext).find(tool => tool.name === search.name)).toEqual({
+      name: search.name, description: search.description, inputSchema: search.providerInputSchema,
+    });
     expect(search.providerInputSchema).toEqual(expect.objectContaining({ required: ["query"], properties: expect.objectContaining({ query: expect.any(Object), limit: expect.any(Object), entityType: expect.any(Object) }) }));
     expect(search.inputSchema.parse({ query: "banner" })).toEqual({ query: "banner" });
     expect(search.inputSchema.parse({ query: "banner", entityType: "product", limit: 5 })).toEqual({ query: "banner", entityType: "product", limit: 5 });
@@ -141,20 +143,7 @@ describe("assistant tool registry", () => {
     expect(pricing.inputSchema.parse({ query: "Translucent Vinyl - backlit with multilayer printing" })).toEqual({ query: "Translucent Vinyl - backlit with multilayer printing" });
   });
 
-  test("normalizes only a safe numeric order summary number at the registered-tool boundary", () => {
-    expect(normalizeAssistantToolArguments("orders.get_summary", { orderNumber: 1112 })).toEqual({ orderNumber: "1112" });
-    expect(normalizeAssistantToolArguments("orders.get_summary", { orderNumber: "ORD-1112" })).toEqual({ orderNumber: "1112" });
-    expect(normalizeAssistantToolArguments("orders.get_summary", { number: "ord-1112" })).toEqual({ orderNumber: "1112" });
-    expect(normalizeAssistantToolArguments("orders.get_summary", { displayNumber: "#1112" })).toEqual({ orderNumber: "1112" });
-    expect(normalizeAssistantToolArguments("orders.get_summary", { orderId: "order_1", number: "ORD-1112", organizationId: "other_org" })).toEqual({ orderId: "order_1", orderNumber: "1112" });
-    for (const orderNumber of [-1, 11.12, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1, true, null, {}, []]) {
-      expect(normalizeAssistantToolArguments("orders.get_summary", { orderNumber })).toEqual({ orderNumber });
-    }
-    expect(normalizeAssistantToolArguments("orders.get_summary", { number: "the one from yesterday" })).toEqual({ number: "the one from yesterday" });
-    expect(normalizeAssistantToolArguments("search.global", { query: 1112 })).toEqual({ query: 1112 });
-  });
-
-  test("passes the normalized order number as a string and records value-free validation diagnostics", async () => {
+  test("passes the schema-valid order number unchanged and rejects aliases or coercion", async () => {
     const execute = jest.fn(async () => ({
       status: "not_found" as const,
       data: { reason: "not_found" },
@@ -162,49 +151,16 @@ describe("assistant tool registry", () => {
     }));
     const audit = jest.fn();
     const service = new AssistantOrchestrationService({ "orders.get_summary": { execute } }, audit);
-    await service.executePlan({
-      intent: "lookup", selectedSkill: "order", clarificationRequired: false, clarificationQuestion: null, responseStyle: "concise",
-      toolCalls: [{ toolName: "orders.get_summary", arguments: { orderNumber: 1112, organizationId: "other_org", roles: ["owner"] } }],
-    }, trustedContext);
-    expect(execute).toHaveBeenCalledWith({ orderNumber: "1112" }, expect.objectContaining({ scope: { organizationId: "org_1", userId: "user_1" } }));
-
-    await service.executePlan({
-      intent: "lookup", selectedSkill: "order", clarificationRequired: false, clarificationQuestion: null, responseStyle: "concise",
-      toolCalls: [{ toolName: "orders.get_summary", arguments: { number: 1112 } }],
-    }, trustedContext);
-    expect(execute).toHaveBeenLastCalledWith({ orderNumber: "1112" }, expect.objectContaining({ scope: { organizationId: "org_1", userId: "user_1" } }));
-    expect(execute).toHaveBeenCalledTimes(2);
-
-    const invalid = await service.executePlan({
-      intent: "lookup", selectedSkill: "order", clarificationRequired: false, clarificationQuestion: null, responseStyle: "concise",
-      toolCalls: [{ toolName: "orders.get_summary", arguments: { number: "the one from yesterday" } }],
-    }, trustedContext);
-    expect(invalid.executions).toEqual([expect.objectContaining({ status: "rejected", warning: "The tool request could not be validated." })]);
-    expect(execute).toHaveBeenCalledTimes(2);
+    await service.executeTool("orders.get_summary", { orderNumber: "ORD-1112" }, trustedContext);
+    expect(execute).toHaveBeenCalledWith({ orderNumber: "ORD-1112" }, expect.objectContaining({ scope: trustedContext.scope }));
+    for (const args of [{ number: "1112" }, { displayNumber: "1112" }, { order: "1112" }, { orderId: "order_1", number: "1112" }, { orderNumber: 1112 }]) {
+      expect(await service.executeTool("orders.get_summary", args, trustedContext)).toMatchObject({ status: "rejected", failureCode: "invalid_arguments" });
+    }
+    expect(execute).toHaveBeenCalledTimes(1);
     expect(audit).toHaveBeenLastCalledWith(expect.objectContaining({
-      failureCode: "invalid_arguments",
-      validationDiagnostic: expect.objectContaining({ stage: "request_validation", fieldPath: "root" }),
+      validationDiagnostic: expect.objectContaining({ fieldPath: "orderNumber", expectedPrimitiveType: "string", receivedPrimitiveType: "number" }),
     }));
     expect(JSON.stringify(audit.mock.calls)).not.toContain("1112");
-
-    await service.executePlan({
-      intent: "lookup", selectedSkill: "order", clarificationRequired: false, clarificationQuestion: null, responseStyle: "concise",
-      toolCalls: [{ toolName: "orders.get_summary", arguments: { orderNumber: true } }],
-    }, trustedContext);
-    expect(audit).toHaveBeenLastCalledWith(expect.objectContaining({
-      validationDiagnostic: expect.objectContaining({ fieldPath: "orderNumber", expectedPrimitiveType: "string", receivedPrimitiveType: "boolean" }),
-    }));
-  });
-
-  test("rejects provider plans with unknown tools or more than five calls", () => {
-    expect(() => assistantProviderPlanSchema.parse({
-      intent: "lookup", selectedSkill: "search", clarificationRequired: false, clarificationQuestion: null, responseStyle: "standard",
-      toolCalls: [{ toolName: "database.execute", arguments: {} }],
-    })).toThrow();
-    expect(() => assistantProviderPlanSchema.parse({
-      intent: "lookup", selectedSkill: "search", clarificationRequired: false, clarificationQuestion: null, responseStyle: "standard",
-      toolCalls: Array.from({ length: 6 }, () => ({ toolName: "search.global", arguments: { query: "OTB" } })),
-    })).toThrow();
   });
 
   test("validates result data and requires provenance for successful business results", () => {
@@ -242,23 +198,17 @@ describe("assistant tool registry", () => {
     const audit = jest.fn();
     const service = new AssistantOrchestrationService({ "search.global": { execute } }, audit);
 
-    const output = await service.executePlan({
-      intent: "lookup", selectedSkill: "search", clarificationRequired: false, clarificationQuestion: null, responseStyle: "standard",
-      toolCalls: [{
-        toolName: "search.global",
-        arguments: {
-          query: "OTB",
-          organizationId: "other_org",
-          orgId: "other_org",
-          tenantId: "other_tenant",
-          userId: "other_user",
-          permissions: ["admin"],
-          roles: ["owner"],
-        },
-      }],
+    const output = await service.executeTool("search.global", {
+      query: "OTB",
+      organizationId: "other_org",
+      orgId: "other_org",
+      tenantId: "other_tenant",
+      userId: "other_user",
+      permissions: ["admin"],
+      roles: ["owner"],
     }, trustedContext);
 
-    expect(output.executions).toEqual([expect.objectContaining({ status: "succeeded" })]);
+    expect(output).toMatchObject({ status: "succeeded", result: { provenance: successfulSearch.provenance } });
     expect(execute).toHaveBeenCalledWith({ query: "OTB" }, expect.objectContaining({
       scope: { organizationId: "org_1", userId: "user_1" },
     }));
@@ -271,12 +221,9 @@ describe("assistant tool registry", () => {
       async () => { throw new Error("audit store unavailable"); },
     );
 
-    const output = await service.executePlan({
-      intent: "lookup", selectedSkill: "search", clarificationRequired: false, clarificationQuestion: null, responseStyle: "standard",
-      toolCalls: [{ toolName: "search.global", arguments: { query: "OTB" } }],
-    }, trustedContext);
+    const output = await service.executeTool("search.global", { query: "OTB" }, trustedContext);
 
-    expect(output.executions).toEqual([expect.objectContaining({ status: "succeeded", result: expect.objectContaining({ data: { matches: [] } }) })]);
+    expect(output).toMatchObject({ status: "succeeded", result: { data: { matches: [] } } });
   });
 
   test("records a distinct safe adapter failure category without retaining the thrown error", async () => {
@@ -286,12 +233,9 @@ describe("assistant tool registry", () => {
       audit,
     );
 
-    const output = await service.executePlan({
-      intent: "lookup", selectedSkill: "search", clarificationRequired: false, clarificationQuestion: null, responseStyle: "standard",
-      toolCalls: [{ toolName: "search.global", arguments: { query: "OTB" } }],
-    }, trustedContext);
+    const output = await service.executeTool("search.global", { query: "OTB" }, trustedContext);
 
-    expect(output.executions).toEqual([expect.objectContaining({ status: "failed" })]);
+    expect(output).toMatchObject({ status: "failed" });
     expect(audit).toHaveBeenCalledWith(expect.objectContaining({
       status: "failed", failureCode: "adapter_failed", failureCategory: "adapter_failed", failingStep: "adapter_execution", coreResultSucceeded: false,
     }));
@@ -304,10 +248,7 @@ describe("assistant tool registry", () => {
       audit,
     );
 
-    await service.executePlan({
-      intent: "lookup", selectedSkill: "search", clarificationRequired: false, clarificationQuestion: null, responseStyle: "standard",
-      toolCalls: [{ toolName: "search.global", arguments: { query: "OTB" } }],
-    }, trustedContext);
+    await service.executeTool("search.global", { query: "OTB" }, trustedContext);
 
     expect(audit).toHaveBeenCalledWith(expect.objectContaining({
       status: "failed", failureCode: "result_validation_failed", failureCategory: "result_validation_failed", failingStep: "result_validation", coreResultSucceeded: false,
@@ -323,10 +264,7 @@ describe("assistant tool registry", () => {
       audit,
     );
 
-    await service.executePlan({
-      intent: "lookup", selectedSkill: "search", clarificationRequired: false, clarificationQuestion: null, responseStyle: "standard",
-      toolCalls: [{ toolName: "search.global", arguments: { query: "OTB" } }],
-    }, trustedContext);
+    await service.executeTool("search.global", { query: "OTB" }, trustedContext);
 
     expect(audit).toHaveBeenCalledWith(expect.objectContaining({
       failureCode: "core_query_failed", failureCategory: "core_query_failed", failingStep: "core_lookup", coreResultSucceeded: false,
@@ -341,15 +279,12 @@ describe("assistant tool registry", () => {
         { "orders.get_summary": { execute: jest.fn(async () => new Promise(() => undefined)) } },
         audit,
       );
-      const execution = service.executePlan({
-        intent: "lookup", selectedSkill: "order", clarificationRequired: false, clarificationQuestion: null, responseStyle: "standard",
-        toolCalls: [{ toolName: "orders.get_summary", arguments: { orderNumber: "20002" } }],
-      }, trustedContext);
+      const execution = service.executeTool("orders.get_summary", { orderNumber: "20002" }, trustedContext);
 
       await jest.advanceTimersByTimeAsync(4_999);
       expect(audit).not.toHaveBeenCalled();
       await jest.advanceTimersByTimeAsync(1);
-      await expect(execution).resolves.toMatchObject({ executions: [{ status: "timed_out" }] });
+      await expect(execution).resolves.toMatchObject({ status: "timed_out" });
       expect(audit).toHaveBeenCalledWith(expect.objectContaining({
         status: "timed_out", failureCode: "timeout", failureCategory: "timeout", failingStep: "tool_execution",
       }));
@@ -362,34 +297,27 @@ describe("assistant tool registry", () => {
     const execute = jest.fn(async () => ({ ...successfulSearch, data: { rawRows: [{ password: "no" }] } }));
     const service = new AssistantOrchestrationService({ "products.get_summary": { execute } });
 
-    const unauthorized = await service.executePlan({
-      intent: "lookup", selectedSkill: "product", clarificationRequired: false, clarificationQuestion: null, responseStyle: "standard",
-      toolCalls: [{ toolName: "products.get_summary", arguments: { productId: "product_1" } }],
-    }, { ...trustedContext, permissions: ["assistant.internal_staff"] });
-    expect(unauthorized.executions[0]).toMatchObject({ status: "permission_denied" });
+    const unauthorized = await service.executeTool("products.get_summary", { productId: "product_1" }, { ...trustedContext, permissions: ["assistant.internal_staff"] });
+    expect(unauthorized).toMatchObject({ status: "permission_denied" });
     expect(execute).not.toHaveBeenCalled();
   });
 
   test("blocks tenant-wide quote search before its adapter receives an unauthorized actor", async () => {
     const execute = jest.fn(async () => ({ ...successfulSearch, data: { totalMatchingQuotes: 0, quotes: [], appliedFilters: { recencyField: "createdAt", sentAtAvailable: false } } }));
     const service = new AssistantOrchestrationService({ "quotes.search": { execute } });
-    const output = await service.executePlan({
-      intent: "lookup", selectedSkill: "search", clarificationRequired: false, clarificationQuestion: null, responseStyle: "concise",
-      toolCalls: [{ toolName: "quotes.search", arguments: { lifecycle: "open" } }],
-    }, { ...trustedContext, permissions: [] });
+    const output = await service.executeTool("quotes.search", { lifecycle: "open" }, { ...trustedContext, permissions: [] });
 
-    expect(output.executions).toEqual([expect.objectContaining({ status: "permission_denied" })]);
+    expect(output).toMatchObject({ status: "permission_denied" });
     expect(execute).not.toHaveBeenCalled();
   });
 
-  test("does not execute any tool for an explicit write plan", async () => {
+  test("rejects and audits unregistered write operations", async () => {
     const execute = jest.fn(async () => successfulSearch);
-    const service = new AssistantOrchestrationService({ "search.global": { execute } });
-    const output = await service.executePlan({
-      intent: "unsupported_write", selectedSkill: null, clarificationRequired: false, clarificationQuestion: null, responseStyle: "concise",
-      toolCalls: [],
-    }, trustedContext);
-    expect(output.executions).toEqual([]);
+    const audit = jest.fn();
+    const service = new AssistantOrchestrationService({ "search.global": { execute } }, audit);
+    const output = await service.executeTool("orders.delete", {}, trustedContext);
+    expect(output).toMatchObject({ status: "rejected" });
+    expect(audit).toHaveBeenCalledWith(expect.objectContaining({ status: "rejected", failureCode: "unknown_tool" }));
     expect(execute).not.toHaveBeenCalled();
   });
 });

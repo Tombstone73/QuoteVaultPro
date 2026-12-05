@@ -8,10 +8,10 @@ test("dedicated DEV QA identity has the Quote assistant grants needed for accept
   const body = await response.json() as { success?: boolean; data?: {
     toolsEnabled?: boolean;
     diagnosticsEnabled?: boolean;
-    productionCommandsPermittedForUser?: string[];
+    preparationTools?: string[];
   } };
   expect(body.success).toBe(true);
   expect(body.data?.toolsEnabled).toBe(true);
   expect(body.data?.diagnosticsEnabled).toBe(true);
-  expect(body.data?.productionCommandsPermittedForUser).toContain("quotes.create_draft");
+  expect(body.data?.preparationTools).toContain("quotes.prepare_create");
 });

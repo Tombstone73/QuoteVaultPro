@@ -1,7 +1,6 @@
 import { describe, expect, jest, test } from "@jest/globals";
 import { assistantContextEnvelopeSchema } from "@shared/assistantContracts";
 import { CompositeExecutionPlanningService, type CompositeExecutionPlan, type CompositeExecutionPlanRepository } from "../services/assistant/execution/compositeExecutionPlanningService";
-import { CompositeSemanticMutationPlanningService } from "../services/assistant/execution/compositeSemanticMutationPlanningService";
 import { ExecutionPlanningService } from "../services/assistant/execution/executionPlanningService";
 import { ExecutionPlanError, type ExecutionCommandDefinition, type ExecutionPlanRepository } from "../services/assistant/execution/types";
 
@@ -103,30 +102,6 @@ function services() {
 }
 
 describe("composite protected mutation planning", () => {
-  test("compiles authorized quote discovery into eligible single-record operations and explicitly excludes ineligible targets", async () => {
-    const { composite, parents, children } = services();
-    const authorizedQuoteRead = jest.fn(async () => [
-      { entityType: "quote", entityId: "quote_1", label: "Quote Q-101", fingerprint: "quote:quote_1", attributes: { status: "draft" } },
-      { entityType: "quote", entityId: "quote_closed", label: "Quote Q-102", fingerprint: "quote:quote_closed", attributes: { status: "closed" } },
-      { entityType: "quote", entityId: "quote_2", label: "Quote Q-103", fingerprint: "quote:quote_2", attributes: { status: "draft" } },
-    ] as const);
-    const planner = new CompositeSemanticMutationPlanningService(composite, {
-      compile: jest.fn(async ({ intent, target }) => target.attributes?.status !== "draft"
-        ? { kind: "ineligible" as const, reason: "Quote is closed and cannot receive this operational note." }
-        : { kind: "eligible" as const, operation: { commandName: "quotes.add_internal_note", arguments: { quoteId: target.entityId, noteText: intent.noteText }, summary: `Add the internal note to ${target.label}.` } }),
-    });
-    const result = await planner.prepare({ scope, conversationId: "conversation_1", correlationId: "corr_read_compose", context, intent: { noteText: "Proof approved by customer." }, authorizedTargets: await authorizedQuoteRead() });
-
-    expect(authorizedQuoteRead).toHaveBeenCalledTimes(1);
-    expect(result.included.map((target) => target.entityId)).toEqual(["quote_1", "quote_2"]);
-    expect(result.excluded).toEqual([expect.objectContaining({ entityId: "quote_closed", reason: expect.stringContaining("closed") })]);
-    expect(result.plan.operations).toHaveLength(2);
-    const go = await composite.issueConfirmation(scope, { planId: result.plan.id, expectedVersion: result.plan.version });
-    await composite.confirmAndExecute(scope, { planId: result.plan.id, expectedVersion: go.plan.version, token: go.token, context });
-    expect(parents.confirmations).toHaveLength(1);
-    expect(children.executions).toEqual(["quote_1", "quote_2"]);
-  });
-
   test("coordinates two independently planned quote notes with one user GO and no bulk command", async () => {
     const { composite, parents, children } = services();
     const plan = await composite.createPlan(scope, { conversationId: "conversation_1", correlationId: "corr_1", context, operations: [

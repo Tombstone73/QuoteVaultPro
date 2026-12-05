@@ -39,12 +39,8 @@ describe("AI Operator capability inventory", () => {
     expect(commandPermissionMetadataGaps).toEqual([]);
   });
 
-  it("keeps compatibility projections derived from canonical metadata", async () => {
-    const source = await readFile(path.resolve(process.cwd(), "server/services/assistant/assistantCapabilities.ts"), "utf8");
-    expect(source).toContain("getAssistantCapabilityProjection");
-    expect(source).toContain('import("./canonicalCapabilityRegistry")');
-    expect(source).not.toContain('"products.update_inactive_draft": "assistant.products.update_inactive_draft"');
-    expect(commandPermissionMetadataGaps).toEqual([]);
+  it("does not inventory a public research adapter for ordinary staff", () => {
+    expect(capabilityInventory.find(item => item.id === "ai.public_research")).toMatchObject({ aiExposure: "none", routes: [] });
   });
 
   it("keeps AI mirrors anchored to known underlying tool or command inventory", () => {

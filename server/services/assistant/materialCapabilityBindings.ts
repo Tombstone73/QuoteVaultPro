@@ -12,7 +12,7 @@ export function createMaterialCapabilityTools(): AssistantOperatorSemanticTool[]
       if (!parsed.success) return { status: 'rejected', warning: 'Supply a Material or Family name.' };
       return { status: 'succeeded', result: { status: 'succeeded', data: await assistantMaterialActionService.lookup(context.scope.organizationId, parsed.data) } };
     },
-  }, { name: 'materials.prepare_action', description: 'Prepare one review-only Material, Family, variant or assignment using complete native Material fields. Resolve existing identifiers and dimension labels through materials.lookup. Include material name, sku, materialForm and native unit, packaging and cost fields. Liquid purchases may use purchaseUnit liter and costPerPurchaseUnit. No Material changes until human GO.',
+  }, { name: 'materials.prepare_action', description: 'Prepare a Material, Family, variant or assignment for review. Existing identifiers and dimension labels are available from materials.lookup. Native validation applies to units, packaging and costs. No Material changes until human GO.',
     inputSchema: readInputJsonSchema(assistantMaterialActionInputSchema),
     async execute({ arguments: args, context }) {
       try {
@@ -20,10 +20,10 @@ export function createMaterialCapabilityTools(): AssistantOperatorSemanticTool[]
         const fingerprint = assistantMaterialActionService.fingerprint(prepared);
         const name = prepared.action === 'materials.create_family' ? prepared.family.name : prepared.action === 'materials.assign_family' ? 'existing Material' : String(prepared.material.name);
         const title = ({ 'materials.create': `Create Material: ${name}`, 'materials.create_family': `Create Material Family: ${name}`, 'materials.create_variant': `Create Material variant: ${name}`, 'materials.assign_family': 'Assign Material to Family' } as const)[prepared.action];
-        const summary = prepared.action === 'materials.create_family' ? `Review creating ${prepared.family.name} with ${prepared.variants.length} concrete Material variant${prepared.variants.length === 1 ? '' : 's'}. The Family has no inventory.` : `Review ${title.toLocaleLowerCase()}. No Product Builder draft will be created.`;
+        const summary = prepared.action === 'materials.create_family' ? `Review creating ${prepared.family.name} with ${prepared.variants.length} concrete Material variant${prepared.variants.length === 1 ? '' : 's'}. The Family has no inventory.` : `Review ${title.toLocaleLowerCase()}.`;
         return { status: 'succeeded', result: { status: 'succeeded', data: { response: `${summary} GO is required before any Material mutation.`, taskDomain: 'materials' } }, presentation: { cards: [{ kind: 'action_proposal', title, summary, sourceLinks: [{ label: 'Open Material Inventory', href: '/settings/inventory', entityType: 'material' }], plan: { action: prepared.action, arguments: prepared, proposalFingerprint: fingerprint } } as any] } };
       } catch (error) {
-        return { status: 'rejected', failureCategory: 'business_validation', failureCode: error instanceof AssistantMaterialActionError ? error.code : 'material_action_invalid', warning: `${error instanceof Error ? error.message : 'The Material action could not be prepared.'} No Product Builder draft was created.` };
+        return { status: 'rejected', failureCategory: 'business_validation', failureCode: error instanceof AssistantMaterialActionError ? error.code : 'material_action_invalid', warning: error instanceof Error ? error.message : 'The Material action could not be prepared.' };
       }
     },
   }];

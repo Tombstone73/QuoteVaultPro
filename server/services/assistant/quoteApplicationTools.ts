@@ -25,7 +25,7 @@ export function createQuoteApplicationTools(): AssistantOperatorSemanticTool[] {
     },
   }, {
     name: "quotes.prepare_create",
-    description: "Prepare one NEW draft Quote through staff Quote pricing and the protected GO execution command. Supply all known header, customer/contact, PO reference, seven or other line configurations, dimensions, quantities, and optional manual total prices. This saves only a review proposal; no Quote is created until GO. Never target an existing Quote as a fallback.",
+    description: "Prepare a new draft Quote through staff Quote pricing. Accepts a header, customer and contact, PO reference, configured lines, dimensions, quantities, and optional manual line totals. Only the review is saved until human GO.",
     inputSchema: createInputSchema as unknown as Record<string, unknown>,
     execute: async ({ arguments: args, context }) => {
       const parsed = quoteCreateRequestSchema.safeParse(args);

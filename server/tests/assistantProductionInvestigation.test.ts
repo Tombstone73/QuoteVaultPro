@@ -4,7 +4,7 @@ import type { AssistantToolAdapters, AssistantTrustedToolContext } from "../serv
 
 // All persistence is synthetic; exercise the real registry, discovery,
 // orchestration, traversal, and presentation without providers or dotenv.
-jest.unstable_mockModule("../db", () => ({ db: {} }));
+jest.unstable_mockModule("../db", () => ({ db: {}, pool: {}, hasQuoteAttachmentPagesTable: () => false, hasPageCountStatusColumn: () => false }));
 let adapters: AssistantToolAdapters = {};
 jest.unstable_mockModule("../services/assistant/assistantToolAdapters", () => ({
   createStage2AssistantToolAdapters: () => adapters,
@@ -12,14 +12,14 @@ jest.unstable_mockModule("../services/assistant/assistantToolAdapters", () => ({
 let InvestigationService: typeof import("../services/investigation/investigationService").InvestigationService;
 let createAssistantInvestigationToolAdapters: typeof import("../services/assistant/investigationTools").createAssistantInvestigationToolAdapters;
 let createAssistantProductionReportingToolAdapters: typeof import("../services/assistant/productionReportingTools").createAssistantProductionReportingToolAdapters;
-let createAssistantOperatorToolExecutor: typeof import("../services/assistant/operatorToolExecutor").createAssistantOperatorToolExecutor;
+let createCleanCapabilityGateway: typeof import("../services/assistant/cleanCapabilityGateway").createCleanCapabilityGateway;
 let AssistantOrchestrationService: typeof import("../services/assistant/orchestration").AssistantOrchestrationService;
 let assistantToolRegistry: typeof import("../services/assistant/toolRegistry").assistantToolRegistry;
 beforeAll(async () => {
   ({ InvestigationService } = await import("../services/investigation/investigationService"));
   ({ createAssistantInvestigationToolAdapters } = await import("../services/assistant/investigationTools"));
   ({ createAssistantProductionReportingToolAdapters } = await import("../services/assistant/productionReportingTools"));
-  ({ createAssistantOperatorToolExecutor } = await import("../services/assistant/operatorToolExecutor"));
+  ({ createCleanCapabilityGateway } = await import("../services/assistant/cleanCapabilityGateway"));
   ({ AssistantOrchestrationService } = await import("../services/assistant/orchestration"));
   ({ assistantToolRegistry } = await import("../services/assistant/toolRegistry"));
 });
@@ -62,8 +62,8 @@ function queueRepository() {
 describe("existing production investigation discovery and qualification", () => {
   test.each(["jobs", "production_job", "has_production_job"])("general discovery %s exposes the existing relationship read", async query => {
     adapters = createAssistantInvestigationToolAdapters(new InvestigationService(investigationRepository()));
-    const result = await createAssistantOperatorToolExecutor().execute({ toolName: "application.capabilities", arguments: { query }, context: { ...context, conversationId: "test_conversation", goal: "Discover production reads" } });
-    expect((result.result!.data as any).capabilities).toEqual(expect.arrayContaining([expect.objectContaining({ name: "investigation.related" })]));
+    const result = await createCleanCapabilityGateway({ vision: false }).execute({ toolName: "application.discover", arguments: { query }, context: { ...context, conversationId: "test_conversation", goal: "Discover production reads" } });
+    expect((result.result!.data as any).operations).toContainEqual(expect.objectContaining({ name: "investigation.related" }));
   });
 
   test("catalog exposes actual unfinished job filters, without promising a paginated full list", () => {

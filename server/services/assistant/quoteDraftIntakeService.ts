@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { and, desc, eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import {
   assistantQuoteIntakeSessions,
   auditLogs,
@@ -33,51 +33,8 @@ export class QuoteDraftIntakeError extends Error {
 }
 
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
-const normalized = (value: string) => value.trim().toLocaleLowerCase();
-
-function nextFriday(): string {
-  const now = new Date();
-  const date = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
-  const days = ((5 - date.getUTCDay() + 7) % 7) || 7;
-  date.setUTCDate(date.getUTCDate() + days);
-  return date.toISOString();
-}
-
-function parseDimensions(message: string): { width: number; height: number } | null {
-  const match = message.match(/(\d+(?:\.\d+)?)\s*(?:in(?:ches)?|\")?\s*(?:x|×)\s*(\d+(?:\.\d+)?)\s*(?:in(?:ches)?|\")?/i);
-  if (!match) return null;
-  return { width: Number(match[1]), height: Number(match[2]) };
-}
-
-function parseQuantity(message: string): number | null {
-  const match = message.match(/\b(\d+)\s*(?:qty|pieces?|units?|each)\b/i);
-  return match && Number(match[1]) > 0 ? Number(match[1]) : null;
-}
-
-function parseDueDate(message: string): string | null {
-  if (/\bnext\s+friday\b/i.test(message)) return nextFriday();
-  const match = message.match(/\bdue\s+(\d{4}-\d{2}-\d{2})\b/i);
-  return match && !Number.isNaN(Date.parse(match[1])) ? new Date(`${match[1]}T00:00:00.000Z`).toISOString() : null;
-}
-
-function parseInternalNote(message: string): string | null {
-  const match = message.match(/\b(?:internal\s+note|note)\s*[:\-]\s*(.+)$/i);
-  return match?.[1]?.trim().slice(0, 4000) || null;
-}
-
-function matchByName<T extends { id: string; name?: string | null; companyName?: string | null }>(message: string, rows: T[], field: "name" | "companyName") {
-  const text = normalized(message);
-  const matches = rows.filter((row) => {
-    const name = row[field];
-    return typeof name === "string" && name.trim().length > 1 && text.includes(normalized(name));
-  }).sort((a, b) => String(b[field]).length - String(a[field]).length);
-  return matches.length === 1 || (matches.length > 1 && String(matches[0][field]).length > String(matches[1][field]).length) ? matches[0] : null;
-}
-
 export type QuoteDraftAssistantCard = { kind: "quote_intake_summary" | "missing_information" | "action_proposal"; title: string; summary: string; sourceLinks: Array<{ label: string; href: string }>; plan?: Record<string, unknown>; details?: Record<string, unknown> };
 
-/** The only place conversational text becomes a normalized quote request. It
- * resolves tenant-owned records first and refuses to guess a customer/product. */
 export class QuoteDraftIntakeService implements QuoteDraftCreateCanonicalService, QuoteDraftUpdateCanonicalService {
   async prepareStructuredCreate(input: { organizationId: string; userId: string; conversationId: string; request: QuoteCreateRequest }): Promise<{ response: string; cards: QuoteDraftAssistantCard[] }> {
     const request = input.request;
@@ -114,37 +71,6 @@ export class QuoteDraftIntakeService implements QuoteDraftCreateCanonicalService
       throw error;
     }
   }
-  async respond(input: { organizationId: string; userId: string; conversationId: string; message: string }): Promise<{ handled: boolean; response: string; cards: QuoteDraftAssistantCard[] }> {
-    if (/\b(?:update|change|edit)\b[\s\S]{0,80}\bquote\b/i.test(input.message)) {
-      return this.prepareUpdate(input);
-    }
-    if (!/\b(?:create|start|make|build)\b[\s\S]{0,80}\bquote\b/i.test(input.message)) return { handled: false, response: "", cards: [] };
-    const [customerRows, productRows] = await Promise.all([
-      db.select({ id: customers.id, companyName: customers.companyName }).from(customers).where(eq(customers.organizationId, input.organizationId)),
-      db.select({ id: products.id, name: products.name }).from(products).where(and(eq(products.organizationId, input.organizationId), eq(products.isActive, true))),
-    ]);
-    const customer = matchByName(input.message, customerRows, "companyName");
-    const product = matchByName(input.message, productRows, "name");
-    const dimensions = parseDimensions(input.message);
-    const quantity = parseQuantity(input.message);
-    const missing = [!customer && "Customer/company", !product && "Product", !dimensions && "Finished width and height", !quantity && "Quantity"].filter(Boolean) as string[];
-    if (missing.length) {
-      return { handled: true, response: `I need ${missing.join(", ")} before I can prepare a draft quote preview. I will not guess customer, product, dimensions, or quantity.`, cards: [{ kind: "missing_information", title: "Quote information needed", summary: `Please provide: ${missing.join(", ")}.`, sourceLinks: [], details: { missing } }] };
-    }
-    const contacts = await db.select({ id: customerContacts.id, firstName: customerContacts.firstName, lastName: customerContacts.lastName })
-      .from(customerContacts).where(and(eq(customerContacts.organizationId, input.organizationId), eq(customerContacts.customerId, customer!.id)));
-    const contact = contacts.find((row) => normalized(input.message).includes(normalized(`${row.firstName ?? ""} ${row.lastName ?? ""}`))) ?? null;
-    const intake: Intake = { customerId: customer!.id, customerName: customer!.companyName ?? "Customer", contactId: contact?.id ?? null, requestedDueDate: parseDueDate(input.message), internalNote: parseInternalNote(input.message), lines: [{ productId: product!.id, productName: product!.name ?? "Product", quantity: quantity!, width: dimensions!.width, height: dimensions!.height, optionSelections: {} }] };
-    const [session] = await db.insert(assistantQuoteIntakeSessions).values({ organizationId: input.organizationId, userId: input.userId, conversationId: input.conversationId, createdByUserId: input.userId, intakeJson: intake }).returning();
-    if (!session) throw new QuoteDraftIntakeError("SESSION_CREATE_FAILED", "Unable to store the quote intake.");
-    const proposal = await this.buildCreateProposal(input.organizationId, session);
-    await db.update(assistantQuoteIntakeSessions).set({ status: "preview_ready", proposalFingerprint: proposal.fingerprint, updatedAt: new Date() }).where(eq(assistantQuoteIntakeSessions.id, session.id));
-    return { handled: true, response: "I prepared a server-priced draft quote preview. Review every field and use the dedicated GO control to create one draft quote.", cards: [
-      { kind: "quote_intake_summary", title: "Draft quote preview", summary: proposal.summary, sourceLinks: [], details: proposal.preview },
-      { kind: "action_proposal", title: "Create draft quote", summary: "This creates one draft quote only. It does not send, accept, convert, schedule, invoice, reserve inventory, or create a customer.", sourceLinks: [], plan: { action: "quotes.create_draft", quoteIntakeSessionId: session.id, proposalFingerprint: proposal.fingerprint } },
-    ] };
-  }
-
   private async load(organizationId: string, sessionId: string): Promise<AssistantQuoteIntakeSessionRow> {
     const [session] = await db.select().from(assistantQuoteIntakeSessions).where(and(eq(assistantQuoteIntakeSessions.id, sessionId), eq(assistantQuoteIntakeSessions.organizationId, organizationId))).limit(1);
     if (!session) throw new QuoteDraftIntakeError("SESSION_NOT_FOUND", "Quote intake session not found.");
@@ -153,24 +79,6 @@ export class QuoteDraftIntakeService implements QuoteDraftCreateCanonicalService
 
   private quoteFingerprint(quote: { id: string; revision: number; status: string; customerId: string | null; contactId: string | null; totalPrice: unknown; requestedDueDate: string | null }) {
     return hash({ id: quote.id, revision: quote.revision, status: quote.status, customerId: quote.customerId, contactId: quote.contactId, totalPrice: String(quote.totalPrice), requestedDueDate: quote.requestedDueDate });
-  }
-
-  private async prepareUpdate(input: { organizationId: string; userId: string; conversationId: string; message: string }): Promise<{ handled: boolean; response: string; cards: QuoteDraftAssistantCard[] }> {
-    const [prior] = await db.select().from(assistantQuoteIntakeSessions).where(and(
-      eq(assistantQuoteIntakeSessions.organizationId, input.organizationId),
-      eq(assistantQuoteIntakeSessions.userId, input.userId),
-      eq(assistantQuoteIntakeSessions.conversationId, input.conversationId),
-      eq(assistantQuoteIntakeSessions.status, "created"),
-    )).orderBy(desc(assistantQuoteIntakeSessions.updatedAt)).limit(1);
-    if (!prior?.quoteId) return { handled: true, response: "I can only edit a draft quote created in this conversation. Open the existing quote editor for other quotes.", cards: [{ kind: "missing_information", title: "Draft quote needed", summary: "Create a draft quote in this conversation first, then state the change you want.", sourceLinks: [] }] };
-    const dueDate = parseDueDate(input.message);
-    if (!dueDate) return { handled: true, response: "Please provide a new due date (for example, “update the quote due 2026-07-31”). I will preview that one exact editable-draft change.", cards: [{ kind: "missing_information", title: "Draft update needs a due date", summary: "This conversational update currently requires an explicit due date.", sourceLinks: [] }] };
-    const [session] = await db.insert(assistantQuoteIntakeSessions).values({ organizationId: input.organizationId, userId: input.userId, conversationId: input.conversationId, quoteId: prior.quoteId, createdByUserId: input.userId, status: "collecting", intakeJson: { ...(prior.intakeJson as Record<string, unknown>), requestedDueDate: dueDate } }).returning();
-    if (!session) throw new QuoteDraftIntakeError("SESSION_CREATE_FAILED", "Unable to store the draft update proposal.");
-    const validation = await this.revalidateUpdateProposal({ organizationId: input.organizationId, quoteId: prior.quoteId, quoteIntakeSessionId: session.id, expectedProposalFingerprint: "", expectedQuoteFingerprint: "" });
-    if (!validation.valid) throw new QuoteDraftIntakeError(validation.code, validation.summary);
-    await db.update(assistantQuoteIntakeSessions).set({ status: "preview_ready", proposalFingerprint: validation.proposal.proposalFingerprint, updatedAt: new Date() }).where(eq(assistantQuoteIntakeSessions.id, session.id));
-    return { handled: true, response: "I prepared an exact editable-draft quote update. Review it and use the dedicated GO control to apply only this change.", cards: [{ kind: "quote_intake_summary", title: "Draft quote update preview", summary: `Quote ${validation.proposal.quote.displayNumber} will have its requested due date updated.`, sourceLinks: [{ label: `Open Quote ${validation.proposal.quote.displayNumber}`, href: validation.proposal.quote.sourceLink }], details: validation.proposal }, { kind: "action_proposal", title: "Update draft quote", summary: "This updates one editable draft quote only. It cannot send, accept, convert, schedule, invoice, or email.", sourceLinks: [], plan: { action: "quotes.update_draft", quoteId: validation.proposal.quote.id, quoteIntakeSessionId: session.id, proposalFingerprint: validation.proposal.proposalFingerprint, expectedQuoteFingerprint: validation.proposal.expectedQuoteFingerprint } }] };
   }
 
   private async buildCreateProposal(organizationId: string, session: AssistantQuoteIntakeSessionRow) {

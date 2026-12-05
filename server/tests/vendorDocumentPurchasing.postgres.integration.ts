@@ -10,10 +10,10 @@ import * as schema from "@shared/schema";
 import { db, pool } from "../db";
 import { registerProcurementRoutes } from "../routes/procurement.routes";
 import { applyVendorDocument, readVendorDocumentIdentity } from "../services/purchasing/vendorDocumentService";
-import { purchasingCatalog } from "../services/assistant/vendorPurchasingStore";
+import { purchasingCatalog } from "./helpers/historicalPurchasingStore";
 import { resolvePurchasingReview, type Evidence } from "../services/assistant/vendorPurchasingPreparation";
-import { createVendorPurchasingBinding, runPurchasingReview } from "../services/assistant/vendorPurchasingBinding";
-import { readPurchasingState } from "../services/assistant/vendorPurchasingStore";
+import { createVendorPurchasingBinding, runPurchasingReview } from "./helpers/historicalPurchasingReview";
+import { readPurchasingState } from "./helpers/historicalPurchasingStore";
 import { createPurchasingExecutionCommand } from "../services/assistant/execution/purchasingCommands";
 import { ExecutionPlanningService } from "../services/assistant/execution/executionPlanningService";
 import type { ExecutionActorScope } from "../services/assistant/execution/types";
@@ -147,7 +147,7 @@ async function preparedPlan(evidence = cleanEvidence()) {
 }
 
 test('GO holds both source locks through commit; staged alone is inert, submitted replacement fences stale saves and GO', async () => {
-  const {lockVendorPurchasingProposal,selectPurchasingSource,savePurchasingState,publishPurchasingSource} = await import('../services/assistant/vendorPurchasingStore');
+  const {lockVendorPurchasingProposal,selectPurchasingSource,savePurchasingState,publishPurchasingSource} = await import('./helpers/historicalPurchasingStore');
   const f = await preparedPlan(), scope = {...f.trusted.scope, conversationId:f.conversationId};
   const old = (await readPurchasingState(scope))!, replacement = randomUUID();
   await db.insert(schema.aiMessageAttachments).values({id:replacement,orgId:org,conversationId:f.conversationId,uploadedByUserId:actor,fileRecordId:old.state.original.fileRecordId,originalFilename:f.source.fileName,mimeType:f.source.mimeType,sizeBytes:f.source.bytes.length});

@@ -2,7 +2,6 @@ import type { OrganizationRole } from "@shared/organizationRoleAuthority";
 import { isPurchasingCommand, purchasingCommandNames } from "@shared/purchasingAssistantCommands";
 import { assistantProductionCommandAllowlist } from "./execution/commandRegistry";
 import { operatorIndex, type OperatorDomain } from "./operatorIndex";
-import { operatorSkillManifests, validateOperatorSkillManifests } from "./operatorSkillManifests";
 import { assistantToolRegistry } from "./toolRegistry";
 import type { AssistantActorAuthorityContext } from "./actorAuthorityResolver";
 
@@ -268,8 +267,7 @@ export function getCapabilitiesForActor(input: AiCapabilityDiscoveryInput): AiCa
 }
 
 export function validateCanonicalCapabilityRegistry(): void {
-  validateOperatorSkillManifests();
-  const ids = new Set<string>(); const skills = new Set<string>(operatorSkillManifests.map((manifest) => manifest.skillId));
+  const ids = new Set<string>(); const skills = new Set<string>(operatorIndex.map(entry => entry.skillId));
   const domains = new Set(operatorIndex.map((entry) => entry.domain));
   const commands = new Set<string>(); const readTools = new Set<string>();
   for (const capability of canonicalCapabilityRegistry) {
