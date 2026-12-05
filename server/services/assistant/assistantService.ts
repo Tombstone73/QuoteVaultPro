@@ -12,6 +12,7 @@ import {
 import type { AssistantOperatorEvidence } from "@shared/assistantOperatorEvidence";
 import { createHash } from "node:crypto";
 import { createCleanCapabilityGateway } from "./cleanCapabilityGateway";
+import { maxNativeChecks, verifyNativeHistory } from './nativeHistoryAuthority';
 import { CleanAssistantOperatorRuntime } from "./cleanOperatorRuntime";
 import { assistantTurnRequestSchema } from "@shared/assistantContracts";
 import type { AssistantToolExecutionAudit } from "./orchestration";
@@ -98,6 +99,7 @@ export interface AssistantTurnResult {
 }
 
 export interface AssistantRepository {
+  isHistoricalToolFreeTurn?(input: AssistantScope & {conversationId: string; turnId: string}): Promise<boolean>;
   withTurnReservation?<T>(input: AssistantScope & { conversationId: string }, run: (signal: AbortSignal) => Promise<T>): Promise<T | null>;
   listConversations(scope: AssistantScope, status?: "active" | "archived"): Promise<AssistantConversationRecord[]>;
   createConversation(input: AssistantScope & { title?: string | null; operatorMode: "model_driven_v1" }): Promise<AssistantConversationRecord>;
@@ -188,16 +190,8 @@ export class AssistantService {
     const providerConfigured = Boolean(resolved.enabled && (resolved.providerConfigured ?? resolved.toolsEnabled));
     const writeFrameworkEnabled = Boolean(resolved.enabled && resolved.toolsEnabled);
     const { readTools, preparationTools } = writeFrameworkEnabled
-      ? await getAssistantCapabilityProjection(actor?.permissions ?? []) : { readTools: [], preparationTools: [] };
-    if (writeFrameworkEnabled && actor?.permissions?.includes('assistant.internal_staff') && this.staffOperations) {
-      const mounted = new Set(this.staffOperations.coverage().map(op => op.id));
-      for (const list of [readTools, preparationTools]) {
-        for (let i = list.length - 1; i >= 0; --i) if (mounted.has(list[i])) list.splice(i, 1);
-      }
-      for (const op of await this.staffOperations.discover({...scope, ...actor, permissions: actor.permissions, organizationRole: actor.organizationRole ?? null})) {
-        (op.kind === 'read' ? readTools : preparationTools).push(op.id);
-      }
-    }
+      ? await getAssistantCapabilityProjection({ ...scope, email: actor?.email, organizationRole: actor?.organizationRole ?? null,
+          permissions: actor?.permissions ?? [] }, this.staffOperations) : { readTools: [], preparationTools: [] };
     const readToolsEnabled = readTools.length > 0;
     const writeActionsEnabled = preparationTools.length > 0;
     return {
@@ -228,7 +222,7 @@ export class AssistantService {
     };
   }
   async listConversations(scope: AssistantScope, status?: "active" | "archived") {
-    return this.repo.listConversations(scope, status);
+    return (await this.repo.listConversations(scope, status)).map(row => ({...row, lastMessagePreview: null}));
   }
 
   async createConversation(scope: AssistantScope, data: AssistantCreateConversationRequest) {
@@ -238,7 +232,7 @@ export class AssistantService {
   async getConversation(scope: AssistantScope, conversationId: string, actor: AssistantActor) {
     const conversation = await this.repo.getConversation({ ...scope, conversationId });
     if (!conversation) throw this.notFound();
-    if (conversation.operatorMode === "model_driven_v1") this.cleanHistoryAuthority(conversation, actor);
+    if (conversation.operatorMode === "model_driven_v1") await this.cleanHistoryAuthority(conversation, actor);
     else if (!hasPermission(actor, "assistant.internal_staff") ||
       (!mayReadOrderEvidence(actor.permissions ?? []) && containsOrderReadEvidence(conversation)) ||
       !mayReplayRegisteredReads(conversation, null, actor.permissions ?? [], displayToolTitle)) {
@@ -287,7 +281,7 @@ export class AssistantService {
       const existing = await this.repo.getTurnByClientRequestId({ ...scope, conversationId, clientRequestId: request.clientRequestId });
       if (existing) {
         if (existing.conversation.operatorMode !== "model_driven_v1") throw this.newChatRequired();
-        this.cleanHistoryAuthority(existing.conversation, actor, existing.assistantMessage);
+        await this.cleanHistoryAuthority(existing.conversation, actor, existing.assistantMessage);
         if (existing.userMessage.content !== request.message ||
           JSON.stringify((existing.userMessage.attachments ?? []).map(item => item.id).sort()) !== JSON.stringify([...request.attachmentIds].sort())) {
           throw new AssistantServiceError("ASSISTANT_REQUEST_ID_CONFLICT", "This request ID belongs to a different message. Refresh the conversation.", 409);
@@ -301,7 +295,6 @@ export class AssistantService {
     const conversation = await this.repo.getConversation({ ...scope, conversationId });
     if (!conversation) throw this.notFound();
     if (conversation.operatorMode !== "model_driven_v1") throw this.newChatRequired();
-    this.cleanHistoryAuthority(conversation, actor);
     const observedHead = conversation.messages.at(-1)?.id;
     let reserved = false;
     const run = async (reservationSignal: AbortSignal) => {
@@ -330,13 +323,28 @@ export class AssistantService {
     throw new AssistantServiceError("ASSISTANT_TURN_BUSY", "A turn is in progress. Retry after it finishes.", 409);
   }
 
-  private cleanHistoryAuthority(conversation: AssistantConversationDetailRecord, actor: AssistantActor, replay?: AssistantMessageRecord) {
+  private async cleanHistoryAuthority(conversation: AssistantConversationDetailRecord, actor: AssistantActor, replay?: AssistantMessageRecord) {
     // Prose on later turns can repeat facts from earlier, more privileged reads.
     // A change of effective grants or role starts a new evidence lineage.
     const authority = createHash("sha256").update(JSON.stringify([conversation.organizationId, actor.userId,
       actor.organizationRole ?? null, Array.from(new Set(actor.permissions)).sort()])).digest("hex");
-    if (!hasPermission(actor, "assistant.internal_staff") || [...conversation.messages, ...(replay ? [replay] : [])].some(message =>
-      message.role === "assistant" && (message.cleanEvidence?.version !== 1 || message.cleanEvidence.authority !== authority))) {
+    try {
+      // getConversation returns a bounded suffix. A missing ancestor can have influenced any later reply.
+      if (!hasPermission(actor, 'assistant.internal_staff') || actor.userId !== conversation.userId || conversation.messages.length >= 500) throw new Error();
+      let count = 0;
+      for (const message of [...conversation.messages, ...(replay ? [replay] : [])]) {
+        if (message.role !== 'assistant') continue;
+        const evidence = message.cleanEvidence;
+        if (!evidence || evidence.authority !== authority) throw new Error();
+        if (evidence.version === 1 && message.turnId && !message.structuredCards?.length && evidence.observations?.length === 0 &&
+          await this.repo.isHistoricalToolFreeTurn?.({organizationId: conversation.organizationId, userId: actor.userId, conversationId: conversation.id, turnId: message.turnId})) continue;
+        if (evidence.version !== 2 || !Array.isArray(evidence.nativeChecks)) throw new Error();
+        count += evidence.nativeChecks.length;
+        if (count > 64) throw new Error();
+        await verifyNativeHistory(evidence.nativeChecks, message, {...actor, organizationId: conversation.organizationId, organizationRole: actor.organizationRole ?? null,
+          permissions: actor.permissions ?? []}, conversation.id, this.staffOperations);
+      }
+    } catch {
       throw new AssistantServiceError("ASSISTANT_READ_HISTORY_FORBIDDEN", "Your current access does not match this conversation. Start a new conversation.", 403);
     }
     return authority;
@@ -344,18 +352,23 @@ export class AssistantService {
 
   private async createModelDrivenTurn(input: { scope: AssistantScope; conversationId: string; actor: AssistantActor; request: AssistantTurnRequest; correlationId: string; signal?: AbortSignal }, conversation: AssistantConversationDetailRecord, toolsEnabled: boolean) {
     const { scope, actor, request, conversationId, correlationId, signal } = input;
-    const authority = this.cleanHistoryAuthority(conversation, actor);
+    const authority = createHash('sha256').update(JSON.stringify([scope.organizationId, actor.userId, actor.organizationRole ?? null, Array.from(new Set(actor.permissions)).sort()])).digest('hex');
     const documents = activeDocumentContext(operatorConversationHistory(conversation.messages), request.attachmentIds);
     const lastEvidence = conversation.messages.filter(message => message.role === "assistant").at(-1)?.cleanEvidence;
     // The bounded prose suffix may no longer contain the upload turn.
     const attachmentIds = request.attachmentIds.length ? request.attachmentIds : lastEvidence?.attachmentIds ?? documents.activeAttachmentIds;
     if (!request.attachmentIds.length && attachmentIds.length) await getAssistantImageRows({ ...scope, conversationId }, attachmentIds);
-    const evidence: AssistantOperatorEvidence = { version: 1, authority, attachmentIds, observations: [] };
+    const evidence: AssistantOperatorEvidence = { version: 2, nativeChecks: [], authority, attachmentIds, observations: [] };
     const config = toolsEnabled ? await this.operatorProviderResolver.resolveProvider({ orgId: scope.organizationId, feature: "assistant" }).catch(() => null) : null;
     const resolved = { provider: config?.provider ?? null, model: config?.model ?? null, evidence };
     if (!config?.enabled) return this.persistOperatorResponse(input, { response: ASSISTANT_UNAVAILABLE_REPLY, status: "failed", errorCode: "operator_unavailable", cards: [{kind: "provider_unavailable", title: "Provider unavailable", summary: ASSISTANT_UNAVAILABLE_REPLY, sourceLinks: [], toolStatus: "failed"}], audits: [] }, resolved);
     const audits: AssistantToolExecutionAudit[] = [];
-    const gateway = createCleanCapabilityGateway({ vision: resolveAiProviderCapabilities(config).vision, staffOperations: this.staffOperations, writeAudit: audit => { audits.push(audit); } });
+    const gateway = createCleanCapabilityGateway({ vision: resolveAiProviderCapabilities(config).vision, staffOperations: this.staffOperations, writeAudit: audit => { audits.push(audit); },
+      recordHistoryCheck: check => {
+        if (evidence.nativeChecks.some(c => c.kind === 'blocked')) return;
+        if (check.kind === 'blocked' || evidence.nativeChecks.length >= maxNativeChecks) evidence.nativeChecks = [{kind: 'blocked'}];
+        else evidence.nativeChecks.push(check);
+      } });
     const runtime = new CleanAssistantOperatorRuntime(this.operatorDecisionProvider(scope.organizationId, { resolveProvider: async () => config }), gateway);
     const sourceKey = (ids: readonly string[]) => JSON.stringify([...ids].sort());
     const sourceChanged = lastEvidence && sourceKey(attachmentIds) !== sourceKey(lastEvidence.attachmentIds);
@@ -368,6 +381,8 @@ export class AssistantService {
     signal?.throwIfAborted();
     const cards = run.observations.flatMap(observation => observation.presentation?.cards ?? []);
     for (const observation of run.observations) {
+      // Native reads/reviews have scoped checks; do not retain raw native result data as a trusted observation.
+      if (this.staffOperations?.kindOf(observation.toolName)) continue;
       const result = observation.result;
       const review = observation.presentation?.cards.filter(card => "summary" in card)
         .map(card => ({ title: card.title, summary: card.summary, sourceLinks: card.sourceLinks }));

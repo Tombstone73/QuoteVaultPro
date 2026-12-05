@@ -8,7 +8,7 @@ const { aiProviderResolver } = await import("../services/ai/aiProviderResolver")
 
 test.each([{ grants: [] }, { grants: ["finance:read", "catalog.read", "assistant.quotes.update_draft", "assistant.orders.create"] }])("staff capability report matches every gateway discovery page for $grants", async ({ grants }) => {
   const permissions = ["assistant.internal_staff", ...grants];
-  const context = { permissions } as AssistantOperatorTrustedContext;
+  const context = { permissions, scope: {organizationId: 'org', userId: 'staff'}, actor: {userId: 'staff', email: null} } as AssistantOperatorTrustedContext;
   const gateway = createCleanCapabilityGateway({ vision: true });
   const operations: { name: string; kind: string }[] = [];
   let offset: number | null = 0;
@@ -18,7 +18,7 @@ test.each([{ grants: [] }, { grants: ["finance:read", "catalog.read", "assistant
     operations.push(...page.operations);
     offset = page.nextOffset;
   } while (offset !== null);
-  expect(await getAssistantCapabilityProjection(permissions)).toEqual({
+  expect(await getAssistantCapabilityProjection({...context.scope, organizationRole: null, permissions})).toEqual({
     readTools: operations.filter(tool => tool.kind === "read").map(tool => tool.name),
     preparationTools: operations.filter(tool => tool.kind === "preparation").map(tool => tool.name),
   });
@@ -36,6 +36,29 @@ test("customer, product and pricing discovery rechecks the current grants", asyn
   for (const name of ["customers.get_summary", "products.get_summary", "products.get_pricing"]) {
     expect(await discover(name, [staff, "catalog.read", "finance.read"])).toContain(name);
     if (name.startsWith("products.")) expect(await discover(name, [staff])).not.toContain(name);
+  }
+});
+
+test('native quote configuration policy governs both the report and preparation choice discovery', async () => {
+  const { StaffOperationRegistry } = await import('../operations');
+  const { quoteConfiguration } = await import('../operations/quoteChoices');
+  const registry = new StaffOperationRegistry();
+  registry.register(quoteConfiguration);
+  const { createOperatorCapabilityBindings } = await import('../services/assistant/operatorCapabilityBindings');
+  expect(createOperatorCapabilityBindings({ vision: false, staffOperations: registry }).some(binding => binding.tool.name === quoteConfiguration.id)).toBe(false);
+  const differentRead = new StaffOperationRegistry();
+  differentRead.register({ ...quoteConfiguration, read: async () => ({}) });
+  expect(createOperatorCapabilityBindings({ vision: false, staffOperations: differentRead }).some(binding => binding.tool.name === quoteConfiguration.id)).toBe(true);
+  const gateway = createCleanCapabilityGateway({ vision: false, staffOperations: registry });
+  for (const [organizationRole, visible] of [['employee', true], ['member', false]] as const) {
+    const actor = { organizationId: 'org', userId: 'staff', organizationRole, permissions: ['assistant.internal_staff', 'assistant.quotes.create_draft'] };
+    const context = { scope: actor, actor: { ...actor, email: null }, permissions: actor.permissions } as unknown as AssistantOperatorTrustedContext;
+    const projection = await getAssistantCapabilityProjection(actor, registry);
+    expect(projection.readTools.includes(quoteConfiguration.id)).toBe(visible);
+    const inspect = await gateway.execute({ toolName: 'application.inspect', arguments: { operation: 'quotes.prepare_create' }, context });
+    expect(inspect.result?.data).toMatchObject({ choiceReads: visible ? [quoteConfiguration.id] : [] });
+    const withoutQuoteGrants = await getAssistantCapabilityProjection({ ...actor, permissions: ['assistant.internal_staff'] }, registry);
+    expect(withoutQuoteGrants.readTools.includes(quoteConfiguration.id)).toBe(visible);
   }
 });
 

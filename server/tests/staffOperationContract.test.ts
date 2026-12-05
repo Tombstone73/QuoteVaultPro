@@ -34,6 +34,8 @@ test('a late native route is discoverable and callable through the existing gate
   expect(discovery.result?.data).toMatchObject({ operations: [{ name: base.id }] });
   const observation = await gateway.execute({ toolName: 'application.dispatch', arguments: { operation: base.id, arguments: { id: 'north' } }, context });
   expect(observation.result?.data).toEqual({ by: owner.userId, id: 'north' });
+  const invalid = await gateway.execute({ toolName: 'application.dispatch', arguments: { operation: base.id, arguments: { id: 9 } }, context });
+  expect(invalid).toMatchObject({ status: 'rejected', validationIssuePaths: ['id'], validationIssueCodes: ['invalid_type'] });
 });
 
 test.each([true, false])('native module registered once; consumer captured before mount: %s', async early => {

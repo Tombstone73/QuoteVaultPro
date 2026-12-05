@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import {listReadEvidence} from '../operations/readEvidence';
 import { z } from 'zod';
 import { and, eq, isNull } from 'drizzle-orm';
 import { aiConversations, aiReportShares, aiTurns } from '@shared/schema';
@@ -54,6 +55,7 @@ export function savedReportOperations(repository = new AssistantReportsRepositor
     .where(and(eq(aiReportShares.organizationId, a.organizationId), eq(aiReportShares.reportId, reportId), isNull(aiReportShares.revokedAt)))
     .orderBy(aiReportShares.id).then(rows => rows.map(row => ({ id: row.id, expiresAt: row.expiresAt.toISOString() })));
   const list = defineStaffRead({ ...managerPolicy, id: 'reports.saved_list', description: 'List your saved reports.', input: z.object({ archived: z.boolean().optional() }).strict(),
+    evidence:listReadEvidence(async (a,ids)=>(await repository.listForOwner(a.organizationId,a.userId,true,ids)).map(reportDto)),
     transports: [{ method: 'GET', path: '/api/ai-reports' }], read: async (a, i) => (await repository.listForOwner(a.organizationId, a.userId, i.archived)).map(reportDto) });
   const get = defineStaffRead({ ...rowPolicy, id: 'reports.saved_get', description: 'Open a saved report.', input: target, transports: [{ method: 'GET', path: '/api/ai-reports/:reportId' }], read: async (a, i) => reportDto(await access(a, i)) });
   const update = defineStaffProtected({ ...rowPolicy, authorizeReceipt: receipt, id: 'reports.saved_update', version: '1', description: 'Update saved report metadata.', input: metadata, effects: ['Update report metadata', 'Metadata and audience changes can affect existing public links'],

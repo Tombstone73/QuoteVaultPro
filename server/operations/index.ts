@@ -4,9 +4,11 @@ import { zodToJsonSchema } from 'zod-to-json-schema';
 import { normalizeOrganizationRole, resolveOrganizationRoleAuthority } from '@shared/organizationRoleAuthority';
 import type { db } from '../db';
 import { isBoundedStaffDocument } from './boundedStaffDocument';
+import {fingerprint,readReceiptSchema,readProjectionSchema,type ReadEvidencePolicy,type ReadReceipt} from './readEvidence';
 
 export type StaffOperationTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
 export interface StaffOperationActor {
+  readonly sourceContext?: {readonly conversationId:string;readonly activeAttachmentIds:readonly string[]};
   readonly organizationId: string;
   readonly userId: string;
   readonly organizationRole: string | null;
@@ -55,6 +57,7 @@ type Policy<S extends Schema> = {
   choices?(actor: StaffOperationActor): Result<Record<string, unknown>>;
 };
 type Read<S extends Schema> = Policy<S> & {
+  evidence?: ReadEvidencePolicy;
   read(actor: StaffOperationActor, input: z.output<S>): Result<unknown>;
 };
 type Preview = { summary: string; details: Record<string, unknown> };
@@ -135,6 +138,11 @@ export class StaffOperationRegistry {
   }
 
   /** Composition diagnostics only; not a caller-facing discovery surface. */
+  implementsRead<S extends Schema>(def: Read<S>) {
+    const mounted = this.operations.get(def.id);
+    return mounted?.kind === 'read' && mounted.read === def.read && mounted.input === def.input &&
+      mounted.available === def.available && mounted.authorize === def.authorize;
+  }
   kindOf(id: string) { return this.operations.get(id)?.kind; }
 
   coverage() {
@@ -180,6 +188,23 @@ export class StaffOperationRegistry {
     const op = await this.lookup(id, actor);
     if (op.kind !== 'read') throw new StaffOperationError(400, 'Operation is not a read');
     return op.read(actor, await this.authorizedInput(op, actor, raw));
+  }
+
+  async readWithReceipt(id:string, actor:StaffOperationActor, raw:unknown) {
+    const data=await this.read(id,actor,raw), op=this.operations.get(id);
+    let receipt:ReadReceipt|null=null;
+    if (op?.kind==='read' && op.evidence) try {
+      const projection=readProjectionSchema.parse(op.evidence.capture(data)), version=op.evidence.version;
+      receipt=readReceiptSchema.parse({version,projection,binding:fingerprint([actor.organizationId,actor.userId,id,version,projection])});
+    } catch { /* The original read succeeded; its history cannot be safely reused. */ }
+    return {data,receipt};
+  }
+
+  async verifyReadReceipt(id:string, actor:StaffOperationActor, raw:unknown) {
+    const op=await this.lookup(id,actor), receipt=readReceiptSchema.parse(raw);
+    if (op.kind!=='read' || !op.evidence || receipt.version!==op.evidence.version ||
+      receipt.binding!==fingerprint([actor.organizationId,actor.userId,id,receipt.version,receipt.projection]) ||
+      !await op.evidence.reauthorize(actor,receipt.projection)) throw new StaffOperationError(403,'Read receipt unavailable');
   }
 
   async preview(id: string, actor: StaffOperationActor, raw: unknown, tx?: StaffOperationTransaction): Promise<StaffOperationPreview> {

@@ -7,6 +7,8 @@ import { createMaterialCapabilityTools } from './materialCapabilityBindings';
 import { createExistingProductCapabilityBinding } from './existingProductCapabilityBinding';
 import { operatorAnalysisInputSchema, runOperatorAnalysis } from './operatorAnalysisWorkspace';
 import { readInputJsonSchema } from './readToolDescriptor';
+import type { StaffOperationRegistry } from '../../operations';
+import { quoteConfiguration, quoteEditorState } from '../../operations/quoteChoices';
 
 export type OperatorCapabilityBinding = {
   tool: Tool;
@@ -18,7 +20,7 @@ export type OperatorCapabilityBinding = {
 };
 
 /** Portable bindings, assembled once per turn. Never infer grants from a name or a user message. */
-export function createOperatorCapabilityBindings(options: { vision: boolean }): OperatorCapabilityBinding[] {
+export function createOperatorCapabilityBindings(options: { vision: boolean; staffOperations?: StaffOperationRegistry }): OperatorCapabilityBinding[] {
   const staff = 'assistant.internal_staff';
   const requires = (...grants: string[]) => (permissions: readonly string[]) => grants.every(g => permissions.includes(g));
   const order = requires(staff, 'assistant.orders.create');
@@ -37,8 +39,10 @@ export function createOperatorCapabilityBindings(options: { vision: boolean }): 
     ...createMaterialCapabilityTools().map(tool => tool.name === 'materials.prepare_action' ? prep(tool, 'material', requires('assistant.materials.create'), ['materials.lookup']) : read(tool, requires('assistant.materials.create'))),
     ...createAssistantAttachmentAnalysisTools({ vision: options.vision }).map(tool => ({ ...read(tool, requires(staff)), attachmentArgument: 'attachmentId' })),
     ...createOrderPreparationTools().map(tool => tool.name === 'orders.prepare_create' ? prep(tool, 'order', order, ['orders.inspect_configuration', 'orders.inspect_preparation']) : read(tool, order)),
-    ...createQuoteApplicationTools().map(tool => tool.name === 'quotes.prepare_create' ? prep(tool, 'quote', quoteCreate, ['quotes.inspect_configuration']) : read(tool, p => quoteCreate(p) || quoteEdit(p))),
-    ...createQuoteEditorApplicationTools().map(tool => tool.name === 'quotes.editor_save' ? prep(tool, 'quote', quoteEdit, ['quotes.inspect_editor', 'quotes.inspect_configuration']) : read(tool, quoteEdit)),
+    ...createQuoteApplicationTools().flatMap(tool => tool.name === 'quotes.prepare_create' ? [prep(tool, 'quote', quoteCreate, [quoteConfiguration.id])]
+      : options.staffOperations?.implementsRead(quoteConfiguration) ? [] : [read(tool, p => quoteCreate(p) || quoteEdit(p))]),
+    ...createQuoteEditorApplicationTools().flatMap(tool => tool.name === 'quotes.editor_save' ? [prep(tool, 'quote', quoteEdit, [quoteEditorState.id, quoteConfiguration.id])]
+      : options.staffOperations?.implementsRead(quoteEditorState) ? [] : [read(tool, quoteEdit)]),
     prep(createProductCloneApplicationTool(), 'product', requires('assistant.products.clone_to_inactive_draft')),
   ];
 }

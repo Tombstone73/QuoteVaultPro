@@ -1,20 +1,13 @@
 import { DrizzleAiFoundationRepository, type AiFoundationRepository } from "../../storage/aiFoundation.repo";
 import type { AssistantCapabilityResolver } from "./assistantService";
 import { aiProviderResolver } from "../ai/aiProviderResolver";
-export async function getAssistantCapabilityProjection(permissions: readonly string[]) {
-  const readTools: string[] = [], preparationTools: string[] = [];
-  if (permissions.includes("assistant.internal_staff")) {
-    const { assistantToolRegistry, isAuthorizedForAssistantTool } = await import("./toolRegistry");
-    const { createOperatorCapabilityBindings } = await import("./operatorCapabilityBindings");
-    for (const def of Array.from(assistantToolRegistry.values())) {
-      if (isAuthorizedForAssistantTool(def.requiredPermission, { permissions })) readTools.push(def.name);
-    }
-    // Vision changes attachment arguments, not the available operation names.
-    for (const binding of createOperatorCapabilityBindings({ vision: false })) {
-      if (binding.permits(permissions)) (binding.kind === "read" ? readTools : preparationTools).push(binding.tool.name);
-    }
-  }
-  return { readTools, preparationTools };
+import type { StaffOperationActor, StaffOperationRegistry } from '../../operations';
+
+export async function getAssistantCapabilityProjection(actor: StaffOperationActor, staffOperations?: StaffOperationRegistry) {
+  const { createCleanCapabilityGateway } = await import('./cleanCapabilityGateway');
+  const { entries } = await createCleanCapabilityGateway({ vision: false, staffOperations }).listAuthorized(actor);
+  return { readTools: entries.filter(op => op.kind === 'read').map(op => op.name),
+    preparationTools: entries.filter(op => op.kind === 'preparation').map(op => op.name) };
 }
 
 /**

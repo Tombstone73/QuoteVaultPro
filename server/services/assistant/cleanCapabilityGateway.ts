@@ -5,8 +5,10 @@ import { assistantToolRegistry, isAuthorizedForAssistantTool } from './toolRegis
 import { createOperatorCapabilityBindings, type OperatorCapabilityBinding } from './operatorCapabilityBindings';
 import type { AssistantOperatorToolExecutor, AssistantOperatorTrustedContext } from './operatorRuntime';
 import { readInputJsonSchema } from './readToolDescriptor';
-import { StaffOperationError, type StaffOperationRegistry } from '../../operations';
+import { StaffInputValidationError, StaffOperationError, type StaffOperationActor, type StaffOperationRegistry } from '../../operations';
 import { makeNativeOperationCard } from './execution/nativeOperationReview';
+import type { NativeHistoryCheck } from '@shared/assistantOperatorEvidence';
+import { captureCatalogCheck, captureInspectCheck } from './nativeHistoryAuthority';
 
 const name = z.string().min(1).max(120);
 const discover = z.object({ query: z.string().max(120).optional(), offset: z.number().int().min(0).max(10000).optional(), limit: z.number().int().min(1).max(30).optional() }).strict();
@@ -18,15 +20,26 @@ const doors = [
   { name: 'application.dispatch', description: 'Call an authorized read or prepare a review by exact operation name, with business arguments matching its inspected schema. Cannot execute GO.', inputSchema: readInputJsonSchema(dispatch) },
 ];
 
+type AuthorizedOperations = {
+  discovered: Awaited<ReturnType<StaffOperationRegistry['discover']>>;
+  entries: { name: string; kind: OperatorCapabilityBinding['kind']; description: string }[];
+};
+
+function staffActor(context: AssistantOperatorTrustedContext): StaffOperationActor {
+  return { ...context.scope, organizationRole: context.actor.organizationRole ?? null, email: context.actor.email,
+    permissions: context.permissions, sourceContext: { conversationId: context.conversationId, activeAttachmentIds: context.activeAttachmentIds ?? [] } };
+}
+
 /** An operation has one source of execution and inspection. Only generic doors are provider functions. */
 export function createCleanCapabilityGateway(options: {
   vision: boolean; writeAudit?: (event: AssistantToolExecutionAudit) => void | Promise<void>;
   staffOperations?: StaffOperationRegistry;
-}): AssistantOperatorToolExecutor {
+  recordHistoryCheck?: (check: NativeHistoryCheck) => void;
+}): AssistantOperatorToolExecutor & { listAuthorized(actor: StaffOperationActor): Promise<AuthorizedOperations> } {
   const reads = new AssistantOrchestrationService(createStage2AssistantToolAdapters(), options.writeAudit);
   const bindings = createOperatorCapabilityBindings(options);
   type Context = AssistantOperatorTrustedContext;
-  type Operation = { name: string; description: string; kind: OperatorCapabilityBinding['kind']; permitted(ctx: Context): boolean;
+  type Operation = { name: string; description: string; kind: OperatorCapabilityBinding['kind']; permitted(ctx: Pick<Context, 'permissions'>): boolean;
     inspect(ctx: Context): Promise<Record<string, unknown>>; execute(args: Record<string, unknown>, ctx: Context): ReturnType<AssistantOperatorToolExecutor['execute']> };
   const operations = new Map<string, Operation>();
   function register(op: Operation) {
@@ -42,7 +55,14 @@ export function createCleanCapabilityGateway(options: {
     const operation = tool.name;
     register({ name: operation, description: tool.description, kind,
       permitted: ctx => permits(ctx.permissions),
-      inspect: async ctx => ({ inputSchema: tool.inputSchema, confirmation: kind === 'preparation' ? 'GO after review' : 'not_required', ...(choiceReads && { choiceReads: choiceReads.filter(id => operations.get(id)?.permitted(ctx)) }) }),
+      inspect: async ctx => {
+        const catalog = choiceReads && await listAuthorized(staffActor(ctx));
+        const visible = catalog && new Set(catalog.entries.map(op => op.name));
+        const nativeChoices = catalog?.discovered.filter(op => choiceReads?.includes(op.id));
+        if (nativeChoices?.length) options.recordHistoryCheck?.(captureCatalogCheck(nativeChoices));
+        return { inputSchema: tool.inputSchema, confirmation: kind === 'preparation' ? 'GO after review' : 'not_required',
+          ...(choiceReads && { choiceReads: choiceReads.filter(id => visible?.has(id)) }) };
+      },
       execute: async (args, context) => {
         if (attachmentArgument && (typeof args[attachmentArgument] !== 'string' || !context.activeAttachmentIds?.includes(args[attachmentArgument] as string))) {
           return { toolName: operation, status: 'rejected', warning: 'Select an active attachment from this conversation.' };
@@ -51,45 +71,67 @@ export function createCleanCapabilityGateway(options: {
       },
     });
   }
+  async function listAuthorized(actor: StaffOperationActor) {
+    const staff = options.staffOperations;
+    const discovered = actor.permissions.includes('assistant.internal_staff') && staff ? await staff.discover(actor) : [];
+    const mounted = new Set(staff?.coverage().map(op => op.id));
+    const native = discovered.map(op => ({ name: op.id, kind: op.kind === 'protected' ? 'preparation' as const : 'read' as const, description: op.description }));
+    const remaining = actor.permissions.includes('assistant.internal_staff') ? Array.from(operations.values()).filter(op => !mounted.has(op.name) && op.permitted(actor)) : [];
+    return { discovered, entries: [...native, ...remaining.map(({ name, kind, description }) => ({ name, kind, description }))] };
+  }
   return {
+    listAuthorized,
     catalog: () => doors,
     async execute({ toolName, arguments: args, context }) {
       const rejected = { toolName, status: 'rejected' as const, warning: 'The operation is unavailable or the gateway arguments are invalid.' };
       const success = (data: Record<string, unknown>) => ({ toolName, status: 'succeeded' as const, result: { status: 'succeeded' as const, data } });
       if (!context.permissions.includes('assistant.internal_staff')) return { toolName, status: 'permission_denied' };
       const staff = options.staffOperations;
-      const actor = { ...context.scope, organizationRole: context.actor.organizationRole ?? null, email: context.actor.email, permissions: context.permissions };
+      const actor = staffActor(context);
       // A migrated operation is exclusively governed by its native policy, even
       // if an older projection had the same name and would have allowed access.
-      const nativeIds = new Set(staff?.coverage().map(op => op.id));
       if (toolName === 'application.discover') {
         const parsed = discover.safeParse(args);
         if (!parsed.success) return rejected;
         const { query = '', offset = 0, limit = 20 } = parsed.data;
         const terms = query.toLowerCase().split(/[\s./_-]+/).filter(Boolean);
-        const native = staff ? (await staff.discover(actor)).map(op => ({name: op.id, kind: op.kind === 'protected' ? 'preparation' : 'read', description: op.description})) : [];
-        const matches = [...native, ...Array.from(operations.values()).filter(op => !nativeIds.has(op.name) && op.permitted(context))].filter(op => terms.every(t => `${op.name} ${op.description}`.toLowerCase().includes(t)));
+        const { discovered, entries } = await listAuthorized(actor);
+        const matches = entries.filter(op => terms.every(t => `${op.name} ${op.description}`.toLowerCase().includes(t)));
         const total = matches.length;
+        if (staff) {
+          const ids = new Set(matches.map(match => match.name));
+          const matched = discovered.filter(op => ids.has(op.id));
+          options.recordHistoryCheck?.(captureCatalogCheck(matched.length <= 100 ? matched : discovered));
+        }
         return success({ operations: matches.slice(offset, offset + limit).map(({ name, description, kind }) => ({ name, description, kind })), total, nextOffset: offset + limit < total ? offset + limit : null });
       }
       if (toolName !== 'application.inspect' && toolName !== 'application.dispatch') return rejected;
-      if (staff && typeof args.operation === 'string' && nativeIds.has(args.operation)) {
+      if (staff && typeof args.operation === 'string' && staff.kindOf(args.operation)) {
         const id = args.operation;
         try {
           if (toolName === 'application.inspect') {
             if (!inspect.safeParse(args).success) return rejected;
-            const spec = await staff.inspect(id, actor);
+             const spec = await staff.inspect(id, actor);
+             options.recordHistoryCheck?.(captureInspectCheck(id,spec));
             return success({...spec, name: id, kind: spec.kind === 'protected' ? 'preparation' : 'read', confirmation: spec.kind === 'protected' ? 'GO after review' : 'not_required'});
           }
           const parsed = dispatch.safeParse(args);
           if (!parsed.success) return rejected;
           if (staff.kindOf(id) === 'read') {
-            const data = await staff.read(id, actor, parsed.data.arguments);
+             const {data,receipt} = await staff.readWithReceipt(id,actor,parsed.data.arguments);
+             options.recordHistoryCheck?.(receipt ? {kind:'nativeRead',operation:id,receipt} : {kind:'blocked'});
             return { toolName: id, status: 'succeeded', result: { status: 'succeeded', data } };
           }
           const preview = await staff.preview(id, actor, parsed.data.arguments);
-          return { toolName: id, status: 'succeeded', presentation: { cards: [makeNativeOperationCard(id, preview)] } };
-        } catch (err) {
+          const card = makeNativeOperationCard(id, preview);
+          options.recordHistoryCheck?.(card.kind === 'action_proposal' && typeof card.plan?.proposalId === 'string'
+            ? {kind: 'review', operation: id, proposalId: card.plan.proposalId} : {kind: 'blocked'});
+          return { toolName: id, status: 'succeeded', presentation: { cards: [card] } };
+         } catch (err) {
+          if (err instanceof StaffInputValidationError) return { toolName: id, status: 'rejected', warning: err.message,
+            validationIssuePaths: err.issues.map(issue => issue.path), validationIssueCodes: err.issues.map(issue => issue.code) };
+          // Unlike structural validation, domain errors can describe protected row state.
+          options.recordHistoryCheck?.({kind: 'blocked'});
           if (err instanceof StaffOperationError) return {toolName: id, status: err.status === 403 ? 'permission_denied' : 'rejected', warning: err.message};
           return {toolName: id, status: 'failed', warning: 'PrintersHero could not complete this request. Check the inputs or try again.'};
         }

@@ -51,7 +51,7 @@ test("a transaction pooler cannot silently run unguarded", async () => {
 
 test("overlapping duplicate and distinct turns do not prepare; a committed duplicate replays", async () => {
   const { run, send, replay, conversation } = fixture();
-  const saved = { conversation, userMessage: { content: request.message }, assistantMessage: { role: "assistant", cleanEvidence: { version: 1, authority: "" } } };
+  const saved = { conversation, userMessage: { content: request.message }, assistantMessage: { role: "assistant", cleanEvidence: { version: 2, nativeChecks: [], authority: "" } } };
   const { createHash } = await import("node:crypto");
   saved.assistantMessage.cleanEvidence.authority = createHash("sha256").update(JSON.stringify([key.organizationId, key.userId, null, actor.permissions])).digest("hex");
   let entered!: () => void, finish!: () => void;

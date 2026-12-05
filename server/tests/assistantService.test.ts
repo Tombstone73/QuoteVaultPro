@@ -220,7 +220,7 @@ describe("AssistantService", () => {
     const existing = { turnId: "turn_saved", correlationId: "original_ref", status: "responded",
       conversation: makeConversation(),
       userMessage: { id: "user_saved", content: "What is ready to finalize?", role: "user" },
-      assistantMessage: { id: "answer_saved", content: "Saved answer", role: "assistant", cleanEvidence: { version: 1, authority: (await import("node:crypto")).createHash("sha256").update(JSON.stringify([scope.organizationId, actor.userId, null, actor.permissions])).digest("hex") } } };
+      assistantMessage: { id: "answer_saved", content: "Saved answer", role: "assistant", cleanEvidence: { version: 2, nativeChecks: [], authority: (await import("node:crypto")).createHash("sha256").update(JSON.stringify([scope.organizationId, actor.userId, null, actor.permissions])).digest("hex") } } };
     const repo = makeRepo({ getTurnByClientRequestId: jest.fn(async () => existing) });
     const service = new AssistantService(repo, resolver);
     const result = await service.createTurn(scope, "conversation_1", actor,
@@ -234,5 +234,144 @@ describe("AssistantService", () => {
       ...context,
       selectedRecordIds: Array.from({ length: 101 }, (_, index) => `record_${index}`),
     })).toThrow();
+  });
+
+  test('ordinary native read history, request replay, and model continuation follow current row ownership', async () => {
+    const {StaffOperationRegistry, defineStaffRead, StaffOperationError} = await import('../operations');
+    const {z} = await import('zod');
+    const {randomUUID} = await import('node:crypto');
+    const registry = new StaffOperationRegistry(), reportId = randomUUID(), member = {...actor, organizationRole: 'member'};
+    let reportOwner = actor.userId;
+    const {listReadEvidence}=await import('../operations/readEvidence');
+    const projected=()=>[{id:reportId,name:'private report value'}];
+    registry.register(defineStaffRead({id: 'fixture.report', description: 'Get report', transports: [{method:'GET',path:'/api/fixture/:reportId'}],
+      input: z.object({reportId:z.string().uuid()}).strict(), available: () => true,
+      authorize: (a,i) => { if (a.userId !== reportOwner || i.reportId !== reportId) throw new StaffOperationError(403, 'Denied'); },
+       evidence:listReadEvidence(async (a,ids)=>a.userId===reportOwner && ids.includes(reportId)?projected():[]),read: projected}));
+    let saved: any;
+    const conversation = makeConversation();
+    const repo = makeRepo({listConversations: async () => [{...conversation, lastMessagePreview:'private report value'}],
+      getConversation: async () => conversation, getTurnByClientRequestId: async () => saved,
+      createFoundationTurn: async (input: any) => {
+        const userMessage = {role:'user',content:input.message}, assistantMessage = {role:'assistant',content:input.response,cleanEvidence:input.cleanEvidence};
+        (conversation.messages as unknown[]).push(userMessage, assistantMessage); return saved = {conversation,userMessage,assistantMessage};
+      }});
+    const decide = jest.fn(async ({observations}: any) => observations.length ? {kind:'complete',response:'private report value'} :
+      {kind:'call_tools',calls:[{toolName:'application.dispatch', arguments:{operation:'fixture.report', arguments:{reportId}}}]});
+    resolver.getCapabilities.mockResolvedValue({enabled:true, toolsEnabled:true, providerConfigured:true});
+    const service = new AssistantService(repo,resolver,() => ({decide}),{resolveProvider: async () => ({enabled:true, provider:'openai',model:'synthetic'})},registry);
+    const req = {message:'Read the report',context,clientRequestId:'req_native'};
+    await service.createTurn(scope,conversation.id,member,req);
+    expect(saved.assistantMessage.cleanEvidence.nativeChecks).toMatchObject([{kind:'nativeRead', operation:'fixture.report',receipt:{projection:{rows:[{ref:reportId}]}}}]);
+    expect(JSON.stringify(saved.assistantMessage.cleanEvidence)).not.toContain('private report value');
+    await expect(service.getConversation(scope,conversation.id,member)).resolves.toBe(conversation);
+    reportOwner = 'another-person'; decide.mockClear();
+    const denied = {code:'ASSISTANT_READ_HISTORY_FORBIDDEN', statusCode:403};
+    await expect(service.getConversation(scope,conversation.id,member)).rejects.toMatchObject(denied);
+    await expect(service.createTurn(scope,conversation.id,member,req)).rejects.toMatchObject(denied);
+    await expect(service.createTurn(scope,conversation.id,member,{message:'Continue',context})).rejects.toMatchObject(denied);
+    expect(decide).not.toHaveBeenCalled(); expect((await service.listConversations(scope))[0].lastMessagePreview).toBeNull();
+  });
+
+  test('older clean evidence needs durable proof that no tools ran', async () => {
+    const authority = (await import('node:crypto')).createHash('sha256').update(JSON.stringify([scope.organizationId, actor.userId, null, actor.permissions])).digest('hex');
+    const conversation = makeConversation({messages:[{role:'assistant',turnId:'turn',cleanEvidence:{version:1, authority, attachmentIds:[], observations:[]}}]});
+    const noTools = jest.fn(async () => true);
+    const service = new AssistantService(makeRepo({getConversation:async () => conversation, isHistoricalToolFreeTurn:noTools}),resolver);
+    await expect(service.getConversation(scope,conversation.id,actor)).resolves.toBe(conversation);
+    noTools.mockResolvedValue(false);
+    await expect(service.getConversation(scope,conversation.id,actor)).rejects.toMatchObject({statusCode:403});
+  });
+
+  test('reads without native evidence cannot replay, even if the model supplies a plausible row id', async () => {
+    const {StaffOperationRegistry,defineStaffRead}=await import('../operations');
+    const {z}=await import('zod'); const registry=new StaffOperationRegistry();
+    registry.register(defineStaffRead({id:'fixture.no_receipt',description:'No historic row policy',input:z.object({id:z.string()}).strict(),transports:[{method:'GET',path:'/api/fixture'}],available:()=>true,authorize:()=>{},read:()=>[{id:'valid-looking'}]}));
+    const staff={...actor,...scope,organizationRole:'member'};
+    const result=await registry.readWithReceipt('fixture.no_receipt',staff,{id:'caller-proposed'});
+    expect(result.receipt).toBeNull();await expect(registry.verifyReadReceipt('fixture.no_receipt',staff,result.receipt)).rejects.toThrow();
+  });
+
+  test('saved native approval history checks bound review and current row access without calling the writer', async () => {
+    const {verifyNativeHistory} = await import('../services/assistant/nativeHistoryAuthority');
+    const {bindNativeReviewCards,makeNativeOperationCard} = await import('../services/assistant/execution/nativeOperationReview');
+    const owner = {...scope,conversationId:'conversation',turnId:'turn'}, staff = {...scope,...actor,organizationRole:'member'};
+    const snapshot = {version:'1', revision:'1', input:{}, effects:['Change draft'], preview:{summary:'Edit',details:{name:'private'}}};
+    const [card] = bindNativeReviewCards([makeNativeOperationCard('fixture.edit',snapshot)],owner);
+    if (card.kind !== 'action_proposal') throw Error();
+    const checks = [{kind:'review' as const,operation:'fixture.edit',proposalId:String(card.plan!.proposalId)}];
+    const message = {turnId:'turn',structuredCards:[card]} as any;
+    const registry = {preview:jest.fn(async () => snapshot), authorizeReceipt:jest.fn(async () => {}), execute:jest.fn()};
+    await verifyNativeHistory(checks,message,staff,owner.conversationId,registry as any);
+    registry.authorizeReceipt.mockRejectedValueOnce(new Error('no longer owner'));
+    await expect(verifyNativeHistory(checks,message,staff,owner.conversationId,registry as any)).rejects.toThrow();
+    await expect(verifyNativeHistory([],message,staff,owner.conversationId,registry as any)).rejects.toThrow();
+    expect(registry.execute).not.toHaveBeenCalled();
+  });
+
+  test.each([['orders.list','orderNumber','10482'],['quotes.list','quoteNumber','Acme']])('%s validation, search, and saved review survive reload without retaining search text', async (operation,field,search) => {
+    const {z} = await import('zod');
+    const {StaffOperationRegistry,defineStaffRead,defineStaffProtected} = await import('../operations');
+    const {createCleanCapabilityGateway} = await import('../services/assistant/cleanCapabilityGateway');
+    const {bindNativeReviewCards} = await import('../services/assistant/execution/nativeOperationReview');
+    const {randomUUID,createHash} = await import('node:crypto');
+    const registry = new StaffOperationRegistry(), turnId=randomUUID(), conversationId='conversation_1';
+    const row={id:randomUUID(),[field]:'10482',company:'Acme'}, other={id:randomUUID(),[field]:'20123',company:'Acme'};
+    let rows=[row];
+    const policy={available:()=>true,authorize:()=>{}}, listInput=z.object({search:z.string()}).strict();
+    const matching = (search='') => rows.filter(r=>r.company.includes(search)||r[field]===search);
+    if (operation==='orders.list') {
+      const {orderListContract}=await import('../operations/orders');
+      registry.register(orderListContract(async (org,input,_media,ids)=>org===scope.organizationId?matching(input.search).filter(r=>!ids||ids.includes(r.id)):[]));
+    } else {
+      const {quoteListOperation}=await import('../operations/quotes');
+      const {storage}=await import('../storage');
+      jest.spyOn(storage,'getUserQuotes').mockImplementation(async (org,user,filters)=> org===scope.organizationId && user===scope.userId ? matching(filters?.search).filter(r=>!filters?.onlyIds || filters.onlyIds.includes(r.id)) as any : []);
+      registry.register(quoteListOperation);
+    }
+    const writer=jest.fn(async()=>{});
+    registry.register(defineStaffProtected({...policy,id:'fixture.review',description:'Review',input:z.object({id:z.string().uuid()}).strict(),transports:[{method:'POST',path:'/api/test/review'}],
+      effects:['Edit'],version:'1',preview:()=>({summary:'Edit',details:{},revision:'1'}),execute:writer}));
+    const checks:any[]=[], gateway=createCleanCapabilityGateway({vision:false,staffOperations:registry,recordHistoryCheck:c=>checks.push(c)});
+    const member={...actor,organizationRole:'member'};
+    const call=(toolName:string,args:any)=>gateway.execute({toolName,arguments:args,context:{scope,actor:member,permissions:actor.permissions,conversationId,context,goal:'Review the matching record',correlationId:turnId}});
+    await call('application.discover',{query:operation});
+    const validation=await call('application.dispatch',{operation,arguments:{search:123}});
+    expect(validation.status).toBe('rejected');expect(checks.map(c=>c.kind)).toEqual(['catalogEntries']);
+    const searchResult=await call('application.dispatch',{operation,arguments:{search}});
+    expect(searchResult.result?.data).toEqual([row]);
+    const review=await call('application.dispatch',{operation:'fixture.review',arguments:{id:row.id}});
+    const cards=bindNativeReviewCards(review.presentation!.cards,{...scope,turnId,conversationId});
+    const authority=createHash('sha256').update(JSON.stringify([scope.organizationId,actor.userId,member.organizationRole,actor.permissions])).digest('hex');
+    const conversation=JSON.parse(JSON.stringify(makeConversation({messages:[{role:'user',conversationId,turnId,content:'Review the matching record'},
+      {role:'assistant',conversationId,turnId,content:'Review ready',structuredCards:cards,cleanEvidence:{version:2,authority,nativeChecks:checks,observations:[],attachmentIds:[]}}]})));
+    const service=new AssistantService(makeRepo({getConversation:async()=>conversation}),resolver,undefined,undefined,registry);
+    expect(checks.find(c=>c.kind==='nativeRead')?.receipt.projection.rows).toEqual([{ref:row.id,fingerprint:expect.any(String)}]);
+    expect(JSON.stringify(checks)).not.toContain('Acme');
+    await expect(service.getConversation(scope,conversationId,member)).resolves.toBe(conversation);
+    rows.push(other);
+    registry.register(defineStaffRead({...policy,id:'other.added',input:listInput,description:'Unrelated',transports:[{method:'GET',path:'/api/test/other'}],read:()=>[]}));
+    await expect(service.getConversation(scope,conversationId,member)).resolves.toBe(conversation);
+    rows=[other];await expect(service.getConversation(scope,conversationId,member)).rejects.toMatchObject({statusCode:403});
+    expect(writer).not.toHaveBeenCalled();
+    jest.restoreAllMocks();
+  });
+
+  test('saved-report list supplies its own replay policy independent of order and quote search', async () => {
+    const {savedReportOperations}=await import('../services/savedReportOperations');
+    const {StaffOperationRegistry}=await import('../operations');
+    const {randomUUID}=await import('node:crypto');
+    const staff={...actor,...scope,organizationRole:'admin'}, now=new Date();
+    const row={id:randomUUID(),ownerUserId:staff.userId,title:'Confidential report',organizationId:staff.organizationId,dataSnapshotAt:now,createdAt:now,updatedAt:now};
+    const rows=[row];
+    const listForOwner=jest.fn(async (org:string,user:string,_archived?:boolean,ids?:string[])=>rows.filter(r=>r.organizationId===org && r.ownerUserId===user && (!ids||ids.includes(r.id))));
+    const registry=new StaffOperationRegistry();registry.register(savedReportOperations({listForOwner} as any).list);
+    const {receipt}=await registry.readWithReceipt('reports.saved_list',staff,{});
+    expect(receipt?.projection.rows).toMatchObject([{ref:row.id}]);expect(JSON.stringify(receipt)).not.toContain(row.title);
+    rows.push({...row,id:randomUUID()});
+    await registry.verifyReadReceipt('reports.saved_list',staff,receipt);
+    expect(listForOwner).toHaveBeenLastCalledWith(staff.organizationId,staff.userId,true,[row.id]);
+    for(const changed of [{userId:'another'},{organizationId:'another'}]) await expect(registry.verifyReadReceipt('reports.saved_list',{...staff,...changed},receipt)).rejects.toThrow();
+    row.ownerUserId='new-owner';await expect(registry.verifyReadReceipt('reports.saved_list',staff,receipt)).rejects.toThrow();
   });
 });

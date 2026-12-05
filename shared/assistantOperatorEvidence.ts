@@ -1,7 +1,13 @@
 /** Server-authored continuity stored with the turn, not part of the browser
  * API or an execution contract. Never put raw documents or plan tokens here. */
-export type AssistantOperatorEvidence = {
-  version: 1;
+export type NativeHistoryCheck =
+  | { kind: 'blocked' } | {kind: 'catalog'; digest: string}
+  | {kind: 'catalogEntries'; entries: {id:string; digest:string}[]}
+  | {kind:'nativeRead'; operation:string; receipt:unknown}
+  | { kind: 'review'; operation: string; proposalId: string }
+  | { kind: 'inspect'; operation: string; digest: string };
+
+export type AssistantOperatorEvidence = ({ version: 1 } | {version: 2; nativeChecks: NativeHistoryCheck[]}) & {
   authority: string;
   attachmentIds: string[];
   observations: { toolName: string; data: unknown; capturedAt: string; warning?: string }[];

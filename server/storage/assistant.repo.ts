@@ -190,6 +190,15 @@ export class DrizzleAssistantRepository implements AssistantRepository {
     return row ? toMessage(row.message) : null;
   }
 
+  async isHistoricalToolFreeTurn(input: AssistantScope & {conversationId: string; turnId: string}): Promise<boolean> {
+    // Tool execution audits are inserted atomically with the original model-driven turn.
+    const [row] = await db.select({tool: aiToolExecutions.id}).from(aiTurns)
+      .leftJoin(aiToolExecutions, eq(aiToolExecutions.turnId, aiTurns.id)).where(and(eq(aiTurns.id, input.turnId),
+        eq(aiTurns.orgId, input.organizationId), eq(aiTurns.userId, input.userId), eq(aiTurns.conversationId, input.conversationId),
+        eq(aiTurns.mode, 'model_driven_v1'), eq(aiTurns.promptVersion, 'model-driven-v1'))).limit(1);
+    return row?.tool === null;
+  }
+
   async updateConversation(input: AssistantScope & { conversationId: string; patch: { title?: string; status?: "active" | "archived" } }): Promise<AssistantConversationRecord | null> {
     const [row] = await db
       .update(aiConversations)
