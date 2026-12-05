@@ -1,4 +1,5 @@
 import { registerPaymentHistoryRoutes } from "./paymentHistory.routes";
+import { invoiceDetailForDispatch, invoiceQueueForDispatch } from '../operations/invoiceReadProjection';
 import { cancelInvoiceQueue, resolveInvoiceQueue, reviewStatusQueue } from '../operations/invoiceQueue';
 import { previewInvoicePayment,previewInvoiceCredit,applyInvoiceCredit,postInvoicePayment } from '../operations/invoiceSettlement';
 import { defineStaffProtected, defineStaffRead, staffActorFromRequest, staffOperationsFor, StaffOperationError, type StaffOperationActor } from '../operations';
@@ -298,6 +299,7 @@ export async function registerMvpInvoicingRoutes(
     transports: [{ method: 'GET', path: '/api/invoices/email-queue' }], available: ownerAdmin, authorize: () => {},
     input: z.object({ view: z.enum(['active','failed','sent','canceled','superseded','all']).default('active'), page: z.number().int().positive().default(1), pageSize: z.number().int().min(1).max(100).default(25) }).strict(),
     read: (actor, input) => listInvoiceEmailDeliveryJobs({ ...input, organizationId: actor.organizationId }),
+    projectForDispatch: (_actor, data) => invoiceQueueForDispatch(data),
   }));
   operations.register(defineStaffRead({
     id: 'invoices.inspectQueueReconciliation', description: 'Inspect invoice email queue supersession without resolving or retrying delivery.',
@@ -2398,10 +2400,7 @@ export async function registerMvpInvoicingRoutes(
     }
   });
 
-  operations.register(defineStaffRead({ id: 'invoices.detail', description: 'Read the staff invoice detail, payment rollup and imported line presentation.',
-    transports: [{ method: 'GET', path: '/api/invoices/:id' }], input: z.object({ invoiceId: z.string().min(1).max(128) }).strict(), available: () => true, authorize: () => {},
-    async read(actor, { invoiceId }) {
-      const organizationId = actor.organizationId;
+  async function readInvoiceDetail({organizationId}: StaffOperationActor, {invoiceId}: {invoiceId: string}) {
       const rel = await getInvoiceWithRelations(invoiceId, organizationId);
       if (!rel || rel.invoice.organizationId !== organizationId) throw new StaffOperationError(404, 'Invoice not found');
 
@@ -2409,17 +2408,32 @@ export async function registerMvpInvoicingRoutes(
       const normalizedInvoice = withNormalizedInvoiceDisplay({ ...(rel.invoice as any), ...sendTracking }, rel.payments as any);
       const normalizedQuickBooksLines = normalizeQuickBooksLineItemsSnapshot((rel.invoice as any).qbLineItemsSnapshot);
 
+      return {
+        ...rel, invoice: normalizedInvoice, importedQuickBooksLineItems: normalizedQuickBooksLines.lines,
+        importedQuickBooksLineItemsUnavailableMessage: normalizedQuickBooksLines.unavailableMessage,
+      };
+  }
+  operations.register(defineStaffRead({ id: 'invoices.detail', description: 'Read the staff invoice detail, payment rollup and imported line presentation.',
+    transports: [{ method: 'GET', path: '/api/invoices/:id' }], input: z.object({ invoiceId: z.string().min(1).max(128) }).strict(), available: () => true, authorize: () => {},
+    read: readInvoiceDetail, projectForDispatch: (_actor, data) => invoiceDetailForDispatch(data),
+  }));
+  app.get("/api/invoices/:id", isAuthenticated, tenantContext, async (req: any, res) => {
+    try {
+      if (!getRequestOrganizationId(req)) return res.status(500).json({ error: 'Missing organization context' });
+      const actor = staffActorFromRequest(req), invoiceId = req.params.id;
+      const data = await operations.read('invoices.detail', actor, { invoiceId }) as Awaited<ReturnType<typeof readInvoiceDetail>>;
+      const normalizedInvoice = data.invoice;
       if (normalizedInvoice.isImportedFromQuickBooks) {
         try {
           const userId = actor.userId;
           const userName = actor.email ?? null;
-          await storage.createAuditLog(organizationId, {
+          await storage.createAuditLog(actor.organizationId, {
             userId,
             userName,
             actionType: 'quickbooks_invoice_detail_normalized',
             entityType: 'invoice',
-            entityId: String((rel.invoice as any).id || invoiceId),
-            entityName: String((rel.invoice as any).qbDocNumber || (rel.invoice as any).invoiceNumber || invoiceId),
+            entityId: String(normalizedInvoice.id || invoiceId),
+            entityName: String(normalizedInvoice.qbDocNumber || normalizedInvoice.invoiceNumber || invoiceId),
             description: 'Normalized QuickBooks invoice detail for display',
             newValues: {
               displayStatus: normalizedInvoice.displayStatus,
@@ -2427,7 +2441,7 @@ export async function registerMvpInvoicingRoutes(
               displayRemaining: normalizedInvoice.displayRemaining,
               isHistorical: normalizedInvoice.isHistorical,
               accountingSource: normalizedInvoice.accountingSource,
-              importedQuickBooksLineItemCount: normalizedQuickBooksLines.lines.length,
+              importedQuickBooksLineItemCount: data.importedQuickBooksLineItems.length,
             },
             ipAddress: actor.ipAddress ?? null,
             userAgent: actor.userAgent ?? null,
@@ -2437,18 +2451,7 @@ export async function registerMvpInvoicingRoutes(
         }
       }
 
-      return {
-          ...rel,
-          invoice: normalizedInvoice,
-          importedQuickBooksLineItems: normalizedQuickBooksLines.lines,
-          importedQuickBooksLineItemsUnavailableMessage: normalizedQuickBooksLines.unavailableMessage,
-      };
-    },
-  }));
-  app.get("/api/invoices/:id", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      if (!getRequestOrganizationId(req)) return res.status(500).json({ error: 'Missing organization context' });
-      res.json({ success: true, data: await operations.read('invoices.detail', staffActorFromRequest(req), { invoiceId: req.params.id }) });
+      res.json({ success: true, data });
     } catch (error: any) {
       console.error("Error fetching invoice:", error);
       if (error instanceof StaffOperationError) return res.status(error.status).json({ error: error.message });

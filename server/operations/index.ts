@@ -11,6 +11,7 @@ import {pureReadEvidence,type PureReadFields} from './readEvidence';
 export type StaffOperationTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
 export interface StaffOperationActor {
   readonly documentVision?: boolean;
+  readonly currentOrderId?: string;
   readonly previewReads?: import('../services/staffPreviewReadAuthority').PreviewReadAuthority;
   /** Ephemeral server-released data for bounded calculations. Never from HTTP or model arguments. */
   readonly releasedDataset?: import('../services/reporting/rowAnalysis').ReleasedDataset;
@@ -73,14 +74,15 @@ type Read<S extends Schema> = Policy<S> & {
   retainProjection?: boolean;
   /** Single-record result with a canonical staff link; null means the record was not visible. */
   recordLink?(data: unknown): { label: string; href: string; entityId: string };
+  sourceLinks?(data: unknown, input: z.output<S>): { label: string; href: string; entityId: string }[];
   read(actor: StaffOperationActor, input: z.output<S>): Result<unknown>;
 };
 type Preview = { summary: string; details: Record<string, unknown> };
 type Protected<S extends Schema> = Policy<S> & {
-  humanChallenge?: Readonly<NativeHumanChallenge> | { resolve(input:z.output<S>):NativeHumanChallenge }['resolve'];
-  /** Read access to the actor's receipt, NOT permission to repeat the write. Prefer current row ownership;
   /** A narrower field contract for this actor, used for inspection and every write path. */
   inputForActor?(actor: StaffOperationActor): Schema;
+  humanChallenge?: Readonly<NativeHumanChallenge> | { resolve(input:z.output<S>):NativeHumanChallenge }['resolve'];
+  /** Read access to the actor's receipt, NOT permission to repeat the write. Prefer current row ownership;
    * if the write deleted the row, use only server-reviewed ownership evidence and current grants. */
   authorizeReceipt?(actor: StaffOperationActor, input: z.output<S>, tx: StaffOperationTransaction | undefined, reviewedDetails: Readonly<Record<string, unknown>>): Result<void>;
   version: string;
@@ -151,6 +153,10 @@ function requireActor(actor: StaffOperationActor) {
 
 export class StaffOperationRegistry {
   private readonly operations = new Map<string, Operation>();
+  private checkMembership?: (actor: StaffOperationActor, tx?: StaffOperationTransaction) => Promise<boolean>;
+
+  /** Installed on the production app registry, including reads during long-running turns. */
+  useMembershipCheck(check: NonNullable<StaffOperationRegistry['checkMembership']>) { this.checkMembership = check; }
 
   register(op: Operation) {
     this.install(op, false);
@@ -202,6 +208,7 @@ export class StaffOperationRegistry {
 
   async discover(actor: StaffOperationActor) {
     requireActor(actor);
+    if (this.checkMembership && !await this.checkMembership(actor)) return [];
     const visible = [];
     for (const op of Array.from(this.operations.values())) if (await op.available(actor)) visible.push(summary(op));
     return visible.sort((a, b) => a.id.localeCompare(b.id));
@@ -209,6 +216,7 @@ export class StaffOperationRegistry {
 
   private async lookup(id: string, actor: StaffOperationActor, tx?: StaffOperationTransaction) {
     requireActor(actor);
+    if (this.checkMembership && !await this.checkMembership(actor, tx)) throw new StaffOperationError(403, 'Current staff membership required');
     const op = this.operations.get(id);
     if (!op || !(await op.available(actor, tx))) throw new StaffOperationError(404, 'Staff operation unavailable');
     return op;
@@ -224,19 +232,19 @@ export class StaffOperationRegistry {
     if (op.kind !== 'protected') throw new StaffOperationError(404, 'Receipt unavailable');
     const parsed = await op.input.safeParseAsync(snapshot.input);
     if (!parsed.success) throw new StaffOperationError(404, 'Receipt unavailable');
+    if (op.inputForActor && !(await op.inputForActor(actor).safeParseAsync(snapshot.input)).success) throw new StaffOperationError(404, 'Receipt unavailable');
     if (op.authorizeReceipt) await op.authorizeReceipt(actor, parsed.data, tx, snapshot.preview.details);
     else await op.authorize(actor, parsed.data, tx);
-    if (op.inputForActor && !(await op.inputForActor(actor).safeParseAsync(snapshot.input)).success) throw new StaffOperationError(404, 'Receipt unavailable');
   }
 
   private async authorizedInput(op: Operation, actor: StaffOperationActor, raw: unknown, tx?: StaffOperationTransaction) {
     const parsed = await op.input.safeParseAsync(raw);
     if (!parsed.success) throw new StaffInputValidationError(parsed.error);
-    await op.authorize(actor, parsed.data, tx);
-    return parsed.data;
     if (op.kind === 'protected' && op.inputForActor && !(await op.inputForActor(actor).safeParseAsync(raw)).success) {
       throw new StaffOperationError(403, 'One or more submitted fields are not available to this staff role.');
     }
+    await op.authorize(actor, parsed.data, tx);
+    return parsed.data;
   }
 
   async read(id: string, actor: StaffOperationActor, raw: unknown) {
@@ -256,7 +264,8 @@ export class StaffOperationRegistry {
       if (op.evidence.requireReceipt) throw new StaffOperationError(422,'This projection cannot be verified for conversation history. Use the browser view.');
     }
     const record = op?.kind === 'read' && op.recordLink ? (data == null ? null : op.recordLink(data)) : undefined;
-    return {data,receipt,record};
+    const links=op?.kind==='read' && op.sourceLinks ? op.sourceLinks(data,raw as Record<string,unknown>).slice(0,10) : undefined;
+    return {data,receipt,record,...(links?.length && {links})};
   }
 
   async verifyReadReceipt(id:string, actor:StaffOperationActor, raw:unknown) {
