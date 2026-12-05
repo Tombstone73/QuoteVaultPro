@@ -8,10 +8,14 @@ const actor = { userId: 'staff', organizationId: 'tenant', organizationRole: 'ow
 const customer = { id: 'customer', organizationId: 'tenant', companyName: 'Example', email: null };
 const predicates: unknown[][] = [];
 let customerRow: typeof customer | null = customer;
+let paymentAuthority = { isPlatformDeveloper:false, membershipActive:true, deleteState:'active', isArchived:false };
 const query = { from: () => query, innerJoin: () => query, leftJoin: () => query,
   where: (sql: SQL) => { predicates.push(new PgDialect().sqlToQuery(sql).params); return query; },
   limit: () => customerRow ? [customerRow] : [], orderBy: () => [] };
-jest.unstable_mockModule('../db', () => ({ db: { select: () => query }, pool: {}, hasQuoteAttachmentPagesTable: () => false, hasPageCountStatusColumn: () => false, probeDatabaseSchema: jest.fn() }));
+jest.unstable_mockModule('../db', () => ({ db: { select: (columns?: Record<string,unknown>) => {
+  if (!columns?.isPlatformDeveloper) return query;
+  const authority = {from:()=>authority,innerJoin:()=>authority,where:()=>authority,limit:()=>[paymentAuthority]}; return authority;
+} }, pool: {}, hasQuoteAttachmentPagesTable: () => false, hasPageCountStatusColumn: () => false, probeDatabaseSchema: jest.fn() }));
 async function fixture() {
   const { buildStaffPortalPreviewSession } = await import('../services/staffPortalPreviewService');
   const { bindPreviewReads } = await import('../services/staffPreviewReadAuthority');
@@ -24,9 +28,10 @@ async function fixture() {
   const ops = new StaffOperationRegistry(); const browser = mountPortalPreviewReads(ops);
   const previewReads = bindPreviewReads(req)!;
   const context = { actor: { ...actor, previewReads }, permissions: actor.permissions, scope: { organizationId: 'tenant', userId: 'staff' } };
-  const gateway = createCleanCapabilityGateway({ staffOperations: ops, vision: false });
+  const historyChecks: import('@shared/assistantOperatorEvidence').NativeHistoryCheck[] = [];
+  const gateway = createCleanCapabilityGateway({ staffOperations: ops, vision: false, recordHistoryCheck: c => historyChecks.push(c) });
   const dispatch = (operation: string, args = {}) => gateway.execute({toolName: 'application.dispatch', arguments: {operation, arguments: args}, context: context as any});
-  return { req, ops, browser, previewReads, preview, stored, dispatch, bindPreviewReads };
+  return { req, ops, browser, previewReads, preview, stored, dispatch, bindPreviewReads,historyChecks };
 }
 
 test('ordinary dispatcher uses the same preview projection and tenant/customer predicates as the browser', async () => {
@@ -48,7 +53,7 @@ test('ordinary dispatcher uses the same preview projection and tenant/customer p
 test('role alone cannot discover, inspect or dispatch a projection; a preview exposes reads only', async () => {
   const { ops, previewReads } = await fixture();
   for (const candidate of [actor, {...actor, previewReads, userId:'other'}, {...actor, previewReads, organizationId:'other'}]) {
-    expect(await ops.discover(candidate)).toEqual([]);
+    expect((await ops.discover(candidate)).map(op=>op.id)).toEqual(['portal.preview.start_handoff']);
     await expect(ops.inspect('portal.preview.orders', candidate)).rejects.toMatchObject({status:404});
     await expect(ops.read('portal.preview.orders', candidate, {})).rejects.toMatchObject({status:404});
   }
@@ -56,6 +61,58 @@ test('role alone cannot discover, inspect or dispatch a projection; a preview ex
   expect(catalog.length).toBeGreaterThan(15);
   expect(catalog.every(op => op.kind === 'read')).toBe(true);
   for (const name of ['start','end','payment_intent','payment_configuration','order_file','cart','approve_quote','update_profile']) expect(ops.kindOf(`portal.preview.${name}`)).toBeUndefined();
+});
+
+test('history replay re-runs the read in the same preview only; another session, restart, target switch, expiry or changed projection is denied', async () => {
+  const {ops,req,stored,preview,bindPreviewReads,previewReads,dispatch,historyChecks} = await fixture();
+  const bound = {...actor,previewReads};
+  const {receipt} = await ops.readWithReceipt('portal.preview.proofs',bound,{});
+  expect(receipt?.projection.sealedPreview).toEqual(expect.any(String));
+  const check = async (authority = bindPreviewReads(req)) => ops.verifyReadReceipt('portal.preview.proofs',{...actor,previewReads:authority},receipt);
+  const { verifyNativeHistory } = await import('../services/assistant/nativeHistoryAuthority');
+  await dispatch('portal.preview.proofs');
+  expect(historyChecks).toEqual([{kind:'nativeRead',operation:'portal.preview.proofs',receipt:expect.any(Object)}]);
+  const releaseHistory = () => verifyNativeHistory(historyChecks, {structuredCards:[]} as any, {...actor,previewReads:bindPreviewReads(req)}, 'conversation', ops);
+  await expect(releaseHistory()).resolves.toBeUndefined();
+  await expect(check()).resolves.toBeUndefined();
+  const differentBrowser = bindPreviewReads({...req,sessionID:'another-session'} as Request);
+  await expect(check(differentBrowser)).rejects.toMatchObject({status:403});
+  await expect(ops.verifyReadReceipt('portal.preview.orders',bound,receipt)).rejects.toMatchObject({status:403});
+  const changed = jest.spyOn(query,'orderBy').mockReturnValueOnce([{id:'new-proof'}] as never);
+  try { await expect(check()).rejects.toMatchObject({status:403}); } finally { changed.mockRestore(); }
+  for (const change of [{instanceId:'restarted'},{customerId:'other'},{expiresAt:new Date(0).toISOString()}]) {
+    const switched = {...preview,...change}; req.session.staffPortalPreview = switched; stored.staffPortalPreview = switched;
+    await expect(check()).rejects.toMatchObject({status:expect.any(Number)});
+    await expect(check(previewReads)).rejects.toMatchObject({status:403});
+    await expect(releaseHistory()).rejects.toThrow();
+  }
+});
+
+test('lifecycle is navigation only; payment handoff and its history require fresh platform and membership flags', async () => {
+  const {ops,previewReads,dispatch,stored,preview} = await fixture();
+  const bound = {...actor,previewReads};
+  expect(await ops.read('portal.preview.start_handoff',actor,{})).toMatchObject({browserOnly:true,href:'/customers'});
+  expect(await dispatch('portal.preview.end_handoff')).toMatchObject({status:'succeeded',result:{data:{browserOnly:true,href:'/portal'}}});
+  expect(stored.staffPortalPreview).toBe(preview);
+  await expect(ops.read('portal.preview.payment_handoff',bound,{})).rejects.toMatchObject({status:404});
+  try {
+    paymentAuthority.isPlatformDeveloper = true;
+    const {data,receipt} = await ops.readWithReceipt('portal.preview.payment_handoff',bound,{});
+    expect(data).toMatchObject({browserOnly:true,href:'/portal/invoices'});
+    await expect(ops.verifyReadReceipt('portal.preview.payment_handoff',bound,receipt)).resolves.toBeUndefined();
+    for (const change of [{membershipActive:false},{deleteState:'pending'},{isArchived:true},{isPlatformDeveloper:false}]) {
+      paymentAuthority = {membershipActive:true,deleteState:'active',isArchived:false,isPlatformDeveloper:true,...change};
+      await expect(ops.verifyReadReceipt('portal.preview.payment_handoff',bound,receipt)).rejects.toMatchObject({status:404});
+      expect(await dispatch('portal.preview.payment_handoff')).not.toMatchObject({status:'succeeded'});
+    }
+    paymentAuthority.isPlatformDeveloper = true;
+    const {canExecuteStaffPortalPreviewPayment} = await import('../services/staffPortalPreviewService');
+    const inFlight = await previewReads.resolve(actor);
+    expect(await canExecuteStaffPortalPreviewPayment(inFlight)).toBe(true);
+    stored.staffPortalPreview = {...preview,customerId:'switched'};
+    expect(await canExecuteStaffPortalPreviewPayment(inFlight)).toBe(false);
+    expect(await dispatch('portal.preview.payment_handoff')).not.toMatchObject({status:'succeeded'});
+  } finally {paymentAuthority = {membershipActive:true,deleteState:'active',isArchived:false,isPlatformDeveloper:false};}
 });
 
 test('missing, expired, replaced, impersonated and wrong-actor sessions fail closed before projection', async () => {

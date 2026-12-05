@@ -1,5 +1,7 @@
 import type { Express, Request, Response } from "express";
 import { z } from "zod";
+import { staffActorFromRequest, staffOperationsFor } from '../operations';
+import { bindPreviewReads } from '../services/staffPreviewReadAuthority';
 
 import {
   canStartStaffPortalPreview,
@@ -52,7 +54,7 @@ function requireInternalPreviewActor(req: Request, res: Response): boolean {
 
 function requirePreviewSessionOwner(req: Request, res: Response): boolean {
   const preview = req.session.staffPortalPreview;
-  if (preview && (preview.actorUserId !== req.user?.id || preview.organizationId !== req.organizationId)) {
+  if (preview && (preview.actorUserId !== (req.user as {id?:string} | undefined)?.id || preview.organizationId !== req.organizationId)) {
     res.status(403).json({ success: false, code: 'STAFF_PORTAL_PREVIEW_SCOPE_DENIED', message: 'Preview unavailable in this staff session.' });
     return false;
   }
@@ -67,6 +69,18 @@ export function registerStaffPortalPreviewRoutes(
   },
 ): void {
   const { isAuthenticated, tenantContext } = middleware;
+
+  // A GET only describes where the human can act. POSTs below and portal checkout remain the sole effectful transports.
+  for (const action of ['start','end','payment'] as const) {
+    app.get(`/api/portal/preview/handoff/${action}`, isAuthenticated, tenantContext, async (req: Request,res: Response) => {
+      res.setHeader('Cache-Control','private, no-store');
+      try {
+        const actor = { ...staffActorFromRequest(req), previewReads: bindPreviewReads(req) };
+        const data = await staffOperationsFor(app).read(`portal.preview.${action}_handoff`,actor,req.query);
+        return res.json({success:true,data});
+      } catch (err) { return sendError(res,err); }
+    });
+  }
 
   app.post("/api/portal/preview/start", isAuthenticated, tenantContext, async (req: Request, res: Response) => {
     try {

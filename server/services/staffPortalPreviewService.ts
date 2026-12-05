@@ -1,4 +1,5 @@
 import type { Request } from "express";
+import { randomUUID } from 'node:crypto';
 import { and, eq, sql } from "drizzle-orm";
 
 import { db } from "../db";
@@ -12,6 +13,7 @@ export const PORTAL_PREVIEW_PAYMENT_EXECUTE = "portal.preview.payment.execute";
 export type StaffPortalPreviewSessionState = "ACTIVE";
 
 export type StaffPortalPreviewSession = {
+  instanceId?: string; // Older, still-active browser previews have only their start/expiry pair.
   state: StaffPortalPreviewSessionState;
   actorUserId: string;
   organizationId: string;
@@ -78,11 +80,22 @@ export function isStaffPortalPreviewPaymentActor(input: {
   );
 }
 
+/** Read without reloading or saving the browser request: another tab can end or replace its preview. */
+export async function currentStoredPreview(req: Request, expected: StaffPortalPreviewSession) {
+  if (!req.sessionID || !req.sessionStore || isStaffPortalPreviewExpired(expected)) return null;
+  const session = await new Promise<import('express-session').SessionData | null | undefined>((resolve,reject) =>
+    req.sessionStore.get(req.sessionID,(err,value) => err ? reject(err) : resolve(value)));
+  const current = session?.staffPortalPreview;
+  return current && !session?.developerPortalImpersonation && !isStaffPortalPreviewExpired(current) &&
+    current.actorUserId === expected.actorUserId && current.organizationId === expected.organizationId && current.customerId === expected.customerId &&
+    current.instanceId === expected.instanceId && current.startedAt === expected.startedAt && current.expiresAt === expected.expiresAt ? current : null;
+}
+
 /** Fresh DB authority: a tenant admin label or session-cached developer flag is insufficient. */
 export async function canExecuteStaffPortalPreviewPayment(req: Request): Promise<boolean> {
   const preview = req.staffPortalPreview;
   const user = req.user as { id?: string } | undefined;
-  if (!preview || !user?.id || !req.organizationId || !req.portalCustomerId) return false;
+  if (!preview || !user?.id || !req.organizationId || !req.portalCustomerId || !await currentStoredPreview(req, preview)) return false;
   const [authority] = await db.select({
     isPlatformDeveloper: users.isPlatformDeveloper,
     membershipActive: sql<boolean>`user_organizations.is_active`,
@@ -122,6 +135,7 @@ export function buildStaffPortalPreviewSession(input: {
   const expiresAt = new Date(now.getTime() + STAFF_PORTAL_PREVIEW_TTL_MS);
 
   return {
+    instanceId: randomUUID(),
     state: "ACTIVE",
     actorUserId: input.actorUserId,
     organizationId: input.organizationId,
