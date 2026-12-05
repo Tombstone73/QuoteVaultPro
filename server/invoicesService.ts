@@ -30,7 +30,8 @@ import { canonicalInvoiceCustomerId, getCanonicalInvoiceCustomerContext } from '
 import { deriveInvoiceCustomerSendStatus, type InvoiceCustomerSendStatus } from '../shared/invoiceCustomerSendStatus';
 import { hasAppliedInvoicePayment } from './lib/invoicePaymentEvidence';
 import { orderDiscountInvoiceBlocker } from './services/orders/orderDiscountInvoicePolicy';
-import { withOperationalEventScope } from './services/operationalDependencyEvents';
+import { afterOperationalCommit, withOperationalEventScope } from './services/operationalDependencyEvents';
+import { resolveHistoricalArState } from '@shared/historicalArAuthority';
 import { stageInvoiceEmailLog, stageInvoiceTransition } from './services/invoiceOperationalDependencies';
 
 // Map payment terms to days offset
@@ -956,7 +957,7 @@ function getNetInternalPaymentCents(paymentRows: Array<{ id?: string | null; sta
   return Math.max(0, paid);
 }
 
-function computeInvoiceFinancialState(
+export function computeInvoiceFinancialState(
   invoice: Record<string, any>,
   paymentRows: Array<Record<string, any>>,
 ): { amountPaidCents: number; amountDueCents: number; status: string } {
@@ -1609,7 +1610,7 @@ export type MarkInvoicesSentCanonicalResult = {
   skipped: Array<{ invoiceId: string; reason: string; code: string }>;
 };
 
-async function markInvoiceSentCanonicalInTransaction(tx: any, input: CanonicalInvoiceSendMarkerInput) {
+export async function markInvoiceSentCanonicalInTransaction(tx: any, input: CanonicalInvoiceSendMarkerInput) {
   await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`invoice:${input.organizationId}:${input.invoiceId}`}))`);
   const [invoice] = await tx.select().from(invoices).where(and(eq(invoices.id, input.invoiceId), eq(invoices.organizationId, input.organizationId))).limit(1);
   if (!invoice) throw Object.assign(new Error("Invoice not found"), { code: "INVOICE_NOT_FOUND" });
@@ -1640,11 +1641,11 @@ export async function markInvoicesSentCanonical(input: {
   invoiceIds: string[];
   userId: string;
   via?: "email" | "manual" | "portal";
-}): Promise<MarkInvoicesSentCanonicalResult> {
+}, transaction?: import('./operations').StaffOperationTransaction): Promise<MarkInvoicesSentCanonicalResult> {
   const invoiceIds = Array.from(new Set(input.invoiceIds.map((id) => String(id || "").trim()).filter(Boolean))).sort();
   if (!invoiceIds.length) throw Object.assign(new Error("Select at least one invoice to mark as sent."), { code: "INVOICE_SELECTION_REQUIRED" });
 
-  return withOperationalEventScope(() => db.transaction(async (tx) => {
+  const mark = async (tx: import('./operations').StaffOperationTransaction) => {
     const skipped: MarkInvoicesSentCanonicalResult["skipped"] = [];
     let marked = 0;
     for (const invoiceId of invoiceIds) {
@@ -1660,7 +1661,8 @@ export async function markInvoicesSentCanonical(input: {
       }
     }
     return { selected: invoiceIds.length, marked, skipped };
-  }), { origin: 'staff' });
+  };
+  return transaction ? mark(transaction) : withOperationalEventScope(() => db.transaction(mark), { origin: 'staff' });
 }
 
 /** Appends an internal-only billing note without touching workflow or payment state. */
@@ -1808,7 +1810,7 @@ export type CanonicalInternalManualPaymentMethod = AssistantManualPaymentMethod 
  * or a card/ACH processor, and it uses the payment provider idempotency key
  * already protected by a tenant-scoped unique index.
  */
-export async function recordManualPaymentCanonical(input: {
+type CanonicalManualPaymentInput = {
   organizationId: string;
   invoiceId: string;
   userId: string;
@@ -1819,7 +1821,11 @@ export async function recordManualPaymentCanonical(input: {
   idempotencyKey: string;
   source?: "ui" | "assistant";
   reference?: string;
-}) {
+};
+export function recordManualPaymentCanonical(input: CanonicalManualPaymentInput) {
+  return withOperationalEventScope(() => db.transaction(tx => recordManualPaymentInTransaction(input, tx)), { origin: 'staff' });
+}
+export async function recordManualPaymentInTransaction(input: CanonicalManualPaymentInput, tx: import('./operations').StaffOperationTransaction) {
   if (!Number.isFinite(input.amount) || toCents(input.amount) <= 0) {
     throw Object.assign(new Error("Payment amount must be greater than zero."), { code: "PAYMENT_AMOUNT_INVALID" });
   }
@@ -1828,10 +1834,11 @@ export async function recordManualPaymentCanonical(input: {
     throw Object.assign(new Error("This payment method is not available for assistant payment recording."), { code: "PAYMENT_METHOD_NOT_ALLOWED" });
   }
 
-  const result = await withOperationalEventScope(() => db.transaction(async (tx) => {
+  const result = await (async () => {
     const [reviewedInvoice] = await tx.select({ invoiceVersion: invoices.invoiceVersion }).from(invoices)
       .where(and(eq(invoices.organizationId, input.organizationId), eq(invoices.id, input.invoiceId))).limit(1);
     await lockInvoicePaymentContext(tx, input.organizationId, [input.invoiceId]);
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`manual-payment-key:${input.organizationId}:${input.idempotencyKey}`}))`);
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`payment:${input.organizationId}:${input.invoiceId}`}))`);
     const [existing] = await tx.select().from(payments).where(and(
       eq(payments.organizationId, input.organizationId),
@@ -1839,7 +1846,9 @@ export async function recordManualPaymentCanonical(input: {
       eq(payments.providerIdempotencyKey, input.idempotencyKey),
     )).limit(1);
     if (existing) {
-      if (existing.invoiceId !== input.invoiceId || Number(existing.amountCents || 0) !== toCents(input.amount) || String(existing.method) !== input.method) {
+      if (existing.invoiceId !== input.invoiceId || Number(existing.amountCents || 0) !== toCents(input.amount) || String(existing.method) !== input.method ||
+        (existing.notes ?? '') !== (input.notes?.trim() ?? '') || ((existing.metadata as { reference?: string } | null)?.reference ?? '') !== (input.reference ?? '') ||
+        (input.paidAt && existing.paidAt?.getTime() !== input.paidAt.getTime())) {
         throw Object.assign(new Error("The idempotency key was already used for a different payment request."), { code: "IDEMPOTENCY_KEY_CONFLICT" });
       }
       const [existingInvoice] = await tx.select().from(invoices).where(and(eq(invoices.id, existing.invoiceId), eq(invoices.organizationId, input.organizationId))).limit(1);
@@ -1856,7 +1865,7 @@ export async function recordManualPaymentCanonical(input: {
         code: "INVOICE_PAYMENT_CONTEXT_CHANGED", statusCode: 409,
       });
     }
-    if (String((invoice as any).importSource || "").toLowerCase() === "quickbooks") {
+    if (resolveHistoricalArState(invoice) !== null || String((invoice as any).importSource || "").toLowerCase() === "quickbooks") {
       throw Object.assign(new Error("Imported QuickBooks invoices must be reconciled from QuickBooks."), { code: "IMPORTED_QB_PAYMENT_RECONCILIATION_REQUIRED" });
     }
     if (invoice.orderId) {
@@ -1912,24 +1921,27 @@ export async function recordManualPaymentCanonical(input: {
       newValues: { invoiceId: invoice.id, amountCents, method: input.method, source: input.source ?? "assistant", reference: input.reference ?? null } as any,
     } as any);
     return { payment, becamePaid: String(nextState.status).toLowerCase() === "paid", orderId: invoice.orderId ? String(invoice.orderId) : null, reused: false };
-  }), { origin: 'staff' });
+  })();
 
   // An idempotency replay must not immediately undo a deliberate staff reopen.
   // Only the newly committed manual payment is a reconciliation trigger.
   if (result.becamePaid && result.orderId && !result.reused) {
+    const orderId = result.orderId;
+    afterOperationalCommit(async () => {
     const { applyWorkflowStatusPillFailSoft } = await import('./services/workflowStatusPillService');
     await applyWorkflowStatusPillFailSoft({
-      organizationId: input.organizationId, orderId: result.orderId, triggerKey: 'payment_received', actorUserId: input.userId,
+      organizationId: input.organizationId, orderId, triggerKey: 'payment_received', actorUserId: input.userId,
       actorUserName: 'System', source: 'system', reason: 'Invoice paid', metadata: { invoiceId: input.invoiceId, paymentId: result.payment.id },
     });
     const { reconcileOrderAutoCloseFailSoft } = await import('./services/orderAutoCloseService');
     await reconcileOrderAutoCloseFailSoft({
       organizationId: input.organizationId,
-      orderId: result.orderId,
+      orderId,
       actorUserId: input.userId,
       actorUserName: 'System',
       source: 'manual_payment',
       metadata: { invoiceId: input.invoiceId, paymentId: result.payment.id },
+    });
     });
   }
   return result.payment;
@@ -2049,35 +2061,36 @@ export async function refreshInvoiceStatus(id: string, options?: {
   actorUserId?: string | null;
   actorUserName?: string | null;
   source?: string;
-}) {
-  const result = await withOperationalEventScope(() => db.transaction(async (tx) => {
+}, transaction?: import('./operations').StaffOperationTransaction, organizationId?: string) {
+  const refresh = async (tx: import('./operations').StaffOperationTransaction) => {
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`invoice-rollup:${id}`}))`);
-    const [invoice] = await tx.select({ organizationId: invoices.organizationId }).from(invoices).where(eq(invoices.id, id)).limit(1);
+    const [invoice] = await tx.select({ organizationId: invoices.organizationId }).from(invoices).where(and(eq(invoices.id, id), organizationId ? eq(invoices.organizationId, organizationId) : undefined)).limit(1);
     if (!invoice) return null;
-    return reconcileInvoicePaymentStateInTransaction({ tx, organizationId: invoice.organizationId, invoiceId: id });
-  }), { origin: 'system' });
+    const result = await reconcileInvoicePaymentStateInTransaction({ tx, organizationId: invoice.organizationId, invoiceId: id });
   if (!result) return null;
-  const { updated, invoice, status } = result;
-  if (status === 'paid' && (invoice as any).orderId) {
+  const { updated, invoice: prior, status } = result;
+  if (status === 'paid' && prior.orderId) afterOperationalCommit(async () => {
     const { applyWorkflowStatusPillFailSoft } = await import('./services/workflowStatusPillService');
     await applyWorkflowStatusPillFailSoft({
-      organizationId: String((invoice as any).organizationId), orderId: String((invoice as any).orderId),
-      triggerKey: 'payment_received', actorUserId: String((invoice as any).createdByUserId), actorUserName: 'System',
+      organizationId: prior.organizationId, orderId: prior.orderId!,
+      triggerKey: 'payment_received', actorUserId: prior.createdByUserId, actorUserName: 'System',
       source: 'system', reason: 'Invoice paid', metadata: { invoiceId: id },
     });
     if (options?.reconcileOrderAutoClose) {
       const { reconcileOrderAutoCloseFailSoft } = await import('./services/orderAutoCloseService');
       await reconcileOrderAutoCloseFailSoft({
-        organizationId: String((invoice as any).organizationId),
-        orderId: String((invoice as any).orderId),
+        organizationId: prior.organizationId,
+        orderId: prior.orderId!,
         actorUserId: options.actorUserId ?? null,
         actorUserName: options.actorUserName ?? 'System',
         source: options.source ?? 'invoice_payment_reconciliation',
         metadata: { invoiceId: id },
       });
     }
-  }
+  });
   return updated;
+  };
+  return transaction ? refresh(transaction) : withOperationalEventScope(() => db.transaction(refresh), { origin: 'system' });
 }
 
 // Placeholder QuickBooks sync queueing

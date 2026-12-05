@@ -30,8 +30,11 @@ const tx: any = {
       && !(rows.audit_logs ?? []).some(resolved => resolved.actionType === 'invoice_billing_ownership_reconciled' && resolved.newValues.overrideId === event.id));
     return { rows: hold ? [{ id: hold.id, invoiceId: 'invoice', reason: hold.newValues.reason, createdAt: hold.createdAt }] : [] };
   }),
-  update: (t: any) => ({ set: (patch: any) => ({ where: async () => {
-    const table = getTableName(t); if (!rows[table]?.length) return; writes.push(table); Object.assign(rows[table][0], patch);
+  update: (t: any) => ({ set: (patch: any) => ({ where: () => {
+    const table = getTableName(t);
+    const row = rows[table]?.[0];
+    if (row) { writes.push(table); Object.assign(row, patch); }
+    return Object.assign(Promise.resolve(), { returning: async () => row ? [structuredClone(row)] : [] });
   } }) }),
   insert: (table: any) => ({ values: async (event: any) => {
     const name = getTableName(table); (rows[name] ??= []).push({ id: 'event-' + rows[name].length, createdAt: new Date(), ...event });

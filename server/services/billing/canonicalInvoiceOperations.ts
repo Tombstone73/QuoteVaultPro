@@ -19,11 +19,11 @@ export class CanonicalInvoiceOperations {
    * participated in invoicing.  The same advisory lock used by the low-level
    * creator makes stale screens and double-clicks return the existing record.
    */
-  async createFirstOrderBackedInvoice(input: { organizationId: string; actorUserId: string; orderId: string; terms?: string; customDueDate?: Date | null }) {
+  async createFirstOrderBackedInvoice(input: { organizationId: string; actorUserId: string; orderId: string; terms?: string; customDueDate?: Date | null }, transaction?: import('../../operations').StaffOperationTransaction) {
     const orderId = input.orderId.trim();
     if (!orderId) throw new CanonicalInvoiceOperationError("ORDER_REQUIRED", "An Order is required.", 400);
 
-    return withOperationalEventScope(() => db.transaction(async (tx) => {
+    const create = async (tx: import('../../operations').StaffOperationTransaction) => {
       await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`invoice:${input.organizationId}:${orderId}`}))`);
 
       const [order] = await tx
@@ -74,7 +74,8 @@ export class CanonicalInvoiceOperations {
         newValues: { orderId, source: "historical_order_cleanup" } as any,
       } as any);
       return { invoice, created: true };
-    }), { origin: 'staff' });
+    };
+    return transaction ? create(transaction) : withOperationalEventScope(() => db.transaction(create), { origin: 'staff' });
   }
 
   async createOrderBackedInvoicesFromOrders(input: { organizationId: string; actorUserId: string; orderIds: string[]; terms?: string; customDueDate?: Date | null; auditSource: "ui" | "assistant" | "automation" }) {

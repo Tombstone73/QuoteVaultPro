@@ -341,7 +341,7 @@ export class AccountingRepository {
     }
 
     private async auditPurchaseOrder(
-        executor: PurchaseOrderExecutor, po: PurchaseOrder, actor: PurchaseOrderActor,
+        executor: PurchaseOrderExecutor, po: Pick<PurchaseOrder,'organizationId'|'id'|'poNumber'>, actor: PurchaseOrderActor,
         actionType: string, description: string, oldValues: unknown = null, newValues: unknown = null,
     ) {
         await executor.insert(auditLogs).values({
@@ -828,7 +828,7 @@ export class AccountingRepository {
         return row;
     }
 
-    async recordPurchaseOrderActivity(po: PurchaseOrder, actor: PurchaseOrderActor, action: string, description: string, values: unknown) {
+    async recordPurchaseOrderActivity(po: Pick<PurchaseOrder,'organizationId'|'id'|'poNumber'>, actor: PurchaseOrderActor, action: string, description: string, values: unknown) {
         await this.auditPurchaseOrder(this.dbInstance, po, actor, action, description, null, values);
     }
 

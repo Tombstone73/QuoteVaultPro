@@ -1013,6 +1013,14 @@ export async function runBulkInvoiceEmailQueueWorker(): Promise<{ processed: num
   workerRunning = true;
   try {
     const { tickLimit } = getBulkInvoiceEmailQueueConfig();
+    // The same postcommit delivery tick drains staff-approved purchasing mail.
+    // Its composer, archive and duplicate guard are independent of invoice jobs.
+    const {deliverQueuedPurchaseOrderEmail}=await import('./purchasing/purchaseOrderEmailDelivery');
+    await deliverQueuedPurchaseOrderEmail().catch(()=>console.warn('[PurchaseOrderEmail] Check the delivery timeline.'));
+    const { deliverQueuedStaffProof } = await import('./proofEmailDelivery');
+    await deliverQueuedStaffProof().catch(() => console.warn('[ProofEmail] Check the proof delivery timeline.'));
+    const {deliverQueuedQuoteEmail}=await import('./quotes/quoteEmailQueue');
+    await deliverQueuedQuoteEmail().catch(()=>console.warn('[QuoteEmail] Check the delivery queue.'));
     let processed = 0;
     let sent = 0;
     let failed = 0;

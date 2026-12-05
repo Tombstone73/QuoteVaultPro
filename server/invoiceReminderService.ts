@@ -90,8 +90,9 @@ export interface CandidateInvoice {
 
 export async function getInvoiceReminderSettingsForOrg(
   organizationId: string,
+  tx?: import('./operations').StaffOperationTransaction,
 ): Promise<InvoiceReminderSettings | null> {
-  const rows = await db
+  const rows = await (tx ?? db)
     .select()
     .from(invoiceReminderSettings)
     .where(eq(invoiceReminderSettings.organizationId, organizationId))
@@ -103,10 +104,11 @@ export async function getInvoiceReminderSettingsForOrg(
 export async function upsertInvoiceReminderSettingsForOrg(
   organizationId: string,
   patch: UpdateInvoiceReminderSettings,
+  tx?: import('./operations').StaffOperationTransaction,
 ): Promise<InvoiceReminderSettings> {
   const now = new Date();
 
-  const rows = await db
+  const rows = await (tx ?? db)
     .insert(invoiceReminderSettings)
     .values({
       organizationId,

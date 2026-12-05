@@ -1,0 +1,64 @@
+import express from 'express';
+import request from 'supertest';
+import { randomUUID } from 'node:crypto';
+import { expect, test } from '@jest/globals';
+import { eq } from 'drizzle-orm';
+import { auditLogs, customers, invoiceLineItems, invoices, invoiceReminderSettings, orders, orderLineItems, organizations, products, users, payments } from '@shared/schema';
+import { db } from '../db';
+import { staffOperationsFor } from '../operations';
+import { registerMvpInvoicingRoutes } from '../routes/mvpInvoicing.routes';
+
+test('staff issue, replay, approval, edit and mark sent use the same ledger-bound operations', async () => {
+  const [org] = await db.insert(organizations).values({ name: 'Invoice route fixture', slug: randomUUID() }).returning();
+  const [user] = await db.insert(users).values({ email: `${randomUUID()}@example.invalid` }).returning();
+  const [customer] = await db.insert(customers).values({ organizationId: org.id, companyName: 'Native billing fixture' }).returning();
+  const [product] = await db.insert(products).values({ organizationId: org.id, name: 'Fixture line', description: 'Disposable invoice fixture', pricingMode: 'flat', pricingProfileKey: 'default' } as any).returning();
+  const [order] = await db.insert(orders).values({ organizationId: org.id, customerId: customer.id, orderNumber: '301', jobNumber: 301, subtotal: '2.22', tax: '0', total: '2.22', createdByUserId: user.id }).returning();
+  await db.insert(orderLineItems).values({ orderId: order.id, productId: product.id, quantity: 1, description: 'Billing fixture', unitPrice: '2.22', totalPrice: '2.22' });
+  const app = express(); app.use(express.json());
+  const actor = { organizationRole: 'admin', organizationId: org.id, permissions: [], userId: user.id };
+  const auth = (req: any, _res: any, next: any) => { req.organizationId = org.id; req.actorOrgRole = 'admin'; req.user = { id: user.id }; next(); };
+  await registerMvpInvoicingRoutes(app, { isAuthenticated: auth, tenantContext: auth });
+  const registry = staffOperationsFor(app);
+  try {
+    await expect(registry.preview('invoices.replaceReminderSettings', { ...actor, organizationRole: 'employee' }, { enabled: true })).rejects.toMatchObject({ status: 404 });
+    await request(app).put('/api/invoices/reminder-settings').send({ enabled: false, maxReminders: 2 }).expect(200);
+    expect((await request(app).get('/api/invoices/reminder-settings').expect(200)).body.data).toMatchObject({ enabled: false, maxReminders: 2 });
+    expect((await registry.preview('invoices.issueFirst', actor, { orderId: order.id })).preview.details.totalCents).toBe(222);
+    const issue = () => request(app).post(`/api/orders/${order.id}/invoices`).send({ terms: 'net_15' }).expect(200);
+    const a = await issue(), b = await issue();
+    expect(a.body.created).toBe(true); expect(b.body.created).toBe(false); expect(b.body.data.id).toBe(a.body.data.id);
+    const invoiceId = a.body.data.id, base = `/api/invoices/${invoiceId}`;
+    const readInvoice = async () => (await db.select().from(invoices).where(eq(invoices.id, invoiceId)))[0];
+    const before = await readInvoice();
+    const approved = await registry.preview('invoices.approveAccounting', actor, { invoiceIds: [invoiceId] });
+    expect(approved.preview.details.approved).toBe(1); expect(await readInvoice()).toEqual(before);
+    await request(app).post(`${base}/approve-for-accounting`).expect(200);
+    expect((await readInvoice()).accountingApprovedAt).toBeTruthy();
+    await request(app).patch(base).send({ totalCents: 1 }).expect(400);
+    await request(app).patch(base).send({ terms: 'net_30', notesPublic: 'Updated' }).expect(200);
+    const edited = await readInvoice(); expect(edited).toMatchObject({ totalCents: 222, terms: 'net_30', notesPublic: 'Updated', accountingApprovedAt: null });
+    expect(edited.invoiceVersion).toBe(before.invoiceVersion + 1);
+    await request(app).post(`${base}/mark-sent`).send({ via: 'manual' }).expect(200);
+    expect((await readInvoice()).lastSentVersion).toBe(edited.invoiceVersion);
+    const body = { amountCents: 100, method: 'cash' }, key = randomUUID();
+    const paid = await request(app).post(`${base}/payments/manual`).set('Idempotency-Key', key).send(body).expect(200);
+    await request(app).post(`${base}/payments`).set('Idempotency-Key', key).send(body).expect(200);
+    const replay = await request(app).post('/api/payments').set('Idempotency-Key', key).send({ invoiceId, amount: 1, method: 'cash' }).expect(200);
+    expect(replay.body.data.id).toBe(paid.body.data.payment.id);
+    expect(await db.select().from(payments).where(eq(payments.organizationId, org.id))).toHaveLength(1);
+    const events = (await db.select().from(auditLogs).where(eq(auditLogs.organizationId, org.id))).map(a => a.actionType);
+    for (const event of ['invoice_created', 'invoice_marked_sent', 'invoice_accounting_approved', 'invoice_accounting_approval_revoked', 'manual_payment_recorded']) expect(events.filter(e => e === event)).toHaveLength(1);
+    await request(app).post('/api/invoices/mark-sent/bulk').send({ invoiceIds: [invoiceId, invoiceId, 'missing'] }).expect(200);
+    await request(app).post(`${base}/refresh-status`).expect(200);
+    expect(await readInvoice()).toMatchObject({ amountPaid: '1.00', balanceDue: '1.22' });
+    await db.insert(payments).values({ organizationId: org.id, invoiceId, amount: '1.00', amountCents: 100, currency: 'usd', method: 'card', provider: 'stripe', status: 'pending', stripePaymentIntentId: 'unresolved_disposable_fixture', paidAt: new Date(), createdByUserId: user.id } as any);
+    await request(app).patch(base).send({ terms: 'net_45' }).expect(409);
+    expect((await readInvoice()).invoiceVersion).toBe(edited.invoiceVersion);
+  } finally {
+    for (const row of await db.select().from(invoices).where(eq(invoices.organizationId, org.id))) await db.delete(invoiceLineItems).where(eq(invoiceLineItems.invoiceId, row.id));
+    await db.delete(orderLineItems).where(eq(orderLineItems.orderId, order.id));
+    for (const table of [invoiceReminderSettings, payments, auditLogs, invoices, orders, products, customers] as const) await db.delete(table).where(eq(table.organizationId, org.id));
+    await db.delete(users).where(eq(users.id, user.id)); await db.delete(organizations).where(eq(organizations.id, org.id));
+  }
+});

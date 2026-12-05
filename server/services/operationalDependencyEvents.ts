@@ -62,6 +62,16 @@ type Pending = { dependencies: Set<OperationalDependency>; entityIds: Set<string
   correlationId?: string; retentionChanges: Map<string, OperationalRetentionChange>; recovery?: boolean };
 type Scope = Map<string, Pending>;
 const scopes = new AsyncLocalStorage<Scope>();
+const afterCommit = new WeakMap<Scope, Array<() => Promise<void>>>();
+
+/** Queue internal follow-up only. External delivery requires a durable outbox. */
+export function afterOperationalCommit(work: () => Promise<void>): void {
+  const scope = scopes.getStore();
+  if (!scope) throw new Error('Post-commit work requires a commit scope');
+  const tasks = afterCommit.get(scope) ?? [];
+  tasks.push(work);
+  afterCommit.set(scope, tasks);
+}
 const scopeOrigins = new WeakMap<Scope, OperationalEventOrigin>();
 
 /** Call only from a committed mutation scope. Never from reads or generic ORM writes. */
@@ -123,6 +133,7 @@ export async function withOperationalEventScope<T>(work: () => Promise<T>, optio
     const result = await work();
     if (parent) {
       mergePending(pending, parent);
+      if (afterCommit.has(pending)) afterCommit.set(parent, [...afterCommit.get(parent) ?? [], ...afterCommit.get(pending)!]);
       return result;
     }
     pending.forEach((entry, organizationId) => {
@@ -141,6 +152,9 @@ export async function withOperationalEventScope<T>(work: () => Promise<T>, optio
         console.error('[OperationalEvents] Publisher failed after commit', { eventId: event.id, error });
       }
     });
+    // Start follow-up transactions outside the completed scope so their events
+    // publish after their own commit, not into an already flushed parent.
+    for (const task of afterCommit.get(pending) ?? []) await scopes.exit(task);
     return result;
   });
 }
