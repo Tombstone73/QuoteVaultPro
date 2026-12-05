@@ -1029,6 +1029,8 @@ export function useQuoteEditorState({ contactOnlyOrder = false }: { contactOnlyO
             const urlResponse = await fetch("/api/objects/upload", {
                 method: "POST",
                 credentials: "include",
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({destination:quoteId?'quote':'draft-quote',parentId:quoteId??undefined,fileName:file.name,fileSizeBytes:file.size}),
             });
 
             if (!urlResponse.ok) {

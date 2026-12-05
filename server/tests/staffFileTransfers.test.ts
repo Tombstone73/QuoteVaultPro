@@ -10,9 +10,9 @@ import { staffOperationsFor } from '../operations';
 
 const auth:express.RequestHandler = (req,res,next) => {
   if (!req.headers['x-user']) { res.sendStatus(401); return; }
-  Object.assign(req,{user:{id:req.headers['x-user'],accountType:'INTERNAL_USER'},organizationId:'tenant',orgRole:'employee'}); next();
+  Object.assign(req,{user:{id:req.headers['x-user'],accountType:'INTERNAL_USER'},organizationId:'tenant',orgRole:req.headers['x-user']==='admin'?'admin':'employee'}); next();
 };
-jest.unstable_mockModule('../tenantContext',()=>({ tenantContext:auth,portalContext:auth,getRequestOrganizationId:(r:any)=>r.organizationId,getRequestOrganizationIdOrDefault:(r:any)=>r.organizationId,DEFAULT_ORGANIZATION_ID:'tenant',DEFAULT_ORGANIZATION_SLUG:'tenant' }));
+jest.unstable_mockModule('../tenantContext',()=>({ tenantContext:auth,existingTenantContext:auth,portalContext:auth,getRequestOrganizationId:(r:any)=>r.organizationId,getRequestOrganizationIdOrDefault:(r:any)=>r.organizationId,DEFAULT_ORGANIZATION_ID:'tenant',DEFAULT_ORGANIZATION_SLUG:'tenant' }));
 const app=express(); app.use(express.json());
 const originalEnv = [process.env.FILE_STORAGE_ROOT, process.env.FILE_UPLOAD_TEMP_ROOT, process.env.SESSION_SECRET];
 let root:string;
@@ -45,6 +45,46 @@ test('HTTP draft staging rejects another employee before writing or finalizing; 
   expect(await readFile(path.join(root,meta.relativePath!), 'utf8')).toBe('proof');
   await expect(loadOwnedUpload(uploadId,'other-tenant','owner')).rejects.toMatchObject({statusCode:404});
   await request(app).put(`${base}/chunks/0`).set('x-user','owner').send('WRONG').expect(409);
+});
+
+test('native direct initiation issues a grant only after attended selection; investigating never initiates storage',async()=>{
+  const ops=staffOperationsFor(app);
+  const actor={userId:'admin',organizationId:'tenant',organizationRole:'admin',permissions:['assistant.internal_staff']};
+  const {storageApplicationService}=await import('../services/storage/StorageApplicationService');
+  const issued=jest.spyOn(storageApplicationService,'initiateUpload').mockResolvedValue({url:'fixture-only:grant',method:'PUT',path:'synthetic'} as any);
+  const selected={method:'direct',destination:'product-image'};
+  expect(await ops.read('storage.selectUploadSource',actor,selected)).toMatchObject({requiresFileSelection:true,uploaded:false});
+  await expect(ops.read('storage.selectUploadSource',actor,{...selected,url:'fixture-only:grant'})).rejects.toMatchObject({status:400});
+  await expect(ops.read('storage.selectUploadSource',{...actor,organizationRole:'employee'},selected)).rejects.toMatchObject({status:403});
+  await request(app).post('/api/objects/upload').set('x-user','other').send({uploadPurpose:'product-image'}).expect(403);
+  expect(issued).not.toHaveBeenCalled();
+  const granted=await request(app).post('/api/objects/upload').set('x-user','admin').send({uploadPurpose:'product-image',fileName:'logo.png',fileSizeBytes:42}).expect(200);
+  expect(granted.body.url).toBe('fixture-only:grant');
+  expect(issued).toHaveBeenCalledWith(expect.objectContaining({organizationId:'tenant',uploadPurpose:'product-image',fileName:'logo.png',fileSizeBytes:42}));
+  issued.mockRestore();
+});
+
+test('actual draft order browser uploader stages the selected File through the same scoped contract',async()=>{
+  const {storageApplicationService}=await import('../services/storage/StorageApplicationService');
+  const preflight=jest.spyOn(storageApplicationService,'preflightCanonicalUpload').mockResolvedValue({storageTarget:'local_dev'} as any);
+  const {uploadTemporaryOrderAttachmentViaChunked}=await import('../../client/src/lib/uploads/chunkedAttachmentUpload');
+  const {loadOwnedUpload}=await import('../services/chunkedUploads');
+  const ops=staffOperationsFor(app), read=jest.spyOn(ops,'read');
+  const bridged=jest.spyOn(globalThis,'fetch').mockImplementation(async (input,init)=>{
+    const uri=String(input);
+    if(!/^\/api\/uploads\//.test(uri)||init?.credentials!=='include')throw Error('Only fixture upload routes allowed');
+    const req=init.method==='PUT'?request(app).put(uri):request(app).post(uri);
+    const result=await req.set('x-user','owner').set(init.headers as Record<string,string>).send(init.body instanceof Blob?Buffer.from(await init.body.arrayBuffer()):init.body as string);
+    return Response.json(result.body,{status:result.status});
+  });
+  try {
+    const bytes=Buffer.from('actual selected file');
+    const staged=await uploadTemporaryOrderAttachmentViaChunked(new File([bytes],'original.txt',{type:'text/plain'}));
+    expect(read).toHaveBeenCalledWith('storage.selectUploadSource',expect.objectContaining({userId:'owner',organizationId:'tenant'}),expect.objectContaining({method:'resumable',destination:'draft-order'}));
+    const meta=await loadOwnedUpload(staged.uploadId,'tenant','owner');
+    expect(meta).toMatchObject({originalFilename:'original.txt',purpose:'order-attachment',orderId:null,checksum:createHash('sha256').update(bytes).digest('hex')});
+    expect(await readFile(path.join(root,meta.relativePath!))).toEqual(bytes);
+  } finally {bridged.mockRestore();read.mockRestore();preflight.mockRestore();}
 });
 
 test('signed asset link returns only fixture bytes, denies owner and variant substitution and raw paths',async()=>{

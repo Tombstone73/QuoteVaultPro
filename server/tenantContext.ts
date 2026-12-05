@@ -64,7 +64,7 @@ export function getRequestOrganizationIdOrDefault(req: Request): string {
  * Resolves the user's default organization and attaches it to the request.
  * Portal users are intentionally blocked here and must use portalContext.
  */
-export const tenantContext: RequestHandler = async (req, res, next) => {
+const resolveTenantContext = (allowMembershipWrites: boolean): RequestHandler => async (req, res, next) => {
   try {
     const user = req.user as any;
     
@@ -249,7 +249,7 @@ export const tenantContext: RequestHandler = async (req, res, next) => {
       req.organizationSlug = activeOrgs[0].slug;
       req.orgRole = activeOrgs[0].orgRole;
       // Persist so subsequent requests skip this logic
-      await db
+      if (allowMembershipWrites) await db
         .update(users)
         .set({ lastActiveOrgId: activeOrgs[0].organizationId })
         .where(eq(users.id, user.id))
@@ -273,7 +273,7 @@ export const tenantContext: RequestHandler = async (req, res, next) => {
     // 5. Auto-provision: dev/test safety net — creates membership in default org
     // In production, this indicates a data integrity issue (user with 0 memberships);
     // return ORG_SELECTION_REQUIRED so the UI can guide them.
-    if (process.env.NODE_ENV === 'production') {
+    if (!allowMembershipWrites || process.env.NODE_ENV === 'production') {
       console.warn(`[TenantContext] User ${user.id} has no org membership in production — returning ORG_SELECTION_REQUIRED`);
       return res.status(409).json({
         success: false,
@@ -304,8 +304,11 @@ export const tenantContext: RequestHandler = async (req, res, next) => {
   }
 };
 
+export const tenantContext = resolveTenantContext(true);
+export const existingTenantContext = resolveTenantContext(false);
+
 /**
- * Optional tenant context - sets organizationId if user is authenticated, 
+ * Optional tenant context - sets organizationId if user is authenticated,
  * but doesn't block the request if not.
  * Use this for routes that work differently for authenticated vs anonymous users.
  */

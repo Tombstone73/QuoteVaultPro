@@ -152,6 +152,8 @@ export function AttachmentsPanel({
             body: JSON.stringify({
               fileName: file.name,
               fileSizeBytes: file.size,
+              destination: ownerType,
+              parentId: ownerId,
               requestedStorageTarget,
             }),
           });

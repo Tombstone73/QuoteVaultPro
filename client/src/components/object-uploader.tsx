@@ -5,6 +5,7 @@ import { useToast } from "@/hooks/use-toast";
 import { productImageDisplayUrl } from "@/lib/productImageUrl";
 
 interface ObjectUploaderProps {
+  productId?: string | null;
   value: string[];
   onChange: (urls: string[]) => void;
   onUploaded?: (files: Array<{ url: string; filename: string; fileSize: number; mimeType: string }>) => Promise<void> | void;
@@ -13,6 +14,7 @@ interface ObjectUploaderProps {
 }
 
 export function ObjectUploader({
+  productId,
   value = [],
   onChange,
   onUploaded,
@@ -62,7 +64,8 @@ export function ObjectUploader({
           body: JSON.stringify({
             fileName: file.name,
             fileSizeBytes: file.size,
-            uploadPurpose: "product-image",
+              uploadPurpose: "product-image",
+              parentId: productId ?? undefined,
           }),
         });
 

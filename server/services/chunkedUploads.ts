@@ -244,43 +244,23 @@ export async function finalizeUploadSession(options: {
 
   const hash = crypto.createHash("sha256");
 
-  await new Promise<void>(async (resolve, reject) => {
-    const out = fs.createWriteStream(absolutePath, { flags: "w" });
-
-    const writeWithBackpressure = async (buf: Buffer) => {
-      if (!out.write(buf)) {
-        await new Promise<void>((r) => out.once("drain", () => r()));
+  async function* parts() {
+    for (let i = 0; i < meta.totalChunks; i++) {
+      const expected = Math.min(meta.chunkSizeBytes, meta.sizeBytes - i * meta.chunkSizeBytes);
+      let bytes = 0;
+      for await (const data of fs.createReadStream(chunkPath(meta.uploadId,i))) {
+        bytes += data.length;
+        if (bytes > expected) throw new Error('Incorrect stored chunk size');
+        hash.update(data);
+        yield data;
       }
-    };
-
-    try {
-      for (let i = 0; i < meta.totalChunks; i++) {
-        const p = chunkPath(meta.uploadId, i);
-        await new Promise<void>((chunkResolve, chunkReject) => {
-          const rs = fs.createReadStream(p);
-          rs.on("data", async (data: Buffer) => {
-            rs.pause();
-            try {
-              hash.update(data);
-              await writeWithBackpressure(data);
-              rs.resume();
-            } catch (err) {
-              chunkReject(err);
-            }
-          });
-          rs.on("end", () => chunkResolve());
-          rs.on("error", (err) => chunkReject(err));
-        });
-      }
-
-      out.end();
-      out.on("finish", () => resolve());
-      out.on("error", (err) => reject(err));
-    } catch (err) {
-      out.destroy();
-      reject(err);
+      if (bytes !== expected) throw new Error('Incorrect stored chunk size');
     }
-  });
+  }
+  // Exclusive create: cleanup on failure can only unlink our own output.
+  const output = await fsPromises.open(absolutePath,'wx');
+  try { await pipeline(parts(), output.createWriteStream()); }
+  catch (error) { await output.close(); await fsPromises.rm(absolutePath,{force:true}); throw error; }
 
   const checksum = hash.digest("hex");
 

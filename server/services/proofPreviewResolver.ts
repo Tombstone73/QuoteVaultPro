@@ -276,8 +276,8 @@ function createProductionLoader(): ProofPreviewLoader {
 
     async readLegacyStorageKey(storageKey, providerHint, context) {
       try {
-        const policy = await storagePolicyResolver.resolve(context.organizationId);
-        const providerConfig = storagePolicyResolver.resolveCanonicalStorageBehavior(policy);
+        const providerConfig = await storagePolicyResolver.readCanonicalProvider(context.organizationId);
+        if (!providerConfig) return {buffer:null, mimeType:null, providerType:null, status:'missing', error:buildPreviewError('missing_file_record')};
         const normalizedKey = String(storageKey || "").trim().replace(/^\/objects\//, "").replace(/^\/+/, "");
         if (!normalizedKey) {
           return {

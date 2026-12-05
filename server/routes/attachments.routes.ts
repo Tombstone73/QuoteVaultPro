@@ -15,6 +15,7 @@
 import type { Express, RequestHandler } from "express";
 import { customerUploadReviewSchema, customerUploadPromotionSchema, reviewQuoteUpload, promoteQuoteUpload, listQuoteAttachments, quoteDocuments } from '../operations/quoteUploads';
 import { StaffOperationError, staffActorFromRequest, staffOperationsFor } from '../operations';
+import { selectUploadSource } from '../operations/uploadSource';
 import { assetTicket, assetTransfer, decodeSelection, selectedOriginals, transferDigest, validTransferDigest, type ArchiveManifest, type AssetManifest } from '../operations/staffFileTransfers';
 import { legacyOriginalLocation } from '../services/storage/legacyOriginalLocation';
 import { sendScopedFileArchive } from '../services/storage/scopedFileArchive';
@@ -39,6 +40,7 @@ import { eq, desc, and, isNull, isNotNull, inArray, sql } from "drizzle-orm";
 import { storage } from "../storage";
 import {
   getRequestOrganizationId,
+  existingTenantContext,
   portalContext,
   tenantContext
 } from "../tenantContext";
@@ -81,7 +83,7 @@ import type { DownloadIntent } from "@shared/schema";
 let hasLoggedPdfObjectsResponse = false;
 
 const objectReadContext: RequestHandler = (req, res, next) =>
-  isPortalCustomerIdentity(req.user) ? portalContext(req, res, next) : tenantContext(req, res, next);
+  isPortalCustomerIdentity(req.user) ? portalContext(req, res, next) : existingTenantContext(req, res, next);
 
 function isThumbDiagnosticsPath(keyOrPath: string | null | undefined): boolean {
   const raw = (keyOrPath ?? "").trim().toLowerCase();
@@ -271,6 +273,7 @@ export async function registerAttachmentRoutes(
   staffOperationsFor(app).register(quoteFileLinks);
   staffOperationsFor(app).register(selectedOriginals);
   staffOperationsFor(app).register(assetTransfer);
+  staffOperationsFor(app).register(selectUploadSource);
   staffOperationsFor(app).register(objectPolicy);
   staffOperationsFor(app).register(publishObjectPolicy);
 
@@ -1211,7 +1214,7 @@ export async function registerAttachmentRoutes(
    * Get signed upload URL for direct file upload to storage
    * Admin-only endpoint
    */
-  app.post("/api/objects/upload", isAuthenticated, tenantContextMiddleware, isAdmin, async (req: any, res) => {
+  app.post("/api/objects/upload", isAuthenticated, existingTenantContext, isAdmin, async (req: any, res) => {
     try {
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
@@ -1231,6 +1234,9 @@ export async function registerAttachmentRoutes(
             ? body.storageTarget
             : null;
 
+      await staffOperationsFor(app).read(selectUploadSource.id,staffActorFromRequest(req),{
+        method:'direct',destination:body.uploadPurpose==='product-image'?'product-image':body.destination??'draft-quote',parentId:body.parentId,
+      });
       const initiated = await storageApplicationService.initiateUpload({
         organizationId,
         fileName,
@@ -1242,6 +1248,7 @@ export async function registerAttachmentRoutes(
       res.json(initiated);
     } catch (error: any) {
       console.error("Error getting upload URL:", error);
+      if (error instanceof StaffOperationError) return res.status(error.status).json({message:error.message});
       res.status(error?.statusCode ?? 500).json({
         message: error?.message || "Failed to get upload URL",
         code: error?.code ?? null,
@@ -1575,7 +1582,7 @@ export async function registerAttachmentRoutes(
    * POST /api/uploads/init
    * Initialize a chunked upload session
    */
-  app.post("/api/uploads/init", isAuthenticated, tenantContext, async (req: any, res) => {
+  app.post("/api/uploads/init", isAuthenticated, existingTenantContext, async (req: any, res) => {
     try {
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
@@ -1590,29 +1597,9 @@ export async function registerAttachmentRoutes(
       if (purpose !== "quote-attachment" && purpose !== "order-attachment")
         return res.status(400).json({ error: "Unsupported purpose" });
 
-      if (purpose === "quote-attachment") {
-        if (!quoteId || typeof quoteId !== "string")
-          return res.status(400).json({ error: "quoteId is required for quote-attachment" });
-
-        // Validate quote belongs to org
-        const [quote] = await db
-          .select({ id: quotes.id, status: quotes.status })
-          .from(quotes)
-          .where(and(eq(quotes.id, quoteId), eq(quotes.organizationId, organizationId)))
-          .limit(1);
-        if (!quote) return res.status(404).json({ error: "Quote not found" });
-        if (!assertQuoteEditable(res, quote)) return;
-      } else if (purpose === "order-attachment") {
-        const isTemporaryOrderUpload = temporary === true;
-        if (!isTemporaryOrderUpload && (!orderId || typeof orderId !== "string"))
-          return res.status(400).json({ error: "orderId is required for order-attachment" });
-
-        // Validate order belongs to org
-        if (!isTemporaryOrderUpload) {
-          const order = await storage.getOrderById(organizationId, orderId);
-          if (!order) return res.status(404).json({ error: "Order not found" });
-        }
-      }
+      await staffOperationsFor(app).read(selectUploadSource.id,staffActorFromRequest(req),{
+        method:'resumable',destination:purpose==='quote-attachment'?'quote':temporary===true?'draft-order':'order',parentId:purpose==='quote-attachment'?quoteId:orderId??undefined,
+      });
 
       // Chunk staging is temporary, but this checks the eventual canonical
       // destination before accepting potentially large data onto Railway disk.
@@ -1647,6 +1634,7 @@ export async function registerAttachmentRoutes(
       });
     } catch (error: any) {
       console.error("[Uploads:Init] Error:", error);
+      if (error instanceof StaffOperationError) return res.status(error.status).json({error:error.message});
       return res.status(error?.statusCode ?? 500).json({
         error: error?.message || "Failed to initialize upload",
         code: error?.code ?? null,
@@ -1659,7 +1647,7 @@ export async function registerAttachmentRoutes(
    * PUT /api/uploads/:uploadId/chunks/:chunkIndex
    * Upload a single chunk
    */
-  app.put("/api/uploads/:uploadId/chunks/:chunkIndex", isAuthenticated, tenantContext, async (req: any, res) => {
+  app.put("/api/uploads/:uploadId/chunks/:chunkIndex", isAuthenticated, existingTenantContext, async (req: any, res) => {
     try {
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
@@ -1697,7 +1685,7 @@ export async function registerAttachmentRoutes(
    * POST /api/uploads/:uploadId/finalize
    * Finalize chunked upload (assemble chunks and create attachment)
    */
-  app.post("/api/uploads/:uploadId/finalize", isAuthenticated, tenantContext, async (req: any, res) => {
+  app.post("/api/uploads/:uploadId/finalize", isAuthenticated, existingTenantContext, async (req: any, res) => {
     try {
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
