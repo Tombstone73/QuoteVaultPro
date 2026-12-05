@@ -83,8 +83,8 @@ export async function assertStripeClaimAvailable(tx: Transaction, organizationId
 
 /** Called only after the route has authorized this invoice/intent. User activity
  * renews inactivity; background polling and webhook deliveries do not. */
-export async function touchStripeCheckoutActivity(organizationId: string, invoiceId: string, intentId: string) {
-  await db.transaction(async tx => {
+export async function touchStripeCheckoutActivity(organizationId: string, invoiceId: string, intentId: string, outer?:Transaction) {
+  const touch=async (tx:Transaction) => {
     await lockInvoicePaymentContext(tx, organizationId, [invoiceId]);
     const rows = await unresolved(tx, organizationId, [invoiceId]);
     const attempt = rows.attempts.find(row => row.stripePaymentIntentId === intentId);
@@ -95,7 +95,8 @@ export async function touchStripeCheckoutActivity(organizationId: string, invoic
     const table = attempt ? stripePaymentAttempts : payments;
     await tx.update(table).set({ metadata: { ...metadata, checkoutLastActivityAt: new Date().toISOString() } })
       .where(and(eq(table.organizationId, organizationId), eq(table.id, (attempt || payment)!.id)));
-  });
+  };
+  return outer ? touch(outer) : db.transaction(touch);
 }
 
 /**

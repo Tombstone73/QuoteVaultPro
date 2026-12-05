@@ -149,7 +149,7 @@ export interface AssistantOperatorTrustedContext {
   recoveredStaffInstruction?: { operation: string; attachmentId: string; message: string };
   scope: { organizationId: string; userId: string };
   conversationId: string;
-  actor: { userId: string; email: string | null; organizationRole?: string | null; previewReads?: import('../staffPreviewReadAuthority').PreviewReadAuthority; platformSession?: import('../platformSessionAuthority').PlatformSessionAuthority };
+  actor: { userId: string; email: string | null; organizationRole?: string | null; previewReads?: import('../staffPreviewReadAuthority').PreviewReadAuthority; platformSession?: import('../platformSessionAuthority').PlatformSessionAuthority; previewLifecycle?:ReturnType<typeof import('../previewLifecycleAuthority').bindPreviewLifecycle> };
   permissions: readonly string[];
   context: AssistantContextEnvelope;
   correlationId: string;

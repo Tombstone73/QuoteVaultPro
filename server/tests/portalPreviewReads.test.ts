@@ -174,7 +174,7 @@ test('protected settlement is not a tenant grant; current login, developer privi
   const {assertCustomerCheckoutAccess} = await import('../services/portalPaymentAvailability');
   registerPortalPreviewReconciliation(ops);
   const bound = {...actor,previewReads};
-  for (const op of ['portal.preview.payment_confirm','portal.preview.grouped_confirm','portal.preview.grouped_recover']) {
+  for (const op of ['portal.preview.payment_confirm','portal.preview.grouped_confirm','portal.preview.grouped_recover','portal.preview.payment_validate','portal.preview.grouped_validate']) {
     const denied = () => expect(ops.preview(op,bound,{})).rejects.toMatchObject({status:404});
     try {
       await denied(); // Tenant owner without platform privilege.

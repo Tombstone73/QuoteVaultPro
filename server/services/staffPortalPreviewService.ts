@@ -158,8 +158,9 @@ export async function loadCustomerForStaffPortalPreview(
   organizationId: string,
   customerId: string,
   actorUserId: string,
+  store: Pick<typeof db, 'select'> = db,
 ): Promise<StaffPortalPreviewCustomer | null> {
-  const [customer] = await db
+  const [customer] = await store
     .select({
       id: customers.id,
       organizationId: customers.organizationId,
@@ -191,11 +192,11 @@ export async function writeStaffPortalPreviewAudit(input: {
   customerName: string;
   startedAt?: string;
   expiresAt?: string;
-}): Promise<void> {
+}, store: Pick<typeof db,'insert'> = db): Promise<void> {
   const actor = input.req?.user as any;
   const userName = `${actor?.firstName || ""} ${actor?.lastName || ""}`.trim() || actor?.email || null;
 
-  await db.insert(auditLogs).values({
+  await store.insert(auditLogs).values({
     organizationId: input.organizationId,
     userId: input.actorUserId,
     userName,

@@ -2,18 +2,12 @@ import type { Express, Request, Response } from "express";
 import { z } from "zod";
 import { staffActorFromRequest, staffOperationsFor } from '../operations';
 import { bindPreviewReads } from '../services/staffPreviewReadAuthority';
+import {mountPreviewLifecycle} from '../operations/previewLifecycle';
 
 import {
   canStartStaffPortalPreview,
-  endStaffPortalPreview,
-  isStaffPortalPreviewExpired,
-  startStaffPortalPreview,
 } from "../services/staffPortalPreviewService";
 
-const startPreviewSchema = z.object({
-  customerId: z.string().min(1).max(128),
-  returnTo: z.string().max(2048).optional().nullable(),
-}).strict();
 
 function getStatusCode(error: unknown): number {
   if (error instanceof z.ZodError) return 400;
@@ -69,6 +63,7 @@ export function registerStaffPortalPreviewRoutes(
   },
 ): void {
   const { isAuthenticated, tenantContext } = middleware;
+  const lifecycle=mountPreviewLifecycle(staffOperationsFor(app));
 
   // A GET only describes where the human can act. POSTs below and portal checkout remain the sole effectful transports.
   for (const action of ['start','end','payment'] as const) {
@@ -86,32 +81,7 @@ export function registerStaffPortalPreviewRoutes(
     try {
       if (!requireInternalPreviewActor(req, res)) return;
 
-      const payload = startPreviewSchema.parse(req.body ?? {});
-      const user = req.user as any;
-      const organizationId = req.organizationId;
-      if (!user?.id || !organizationId) {
-        return res.status(403).json({
-          success: false,
-          code: "STAFF_PORTAL_PREVIEW_CONTEXT_REQUIRED",
-          message: "Organization context is required to start portal preview.",
-        });
-      }
-
-      const preview = await startStaffPortalPreview({
-        req,
-        actorUserId: user.id,
-        organizationId,
-        customerId: payload.customerId,
-        returnTo: payload.returnTo,
-      });
-
-      return res.json({
-        success: true,
-        data: {
-          preview,
-          redirectTo: "/portal?preview=1",
-        },
-      });
+      return res.json({success:true,data:await lifecycle(req,'start')});
     } catch (error) {
       console.error("[StaffPortalPreview] start failed", error);
       return sendError(res, error);
@@ -123,21 +93,7 @@ export function registerStaffPortalPreviewRoutes(
       res.setHeader('Cache-Control', 'private, no-store');
       if (!requireInternalPreviewActor(req, res) || !requirePreviewSessionOwner(req, res)) return;
 
-      const preview = req.session.staffPortalPreview ?? null;
-      if (!preview) {
-        return res.json({ success: true, data: null });
-      }
-
-      if (isStaffPortalPreviewExpired(preview)) {
-        await endStaffPortalPreview(req, "STAFF_PORTAL_PREVIEW_EXPIRED");
-        return res.status(403).json({
-          success: false,
-          code: "STAFF_PORTAL_PREVIEW_EXPIRED",
-          message: "Staff portal preview has expired.",
-        });
-      }
-
-      return res.json({ success: true, data: preview });
+      return res.json({success:true,data:await lifecycle(req,'inspect')});
     } catch (error) {
       console.error("[StaffPortalPreview] session failed", error);
       return sendError(res, error);
@@ -148,13 +104,7 @@ export function registerStaffPortalPreviewRoutes(
     try {
       if (!requireInternalPreviewActor(req, res) || !requirePreviewSessionOwner(req, res)) return;
 
-      const preview = await endStaffPortalPreview(req, "STAFF_PORTAL_PREVIEW_ENDED");
-      return res.json({
-        success: true,
-        data: {
-          returnTo: preview?.returnTo ?? "/customers",
-        },
-      });
+      return res.json({success:true,data:await lifecycle(req,'end')});
     } catch (error) {
       console.error("[StaffPortalPreview] end failed", error);
       return sendError(res, error);

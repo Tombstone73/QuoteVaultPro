@@ -35,6 +35,7 @@ function staffActor(context: AssistantOperatorTrustedContext): StaffOperationAct
     currentOrderId: context.context?.entityType === 'order' ? context.context.entityId ?? undefined : undefined,
     previewReads: context.actor.userId === context.scope.userId ? context.actor.previewReads : undefined,
     platformSession: context.actor.userId === context.scope.userId ? context.actor.platformSession : undefined,
+    previewLifecycle: context.actor.userId === context.scope.userId ? context.actor.previewLifecycle : undefined,
     permissions: context.permissions, releasedDataset: releasedObservation(context), sourceContext: { conversationId: context.conversationId, activeAttachmentIds: context.activeAttachmentIds ?? [] } };
 }
 

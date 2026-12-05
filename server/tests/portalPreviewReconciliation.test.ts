@@ -20,7 +20,8 @@ const tx={select:()=>query,execute:jest.fn(async (sql:SQL)=>{
 })};
 const confirm=jest.fn(async (..._args:unknown[])=>({paymentStatus:'succeeded'}));
 jest.unstable_mockModule('../db',()=>({db:{...tx,transaction:(fn:Function)=>fn(tx)},pool:{}}));
-jest.unstable_mockModule('../services/portal.service',()=>({getPortalStripeDiagnosticScope:async()=>({invoiceId}),confirmPortalStripePayment:confirm,preparePortalPreviewBatchRelease:release}));
+const validateActivity=jest.fn(async(..._args:unknown[])=>({eligible:true}));
+jest.unstable_mockModule('../services/portal.service',()=>({getPortalStripeDiagnosticScope:async()=>({invoiceId}),confirmPortalStripePayment:confirm,preparePortalPreviewBatchRelease:release,preparePortalStripeValidation:async()=>validateActivity,validatePortalGroupedStripePayment:validateActivity}));
 jest.unstable_mockModule('../services/staffPortalPreviewService',()=>({canExecuteStaffPortalPreviewPayment:async()=>true}));
 jest.unstable_mockModule('../services/operationalDependencyEvents',()=>({recordOperationalDependency:jest.fn(),withOperationalEventScope:(run:()=>Promise<unknown>)=>run(),hasOperationalEventScope:()=>true,afterOperationalCommit:(cb:typeof send)=>{send=cb;}}));
 const verify=jest.fn(async()=>{if(!verified)throw new Error('requires_action'); return {amountCents:100,currency:'usd'};});

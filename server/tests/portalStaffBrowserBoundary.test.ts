@@ -10,7 +10,8 @@ import { portalOnboardingRowsToCsv } from '../services/customerPortalOnboardingS
 const app = express(); app.use(express.json());
 const internal: express.RequestHandler = (req, _res, next) => {
   req.user = { id: 'staff', role: req.get('test-role') ?? 'employee' } as typeof req.user;
-  Object.assign(req, { session: { staffPortalPreview: buildStaffPortalPreviewSession({ actorUserId: req.get('test-owner') ?? 'staff', organizationId: req.get('test-org') ?? 'org', customerId: 'cust', customerName: 'private-customer' }) } }); next();
+  const session={passport:{user:'staff'},staffPortalPreview:buildStaffPortalPreviewSession({actorUserId:req.get('test-owner')??'staff',organizationId:req.get('test-org')??'org',customerId:'cust',customerName:'private-customer'})};
+  Object.assign(req,{session,sessionID:'browser',sessionStore:{get:(_id:string,cb:Function)=>cb(null,session)},isAuthenticated:()=>true,orgRole:'employee'});next();
 };
 const tenant: express.RequestHandler = (req, _res, next) => { req.organizationId = 'org'; next(); };
 registerStaffPortalPreviewRoutes(app, { isAuthenticated: internal, tenantContext: tenant });

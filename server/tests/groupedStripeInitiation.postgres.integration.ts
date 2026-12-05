@@ -96,6 +96,60 @@ function single(input: Awaited<ReturnType<typeof fixture>>) {
   return { organizationId, invoiceId: input.invoiceIds[0], channel: 'staff' as const, amountCents: 10000, currency: 'USD', stripeAccountId: 'acct_test', createdByUserId: userId, expectedCustomerId: customerId, metadata: { invoiceNumber: 'fixture', importedQuickBooksInvoice: false, qbInvoiceId: null } };
 }
 
+test('portal residuals: native and GO persist the same session audit and validation activity',async()=>{
+  const {sessions:browserSessions,auditLogs,userOrganizations,organizationAiSettings}=await import('@shared/schema');
+  const {registerPortalRoutes}=await import('../routes/portal.routes');
+  const {registerStaffPortalPreviewRoutes}=await import('../routes/staffPortalPreview.routes');
+  const {registerAssistantExecutionRoutes}=await import('../routes/assistantExecution.routes');
+  const {bindPreviewLifecycle}=await import('../services/previewLifecycleAuthority');
+  const {bindPreviewReads}=await import('../services/staffPreviewReadAuthority');
+  const {staffOperationsFor}=await import('../operations');
+  const {createCleanCapabilityGateway}=await import('../services/assistant/cleanCapabilityGateway');
+  const {dispatchNativeGoFixture}=await import('./helpers/nativeGoFixture');
+  await db.insert(userOrganizations).values({organizationId,userId,role:'admin'}).onConflictDoNothing();
+  await db.insert(organizationAiSettings).values({orgId:organizationId,isEnabled:true,assistantEnabled:true,mode:'printershero_managed'}).onConflictDoNothing();
+  const sid=randomUUID(), login={passport:{user:userId},untouched:'preserved'};
+  await db.insert(browserSessions).values({sid,sess:login,expire:new Date(Date.now()+3600000)});
+  const stored=async()=> (await db.select().from(browserSessions).where(eq(browserSessions.sid,sid)))[0].sess as any;
+  const [customer]=await db.select().from(customers).where(eq(customers.id,customerId));
+  const fields=async()=>{const session=await stored();return {organizationId,user:{id:userId,role:'admin'},orgRole:'admin',sessionID:sid,session,isAuthenticated:()=>true,sessionStore:{get:(_sid:string,cb:Function)=>stored().then(row=>cb(null,row),err=>cb(err))},staffPortalPreview:session.staffPortalPreview,portalCustomerId:customerId,portalCustomer:customer};};
+  const auth:express.RequestHandler=async(req,_res,next)=>{Object.assign(req,await fields());next();};
+  const app=express();app.use(express.json());registerPortalRoutes(app,{isAuthenticated:auth,tenantContext:auth,portalContext:auth});registerStaffPortalPreviewRoutes(app,{isAuthenticated:auth,tenantContext:auth});registerAssistantExecutionRoutes(app,{isAuthenticated:auth,tenantContext:auth});
+  const ops=staffOperationsFor(app),gateway=createCleanCapabilityGateway({vision:false,staffOperations:ops});
+  const bound=async()=>{const req=await fields() as any;return {organizationId,userId,organizationRole:'admin',permissions:['assistant.internal_staff'],previewLifecycle:bindPreviewLifecycle(req),previewReads:bindPreviewReads(req)};};
+  const plan=async(name:string,args:Record<string,unknown>)=>dispatchNativeGoFixture(app,gateway,await bound(),'portal.preview.'+name,args);
+  for(const go of [false,true]){
+    if(go){const p=await plan('start',{customerId});expect((await stored()).staffPortalPreview).toBeUndefined();await p.go().expect(200);await p.go().expect(200);}
+    else await request(app).post('/api/portal/preview/start').send({customerId}).expect(200);
+    expect((await stored()).staffPortalPreview).toMatchObject({customerId,organizationId,actorUserId:userId});
+    expect((await request(app).get('/api/portal/preview/session').expect(200)).body.data.customerId).toBe(customerId);
+    if(go){const p=await plan('end',{});await p.go().expect(200);await p.go().expect(200);}else await request(app).post('/api/portal/preview/end').expect(200);
+    expect(await stored()).toEqual(login);
+  }
+  const audits=await db.select().from(auditLogs).where(eq(auditLogs.userId,userId));
+  for(const action of ['STARTED','ENDED'])expect(audits.filter(r=>r.actionType===`STAFF_PORTAL_PREVIEW_${action}`)).toHaveLength(2);
+  await request(app).post('/api/portal/preview/start').send({customerId:randomUUID()}).expect(403);
+  await request(app).post('/api/portal/preview/start').send({customerId}).expect(200);
+  for(const go of [false,true])for(const mode of ['attempt','legacy','batch']){
+    const grouped=mode==='batch';
+    await db.update(users).set({isPlatformDeveloper:true}).where(eq(users.id,userId));
+    const f=await fixture(),invoiceId=f.invoiceIds[0];let recordId:string,intentId:string;
+    if(grouped){const batch=await initiateGroupedStripePayment(f);recordId=batch.paymentBatchId;intentId=Array.from(intents.values()).find(pi=>pi.metadata.customerPaymentBatchId===recordId).id;}
+    else if(mode==='legacy'){intentId='pi_test_'+randomUUID();const [legacy]=await db.insert(payments).values({organizationId,invoiceId,provider:'stripe',method:'credit_card',status:'pending',amount:'100.00',amountCents:10000,currency:'USD',stripePaymentIntentId:intentId,metadata:{customerId,stripeAccountId:'acct_test'}}).returning();recordId=legacy.id;}
+    else {const {attempt}=await reserveStripePaymentAttempt({...single(f),channel:'portal',metadata:{customerId}});recordId=attempt.id;intentId='pi_test_'+randomUUID();await recordStripePaymentAttemptIntent({organizationId,attemptId:recordId,stripePaymentIntentId:intentId});}
+    const activity=async()=>grouped?(await db.select().from(customerPaymentBatches).where(eq(customerPaymentBatches.id,recordId)))[0].providerEvidence.checkoutLastActivityAt:mode==='legacy'?(await db.select().from(payments).where(eq(payments.id,recordId)))[0].metadata?.checkoutLastActivityAt:(await db.select().from(stripePaymentAttempts).where(eq(stripePaymentAttempts.id,recordId)))[0].metadata.checkoutLastActivityAt;
+    const before=await activity(), op=grouped?'grouped_validate':'payment_validate',path=grouped?'/api/portal/payments/stripe/validate':`/api/portal/invoices/${invoiceId}/payments/stripe/validate`;
+    if(go){const p=await plan(op,{requestId:randomUUID(),recordId,customerId,currency:'USD',allocations:grouped?f.allocations:f.allocations.slice(0,1)});expect(await activity()).toBe(before);await p.go().expect(200);const saved=await activity();await p.go().expect(200);expect(await activity()).toBe(saved);}
+    else await request(app).post(path).send({paymentIntentId:intentId}).expect(200);
+    expect(await activity()).not.toBe(before);expect(await activity()).toEqual(expect.any(String));
+    await db.update(users).set({isPlatformDeveloper:false}).where(eq(users.id,userId));
+    const saved=await activity();await request(app).post(path).send({paymentIntentId:intentId}).expect(403);expect(await activity()).toBe(saved);
+    const ledger=await db.select().from(payments).where(eq(payments.invoiceId,invoiceId));
+    if(mode==='legacy')expect(ledger).toMatchObject([{id:recordId,status:'pending'}]);else expect(ledger).toHaveLength(0);
+  }
+  await db.delete(browserSessions).where(eq(browserSessions.sid,sid));
+},120000);
+
 test('reviewed grouped checkout gates processor work on persisted GO and reconciles one exact batch',async()=>{
   const {userOrganizations,organizationAiSettings}=await import('@shared/schema');
   const {registerAssistantExecutionRoutes}=await import('../routes/assistantExecution.routes');

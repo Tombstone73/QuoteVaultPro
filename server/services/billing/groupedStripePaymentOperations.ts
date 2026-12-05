@@ -61,17 +61,18 @@ export async function authorizedBatch(input: BatchLookup, tx?: StaffOperationTra
   if (input.authorizeInvoice) for (const id of ids) await input.authorizeInvoice(id);
   return { batch, allocations, ids };
 }
-export async function validateGroupedStripePayment(input: BatchAccess) {
-  const { batch, allocations, ids } = await authorizedBatch(input);
+export async function validateGroupedStripePayment(input: BatchAccess, outer?:StaffOperationTransaction) {
+  const { batch, allocations, ids } = await authorizedBatch(input,outer);
   if (batch.status !== "pending") throw new GroupedStripeInitiationError(409, "Payment is no longer pending.");
   const expected = stripeBatchExpectedBalances(batch.providerEvidence, allocations);
-  await db.transaction(async tx => {
+  const touch=async(tx:StaffOperationTransaction)=>{
     await lockAndValidateStripeInvoices(tx, input.organizationId, allocations.map(a => ({ invoiceId: a.invoiceId,
       remainingCents: expected[a.invoiceId], currency: batch.currency, customerId: batch.customerId })));
     await assertStripeClaimAvailable(tx, input.organizationId, ids, { batchId: batch.id, intentId: batch.stripePaymentIntentId });
     await tx.update(customerPaymentBatches).set({ providerEvidence: { ...batch.providerEvidence, checkoutLastActivityAt: new Date().toISOString() } })
       .where(and(eq(customerPaymentBatches.id, batch.id), eq(customerPaymentBatches.organizationId, input.organizationId)));
-  });
+  };
+  if(outer)await touch(outer);else await db.transaction(touch);
   return { eligible: true };
 }
 export async function readGroupedStripePayment(input: BatchLookup) {

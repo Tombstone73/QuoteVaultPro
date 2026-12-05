@@ -199,7 +199,7 @@ describe("customer portal contract boundary", () => {
     expect(confirm).toContain("metadata.organizationId");
     expect(confirm).toContain("metadata.invoiceId");
     expect(confirm).toContain('await requirePortalAction(req, "payment")');
-    expect(confirm).toContain('if (attempt) assertStripeAttemptIntent(attempt as any, pi)');
+    expect(confirm).toMatch(/if \(attempt\) \{\s*if \(piStatus !== 'succeeded'\) assertStripeAttemptIntent\(attempt as any, pi\);\s*else if \(metadata.stripePaymentAttemptId !== attempt.id \|\| metadata.stripeAccountId !== attempt.stripeAccountId\)/);
     expect(confirm).toContain('await captureAndApplyStripeObservation(');
     expect(confirm).not.toContain("req.body.status");
     expect(confirm).not.toContain("req.body.success");

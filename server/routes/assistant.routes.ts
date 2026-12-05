@@ -31,6 +31,7 @@ import { parseAssistantImageUpload } from "../services/assistantImageMultipart";
 import { attachSavedQuoteLinks } from "../services/assistant/savedQuoteConversationLinks";
 import { bindPreviewReads } from '../services/staffPreviewReadAuthority';
 import { bindPlatformSession } from '../services/platformSessionAuthority';
+import {bindPreviewLifecycle} from '../services/previewLifecycleAuthority';
 
 function getUserId(user: unknown): string | null {
   const candidate = user as { id?: unknown; claims?: { sub?: unknown } } | null;
@@ -46,6 +47,7 @@ function buildActor(req: Request, userId: string): AssistantActor {
   const actor = {
     previewReads: bindPreviewReads(req),
     platformSession: bindPlatformSession(req),
+    previewLifecycle: bindPreviewLifecycle(req),
     userId,
     email: typeof email === "string" ? email : null,
     ipAddress: req.ip ?? null,

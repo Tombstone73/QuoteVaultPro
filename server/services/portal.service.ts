@@ -1880,8 +1880,8 @@ async function applyPortalPaymentAvailability(req: Request, organizationId: stri
     : item);
 }
 
-async function getPortalInvoiceForPayment(scope: PortalScope, invoiceId: string): Promise<InvoicePaymentPortalRow | null> {
-  const [row] = await db
+async function getPortalInvoiceForPayment(scope: PortalScope, invoiceId: string, store:Pick<typeof db,'select'>=db): Promise<InvoicePaymentPortalRow | null> {
+  const [row] = await store
     .select({
       id: invoices.id,
       storedCustomerId: invoices.customerId,
@@ -1931,8 +1931,8 @@ async function getPortalInvoiceForPayment(scope: PortalScope, invoiceId: string)
   return row ?? null;
 }
 
-async function loadPortalInvoicePaymentRows(organizationId: string, invoiceId: string): Promise<PaymentPortalRow[]> {
-  return db
+async function loadPortalInvoicePaymentRows(organizationId: string, invoiceId: string, store:Pick<typeof db,'select'>=db): Promise<PaymentPortalRow[]> {
+  return store
     .select({
       id: payments.id,
       invoiceId: payments.invoiceId,
@@ -2385,24 +2385,36 @@ async function createPortalStripePaymentIntentLocked(req: Request, invoiceId: st
 /** Pre-submit check before Stripe.js confirmation; context changes also cancel
  * the intent, closing the race after this check returns. */
 export async function validatePortalStripePayment(req: Request, invoiceId: string) {
+  const save=await preparePortalStripeValidation(req,invoiceId);
+  return save();
+}
+
+/** Verify provider readiness outside the GO transaction. Only the validated activity
+ * renewal is persisted, in the transaction that records its receipt. */
+export async function preparePortalStripeValidation(req: Request, invoiceId: string, reviewedRecordId?:string) {
   await requirePortalAction(req, "payment");
   const scope = getPortalScope(req);
   const invoice = await getPortalInvoiceForPayment(scope, invoiceId);
   if (!invoice) throw new PortalAccessError(404, "Not found");
-  const rows = await loadPortalInvoicePaymentRows(scope.organizationId, invoice.id);
-  const amount = assertPortalInvoicePayable(invoice, rows);
   const intentId = String(req.body?.paymentIntentId || '');
-  const attempt = await findStripePaymentAttempt(scope.organizationId, invoice.id, intentId);
-  const payment = rows.find(row => row.stripePaymentIntentId === intentId);
-  const context = attempt || payment;
+  assertPortalInvoicePayable(invoice,await loadPortalInvoicePaymentRows(scope.organizationId,invoice.id));
   const stripeAccountId = await getStripeAccountId(scope.organizationId);
-  if (!context || !['pending', 'failed'].includes(context.status) || Number(context.amountCents) !== amount ||
-    (context.metadata as any)?.customerId !== scope.customerId ||
-    (attempt ? attempt.stripeAccountId : (payment?.metadata as any)?.stripeAccountId) !== stripeAccountId) {
-    throw new PortalAccessError(409, "Payment context changed. Close and reopen the payment form.");
-  }
-  await touchStripeCheckoutActivity(scope.organizationId, invoice.id, intentId);
-  return { eligible: true };
+  const renew=async(tx:import('../operations').StaffOperationTransaction)=>{
+    await requirePortalAction(req,'payment');
+    const {lockInvoicePaymentContext}=await import('./invoicePaymentSession.service');
+    await lockInvoicePaymentContext(tx,scope.organizationId,[invoice.id]);
+    const current=await getPortalInvoiceForPayment(scope,invoiceId,tx);
+    if (!current) throw new PortalAccessError(404,'Not found');
+    const rows=await loadPortalInvoicePaymentRows(scope.organizationId,invoice.id,tx);
+    const amount=assertPortalInvoicePayable(current,rows);
+    const attempt=await findStripePaymentAttempt(scope.organizationId,invoice.id,intentId,tx);
+    const payment=rows.find(row=>row.stripePaymentIntentId===intentId), context=attempt||payment;
+    if(!context || (reviewedRecordId!==undefined && context.id!==reviewedRecordId) || !['pending','failed'].includes(context.status) || Number(context.amountCents)!==amount ||
+      (context.metadata as any)?.customerId!==scope.customerId || (attempt?attempt.stripeAccountId:(payment?.metadata as any)?.stripeAccountId)!==stripeAccountId)throw new PortalAccessError(409,'Payment context changed. Close and reopen the payment form.');
+    await touchStripeCheckoutActivity(scope.organizationId, invoice.id, intentId,tx);
+    return {eligible:true};
+  };
+  return (tx?:import('../operations').StaffOperationTransaction)=>tx?renew(tx):db.transaction(renew);
 }
 
 function portalGroupedPaymentAccess(req: Request) {
@@ -2417,9 +2429,9 @@ function portalGroupedPaymentAccess(req: Request) {
     },
   };
 }
-export async function validatePortalGroupedStripePayment(req: Request) {
+export async function validatePortalGroupedStripePayment(req: Request, tx?:import('../operations').StaffOperationTransaction) {
   await requirePortalAction(req, "payment");
-  return validateGroupedStripePayment(portalGroupedPaymentAccess(req));
+  return validateGroupedStripePayment(portalGroupedPaymentAccess(req),tx);
 }
 /** Both entry points release only the selected linked batch, never other claims on its invoices. */
 export async function preparePortalPreviewBatchRelease(req:Request,batch:typeof customerPaymentBatches.$inferSelect,invoiceIds:string[]) {
