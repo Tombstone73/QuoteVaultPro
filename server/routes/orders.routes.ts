@@ -113,8 +113,7 @@ import { resolvePostPrepressProductionRoute } from "../services/productionRoutin
 import { routeEligibleOrderLineItems } from "../services/orderSaveRoutingService";
 import { isOrderDueFilter } from "../services/orderDueDateService";
 import { readOrderPage } from "../services/orders/readOrderPage";
-import { getLineItemDesignBriefDetail, upsertLineItemDesignBrief } from "../services/lineItemDesignBriefService";
-import { addLineItemNote, addOrderInternalNote, deleteOrderInternalNote, listLineItemNotes, listOrderInternalNotes } from "../services/structuredOrderNotesService";
+import * as orderNotes from '../operations/orderNotes';
 import { findActiveJobForLineItem } from "../services/productionOwnership";
 import { stageProductionJobOperationalDependencies } from '../services/productionOperationalDependencies';
 import { listProductionExecutionConflicts } from "../services/productionBypassConflictService";
@@ -6901,86 +6900,27 @@ export async function registerOrderRoutes(
     });
 
     // Order-specific Audit & Files
-    app.get('/api/orders/:id/audit', isAuthenticated, tenantContext, async (req: any, res) => {
-        try {
-            const organizationId = getRequestOrganizationId(req);
-            if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-            const order = await storage.getOrderById(organizationId, req.params.id);
-            if (!order) return res.status(404).json({ message: "Order not found" });
-            const auditEntries = await storage.getOrderAuditLog(req.params.id);
-            res.json({ success: true, data: auditEntries });
-        } catch (error) {
-            console.error('Error fetching order audit:', error);
-            res.status(500).json({ error: 'Failed to fetch audit trail' });
-        }
-    });
-
-    app.get('/api/orders/:orderId/internal-notes', isAuthenticated, tenantContext, async (req: any, res) => {
-        try {
-            const organizationId = getRequestOrganizationId(req);
-            if (!organizationId) return res.status(500).json({ message: 'Missing organization context' });
-
-            const notes = await listOrderInternalNotes({
-                organizationId,
-                orderId: String(req.params.orderId),
-            });
-
-            if (notes === null) {
-                return res.status(404).json({ message: 'Order not found' });
+    for (const operation of Object.values(orderNotes)) staffOps.register(operation);
+    function orderNoteHandler(operation: typeof orderNotes[keyof typeof orderNotes], status = 200, message?: string): import('express').RequestHandler {
+        return async (req, res) => {
+            try {
+                const actor = staffActorFromRequest(req);
+                const { id, ...params } = req.params;
+                const input = { ...((req.method === 'POST' || req.method === 'PUT') ? req.body : {}), ...params, ...(id && {orderId:id}),
+                    ...(operation === orderNotes.lineNotesRead && typeof req.query.category === 'string' && req.query.category && {category:req.query.category}) };
+                const data = operation.kind === 'read' ? await staffOps.read(operation.id, actor, input) :
+                    await withOperationalEventScope(() => db.transaction(tx => staffOps.execute(operation.id, actor, input, tx)), {origin:'staff'});
+                res.status(status).json({success:true, data, ...(message && {message})});
+            } catch (e) {
+                res.status(e instanceof StaffOperationError ? e.status : 500).json({message:e instanceof StaffOperationError ? e.message : 'Order operation failed'});
             }
+        };
+    }
+    app.get('/api/orders/:id/audit', isAuthenticated, tenantContext, orderNoteHandler(orderNotes.orderAuditRead));
 
-            return res.json({ success: true, data: notes, message: 'Order internal notes loaded' });
-        } catch (error) {
-            console.error('[ORDER_INTERNAL_NOTES_GET] Error:', error);
-            return res.status(500).json({ message: 'Failed to fetch order internal notes' });
-        }
-    });
+    app.get('/api/orders/:orderId/internal-notes', isAuthenticated, tenantContext, orderNoteHandler(orderNotes.internalNotesRead, 200, 'Order internal notes loaded'));
 
-    app.post('/api/orders/:orderId/internal-notes', isAuthenticated, tenantContext, async (req: any, res) => {
-        try {
-            const organizationId = getRequestOrganizationId(req);
-            if (!organizationId) return res.status(500).json({ message: 'Missing organization context' });
-
-            const userId = getUserId(req.user) ?? null;
-            const parsed = insertOrderInternalNoteSchema.parse(req.body ?? {});
-
-            const orderId = String(req.params.orderId);
-            const note = await withOperationalEventScope(() => db.transaction(async (tx) => {
-                const created = await addOrderInternalNote({
-                    organizationId,
-                    orderId,
-                    userId,
-                    values: parsed,
-                    executor: tx,
-                });
-
-                if (!created) return null;
-
-                await new OrdersRepository(tx).createOrderAuditLog({
-                    orderId,
-                    userId,
-                    userName: `${req.user.firstName || ''} ${req.user.lastName || ''}`.trim() || req.user.email,
-                    actionType: 'order.internal_note_added',
-                    fromStatus: null,
-                    toStatus: null,
-                    note: parsed.noteText,
-                    metadata: { appendOnly: true, noteId: created.id },
-                });
-
-                return created;
-            }));
-
-            if (!note) {
-                return res.status(404).json({ message: 'Order not found' });
-            }
-
-            return res.status(201).json({ success: true, data: note, message: 'Order internal note added' });
-        } catch (error) {
-            if (error instanceof z.ZodError) return res.status(400).json({ message: fromZodError(error).message });
-            console.error('[ORDER_INTERNAL_NOTES_POST] Error:', error);
-            return res.status(500).json({ message: 'Failed to add order internal note' });
-        }
-    });
+    app.post('/api/orders/:orderId/internal-notes', isAuthenticated, tenantContext, orderNoteHandler(orderNotes.internalNoteCreate, 201, 'Order internal note added'));
 
     // Families are organizational only; selectors continue to use /api/materials
     // and therefore receive concrete inventory-bearing Material IDs.
@@ -7172,116 +7112,13 @@ export async function registerOrderRoutes(
         }
     });
 
-    app.delete('/api/orders/:orderId/internal-notes/:noteId', isAuthenticated, tenantContext, async (req: any, res) => {
-        try {
-            const organizationId = getRequestOrganizationId(req);
-            if (!organizationId) return res.status(500).json({ message: 'Missing organization context' });
+    app.delete('/api/orders/:orderId/internal-notes/:noteId', isAuthenticated, tenantContext, orderNoteHandler(orderNotes.internalNoteDelete, 200, 'Order internal note deleted'));
 
-            const orderId = String(req.params.orderId);
-            const noteId = String(req.params.noteId);
-            const deleted = await withOperationalEventScope(() => db.transaction(async (tx) => {
-                const removed = await deleteOrderInternalNote({
-                    organizationId,
-                    orderId,
-                    noteId,
-                    executor: tx,
-                });
-                if (!removed) return null;
+    app.get('/api/orders/:orderId/line-items/:lineItemId/notes', isAuthenticated, tenantContext, orderNoteHandler(orderNotes.lineNotesRead, 200, 'Line item notes loaded'));
 
-                await new OrdersRepository(tx).createOrderAuditLog({
-                    orderId,
-                    userId: getUserId(req.user) ?? null,
-                    userName: `${req.user.firstName || ''} ${req.user.lastName || ''}`.trim() || req.user.email,
-                    actionType: 'order.internal_note_deleted',
-                    fromStatus: null,
-                    toStatus: null,
-                    note: removed.noteText,
-                    metadata: { noteId: removed.id, deletedAt: new Date().toISOString() },
-                });
+    app.post('/api/orders/:orderId/line-items/:lineItemId/notes', isAuthenticated, tenantContext, orderNoteHandler(orderNotes.lineNoteCreate, 201, 'Line item note added'));
 
-                return removed;
-            }));
-
-            if (!deleted) return res.status(404).json({ message: 'Order internal note not found' });
-            return res.json({ success: true, data: { id: deleted.id }, message: 'Order internal note deleted' });
-        } catch (error) {
-            console.error('[ORDER_INTERNAL_NOTES_DELETE] Error:', error);
-            return res.status(500).json({ message: 'Failed to delete order internal note' });
-        }
-    });
-
-    app.get('/api/orders/:orderId/line-items/:lineItemId/notes', isAuthenticated, tenantContext, async (req: any, res) => {
-        try {
-            const organizationId = getRequestOrganizationId(req);
-            if (!organizationId) return res.status(500).json({ message: 'Missing organization context' });
-
-            const notes = await listLineItemNotes({
-                organizationId,
-                orderId: String(req.params.orderId),
-                lineItemId: String(req.params.lineItemId),
-                category: typeof req.query.category === 'string' ? req.query.category : null,
-            });
-
-            if (notes === null) {
-                return res.status(404).json({ message: 'Order line item not found for this order' });
-            }
-
-            return res.json({ success: true, data: notes, message: 'Line item notes loaded' });
-        } catch (error) {
-            if (error instanceof z.ZodError) return res.status(400).json({ message: fromZodError(error).message });
-            console.error('[ORDER_LINE_ITEM_NOTES_GET] Error:', error);
-            return res.status(500).json({ message: 'Failed to fetch line item notes' });
-        }
-    });
-
-    app.post('/api/orders/:orderId/line-items/:lineItemId/notes', isAuthenticated, tenantContext, async (req: any, res) => {
-        try {
-            const organizationId = getRequestOrganizationId(req);
-            if (!organizationId) return res.status(500).json({ message: 'Missing organization context' });
-
-            const userId = getUserId(req.user) ?? null;
-            const parsed = insertOrderLineItemNoteSchema.parse(req.body ?? {});
-
-            const note = await addLineItemNote({
-                organizationId,
-                orderId: String(req.params.orderId),
-                lineItemId: String(req.params.lineItemId),
-                userId,
-                values: parsed,
-            });
-
-            if (!note) {
-                return res.status(404).json({ message: 'Order line item not found for this order' });
-            }
-
-            return res.status(201).json({ success: true, data: note, message: 'Line item note added' });
-        } catch (error) {
-            if (error instanceof z.ZodError) return res.status(400).json({ message: fromZodError(error).message });
-            console.error('[ORDER_LINE_ITEM_NOTES_POST] Error:', error);
-            return res.status(500).json({ message: 'Failed to add line item note' });
-        }
-    });
-
-    app.post('/api/orders/:id/audit', isAuthenticated, async (req: any, res) => {
-        try {
-            const userId = getUserId(req.user);
-            const { actionType, fromStatus, toStatus, note, metadata } = req.body;
-            const entry = await storage.createOrderAuditLog({
-                orderId: req.params.id,
-                userId,
-                userName: `${req.user.firstName || ''} ${req.user.lastName || ''}`.trim() || req.user.email,
-                actionType: actionType || 'note_added',
-                fromStatus: fromStatus || null,
-                toStatus: toStatus || null,
-                note: note || null,
-                metadata: metadata || null,
-            });
-            res.json({ success: true, data: entry });
-        } catch (error) {
-            console.error('Error adding audit entry:', error);
-            res.status(500).json({ error: 'Failed to add audit entry' });
-        }
-    });
+    app.post('/api/orders/:id/audit', isAuthenticated, tenantContext, orderNoteHandler(orderNotes.orderAuditAppend));
 
     app.get('/api/orders/:id/files', isAuthenticated, tenantContext, async (req: any, res) => {
         try {
@@ -8131,55 +7968,9 @@ export async function registerOrderRoutes(
         }
     });
 
-    app.get("/api/orders/:orderId/line-items/:lineItemId/design-brief", isAuthenticated, tenantContext, async (req: any, res) => {
-        try {
-            const organizationId = getRequestOrganizationId(req);
-            if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
+    app.get('/api/orders/:orderId/line-items/:lineItemId/design-brief', isAuthenticated, tenantContext, orderNoteHandler(orderNotes.designBriefRead));
 
-            const detail = await getLineItemDesignBriefDetail({
-                organizationId,
-                orderId: String(req.params.orderId),
-                orderLineItemId: String(req.params.lineItemId),
-            });
-
-            if (!detail) {
-                return res.status(404).json({ message: "Order line item not found" });
-            }
-
-            return res.json({ success: true, data: detail });
-        } catch (error) {
-            console.error("[LINE_ITEM_DESIGN_BRIEF_GET] Error:", error);
-            return res.status(500).json({ message: "Failed to fetch line item design brief" });
-        }
-    });
-
-    app.put("/api/orders/:orderId/line-items/:lineItemId/design-brief", isAuthenticated, tenantContext, async (req: any, res) => {
-        try {
-            const organizationId = getRequestOrganizationId(req);
-            if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-
-            const userId = getUserId(req.user) ?? null;
-            const parsed = updateLineItemDesignBriefSchema.parse(req.body ?? {});
-
-            const detail = await upsertLineItemDesignBrief({
-                organizationId,
-                orderId: String(req.params.orderId),
-                orderLineItemId: String(req.params.lineItemId),
-                userId,
-                values: parsed,
-            });
-
-            if (!detail) {
-                return res.status(404).json({ message: "Order line item not found" });
-            }
-
-            return res.json({ success: true, data: detail, message: "Design brief saved" });
-        } catch (error) {
-            if (error instanceof z.ZodError) return res.status(400).json({ message: fromZodError(error).message });
-            console.error("[LINE_ITEM_DESIGN_BRIEF_PUT] Error:", error);
-            return res.status(500).json({ message: "Failed to save line item design brief" });
-        }
-    });
+    app.put('/api/orders/:orderId/line-items/:lineItemId/design-brief', isAuthenticated, tenantContext, orderNoteHandler(orderNotes.designBriefReplace, 200, 'Design brief saved'));
 
     app.post("/api/order-line-items", isAuthenticated, tenantContext, isAdminOrOwner, async (req: any, res) => {
         try {
