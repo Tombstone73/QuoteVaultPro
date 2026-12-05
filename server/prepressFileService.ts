@@ -9,6 +9,7 @@
  */
 
 import { db } from "./db";
+import type { StaffOperationTransaction } from './operations';
 import { auditLogs, lineItemArtwork, lineItemFiles, orders, orderLineItems, orderAttachments, organizations, productionJobs, localFileDestinations, localFileCopyJobs } from "../shared/schema";
 import { eq, and, desc } from "drizzle-orm";
 import { getStorageClient } from "./objectStorage";
@@ -456,7 +457,7 @@ export async function generateFinalProductionFilePreview(
 /**
  * Upload a file to storage and create line_item_files record
  */
-export async function uploadLineItemFile(params: {
+type PrepressUpload = {
   organizationId: string;
   orderId: string;
   lineItemId: string;
@@ -473,7 +474,8 @@ export async function uploadLineItemFile(params: {
   originalFilename: string;
   mimeType: string;
   createdByUserId: string;
-}): Promise<LineItemFile> {
+};
+export async function uploadLineItemFile(params: PrepressUpload): Promise<LineItemFile> {
   const {
     organizationId,
     orderId,
@@ -511,15 +513,24 @@ export async function uploadLineItemFile(params: {
       originalFilename,
       mimeType: mimeType || "application/octet-stream",
     },
-    persistLink: async (tx, result) => {
-      const storagePath = result.legacyRelativePath ?? result.legacyFileUrl;
+    persistLink: (tx, result) => linkPrepressOriginal(tx, params, { fileRecordId: result.fileRecord.id, storagePath: result.legacyRelativePath ?? result.legacyFileUrl,
+      storageKey: result.storedObject.objectKey ?? result.storedObject.localPathRef, bucket: result.storedObject.bucket, sizeBytes: result.storedObject.sizeBytes, mimeType: result.storedObject.mimeType }),
+  });
+
+  if (role === 'final') await queueLineItemFilePreviewRepair({ fileId: stored.linkedRecord.id, organizationId, actorUserId: createdByUserId }).completion;
+  return stored.linkedRecord;
+}
+export async function linkPrepressOriginal(tx: StaffOperationTransaction, params: Omit<PrepressUpload, 'buffer' | 'mimeType'>,
+  stored: { fileRecordId: string; storagePath: string; storageKey: string | null; bucket: string | null; sizeBytes: number; mimeType: string }) {
+      const { organizationId, orderId, lineItemId, productionRunId, prepressSessionId, role, tag, productionQuantity, productionGroupId, sourceArtworkSide,
+        sourceArtworkOrigin, originalFilename, createdByUserId } = params;
       if (role === "original") {
         await canonicalArtworkWriteService.attachSourceArtwork({
           tx,
           organizationId,
           orderId,
           lineItemId,
-          fileRecordId: result.fileRecord.id,
+          fileRecordId: stored.fileRecordId,
           side: sourceArtworkSide ?? "na",
           actorUserId: createdByUserId,
           origin: sourceArtworkOrigin ?? "staff_upload",
@@ -534,35 +545,23 @@ export async function uploadLineItemFile(params: {
         lineItemId,
         productionRunId: productionRunId ?? null,
         prepressSessionId: prepressSessionId || null,
-        fileRecordId: result.fileRecord.id,
+        fileRecordId: stored.fileRecordId,
         role,
         status: "active",
         tag: tag || null,
         productionQuantity: resolvedProductionQuantity,
         productionGroupId: role === "final" ? productionGroupId ?? null : null,
         sourceArtworkSide: sourceArtworkSide ?? null,
-        storageBucket: result.storedObject.bucket,
-        storagePath,
-        storageKey: result.storedObject.objectKey ?? result.storedObject.localPathRef,
+        storageBucket: stored.bucket,
+        storagePath: stored.storagePath,
+        storageKey: stored.storageKey,
         originalFilename,
-        mimeType: result.storedObject.mimeType,
-        sizeBytes: result.storedObject.sizeBytes,
+        mimeType: stored.mimeType,
+        sizeBytes: stored.sizeBytes,
         supersedesFileId: null,
         createdByUserId,
       }).returning();
       return inserted;
-    },
-  });
-
-  if (role === "final") {
-    await queueLineItemFilePreviewRepair({
-      fileId: stored.linkedRecord.id,
-      organizationId,
-      actorUserId: createdByUserId,
-    }).completion;
-  }
-
-  return stored.linkedRecord;
 }
 
 /**
@@ -1366,14 +1365,19 @@ export async function replaceLineItemFile(params: {
     createdByUserId,
   });
 
-  // Mark old file as superseded
-  await db
+  await db.transaction(tx => supersedePrepressFile(tx, existingFile, newFile, createdByUserId));
+  return newFile;
+}
+export async function supersedePrepressFile(tx: StaffOperationTransaction, existingFile: LineItemFile, newFile: LineItemFile, createdByUserId: string) {
+  const { organizationId, id: fileId } = existingFile;
+  const [changed] = await tx
     .update(lineItemFiles)
     .set({ status: "superseded" })
-    .where(eq(lineItemFiles.id, fileId));
+    .where(and(eq(lineItemFiles.organizationId, organizationId), eq(lineItemFiles.id, fileId), eq(lineItemFiles.status, 'active'))).returning({ id: lineItemFiles.id });
+  if (!changed) throw Object.assign(new Error('Cannot replace superseded file'), { statusCode: 409 });
 
   // Update new file to reference old
-  await db
+  await tx
     .update(lineItemFiles)
     .set({ supersedesFileId: fileId })
     .where(eq(lineItemFiles.id, newFile.id));
@@ -1385,7 +1389,6 @@ export async function replaceLineItemFile(params: {
   if (existingFile.role === "original" && existingFile.fileRecordId && newFile.fileRecordId) {
     const replacedFileRecordId = existingFile.fileRecordId;
     const replacementFileRecordId = newFile.fileRecordId;
-    await db.transaction(async (tx) => {
       const [replacementArtwork] = await tx
         .select({ id: lineItemArtwork.id })
         .from(lineItemArtwork)
@@ -1417,10 +1420,7 @@ export async function replaceLineItemFile(params: {
           actorUserId: createdByUserId,
         });
       }
-    });
   }
-
-  return newFile;
 }
 
 /**
@@ -1890,6 +1890,8 @@ export async function ensureFinalArtworkForLineItem(params: {
   prepressSessionId?: string | null;
   createdByUserId: string;
   forcePromoteArtwork?: boolean;
+  existingFinalsTransaction?: StaffOperationTransaction;
+  existingFinalsOnly?: boolean;
 }): Promise<EnsuredFinalArtworkResult | null> {
   const { organizationId, orderId, lineItemId, prepressSessionId, createdByUserId, forcePromoteArtwork = false } = params;
   const namingPolicy = await getFileUploadNamingPolicy(organizationId);
@@ -1898,7 +1900,8 @@ export async function ensureFinalArtworkForLineItem(params: {
   // prepress upload label preference is optional.
   const defaultFinalTag = "final_print";
 
-  const existingFinals = await db
+  const runner = params.existingFinalsTransaction ?? db;
+  const existingFinals = await runner
     .select()
     .from(lineItemFiles)
     .where(
@@ -1914,7 +1917,7 @@ export async function ensureFinalArtworkForLineItem(params: {
   if (existingFinals[0] && !forcePromoteArtwork) {
     const finalizedExistingFiles = await Promise.all(existingFinals.map(async (file) => {
       if (file.tag) return file;
-      const [updated] = await db
+      const [updated] = await runner
         .update(lineItemFiles)
         .set({ tag: defaultFinalTag })
         .where(and(eq(lineItemFiles.id, file.id), eq(lineItemFiles.organizationId, organizationId)))
@@ -1928,6 +1931,7 @@ export async function ensureFinalArtworkForLineItem(params: {
       created: false,
     };
   }
+  if (params.existingFinalsOnly) return null;
 
   const [lineItem] = await db
     .select({

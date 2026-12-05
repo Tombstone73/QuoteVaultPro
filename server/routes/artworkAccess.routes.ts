@@ -1,5 +1,6 @@
 import type { Express, RequestHandler } from "express";
 import { z } from "zod";
+import { defineStaffRead, staffOperationsFor } from "../operations";
 import { getRequestOrganizationId } from "../tenantContext";
 import { ArtworkOriginalAccessError, readArtworkFileForOrganization, type ArtworkAccessVariant } from "../services/artwork/ArtworkFileAccessService";
 import { requestArtworkDerivativeRecovery } from "../services/artwork/requestArtworkDerivativeRecovery";
@@ -15,19 +16,30 @@ export function registerArtworkAccessRoutes(app: Express, middleware: {
 } = {}): void {
   const readArtwork = dependencies.readArtworkFileForOrganization ?? readArtworkFileForOrganization;
   const requestRecovery = dependencies.requestArtworkDerivativeRecovery ?? requestArtworkDerivativeRecovery;
+  const sourceSchema = z.union([
+    z.object({ uploadId: z.string().uuid() }).strict(),
+    z.object({ fileRecordId: z.string().regex(/^[a-zA-Z0-9_-]{1,200}$/) }).strict(),
+  ]);
+  async function dimensions(organizationId: string, userId: string, source: z.infer<typeof sourceSchema>) {
+    const inspect = dependencies.inspectArtworkPdfSize ?? (await import("../services/artwork/ArtworkPdfSizeService")).inspectArtworkPdfSize;
+    return inspect({ organizationId, userId, source });
+  }
+  staffOperationsFor(app).register(defineStaffRead({ id: "artwork.pdfDimensions", description: "Inspect dimensions of an owned finalized upload or currently attached tenant PDF.",
+    transports: [{ method: "POST", path: "/api/artwork/pdf-size" }], input: z.object({ source: sourceSchema }).strict(),
+    available: () => true, authorize: () => {}, async read(actor, { source }) {
+      try { return await dimensions(actor.organizationId, actor.userId, source); }
+      catch { throw new Error("Dimensions unavailable."); }
+    },
+  }));
   app.post("/api/artwork/pdf-size", middleware.isAuthenticated, middleware.tenantContext, async (req: any, res) => {
     if (!middleware.assertInternalUser(req, res)) return;
     const organizationId = getRequestOrganizationId(req);
     const userId = req.user?.id ?? req.user?.claims?.sub;
-    const source = z.union([
-      z.object({ uploadId: z.string().uuid() }).strict(),
-      z.object({ fileRecordId: z.string().regex(/^[a-zA-Z0-9_-]{1,200}$/) }).strict(),
-    ]).safeParse(req.body);
+    const source = sourceSchema.safeParse(req.body);
     if (!organizationId || !userId || !source.success) return res.status(400).json({ message: "Dimensions unavailable." });
     res.setHeader("Cache-Control", "no-store");
     try {
-      const inspect = dependencies.inspectArtworkPdfSize ?? (await import("../services/artwork/ArtworkPdfSizeService")).inspectArtworkPdfSize;
-      const analysis = await inspect({ organizationId, userId, source: source.data });
+      const analysis = await dimensions(organizationId, userId, source.data);
       if (!analysis) return res.status(404).json({ message: "Dimensions unavailable." });
       return res.json({ success: true, data: { analysis } });
     } catch {

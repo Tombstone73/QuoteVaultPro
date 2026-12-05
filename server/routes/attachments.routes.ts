@@ -13,6 +13,8 @@
  */
 
 import type { Express, RequestHandler } from "express";
+import { customerUploadReviewSchema, customerUploadPromotionSchema, reviewQuoteUpload, promoteQuoteUpload, listQuoteAttachments, quoteDocuments } from '../operations/quoteUploads';
+import { StaffOperationError, staffOperationsFor } from '../operations';
 import path from "path";
 import { Readable } from "stream";
 import { EPS_PREVIEW_UNSUPPORTED, isEpsArtwork } from '@shared/artworkPreview';
@@ -197,15 +199,6 @@ const portalAttachmentVisibilitySchema = z.object({
   portalDescription: z.string().trim().max(2000).optional().nullable(),
 });
 
-const customerUploadReviewSchema = z.object({
-  status: z.enum(["accepted", "rejected"]),
-  reviewNote: z.string().trim().max(2000).optional().nullable(),
-});
-
-const customerUploadPromotionSchema = z.object({
-  promotion: z.literal("reference"),
-  confirmPromotion: z.literal(true),
-});
 
 function assertInternalStaffUser(req: any, res: any): boolean {
   if (req.user?.role === "customer" || !req.orgRole) {
@@ -288,6 +281,9 @@ export async function registerAttachmentRoutes(
   }
 ) {
   const { isAuthenticated, isAdmin, platformIsAdmin, tenantContext: tenantContextMiddleware } = middleware;
+  staffOperationsFor(app).register(reviewQuoteUpload);
+  staffOperationsFor(app).register(promoteQuoteUpload);
+  staffOperationsFor(app).register(quoteDocuments);
 
   app.patch("/api/quotes/:quoteId/line-items/:lineItemId/attachments/:attachmentId/artwork-allocation", isAuthenticated, tenantContextMiddleware, async (req: any, res) => {
     const organizationId = getRequestOrganizationId(req);
@@ -2106,33 +2102,14 @@ export async function registerAttachmentRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
 
-      // Validate quote belongs to org (prevents cross-tenant access)
-      const [quote] = await db
-        .select({ id: quotes.id })
-        .from(quotes)
-        .where(and(eq(quotes.id, quoteId), eq(quotes.organizationId, organizationId)))
-        .limit(1);
-      if (!quote) return res.status(404).json({ error: "Quote not found" });
-
-      // Build where clause - optionally include line item attachments
-      const whereConditions = [eq(quoteAttachments.quoteId, quoteId), eq(quoteAttachments.organizationId, organizationId)];
-
-      // If includeLineItems is not explicitly true, filter to quote-level only (backward compatible)
-      if (includeLineItems !== "true") {
-        whereConditions.push(isNull(quoteAttachments.quoteLineItemId));
-      }
-
-      const files = await db
-        .select()
-        .from(quoteAttachments)
-        .where(and(...whereConditions))
-        .orderBy(desc(quoteAttachments.createdAt));
+      const files = await listQuoteAttachments(organizationId, quoteId, includeLineItems === 'true');
 
       const logOnce = createRequestLogOnce();
       const enrichedFiles = await Promise.all(files.map((f) => enrichAttachmentWithUrls(f, { logOnce })));
       return res.json({ success: true, data: enrichedFiles });
     } catch (error) {
       console.error("[QuoteAttachments:GET] Error:", error);
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ error: error.message });
       return res.status(500).json({ error: "Failed to fetch quote attachments" });
     }
   });

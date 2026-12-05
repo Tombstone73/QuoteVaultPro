@@ -198,6 +198,35 @@ test('Prepress prepares and completes pending proof work before explicit release
   expect((await owners(f.line.id))[0].stationKey).toBe('flatbed');
 });
 
+test('reviewed prepress start and completion roll back together with line ownership and audit', async () => {
+  const { staffOperationsFor } = await import('../operations');
+  const { withOperationalEventScope } = await import('../services/operationalDependencyEvents');
+  const registry = staffOperationsFor(app), staff = { organizationId: org, userId: actor, organizationRole: 'admin', permissions: [] };
+  const f = await fixture(true);
+  await db.insert(lineItemFiles).values({ organizationId: org, orderId: f.order.id, lineItemId: f.line.id, fileRecordId: f.file.id,
+    role: 'final', sourceArtworkSide: 'front', productionQuantity: 1, storagePath: 'synthetic/art.pdf', originalFilename: 'art.pdf', mimeType: 'application/pdf', sizeBytes: 10, createdByUserId: actor });
+  async function reviewed(op: string, input: Record<string,string>, rollback: boolean) {
+    const snapshot = await registry.preview(op, staff, input);
+    return withOperationalEventScope(() => db.transaction(async tx => {
+      expect(await registry.preview(op, staff, input, tx)).toEqual(snapshot);
+      const result = await registry.execute(op, staff, input, tx);
+      if (rollback) throw Error('synthetic receipt rollback');
+      return result;
+    }));
+  }
+  const sessions = () => db.select().from(prepressSessions).where(eq(prepressSessions.lineItemId, f.line.id));
+  const input = { lineItemId: f.line.id };
+  await expect(reviewed('prepress.startSession', input, true)).rejects.toThrow('synthetic receipt rollback');
+  expect(await sessions()).toHaveLength(0);
+  await reviewed('prepress.startSession', input, false);
+  const [session] = await sessions();
+  await expect(reviewed('prepress.completeSession', { sessionId: session.id }, true)).rejects.toThrow('synthetic receipt rollback');
+  expect((await sessions())[0].status).toBe('active');
+  await reviewed('prepress.completeSession', { sessionId: session.id }, false);
+  expect((await sessions())[0].status).toBe('complete');
+  expect((await db.select().from(orderLineItems).where(eq(orderLineItems.id, f.line.id)))[0].workflowState).toBe('awaiting_proof_approval');
+});
+
 test('release racing with approval neither reroutes twice nor loses approval', async () => {
   const f = await fixture(), body = await command(f.line.id);
   const results = await Promise.allSettled([release(f.line.id, body), db.transaction(tx => proofing.recordProofResponse(tx, { organizationId: org, proofVersionId: f.version.id, decision: 'approved', responderSource: 'customer' }))]);

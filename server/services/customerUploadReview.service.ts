@@ -1,6 +1,7 @@
 import { and, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 
 import { db } from "../db";
+import type { StaffOperationTransaction } from '../operations';
 import { applyArtworkSideAssignmentToSpecs } from "@shared/artworkSideAssignment";
 import { auditLogs, lineItemFiles, orderAttachments, orderLineItems, orders, quoteAttachments, quotes } from "@shared/schema";
 import { getConflictingArtworkSides, type OrderArtworkSide } from "./orderLineItemArtworkAssignmentService";
@@ -41,8 +42,8 @@ function normalizeNote(value: string | null | undefined): string | null {
  * Reviews a portal customer upload without changing attachment usage or
  * quote/order workflow state. Promotion is deliberately a separate action.
  */
-export async function reviewCustomerUpload(input: ReviewCustomerUploadInput) {
-  return db.transaction(async (tx) => {
+export async function reviewCustomerUpload(input: ReviewCustomerUploadInput, transaction?: StaffOperationTransaction) {
+  const run = async (tx: StaffOperationTransaction) => {
     const entity = input.entityType === "quote"
       ? await tx
         .select({ id: quotes.id })
@@ -106,17 +107,19 @@ export async function reviewCustomerUpload(input: ReviewCustomerUploadInput) {
           eq(quoteAttachments.id, input.attachmentId),
           eq(quoteAttachments.quoteId, input.entityId),
           eq(quoteAttachments.organizationId, input.organizationId),
+          eq(quoteAttachments.customerUploadReviewStatus, 'pending_review'),
+          eq(quoteAttachments.portalFileCategory, 'customer_upload'),
+          isNull(quoteAttachments.quoteLineItemId),
         ))
         .returning()
       : await tx
         .update(orderAttachments)
         .set(commonPatch)
-        .where(and(eq(orderAttachments.id, input.attachmentId), eq(orderAttachments.orderId, input.entityId)))
+        .where(and(eq(orderAttachments.id, input.attachmentId), eq(orderAttachments.orderId, input.entityId),
+          eq(orderAttachments.customerUploadReviewStatus, 'pending_review'), eq(orderAttachments.portalFileCategory, 'customer_upload'), isNull(orderAttachments.orderLineItemId)))
         .returning();
 
-    if (!updated) {
-      throw new CustomerUploadReviewError(404, "Customer upload not found.");
-    }
+    if (!updated) throw new CustomerUploadReviewError(409, 'Customer upload changed before the review was saved.');
 
     await tx.insert(auditLogs).values({
       organizationId: input.organizationId,
@@ -146,7 +149,8 @@ export async function reviewCustomerUpload(input: ReviewCustomerUploadInput) {
     });
 
     return updated;
-  });
+  };
+  return transaction ? run(transaction) : db.transaction(run);
 }
 
 export type PromoteCustomerUploadInput = {
@@ -166,12 +170,12 @@ export type PromoteCustomerUploadInput = {
  * This only updates attachment metadata; it never assigns a line item, makes
  * artwork primary/final, or advances a quote/order workflow.
  */
-export async function promoteCustomerUpload(input: PromoteCustomerUploadInput) {
+export async function promoteCustomerUpload(input: PromoteCustomerUploadInput, transaction?: StaffOperationTransaction) {
   if (input.entityType === "quote" && input.promotion === "artwork") {
     throw new CustomerUploadReviewError(400, "Quote uploads can only be promoted as approved references.");
   }
 
-  return db.transaction(async (tx) => {
+  const run = async (tx: StaffOperationTransaction) => {
     const entity = input.entityType === "quote"
       ? await tx
         .select({ id: quotes.id })
@@ -293,7 +297,8 @@ export async function promoteCustomerUpload(input: PromoteCustomerUploadInput) {
     });
 
     return updated;
-  });
+  };
+  return transaction ? run(transaction) : db.transaction(run);
 }
 
 export type AssignPromotedCustomerUploadInput = {

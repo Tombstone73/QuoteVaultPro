@@ -58,6 +58,96 @@ async function fixture() {
   return { order, line, stored };
 }
 const generate = (lineId: string, key = randomUUID()) => request(app).post(`/api/proofing/line-item/${lineId}/versions`).set("Idempotency-Key", key).send({ mode: "generated" });
+test('reviewed proof delivery never submits before commit or replays a committed submission', async () => {
+  const { staffOperationsFor } = await import('../operations');
+  const { withOperationalEventScope } = await import('../services/operationalDependencyEvents');
+  const { deliverQueuedStaffProof } = await import('../services/proofEmailDelivery');
+  const { emailService } = await import('../emailService');
+  const fake = jest.spyOn(emailService, 'sendEmail').mockResolvedValue('offline-proof-receipt');
+  const oldOrigin = process.env.APP_PUBLIC_WEB_ORIGIN;
+  process.env.APP_PUBLIC_WEB_ORIGIN = 'https://proof.example.invalid';
+  try {
+    const f = await fixture();
+    await db.update(schema.customers).set({ email: 'proof-review@example.invalid' }).where(eq(schema.customers.id, customer));
+    const version = (await generate(f.line.id)).body.data.proofVersion;
+    const registry = staffOperationsFor(app), input = { proofVersionId: version.id }, operator = { organizationId: org, userId: actor, organizationRole: 'admin', permissions: [] };
+    const snapshot = await registry.preview('proofing.sendForReview', operator, input);
+    expect(snapshot.preview.details.recipient).toBe('proof-review@example.invalid');
+    expect(JSON.stringify(snapshot)).not.toMatch(/\/portal\/proof\/|rawToken|storageKey/);
+    const apply = (rollback: boolean) => withOperationalEventScope(() => db.transaction(async tx => {
+      expect(await registry.preview('proofing.sendForReview', operator, input, tx)).toEqual(snapshot);
+      await registry.execute('proofing.sendForReview', operator, input, tx);
+      expect(fake).not.toHaveBeenCalled();
+      if (rollback) throw Error('synthetic receipt failure');
+    }));
+    const attempts = () => db.select().from(schema.auditLogs).where(and(eq(schema.auditLogs.entityType, 'proof_email_delivery'), eq(schema.auditLogs.entityId, version.id)));
+    await expect(apply(true)).rejects.toThrow('synthetic receipt failure');
+    expect(await attempts()).toHaveLength(0);
+    expect(fake).not.toHaveBeenCalled();
+    await apply(false);
+    const [attempt] = await attempts();
+    expect(attempt.newValues).toMatchObject({ status: 'accepted' });
+    expect(JSON.stringify(attempt.newValues)).not.toMatch(/\/portal\/proof\/|rawToken/);
+    await deliverQueuedStaffProof(attempt.id);
+    expect(fake).toHaveBeenCalledTimes(1);
+  } finally { fake.mockRestore(); if (oldOrigin === undefined) delete process.env.APP_PUBLIC_WEB_ORIGIN; else process.env.APP_PUBLIC_WEB_ORIGIN = oldOrigin; }
+}, 120000);
+
+test('scoped staged originals link and replace atomically without exposing storage or file bytes', async () => {
+  const { staffOperationsFor } = await import('../operations');
+  const { stagePrepressOriginal } = await import('../operations/prepressOriginals');
+  const { registerPrepressFileRoutes } = await import('../routes/prepressFiles.routes');
+  const filesApp = express(), pass = (_req:any, _res:any, next:any) => next();
+  registerPrepressFileRoutes(filesApp, { isAuthenticated: pass, tenantContext: pass, assertInternalUser: () => true });
+  const registry = staffOperationsFor(filesApp), operator = { organizationId: org, userId: actor, organizationRole: 'admin', permissions: [] };
+  const f = await fixture();
+  const stage = (bytes: string) => stagePrepressOriginal(operator, f.line.id, Buffer.from(bytes), 'reference.txt', 'text/plain');
+  const removed = await stage('old-original');
+  const current = await stage('current-original');
+  const input = { sourceId: current.sourceId, lineItemId: f.line.id, role: 'reference' };
+  await expect(registry.preview('prepress.uploadFile', operator, { ...input, sourceId: removed.sourceId })).rejects.toThrow();
+  await expect(registry.preview('prepress.uploadFile', { ...operator, userId: randomUUID() }, input)).rejects.toThrow();
+  const snapshot = await registry.preview('prepress.uploadFile', operator, input);
+  expect(JSON.stringify(snapshot)).not.toMatch(/current-original|storagePath|localPathRef|objectKey/);
+  const file = await db.transaction(tx => registry.execute('prepress.uploadFile', operator, input, tx)) as { fileId: string };
+  const replacement = await stage('replacement-original');
+  const next = { sourceId: replacement.sourceId, fileId: file.fileId };
+  const apply = (rollback: boolean) => db.transaction(async tx => { await registry.execute('prepress.replaceFile', operator, next, tx); if (rollback) throw Error('synthetic failure'); });
+  const list = () => registry.read('prepress.listFiles', operator, { lineItemId: f.line.id });
+  await expect(apply(true)).rejects.toThrow('synthetic failure');
+  expect(await list()).toMatchObject([{ fileId: file.fileId, authenticatedUrl: `/api/prepress/files/${file.fileId}/download` }]);
+  await apply(false);
+  const links = await db.select().from(schema.lineItemFiles).where(eq(schema.lineItemFiles.lineItemId, f.line.id));
+  expect(links.find(row => row.id === file.fileId)?.status).toBe('superseded');
+  expect(links.find(row => row.status === 'active')?.supersedesFileId).toBe(file.fileId);
+}, 120000);
+test('reviewed uploaded revision commits on success and rolls back the version, supersession and audit together', async () => {
+  const { staffOperationsFor } = await import('../operations');
+  const { withOperationalEventScope } = await import('../services/operationalDependencyEvents');
+  const f = await fixture();
+  const original = (await generate(f.line.id)).body.data.proofVersion;
+  const operator = { organizationId: org, userId: actor, organizationRole: 'admin', permissions: [] };
+  const registry = staffOperationsFor(app), operation = 'proofing.reviseUploadedDraft';
+  const input = { lineItemId: f.line.id, attachmentId: original.proofFileId, revisesProofVersionId: original.id };
+  const preview = await registry.preview(operation, operator, input);
+  await expect(registry.preview(operation, { ...operator, organizationId: randomUUID() }, input)).rejects.toThrow();
+  const apply = (rollback: boolean) => withOperationalEventScope(() => db.transaction(async tx => {
+    expect(await registry.preview(operation, operator, input, tx)).toEqual(preview);
+    const result = await registry.execute(operation, operator, input, tx);
+    if (rollback) throw Error('synthetic receipt failure');
+    return result;
+  }));
+  const versions = () => db.select().from(schema.lineItemProofVersions).where(eq(schema.lineItemProofVersions.lineItemId, f.line.id));
+  const audit = () => db.select({ id: schema.auditLogs.id }).from(schema.auditLogs).where(and(eq(schema.auditLogs.organizationId, org), eq(schema.auditLogs.entityType, 'line_item_proof_version')));
+  const before = await audit();
+  await expect(apply(true)).rejects.toThrow('synthetic receipt failure');
+  expect(await versions()).toMatchObject([{ id: original.id, status: 'draft' }]);
+  expect(await audit()).toHaveLength(before.length);
+  await apply(false);
+  expect((await versions()).map(v => v.status).sort()).toEqual(['draft', 'superseded']);
+  expect(await audit()).toHaveLength(before.length + 1);
+  await expect(registry.preview(operation, operator, input)).rejects.toThrow();
+}, 120000);
 test("generation stores a readable PDF; concurrent/replayed requests create one version; authenticated access and history stay exact", async () => {
   const f = await fixture(), key = randomUUID();
   const responses = await Promise.all([generate(f.line.id, key), generate(f.line.id, key)]);

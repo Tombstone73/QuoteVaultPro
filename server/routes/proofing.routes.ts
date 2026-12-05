@@ -1,6 +1,8 @@
 import { claimProofEmailDelivery, deliverProofEmail } from "../services/proofEmailDelivery";
 import { runProofGenerationRequest } from "../services/proofGenerationRequest";
 import { getProofVersionFile, readProofVersionFile } from "../services/proofingService";
+import { proofQueue, proofFile, proofResponse, proofDeliveryOperation, firstProofDraft, reviseUploadedProof, auditProofDraft, applyStaffProofResponse, responseBody } from '../operations/proofing';
+import { staffOperationsFor } from '../operations';
 /**
  * proofing.routes.ts — /api/proofing/* routes (internal staff)
  *
@@ -156,6 +158,14 @@ export function registerProofingRoutes(
   }
 ): void {
   const { isAuthenticated, tenantContext, isAdmin, assertInternalUser } = middleware;
+  const operations = staffOperationsFor(app);
+  operations.register(proofQueue);
+  operations.register(proofFile);
+  operations.register(firstProofDraft);
+  operations.register(reviseUploadedProof);
+  operations.register(proofDeliveryOperation(false));
+  operations.register(proofDeliveryOperation(true));
+  operations.register(proofResponse);
 
   app.get("/api/proofing/queue", isAuthenticated, tenantContext, async (req: any, res) => {
     try {
@@ -528,25 +538,8 @@ export function registerProofingRoutes(
           });
         }
 
-        await tx.insert(auditLogs).values({
-          organizationId,
-          userId,
-          userName: req.user?.email || req.user?.name || null,
-          actionType: "CREATE",
-          entityType: "line_item_proof_version",
-          entityId: proofVersion.id,
-          entityName: `Proof v${proofVersion.versionNumber}`,
-          description: `Created ${parsed.data.mode === "generated" ? "generated" : "uploaded"} proof draft v${proofVersion.versionNumber} for line item ${lineItemId}`,
-          newValues: {
-            lineItemId,
-            mode: parsed.data.mode,
-            proofFileId: proofVersion.proofFileId,
-            versionNumber: proofVersion.versionNumber,
-            status: proofVersion.status,
-          },
-          ipAddress: req.ip || null,
-          userAgent: req.headers["user-agent"] || null,
-        } as any);
+        await auditProofDraft(tx, { organizationId, userId, name: req.user?.email || req.user?.name || null,
+          ipAddress: req.ip, userAgent: req.get('user-agent') }, parsed.data.mode, lineItemId, proofVersion);
 
         return { proofVersion, proofing };
       })));
@@ -982,48 +975,16 @@ export function registerProofingRoutes(
       const userId = getUserId(req.user);
       if (!userId) return res.status(401).json({ error: "User ID not found" });
 
-      const parsed = z.object({
-        decision: z.enum(["approved", "rejected", "revision_requested"]),
-        responseNotes: z.string().optional().nullable(),
-        responderName: z.string().optional().nullable(),
-        responderEmail: z.string().optional().nullable(),
-        responderSource: z.string().optional().nullable(),
-      }).safeParse(req.body);
+      const parsed = responseBody.safeParse(req.body);
 
       if (!parsed.success) {
         return res.status(400).json({ error: fromZodError(parsed.error).message });
       }
 
       const result = await withOperationalEventScope(() => db.transaction(async (tx) => {
-        const responseResult = await canonicalProofingOperations.recordResponse(tx, {
-          organizationId,
-          proofVersionId: String(req.params.proofVersionId),
-          actorUserId: userId,
-          responderName: parsed.data.responderName ?? null,
-          responderEmail: parsed.data.responderEmail ?? null,
-          responderSource: parsed.data.responderSource ?? null,
-          decision: parsed.data.decision,
-          responseNotes: parsed.data.responseNotes ?? null,
-        });
-
-        await tx.insert(auditLogs).values({
-          organizationId,
-          userId,
-          userName: req.user?.email || req.user?.name || null,
-          actionType: "CREATE",
-          entityType: "line_item_proof_approval",
-          entityId: responseResult.approval.id,
-          entityName: `Proof response ${responseResult.approval.id}`,
-          description: `Recorded ${responseResult.approval.decision} response for proof version ${responseResult.approval.proofVersionId}`,
-          newValues: {
-            lineItemId: responseResult.approval.lineItemId,
-            proofVersionId: responseResult.approval.proofVersionId,
-            decision: responseResult.approval.decision,
-            workflowState: responseResult.workflowTransition.toState,
-          },
-          ipAddress: req.ip || null,
-          userAgent: req.headers["user-agent"] || null,
-        } as any);
+        const responseResult = await applyStaffProofResponse(tx, { organizationId, userId,
+          name: req.user?.email || req.user?.name || null, ipAddress: req.ip, userAgent: req.get('user-agent') },
+          { ...parsed.data, proofVersionId: String(req.params.proofVersionId) });
 
         const proofing = await resolveLineItemProofingTruth(tx, {
           organizationId,

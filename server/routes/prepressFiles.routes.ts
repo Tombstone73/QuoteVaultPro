@@ -14,7 +14,11 @@
  */
 
 import busboy from "busboy";
+import { z } from 'zod';
+import { defineStaffProtected, defineStaffRead, staffActorFromRequest, staffOperationsFor, StaffOperationError, type StaffOperationTransaction } from '../operations';
 import type { Express } from "express";
+import { raw } from 'express';
+import { prepressOriginalOperation, stagePrepressOriginal } from '../operations/prepressOriginals';
 import { and, eq } from "drizzle-orm";
 import { lineItemFiles, localFileCopyJobs, orderAuditLog, orderLineItems, orders, productionJobs, productionRuns } from "@shared/schema";
 import { db } from "../db";
@@ -62,6 +66,39 @@ export function registerPrepressFileRoutes(
   },
 ): void {
   const { isAuthenticated, tenantContext, assertInternalUser } = middleware;
+  const ops = staffOperationsFor(app);
+  ops.register(prepressOriginalOperation(false));
+  ops.register(prepressOriginalOperation(true));
+  const listFiles = defineStaffRead({ id: 'prepress.listFiles', description: 'List active file links without repairing allocations, loading bytes or requesting previews.',
+    transports: [{ method: 'GET', path: '/api/prepress/line-item/:lineItemId/file-handles' }], input: z.object({ lineItemId: z.string().regex(/^[\w-]{1,200}$/) }).strict(),
+    available: () => true, authorize: () => {}, async read({ organizationId }, { lineItemId }) {
+      const [line] = await db.select({ id: orderLineItems.id }).from(orderLineItems).innerJoin(orders, eq(orders.id, orderLineItems.orderId))
+        .where(and(eq(orderLineItems.id, lineItemId), eq(orders.organizationId, organizationId))).limit(1);
+      if (!line) throw new StaffOperationError(404, 'Line item not found');
+      const f = lineItemFiles;
+      const rows = await db.select({ fileId: f.id, role: f.role, name: f.originalFilename, quantity: f.productionQuantity, tag: f.tag }).from(f)
+        .innerJoin(orderLineItems, and(eq(orderLineItems.id, f.lineItemId), eq(orderLineItems.orderId, f.orderId)))
+        .innerJoin(orders, and(eq(orders.id, f.orderId), eq(orders.organizationId, organizationId)))
+        .where(and(eq(f.organizationId, organizationId), eq(f.lineItemId, lineItemId), eq(f.status, 'active'))).orderBy(f.createdAt, f.id);
+      return rows.map(row => ({ ...row, authenticatedUrl: `/api/prepress/files/${encodeURIComponent(row.fileId)}/download` }));
+    } });
+  ops.register(listFiles);
+  app.get('/api/prepress/line-item/:lineItemId/file-handles', isAuthenticated, tenantContext, async (req: any, res) => {
+    if (!assertInternalUser(req, res)) return;
+    try { return res.json({ success: true, data: await ops.read(listFiles.id, staffActorFromRequest(req), { lineItemId: req.params.lineItemId }) }); }
+    catch (error) { return res.status(error instanceof StaffOperationError ? error.status : 500).json({ error: 'Unable to list prepress files' }); }
+  });
+  app.post('/api/prepress/line-item/:lineItemId/staged-original', isAuthenticated, tenantContext,
+    (req, res, next) => { if (assertInternalUser(req, res)) next(); }, raw({ type: 'application/octet-stream', inflate: false, limit: '250mb' }), async (req: any, res) => {
+      try {
+        if (!Buffer.isBuffer(req.body)) return res.status(400).json({ error: 'A binary original is required' });
+        const data = await stagePrepressOriginal(staffActorFromRequest(req), req.params.lineItemId, req.body, req.get('X-File-Name') || '', req.get('X-File-Type') || 'application/octet-stream');
+        return res.status(201).json({ success: true, data });
+      } catch (error) { return res.status(error instanceof StaffOperationError ? error.status : 422).json({ error: 'Could not stage the prepress original' }); }
+    });
+  ops.register(defineStaffRead({ id: 'prepress.fileNamingPolicy', description: 'Read this organization’s prepress upload naming policy.',
+    transports: [{ method: 'GET', path: '/api/prepress/file-naming-policy' }], input: z.object({}).strict(), available: () => true, authorize: () => {},
+    read: actor => prepressFileService.getFileUploadNamingPolicy(actor.organizationId) }));
   const downloadLineItemFile = middleware.downloadLineItemFile ?? prepressFileService.downloadLineItemFile;
   const downloadProductionFileForJob = middleware.downloadProductionFileForJob ?? prepressFileService.downloadProductionFileForJob;
 
@@ -122,21 +159,7 @@ export function registerPrepressFileRoutes(
     }
   });
 
-  app.patch("/api/prepress/files/:fileId/artwork-allocation", isAuthenticated, tenantContext, async (req: any, res) => {
-    if (!assertInternalUser(req, res)) return;
-    const organizationId = getRequestOrganizationId(req);
-    if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
-    const rawQuantity = req.body?.productionQuantity;
-    const productionQuantity = rawQuantity == null || rawQuantity === "" ? null : Number(rawQuantity);
-    if (productionQuantity !== null && (!Number.isInteger(productionQuantity) || productionQuantity <= 0)) {
-      return res.status(400).json({
-        error: "Production artwork quantity must be a positive whole number, or blank while the draft is incomplete.",
-        code: "INVALID_ARTWORK_ALLOCATION",
-      });
-    }
-
-    try {
-      const result = await db.transaction(async (tx) => {
+  async function allocate(tx: StaffOperationTransaction, organizationId: string, fileId: string, productionQuantity: number | null, userId: string | null, userName: string | null) {
         const [file] = await tx
           .select({
             id: lineItemFiles.id,
@@ -148,8 +171,8 @@ export function registerPrepressFileRoutes(
             productionGroupId: lineItemFiles.productionGroupId,
           })
           .from(lineItemFiles)
-          .where(and(eq(lineItemFiles.id, req.params.fileId), eq(lineItemFiles.organizationId, organizationId)))
-          .limit(1);
+          .where(and(eq(lineItemFiles.id, fileId), eq(lineItemFiles.organizationId, organizationId)))
+          .limit(1).for('update');
         if (!file || file.role !== "final") {
           throw Object.assign(new Error("Production file not found"), { statusCode: 404, code: "PRODUCTION_FILE_NOT_FOUND" });
         }
@@ -201,8 +224,7 @@ export function registerPrepressFileRoutes(
         await tx.insert(orderAuditLog).values({
           orderId: file.orderId,
           orderLineItemId: file.lineItemId,
-          userId: getUserId(req.user) ?? null,
-          userName: `${req.user?.firstName || ""} ${req.user?.lastName || ""}`.trim() || req.user?.email || null,
+           userId, userName,
           actionType: "production_artwork_allocation_updated",
           fromStatus: null,
           toStatus: null,
@@ -217,8 +239,48 @@ export function registerPrepressFileRoutes(
           updated,
           allocation: buildArtworkAllocationStatus({ lineQuantity: lineItem.quantity, members }),
         };
-      });
-
+  }
+  async function allocationTarget(organizationId: string, fileId: string, tx?: StaffOperationTransaction) {
+    const f = lineItemFiles;
+    const q = (tx ?? db).select({ fileId: f.id, lineItemId: f.lineItemId, orderId: f.orderId, fileName: f.originalFilename,
+      fileRecordId: f.fileRecordId, group: f.productionGroupId, currentQuantity: f.productionQuantity, lineQuantity: orderLineItems.quantity, status: f.status }).from(f)
+      .innerJoin(orderLineItems, and(eq(f.lineItemId, orderLineItems.id), eq(f.orderId, orderLineItems.orderId)))
+      .innerJoin(orders, and(eq(orders.id, f.orderId), eq(orders.organizationId, organizationId)))
+      .where(and(eq(f.id, fileId), eq(f.organizationId, organizationId), eq(f.role, 'final'))).limit(1);
+    const [row] = await (tx ? q.for('update') : q);
+    if (!row) throw new StaffOperationError(404, 'Production file not found');
+    return row;
+  }
+  ops.register(defineStaffProtected({ id: 'prepress.setArtworkAllocation', version: '1', description: 'Set or clear the production quantity for an active final file and its allocation group.',
+    transports: [{ method: 'PATCH', path: '/api/prepress/files/:fileId/artwork-allocation' }],
+    input: z.object({ fileId: z.string().regex(/^[\w-]{1,200}$/), productionQuantity: z.number().int().positive().nullable() }).strict(),
+    available: () => true, authorize: () => {}, effects: ['Update production quantity on the active final file or its group', 'Record the change in the order audit log'],
+    async authorizeReceipt(actor, input, tx) { await allocationTarget(actor.organizationId, input.fileId, tx); },
+    async preview(actor, input, tx) {
+      const row = await allocationTarget(actor.organizationId, input.fileId, tx);
+      if (row.status !== 'active') throw new StaffOperationError(409, 'Production file is no longer active');
+      const f = lineItemFiles;
+      const members = await (tx ?? db).select({ fileId: f.id, fileName: f.originalFilename, fileRecordId: f.fileRecordId, currentQuantity: f.productionQuantity }).from(f)
+        .where(and(eq(f.organizationId, actor.organizationId), eq(f.lineItemId, row.lineItemId), eq(f.role, 'final'), eq(f.status, 'active'),
+          row.group ? eq(f.productionGroupId, row.group) : eq(f.id, row.fileId))).orderBy(f.id);
+      const details = { ...row, members, productionQuantity: input.productionQuantity };
+      return { summary: `Update allocation for ${members.length} final file(s) on line ${row.lineItemId}`, revision: JSON.stringify(details), details };
+    }, async execute(actor, input, tx) {
+      await allocate(tx, actor.organizationId, input.fileId, input.productionQuantity, actor.userId, actor.email ?? null);
+      return { fileId: input.fileId, productionQuantity: input.productionQuantity };
+    } }));
+  app.patch("/api/prepress/files/:fileId/artwork-allocation", isAuthenticated, tenantContext, async (req: any, res) => {
+    if (!assertInternalUser(req, res)) return;
+    const organizationId = getRequestOrganizationId(req);
+    if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
+    const rawQuantity = req.body?.productionQuantity;
+    const productionQuantity = rawQuantity == null || rawQuantity === "" ? null : Number(rawQuantity);
+    if (productionQuantity !== null && (!Number.isInteger(productionQuantity) || productionQuantity <= 0)) {
+      return res.status(400).json({ error: "Production artwork quantity must be a positive whole number, or blank while the draft is incomplete.", code: "INVALID_ARTWORK_ALLOCATION" });
+    }
+    try {
+      const result = await db.transaction(tx => allocate(tx, organizationId, req.params.fileId, productionQuantity, getUserId(req.user) ?? null,
+        `${req.user?.firstName || ''} ${req.user?.lastName || ''}`.trim() || req.user?.email || null));
       return res.json({ success: true, data: result.updated, allocation: result.allocation });
     } catch (error: any) {
       const status = error?.statusCode ?? 500;

@@ -1,9 +1,10 @@
 import { getInvoiceEmailDeliveryFailureKind } from "./invoiceEmailDeliveryFailure";
 import { randomUUID } from "node:crypto";
 import { and, desc, eq, sql } from "drizzle-orm";
-import { auditLogs, lineItemProofVersions, orders } from "@shared/schema";
+import { auditLogs, customers, lineItemProofVersions, orders } from "@shared/schema";
 import { db } from "../db";
 import { emailService } from "../emailService";
+import { createProofAccessToken } from './proofAccessTokenService';
 
 export type ProofDelivery = { status: "pending" | "accepted" | "failed" | "unknown"; retryable: boolean; message: string };
 
@@ -54,4 +55,33 @@ export async function deliverProofEmail(input: { organizationId: string; attempt
   await db.update(auditLogs).set({ newValues: sql`coalesce(${auditLogs.newValues}, '{}'::jsonb) || ${JSON.stringify(delivery)}::jsonb`, description: `Proof email delivery ${delivery.status}` })
     .where(and(eq(auditLogs.organizationId, input.organizationId), eq(auditLogs.id, input.attemptId)));
   return delivery;
+}
+
+// Queued attempts contain only the reviewed destination and immutable proof identity.
+// The customer credential is generated privately during dispatch, never saved in queue payloads.
+export async function deliverQueuedStaffProof(attemptId?: string) {
+  const job = await db.transaction(async tx => {
+    const [attempt] = await tx.select().from(auditLogs).where(and(eq(auditLogs.entityType, 'proof_email_delivery'),
+      sql`${auditLogs.newValues}->>'dispatch' = 'queued'`, sql`${auditLogs.newValues}->>'status' = 'pending'`, attemptId ? eq(auditLogs.id, attemptId) : undefined))
+      .orderBy(auditLogs.createdAt).limit(1).for('update', { skipLocked: true });
+    if (!attempt?.entityId || !attempt.userId) return;
+    const payload = attempt.newValues as { recipient: string; proofFileId: string; customerId: string; origin: string };
+    const [current] = await tx.select({ version: lineItemProofVersions, customerId: orders.customerId }).from(lineItemProofVersions)
+      .innerJoin(orders, and(eq(orders.id, lineItemProofVersions.orderId), eq(orders.organizationId, attempt.organizationId)))
+      .innerJoin(customers, and(eq(customers.id, orders.customerId), eq(customers.organizationId, attempt.organizationId)))
+      .where(and(eq(lineItemProofVersions.id, attempt.entityId), eq(lineItemProofVersions.organizationId, attempt.organizationId))).limit(1).for('update');
+    if (!current || current.version.status !== 'awaiting_response' || current.version.proofFileId !== payload.proofFileId || current.customerId !== payload.customerId || current.version.sentToEmail !== payload.recipient) {
+      await tx.update(auditLogs).set({ newValues: { ...payload, dispatch: 'cancelled', status: 'failed', retryable: false, message: 'Proof or recipient changed before delivery.' } }).where(eq(auditLogs.id, attempt.id));
+      return;
+    }
+    const token = await createProofAccessToken(tx, { organizationId: attempt.organizationId, proofVersionId: attempt.entityId, lineItemId: current.version.lineItemId,
+      expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000), createdBy: attempt.userId });
+    // Never automatically retry a submitting attempt: the provider might already have accepted it.
+    await tx.update(auditLogs).set({ newValues: sql`${auditLogs.newValues} || '{"dispatch":"submitting"}'::jsonb` }).where(eq(auditLogs.id, attempt.id));
+    return { organizationId: attempt.organizationId, attemptId: attempt.id, to: payload.recipient, version: current.version.versionNumber,
+      link: `${payload.origin}/portal/proof/${encodeURIComponent(token.rawToken)}` };
+  });
+  if (!job) return;
+  return deliverProofEmail({ organizationId: job.organizationId, attemptId: job.attemptId, to: job.to, subject: `Proof Ready for Review - Version ${job.version}`,
+    html: `<p>Your proof (version ${job.version}) is ready for review.</p><p><a href="${job.link}">Review Proof</a></p>` });
 }
