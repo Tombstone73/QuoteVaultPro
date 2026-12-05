@@ -169,6 +169,7 @@ export async function listPortalFollowUpItems(
 }
 
 export async function updatePortalFollowUpStatus(
+  tx: import('../operations').StaffOperationTransaction,
   organizationId: string,
   id: string,
   status: PortalFollowUpStatus,
@@ -184,7 +185,7 @@ export async function updatePortalFollowUpStatus(
   if (status === "completed") values.resolvedAt = now;
   if (status === "new") values.resolvedAt = null;
 
-  const [updated] = await db
+  const [updated] = await tx
     .update(portalFollowUpItems)
     .set(values as any)
     .where(and(eq(portalFollowUpItems.organizationId, organizationId), eq(portalFollowUpItems.id, id)))
