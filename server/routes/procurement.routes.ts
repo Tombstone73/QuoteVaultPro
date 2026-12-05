@@ -40,6 +40,7 @@ import { z } from "zod";
 import { storage } from "../storage";
 import { getRequestOrganizationId } from "../tenantContext";
 import { registerVendorOperations } from '../services/purchasing/vendorOperations';
+import { vendorProfile, purchaseOrderProfile } from '../services/purchasing/detailViews';
 
 function getUserId(user: any): string | undefined {
   return user?.claims?.sub || user?.id;
@@ -76,6 +77,8 @@ export function registerProcurementRoutes(
   const { isAuthenticated, tenantContext, isAdminOrOwner } = middleware;
   const operations = registerPurchaseOrderOperations(app);
   registerVendorOperations(operations);
+  operations.register(vendorProfile);
+  operations.register(purchaseOrderProfile);
   registerPurchaseOrderEmail(operations);
   registerVendorDocumentOperation(operations,readCurrentDocumentOriginal);
   const save = (action: string, req: Request, input: unknown) => {
@@ -108,7 +111,9 @@ export function registerProcurementRoutes(
     try {
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ error: 'Missing organization context' });
-      const vendor = await operations.read('vendors.detail',staffActorFromRequest(req),{vendorId:req.params.id});
+      const actor = staffActorFromRequest(req);
+      const vendor = req.query.view === 'profile' ? await operations.read(vendorProfile.id, actor, { id: req.params.id })
+        : await operations.read('vendors.detail', actor, { vendorId: req.params.id });
       if (!vendor) return res.status(404).json({ error: 'Vendor not found' });
       res.json({ success: true, data: vendor });
     } catch (error) {
@@ -203,7 +208,9 @@ export function registerProcurementRoutes(
     try {
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ error: 'Missing organization context' });
-      const po = await operations.read('purchase_orders.detail',staffActorFromRequest(req),{purchaseOrderId:req.params.id});
+      const actor = staffActorFromRequest(req);
+      const po = req.query.view === 'profile' ? await operations.read(purchaseOrderProfile.id, actor, { id: req.params.id })
+        : await operations.read('purchase_orders.detail', actor, { purchaseOrderId: req.params.id });
       if (!po) return res.status(404).json({ error: 'Purchase order not found' });
       res.json({ success: true, data: po });
     } catch (error) {

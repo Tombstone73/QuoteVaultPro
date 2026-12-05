@@ -1,9 +1,10 @@
 import {
-  vendorSearchInputSchema, vendorSearchResultSchema, vendorGetInputSchema, vendorGetResultSchema,
-  purchaseOrderSearchInputSchema, purchaseOrderSearchResultSchema, purchaseOrderGetInputSchema, purchaseOrderGetResultSchema,
+  vendorSearchInputSchema, vendorSearchResultSchema, vendorGetInputSchema,
+  purchaseOrderSearchInputSchema, purchaseOrderSearchResultSchema, purchaseOrderGetInputSchema,
 } from "@shared/purchasingReadContracts";
 import { storage } from "../../storage";
 import type { AssistantToolAdapters } from "./toolRegistry";
+import { readVendorProfile, readPurchaseOrderProfile } from '../purchasing/detailViews';
 
 type PurchasingReads = Pick<typeof storage, "getVendors" | "getVendorById" | "getPurchaseOrders" | "getPurchaseOrderWithLines">;
 const date = (value: Date | string | null | undefined) => value ? new Date(value).toISOString() : null;
@@ -26,13 +27,8 @@ export function createPurchasingReadToolAdapters(repo: PurchasingReads = storage
     } },
     "vendors.get": { async execute(raw, context) {
       const { id } = vendorGetInputSchema.parse(raw);
-      const item = await repo.getVendorById(context.scope.organizationId, id);
-      if (!item) return { status: "not_found", data: null };
-      const data = vendorGetResultSchema.parse({ vendor: { id: item.id, name: item.name, isActive: item.isActive,
-        email: item.email, phone: item.phone, salesRepName: item.salesRepName, salesRepEmail: item.salesRepEmail,
-        salesRepPhone: item.salesRepPhone, website: item.website, notes: item.notes, paymentTerms: item.paymentTerms,
-        defaultLeadTimeDays: item.defaultLeadTimeDays, leadTimeText: item.leadTimeText,
-        sourceLink: vendorLink(item.id, item.name) } });
+      const data = await readVendorProfile(repo, context.scope.organizationId, id);
+      if (!data) return { status: "not_found", data: null };
       return { status: "succeeded", data, provenance: { sourceLinks: [{ ...data.vendor.sourceLink,
         entityType: "vendor" as const, entityId: id }], freshness: { capturedAt: new Date().toISOString() } } };
     } },
@@ -52,20 +48,8 @@ export function createPurchasingReadToolAdapters(repo: PurchasingReads = storage
     } },
     "purchase_orders.get": { async execute(raw, context) {
       const { id } = purchaseOrderGetInputSchema.parse(raw);
-      const item = await repo.getPurchaseOrderWithLines(context.scope.organizationId, id);
-      if (!item) return { status: "not_found", data: null };
-      const data = purchaseOrderGetResultSchema.parse({ purchaseOrder: { id: item.id, poNumber: item.poNumber,
-        status: item.status, vendor: item.vendor ? { id: item.vendor.id, name: item.vendor.name } : null,
-        relatedOrder: item.relatedOrder ? { id: item.relatedOrder.id, orderNumber: item.relatedOrder.orderNumber,
-          displayNumber: item.relatedOrder.displayNumber } : null,
-        issueDate: date(item.issueDate), expectedDate: date(item.expectedDate), receivedDate: date(item.receivedDate),
-        grandTotal: item.grandTotal, subtotal: item.subtotal, taxTotal: item.taxTotal, shippingTotal: item.shippingTotal,
-        actualTotal: item.actualTotal, notes: item.notes,
-        itemSummary: item.lineItems.slice(0, 2).map((line) => line.description).join(", ") || null,
-        sourceLink: poLink(item.id, item.poNumber),
-        lineItems: item.lineItems.map((line) => ({ id: line.id, description: line.description, vendorSku: line.vendorSku,
-          materialId: line.materialId, quantityOrdered: line.quantityOrdered, quantityReceived: line.quantityReceived,
-          unitCost: line.unitCost, lineTotal: line.lineTotal, notes: line.notes })) } });
+      const data = await readPurchaseOrderProfile(repo, context.scope.organizationId, id);
+      if (!data) return { status: "not_found", data: null };
       return { status: "succeeded", data, provenance: { sourceLinks: [{ ...data.purchaseOrder.sourceLink,
         entityType: "purchase_order" as const, entityId: id }], freshness: { capturedAt: new Date().toISOString() } } };
     } },

@@ -9,6 +9,7 @@ import { StaffInputValidationError, StaffOperationError, type StaffOperationActo
 import { makeNativeOperationCard } from './execution/nativeOperationReview';
 import type { NativeHistoryCheck } from '@shared/assistantOperatorEvidence';
 import { captureCatalogCheck, captureInspectCheck } from './nativeHistoryAuthority';
+import { releasedObservation } from './operatorAnalysisWorkspace';
 
 const name = z.string().min(1).max(120);
 const discover = z.object({ query: z.string().max(120).optional(), offset: z.number().int().min(0).max(10000).optional(), limit: z.number().int().min(1).max(30).optional() }).strict();
@@ -27,7 +28,7 @@ type AuthorizedOperations = {
 
 function staffActor(context: AssistantOperatorTrustedContext): StaffOperationActor {
   return { ...context.scope, organizationRole: context.actor.organizationRole ?? null, email: context.actor.email,
-    permissions: context.permissions, sourceContext: { conversationId: context.conversationId, activeAttachmentIds: context.activeAttachmentIds ?? [] } };
+    permissions: context.permissions, releasedDataset: releasedObservation(context), sourceContext: { conversationId: context.conversationId, activeAttachmentIds: context.activeAttachmentIds ?? [] } };
 }
 
 /** An operation has one source of execution and inspection. Only generic doors are provider functions. */
@@ -46,11 +47,19 @@ export function createCleanCapabilityGateway(options: {
     if (operations.has(op.name) || doors.some(d => d.name === op.name)) throw new Error(`Duplicate capability binding: ${op.name}`);
     operations.set(op.name, op);
   }
-  for (const def of Array.from(assistantToolRegistry.values())) register({ name: def.name, description: def.description, kind: 'read',
+  // Mounted applications get these contracts exclusively from procurement. An
+  // accidental same-ID registration cannot replace the approved projection.
+  for (const def of Array.from(assistantToolRegistry.values())) {
+    if (options.staffOperations && def.nativeOwner) {
+      if (options.staffOperations.kindOf(def.name) && !def.nativeOwner(options.staffOperations)) throw new Error(`Unexpected owner for ${def.name}`);
+      continue;
+    }
+    register({ name: def.name, description: def.description, kind: 'read',
     permitted: ctx => isAuthorizedForAssistantTool(def.requiredPermission, ctx),
     inspect: async () => ({ inputSchema: def.providerInputSchema ?? readInputJsonSchema(def.inputSchema), confirmation: 'not_required', ...(def.readSemantics && { coverage: def.readSemantics }) }),
     execute: (args, ctx) => reads.executeTool(def.name, args, ctx),
-  });
+    });
+  }
   for (const { tool, kind, permits, choiceReads, attachmentArgument } of bindings) {
     const operation = tool.name;
     register({ name: operation, description: tool.description, kind,
@@ -118,8 +127,16 @@ export function createCleanCapabilityGateway(options: {
           const parsed = dispatch.safeParse(args);
           if (!parsed.success) return rejected;
           if (staff.kindOf(id) === 'read') {
-             const {data,receipt} = await staff.readWithReceipt(id,actor,parsed.data.arguments);
+             const {data,receipt,record} = await staff.readWithReceipt(id,actor,parsed.data.arguments);
              options.recordHistoryCheck?.(receipt ? {kind:'nativeRead',operation:id,receipt} : {kind:'blocked'});
+             if (record !== undefined) {
+               if (record === null) return { toolName: id, status: 'not_found', result: { status: 'not_found', data: null } };
+               return { toolName: id, status: 'succeeded', result: { status: 'succeeded', data, provenance: {
+                 sourceLinks: [record],
+                 freshness: { capturedAt: new Date().toISOString() } } } };
+             }
+             if (staff.retainsProjection(id)) return { toolName: id, status: 'succeeded', result: { status: 'succeeded', data,
+               provenance: { sourceLinks: [], freshness: { capturedAt: new Date().toISOString() } } } };
             return { toolName: id, status: 'succeeded', result: { status: 'succeeded', data } };
           }
           const preview = await staff.preview(id, actor, parsed.data.arguments);

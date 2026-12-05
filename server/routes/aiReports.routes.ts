@@ -6,6 +6,8 @@ import { staffActorFromRequest, staffOperationsFor, StaffOperationError } from '
 import { savedReportOperations, ReportAccessError } from '../services/savedReportOperations';
 import { takeStaffLinkDelivery } from '../operations/staffLinkDelivery';
 import { ReportSharingService } from "../services/assistant/reportSharingService";
+import { releasedRowAnalysis } from '../services/reporting/releasedRowOperation';
+import { reportDefinitionSchema } from '@shared/aiReportingContracts';
 
 function isOrganizationReportManager(req: Request): boolean {
   const role = String(req.orgRole ?? "").toLowerCase();
@@ -35,6 +37,7 @@ export function registerAiReportsRoutes(
   const operations = staffOperationsFor(app);
   const saved = savedReportOperations(repository);
   for (const op of Object.values(saved)) operations.register(op);
+  operations.register(releasedRowAnalysis);
   const operationError = (error: unknown, res: Response, code: string, message: string) => {
     if (error instanceof ReportAccessError) return res.status(error.status).json({ success: false, code: error.code, message: error.message });
     if (error instanceof StaffOperationError) return res.status(error.status).json({ success: false, code: error.status === 400 ? 'REPORT_INVALID' : 'REPORT_ACCESS_DENIED', message: error.message });
@@ -65,7 +68,22 @@ export function registerAiReportsRoutes(
   });
 
   internal.get("/ai-reports/:reportId", ...guarded, async (req, res) => {
-    try { const data = await operations.read(saved.get.id, staffActorFromRequest(req), { reportId: req.params.reportId }); return res.json({ success: true, data }); }
+    try {
+      const actor = staffActorFromRequest(req);
+      const data = await operations.read(saved.get.id, actor, { reportId: req.params.reportId });
+      if (req.query.table !== undefined || req.query.program !== undefined) {
+        if (typeof req.query.table !== 'string' || !/^\d{1,3}$/.test(req.query.table) || typeof req.query.program !== 'string' || req.query.program.length > 8192) throw new StaffOperationError(400, 'Select a report table and bounded program.');
+        const section = reportDefinitionSchema.parse((data as {definition: unknown}).definition).sections[Number(req.query.table)];
+        if (section?.kind !== 'table') throw new StaffOperationError(400, 'Select a report table.');
+        let program: unknown;
+        try { program = JSON.parse(req.query.program); } catch { throw new StaffOperationError(400, 'Invalid table analysis program.'); }
+        const analysis = await operations.read(releasedRowAnalysis.id, { ...actor, releasedDataset: () => section.rows }, {
+          dataset: { toolName: saved.get.id, source: 'current_turn' }, purpose: 'Analyze selected saved report table', program,
+        });
+        return res.set('Cache-Control','private, no-store').json({ success: true, data: analysis });
+      }
+      return res.json({ success: true, data });
+    }
     catch (error) { return operationError(error, res, 'REPORT_GET_FAILED', 'Unable to load report.'); }
   });
 

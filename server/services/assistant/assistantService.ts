@@ -341,8 +341,23 @@ export class AssistantService {
         if (evidence.version !== 2 || !Array.isArray(evidence.nativeChecks)) throw new Error();
         count += evidence.nativeChecks.length;
         if (count > 64) throw new Error();
+        let sourceContext;
+        if (evidence.nativeChecks.length) {
+          const ids = evidence.attachmentIds;
+          if (!Array.isArray(ids) || ids.length > 4 || ids.some(id => typeof id !== 'string' || !id || id.length > 160) || new Set(ids).size !== ids.length) throw new Error();
+          if (ids.length) {
+            const turnIndex = conversation.messages.findIndex(m => m.role === 'user' && m.turnId === message.turnId);
+            if (!message.turnId || message.conversationId !== conversation.id || turnIndex < 0) throw new Error();
+            // An inherited original must still belong to the upload-bearing user message active at this turn.
+            const upload = conversation.messages.slice(0, turnIndex + 1).reverse().find(m => m.role === 'user' && m.attachments?.length);
+            if (!upload || upload.conversationId !== conversation.id || upload.attachments!.length !== ids.length || !upload.attachments!.every(a => ids.includes(a.id))) throw new Error();
+            const rows = await getAssistantImageRows({organizationId:conversation.organizationId,userId:actor.userId,conversationId:conversation.id}, ids);
+            if (rows.some(row => row.messageId !== upload.id)) throw new Error();
+          }
+          sourceContext = {conversationId: conversation.id, activeAttachmentIds: ids};
+        }
         await verifyNativeHistory(evidence.nativeChecks, message, {...actor, organizationId: conversation.organizationId, organizationRole: actor.organizationRole ?? null,
-          permissions: actor.permissions ?? []}, conversation.id, this.staffOperations);
+          permissions: actor.permissions ?? [], sourceContext}, conversation.id, this.staffOperations);
       }
     } catch {
       throw new AssistantServiceError("ASSISTANT_READ_HISTORY_FORBIDDEN", "Your current access does not match this conversation. Start a new conversation.", 403);
@@ -381,8 +396,11 @@ export class AssistantService {
     signal?.throwIfAborted();
     const cards = run.observations.flatMap(observation => observation.presentation?.cards ?? []);
     for (const observation of run.observations) {
-      // Native reads/reviews have scoped checks; do not retain raw native result data as a trusted observation.
-      if (this.staffOperations?.kindOf(observation.toolName)) continue;
+      // Never retain raw native rows. A deliberately reduced projection can
+      // continue only when the saved history will recheck its native receipt.
+      if (this.staffOperations?.kindOf(observation.toolName) && (!this.staffOperations.retainsProjection(observation.toolName) ||
+        !evidence.nativeChecks.some(c => c.kind === 'nativeRead' && c.operation === observation.toolName) ||
+        evidence.nativeChecks.some(c => c.kind === 'blocked'))) continue;
       const result = observation.result;
       const review = observation.presentation?.cards.filter(card => "summary" in card)
         .map(card => ({ title: card.title, summary: card.summary, sourceLinks: card.sourceLinks }));

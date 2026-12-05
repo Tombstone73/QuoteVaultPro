@@ -9,6 +9,7 @@ import { operatorAnalysisInputSchema, runOperatorAnalysis } from './operatorAnal
 import { readInputJsonSchema } from './readToolDescriptor';
 import type { StaffOperationRegistry } from '../../operations';
 import { quoteConfiguration, quoteEditorState } from '../../operations/quoteChoices';
+import { releasedRowAnalysis } from '../reporting/releasedRowOperation';
 
 export type OperatorCapabilityBinding = {
   tool: Tool;
@@ -29,12 +30,12 @@ export function createOperatorCapabilityBindings(options: { vision: boolean; sta
   const prep = (tool: Tool, entityType: string, permits: OperatorCapabilityBinding['permits'], choiceReads?: string[]): OperatorCapabilityBinding => ({ tool: { ...tool, entityType }, kind: 'preparation', permits, choiceReads });
   const read = (tool: Tool, permits: OperatorCapabilityBinding['permits']): OperatorCapabilityBinding => ({ tool, kind: 'read', permits });
   return [
-    read({ name: 'analysis.run', description: 'Calculate over an already-authorized current-turn or retained observation using bounded declarative operations. No code, SQL, network or record access.', inputSchema: readInputJsonSchema(operatorAnalysisInputSchema),
+    ...(!options.staffOperations ? [read({ name: releasedRowAnalysis.id, description: releasedRowAnalysis.description, inputSchema: readInputJsonSchema(operatorAnalysisInputSchema),
       async execute({ arguments: args, context }) {
         try { return { status: 'succeeded', result: { status: 'succeeded', data: runOperatorAnalysis(args, context), provenance: { sourceLinks: [], freshness: { capturedAt: new Date().toISOString() } } } }; }
         catch (error) { return { status: 'rejected', warning: error instanceof Error ? error.message : 'The requested analysis could not be run safely.' }; }
       },
-    }, () => true),
+    }, () => true)] : []),
     prep(createExistingProductCapabilityBinding(), 'product', requires('assistant.products.update_existing_product'), ['products.get_pricing']),
     ...createMaterialCapabilityTools().map(tool => tool.name === 'materials.prepare_action' ? prep(tool, 'material', requires('assistant.materials.create'), ['materials.lookup']) : read(tool, requires('assistant.materials.create'))),
     ...createAssistantAttachmentAnalysisTools({ vision: options.vision }).map(tool => ({ ...read(tool, requires(staff)), attachmentArgument: 'attachmentId' })),

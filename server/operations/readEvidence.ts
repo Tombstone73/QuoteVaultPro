@@ -10,8 +10,25 @@ export type ReadProjection = z.infer<typeof readProjectionSchema>;
 export type ReadReceipt = z.infer<typeof readReceiptSchema>;
 export interface ReadEvidencePolicy {
   version:number;
-  capture(result:unknown):ReadProjection;
+  capture(result:unknown,input?:unknown):ReadProjection;
   reauthorize(actor:StaffOperationActor, projection:ReadProjection):Promise<boolean>;
+}
+
+/** One exact displayed result, followed by opaque selectors for rebuilding its conditional view. */
+export function dynamicChoiceEvidence<T>(options: {
+  target:(display:T)=>string;
+  selectors:(input:unknown)=>unknown[];
+  reload:(actor:StaffOperationActor,ref:string,selectorHashes:string[])=>Promise<T>;
+}):ReadEvidencePolicy {
+  return {version:1,capture(result,input) {
+    const ref=z.string().uuid().parse(options.target(result as T));
+    return {view:2,rows:[result,...options.selectors(input)].map(value=>({ref,fingerprint:fingerprint(value)}))};
+  },async reauthorize(actor,{rows,view}) {
+    const [display,...selectors]=rows;
+    if(view!==2 || !display || selectors.some(s=>s.ref!==display.ref)) return false;
+    const current=await options.reload(actor,display.ref,selectors.map(s=>s.fingerprint));
+    return fingerprint(current)===display.fingerprint;
+  }};
 }
 export function fingerprint(value:unknown) {
   const json=JSON.stringify(value, (_key,v)=>v && typeof v==='object' && !Array.isArray(v) ? Object.fromEntries(Object.keys(v).sort().map(k=>[k,v[k]])) : v);

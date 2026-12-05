@@ -1,4 +1,6 @@
 import { z, type ZodTypeAny } from "zod";
+import { vendorProfile, purchaseOrderProfile } from '../purchasing/detailViews';
+import type { StaffOperationRegistry } from '../../operations';
 import {
   vendorSearchInputSchema, vendorSearchResultSchema, vendorGetInputSchema, vendorGetResultSchema,
   purchaseOrderSearchInputSchema, purchaseOrderSearchResultSchema, purchaseOrderGetInputSchema, purchaseOrderGetResultSchema,
@@ -108,6 +110,7 @@ export interface AssistantToolDefinition<TInput = unknown> {
   modelSummarizationAllowed: boolean;
   readSemantics?: AssistantReadSemantics;
   adapter?: AssistantToolAdapter<TInput>;
+  nativeOwner?: (registry: StaffOperationRegistry) => boolean;
 }
 
 export type AssistantToolAdapters = Partial<Record<AssistantToolName, AssistantToolAdapter>>;
@@ -420,6 +423,7 @@ const toolMetadata = {
     auditCategory: "assistant_vendor_search", modelSummarizationAllowed: true,
   },
   "vendors.get": {
+    nativeOwner: registry => registry.implementsRead(vendorProfile),
     description: "Read one tenant-scoped Vendor profile by a resolved vendor ID, including purchasing terms and contacts.",
     requiredPermission: "internal_staff", requiredContext: ["trusted_actor"] as const,
     inputSchema: vendorGetInputSchema, resultSchema: vendorGetResultSchema,
@@ -434,6 +438,7 @@ const toolMetadata = {
     auditCategory: "assistant_purchase_order_search", modelSummarizationAllowed: true,
   },
   "purchase_orders.get": {
+    nativeOwner: registry => registry.implementsRead(purchaseOrderProfile),
     description: "Read one tenant-scoped Purchase Order with vendor, related Order, charges, received quantities, and line items. Stored payment instructions and raw vendor document bytes are excluded.",
     requiredPermission: "finance_read", requiredContext: ["trusted_actor"] as const,
     inputSchema: purchaseOrderGetInputSchema, resultSchema: purchaseOrderGetResultSchema,

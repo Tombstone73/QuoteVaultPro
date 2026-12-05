@@ -9,6 +9,8 @@ import {fingerprint,readReceiptSchema,readProjectionSchema,type ReadEvidencePoli
 
 export type StaffOperationTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
 export interface StaffOperationActor {
+  /** Ephemeral server-released data for bounded calculations. Never from HTTP or model arguments. */
+  readonly releasedDataset?: import('../services/reporting/rowAnalysis').ReleasedDataset;
   readonly sourceContext?: {readonly conversationId:string;readonly activeAttachmentIds:readonly string[]};
   readonly organizationId: string;
   readonly userId: string;
@@ -59,6 +61,10 @@ type Policy<S extends Schema> = {
 };
 type Read<S extends Schema> = Policy<S> & {
   evidence?: ReadEvidencePolicy;
+  /** Reduced DTO safe for bounded continuation after verifying its native receipt. */
+  retainProjection?: boolean;
+  /** Single-record result with a canonical staff link; null means the record was not visible. */
+  recordLink?(data: unknown): { label: string; href: string; entityId: string };
   read(actor: StaffOperationActor, input: z.output<S>): Result<unknown>;
 };
 type Preview = { summary: string; details: Record<string, unknown> };
@@ -152,6 +158,7 @@ export class StaffOperationRegistry {
       mounted.available === def.available && mounted.authorize === def.authorize;
   }
   kindOf(id: string) { return this.operations.get(id)?.kind; }
+  retainsProjection(id: string) { const op = this.operations.get(id); return op?.kind === 'read' && op.retainProjection === true && !!op.evidence; }
 
   coverage() {
     return Array.from(this.operations.values(), op => ({ id: op.id, transports: op.transports.map(t => ({ ...t })) }));
@@ -202,10 +209,11 @@ export class StaffOperationRegistry {
     const data=await this.read(id,actor,raw), op=this.operations.get(id);
     let receipt:ReadReceipt|null=null;
     if (op?.kind==='read' && op.evidence) try {
-      const projection=readProjectionSchema.parse(op.evidence.capture(data)), version=op.evidence.version;
+      const projection=readProjectionSchema.parse(op.evidence.capture(data,raw)), version=op.evidence.version;
       receipt=readReceiptSchema.parse({version,projection,binding:fingerprint([actor.organizationId,actor.userId,id,version,projection])});
     } catch { /* The original read succeeded; its history cannot be safely reused. */ }
-    return {data,receipt};
+    const record = op?.kind === 'read' && op.recordLink ? (data == null ? null : op.recordLink(data)) : undefined;
+    return {data,receipt,record};
   }
 
   async verifyReadReceipt(id:string, actor:StaffOperationActor, raw:unknown) {

@@ -15,6 +15,7 @@ import { registerAssistantExecutionRoutes } from '../routes/assistantExecution.r
 import { registerAiReportsRoutes } from '../routes/aiReports.routes';
 import { registerProcurementRoutes } from '../routes/procurement.routes';
 import { registerOrderRoutes } from '../routes/orders.routes';
+import { registerCatalogMigrationLabRoutes } from '../routes/catalogMigrationLab.routes';
 import { AssistantService } from '../services/assistant/assistantService';
 import type { AssistantOperatorDecisionProvider } from '../services/assistant/operatorRuntime';
 import { DrizzleAssistantRepository } from '../storage/assistant.repo';
@@ -178,4 +179,61 @@ test('composer contract: current product choices drive a real configured order',
   const orders = await rows(); expect(orders).toHaveLength(1); expect(orders[0].customerId).toBe(customer.id); expect(Number(orders[0].total)).toBe(8);
   expect(await db.select().from(s.orderLineItems).where(eq(s.orderLineItems.orderId, orders[0].id))).toMatchObject([{ productId: product.id, pbv2TreeVersionId: version.id, quantity: 2, optionSelectionsJson: { selected: { sides: { value: 'double' } } } }]);
   review.assertReload();
+});
+
+test('composer contract: a ready intake creates one inactive product with its reviewed option tree', async () => {
+  registerCatalogMigrationLabRoutes(app, { ...guards, assertInternalUser: req => req.user?.id === actor, productIntakeAiProvider: null });
+  const name = `Contract banner ${randomUUID()}`, secret = `private-source-${randomUUID()}`;
+  const fact = (value: string) => ({ value, confidence: 95, evidence: [] });
+  const [session] = await db.insert(s.productIntakeSessions).values({ organizationId: org, createdByUserId: actor, updatedByUserId: actor,
+    status: 'ready_for_draft', sourceType: 'text_description', sourceText: `Custom banner, $2 per square foot. Internal reference: ${secret}.`, aiBriefJson: {
+      workflowState: 'REVIEW_READY', source: 'live_ai', overallConfidence: 95, fallbackReason: null,
+      productIdentity: { likelyProductName: fact(name), category: fact('Banner'), productType: fact('Roll') },
+      materialAnalysis: { detectedMaterialReferences: [], likelyMaterialMatches: [], confidence: 90, evidence: [] },
+      sizeBehavior: { behavior: 'custom_dimensions', confidence: 90, evidence: [] }, quantityBehavior: { behavior: 'quantity_based', confidence: 90, evidence: [] },
+      pricingAnalysis: { behavior: 'area_based', confidence: 90, evidence: [] }, requiredOptions: [], optionalOptions: [
+        { label: 'Grommets', normalizedGroup: 'grommets', required: false, confidence: 90, sampleValues: ['None', 'Corners'], sourcePaths: [], templateMatches: [], evidence: [] },
+      ], templateMatches: [], redundantFields: [], sourceEvidence: [], draftWarnings: [], missingDecisions: [],
+    } }).returning();
+  decide = async () => dispatch('product_intake.create_draft', { sessionId: session.id });
+  const review = await reviewed(await conversation(), `Create an inactive draft from ready intake ${session.id}. Do not publish it.`, 'product_intake.create_draft', [], [secret]);
+  review.assertReload();
+  expect(review.snapshot.input).toEqual({ sessionId: session.id });
+  const nodes = review.snapshot.preview.details.configuration.nodes;
+  expect(JSON.stringify(nodes)).toContain('Corners');
+  const catalog = () => db.select().from(s.products).where(and(eq(s.products.organizationId, org), eq(s.products.name, name)));
+  const intake = () => db.select().from(s.productIntakeSessions).where(eq(s.productIntakeSessions.id, session.id));
+  expect(await catalog()).toEqual([]); expect(await intake()).toEqual([session]);
+  await review.confirm().set(signed()).expect(200); await review.confirm().set(signed()).expect(200);
+  const products = await catalog(); expect(products).toHaveLength(1);
+  expect(products[0]).toMatchObject({ isActive: false, pbv2ActiveTreeVersionId: null });
+  const versions = await db.select().from(s.pbv2TreeVersions).where(eq(s.pbv2TreeVersions.productId, products[0].id));
+  expect(versions).toHaveLength(1); expect(versions[0].status).toBe('DRAFT');
+  expect(versions[0].treeJson.nodes).toEqual(nodes);
+  expect(await intake()).toMatchObject([{ status: 'draft_created', createdProductId: products[0].id, createdPbv2TreeVersionId: versions[0].id }]);
+});
+
+test('composer history denies a changed option label even when product and active version IDs are unchanged', async () => {
+  const [product] = await db.insert(s.products).values({ organizationId: org, name: 'Choice history sign', description: 'Fixture' }).returning();
+  const tree = (label: string) => ({ schemaVersion: 2, rootNodeIds: ['sides'], nodes: { sides: { id: 'sides', label: 'Sides', kind: 'question',
+    input: { type: 'select', selectionKey: 'sides' }, choices: [{ id: 'double', value: 'double', label }] } } });
+  const original = 'Double sided';
+  const [version] = await db.insert(s.pbv2TreeVersions).values({ organizationId: org, productId: product.id, schemaVersion: 2, status: 'ACTIVE', treeJson: tree(original) }).returning();
+  await db.update(s.products).set({ pbv2ActiveTreeVersionId: version.id }).where(eq(s.products.id, product.id));
+  decide = async ({ observations }) => {
+    if (!observations.length) return dispatch('orders.entryChoices', { productId: product.id });
+    const choices = observations[0].result?.data as { groups: { choices: { label: string }[] }[] };
+    return { kind: 'complete', response: choices.groups[0].choices[0].label };
+  };
+  const url = await conversation();
+  const turn = await request(app).post(`${url}/turns`).set(signed()).send({ context, message: `Show the choices for ${product.id}.`, clientRequestId: randomUUID() }).expect(201);
+  expect(turn.body.data.message.content).toBe(original);
+  const reload = () => request(app).get(url).set(signed());
+  expect((await reload().expect(200)).body.data.messages.at(-1).content).toBe(original);
+  const relabel = (label: string) => db.update(s.pbv2TreeVersions).set({ treeJson: tree(label) }).where(eq(s.pbv2TreeVersions.id, version.id));
+  await relabel('Changed label');
+  const denied = await reload().expect(403);
+  expect(denied.body.error.code).toBe('history_forbidden'); expect(denied.text).not.toContain(original);
+  await relabel(original);
+  expect((await reload().expect(200)).body.data.messages.at(-1).content).toBe(original);
 });

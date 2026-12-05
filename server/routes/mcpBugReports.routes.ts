@@ -8,6 +8,7 @@ import { storage } from "../storage";
 import { getRequestOrganizationId } from "../tenantContext";
 import { mayReadBugReports, readSharedBugReport } from "../services/bugReports/readSharedBugReport";
 import { redactReportText } from "../lib/bugReportSharing";
+import { staffOperationsFor } from '../operations';
 type AssistantReadBridge = ReturnType<typeof import("../services/mcp/assistantReadBridge").createMcpAssistantReadBridge>;
 
 const BUG_REPORT_SCOPE = "bug_reports:read";
@@ -71,7 +72,7 @@ export function registerMcpBugReportRoutes(app: Express, tenantContext: RequestH
   const keySet = createRemoteJWKSet(new URL(config.jwks));
   let readBridgePromise: Promise<AssistantReadBridge> | undefined;
   const readBridge = () => readBridgePromise ??= import("../services/mcp/assistantReadBridge")
-    .then((module) => module.createMcpAssistantReadBridge())
+    .then((module) => module.createMcpAssistantReadBridge(undefined, staffOperationsFor(app)))
     .catch((error) => { readBridgePromise = undefined; throw error; });
   app.get("/.well-known/oauth-protected-resource/mcp", (_req, res) => {
     res.set("Cache-Control", "no-store").json({ resource: config.resource,
