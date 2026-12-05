@@ -77,10 +77,8 @@ export function orderListContract(read: (organizationId: string, input: z.infer<
     transports: [{ method: 'GET', path: '/api/orders' }], input: orderListInput, read: (actor, input) => read(actor.organizationId, input) });
 }
 
-export function projectStaffOrder<T extends { carrierAccountNumber?: unknown; createdByUser?: { id: string; firstName?: string | null; lastName?: string | null; email?: string | null } | null }>(order: T) {
-  const { createdByUser, carrierAccountNumber: _account, ...fields } = order;
-  return { ...fields, ...(createdByUser ? { createdByUser: { id: createdByUser.id, firstName: createdByUser.firstName, lastName: createdByUser.lastName, email: createdByUser.email } } : { createdByUser }) };
-}
+import { projectStaffOrder } from '../services/orders/projectStaffOrder';
+export { projectStaffOrder };
 
 export const orderDetail = defineStaffRead({ ...staff, id: 'orders.detail', description: 'Read order detail, current billing eligibility, credit holds and shipment tracking.',
   pureReadFields:{orderId:'uuid'},

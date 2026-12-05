@@ -228,6 +228,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { orderEntryChoices, orderEntryInput, pricedOrderEntry } from '../operations/orderEntry';
 import { reopenStaffOrder, cancelStaffOrder, closeStaffOrder } from '../operations/orders';
 import { orderPayerHandoff } from '../operations/orders';
+import { commercialFields,orderCommercialHeaderOperation } from '../operations/orderCommercialHeader';
 import { defineStaffProtected, type StaffOperationActor, type StaffOperationTransaction } from '../operations';
 import { afterOperationalCommit } from '../services/operationalDependencyEvents';
 import { normalizeOrderSaveRoutingMode } from '@shared/orderSaveRouting';
@@ -1316,6 +1317,7 @@ export async function registerOrderRoutes(
     const staffOps = staffOperationsFor(app);
     staffOps.register(reopenStaffOrder);
     staffOps.register(orderPayerHandoff);
+    const commercialHeader=orderCommercialHeaderOperation(snapshotCustomerData);staffOps.register(commercialHeader);
     app.get('/api/orders/:id/payer-editor',isAuthenticated,tenantContext,async(req:any,res)=>{try{res.json(await staffOps.read(orderPayerHandoff.id,staffActorFromRequest(req),{orderId:req.params.id}));}catch(e){res.status(e instanceof StaffOperationError?e.status:500).json({message:'Order editor unavailable.'});}});
     staffOps.register(cancelStaffOrder);
     staffOps.register(closeStaffOrder);
@@ -2992,6 +2994,7 @@ export async function registerOrderRoutes(
             const upsPayer = rawUpsPayer === undefined ? undefined : parseUpsPayerInput(rawUpsPayer);
 
             // Safe per-order billing readiness policy updates
+            if(!upsPayer&&commercialFields.safeParse(req.body).success&&Object.keys(req.body).some(k=>['customerId','contactId','discount','taxOverrideMode','taxRateOverride','taxOverrideReason','billingReadyPolicy'].includes(k))){const actor=staffActorFromRequest(req);return res.json(await withOperationalEventScope(()=>db.transaction(tx=>staffOps.execute(commercialHeader.id,actor,{orderId:req.params.id,changes:req.body},tx)),{origin:'staff'}));}
             if (req.body.billingReadyPolicy !== undefined) {
                 const isAdminOrOwnerResult = ['owner', 'admin'].includes(String(userRole).toLowerCase());
                 if (!isAdminOrOwnerResult) {
@@ -9847,14 +9850,18 @@ export async function registerOrderRoutes(
                 finalArtworkSynchronization,
             };
     }
-    const ordinaryEditable=z.object({description:z.string().max(2000).optional(),quantity:z.number().int().positive().max(1000000).optional(),width:z.number().positive().optional(),height:z.number().positive().optional(),expectedUpdatedAt:z.string().datetime().optional()}).strict();
+    const ordinaryEditable=z.object({description:z.string().max(2000).optional(),quantity:z.number().int().positive().max(1000000).optional(),width:z.number().positive().optional(),height:z.number().positive().optional(),expectedUpdatedAt:z.string().datetime().optional(),productId:z.string().min(1).max(128).optional(),requiresDesign:z.boolean().optional(),requiresPrepress:z.boolean().optional(),requiresProofApproval:z.boolean().optional()}).strict();
     const editInput=z.object({lineItemId:z.string().min(1),changes:ordinaryEditable}).strict();
     const cachedEdit=new WeakMap<StaffOperationTransaction,{key:string;plan:PreparedLineEdit}>();
     const editSavedLine=defineStaffProtected({id:'orders.editSavedLine',version:'1',description:'Edit ordinary saved line description, dimensions or quantity. Preserve completed-work boundaries.',input:editInput,available:actor=>hasAdminOrOwnerOperationalRole(actor.organizationRole),authorize:()=>{},authorizeReceipt:async(actor,input,tx)=>{await savedLineRevision(actor.organizationId,input.lineItemId,tx);},transports:[{method:'PATCH',path:'/api/order-line-items/:id'}],effects:['Save the reviewed line and financial changes, including eligible linked invoice','After commit, reconcile proof, synchronize final artwork for quantity changes, and append applicable timeline and active-work warnings'],
         async preview(actor,input,tx){if(!Object.keys(input.changes).some(k=>k!=='expectedUpdatedAt'))throw new StaffOperationError(400,'Specify a line edit');const plan=await prepareLineEdit(actor.organizationId,actor.userId,input.lineItemId,input.changes,tx);const {oldLineItem:line,updateData:u}=plan;
-            const runner=tx??db;const {calculateEditableOrderFinancialSnapshot}=await import('../services/orders/orderTaxCalculationService');const rollup=await calculateEditableOrderFinancialSnapshot(runner,{organizationId:actor.organizationId,orderId:line.orderId,proposedLineTotal:{lineItemId:line.id,totalPrice:u.totalPrice??line.totalPrice}});
+            const runner=tx??db;const {calculateEditableOrderFinancialSnapshot}=await import('../services/orders/orderTaxCalculationService');const rollup=await calculateEditableOrderFinancialSnapshot(runner,{organizationId:actor.organizationId,orderId:line.orderId,proposedLineTotal:{lineItemId:line.id,totalPrice:u.totalPrice??line.totalPrice,productId:u.productId??line.productId}});
             const attachments=await runner.select({id:orderAttachments.id,quantity:orderAttachments.productionQuantity}).from(orderAttachments).where(and(eq(orderAttachments.orderId,line.orderId),eq(orderAttachments.orderLineItemId,line.id))).orderBy(orderAttachments.id);
-            const previous={description:line.description,quantity:line.quantity,width:line.width,height:line.height,total:line.totalPrice};const next={...previous,...Object.fromEntries(Object.keys(previous).filter(key=>u[key]!==undefined).map(key=>[key,u[key]])),total:u.totalPrice??line.totalPrice};const details={orderNumber:plan.ownership.orderNumber,orderId:line.orderId,lineItemId:line.id,previous,next,tree:u.pbv2TreeVersionId??line.pbv2TreeVersionId,orderTotal:rollup?.total,orderTax:rollup?.totals.taxAmount,activeJob:plan.activeJob?.id??null,quantityArtwork:next.quantity!==previous.quantity?attachments:[]};if(tx)cachedEdit.set(tx,{key:JSON.stringify(input),plan});return {summary:`Edit ${line.description} on order ${details.orderNumber}`,details,revision:createHash('sha256').update(JSON.stringify([details,line.updatedAt])).digest('hex')};},
+            const previous={description:line.description,quantity:line.quantity,width:line.width,height:line.height,total:line.totalPrice,productId:line.productId,requiresDesign:line.requiresDesign,requiresPrepress:line.requiresPrepress,requiresProofApproval:line.requiresProofApproval};
+            const next={...previous,...Object.fromEntries(Object.keys(previous).filter(key=>u[key]!==undefined).map(key=>[key,u[key]])),total:u.totalPrice??line.totalPrice};
+            const [product]=await runner.select({id:products.id,name:products.name,workflowIntent:products.workflowIntent,autoSchedule:productTypes.sendToProductionDefault}).from(products).leftJoin(productTypes,eq(productTypes.id,products.productTypeId)).where(and(eq(products.organizationId,actor.organizationId),eq(products.id,next.productId))).limit(1);
+            const details={orderNumber:plan.ownership.orderNumber,orderId:line.orderId,lineItemId:line.id,previous,next,product:product?.name,tree:u.pbv2TreeVersionId??line.pbv2TreeVersionId,orderTotal:rollup?.total,orderTax:rollup?.totals.taxAmount,activeJob:plan.activeJob?.id??null,quantityArtwork:next.quantity!==previous.quantity?attachments:[],routing:{from:line.workflowState,target:plan.routingTargetState,requestPrepress:plan.requestUnstartedPrepress,retirePrepress:plan.retireUnstartedPrepress,removeProofGate:plan.shouldReconcileProofGateRemoval,manualProofOverrideAudit:plan.proofApprovalManualOverride,autoScheduleIfReady:!!(plan.productIdChanged&&!plan.isActiveOperationalEdit&&product?.workflowIntent!=='service_fee'&&product?.autoSchedule)}};
+            if(tx)cachedEdit.set(tx,{key:JSON.stringify(input),plan});return {summary:`Edit ${line.description} on order ${details.orderNumber}`,details,revision:createHash('sha256').update(JSON.stringify([details,line.updatedAt])).digest('hex')};},
         async execute(actor,input,tx){const pin=cachedEdit.get(tx);cachedEdit.delete(tx);const plan=pin?.key===JSON.stringify(input)?pin.plan:await prepareLineEdit(actor.organizationId,actor.userId,input.lineItemId,input.changes,tx);const line=await writeLineEdit(tx,plan,actor.email??null);afterOperationalCommit(async()=>{await finishLineEdit(plan,line,actor.email??null);});return {orderId:line.orderId,lineItemId:line.id,quantity:line.quantity,width:line.width,height:line.height,total:line.totalPrice};}});
     staffOps.register(editSavedLine);
     app.patch("/api/order-line-items/:id",isAuthenticated,tenantContext,requireOrderLineItemAdminOrOwner,async(req:any,res)=>{

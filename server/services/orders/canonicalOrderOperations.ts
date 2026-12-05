@@ -53,6 +53,21 @@ async function loadInvoiceOwnerTransitionEvidence(tx: Pick<OrderTransaction, "se
   return { paymentRows, evidence: { paymentExists: paymentRows.some(hasAppliedInvoicePayment), creditExists: !!credit || !!creditSource, refundExists: !!refund, successfulEmailExists: !!email, deliveryJobExists: !!delivery, autoCreatedInvoiceEvidence: !!autoCreated } };
 }
 
+/** Normal editor only. Exported/synchronized invoices require a separate native ownership review. */
+export async function reviewEditableInvoiceOwner(tx:Pick<OrderTransaction,'select'>,organizationId:string,orderId:string,current:{customerId:string|null;contactId:string|null},next:{customerId:string|null;contactId:string|null}) {
+  const rows=await linkedOrderInvoices(tx,organizationId,orderId);
+  const contactId=next.customerId?null:next.contactId;
+  const change=next.customerId!==current.customerId||(!next.customerId&&next.contactId!==current.contactId);
+  const affected=rows.filter(i=>change||i.customerId!==next.customerId||i.contactId!==contactId);
+  if(rows.length>1&&affected.length)throw new CanonicalOrderOperationError('ORDER_INVOICE_CUSTOMER_REVIEW_REQUIRED',multipleInvoiceReview);
+  return Promise.all(affected.map(async invoice=>{
+    const {evidence,paymentRows}=await loadInvoiceOwnerTransitionEvidence(tx,organizationId,invoice.id);
+    const blocker=getInvoiceBillingOwnerTransitionBlocker(invoice,evidence);
+    if(blocker)throw new CanonicalOrderOperationError('ORDER_INVOICE_CUSTOMER_REVIEW_REQUIRED',`${blocker} Review the Invoice first.`);
+    return {id:invoice.id,number:invoice.invoiceNumber,version:invoice.invoiceVersion,previousCustomer:invoice.customerId,previousContact:invoice.contactId,nextCustomer:next.customerId,nextContact:contactId,paymentRecords:paymentRows.map(p=>({id:p.id,status:p.status})).sort((a,b)=>a.id.localeCompare(b.id))};
+  }));
+}
+
 /** Shared boundary for Order header/create/conversion writes. */
 class CanonicalOrderOperations {
   previewCustomerTransfer = previewOrderCustomerTransfer;
@@ -126,11 +141,12 @@ class CanonicalOrderOperations {
     await executor.insert(auditLogs).values({ organizationId: input.organizationId, userId: input.actorUserId, actionType: "CREATE", entityType: "order", entityId: order.id, entityName: order.displayNumber || order.orderNumber, description: input.auditDescription ?? `Created order ${order.displayNumber || order.orderNumber}.` });
   }
 
-  async updateEditableHeader(input: { organizationId: string; actorUserId: string; actorOrgRole?: string | null; creditOverride?: boolean; creditOverrideReason?: string | null; orderId: string; changes: UpdateOrderPayload; upsPayer?: UpsTransportationPayerInput; expectedUpdatedAt?: Date | string | null; billingOwnershipOverride?: BillingOwnershipOverrideContext & { reason: string; confirmed: boolean }; allowNonNew?: boolean; requireInvoiceParity?: boolean; auditDescription?: string }, transaction?: OrderTransaction) {
+  async updateEditableHeader(input: { organizationId: string; actorUserId: string; actorOrgRole?: string | null; creditOverride?: boolean; creditOverrideReason?: string | null; orderId: string; changes: UpdateOrderPayload; upsPayer?: UpsTransportationPayerInput; expectedUpdatedAt?: Date | string | null; billingOwnershipOverride?: BillingOwnershipOverrideContext & { reason: string; confirmed: boolean }; allowNonNew?: boolean; requireInvoiceParity?: boolean; auditDescription?: string }, transaction?: OrderTransaction, inspectOverride?: (facts:Record<string,unknown>)=>never) {
     if (input.changes.discount !== undefined && !hasAdminOrOwnerOperationalRole(input.actorOrgRole)) {
       throw new CanonicalOrderOperationError("ORDER_DISCOUNT_FORBIDDEN", "Only an Admin or Owner can change a saved Order discount.", undefined, 403);
     }
     const override = input.billingOwnershipOverride;
+    if(inspectOverride&&!override) throw new BillingOwnershipReviewError('Select the explicit billing ownership override.');
     if (override) {
       if (input.upsPayer) throw new BillingOwnershipReviewError('Save the UPS payer separately from the ownership override.', 400);
       requireBillingOwnershipReviewer(input.actorOrgRole);
@@ -210,6 +226,8 @@ class CanonicalOrderOperations {
             if (!overrideEligible) throw new BillingOwnershipReviewError('Override is unavailable: only previously synchronized, unpaid Invoices without other immutable history or unresolved payment sessions qualify.');
             if (override.invoiceId !== invoice.id || override.invoiceVersion !== Number(invoice.invoiceVersion || 1)) throw new CanonicalOrderOperationError('ORDER_STALE', 'Invoice changed. Reload and attempt normal Save again.');
             await assertBillingOwnershipReconciled(input.organizationId, invoice.id, tx);
+            if(inspectOverride){const tokens=await tx.select({id:invoiceGuestPaymentTokens.id,revoked:invoiceGuestPaymentTokens.revokedAt}).from(invoiceGuestPaymentTokens).where(and(eq(invoiceGuestPaymentTokens.organizationId,input.organizationId),eq(invoiceGuestPaymentTokens.invoiceId,invoice.id)));
+              inspectOverride({orderId:lockedOrder.id,orderNumber:lockedOrder.displayNumber||lockedOrder.orderNumber,invoiceId:invoice.id,invoiceNumber:invoice.displayNumber||invoice.invoiceNumber,invoiceVersion:invoice.invoiceVersion,previousOrderOwner:{customerId:lockedOrder.customerId,contactId:lockedOrder.contactId},previousInvoiceOwner:{customerId:invoice.customerId,contactId:invoice.contactId},nextOrderOwner:{customerId:nextCustomerId,contactId:nextContactId},nextInvoiceOwner:{customerId:nextCustomerId,contactId:nextCustomerId?null:nextContactId},amount:invoice.total,guestLinksToRevoke:tokens.filter(t=>!t.revoked).length,accountingApprovalRevoked:true,accountingState:'ownership_review_required',reason:override.reason.trim()});}
             await tx.update(invoiceGuestPaymentTokens).set({ revokedAt: new Date() }).where(and(eq(invoiceGuestPaymentTokens.organizationId, input.organizationId), eq(invoiceGuestPaymentTokens.invoiceId, invoice.id)));
           } else {
             if (reason) throw new CanonicalOrderOperationError('ORDER_INVOICE_CUSTOMER_REVIEW_REQUIRED', `${reason} Billing ownership cannot be changed through the Order editor; review the Invoice first.`,

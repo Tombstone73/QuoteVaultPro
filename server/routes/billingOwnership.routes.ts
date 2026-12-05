@@ -1,12 +1,15 @@
 import type { Express } from 'express';
 import { and, eq, ne } from 'drizzle-orm';
 import { z } from 'zod';
-import { invoices } from '@shared/schema';
+import { invoices,orders } from '@shared/schema';
+import { createHash } from 'node:crypto';
+import { hasAdminOrOwnerOperationalRole } from '@shared/roleAccess';
+import { projectStaffOrder } from '../services/orders/projectStaffOrder';
 import { db } from '../db';
 import { getRequestOrganizationId } from '../tenantContext';
 import { canonicalOrderOperations, CanonicalOrderOperationError } from '../services/orders/canonicalOrderOperations';
 import { invoiceOwnershipReview, resolveInvoiceOwnershipReview, BillingOwnershipReviewError, getBillingOwnershipReview, requireBillingOwnershipReviewer } from '../services/billingOwnershipReview.service';
-import { staffActorFromRequest, staffOperationsFor, StaffOperationError } from '../operations';
+import { staffActorFromRequest, staffOperationsFor, StaffOperationError, defineStaffProtected,type StaffOperationActor } from '../operations';
 import { withOperationalEventScope } from '../services/operationalDependencyEvents';
 import { orderCustomerTransferConfirmation, orderCustomerTransferTarget } from '@shared/orderCustomerTransfer';
 
@@ -65,13 +68,19 @@ export function registerBillingOwnershipRoutes(app: Express, middleware: { isAut
     }
   });
 
+  const overrideInput=overrideSchema.extend({orderId:z.string().min(1)});
+  const build=(actor:StaffOperationActor,{orderId,customerId,contactId,...billingOwnershipOverride}:z.infer<typeof overrideInput>)=>({organizationId:actor.organizationId,actorUserId:actor.userId,actorOrgRole:actor.organizationRole,orderId,allowNonNew:true,changes:{customerId,contactId},billingOwnershipOverride,auditDescription:'Authorized billing ownership override; QuickBooks reconciliation required.'});
+  const overrideOp=defineStaffProtected({id:'orders.overrideBillingOwnership',version:'1',description:'Explicitly reassign an eligible synchronized but unpaid invoice and open its accounting reconciliation hold.',input:overrideInput,available:actor=>hasAdminOrOwnerOperationalRole(actor.organizationRole),authorize:actor=>requireBillingOwnershipReviewer(actor.organizationRole),transports:[{method:'POST',path:'/api/orders/:id/billing-ownership-override'}],effects:['Change only the selected order and invoice owners; retain financial history','Revoke guest payment links and accounting approval, record the reason, and require accounting reconciliation; do not contact QuickBooks'],
+    authorizeReceipt:async(actor,input,tx)=>{const [invoice]=await(tx??db).select({id:invoices.id}).from(invoices).innerJoin(orders,and(eq(orders.organizationId,invoices.organizationId),eq(orders.id,invoices.orderId))).where(and(eq(invoices.organizationId,actor.organizationId),eq(orders.id,input.orderId),eq(invoices.id,input.invoiceId))).limit(1);if(!invoice)throw new StaffOperationError(404,'Order and invoice not found');},
+    async preview(actor,input,tx){class Inspected{constructor(readonly details:Record<string,unknown>){}}try{await canonicalOrderOperations.updateEditableHeader(build(actor,input),tx,facts=>{throw new Inspected(facts);});}catch(e){if(e instanceof CanonicalOrderOperationError||e instanceof BillingOwnershipReviewError)throw new StaffOperationError(e.code==='ORDER_STALE'?409:e.statusCode,e.message);if(!(e instanceof Inspected))throw e;return {summary:`Override billing ownership of invoice ${e.details.invoiceNumber}`,details:e.details,revision:createHash('sha256').update(JSON.stringify([input.orderUpdatedAt,e.details])).digest('hex')};}throw new StaffOperationError(409,'Billing ownership review unavailable');},
+    async execute(actor,input,tx){return projectStaffOrder(await canonicalOrderOperations.updateEditableHeader(build(actor,input),tx));}});
+  operations.register(overrideOp);
   app.post('/api/orders/:id/billing-ownership-override', ...auth, async (req: any, res) => {
     try {
       const actor = context(req);
       requireBillingOwnershipReviewer(actor.actorOrgRole);
-      const { customerId, contactId, ...billingOwnershipOverride } = overrideSchema.parse(req.body);
-      const order = await canonicalOrderOperations.updateEditableHeader({ ...actor, orderId: req.params.id, allowNonNew: true,
-        changes: { customerId, contactId }, billingOwnershipOverride, auditDescription: 'Authorized billing ownership override; QuickBooks reconciliation required.' });
+      const fields=overrideSchema.parse(req.body),staff=staffActorFromRequest(req);
+      const order=await withOperationalEventScope(()=>db.transaction(tx=>operations.execute(overrideOp.id,staff,{...fields,orderId:req.params.id},tx)),{origin:'staff'});
       return res.json({ success: true, data: order });
     } catch (error) { return failure(res, error); }
   });

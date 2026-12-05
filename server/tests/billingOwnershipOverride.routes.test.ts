@@ -34,7 +34,7 @@ describe('billing ownership override HTTP boundary', () => {
   test.each(['admin', 'owner'])('%s uses the existing canonical transaction with session tenant/actor', async role => {
     expect((await request(app).post('/api/orders/order/billing-ownership-override').set('x-test-role', role).send(body)).status).toBe(200);
     expect(update).toHaveBeenCalledWith(expect.objectContaining({ organizationId: 'tenant-from-session', actorUserId: 'staff', actorOrgRole: role,
-      changes: { customerId: null, contactId: 'janet' }, billingOwnershipOverride: expect.objectContaining({ confirmed: true, reason: body.reason }) }));
+      changes: { customerId: null, contactId: 'janet' }, billingOwnershipOverride: expect.objectContaining({ confirmed: true, reason: body.reason }) }),transaction);
   });
   test.each([{ confirmed: false }, { reason: ' ' }, { total: '0' }, { organizationId: 'other-tenant' }, { invoiceVersion: 0 }])('rejects invalid or additional fields %j', async patch => {
     expect((await request(app).post('/api/orders/order/billing-ownership-override').set('x-test-role', 'admin').send({ ...body, ...patch })).status).toBe(400);
