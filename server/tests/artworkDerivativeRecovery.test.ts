@@ -1,106 +1,32 @@
-import { beforeAll, beforeEach, describe, expect, jest, test } from "@jest/globals";
-
-const getByIdForOrganization = jest.fn<(...args: any[]) => Promise<any>>();
-const resolveDerivative = jest.fn<(...args: any[]) => Promise<any>>();
-const resolveOriginal = jest.fn<(...args: any[]) => Promise<any>>();
-const triggerThumbnailGenerationForAuthorizedRead = jest.fn();
-const isThumbnailGenerationEnabled = jest.fn(() => true);
-const isSupportedImageType = jest.fn(() => true);
-const queryRows: any[][] = [];
-const limit = jest.fn(async () => queryRows.shift() ?? []);
-const where = jest.fn(() => ({ limit }));
-const innerJoin = jest.fn(() => ({ where }));
-const from = jest.fn(() => ({ where, innerJoin }));
-const select = jest.fn(() => ({ from }));
-
-jest.unstable_mockModule("../db", () => ({ db: { select } }));
-jest.unstable_mockModule("../storage/fileRecord.repo", () => ({ fileRecordRepository: { getByIdForOrganization } }));
-jest.unstable_mockModule("../services/storage/CanonicalDerivativeReadResolver", () => ({ canonicalDerivativeReadResolver: { resolveDerivative } }));
-jest.unstable_mockModule("../services/storage/CanonicalFileReadResolver", () => ({ canonicalFileReadResolver: { resolveOriginal } }));
-jest.unstable_mockModule("../services/thumbnailGenerator", () => ({
-  isSupportedImageType,
-  isThumbnailGenerationEnabled,
-}));
-jest.unstable_mockModule("../workers/thumbnailWorker", () => ({
-  THUMBNAIL_PENDING_RETRY_MS: 30 * 60 * 1000,
-  triggerThumbnailGenerationForAuthorizedRead,
-}));
-
-let requestArtworkDerivativeRecovery: typeof import("../services/artwork/requestArtworkDerivativeRecovery").requestArtworkDerivativeRecovery;
-const args = { organizationId: "org_qa", fileRecordId: "file_qa", variant: "thumbnail" as const };
-
-beforeAll(async () => {
-  ({ requestArtworkDerivativeRecovery } = await import("../services/artwork/requestArtworkDerivativeRecovery"));
+import {beforeAll,beforeEach,expect,jest,test} from '@jest/globals';
+const record={id:'f',lifecycleState:'stored_hot',originalFilename:'art.png',mimeType:'image/png',updatedAt:new Date(0)};
+const source={file:record,placement:{id:'p',localPathRef:'PRIVATE'},provider:{providerType:'local_filesystem'}};
+const attachment={id:'a',status:'uploaded',updatedAt:new Date(0)};
+let rows:unknown[][]=[];
+const chain:any={limit:()=>Promise.resolve(rows.shift()??[])};
+for(const method of ['select','from','where','innerJoin','orderBy'])chain[method]=()=>chain;
+const derivative=jest.fn<()=>Promise<{state:string}|null>>();
+const verifyObject=jest.fn(async()=>({exists:true})),trigger=jest.fn(),enabled=jest.fn(()=>true),supported=jest.fn(()=>true);
+jest.unstable_mockModule('../db',()=>({db:chain}));
+jest.unstable_mockModule('../storage/fileDerivative.repo',()=>({fileDerivativeRepository:{getPreferredByFileRecordIdAndType:derivative}}));
+jest.unstable_mockModule('../services/storage/StorageRegistry',()=>({storageRegistry:{getAdapter:()=>({verifyObject})}}));
+jest.unstable_mockModule('../services/thumbnailGenerator',()=>({isThumbnailGenerationEnabled:enabled,isSupportedImageType:supported}));
+jest.unstable_mockModule('../workers/thumbnailWorker',()=>({THUMBNAIL_PENDING_RETRY_MS:1800000,triggerThumbnailGenerationForAuthorizedRead:trigger}));
+type RecoveryModule=typeof import('../services/artwork/requestArtworkDerivativeRecovery');
+let reviewArtworkRecovery:RecoveryModule['reviewArtworkRecovery'],requestArtworkDerivativeRecovery:RecoveryModule['requestArtworkDerivativeRecovery'];
+beforeAll(async()=>{({reviewArtworkRecovery,requestArtworkDerivativeRecovery}=await import('../services/artwork/requestArtworkDerivativeRecovery'));});
+const args={fileRecordId:'f',organizationId:'org',variant:'thumbnail' as const};
+beforeEach(()=>{jest.clearAllMocks();derivative.mockResolvedValue(null);enabled.mockReturnValue(true);supported.mockReturnValue(true);rows=[[record],[source],[attachment]];});
+test.each(['failed','ready'])('ineligible %s derivative never requests work',async state=>{derivative.mockResolvedValue({state});await expect(reviewArtworkRecovery(args)).rejects.toThrow('not eligible');expect(trigger).not.toHaveBeenCalled();});
+test('unknown tenant record, absent attachment and missing physical original fail closed',async()=>{
+  rows=[[]];await expect(reviewArtworkRecovery(args)).rejects.toMatchObject({status:404});
+  rows=[[record],[source],[],[]];await expect(reviewArtworkRecovery(args)).rejects.toThrow('No stale');
+  rows=[[record],[source],[attachment]];verifyObject.mockResolvedValueOnce({exists:false});await expect(reviewArtworkRecovery(args)).rejects.toThrow('Original is missing');expect(trigger).not.toHaveBeenCalled();
 });
-
-beforeEach(() => {
-  jest.clearAllMocks();
-  queryRows.length = 0;
-  getByIdForOrganization.mockResolvedValue({ originalFilename: "qa.png", mimeType: "image/png" });
-  resolveDerivative.mockResolvedValue({ status: "missing" });
-  resolveOriginal.mockResolvedValue({ status: "available" });
-  isThumbnailGenerationEnabled.mockReturnValue(true);
-  isSupportedImageType.mockReturnValue(true);
-});
-
-describe("targeted artwork derivative recovery", () => {
-  test("unknown tenant-owned file cannot schedule work", async () => {
-    getByIdForOrganization.mockResolvedValue(null);
-    await requestArtworkDerivativeRecovery(args);
-    expect(getByIdForOrganization).toHaveBeenCalledWith("org_qa", "file_qa");
-    expect(select).not.toHaveBeenCalled();
-    expect(triggerThumbnailGenerationForAuthorizedRead).not.toHaveBeenCalled();
-  });
-
-  test("ready or permanently failed derivatives do not retry", async () => {
-    for (const status of ["available", "failed"]) {
-      resolveDerivative.mockResolvedValueOnce({ status });
-      await requestArtworkDerivativeRecovery(args);
-    }
-    expect(select).not.toHaveBeenCalled();
-    expect(triggerThumbnailGenerationForAuthorizedRead).not.toHaveBeenCalled();
-  });
-
-  test("missing original cannot schedule work", async () => {
-    resolveOriginal.mockResolvedValue({ status: "missing" });
-    await requestArtworkDerivativeRecovery(args);
-    expect(select).not.toHaveBeenCalled();
-    expect(triggerThumbnailGenerationForAuthorizedRead).not.toHaveBeenCalled();
-  });
-
-  test("unsupported files and disabled generation cannot start recovery", async () => {
-    isSupportedImageType.mockReturnValue(false);
-    await requestArtworkDerivativeRecovery(args);
-    expect(select).not.toHaveBeenCalled();
-    isSupportedImageType.mockReturnValue(true);
-    isThumbnailGenerationEnabled.mockReturnValue(false);
-    await requestArtworkDerivativeRecovery(args);
-    expect(select).not.toHaveBeenCalled();
-    expect(triggerThumbnailGenerationForAuthorizedRead).not.toHaveBeenCalled();
-  });
-
-  test("queues one tenant-scoped Order attachment when no Quote attachment matches", async () => {
-    queryRows.push([], [{ id: "order_attachment_qa" }]);
-    await requestArtworkDerivativeRecovery(args);
-    expect(triggerThumbnailGenerationForAuthorizedRead).toHaveBeenCalledTimes(1);
-    expect(triggerThumbnailGenerationForAuthorizedRead).toHaveBeenCalledWith({
-      attachmentType: "order", attachmentId: "order_attachment_qa",
-    });
-  });
-
-  test("queues the matching Quote attachment without scanning Order attachments", async () => {
-    queryRows.push([{ id: "quote_attachment_qa" }]);
-    await requestArtworkDerivativeRecovery(args);
-    expect(triggerThumbnailGenerationForAuthorizedRead).toHaveBeenCalledTimes(1);
-    expect(triggerThumbnailGenerationForAuthorizedRead).toHaveBeenCalledWith({
-      attachmentType: "quote", attachmentId: "quote_attachment_qa",
-    });
-    expect(select).toHaveBeenCalledTimes(1);
-  });
-
-  test("skips scheduling when neither attachment is eligible for retry", async () => {
-    queryRows.push([], []);
-    await requestArtworkDerivativeRecovery(args);
-    expect(triggerThumbnailGenerationForAuthorizedRead).not.toHaveBeenCalled();
-  });
+test('disabled generation or unsupported input cannot queue rendering',async()=>{enabled.mockReturnValue(false);await expect(reviewArtworkRecovery(args)).rejects.toThrow();enabled.mockReturnValue(true);supported.mockReturnValue(false);rows=[[record],[source]];await expect(reviewArtworkRecovery(args)).rejects.toThrow('Unsupported');expect(trigger).not.toHaveBeenCalled();});
+test.each(['quote','order'])('retry of the reviewed %s attachment binds file and organization',async kind=>{
+  const seed=()=>[[record],[source],...(kind==='order'?[[]]:[]),[attachment]];
+  rows=seed();const snap=await reviewArtworkRecovery(args);expect(trigger).not.toHaveBeenCalled();expect(JSON.stringify(snap)).not.toContain('PRIVATE');
+  rows=seed();await requestArtworkDerivativeRecovery(args,'stale');expect(trigger).not.toHaveBeenCalled();
+  rows=seed();await requestArtworkDerivativeRecovery(args,snap.revision);expect(trigger).toHaveBeenCalledWith({attachmentId:'a',attachmentType:kind,fileRecordId:'f',organizationId:'org'});
 });

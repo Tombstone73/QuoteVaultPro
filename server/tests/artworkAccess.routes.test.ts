@@ -4,6 +4,9 @@ import request from "supertest";
 
 const readArtworkFileForOrganization = jest.fn<(...args: any[]) => Promise<any>>();
 const requestArtworkDerivativeRecovery = jest.fn<(...args: any[]) => Promise<void>>();
+const selectArtworkContent=jest.fn(async(i:any)=>({fileRecordId:i.fileRecordId,variant:i.variant,status:'missing'}));
+const reviewArtworkRecovery=jest.fn(async()=>({revision:'fixture-revision',details:{},summary:'Retry'}));
+jest.unstable_mockModule('../db',()=>({db:{transaction:(run:any)=>run({})}}));
 const inspectArtworkPdfSize = jest.fn<(...args: any[]) => Promise<any>>();
 class ArtworkOriginalAccessError extends Error {
   constructor(public readonly code: string, public readonly statusCode: number) { super(code); }
@@ -15,7 +18,7 @@ jest.unstable_mockModule("../services/artwork/ArtworkFileAccessService", () => (
   ArtworkOriginalAccessError,
 }));
 jest.unstable_mockModule("../services/artwork/requestArtworkDerivativeRecovery", () => ({
-  requestArtworkDerivativeRecovery,
+  requestArtworkDerivativeRecovery,selectArtworkContent,reviewArtworkRecovery,
 }));
 jest.unstable_mockModule("../tenantContext", () => ({
   getRequestOrganizationId: (req: any) => req.organizationId,
@@ -35,6 +38,7 @@ function buildApp(options: { authenticated?: boolean; internal?: boolean; organi
   };
   const tenantContext = (req: any, _res: any, next: any) => {
     req.organizationId = options.organizationId ?? "org_1";
+    req.orgRole='admin';
     return next();
   };
   const assertInternalUser = (_req: any, res: any) => options.internal === false
@@ -110,7 +114,7 @@ describe("artwork access route", () => {
     const response = await request(buildApp({ organizationId: "org_other" })).get("/api/artwork/file-records/fr_1/content?variant=preview");
     expect(response.status).toBe(404);
     expect(readArtworkFileForOrganization).toHaveBeenCalledWith({ organizationId: "org_other", fileRecordId: "fr_1", variant: "preview" });
-    expect(requestArtworkDerivativeRecovery).toHaveBeenCalledWith({ organizationId: "org_other", fileRecordId: "fr_1", variant: "preview" });
+    expect(requestArtworkDerivativeRecovery).toHaveBeenCalledWith({ organizationId: "org_other", fileRecordId: "fr_1", variant: "preview" },'fixture-revision');
   });
 
   test("only missing derivatives request targeted recovery; original reads never do", async () => {
@@ -120,7 +124,7 @@ describe("artwork access route", () => {
     expect(requestArtworkDerivativeRecovery).not.toHaveBeenCalled();
     expect((await request(app).get("/api/artwork/file-records/fr_1/content?variant=thumbnail")).status).toBe(404);
     expect(requestArtworkDerivativeRecovery).toHaveBeenCalledTimes(1);
-    expect(requestArtworkDerivativeRecovery).toHaveBeenCalledWith({ organizationId: "org_1", fileRecordId: "fr_1", variant: "thumbnail" });
+    expect(requestArtworkDerivativeRecovery).toHaveBeenCalledWith({ organizationId: "org_1", fileRecordId: "fr_1", variant: "thumbnail" },'fixture-revision');
   });
 
   test("distinguishes a missing original from temporary storage failure after authentication", async () => {

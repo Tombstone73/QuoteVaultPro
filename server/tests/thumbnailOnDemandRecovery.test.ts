@@ -93,6 +93,7 @@ describe("authorized artwork recovery with scheduled workers disabled", () => {
     expect(worker.isThumbnailWorkerEnabled()).toBe(false);
     worker.triggerThumbnailGenerationForAuthorizedRead({
       attachmentType: "order",
+      fileRecordId:attachment.fileRecordId,organizationId:attachment.organizationId,
       attachmentId: attachment.id,
     });
 
@@ -110,6 +111,7 @@ describe("authorized artwork recovery with scheduled workers disabled", () => {
     returning.mockResolvedValue([]);
     worker.triggerThumbnailGenerationForAuthorizedRead({
       attachmentType: "order",
+      fileRecordId:attachment.fileRecordId,organizationId:attachment.organizationId,
       attachmentId: attachment.id,
     });
 
