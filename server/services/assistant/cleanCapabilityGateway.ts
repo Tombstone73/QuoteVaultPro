@@ -10,6 +10,7 @@ import { makeNativeOperationCard } from './execution/nativeOperationReview';
 import type { NativeHistoryCheck } from '@shared/assistantOperatorEvidence';
 import { captureCatalogCheck, captureInspectCheck } from './nativeHistoryAuthority';
 import { releasedObservation } from './operatorAnalysisWorkspace';
+import { documentImages, type WithDocumentImages } from '../ai/documentImages';
 
 const name = z.string().min(1).max(120);
 const discover = z.object({ query: z.string().max(120).optional(), offset: z.number().int().min(0).max(10000).optional(), limit: z.number().int().min(1).max(30).optional() }).strict();
@@ -51,6 +52,9 @@ export function createCleanCapabilityGateway(options: {
   // Mounted applications get these contracts exclusively from procurement. An
   // accidental same-ID registration cannot replace the approved projection.
   for (const def of Array.from(assistantToolRegistry.values())) {
+    // Investigation and header search are installed by the staff application. The
+    // external MCP bridge has a separate contract; it is never an ordinary fallback.
+    if (def.name === 'search.global' || def.name.startsWith('investigation.')) continue;
     if (options.staffOperations && def.nativeOwner) {
       if (options.staffOperations.kindOf(def.name) && !def.nativeOwner(options.staffOperations)) throw new Error(`Unexpected owner for ${def.name}`);
       continue;
@@ -61,7 +65,7 @@ export function createCleanCapabilityGateway(options: {
     execute: (args, ctx) => reads.executeTool(def.name, args, ctx),
     });
   }
-  for (const { tool, kind, permits, choiceReads, attachmentArgument } of bindings) {
+  for (const { tool, kind, permits, choiceReads } of bindings) {
     const operation = tool.name;
     register({ name: operation, description: tool.description, kind,
       permitted: ctx => permits(ctx.permissions),
@@ -74,9 +78,6 @@ export function createCleanCapabilityGateway(options: {
           ...(choiceReads && { choiceReads: choiceReads.filter(id => visible?.has(id)) }) };
       },
       execute: async (args, context) => {
-        if (attachmentArgument && (typeof args[attachmentArgument] !== 'string' || !context.activeAttachmentIds?.includes(args[attachmentArgument] as string))) {
-          return { toolName: operation, status: 'rejected', warning: 'Select an active attachment from this conversation.' };
-        }
         return { toolName: operation, ...await tool.execute({ context, arguments: args }) };
       },
     });
@@ -97,7 +98,7 @@ export function createCleanCapabilityGateway(options: {
       const success = (data: Record<string, unknown>) => ({ toolName, status: 'succeeded' as const, result: { status: 'succeeded' as const, data } });
       if (!context.scope.userId || context.actor.userId !== context.scope.userId || !context.permissions.includes('assistant.internal_staff')) return { toolName, status: 'permission_denied' };
       const staff = options.staffOperations;
-      const actor = staffActor(context);
+      const actor = { ...staffActor(context), documentVision: options.vision };
       // A migrated operation is exclusively governed by its native policy, even
       // if an older projection had the same name and would have allowed access.
       if (toolName === 'application.discover') {
@@ -123,7 +124,7 @@ export function createCleanCapabilityGateway(options: {
             if (!inspect.safeParse(args).success) return rejected;
              const spec = await staff.inspect(id, actor);
              options.recordHistoryCheck?.(captureInspectCheck(id,spec));
-            return success({...spec, name: id, kind: spec.kind === 'protected' ? 'preparation' : 'read', confirmation: spec.kind === 'protected' ? 'GO after review' : 'not_required'});
+             return success({...spec, inputSchema: staff.dispatchInput(id, actor) ?? spec.inputSchema, name: id, kind: spec.kind === 'protected' ? 'preparation' : 'read', confirmation: spec.kind === 'protected' ? 'GO after review' : 'not_required'});
           }
           const parsed = dispatch.safeParse(args);
           if (!parsed.success) return rejected;
@@ -136,7 +137,8 @@ export function createCleanCapabilityGateway(options: {
                  sourceLinks: [record],
                  freshness: { capturedAt: new Date().toISOString() } } } };
              }
-             if (staff.retainsProjection(id)) return { toolName: id, status: 'succeeded', result: { status: 'succeeded', data,
+              const images = options.vision && (data as WithDocumentImages | null)?.[documentImages];
+              if (staff.retainsProjection(id)) return { toolName: id, status: 'succeeded', ...(images && { [documentImages]: images }), result: { status: 'succeeded', data,
                provenance: { sourceLinks: [], freshness: { capturedAt: new Date().toISOString() } } } };
             return { toolName: id, status: 'succeeded', result: { status: 'succeeded', data } };
           }

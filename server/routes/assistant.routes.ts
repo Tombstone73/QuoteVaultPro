@@ -109,6 +109,7 @@ function withTurnBoundProposals(cards: unknown, turnId: string | null) {
 }
 
 function sendError(res: Response, error: unknown) {
+  if (error instanceof StaffOperationError) return res.status(error.status).json({error:{code:'attachment_inspection_failed',message:error.message,retryable:false}});
   if (error instanceof AssistantImageError) return res.status(error.statusCode).json({ error: { code: "assistant_image_error", message: error.message, retryable: error.statusCode >= 500 } });
   if (error instanceof AssistantServiceError) {
     const turnErrors: Record<string, { code: string; retryable: boolean }> = {
@@ -176,7 +177,8 @@ export interface AssistantRouteDependencies {
   repository?: AssistantRepository;
 }
 
-import { staffOperationsFor } from '../operations';
+import { staffActorFromRequest, staffOperationsFor, StaffOperationError } from '../operations';
+import { attachmentEvidence } from '../services/documents/attachmentEvidence';
 
 export function registerAssistantRoutes(
   app: Express,
@@ -184,6 +186,10 @@ export function registerAssistantRoutes(
   dependencies: AssistantRouteDependencies = {},
 ): void {
   const repository = dependencies.repository ?? new DrizzleAssistantRepository();
+  const operations = staffOperationsFor(app);
+  const [inspectAttachment, compareAttachment] = attachmentEvidence();
+  operations.register(inspectAttachment);
+  operations.register(compareAttachment);
   const service = dependencies.service ?? new AssistantService(
     repository,
     new OrganizationAssistantCapabilityResolver(),
@@ -303,14 +309,15 @@ export function registerAssistantRoutes(
   app.get(["/api/assistant/conversations/:conversationId/attachments/:imageId", "/api/assistant/conversations/:conversationId/images/:imageId"], ...guarded, async (req, res) => {
     try {
       const scope = { ...resolveScope(req), conversationId: req.params.conversationId };
-      if (req.query.view === 'text') {
-        if (!buildActor(req, scope.userId).permissions?.includes('assistant.internal_staff')) throw new AssistantImageError(403, 'Staff access required.');
-        const range = z.object({startCharacter:z.coerce.number().int().min(0).max(300000).optional(),charLimit:z.coerce.number().int().min(1).max(24000).optional()}).parse(req.query);
-        const {readAssistantExtractedFile} = await import('../services/assistantImageAttachments');
-        const {inspectDocumentText} = await import('../services/documents/inspectText');
-        const {attachment,extracted} = await readAssistantExtractedFile(scope, req.params.imageId);
-        if (extracted.tables.length) throw new AssistantImageError(400, 'Download this spreadsheet to view its tables.');
-        return res.set('Cache-Control','private, no-store').json({success:true,data:{fileName:attachment.fileName,mimeType:attachment.mimeType,pageCount:extracted.pageCount,...inspectDocumentText(extracted,range)}});
+      if (req.query.view === 'text' || req.query.view === 'inspect' || req.query.view === 'compare') {
+        const { view, ...query } = req.query;
+        const args: Record<string, unknown> = { ...query, attachmentId: req.params.imageId };
+        for (const key of ['rowLimit','startRow','startCharacter','charLimit']) if (typeof args[key] === 'string') args[key] = Number(args[key]);
+        if (args.pages !== undefined) args.pages = (Array.isArray(args.pages) ? args.pages : [args.pages]).map(Number);
+        if (typeof args.sumColumns === 'string') args.sumColumns = [args.sumColumns];
+        const actor = {...staffActorFromRequest(req), sourceContext:{conversationId:scope.conversationId, activeAttachmentIds:[req.params.imageId]}};
+        const data = await operations.read(view === 'compare' ? compareAttachment.id : inspectAttachment.id, actor, args);
+        return res.set('Cache-Control','private, no-store').json({success:true,data});
       }
       const image = await readAssistantImage(scope, req.params.imageId);
       res.setHeader("Cache-Control", "private, no-store");

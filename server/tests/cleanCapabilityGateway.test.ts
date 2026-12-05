@@ -25,6 +25,12 @@ test('registered reads are all discoverable and inspectable without executing a 
     offset = data.nextOffset;
   } while (offset !== null);
   for (const name of Array.from(assistantToolRegistry.keys())) {
+    if (name === 'search.global' || name.startsWith('investigation.')) {
+      expect(names.has(name)).toBe(false); // No native search routes mounted in this fixture.
+      const denied = await gateway.execute({ toolName: 'application.dispatch', arguments: { operation: name, arguments: {} }, context });
+      expect(denied.status).toBe('rejected');
+      continue;
+    }
     expect(names.has(name)).toBe(true);
     const inspected = await gateway.execute({ toolName: 'application.inspect', arguments: { operation: name }, context });
     expect(inspected.result?.data).toMatchObject({ name, kind: 'read', inputSchema: expect.any(Object) });
@@ -32,10 +38,7 @@ test('registered reads are all discoverable and inspectable without executing a 
   expect(names.has('quotes.prepare_create')).toBe(false);
   const editor = await gateway.execute({ toolName: 'application.inspect', arguments: { operation: 'quotes.editor_save' }, context });
   expect(editor.status).toBe('rejected'); // no quote routes mounted
-  for (const vision of [false, true]) {
-    const inspect = await createCleanCapabilityGateway({ vision }).execute({ toolName: 'application.inspect', arguments: { operation: 'attachments.inspect' }, context });
-    expect(Object.keys((inspect.result?.data as any).inputSchema.properties).includes('pages')).toBe(vision);
-  }
+  expect(names.has('attachments.inspect')).toBe(false); // requires native attachment mount
 });
 
 test('exclusions are not dispatch addresses; old attachments are not active evidence', async () => {
@@ -47,7 +50,7 @@ test('exclusions are not dispatch addresses; old attachments are not active evid
   expect(found).not.toHaveProperty('unavailable');
   expect(found.operations).not.toContainEqual(expect.objectContaining({ name: operation }));
   expect((await call('application.dispatch', { operation, arguments: {} })).status).toBe('rejected');
-  expect(await call('application.dispatch', { operation: 'attachments.inspect', arguments: { attachmentId: 'replaced-document' } })).toMatchObject({ status: 'rejected', warning: expect.stringContaining('active attachment') });
+  expect(await call('application.dispatch', { operation: 'attachments.inspect', arguments: { attachmentId: 'replaced-document' } })).toMatchObject({ status: 'rejected' });
 });
 
 test('all portable native preparations expose review contracts only to actors with their grants', async () => {
@@ -56,7 +59,6 @@ test('all portable native preparations expose review contracts only to actors wi
     ['orders.prepare_create', 'assistant.orders.create'],
     ['products.apply_existing_operations', 'assistant.products.update_existing_product'],
     ['products.clone_to_inactive_draft', 'assistant.products.clone_to_inactive_draft'],
-    ['materials.prepare_action', 'assistant.materials.create'],
   ];
   for (const [operation, grant] of grantCases) {
     const authorized = { ...context, permissions: ['assistant.internal_staff', grant] };

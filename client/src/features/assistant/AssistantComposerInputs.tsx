@@ -1,10 +1,36 @@
 import * as React from "react";
 import { FileText, Mic, Paperclip, Square, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { apiFetchBlob } from "@/lib/queryClient";
+import { apiFetchBlob, apiRequest } from "@/lib/queryClient";
 import type { AssistantImageAttachment } from "@shared/assistantContracts";
 import { assistantImageUrl, ASSISTANT_IMAGE_ACCEPT, isAssistantImageFile, type AssistantDraftImage } from "./useAssistantDraftImages";
 import { appendDictation, useAssistantDictation } from "./useAssistantDictation";
+
+function DocumentEvidence({url, image}: {url:string; image:AssistantImageAttachment}) {
+  const table = /csv|spreadsheet|excel/.test(image.mimeType);
+  const [result, setResult] = React.useState('');
+  const [busy, setBusy] = React.useState(false);
+  async function inspect(form:HTMLFormElement) {
+    const query = new URLSearchParams();
+    for (const [key,value] of Array.from(new FormData(form))) if (typeof value === 'string' && value.trim()) query.set(key,value.trim());
+    query.set('view', query.has('target') ? 'compare' : 'inspect');
+    if (!query.has('target')) { query.delete('matchColumn'); query.delete('amountColumn'); }
+    else if (!query.has('matchColumn')) { setResult('Enter the column header to match.'); return; }
+    setBusy(true); setResult('');
+    try {
+      const {data} = await (await apiRequest('GET', `${url}?${query}`)).json();
+      setResult('text' in data ? [data.text,data.notice,...data.warnings].filter(Boolean).join('\n\n') : JSON.stringify(data,null,2));
+    } catch { setResult('Evidence unavailable. Check your access, sheet, page or column selection.'); }
+    finally { setBusy(false); }
+  }
+  return <details className="text-xs"><summary>Inspect attachment</summary><form className="grid gap-2 py-2" onSubmit={e=>{e.preventDefault();void inspect(e.currentTarget);}}>
+    {image.mimeType === 'application/pdf' && <label>PDF page (optional) <input type="number" name="pages" min="1" max="20" /></label>}
+    {table && <><label>Sheet (if multiple) <input name="sheetName" maxLength={120} /></label>
+      <label>Compare with <select name="target"><option value="">None (inspect rows)</option><option value="orders_by_number">Order number</option><option value="orders_by_customer_po">Customer PO</option><option value="customers_by_name">Customer name</option></select></label>
+      <label>Match column <input name="matchColumn" maxLength={160}/></label><label>Amount column (optional) <input name="amountColumn" maxLength={160}/></label></>}
+    <button type="submit" disabled={busy} className="text-primary underline">{busy?'Reading...':'Read evidence'}</button>
+  </form>{result && <pre aria-live="polite" className="max-h-56 max-w-sm overflow-auto whitespace-pre-wrap break-words">{result}</pre>}</details>;
+}
 
 function AssistantSavedImage({ conversationId, image }: { conversationId: string; image: AssistantImageAttachment }) {
   const isImage = image.mimeType.startsWith("image/");
@@ -25,14 +51,14 @@ function AssistantSavedImage({ conversationId, image }: { conversationId: string
       .catch(() => { if (active) setFailed(true); });
     return () => { active = false; if (url) URL.revokeObjectURL(url); };
   }, [conversationId, image.id, isImage]);
-  if (!isImage) return <button type="button" className="flex min-h-20 w-44 flex-col items-start gap-1 rounded border bg-background p-2 text-left text-xs text-foreground" onClick={() => {
+  if (!isImage) return <div><button type="button" className="flex min-h-20 w-44 flex-col items-start gap-1 rounded border bg-background p-2 text-left text-xs text-foreground" onClick={() => {
     void apiFetchBlob(assistantImageUrl(conversationId, image.id), { method: "GET" }).then(blob => {
       const url = URL.createObjectURL(blob);
       const link = document.createElement("a");
       link.href = url; link.download = image.fileName; link.click();
       window.setTimeout(() => URL.revokeObjectURL(url), 30_000);
     }).catch(() => setFailed(true));
-  }}><FileText className="h-5 w-5" /><span className="break-all font-medium">{image.fileName}</span><span>{image.mimeType} · {(image.sizeBytes / 1024).toFixed(1)} KB</span>{failed ? <span role="alert">File unavailable</span> : null}</button>;
+  }}><FileText className="h-5 w-5" /><span className="break-all font-medium">{image.fileName}</span><span>{image.mimeType} · {(image.sizeBytes / 1024).toFixed(1)} KB</span>{failed ? <span role="alert">File unavailable</span> : null}</button><DocumentEvidence key={conversationId + image.id} url={assistantImageUrl(conversationId,image.id)} image={image}/></div>;
   if (failed) return <span className="flex h-24 w-24 items-center justify-center rounded border text-center text-xs">Image unavailable</span>;
   if (!objectUrl) return <span className="flex h-24 w-24 items-center justify-center rounded border text-xs">Loading image…</span>;
   return <a href={objectUrl} target="_blank" rel="noreferrer" aria-label={"View " + image.fileName}>

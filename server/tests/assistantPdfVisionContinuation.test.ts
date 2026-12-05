@@ -4,11 +4,15 @@ import { assistantContextEnvelopeSchema } from "@shared/assistantContracts";
 import { AiProviderUnavailableError } from "../services/ai/providers/AiProviderAdapter";
 import { OpenAiCompatibleBugReviewProvider } from "../services/ai/providers/configuredProvider";
 import { resolveAiProviderCapabilities } from "../services/ai/providers/providerCapabilities";
-import { createAssistantAttachmentAnalysisTools } from "../services/assistant/attachmentAnalysisTools";
 import { extractAssistantAttachment } from "../services/assistantAttachmentExtraction";
 import { renderAssistantPdfPages } from "../services/assistantPdfVision";
+import { StaffOperationRegistry } from '../operations';
+import { attachmentEvidence } from '../services/documents/attachmentEvidence';
 
 jest.unstable_mockModule("../db", () => ({ db: {}, pool: {}, hasQuoteAttachmentPagesTable: () => false, hasPageCountStatusColumn: () => false }));
+const readFile = jest.fn<typeof import('../services/assistantImageAttachments').readAssistantExtractedFile>();
+const readPdfPages = jest.fn<typeof import('../services/assistantImageAttachments').readAssistantPdfPages>();
+jest.unstable_mockModule('../services/assistantImageAttachments', () => ({readAssistantExtractedFile:readFile, readAssistantPdfPages:readPdfPages}));
 afterEach(() => { jest.restoreAllMocks(); });
 
 const scope = { organizationId: "pdf-fixture-org", userId: "pdf-fixture-actor" };
@@ -45,10 +49,11 @@ test.each([
   }
   const fileName = "fixture.pdf", bytes = Buffer.from(await pdf.save());
   const extracted = await extractAssistantAttachment(bytes, fileName);
-  const readFile = jest.fn(async () => ({ attachment: { id: attachmentId, fileName, mimeType: "application/pdf" as const, sizeBytes: bytes.length }, extracted }));
-  const readPdfPages = jest.fn(async (_scope: unknown, _id: string, selected: readonly number[]) => renderAssistantPdfPages(bytes, selected));
-  const tools = createCleanCapabilityGateway({ vision: resolveAiProviderCapabilities(config(vision)).vision, bindings: ({ vision }) =>
-    createAssistantAttachmentAnalysisTools({ readFile, readPdfPages, vision }).map(tool => ({ tool, kind: "read", permits: p => p.includes("assistant.internal_staff"), attachmentArgument: "attachmentId" })) });
+  readFile.mockReset().mockResolvedValue({ attachment: { id: attachmentId, fileName, mimeType: 'application/pdf', sizeBytes: bytes.length } as Awaited<ReturnType<typeof readFile>>['attachment'], extracted });
+  readPdfPages.mockReset().mockImplementation(async (_scope, _id, selected) => renderAssistantPdfPages(bytes, selected));
+  const staffOperations = new StaffOperationRegistry();
+  attachmentEvidence().forEach(op => staffOperations.register(op));
+  const tools = createCleanCapabilityGateway({ vision: resolveAiProviderCapabilities(config(vision)).vision, staffOperations });
   const decision = new CleanAssistantOperatorDecisionProvider(scope.organizationId, new OpenAiCompatibleBugReviewProvider(), { resolveProvider: async () => config(vision) });
   const runtime = new CleanAssistantOperatorRuntime(decision, tools, 5);
   const selections = batch ? [[1, 2, 3], [4, 5, 6]] : [[1]];
@@ -65,8 +70,9 @@ test.each([
   });
   const goal = `Inspect the attached PDF ${attachmentId}. Do not make changes.`;
   const result = await runtime.run({ taskId: "pdf-task", goal, trustedContext: { goal, conversationId, scope, correlationId: "pdf-turn",
-    actor: { userId: scope.userId, email: null }, permissions: ["assistant.internal_staff"], activeAttachmentIds: [attachmentId],
+    actor: { userId: scope.userId, email: null, organizationRole:'employee' }, permissions: ["assistant.internal_staff"], activeAttachmentIds: [attachmentId],
     context: assistantContextEnvelopeSchema.parse({ contextVersion: "v1", route: "/assistant", pageTitle: "Assistant", capturedAt: "2026-12-01T00:00:00Z", unsavedChanges: false }) } });
+  expect(result.observations.filter(o => o.status !== 'succeeded').map(o => ({name:o.toolName,warning:o.warning,code:o.failureCode}))).toEqual([]);
   expect(result.observations.map(o => [o.toolName, o.status])).toEqual(["application.inspect", ...selections.map(() => "attachments.inspect")].map(name => [name, "succeeded"]));
   expect(result).toMatchObject({ status: "completed", response: answer });
   expect(readFile.mock.calls).toEqual(selections.map(() => [{ ...scope, conversationId }, attachmentId]));

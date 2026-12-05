@@ -4,8 +4,9 @@ import { createRoot } from "react-dom/client";
 import { jest, test, expect } from "@jest/globals";
 
 const load = jest.fn<() => Promise<Blob>>();
+const evidence = jest.fn(async () => ({json:async()=>({data:{text:'Page two',notice:'Text only',warnings:[]}})}));
 jest.mock("@/lib/apiConfig", () => ({ apiUrl: (path: string) => path, resolveCanonicalApiRequestUrl: (path: string) => path }));
-jest.mock("@/lib/queryClient", () => ({ apiFetchBlob: load }));
+jest.mock("@/lib/queryClient", () => ({ apiFetchBlob: load, apiRequest:evidence }));
 import { AssistantComposerInputs, AssistantImagePreviews } from "./AssistantComposerInputs";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -37,6 +38,10 @@ test("saved business documents remain available after conversation reload", asyn
   await act(async () => container.querySelector<HTMLButtonElement>("button")?.click());
   expect(load).toHaveBeenCalledWith("/api/assistant/conversations/conversation_1/attachments/file_1", { method: "GET" });
   expect(download).toHaveBeenCalled();
+  container.querySelector<HTMLInputElement>('input[name="pages"]')!.value = '2';
+  await act(async () => { container.querySelector('form')!.dispatchEvent(new Event('submit',{cancelable:true,bubbles:true})); });
+  expect(evidence).toHaveBeenCalledWith('GET','/api/assistant/conversations/conversation_1/attachments/file_1?pages=2&view=inspect');
+  expect(container.textContent).toContain('Page two');
   await act(async () => root.unmount());
   download.mockRestore();
 });

@@ -4,13 +4,15 @@ import type {StaffOperationActor} from './index';
 
 const hash = z.string().regex(/^[a-f0-9]{64}$/);
 // No free text, query parameters, raw results or bearer tokens in durable receipts.
-export const readProjectionSchema = z.object({view:z.number().int().min(0).max(255), rows:z.array(z.object({ref:z.string().uuid(), fingerprint:hash}).strict()).max(200)}).strict();
+export const readProjectionSchema = z.object({view:z.number().int().min(0).max(255), rows:z.array(z.object({ref:z.string().uuid(), fingerprint:hash}).strict()).max(200), sealedPreview:z.string().min(38).max(32768).regex(/^[A-Za-z0-9_-]+$/).optional()}).strict();
 export const readReceiptSchema = z.object({version:z.number().int().positive(), projection:readProjectionSchema, binding:hash}).strict();
 export type ReadProjection = z.infer<typeof readProjectionSchema>;
 export type ReadReceipt = z.infer<typeof readReceiptSchema>;
 export interface ReadEvidencePolicy {
+  /** Do not release data to a conversation that cannot subsequently reauthorize it. */
+  requireReceipt?: boolean;
   version:number;
-  capture(result:unknown,input?:unknown):ReadProjection;
+  capture(result:unknown,input?:unknown,actor?:StaffOperationActor):ReadProjection;
   reauthorize(actor:StaffOperationActor, projection:ReadProjection):Promise<boolean>;
 }
 
@@ -30,9 +32,9 @@ export function dynamicChoiceEvidence<T>(options: {
     return fingerprint(current)===display.fingerprint;
   }};
 }
-export function fingerprint(value:unknown) {
+export function fingerprint(value:unknown, maxBytes = 512_000) {
   const json=JSON.stringify(value, (_key,v)=>v && typeof v==='object' && !Array.isArray(v) ? Object.fromEntries(Object.keys(v).sort().map(k=>[k,v[k]])) : v);
-  if (typeof json!=='string' || Buffer.byteLength(json)>512_000) throw new Error('Unverifiable projection');
+  if (typeof json!=='string' || Buffer.byteLength(json)>maxBytes) throw new Error('Unverifiable projection');
   return createHash('sha256').update(json).digest('hex');
 }
 

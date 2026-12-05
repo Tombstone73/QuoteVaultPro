@@ -9,6 +9,7 @@ import {fingerprint,readReceiptSchema,readProjectionSchema,type ReadEvidencePoli
 
 export type StaffOperationTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
 export interface StaffOperationActor {
+  readonly documentVision?: boolean;
   readonly previewReads?: import('../services/staffPreviewReadAuthority').PreviewReadAuthority;
   /** Ephemeral server-released data for bounded calculations. Never from HTTP or model arguments. */
   readonly releasedDataset?: import('../services/reporting/rowAnalysis').ReleasedDataset;
@@ -61,6 +62,10 @@ type Policy<S extends Schema> = {
   choices?(actor: StaffOperationActor): Result<Record<string, unknown>>;
 };
 type Read<S extends Schema> = Policy<S> & {
+  /** Optional narrower advertised input for this transport. Runtime input stays authoritative. */
+  dispatchInput?(actor: StaffOperationActor): Schema;
+  /** Optional narrower projection for release outside the native UI (e.g. raw audit payloads). */
+  projectForDispatch?(actor: StaffOperationActor, data: unknown): unknown;
   evidence?: ReadEvidencePolicy;
   /** Reduced DTO safe for bounded continuation after verifying its native receipt. */
   retainProjection?: boolean;
@@ -144,10 +149,20 @@ export class StaffOperationRegistry {
   private readonly operations = new Map<string, Operation>();
 
   register(op: Operation) {
+    this.install(op, false);
+  }
+
+  // A composition reads through other installed staff contracts. It is not the
+  // handler for their HTTP routes and must not claim their transport coverage.
+  registerComposedRead<S extends Schema>(op: Read<S>) {
+    this.install(defineStaffRead({ ...op, transports: [] }), true);
+  }
+
+  private install(op: Operation, composed: boolean) {
     if (!/^[a-z][a-zA-Z0-9_.-]*$/.test(op.id) || !op.description.trim()) throw new Error('Invalid staff operation metadata');
     if (this.operations.has(op.id)) throw new Error(`Duplicate staff operation: ${op.id}`);
     checkSchema(op.input, true);
-    if (!op.transports?.length || op.transports.some(t => !t.path.startsWith('/api/') || !['GET', 'POST', 'PATCH', 'DELETE', 'PUT'].includes(t.method))) {
+    if ((!composed && !op.transports?.length) || op.transports.some(t => !t.path.startsWith('/api/') || !['GET', 'POST', 'PATCH', 'DELETE', 'PUT'].includes(t.method))) {
       throw new Error(`Staff operation ${op.id} must identify its native transport`);
     }
     if (op.kind === 'protected' && (!op.version.trim() || !op.effects.length || op.effects.some(e => !e.trim()))) {
@@ -163,6 +178,10 @@ export class StaffOperationRegistry {
       mounted.available === def.available && mounted.authorize === def.authorize;
   }
   kindOf(id: string) { return this.operations.get(id)?.kind; }
+  dispatchInput(id: string, actor: StaffOperationActor) {
+    const op = this.operations.get(id);
+    return op?.kind === 'read' && op.dispatchInput ? zodToJsonSchema(op.dispatchInput(actor)) : undefined;
+  }
   retainsProjection(id: string) { const op = this.operations.get(id); return op?.kind === 'read' && op.retainProjection === true && !!op.evidence; }
 
   coverage() {
@@ -211,12 +230,15 @@ export class StaffOperationRegistry {
   }
 
   async readWithReceipt(id:string, actor:StaffOperationActor, raw:unknown) {
-    const data=await this.read(id,actor,raw), op=this.operations.get(id);
+    const native=await this.read(id,actor,raw), op=this.operations.get(id);
+    const data=op?.kind==='read' && op.projectForDispatch ? op.projectForDispatch(actor,native) : native;
     let receipt:ReadReceipt|null=null;
     if (op?.kind==='read' && op.evidence) try {
-      const projection=readProjectionSchema.parse(op.evidence.capture(data,raw)), version=op.evidence.version;
+      const projection=readProjectionSchema.parse(op.evidence.capture(data,raw,actor)), version=op.evidence.version;
       receipt=readReceiptSchema.parse({version,projection,binding:fingerprint([actor.organizationId,actor.userId,id,version,projection])});
-    } catch { /* The original read succeeded; its history cannot be safely reused. */ }
+    } catch {
+      if (op.evidence.requireReceipt) throw new StaffOperationError(422,'This projection cannot be verified for conversation history. Use the browser view.');
+    }
     const record = op?.kind === 'read' && op.recordLink ? (data == null ? null : op.recordLink(data)) : undefined;
     return {data,receipt,record};
   }
