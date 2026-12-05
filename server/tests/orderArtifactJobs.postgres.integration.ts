@@ -9,6 +9,7 @@ import { staffOperationsFor } from '../operations';
 import { createCleanCapabilityGateway } from '../services/assistant/cleanCapabilityGateway';
 import { dispatchNativeGoFixture } from './helpers/nativeGoFixture';
 import { safeTestDatabaseUrl } from './helpers/safeTestDatabase';
+import { createHash } from 'node:crypto';
 
 const local=safeTestDatabaseUrl({ TEST_DATABASE_URL:process.env.TEST_DATABASE_URL });
 if(!local || local!==process.env.DATABASE_URL || new URL(local).hostname!=='127.0.0.1') throw Error('Disposable loopback database required');
@@ -34,6 +35,41 @@ async function artifactFixture(){
   const registry=staffOperationsFor(app),gateway=createCleanCapabilityGateway({staffOperations:registry,vision:false});
   return {organizationId,userId,order,line,job,file,actor,app,registry,gateway};
 }
+
+test('order POST and GO preserve external references, canonical bytes and exact line mirrors',async()=>{
+  const {organizationId,order,line,app,registry,gateway,actor}=await artifactFixture(),orderId=order.id;
+  const [sibling]=await db.insert(s.orderLineItems).values({orderId,productId:line.productId,description:'Sibling',quantity:2,unitPrice:'1',totalPrice:'2',workflowState:'in_prepress',status:'new'} as any).returning();
+  const bytes=Buffer.from('isolated original'),checksum=createHash('sha256').update(bytes).digest('hex');
+  const [provider]=await db.insert(s.storageProviderConfigs).values({organizationId,providerType:'local_filesystem',role:'canonical',status:'validated',displayName:'Isolated store',configJson:{}}).returning();
+  const reader=jest.spyOn((await import('../services/storage/StorageRegistry')).storageRegistry.getAdapter('local_filesystem'),'readObject').mockResolvedValue(bytes);
+  const finalize=jest.spyOn((await import('../services/storage/StorageApplicationService')).storageApplicationService,'finalizeUpload').mockImplementation(async(input:any)=>{
+    expect(input.source.buffer).toEqual(bytes);return db.transaction(async tx=>{const [f]=await tx.insert(s.fileRecords).values({organizationId,originalFilename:'sample.png',mimeType:'image/png',sizeBytes:bytes.length,checksum,lifecycleState:'stored_hot'}).returning();const [placement]=await tx.insert(s.storagePlacements).values({fileRecordId:f.id,providerConfigId:provider.id,localPathRef:'isolated',placementRole:'canonical',placementState:'active'}).returning();return {fileRecord:f,placement,linkedRecord:await input.persistLink(tx,{fileRecord:f,placement,storedObject:{...f,storedFilename:'sample.png',extension:'png'}})} as any;});
+  });
+  const retrieve=jest.spyOn(globalThis,'fetch').mockImplementation(async()=>{throw Error('No external retrieval');});
+  try{
+    const url=`/api/orders/${orderId}`,link={fileUrl:'https://example.invalid/reference',fileName:'reference.txt',fileSize:12,mimeType:'text/plain'};
+    for(const [route,op] of [['attachments','documents.linkOrderAttachment'],['files','documents.linkOrderFile']]){
+      const params=route==='files'?{...link,orderLineItemId:line.id,role:'reference'}:link;
+      await request(app).post(`${url}/${route}`).send(params).expect(200);const go=await dispatchNativeGoFixture(app,gateway,actor,op,{...params,orderId});await go.go().expect(200);await go.go().expect(200);
+    }
+    const links=(await db.select().from(s.orderAttachments).where(eq(s.orderAttachments.orderId,orderId))).filter(r=>r.fileUrl===link.fileUrl);expect(links).toHaveLength(4);expect(links.every(r=>!r.fileRecordId)).toBe(true);
+    expect(await db.select().from(s.assetLinks).where(eq(s.assetLinks.parentId,orderId))).toHaveLength(2);expect(retrieve).not.toHaveBeenCalled();expect(reader).not.toHaveBeenCalled();
+    const upload={originalFilename:'sample.png',fileBuffer:bytes.toString('base64'),mimeType:'image/png',role:'artwork',side:'front',productionQuantity:2};
+    await db.update(s.orderLineItems).set({requiresProofApproval:true}).where(eq(s.orderLineItems.orderId,orderId));
+    const staff=await request(app).post(`${url}/files`).send({...upload,orderLineItemId:line.id}).expect(200);
+    const [original]=await db.select().from(s.orderAttachments).where(eq(s.orderAttachments.id,staff.body.data.id));
+    const args={orderId,source:'order_attachment',sourceId:original.id,orderLineItemId:sibling.id,role:'artwork',side:'front',productionQuantity:2};
+    const op='documents.attachOrderFile';await expect(registry.preview(op,{...actor,organizationId:randomUUID()},args)).rejects.toMatchObject({status:404});
+    await request(app).post(`${url}/files`).send({...upload,orderLineItemId:randomUUID()}).expect(404);expect(finalize).toHaveBeenCalledTimes(1);
+    const {withOperationalEventScope}=await import('../services/operationalDependencyEvents');await expect(withOperationalEventScope(()=>db.transaction(async tx=>{await registry.preview(op,actor,args,tx);await registry.execute(op,actor,args,tx);throw Error('rollback');}))).rejects.toThrow('rollback');
+    expect(await db.select().from(s.lineItemFiles).where(eq(s.lineItemFiles.lineItemId,sibling.id))).toHaveLength(0);
+    const go=await dispatchNativeGoFixture(app,gateway,actor,op,args);await go.go().expect(200);await go.go().expect(200);
+    const canonical=(await db.select().from(s.orderAttachments).where(eq(s.orderAttachments.fileRecordId,original.fileRecordId!))).filter(a=>a.role==='artwork');expect(canonical).toHaveLength(2);
+    for(const row of canonical){expect(row).toMatchObject({checksum,fileSize:bytes.length,role:'artwork',side:'front',productionQuantity:2});const mirrors=await db.select().from(s.lineItemFiles).where(eq(s.lineItemFiles.sourceOrderAttachmentId,row.id));expect(mirrors).toMatchObject([{fileRecordId:original.fileRecordId,lineItemId:row.orderLineItemId}]);}
+    expect(new Set(canonical.map(r=>r.orderLineItemId))).toEqual(new Set([line.id,sibling.id]));expect((await db.select().from(s.lineItemArtwork).where(eq(s.lineItemArtwork.fileRecordId,original.fileRecordId!))).map(r=>r.lineItemId).sort()).toEqual([line.id,sibling.id].sort());expect(retrieve).not.toHaveBeenCalled();
+    const proofs=await db.select().from(s.lineItemProofVersions).where(eq(s.lineItemProofVersions.orderId,orderId));expect(proofs.map(p=>p.lineItemId).sort()).toEqual([line.id,sibling.id].sort());
+  }finally{finalize.mockRestore();reader.mockRestore();retrieve.mockRestore();}
+},150000);
 
 test('real job link, selected GO, replay, stale rollback and tenant-safe reads',async()=>{
   const {organizationId,userId,order,line,job,file,actor,app,registry,gateway}=await artifactFixture();

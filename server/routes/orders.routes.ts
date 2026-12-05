@@ -1,5 +1,5 @@
 import { shippingCarrierSchema } from '@shared/shippingCarrier';
-import { runProofGenerationRequest } from "../services/proofGenerationRequest";
+import { previousProofGenerationRequest,runProofGenerationRequest } from "../services/proofGenerationRequest";
 import { lockOrderProductionOverrideLines, productionOverrideRetryError, productionOverrideTiming } from "../services/orderProductionOverrideBoundary";
 import { FulfillmentService } from "../services/fulfillment/service";
 import { projectOrderShipmentTracking } from "../services/shipmentTrackingService";
@@ -98,7 +98,7 @@ import { staffOperationsFor, staffActorFromRequest, StaffOperationError } from '
 import { quoteConversion, legacyQuoteConversion } from '../operations/quoteConversion';
 import { fingerprint as artifactFingerprint } from '../operations/readEvidence';
 import { updateOrderArtifact, updateOrderVisibility } from '../operations/orderArtifactMetadata';
-import { attachOriginal, linkOrderOriginal } from '../operations/orderAttachmentOriginal';
+import { attachOriginal, attachOrderLink, linkOrderOriginal, scopedOrderKey } from '../operations/orderAttachmentOriginal';
 import { removeOrderArtifact } from '../operations/orderArtifactRemoval';
 import { unlinkOrderAsset, unlinkOrderLineAsset } from '../operations/orderAssetUnlink';
 import { artworkSummary, orderArchive, attachJobFile, detachJobFile, jobFileList } from '../operations/orderArtifactJobs';
@@ -1371,6 +1371,10 @@ export async function registerOrderRoutes(
         productionQuantity?: number | null;
         productionGroupId?: string | null;
         checkpointLink?: (tx: StaffOperationTransaction, id: string) => Promise<void>;
+        fileUpload?: boolean;
+        assetLink?: boolean;
+        mirrorProof?: boolean;
+        proofRequest?: Parameters<typeof runProofGenerationRequest>[1];
         source:
             | {
                 kind: "buffer";
@@ -1384,6 +1388,7 @@ export async function registerOrderRoutes(
                 expectedPurpose: "order-attachment";
                 expectedParentId: string;
             }
+            | {kind:'existing-file-record';fileRecordId:string;originalFilename:string}
             | {
                 kind: "existing-key";
                 fileUrl: string;
@@ -1422,8 +1427,11 @@ export async function registerOrderRoutes(
             },
             source: args.source,
             persistLink: async (tx, stored) => {
-                if (!args.orderLineItemId) {
-                    const row = await linkOrderOriginal(tx, args, { ...stored.storedObject, fileRecordId: stored.fileRecord.id, fileName: stored.storedObject.originalFilename });
+                if (!args.orderLineItemId || args.fileUpload) {
+                    const write=()=>linkOrderOriginal(tx, args, { ...stored.storedObject, fileRecordId: stored.fileRecord.id, fileName: stored.storedObject.originalFilename });
+                    const row = args.proofRequest?await runProofGenerationRequest(tx,args.proofRequest,write):await write();
+                    // A competing finalize already committed this request. Roll back its unused new canonical record.
+                    if(row.fileRecordId!==stored.fileRecord.id)throw new StaffOperationError(409,'Upload already completed; retry for its receipt');
                     if (args.checkpointLink) await args.checkpointLink(tx,row.id);
                     return row;
                 }
@@ -5721,147 +5729,43 @@ export async function registerOrderRoutes(
     const attachCurrentOrderFile=attachOriginal(true,finishOrderOriginal), attachCurrentOrderAttachment=attachOriginal(false,finishOrderOriginal);
     staffOps.register(attachCurrentOrderFile);
     staffOps.register(attachCurrentOrderAttachment);
-    app.post("/api/orders/:orderId/attachments", isAuthenticated, tenantContext, async (req: any, res) => {
-        try {
-            const { orderId } = req.params;
-            const organizationId = getRequestOrganizationId(req);
-            if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-            const userId = getUserId(req.user);
-            if (!userId) return res.status(401).json({ error: "Unauthorized" });
-
-            const { uploadId, files, description, fileName, fileUrl, fileSize, mimeType, requestedStorageTarget, storageTarget } = req.body;
-            const requestedTarget =
-                (typeof requestedStorageTarget === 'string' ? requestedStorageTarget : null) ||
-                (typeof storageTarget === 'string' ? storageTarget : null);
-            const order = await storage.getOrderById(organizationId, orderId);
-            if (!order) return res.status(404).json({ error: "Order not found" });
-
-            if (uploadId) {
-                const created = await persistOrderAttachment({
-                    orderId,
-                    quoteId: order.quoteId || null,
-                    organizationId,
-                    userId,
-                    userName: `${req.user.firstName || ''} ${req.user.lastName || ''}`.trim() || req.user.email,
-                    description,
-                    requestedTarget,
-                    orderNumber: order.orderNumber,
-                    source: {
-                        kind: "upload-session",
-                        uploadId,
-                        expectedPurpose: "order-attachment",
-                        expectedParentId: orderId,
-                    },
-                });
-                await kickoffOrderPdfThumbnailProcessing({
-                    organizationId,
-                    attachment: created,
-                    logLabel: 'OrderAttachments:POST',
-                });
-                const enriched = await enrichAttachmentWithUrls(created);
-                return res.json({ success: true, data: [enriched] });
-            }
-
-            if (Array.isArray(files) && files.length > 0) {
-                const inserted = [];
-                for (const f of files) {
-                    const created = await persistOrderAttachment({
-                        orderId,
-                        quoteId: order.quoteId || null,
-                        organizationId,
-                        userId,
-                        userName: `${req.user.firstName || ''} ${req.user.lastName || ''}`.trim() || req.user.email,
-                        description,
-                        requestedTarget,
-                        orderNumber: order.orderNumber,
-                        source: {
-                            kind: "buffer",
-                            buffer: Buffer.from(f.fileBufferBase64, 'base64'),
-                            originalFilename: f.fileName,
-                            mimeType: f.mimeType || 'application/octet-stream',
-                        },
-                    });
-                    inserted.push(created);
-                    await kickoffOrderPdfThumbnailProcessing({
-                        organizationId,
-                        attachment: created,
-                        logLabel: 'OrderAttachments:POST',
-                    });
-                }
-                const enrichedInserted = await Promise.all(inserted.map((file) => enrichAttachmentWithUrls(file)));
-                return res.json({ success: true, data: enrichedInserted });
-            }
-
-            if (!fileUrl) return res.status(400).json({ error: "fileUrl is required" });
-            if (!fileName) return res.status(400).json({ error: "fileName is required" });
-
-            const isHttp = typeof fileUrl === 'string' && (fileUrl.startsWith('http://') || fileUrl.startsWith('https://'));
-            const attachment = isHttp
-                ? (await db.insert(orderAttachments).values({
-                    orderId,
-                    quoteId: order.quoteId || null,
-                    uploadedByUserId: userId,
-                    uploadedByName: `${req.user.firstName || ''} ${req.user.lastName || ''}`.trim() || req.user.email,
-                    fileName,
-                    originalFilename: fileName,
-                    fileUrl,
-                    relativePath: null,
-                    fileSize: fileSize || null,
-                    mimeType: mimeType || null,
-                    description: description || null,
-                    storageProvider: undefined,
-                }).returning())[0]
-                : await persistOrderAttachment({
-                    orderId,
-                    quoteId: order.quoteId || null,
-                    organizationId,
-                    userId,
-                    userName: `${req.user.firstName || ''} ${req.user.lastName || ''}`.trim() || req.user.email,
-                    description,
-                    requestedTarget,
-                    orderNumber: order.orderNumber,
-                    source: {
-                        kind: "existing-key",
-                        fileUrl: normalizeObjectKeyForDb(fileUrl),
-                        originalFilename: fileName,
-                        mimeType: mimeType || null,
-                        fileSize: fileSize || null,
-                    },
-                });
-
-            await kickoffOrderPdfThumbnailProcessing({
-                organizationId,
-                attachment,
-                logLabel: 'OrderAttachments:POST',
-            });
-
-            // PHASE 2: Create asset + link to order (fail-soft)
-            try {
-                const { assetRepository } = await import('../services/assets/AssetRepository');
-                const resolvedOriginal = attachment.fileRecordId
-                    ? await canonicalFileReadResolver.resolveOriginal(String(attachment.fileRecordId))
-                    : null;
-                const assetFileKey = resolvedOriginal?.objectKey ?? resolvedOriginal?.localPathRef ?? attachment.fileUrl;
-                const asset = await assetRepository.createAsset(organizationId, {
-                    fileRecordId: attachment.fileRecordId ?? null,
-                    fileKey: attachment.fileRecordId ? null : assetFileKey,
-                    fileName: fileName,
-                    mimeType: mimeType || undefined,
-                    sizeBytes: fileSize || undefined,
-                });
-                await assetRepository.linkAsset(organizationId, asset.id, 'order', orderId, 'attachment');
-                console.log(`[OrderAttachments:POST] Created asset ${asset.id} + linked to order ${orderId}`);
-            } catch (assetError) {
-                console.error(`[OrderAttachments:POST] Asset creation failed (non-blocking):`, assetError);
-            }
-
-            const enrichedAttachment = await enrichAttachmentWithUrls(attachment);
-            return res.json({ success: true, data: enrichedAttachment });
-        } catch (error) {
-            console.error("[OrderAttachments:POST] Error:", error);
-            return res.status(500).json({ error: "Failed to attach file to order" });
+    const fileLink=attachOrderLink(true),attachmentLink=attachOrderLink(false);
+    staffOps.register(fileLink);staffOps.register(attachmentLink);
+    function postOrderDocument(meta:boolean){return async(req:any,res:any)=>{
+      try{
+        const actor=staffActorFromRequest(req),orderId=String(meta?req.params.id:req.params.orderId),b=req.body??{};
+        const [order]=await db.select({id:orders.id,quoteId:orders.quoteId,number:orders.orderNumber}).from(orders).where(and(eq(orders.organizationId,actor.organizationId),eq(orders.id,orderId))).limit(1);
+        if(!order)return res.status(404).json({error:'Order not found'});
+        if(b.quoteId && b.quoteId!==order.quoteId)throw new StaffOperationError(400,'Quote does not belong to this order');
+        const lineId=b.orderLineItemId||null;
+        if(lineId){if(!meta)throw new StaffOperationError(400,'Use the order files route for a line target');const [line]=await db.select({id:orderLineItems.id}).from(orderLineItems).where(and(eq(orderLineItems.id,lineId),eq(orderLineItems.orderId,orderId))).limit(1);if(!line)throw new StaffOperationError(404,'Order line not found');}
+        const proofingEdit=b.proofingEdit===true,replacesArtworkId=b.replacesArtworkId??null;
+        if((proofingEdit||replacesArtworkId)&&(!meta||!lineId||b.role!=='artwork'||(!b.uploadId&&!b.sourceId)))throw new StaffOperationError(400,'Replacement requires canonical line artwork');
+        const role=z.enum(['artwork','proof','reference','customer_po','setup','output','other']).parse(b.role??'other'),side=z.enum(['front','back','both','na']).parse(b.side??'na');
+        const options=meta?{orderLineItemId:lineId,role,side,isPrimary:z.boolean().parse(b.isPrimary??false)}:{};
+        const quantity=z.number().int().positive().nullish().parse(b.productionQuantity);
+        const name=`${req.user.firstName||''} ${req.user.lastName||''}`.trim()||actor.email||actor.userId;
+        const external=typeof b.fileUrl==='string' && /^https?:\/\//i.test(b.fileUrl);
+        const files=meta?(b.fileBuffer?[{fileName:b.originalFilename,fileBufferBase64:b.fileBuffer,mimeType:b.mimeType}]:undefined):b.files;
+        if([!!b.sourceId,!!b.uploadId,!!files,!!b.fileUrl].filter(Boolean).length!==1)throw new StaffOperationError(400,'Select exactly one file source');
+        if(external||b.sourceId){const op=external?(meta?fileLink:attachmentLink):(meta?attachCurrentOrderFile:attachCurrentOrderAttachment);
+          const input={...options,orderId,description:b.description,...(external?{fileName:b.fileName||b.originalFilename,fileUrl:b.fileUrl,fileSize:b.fileSize,mimeType:b.mimeType,...(meta&&b.thumbnailUrl?{thumbnailUrl:b.thumbnailUrl}:{})}:{sourceId:b.sourceId,source:b.source??'order_attachment',...(meta?{productionQuantity:quantity,replacesArtworkId,proofingEdit}:{})})};
+          const row=await withOperationalEventScope(()=>db.transaction(async tx=>{await staffOps.preview(op.id,actor,input,tx);const result=await staffOps.execute(op.id,actor,input,tx) as {attachmentId:string};const [created]=await tx.select().from(orderAttachments).where(and(eq(orderAttachments.id,result.attachmentId),eq(orderAttachments.orderId,orderId)));return created;}));
+          // External references are data; never invoke URL enrichment or thumbnail processing on them.
+          return res.json({success:true,data:external?row:await enrichAttachmentWithUrls(row)});
         }
-    });
+        const args={...options,orderId,quoteId:order.quoteId,organizationId:actor.organizationId,userId:actor.userId,userName:name,description:b.description,requestedTarget:b.requestedStorageTarget??b.storageTarget??null,orderNumber:order.number,fileUpload:meta,productionQuantity:quantity,replacesArtworkId,proofingEdit,mirrorProof:!b.uploadId};
+        type Source=Parameters<typeof persistOrderAttachment>[0]['source'];
+        const sources:Source[]=b.uploadId?[{kind:'upload-session',uploadId:z.string().uuid().parse(b.uploadId),expectedPurpose:'order-attachment',expectedParentId:orderId}]:files?z.array(z.object({fileName:z.string().regex(/^[^:/\\?#\x00-\x1f]{1,255}$/),fileBufferBase64:z.string().min(1).regex(/^[\w+/]+={0,2}$/),mimeType:z.string().nullish()})).min(1).max(50).parse(files).map(f=>({kind:'buffer',originalFilename:f.fileName,mimeType:f.mimeType||'application/octet-stream',buffer:Buffer.from(f.fileBufferBase64,'base64')})):[{kind:'existing-file-record',fileRecordId:await scopedOrderKey(actor.organizationId,normalizeObjectKeyForDb(b.fileUrl)),originalFilename:z.string().regex(/^[^:/\\?#\x00-\x1f]{1,255}$/).parse(b.fileName||b.originalFilename)}];
+        const rows=[];for(const source of sources){const proofRequest=b.uploadId&&meta&&(role==='artwork'||role==='proof')?{organizationId:actor.organizationId,actorUserId:actor.userId,requestId:`proofing-upload:${b.uploadId}`,fingerprint:JSON.stringify({orderId,orderLineItemId:lineId,role,side,replacesArtworkId,proofingEdit,productionQuantity:quantity??null})}:undefined;
+          const previous=proofRequest?await previousProofGenerationRequest<typeof orderAttachments.$inferSelect>(db,proofRequest):null;
+          if(previous){rows.push(await enrichAttachmentWithUrls(previous.result));continue;}
+          const row=await withOperationalEventScope(()=>persistOrderAttachment({...args,assetLink:!meta&&source.kind==='existing-file-record',source,proofRequest}));
+          await kickoffOrderPdfThumbnailProcessing({organizationId:actor.organizationId,attachment:row,logLabel:'OrderAttachments:POST'});rows.push(await enrichAttachmentWithUrls(row));}
+        return res.json({success:true,data:!meta&&(files||b.uploadId)?rows:rows[0]});
+      }catch(error){return res.status(error instanceof StaffOperationError?error.status:error instanceof z.ZodError?400:(error as any)?.statusCode??500).json({error:'Unable to attach the requested file'});}
+    };}
+    app.post('/api/orders/:orderId/attachments',isAuthenticated,tenantContext,postOrderDocument(false));
 
     app.delete("/api/orders/:orderId/attachments/:attachmentId", isAuthenticated, tenantContext, async (req: any, res) => {
         try {
@@ -7218,371 +7122,7 @@ export async function registerOrderRoutes(
         }
     });
 
-    app.post('/api/orders/:id/files', isAuthenticated, tenantContext, async (req: any, res) => {
-        let uploadStep = 'load_request';
-        try {
-            uploadStep = 'resolve_organization';
-            const organizationId = getRequestOrganizationId(req);
-            if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-            uploadStep = 'resolve_user';
-            const userId = getUserId(req.user);
-            if (!userId) return res.status(401).json({ error: 'Unauthorized' });
-            const orderId = String(req.params.id);
-            const replacesArtworkId = req.body?.replacesArtworkId == null ? null : z.string().min(1).max(100).parse(req.body.replacesArtworkId);
-            if ((replacesArtworkId || req.body?.proofingEdit === true) && !assertInternalStaffUser(req, res)) return;
-            if (replacesArtworkId && (req.body?.role !== "artwork" || !req.body?.orderLineItemId || !req.body?.uploadId)) return res.status(400).json({ error: "Artwork replacement requires a canonical uploaded file and target line." });
-
-            const {
-                uploadId,
-                fileName,
-                fileUrl,
-                fileSize,
-                mimeType,
-                description,
-                quoteId,
-                orderLineItemId,
-                role,
-                side,
-                isPrimary,
-                thumbnailUrl,
-                fileBuffer,
-                originalFilename,
-                orderNumber,
-                requestedStorageTarget,
-                storageTarget
-            } = req.body;
-
-            uploadStep = 'load_order';
-            const [order] = await db
-                .select({ id: orders.id, orderNumber: orders.orderNumber })
-                .from(orders)
-                .where(and(eq(orders.id, orderId), eq(orders.organizationId, organizationId)))
-                .limit(1);
-
-            if (!order) {
-                return res.status(404).json({ error: 'Order not found' });
-            }
-
-            const requestedTarget =
-                (typeof requestedStorageTarget === 'string' ? requestedStorageTarget : null) ||
-                (typeof storageTarget === 'string' ? storageTarget : null);
-
-            if (uploadId && typeof uploadId === 'string') {
-                const persistUpload = () => persistOrderAttachment({
-                    orderId,
-                    quoteId: quoteId || null,
-                    organizationId,
-                    userId,
-                    userName: `${req.user.firstName || ''} ${req.user.lastName || ''}`.trim() || req.user.email,
-                    description,
-                    requestedTarget,
-                    orderNumber: orderNumber ? String(orderNumber) : (order.orderNumber ? String(order.orderNumber) : undefined),
-                    orderLineItemId: orderLineItemId ? String(orderLineItemId) : null,
-                    replacesArtworkId,
-                    proofingEdit: req.body?.proofingEdit === true,
-                    productionQuantity: req.body.productionQuantity == null ? null : z.number().int().positive().parse(req.body.productionQuantity),
-                    role: (role || 'other') as FileRole,
-                    side: (side || 'na') as FileSide,
-                    isPrimary: isPrimary || false,
-                    source: {
-                        kind: 'upload-session',
-                        uploadId,
-                        expectedPurpose: 'order-attachment',
-                        expectedParentId: orderId,
-                    },
-                });
-
-                const attachment = role === "proof" || role === "artwork"
-                    ? await withOperationalEventScope(() => db.transaction((tx) => runProofGenerationRequest(tx, { organizationId, actorUserId: userId,
-                        requestId: `proofing-upload:${uploadId}`, fingerprint: JSON.stringify({ orderId, orderLineItemId, role, side, replacesArtworkId, proofingEdit: req.body?.proofingEdit === true, productionQuantity: req.body.productionQuantity ?? null }) }, persistUpload)))
-                    : await persistUpload();
-
-                const thumbnailWork = kickoffOrderPdfThumbnailProcessing({ organizationId, attachment, logLabel: 'OrderFiles:POST' });
-                if (role === "proof") void thumbnailWork.catch(() => console.warn("[Proofing] Optional manual-proof thumbnail processing failed", { organizationId, attachmentId: attachment.id }));
-                else await thumbnailWork;
-
-                const enrichedAttachment = await enrichAttachmentWithUrls(attachment);
-                if (orderLineItemId && role !== "proof") {
-                    try {
-                        await createOriginalLineItemFileFromOrderAttachment({
-                            organizationId,
-                            orderId,
-                            lineItemId: String(orderLineItemId),
-                            attachment,
-                            userId,
-                        });
-                    } catch (lineItemFileError) {
-                        console.error('[OrderFiles:POST] Failed to mirror upload-session file into line_item_files (non-fatal):', lineItemFileError);
-                    }
-
-                    try {
-                        await withOperationalEventScope(() => db.transaction((tx) => autoSyncCanonicalProofForLineItem(tx, {
-                            organizationId,
-                            lineItemId: String(orderLineItemId),
-                            actorUserId: userId,
-                            reason: 'artwork_saved',
-                        })));
-                    } catch (proofSyncError) {
-                        console.error('[AutoProofSync:ORDER_FILE_UPLOAD] Failed after upload-session persist (non-fatal):', proofSyncError);
-                    }
-                }
-                return res.json({ success: true, data: enrichedAttachment });
-            }
-
-            if (!fileName && !originalFilename) {
-                return res.status(400).json({ error: 'fileName or originalFilename is required' });
-            }
-
-            const validRoles = ['artwork', 'proof', 'reference', 'customer_po', 'setup', 'output', 'other'];
-            const validSides = ['front', 'back', 'both', 'na'];
-
-            if (role && !validRoles.includes(role)) {
-                return res.status(400).json({ error: `Invalid role. Must be one of: ${validRoles.join(', ')}` });
-            }
-
-            if (side && !validSides.includes(side)) {
-                return res.status(400).json({ error: `Invalid side. Must be one of: ${validSides.join(', ')}` });
-            }
-
-            uploadStep = 'resolve_line_item';
-            let resolvedLineItemId: string | null = orderLineItemId ? String(orderLineItemId) : null;
-            if (resolvedLineItemId) {
-                const [lineItem] = await db
-                    .select({ id: orderLineItems.id })
-                    .from(orderLineItems)
-                    .where(
-                        and(
-                            eq(orderLineItems.id, resolvedLineItemId),
-                            eq(orderLineItems.orderId, orderId)
-                        )
-                    )
-                    .limit(1);
-
-                if (!lineItem) {
-                    return res.status(404).json({ error: 'Line item not found' });
-                }
-            }
-
-            uploadStep = 'prepare_attachment_payload';
-            const baseAttachmentData: any = {
-                orderId,
-                orderLineItemId: resolvedLineItemId,
-                quoteId: quoteId || null,
-                uploadedByUserId: userId,
-                uploadedByName: `${req.user.firstName || ''} ${req.user.lastName || ''}`.trim() || req.user.email,
-                description: description || null,
-                role: (role || 'other') as FileRole,
-                side: (side || 'na') as FileSide,
-                isPrimary: isPrimary || false,
-                productionQuantity: resolvedLineItemId && (role === "artwork" || role === "output")
-                    ? defaultNewProductionArtworkAllocation(role)
-                    : null,
-                productionGroupId: null,
-            };
-            uploadStep = fileBuffer && originalFilename
-                ? 'canonical_finalize_buffer'
-                : !fileUrl
-                    ? 'validate_legacy_payload'
-                    : (typeof fileUrl === 'string' && (fileUrl.startsWith('http://') || fileUrl.startsWith('https://')))
-                        ? 'insert_http_attachment'
-                        : 'canonical_finalize_existing_key';
-
-            let canonicalUpload: Awaited<ReturnType<typeof storageApplicationService.finalizeUpload<any>>> | null = null;
-
-            if (fileBuffer && originalFilename) {
-                canonicalUpload = await storageApplicationService.finalizeUpload({
-                    organizationId,
-                    createdByUserId: userId,
-                    requestedTarget,
-                    resource: {
-                        organizationId,
-                        resourceType: 'order',
-                        resourceId: orderId,
-                        orderNumber: orderNumber ? String(orderNumber) : (order.orderNumber ? String(order.orderNumber) : undefined),
-                        lineItemId: resolvedLineItemId || undefined,
-                    },
-                    source: {
-                        kind: 'buffer',
-                        buffer: Buffer.from(fileBuffer, 'base64'),
-                        originalFilename,
-                        mimeType: mimeType || 'application/octet-stream',
-                    },
-                    persistLink: async (tx, stored) => {
-                        if (resolvedLineItemId && role === "artwork") {
-                            await canonicalArtworkWriteService.attachSourceArtwork({
-                                tx,
-                                organizationId,
-                                orderId,
-                                lineItemId: resolvedLineItemId,
-                                fileRecordId: stored.fileRecord.id,
-                                side: side as FileSide | null,
-                                allocationQuantity: baseAttachmentData.productionQuantity,
-                                allocationGroupId: baseAttachmentData.productionGroupId,
-                                actorUserId: userId,
-                            });
-                        }
-                        const [created] = await tx.insert(orderAttachments).values({
-                            ...baseAttachmentData,
-                            fileRecordId: stored.fileRecord.id,
-                            fileName: stored.storedObject.originalFilename,
-                            fileUrl: null,
-                            fileSize: stored.storedObject.sizeBytes,
-                            mimeType: stored.storedObject.mimeType,
-                            thumbnailUrl: thumbnailUrl || null,
-                            originalFilename: stored.storedObject.originalFilename,
-                            storedFilename: stored.storedObject.storedFilename,
-                            relativePath: null,
-                            storageProvider: null,
-                            extension: stored.storedObject.extension,
-                            sizeBytes: stored.storedObject.sizeBytes,
-                            checksum: stored.storedObject.checksum,
-                        }).returning();
-                        if (!created) throw new Error('Failed to create order file link');
-                        return created;
-                    },
-                });
-            } else if (!fileUrl) {
-                throw new Error('fileUrl is required for legacy uploads');
-            } else if (!(typeof fileUrl === 'string' && (fileUrl.startsWith('http://') || fileUrl.startsWith('https://')))) {
-                canonicalUpload = await storageApplicationService.finalizeUpload({
-                    organizationId,
-                    createdByUserId: userId,
-                    requestedTarget,
-                    resource: {
-                        organizationId,
-                        resourceType: 'order',
-                        resourceId: orderId,
-                        orderNumber: orderNumber ? String(orderNumber) : (order.orderNumber ? String(order.orderNumber) : undefined),
-                        lineItemId: resolvedLineItemId || undefined,
-                    },
-                    source: {
-                        kind: 'existing-key',
-                        fileUrl: normalizeObjectKeyForDb(fileUrl),
-                        originalFilename: (fileName || originalFilename) as string,
-                        mimeType: mimeType || null,
-                        fileSize: fileSize || null,
-                    },
-                    persistLink: async (tx, stored) => {
-                        if (resolvedLineItemId && role === "artwork") {
-                            await canonicalArtworkWriteService.attachSourceArtwork({
-                                tx,
-                                organizationId,
-                                orderId,
-                                lineItemId: resolvedLineItemId,
-                                fileRecordId: stored.fileRecord.id,
-                                side: side as FileSide | null,
-                                allocationQuantity: baseAttachmentData.productionQuantity,
-                                allocationGroupId: baseAttachmentData.productionGroupId,
-                                actorUserId: userId,
-                            });
-                        }
-                        const [created] = await tx.insert(orderAttachments).values({
-                            ...baseAttachmentData,
-                            fileRecordId: stored.fileRecord.id,
-                            fileName: stored.storedObject.originalFilename,
-                            fileUrl: null,
-                            relativePath: null,
-                            fileSize: stored.storedObject.sizeBytes,
-                            mimeType: stored.storedObject.mimeType,
-                            thumbnailUrl: null,
-                            originalFilename: stored.storedObject.originalFilename,
-                            storedFilename: stored.storedObject.storedFilename,
-                            storageProvider: null,
-                            extension: stored.storedObject.extension,
-                            sizeBytes: stored.storedObject.sizeBytes,
-                            checksum: stored.storedObject.checksum,
-                        }).returning();
-                        if (!created) throw new Error('Failed to create order file link');
-                        return created;
-                    },
-                });
-            }
-
-            const attachment = canonicalUpload
-                ? canonicalUpload.linkedRecord
-                : (await db.insert(orderAttachments).values({
-                    ...baseAttachmentData,
-                    fileName: (fileName || originalFilename) as string,
-                    fileUrl,
-                    relativePath: null,
-                    fileSize: fileSize || null,
-                    mimeType: mimeType || null,
-                    thumbnailUrl: thumbnailUrl || null,
-                    storageProvider: undefined,
-                    bucket: 'titan-private',
-                }).returning())[0];
-
-            if (attachment.fileRecordId) {
-                void import('../workers/thumbnailWorker')
-                    .then(({ triggerThumbnailGenerationForAttachment }) => {
-                        triggerThumbnailGenerationForAttachment({
-                            attachmentType: 'order',
-                            attachmentId: String(attachment.id),
-                            reason: 'order-file-upload',
-                        });
-                    })
-                    .catch((error) => {
-                        console.error('[POST /api/orders/:id/files] Failed to trigger thumbnail generation:', error);
-                    });
-            }
-
-            if (resolvedLineItemId) {
-                uploadStep = 'create_line_item_file_record';
-                await createOriginalLineItemFileFromOrderAttachment({
-                    organizationId,
-                    orderId,
-                    lineItemId: String(resolvedLineItemId),
-                    attachment: {
-                        ...attachment,
-                        fileRecordId: attachment.fileRecordId ?? canonicalUpload?.fileRecord.id ?? null,
-                    },
-                    userId,
-                });
-            }
-
-            uploadStep = 'write_order_audit_log';
-            await storage.createOrderAuditLog({
-                orderId: req.params.id,
-                userId,
-                userName: `${req.user.firstName || ''} ${req.user.lastName || ''}`.trim() || req.user.email,
-                actionType: 'file_uploaded',
-                fromStatus: null,
-                toStatus: null,
-                note: `File attached: ${originalFilename || fileName} (${role || 'other'})`,
-                metadata: { fileId: attachment.id, fileName: originalFilename || fileName, role, side } as any,
-            });
-
-            uploadStep = 'respond_success';
-            const enrichedAttachment = await enrichAttachmentWithUrls(attachment);
-            if (resolvedLineItemId) {
-                try {
-                    await withOperationalEventScope(() => db.transaction((tx) => autoSyncCanonicalProofForLineItem(tx, {
-                        organizationId,
-                        lineItemId: String(resolvedLineItemId),
-                        actorUserId: userId,
-                        reason: 'artwork_saved',
-                    })));
-                } catch (proofSyncError) {
-                    console.error('[AutoProofSync:ORDER_FILE_UPLOAD] Failed after attachment persist (non-fatal):', proofSyncError);
-                }
-            }
-            res.json({ success: true, data: enrichedAttachment });
-        } catch (error: any) {
-            console.error('[POST /api/orders/:id/files] Failed', {
-                step: uploadStep,
-                orderId: req.params.id,
-                organizationId: getRequestOrganizationId(req) ?? null,
-                storageJobId: error?.storageJobId ?? null,
-                error: error?.message || String(error),
-                code: error?.code ?? null,
-            });
-            res.status(500).json({
-                error: error?.message || 'Failed to attach file to order',
-                step: uploadStep,
-                storageJobId: error?.storageJobId ?? null,
-            });
-        }
-    });
+    app.post('/api/orders/:id/files',isAuthenticated,tenantContext,postOrderDocument(true));
 
     app.patch('/api/orders/:orderId/files/:fileId', isAuthenticated, tenantContext, async (req: any, res) => {
         try {
