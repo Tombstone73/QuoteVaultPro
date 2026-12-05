@@ -3,6 +3,7 @@ import express from "express";
 import request from "supertest";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { inflateRawSync } from "node:zlib";
+import {staffOperationsFor} from '../operations';
 
 const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0]);
 const jpeg = Buffer.from([255, 216, 255, 0]);
@@ -70,6 +71,16 @@ function appFor(orgId: string, role: string, authenticated = true) {
 }
 
 describe("bug report sharing routes", () => {
+  it('mounts only tenant-admin report business contracts, with status and note fields restricted',async()=>{
+    const ops=staffOperationsFor(appFor('org_1','admin'));
+    const actor={userId:'user_1',organizationId:'org_1',organizationRole:'admin',permissions:[]};
+    expect((await ops.discover(actor)).map(op=>op.id)).toEqual(['bugReports.addNote','bugReports.detail','bugReports.list','bugReports.notes','bugReports.setStatus','bugReports.shareText']);
+    expect(await ops.discover({...actor,organizationRole:'manager'})).toEqual([]);
+    expect((await ops.inspect('bugReports.setStatus',actor)).choices.status).toEqual(['open','in_review','resolved','closed']);
+    for(const input of [{id:'a',status:'bogus'},{id:'a',status:'open',orgId:'foreign'},{id:'a',status:'open',severity:'critical'}]) await expect(ops.preview('bugReports.setStatus',actor,input)).rejects.toMatchObject({status:400});
+    await expect(ops.preview('bugReports.addNote',actor,{id:'a',note:'x'.repeat(2001)})).rejects.toMatchObject({status:400});
+    expect(select).not.toHaveBeenCalled();
+  });
   beforeEach(() => {
     jest.clearAllMocks();
     process.env.SUPABASE_URL = "https://storage.example.com";

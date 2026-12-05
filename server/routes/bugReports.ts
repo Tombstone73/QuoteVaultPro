@@ -14,6 +14,7 @@
  *   - Every DB query filters by org_id = req.organizationId.
  */
 
+import { defineStaffRead, defineStaffProtected, staffOperationsFor, staffActorFromRequest, StaffOperationError, type StaffOperationActor, type StaffOperationTransaction } from '../operations';
 import { Router, type Request, type Response, type RequestHandler } from "express";
 import BusBoy from "busboy";
 import path from "path";
@@ -275,6 +276,210 @@ export function registerBugReportRoutes(
 ): void {
   const { isAuthenticated, tenantContext } = middleware;
   const router = Router();
+  const operations = staffOperationsFor(app);
+  const policy = { available: (a: StaffOperationActor) => mayReadBugReports(a.organizationRole ?? undefined), authorize: () => {} };
+  const byId = z.object({ id: z.string().min(1) }).strict();
+  const transport = (method: 'GET'|'POST'|'PATCH', suffix: string) => [{ method, path: '/api/bug-reports' + suffix }];
+  operations.register(defineStaffRead({ ...policy, id: 'bugReports.list', description: 'List organization bug reports and feature requests.', transports: transport('GET',''), input: listBugReportsQuerySchema.strict(),
+    choices: () => ({status: STATUS_VALUES, severity: SEVERITY_VALUES, type: ['all', ...BUG_REPORT_TYPE_VALUES]}),
+    async read({organizationId: orgId}, {status, severity, type, search, sort, limit, cursor}) {
+      const conditions = [eq(bugReports.orgId, orgId)];
+      if (status)   conditions.push(eq(bugReports.status, status));
+      if (severity) conditions.push(eq(bugReports.severity, severity));
+      if (type !== "all") conditions.push(eq(bugReports.type, type));
+      if (search) {
+        const pattern = `%${search.replace(/[%_]/g, "\\$&")}%`;
+        conditions.push(or(
+          sql`${bugReports.referenceNumber} ILIKE ${pattern} ESCAPE '\'`,
+          sql`${bugReports.title} ILIKE ${pattern} ESCAPE '\'`,
+        )!);
+      }
+      if (cursor) {
+        conditions.push(sql`${bugReports.createdAt} < ${cursor}::timestamptz`);
+      }
+
+      const orderByColumns = sort === "oldest"
+        ? [asc(bugReports.createdAt)]
+        : sort === "reference_asc"
+          ? [asc(bugReports.referenceNumber), asc(bugReports.createdAt)]
+          : sort === "reference_desc"
+            ? [desc(bugReports.referenceNumber), desc(bugReports.createdAt)]
+            : [desc(bugReports.createdAt)];
+
+      const rows = await db
+        .select({
+          id:               bugReports.id,
+          referenceNumber:  bugReports.referenceNumber,
+          type:             bugReports.type,
+          title:            bugReports.title,
+          severity:         bugReports.severity,
+          status:           bugReports.status,
+          createdAt:        bugReports.createdAt,
+          createdByEmail:   bugReports.createdByEmail,
+          url:              bugReports.url,
+          productPlanningWorkItemId: sql<string | null>`(
+            SELECT ppwi.id
+            FROM ${productPlanningWorkItems} ppwi
+            WHERE ppwi.organization_id = ${orgId}
+              AND ppwi.source_bug_report_id = ${bugReports.id}
+            ORDER BY ppwi.created_at DESC
+            LIMIT 1
+          )`,
+          productPlanningReference: sql<string | null>`(
+            SELECT ppwi.reference
+            FROM ${productPlanningWorkItems} ppwi
+            WHERE ppwi.organization_id = ${orgId}
+              AND ppwi.source_bug_report_id = ${bugReports.id}
+            ORDER BY ppwi.created_at DESC
+            LIMIT 1
+          )`,
+        })
+        .from(bugReports)
+        .where(and(...conditions))
+        .orderBy(...orderByColumns)
+        .limit(limit);
+
+      const nextCursor = rows.length === limit
+        ? rows[rows.length - 1].createdAt?.toISOString() ?? null
+        : null;
+      return {rows,nextCursor};
+    }
+  }));
+  operations.register(defineStaffRead({ ...policy, id:'bugReports.detail', description:'View an organization bug report.', transports:transport('GET','/:id'), input:byId,
+    async read(actor,{id}) { const orgId=actor.organizationId;
+      const [row] = await db
+        .select({
+          id: bugReports.id,
+          orgId: bugReports.orgId,
+          referenceNumber: bugReports.referenceNumber,
+          createdByUserId: bugReports.createdByUserId,
+          createdByEmail: bugReports.createdByEmail,
+          type: bugReports.type,
+          title: bugReports.title,
+          description: bugReports.description,
+          severity: bugReports.severity,
+          url: bugReports.url,
+          userAgent: bugReports.userAgent,
+          screenWidth: bugReports.screenWidth,
+          screenHeight: bugReports.screenHeight,
+          screenshotUrl: bugReports.screenshotUrl,
+          screenshotUrls: bugReports.screenshotUrls,
+          screenshotAttachments: bugReports.screenshotAttachments,
+          status: bugReports.status,
+          metadata: bugReports.metadata,
+          createdAt: bugReports.createdAt,
+          productPlanningWorkItemId: sql<string | null>`(
+            SELECT ppwi.id
+            FROM ${productPlanningWorkItems} ppwi
+            WHERE ppwi.organization_id = ${orgId}
+              AND ppwi.source_bug_report_id = ${bugReports.id}
+            ORDER BY ppwi.created_at DESC
+            LIMIT 1
+          )`,
+          productPlanningReference: sql<string | null>`(
+            SELECT ppwi.reference
+            FROM ${productPlanningWorkItems} ppwi
+            WHERE ppwi.organization_id = ${orgId}
+              AND ppwi.source_bug_report_id = ${bugReports.id}
+            ORDER BY ppwi.created_at DESC
+            LIMIT 1
+          )`,
+        })
+        .from(bugReports)
+        .where(and(eq(bugReports.orgId, orgId), eq(bugReports.id, id)))
+        .limit(1);
+      if (!row) throw new StaffOperationError(404,'Bug report not found.');
+      try {
+        await db.insert(auditLogs).values({
+          organizationId: orgId,
+          userId: actor.userId,
+          userName: actor.email ?? "",
+          actionType: "READ",
+          entityType: "bug_report",
+          entityId: id,
+          entityName: row.title,
+          description: `Bug report viewed: ${row.referenceNumber} [${row.severity}] ${row.title}`,
+          ipAddress: actor.ipAddress ?? null,
+          userAgent: actor.userAgent ?? "",
+        });
+      } catch (auditErr) {
+        console.error("[BugReports] View audit log failed:", auditErr);
+      }
+      return row;
+    }
+  }));
+  operations.register(defineStaffRead({ ...policy, id:'bugReports.shareText', description:'Read formatted share text for an organization bug report.', transports:transport('GET','/:id/share-text'), input:byId,
+    async read(actor,{id}) { const shared=await readSharedBugReport(actor.organizationId,{id}); if (!shared) throw new StaffOperationError(404,'Bug report not found.'); return shared.text; }
+  }));
+  async function report(actor:StaffOperationActor,id:string,tx?:StaffOperationTransaction) {
+    const query=(tx ?? db).select({id:bugReports.id,status:bugReports.status,title:bugReports.title,referenceNumber:bugReports.referenceNumber}).from(bugReports).where(and(eq(bugReports.orgId,actor.organizationId),eq(bugReports.id,id))).limit(1);
+    const [row]=await (tx ? query.for('update') : query); if (!row) throw new StaffOperationError(404,'Bug report not found.'); return row;
+  }
+  operations.register(defineStaffRead({ ...policy, id:'bugReports.notes', description:'List internal notes for an organization bug report.', transports:transport('GET','/:id/notes'), input:byId,
+    async read(actor,{id}) { await report(actor,id); const orgId=actor.organizationId;
+      const notes = await db
+        .select()
+        .from(bugReportNotes)
+        .where(and(eq(bugReportNotes.orgId, orgId), eq(bugReportNotes.bugReportId, id)))
+        .orderBy(asc(bugReportNotes.createdAt));
+      return notes;
+    }
+  }));
+  operations.register(defineStaffProtected({ ...policy, id:'bugReports.setStatus', description:'Update the status of an organization bug report.', transports:transport('PATCH','/:id'), input:byId.extend(updateBugReportStatusSchema.shape), version:'1', effects:['Update report status','Record audit event'],
+    choices:()=>({status:STATUS_VALUES}),
+    authorize: async (actor,{id},tx)=>{await report(actor,id,tx);},
+    async preview(actor,{id,status},tx) { const row=await report(actor,id,tx); return {summary:'Change status of '+row.referenceNumber,details:{report:row,status},revision:JSON.stringify(row)}; },
+    async execute(actor,{id,status},tx) { const orgId=actor.organizationId, userId=actor.userId, email=actor.email ?? ''; const existing=await report(actor,id,tx);
+      const [updated] = await tx
+        .update(bugReports)
+        .set({ status })
+        .where(and(eq(bugReports.orgId, orgId), eq(bugReports.id, id)))
+        .returning({ id: bugReports.id, status: bugReports.status });
+        await tx.insert(auditLogs).values({
+          organizationId: orgId,
+          userId: userId ?? undefined,
+          userName: email,
+          actionType: "UPDATE",
+          entityType: "bug_report",
+          entityId: id,
+          entityName: existing.title,
+          description: `Bug report status updated to '${status}': ${existing.referenceNumber} ${existing.title}`,
+          ipAddress: actor.ipAddress ?? null,
+          userAgent: actor.userAgent ?? "",
+          newValues: { status, referenceNumber: existing.referenceNumber },
+        });
+      return updated;
+    }
+  }));
+  operations.register(defineStaffProtected({ ...policy, id:'bugReports.addNote', description:'Add an internal note to an organization bug report.', transports:transport('POST','/:id/notes'), input:byId.extend(createNoteSchema.shape), version:'1', effects:['Append internal note','Record audit event'],
+    authorize: async (actor,{id},tx)=>{await report(actor,id,tx);},
+    async preview(actor,{id,note},tx) { const row=await report(actor,id,tx); return {summary:'Add note to '+row.referenceNumber,details:{report:row,note},revision:JSON.stringify(row)}; },
+    async execute(actor,{id,note},tx) { const orgId=actor.organizationId, userId=actor.userId, email=actor.email ?? ''; const existing=await report(actor,id,tx);
+      const [created] = await tx
+        .insert(bugReportNotes)
+        .values({
+          bugReportId:     id,
+          orgId,
+          createdByUserId: userId,
+          createdByEmail:  email,
+          note,
+        })
+        .returning();
+        await tx.insert(auditLogs).values({
+          organizationId: orgId,
+          userId: userId ?? undefined,
+          userName: email,
+          actionType: "CREATE",
+          entityType: "bug_report_note",
+          entityId: created.id,
+          entityName: `Note on bug report ${existing.referenceNumber}`,
+          description: `Internal note added to bug report ${existing.referenceNumber}`,
+          ipAddress: actor.ipAddress ?? null,
+          userAgent: actor.userAgent ?? "",
+        });
+      return created;
+    }
+  }));
 
   // ── Serve locally stored screenshots (dev only) ─────────────────────────────
   router.get("/screenshot/file/:bugReportId/:filename", isAuthenticated, tenantContext, async (req: Request, res: Response) => {
@@ -566,72 +771,12 @@ export function registerBugReportRoutes(
       return res.status(400).json({ success: false, message: "Invalid query parameters." });
     }
 
-    const { status, severity, type, search, sort, limit, cursor } = parseQ.data;
-    const orgId = getRequestOrganizationId(req);
-
     try {
-      const conditions = [eq(bugReports.orgId, orgId)];
-      if (status)   conditions.push(eq(bugReports.status, status));
-      if (severity) conditions.push(eq(bugReports.severity, severity));
-      if (type !== "all") conditions.push(eq(bugReports.type, type));
-      if (search) {
-        const pattern = `%${search.replace(/[%_]/g, "\\$&")}%`;
-        conditions.push(or(
-          sql`${bugReports.referenceNumber} ILIKE ${pattern} ESCAPE '\'`,
-          sql`${bugReports.title} ILIKE ${pattern} ESCAPE '\'`,
-        )!);
-      }
-      if (cursor) {
-        conditions.push(sql`${bugReports.createdAt} < ${cursor}::timestamptz`);
-      }
-
-      const orderByColumns = sort === "oldest"
-        ? [asc(bugReports.createdAt)]
-        : sort === "reference_asc"
-          ? [asc(bugReports.referenceNumber), asc(bugReports.createdAt)]
-          : sort === "reference_desc"
-            ? [desc(bugReports.referenceNumber), desc(bugReports.createdAt)]
-            : [desc(bugReports.createdAt)];
-
-      const rows = await db
-        .select({
-          id:               bugReports.id,
-          referenceNumber:  bugReports.referenceNumber,
-          type:             bugReports.type,
-          title:            bugReports.title,
-          severity:         bugReports.severity,
-          status:           bugReports.status,
-          createdAt:        bugReports.createdAt,
-          createdByEmail:   bugReports.createdByEmail,
-          url:              bugReports.url,
-          productPlanningWorkItemId: sql<string | null>`(
-            SELECT ppwi.id
-            FROM ${productPlanningWorkItems} ppwi
-            WHERE ppwi.organization_id = ${orgId}
-              AND ppwi.source_bug_report_id = ${bugReports.id}
-            ORDER BY ppwi.created_at DESC
-            LIMIT 1
-          )`,
-          productPlanningReference: sql<string | null>`(
-            SELECT ppwi.reference
-            FROM ${productPlanningWorkItems} ppwi
-            WHERE ppwi.organization_id = ${orgId}
-              AND ppwi.source_bug_report_id = ${bugReports.id}
-            ORDER BY ppwi.created_at DESC
-            LIMIT 1
-          )`,
-        })
-        .from(bugReports)
-        .where(and(...conditions))
-        .orderBy(...orderByColumns)
-        .limit(limit);
-
-      const nextCursor = rows.length === limit
-        ? rows[rows.length - 1].createdAt?.toISOString() ?? null
-        : null;
+      const {rows,nextCursor} = await operations.read('bugReports.list',{...staffActorFromRequest(req),email:getUserEmail(req.user)},parseQ.data) as {rows:unknown[];nextCursor:string|null};
 
       return res.json({ success: true, data: rows, message: "Bug reports fetched.", nextCursor });
     } catch (err) {
+      if (err instanceof StaffOperationError) return res.status(err.status).json({success:false,message:err.message});
       console.error("[BugReports] List failed:", err);
       return res.status(500).json({ success: false, message: "Failed to fetch bug reports." });
     }
@@ -644,11 +789,11 @@ export function registerBugReportRoutes(
   // The text and package share the same org-scoped, admin-only source data.
   router.get("/:id/share-text", isAuthenticated, tenantContext, requireOrgAdmin, async (req: Request, res: Response) => {
     try {
-      const shared = await loadReportForSharing(req);
-      if (!shared) return res.status(404).json({ success: false, message: "Bug report not found." });
+      const text=await operations.read('bugReports.shareText',{...staffActorFromRequest(req),email:getUserEmail(req.user)},{id:req.params.id});
       res.set("Cache-Control", "private, no-store");
-      return res.type("text/plain; charset=utf-8").send(shared.text);
+      return res.type('text/plain; charset=utf-8').send(text);
     } catch (err) {
+      if (err instanceof StaffOperationError) return res.status(err.status).json({success:false,message:err.message});
       console.error("[BugReports] Share text failed:", err);
       return res.status(500).json({ success: false, message: "Failed to prepare bug report." });
     }
@@ -722,78 +867,11 @@ export function registerBugReportRoutes(
 
   // ── GET /:id (detail — admin only) ───────────────────────────────────────────
   router.get("/:id", isAuthenticated, tenantContext, requireOrgAdmin, async (req: Request, res: Response) => {
-    const orgId = getRequestOrganizationId(req);
-    const { id } = req.params;
-
     try {
-      const [row] = await db
-        .select({
-          id: bugReports.id,
-          orgId: bugReports.orgId,
-          referenceNumber: bugReports.referenceNumber,
-          createdByUserId: bugReports.createdByUserId,
-          createdByEmail: bugReports.createdByEmail,
-          type: bugReports.type,
-          title: bugReports.title,
-          description: bugReports.description,
-          severity: bugReports.severity,
-          url: bugReports.url,
-          userAgent: bugReports.userAgent,
-          screenWidth: bugReports.screenWidth,
-          screenHeight: bugReports.screenHeight,
-          screenshotUrl: bugReports.screenshotUrl,
-          screenshotUrls: bugReports.screenshotUrls,
-          screenshotAttachments: bugReports.screenshotAttachments,
-          status: bugReports.status,
-          metadata: bugReports.metadata,
-          createdAt: bugReports.createdAt,
-          productPlanningWorkItemId: sql<string | null>`(
-            SELECT ppwi.id
-            FROM ${productPlanningWorkItems} ppwi
-            WHERE ppwi.organization_id = ${orgId}
-              AND ppwi.source_bug_report_id = ${bugReports.id}
-            ORDER BY ppwi.created_at DESC
-            LIMIT 1
-          )`,
-          productPlanningReference: sql<string | null>`(
-            SELECT ppwi.reference
-            FROM ${productPlanningWorkItems} ppwi
-            WHERE ppwi.organization_id = ${orgId}
-              AND ppwi.source_bug_report_id = ${bugReports.id}
-            ORDER BY ppwi.created_at DESC
-            LIMIT 1
-          )`,
-        })
-        .from(bugReports)
-        .where(and(eq(bugReports.orgId, orgId), eq(bugReports.id, id)))
-        .limit(1);
-
-      if (!row) {
-        return res.status(404).json({ success: false, message: "Bug report not found." });
-      }
-
-      // Audit log the view
-      const userId = getUserId(req.user) ?? null;
-      const email = getUserEmail(req.user);
-      try {
-        await db.insert(auditLogs).values({
-          organizationId: orgId,
-          userId: userId ?? undefined,
-          userName: email,
-          actionType: "READ",
-          entityType: "bug_report",
-          entityId: id,
-          entityName: row.title,
-          description: `Bug report viewed: ${row.referenceNumber} [${row.severity}] ${row.title}`,
-          ipAddress: req.ip ?? null,
-          userAgent: req.get("user-agent") ?? "",
-        });
-      } catch (auditErr) {
-        console.error("[BugReports] View audit log failed:", auditErr);
-      }
-
-      return res.json({ success: true, data: row });
+      const row=await operations.read('bugReports.detail',{...staffActorFromRequest(req),email:getUserEmail(req.user)},{id:req.params.id});
+      return res.json({success:true,data:row});
     } catch (err) {
+      if (err instanceof StaffOperationError) return res.status(err.status).json({success:false,message:err.message});
       console.error("[BugReports] Get by ID failed:", err);
       return res.status(500).json({ success: false, message: "Failed to fetch bug report." });
     }
@@ -895,51 +973,11 @@ export function registerBugReportRoutes(
       });
     }
 
-    const { status } = parse.data;
-    const orgId = getRequestOrganizationId(req);
-    const { id } = req.params;
-    const userId = getUserId(req.user) ?? null;
-    const email = getUserEmail(req.user);
-
     try {
-      // Verify report belongs to this org
-      const [existing] = await db
-        .select({ id: bugReports.id, referenceNumber: bugReports.referenceNumber, title: bugReports.title })
-        .from(bugReports)
-        .where(and(eq(bugReports.orgId, orgId), eq(bugReports.id, id)))
-        .limit(1);
-
-      if (!existing) {
-        return res.status(404).json({ success: false, message: "Bug report not found." });
-      }
-
-      const [updated] = await db
-        .update(bugReports)
-        .set({ status })
-        .where(and(eq(bugReports.orgId, orgId), eq(bugReports.id, id)))
-        .returning({ id: bugReports.id, status: bugReports.status });
-
-      // Audit log
-      try {
-        await db.insert(auditLogs).values({
-          organizationId: orgId,
-          userId: userId ?? undefined,
-          userName: email,
-          actionType: "UPDATE",
-          entityType: "bug_report",
-          entityId: id,
-          entityName: existing.title,
-          description: `Bug report status updated to '${status}': ${existing.referenceNumber} ${existing.title}`,
-          ipAddress: req.ip ?? null,
-          userAgent: req.get("user-agent") ?? "",
-          newValues: { status, referenceNumber: existing.referenceNumber },
-        });
-      } catch (auditErr) {
-        console.error("[BugReports] Status update audit log failed:", auditErr);
-      }
-
-      return res.json({ success: true, data: { id: updated.id, status: updated.status }, message: "Bug report status updated." });
+      const updated=await db.transaction(tx=>operations.execute('bugReports.setStatus',{...staffActorFromRequest(req),email:getUserEmail(req.user)},{...parse.data,id:req.params.id},tx));
+      return res.json({success:true,data:updated,message:'Bug report status updated.'});
     } catch (err) {
+      if (err instanceof StaffOperationError) return res.status(err.status).json({success:false,message:err.message});
       console.error("[BugReports] Status update failed:", err);
       return res.status(500).json({ success: false, message: "Failed to update status." });
     }
@@ -956,55 +994,11 @@ export function registerBugReportRoutes(
       });
     }
 
-    const { note } = parse.data;
-    const orgId = getRequestOrganizationId(req);
-    const { id } = req.params;
-    const userId = getUserId(req.user) ?? null;
-    const email = getUserEmail(req.user);
-
     try {
-      // Verify report belongs to this org
-      const [existing] = await db
-        .select({ id: bugReports.id, referenceNumber: bugReports.referenceNumber })
-        .from(bugReports)
-        .where(and(eq(bugReports.orgId, orgId), eq(bugReports.id, id)))
-        .limit(1);
-
-      if (!existing) {
-        return res.status(404).json({ success: false, message: "Bug report not found." });
-      }
-
-      const [created] = await db
-        .insert(bugReportNotes)
-        .values({
-          bugReportId:     id,
-          orgId,
-          createdByUserId: userId,
-          createdByEmail:  email,
-          note,
-        })
-        .returning();
-
-      // Audit log
-      try {
-        await db.insert(auditLogs).values({
-          organizationId: orgId,
-          userId: userId ?? undefined,
-          userName: email,
-          actionType: "CREATE",
-          entityType: "bug_report_note",
-          entityId: created.id,
-          entityName: `Note on bug report ${existing.referenceNumber}`,
-          description: `Internal note added to bug report ${existing.referenceNumber}`,
-          ipAddress: req.ip ?? null,
-          userAgent: req.get("user-agent") ?? "",
-        });
-      } catch (auditErr) {
-        console.error("[BugReports] Note audit log failed:", auditErr);
-      }
-
-      return res.status(201).json({ success: true, data: created });
+      const created=await db.transaction(tx=>operations.execute('bugReports.addNote',{...staffActorFromRequest(req),email:getUserEmail(req.user)},{...parse.data,id:req.params.id},tx));
+      return res.status(201).json({success:true,data:created});
     } catch (err) {
+      if (err instanceof StaffOperationError) return res.status(err.status).json({success:false,message:err.message});
       console.error("[BugReports] Add note failed:", err);
       return res.status(500).json({ success: false, message: "Failed to add note." });
     }
@@ -1012,29 +1006,11 @@ export function registerBugReportRoutes(
 
   // ── GET /:id/notes (list notes — admin only) ──────────────────────────────────
   router.get("/:id/notes", isAuthenticated, tenantContext, requireOrgAdmin, async (req: Request, res: Response) => {
-    const orgId = getRequestOrganizationId(req);
-    const { id } = req.params;
-
     try {
-      // Verify report belongs to this org before exposing notes
-      const [existing] = await db
-        .select({ id: bugReports.id })
-        .from(bugReports)
-        .where(and(eq(bugReports.orgId, orgId), eq(bugReports.id, id)))
-        .limit(1);
-
-      if (!existing) {
-        return res.status(404).json({ success: false, message: "Bug report not found." });
-      }
-
-      const notes = await db
-        .select()
-        .from(bugReportNotes)
-        .where(and(eq(bugReportNotes.orgId, orgId), eq(bugReportNotes.bugReportId, id)))
-        .orderBy(asc(bugReportNotes.createdAt));
-
+      const notes=await operations.read('bugReports.notes',{...staffActorFromRequest(req),email:getUserEmail(req.user)},{id:req.params.id});
       return res.json({ success: true, data: notes });
     } catch (err) {
+      if (err instanceof StaffOperationError) return res.status(err.status).json({success:false,message:err.message});
       console.error("[BugReports] List notes failed:", err);
       return res.status(500).json({ success: false, message: "Failed to fetch notes." });
     }

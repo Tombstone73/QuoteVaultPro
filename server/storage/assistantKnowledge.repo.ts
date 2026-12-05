@@ -83,7 +83,7 @@ function matchesContext(document: Pick<KnowledgeDocumentRecord, "routePatterns" 
  * broad query followed by client-side filtering.
  */
 export class DrizzleAssistantKnowledgeRepository {
-  constructor(private readonly dbInstance = db) {}
+  constructor(private readonly dbInstance: typeof db | import('../operations').StaffOperationTransaction = db) {}
 
   async getDocument(organizationId: string, documentId: string): Promise<KnowledgeDocumentRecord | null> {
     const [row] = await this.dbInstance.select().from(aiKnowledgeDocuments).where(and(

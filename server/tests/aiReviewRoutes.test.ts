@@ -7,6 +7,7 @@ const requestBugReview = jest.fn<(...args: any[]) => Promise<any>>();
 const rerunReview = jest.fn<(...args: any[]) => Promise<any>>();
 const enqueue = jest.fn();
 const getCapabilities = jest.fn<(...args: any[]) => Promise<any>>();
+jest.unstable_mockModule('../tenantContext',()=>({getRequestOrganizationId:(req:{organizationId:string})=>req.organizationId}));
 
 class MockAiReviewServiceError extends Error {
   statusCode: number;

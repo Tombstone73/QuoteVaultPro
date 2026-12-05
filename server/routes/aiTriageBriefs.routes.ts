@@ -1,6 +1,7 @@
 import { Router, type Request, type Response, type RequestHandler } from "express";
 import rateLimit, { ipKeyGenerator } from "express-rate-limit";
 import { z } from "zod";
+import { defineStaffRead, staffOperationsFor, staffActorFromRequest, type StaffOperationActor } from '../operations';
 import { getRequestOrganizationId } from "../tenantContext";
 import { aiProviderResolver } from "../services/ai/aiProviderResolver";
 import {
@@ -83,6 +84,16 @@ export function registerAiTriageBriefRoutes(
 ): void {
   const { isAuthenticated, tenantContext } = middleware;
   const router = Router();
+  const operations = staffOperationsFor(app);
+  const policy = { available: (actor:StaffOperationActor) => actor.organizationRole === 'owner' || actor.organizationRole === 'admin', authorize: () => {} };
+  const list = defineStaffRead({...policy, id:'support.triageBriefs',description:'List organization triage briefs with current generation availability.',input:z.object({}).strict(),transports:[{method:'GET',path:'/api/bug-reports/ai-triage-briefs'}],
+    async read({organizationId}) { const capabilities=await aiProviderResolver.getCapabilities(organizationId,{canManageSettings:true,canRunBugReview:true});return {briefs:await aiTriageBriefService.listBriefs(organizationId),canGenerate:capabilities.permissions.canGenerateTriageBrief,featureEnabled:capabilities.enabled && capabilities.features.triageBrief}; }
+  });
+  const detail = defineStaffRead({...policy,id:'support.triageBrief',description:'View an organization triage brief.',input:z.object({id:z.string().min(1)}).strict(),transports:[{method:'GET',path:'/api/bug-reports/ai-triage-briefs/:id'}],
+    read:({organizationId},{id})=>aiTriageBriefService.getBrief(organizationId,id)
+  });
+  operations.register(list);
+  operations.register(detail);
 
   router.get("/bug-reports/ai-triage-briefs", isAuthenticated, tenantContext, async (req: Request, res: Response) => {
     if (!isOrgAdminOrOwner(req)) {
@@ -93,23 +104,8 @@ export function registerAiTriageBriefRoutes(
       });
     }
 
-    const orgId = getRequestOrganizationId(req);
-    const capabilities = await aiProviderResolver.getCapabilities(orgId, {
-      canManageSettings: isOrgAdminOrOwner(req),
-      canRunBugReview: isOrgAdminOrOwner(req),
-    });
-    const featureEnabled = capabilities.enabled && capabilities.features.triageBrief;
-
     try {
-      const briefs = await aiTriageBriefService.listBriefs(orgId);
-      return res.json({
-        success: true,
-        data: {
-          briefs,
-          canGenerate: capabilities.permissions.canGenerateTriageBrief,
-          featureEnabled,
-        },
-      });
+      return res.json({ success:true, data:await operations.read(list.id,staffActorFromRequest(req),{}) });
     } catch (error) {
       return handleTriageBriefError(res, error);
     }
@@ -124,9 +120,8 @@ export function registerAiTriageBriefRoutes(
       });
     }
 
-    const orgId = getRequestOrganizationId(req);
     try {
-      const brief = await aiTriageBriefService.getBrief(orgId, req.params.id);
+      const brief = await operations.read(detail.id,staffActorFromRequest(req),{id:req.params.id});
       if (!brief) {
         return res.status(404).json({
           success: false,

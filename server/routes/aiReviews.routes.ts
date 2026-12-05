@@ -4,6 +4,8 @@ import { getRequestOrganizationId } from "../tenantContext";
 import { AiReviewServiceError, aiReviewService } from "../services/ai/aiReviewService";
 import { aiReviewQueue } from "../services/ai/aiReviewQueue";
 import { aiProviderResolver } from "../services/ai/aiProviderResolver";
+import {z} from 'zod';
+import {defineStaffRead,staffOperationsFor,staffActorFromRequest} from '../operations';
 
 function getUserId(user: any): string | null {
   return user?.claims?.sub ?? user?.id ?? null;
@@ -71,6 +73,11 @@ export function registerAiReviewRoutes(
 ): void {
   const { isAuthenticated, tenantContext } = middleware;
   const router = Router();
+  const operations=staffOperationsFor(app);
+  const current=defineStaffRead({id:'support.bugReview',description:'View the current organization bug review and feature availability.',transports:[{method:'GET',path:'/api/bug-reports/:id/ai-review'}],input:z.object({id:z.string().min(1)}).strict(),available:actor=>actor.organizationRole==='admin'||actor.organizationRole==='owner',authorize:()=>{},
+    async read({organizationId},{id}) { const capabilities=await aiProviderResolver.getCapabilities(organizationId,{canManageSettings:true,canRunBugReview:true});return {review:await aiReviewService.getCurrentBugReview(organizationId,id),featureFlags:{enabled:capabilities.enabled && capabilities.features.bugReview,adminsOnly:true},canRun:capabilities.permissions.canRunBugReview}; }
+  });
+  operations.register(current);
 
   router.get("/bug-reports/:id/ai-review", isAuthenticated, tenantContext, async (req: Request, res: Response) => {
     if (!isOrgAdminOrOwner(req)) {
@@ -81,27 +88,8 @@ export function registerAiReviewRoutes(
       });
     }
 
-    const orgId = getRequestOrganizationId(req);
-    const capabilities = await aiProviderResolver.getCapabilities(orgId, {
-      canManageSettings: isOrgAdminOrOwner(req),
-      canRunBugReview: isOrgAdminOrOwner(req),
-    });
-    const flags = {
-      enabled: capabilities.enabled && capabilities.features.bugReview,
-      adminsOnly: true,
-    };
-    const canRun = capabilities.permissions.canRunBugReview;
-
     try {
-      const review = await aiReviewService.getCurrentBugReview(orgId, req.params.id);
-      return res.json({
-        success: true,
-        data: {
-          review,
-          featureFlags: flags,
-          canRun,
-        },
-      });
+      return res.json({success:true,data:await operations.read(current.id,staffActorFromRequest(req),{id:req.params.id})});
     } catch (error) {
       return handleAiReviewError(res, error);
     }
