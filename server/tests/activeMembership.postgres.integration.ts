@@ -3,6 +3,7 @@ import express from 'express';
 import request from 'supertest';
 import { expect, test } from '@jest/globals';
 import { and, eq } from 'drizzle-orm';
+import { assistantStructuredCardSchema } from '@shared/assistantContracts';
 import { listSettings, organizationAiSettings, organizations, userOrganizations, users } from '@shared/schema';
 import { db } from '../db';
 import { DEFAULT_ORGANIZATION_ID, optionalTenantContext, tenantContext } from '../tenantContext';
@@ -33,7 +34,7 @@ test('native tenant selection, directory, scoped reads and confirmed GO recheck 
   app.get('/required', tenantContext, scope); app.get('/optional', optionalTenantContext, scope);
   registerMeRoutes(app);
   registerOrganizationRoutes(app, { isAuthenticated: auth, tenantContext, requireOrgOwnerAdmin: auth });
-  registerAssistantExecutionRoutes(app, { isAuthenticated: auth, tenantContext, assertInternalUser: () => true });
+  registerAssistantExecutionRoutes(app, { isAuthenticated: auth, tenantContext });
   const registry = staffOperationsFor(app); registry.useMembershipCheck(hasCurrentStaffMembership);
   const gateway = createCleanCapabilityGateway({ vision: false, staffOperations: registry });
   const actor = { userId: user, organizationId: org, organizationRole: 'member', permissions: ['assistant.internal_staff'] };
@@ -58,7 +59,7 @@ test('native tenant selection, directory, scoped reads and confirmed GO recheck 
   await p.go().expect(403);
   // Even if the request passed tenantContext before deactivation, GO locks and checks again.
   const conversationId = p.turn.assistantMessage.conversationId, turnId = p.turn.turnId;
-  const card = p.turn.assistantMessage.structuredCards.find(c => c.kind === 'action_proposal');
+  const card = p.turn.assistantMessage.structuredCards?.map(c => assistantStructuredCardSchema.parse(c)).find(c => c.kind === 'action_proposal');
   if (!card || card.kind !== 'action_proposal') throw Error('Missing stored review');
   const review = readNativeReview(card.plan, { ...actor, conversationId, turnId });
   await expect(runNativeReview(registry, actor, conversationId, turnId, review, p.context,
@@ -79,6 +80,48 @@ test('native tenant selection, directory, scoped reads and confirmed GO recheck 
   expect((await http.get('/api/organizations')).body.map((row: any) => row.organizationId)).toEqual([other]);
   expect((await http.get('/api/me/orgs')).body.data.orgs).toEqual([]);
 }, 120000);
+
+test('browser bootstrap and reviewed preference share effects without moving an existing conversation', async () => {
+  const [user, other, a, b, c, outside] = Array.from({length: 6}, () => randomUUID());
+  await db.insert(organizations).values([a,b,c,outside].map(id => ({ id, slug:id, name:id })));
+  await db.insert(users).values([{id:user},{id:other}]);
+  await db.insert(userOrganizations).values([...[a,b,c].map(organizationId => ({userId:user, organizationId, role:'member' as const})),
+    {userId:other, organizationId:outside, role:'member', isDefault:true}]);
+  await db.insert(organizationAiSettings).values({orgId:a,isEnabled:true,assistantEnabled:true});
+  const app=express(); app.use(express.json());
+  const auth:express.RequestHandler=(req,_res,next)=>{Object.assign(req,{user:{id:req.get('test-user') ?? user}}); next();};
+  registerOrganizationRoutes(app,{isAuthenticated:auth,tenantContext,requireOrgOwnerAdmin:auth});
+  registerAssistantExecutionRoutes(app,{isAuthenticated:auth,tenantContext});
+  const registry=staffOperationsFor(app); registry.useMembershipCheck(hasCurrentStaffMembership);
+  const gateway=createCleanCapabilityGateway({vision:false,staffOperations:registry});
+  const actor={userId:user,organizationId:a,organizationRole:'member',permissions:['assistant.internal_staff']};
+  const op='organization.memberships.set_default', http=request(app);
+  const change=(id:string)=>http.post(`/api/organizations/${id}/set-default`).send({userId:other});
+  const rows=()=>db.select().from(userOrganizations).where(eq(userOrganizations.userId,user)).orderBy(userOrganizations.organizationId);
+  const defaults=async()=>(await rows()).filter(m=>m.isDefault).map(m=>m.organizationId);
+  const review=()=>dispatchNativeGoFixture(app,gateway,actor,op,{targetId:b});
+  const active=(id:string,isActive:boolean)=>db.update(userOrganizations).set({isActive}).where(and(eq(userOrganizations.userId,user),eq(userOrganizations.organizationId,id)));
+  await change(outside).expect(404);
+  await change(a).expect(200,{success:true}); // no resolvable tenant before bootstrap
+  expect(await defaults()).toEqual([a]);
+  expect((await registry.inspect(op,actor)).choices.targetId).toEqual([a,b,c].sort().map(id=>({id,name:id})));
+  await expect(registry.preview(op,actor,{targetId:b,userId:other})).rejects.toMatchObject({status:400});
+  const before=await rows(), stale=await review(); expect(await rows()).toEqual(before);
+  await change(b).expect(200,{success:true}); const browserFlags=(await rows()).map(m=>[m.organizationId,m.isDefault]);
+  await change(c).expect(200); await stale.go().expect(409); expect(await defaults()).toEqual([c]);
+  const rejected=await review(); await active(b,false); await rejected.go().expect(404); expect(await defaults()).toEqual([c]);
+  await active(b,true); await active(a,false); await rejected.go().expect(403); expect(await defaults()).toEqual([c]);
+  await active(a,true);
+  const ok=await review(); await ok.go().set('test-user',other).expect(404);
+  const response=await ok.go().expect(200); expect(response.body.data.plan.status).toBe('succeeded');
+  expect(await defaults()).toEqual([b]); const committed=await rows(); await ok.go().expect(200); expect(await rows()).toEqual(committed);
+  // Only A has assistant enabled. A request for this exact conversation still resolves A without a header.
+  await http.get(`/api/assistant/conversations/${ok.plan.conversationId}/plans`).expect(200);
+  await http.get(`/api/assistant/conversations/${ok.plan.conversationId}/plans`).set('test-user',other).expect(404);
+  expect(committed.map(m=>[m.organizationId,m.isDefault])).toEqual(browserFlags);
+  expect((await db.select().from(users).where(eq(users.id,user)))[0].lastActiveOrgId).toBeNull();
+  expect((await db.select().from(userOrganizations).where(eq(userOrganizations.userId,other)))[0]).toMatchObject({organizationId:outside,isDefault:true});
+},120000);
 
 test('only genuinely tenantless dev/test staff can be provisioned in an accessible default org', async () => {
   const user = randomUUID();

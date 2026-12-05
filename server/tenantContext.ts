@@ -12,7 +12,7 @@
 
 import { RequestHandler, Request } from 'express';
 import { db } from './db';
-import { userOrganizations, organizations, users } from '../shared/schema';
+import { aiConversations, aiExecutionPlans, aiCompositeExecutionPlans, userOrganizations, organizations, users } from '../shared/schema';
 import { eq, and } from 'drizzle-orm';
 import { getActivePortalContext, isPortalCustomerIdentity } from './services/customerPortalAccessService';
 import {
@@ -165,6 +165,29 @@ export const tenantContext: RequestHandler = async (req, res, next) => {
         return next();
       }
       // last_active_org_id is stale (org deleted / membership removed) — fall through
+    }
+
+    // An existing chat has an immutable scope. Never infer it from a mutable
+    // membership preference. Explicit browser selections above still prevail.
+    const route = req.route?.path;
+    const paths = Array.isArray(route) ? route : [route];
+    const chat = paths.some(p => typeof p === 'string' && p.startsWith('/api/assistant/conversations/:conversationId'));
+    const plan = paths.some(p => typeof p === 'string' && p.startsWith('/api/assistant/plans/:planId'));
+    if (chat || plan) {
+      const pin = async (table: typeof aiConversations | typeof aiExecutionPlans | typeof aiCompositeExecutionPlans, id: string) =>
+        (await db.select({ org: table.orgId }).from(table).where(and(eq(table.id, id), eq(table.userId, user.id))).limit(1))[0];
+      const owner = chat ? await pin(aiConversations, req.params.conversationId) :
+        await pin(aiExecutionPlans, req.params.planId) ?? await pin(aiCompositeExecutionPlans, req.params.planId);
+      if (!owner) return res.status(404).json({ message: 'Chat or plan not found' });
+      const [membership] = await db.select({ role: userOrganizations.role, slug: organizations.slug }).from(userOrganizations)
+        .innerJoin(organizations, eq(userOrganizations.organizationId, organizations.id))
+        .where(and(eq(userOrganizations.userId, user.id), eq(userOrganizations.organizationId, owner.org),
+          eq(userOrganizations.isActive, true), eq(organizations.isArchived, false), eq(organizations.deleteState, 'active')));
+      if (!membership) return res.status(403).json({ message: 'Current organization membership required' });
+      req.organizationId = owner.org;
+      req.organizationSlug = membership.slug;
+      req.orgRole = membership.role;
+      return next();
     }
 
     // 3. Get user's default organization (isDefault=true — backward compat)
@@ -369,23 +392,6 @@ export async function getUserOrganizations(userId: string) {
     .from(userOrganizations)
     .innerJoin(organizations, eq(userOrganizations.organizationId, organizations.id))
     .where(and(eq(userOrganizations.userId, userId), eq(userOrganizations.isActive, true)));
-}
-
-/**
- * Helper to set a user's default organization
- */
-export async function setDefaultOrganization(userId: string, organizationId: string) {
-  return db.transaction(async tx => {
-    const [target] = await tx.select({ id: organizations.id }).from(userOrganizations)
-      .innerJoin(organizations, eq(userOrganizations.organizationId, organizations.id))
-      .where(and(eq(userOrganizations.userId, userId), eq(userOrganizations.organizationId, organizationId),
-        eq(userOrganizations.isActive, true), eq(organizations.isArchived, false), eq(organizations.deleteState, 'active'))).for('update');
-    if (!target) return false;
-    await tx.update(userOrganizations).set({ isDefault: false }).where(eq(userOrganizations.userId, userId));
-    await tx.update(userOrganizations).set({ isDefault: true, updatedAt: new Date() })
-      .where(and(eq(userOrganizations.userId, userId), eq(userOrganizations.organizationId, organizationId)));
-    return true;
-  });
 }
 
 // Provision only genuinely tenantless identities. Never use an insert conflict as authority.

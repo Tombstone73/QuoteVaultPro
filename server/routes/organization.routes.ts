@@ -35,8 +35,8 @@ import { organizationPreferenceOperations, captureOrgPreferences, nativePreferen
 import {
   getRequestOrganizationId,
   getUserOrganizations,
-  setDefaultOrganization,
 } from "../tenantContext";
+import { defaultOrganization, setDefaultOrganization } from '../operations/defaultOrganization';
 import { resolveInventoryPolicyFromOrgPreferences } from "@shared/inventoryPolicy";
 import {
   mergeInventoryPolicyIntoPreferences,
@@ -132,6 +132,7 @@ export function registerOrganizationRoutes(
   });
 
   // Set default organization
+  lifecycle.register(defaultOrganization);
   app.post('/api/organizations/:id/set-default', isAuthenticated, async (req: any, res) => {
     try {
       const userId = getUserId(req.user);
@@ -141,9 +142,10 @@ export function registerOrganizationRoutes(
         return res.status(401).json({ message: "Unauthorized" });
       }
 
-      if (!await setDefaultOrganization(userId, id)) return res.status(404).json({ message: 'Organization not found or you do not have access.' });
-      res.json({ success: true });
+      if (req.user.id && req.user.claims?.sub && req.user.id !== req.user.claims.sub) return res.sendStatus(403);
+      res.json(await db.transaction(tx => setDefaultOrganization(tx, userId, id)));
     } catch (error) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ message: error.message });
       console.error("Error setting default organization:", error);
       res.status(500).json({ message: "Failed to set default organization" });
     }
