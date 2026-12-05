@@ -11,6 +11,7 @@ import {registerEmailRoutes} from '../routes/email.routes';
 import {registerInboundOrderRoutes} from '../routes/inboundOrders.routes';
 import {nativeSiteWitness} from './helpers/nativeSiteWitness';
 import {safeTestDatabaseUrl} from './helpers/safeTestDatabase';
+import {staffOperationsFor} from '../operations';
 
 const url=safeTestDatabaseUrl({TEST_DATABASE_URL:process.env.TEST_DATABASE_URL});
 if(!url || url!==process.env.DATABASE_URL || new URL(url).hostname!=='127.0.0.1') throw new Error('Disposable loopback fixture required');
@@ -35,7 +36,11 @@ test('staff and gateway share setup; only the initiating browser can consume con
   try {
     for(const [path,op,purpose] of [[outbound,'email.gmail_setup','outbound'],[inbound,'inbound.gmail_setup','inbound']] as const){
       const args=purpose==='inbound'?{reconnectMailboxId:mailbox.id}:{};
-      const start=()=>api.get(path+'/start').query(args);
+       const start=()=>api.get(path+'/start').query(args);
+       const registry=staffOperationsFor(w.app);
+       const {receipt}=await registry.readWithReceipt(op,actor,args);
+       expect(receipt).not.toBeNull();
+       await registry.verifyReadReceipt(op,actor,receipt);
       const observed=await w.dispatch(actor,op,args);expect({status:observed.status,summary:observed.summary}).toMatchObject({status:'succeeded'});
       const data=(await start().expect(200)).body.data;
       expect(observed.result?.data).toEqual(data);expect(data.requiresPersonalConsent).toBe(true);expect(data.href).toMatch(/^\/settings\/email#/);expect(JSON.stringify(observed)).not.toMatch(/accounts\.google|fixture-secret|refresh_token/);
