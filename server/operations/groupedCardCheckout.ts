@@ -2,7 +2,6 @@ import { and, eq, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import {attendedPaymentDecision} from './index';
 import {confirmGroupedStripePayment} from '../services/billing/groupedStripePaymentOperations';
-import {previewCustomerPayment} from '../services/billing/customerPaymentOperations';
 import { integrationConnections } from '@shared/schema';
 import { db } from '../db';
 import { invoiceBulkGrantsForActor } from '../lib/invoiceBulkActionAuthority';
@@ -21,8 +20,6 @@ const jsonDecision=<S extends z.ZodTypeAny>(path:string,schema:S,work:(actor:Sta
 export const groupedBrowserStart=jsonDecision('create-intent',browserSelection.extend({idempotencyKey:z.string().trim().min(8).max(200),restartCheckout:z.boolean().optional(),expectedCustomerId:z.string().uuid(),expectedCurrency:z.string().regex(/^[A-Z]{3}$/),expectedRemainingCents:z.record(z.string(),z.number().int().positive())}),async(a,b)=>{const config=await resolveStripeRuntimeConfig(a.organizationId);if(!config.ok)throw Object.assign(new Error(config.error),{statusCode:409,code:config.code});return initiateFullBalanceStripePayment({organizationId:a.organizationId,actorUserId:a.userId,invoiceIds:b.invoiceIds,expectedCustomerId:b.expectedCustomerId,expectedCurrency:b.expectedCurrency,expectedRemainingCents:b.expectedRemainingCents,requestKey:b.idempotencyKey,restartUnsubmitted:b.restartCheckout,stripeAccountId:config.data.connectedAccountId});});
 export const groupedBrowserConfirm=jsonDecision('confirm',browserIntent,(a,b)=>confirmGroupedStripePayment({organizationId:a.organizationId,actorUserId:a.userId,...b}));
 export const groupedBrowserStatus=jsonDecision('status',browserIntent,(a,b)=>readGroupedStripePayment({organizationId:a.organizationId,...b}));
-// Selection recovery may resume, cancel or settle several claims. It is not releaseGroupedCard.
-export async function recoverAttendedSelection(a:StaffOperationActor,raw:unknown){if(!await policy(a))throw new StaffOperationError(403,'Payment grant required.');const {invoiceIds}=browserSelection.parse(raw);const preview=await previewCustomerPayment({organizationId:a.organizationId,invoiceIds,amountCents:1,allocationMode:'oldest_first',staffSelection:true});return recoverStripeInvoiceClaims({organizationId:a.organizationId,invoiceIds,customerId:preview.customerId as string,cancelUnfunded:true});}
 const post=(path:string,attended?:ReturnType<typeof attendedPaymentDecision>)=>[{method:'POST' as const,path:base+path},...(attended?[attended]:[])];
 const id=z.string().uuid(), amount=z.number().int().positive().max(2147483647);
 const selection=z.object({invoiceIds:z.array(id).min(1).max(50)}).strict();

@@ -1,5 +1,6 @@
 import type { Express, RequestHandler } from "express";
-import {groupedBrowserStart,groupedBrowserConfirm,groupedBrowserStatus,recoverAttendedSelection} from '../operations/groupedCardCheckout';
+import {groupedBrowserStart,groupedBrowserConfirm,groupedBrowserStatus} from '../operations/groupedCardCheckout';
+import {registerSelectionRecovery,selectionRecoveryBrowser,selectionRecoveryStatus} from '../operations/stripeSelectionRecovery';
 import { z } from "zod";
 import { staffActorFromRequest, staffOperationsFor, StaffOperationError } from '../operations';
 import { registerGroupedCardOperations, prepareGroupedCard, groupedCardStatus, startGroupedCard, reconcileGroupedCard, groupedRequestStatus,releaseGroupedCard } from '../operations/groupedCardCheckout';
@@ -22,6 +23,7 @@ export function registerGroupedStripePaymentRoutes(app: Express, deps: { isAuthe
   const boundary = [deps.isAuthenticated, deps.tenantContext, requireInvoiceBulkAction("payment")];
   const ops=staffOperationsFor(app);
   registerGroupedCardOperations(ops);
+  registerSelectionRecovery(ops);
   const post = (path: string, work: (req: any, organizationId: string, actorUserId: string) => Promise<unknown>) => {
     app.post("/api/invoices/customer-payment/stripe/" + path, ...boundary, async (req: any, res) => {
       try {
@@ -54,5 +56,6 @@ export function registerGroupedStripePaymentRoutes(app: Express, deps: { isAuthe
   post("validate", async (req, organizationId) => validateGroupedStripePayment({ organizationId, ...intent.parse(req.body) }));
   app.post('/api/invoices/customer-payment/stripe/confirm',...boundary,ops.bindAttendedPost(groupedBrowserConfirm));
   app.post('/api/invoices/customer-payment/stripe/status',...boundary,ops.bindAttendedPost(groupedBrowserStatus));
-  post('recover',req=>recoverAttendedSelection(staffActorFromRequest(req),req.body));
+  app.post('/api/invoices/customer-payment/stripe/recover',...boundary,ops.bindAttendedPost(selectionRecoveryBrowser));
+  post('recovery-status',req=>ops.read(selectionRecoveryStatus.id,staffActorFromRequest(req),req.body));
 }
