@@ -469,7 +469,7 @@ export class SharedRepository {
                 .select()
                 .from(pbv2TreeVersions)
                 .where(and(eq(pbv2TreeVersions.organizationId, organizationId), eq(pbv2TreeVersions.productId, id), eq(pbv2TreeVersions.status, 'DRAFT')))
-                .orderBy(desc(pbv2TreeVersions.updatedAt))
+                .orderBy(desc(pbv2TreeVersions.updatedAt),pbv2TreeVersions.id)
                 .limit(1);
 
             if (originalDraft) {
@@ -493,7 +493,7 @@ export class SharedRepository {
                 const [originalActive] = await tx
                     .select()
                     .from(pbv2TreeVersions)
-                    .where(and(eq(pbv2TreeVersions.organizationId, organizationId), eq(pbv2TreeVersions.id, originalProduct.pbv2ActiveTreeVersionId)))
+                    .where(and(eq(pbv2TreeVersions.organizationId, organizationId),eq(pbv2TreeVersions.productId,id),eq(pbv2TreeVersions.status,'ACTIVE'), eq(pbv2TreeVersions.id, originalProduct.pbv2ActiveTreeVersionId)))
                     .limit(1);
 
                 if (!originalActive) {
@@ -562,7 +562,7 @@ export class SharedRepository {
                 const [originalOverride] = await tx
                     .select()
                     .from(pbv2TreeVersions)
-                    .where(and(eq(pbv2TreeVersions.organizationId, organizationId), eq(pbv2TreeVersions.id, override.treeVersionId)))
+                    .where(and(eq(pbv2TreeVersions.organizationId, organizationId),eq(pbv2TreeVersions.productId,id),eq(pbv2TreeVersions.status,'ARCHIVED'), eq(pbv2TreeVersions.id, override.treeVersionId)))
                     .limit(1);
 
                 if (originalOverride) {

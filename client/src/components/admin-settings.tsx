@@ -1092,6 +1092,7 @@ export default function AdminSettings() {
   const [searchTerm, setSearchTerm] = useState("");
   const [templateSearchTerm, setTemplateSearchTerm] = useState("");
   const [csvFile, setCsvFile] = useState<File | null>(null);
+  const [csvBatches,setCsvBatches]=useState<Array<{sourceId:string;counts:{products:number;variants:number;options:number};groups:Array<{name:string}>}>>([]);
   const [viewMode, setViewMode] = useState<"table" | "grid">("table");
   const [productStatusFilter, setProductStatusFilter] = useState<"all" | "active" | "inactive">("all");
   const [isMediaPickerOpen, setIsMediaPickerOpen] = useState(false);
@@ -1316,10 +1317,12 @@ export default function AdminSettings() {
   });
 
   const importProductsMutation = useMutation({
-    mutationFn: async (csvData: string) => {
-      return await apiRequest("POST", "/api/products/import", { csvData });
+    mutationFn: async (input: {csvData:string}|{sourceId:string}) => {
+      return (await apiRequest("POST", "/api/products/import", input)).json();
     },
-    onSuccess: (data: any) => {
+    onSuccess: (data: any,input) => {
+      if(data.approvalRequired){setCsvBatches(data.batches);setCsvFile(null);toast({title:'Review import batches',description:'No products have been created. Approve each batch to import it.'});return;}
+      if('sourceId' in input)setCsvBatches(rows=>rows.filter(row=>row.sourceId!==input.sourceId));else setCsvBatches([]);
       toast({
         title: "Products Imported",
         description: `Successfully imported ${data.imported.products} products, ${data.imported.variants} variants, and ${data.imported.options} options.`,
@@ -1349,7 +1352,7 @@ export default function AdminSettings() {
     const reader = new FileReader();
     reader.onload = (e) => {
       const csvData = e.target?.result as string;
-      importProductsMutation.mutate(csvData);
+      importProductsMutation.mutate({csvData});
     };
     reader.readAsText(csvFile);
   };
@@ -1998,6 +2001,11 @@ export default function AdminSettings() {
                       </Button>
                     </div>
                   </div>
+                  {csvBatches.map(batch=>(<details key={batch.sourceId} className="rounded border p-3">
+                    <summary>Review {batch.counts.products} products, {batch.counts.variants} variants and {batch.counts.options} options</summary>
+                    <p className="my-2 text-sm">{batch.groups.map(group=>group.name).join(', ')}</p>
+                    <Button disabled={importProductsMutation.isPending} onClick={()=>importProductsMutation.mutate({sourceId:batch.sourceId})}>Approve and import this batch</Button>
+                  </details>))}
                   {csvFile && (
                     <p className="text-sm text-muted-foreground" data-testid="text-selected-file">
                       Selected file: {csvFile.name}

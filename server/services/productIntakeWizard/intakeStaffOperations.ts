@@ -27,6 +27,11 @@ const policy = {available: async(actor:StaffOperationActor,tx?:StaffOperationTra
   return hasIntakeAuthority(null,user?.admin,user?.developer);
 }, authorize: () => { /* All targets are tenant-scoped by the wizard services. */ }};
 const session = z.object({sessionId: z.string().min(1).max(160)}).strict();
+export function registerIntakeDiagnostics(app:Express,deps:{list:(org:string,id?:string)=>Promise<import('@shared/productIntakeWizardSchemas').ProductIntakeAiDiagnostic[]>;ready:(org:string,user:string)=>Promise<import('@shared/productIntakeWizardSchemas').ProductIntakeAiReadiness>}) {
+  const ops=staffOperationsFor(app);
+  ops.register(defineStaffRead({...policy,id:'product_intake.diagnostics',description:'Inspect wizard diagnostic counts for this organization or session.',input:z.object({sessionId:z.string().min(1).optional()}).strict(),transports:[{method:'GET',path:`${basePath}/ai-diagnostics`}],read:(actor,i)=>deps.list(actor.organizationId,i.sessionId),projectForDispatch:(_a,data)=>(data as Awaited<ReturnType<typeof deps.list>>).map(r=>({id:r.id,sessionId:r.sessionId,sourceType:r.sourceType,createdAt:r.createdAt,validationIssueCount:r.validationErrors.length,repairCount:r.repairActions?.length??0}))}));
+  ops.register(defineStaffRead({...policy,id:'product_intake.readiness',description:'Check availability of configured wizard AI.',input:z.object({}).strict(),transports:[{method:'GET',path:`${basePath}/ai-readiness`}],read:a=>deps.ready(a.organizationId,a.userId),projectForDispatch:(_a,data)=>{const {enabled,featureReviewEnabled,canAttemptLiveAi}=data as Awaited<ReturnType<typeof deps.ready>>;return {enabled,featureReviewEnabled,canAttemptLiveAi};}}));
+}
 export const intakeCleanupFilter = z.discriminatedUnion('mode',[
   z.object({mode:z.literal('selected'),sessionIds:z.array(z.string().min(1)).min(1).max(200)}).strict(),
   z.object({mode:z.literal('abandoned')}).strict(),z.object({mode:z.literal('analyzer_fallback')}).strict(),

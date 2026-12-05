@@ -1,7 +1,7 @@
 import type { Express, Request, Response, NextFunction } from "express";
 import { z } from "zod";
 import { and, eq, or, sql } from "drizzle-orm";
-import { registerIntakeStaffOperations, intakeCleanupFilter, intakeActorFromRequest, hasIntakeAuthority } from "../services/productIntakeWizard/intakeStaffOperations";
+import { registerIntakeStaffOperations, registerIntakeDiagnostics, intakeCleanupFilter, intakeActorFromRequest, hasIntakeAuthority } from "../services/productIntakeWizard/intakeStaffOperations";
 import { staffOperationsFor, StaffOperationError, type StaffOperationTransaction } from '../operations';
 import { catalogMigrationLabAnalyzerRequestSchema, type CatalogMigrationLabAnalyzerRequest } from "@shared/catalogMigrationLabSchemas";
 import {
@@ -201,6 +201,7 @@ export function registerCatalogMigrationLabRoutes(app: Express, middleware: Rout
       : resolveProductIntakeAiReadiness({ organizationId, userId, databaseIdentifier })
   );
   registerIntakeStaffOperations(app,getReferenceData,{...middleware,runAnalysis:async params=>generateProductIntakeBriefWithRun({...params,sourceFingerprint:fingerprintProductIntakeRequest(params.request,params.analyzer),provider:middleware.productIntakeAiProvider,diagnosticsStore:intakeDiagnosticsStore,aiReadiness:await getAiReadiness(params.orgId,params.createdByUserId ?? null,await safeCurrentDatabaseIdentifier())})});
+  registerIntakeDiagnostics(app,{list:(org,id)=>intakeDiagnosticsStore.listRecent(org,{sessionId:id}),ready:async(org,user)=>getAiReadiness(org,user,await safeCurrentDatabaseIdentifier())});
 
   app.post(
     "/api/admin/catalog-migration-lab/analyze",
@@ -354,7 +355,7 @@ export function registerCatalogMigrationLabRoutes(app: Express, middleware: Rout
         const sessionId = typeof req.query.sessionId === "string" && req.query.sessionId.trim()
           ? req.query.sessionId.trim()
           : null;
-        const diagnostics = await intakeDiagnosticsStore.listRecent(organizationId, { sessionId });
+        const diagnostics = await read(req,'product_intake.diagnostics',{sessionId:sessionId??undefined});
         return res.json({ success: true, data: { diagnostics } });
       } catch (error: any) {
         const handled = handleProductIntakeRouteError(error, res, "Invalid Product Intake diagnostics request.");
@@ -404,7 +405,7 @@ export function registerCatalogMigrationLabRoutes(app: Express, middleware: Rout
         if (!detail) return res.status(404).json({ success: false, message: "Product Intake session not found.", errorCode: "SESSION_NOT_FOUND" });
         let diagnostics: Awaited<ReturnType<ProductIntakeAiDiagnosticsStore["listRecent"]>> = [];
         try {
-          diagnostics = await intakeDiagnosticsStore.listRecent(organizationId, { sessionId: req.params.id });
+          diagnostics = await read(req,'product_intake.diagnostics',{sessionId:req.params.id}) as typeof diagnostics;
         } catch (diagnosticError) {
           console.warn("[ProductIntakeWizard] Failed to load diagnostics for intake session detail:", diagnosticError);
         }
@@ -451,8 +452,7 @@ export function registerCatalogMigrationLabRoutes(app: Express, middleware: Rout
         if (!middleware.assertInternalUser(req, res) || !requireCatalogMigrationLabAccess(req, res)) return;
         const organizationId = getRequestOrganizationId(req);
         const userId = requestUserId(req);
-        const databaseIdentifier = await safeCurrentDatabaseIdentifier();
-        const readiness = await getAiReadiness(organizationId, userId, databaseIdentifier);
+        const readiness = await read(req,'product_intake.readiness',{});
         return res.json({ success: true, data: readiness });
       } catch (error: any) {
         const handled = handleProductIntakeRouteError(error, res, "Invalid Product Intake AI readiness request.");

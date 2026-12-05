@@ -37,7 +37,7 @@ function validDocument(root: unknown): boolean {
   return visit(root, 0);
 }
 
-export function boundedStaffDocument<S extends z.ZodTypeAny>(schema: S) {
+export function boundedStaffDocument<S extends z.ZodTypeAny>(schema: S, normalize?: (input: Record<string,unknown>) => Record<string,unknown>) {
   if (!(schema instanceof z.ZodRecord) && !(schema instanceof z.ZodObject && schema._def.unknownKeys === 'strict')) {
     throw new Error('A bounded document requires a native record or strict object schema');
   }
@@ -46,7 +46,7 @@ export function boundedStaffDocument<S extends z.ZodTypeAny>(schema: S) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Invalid or oversized JSON document, or reserved authority key.', fatal: true });
       return z.NEVER;
     }
-    return raw;
+    return normalize ? normalize(raw as Record<string,unknown>) : raw;
   }, schema);
   bounded.add(guarded);
   return guarded;
