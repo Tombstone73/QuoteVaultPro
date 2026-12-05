@@ -54,7 +54,7 @@ export async function getShipmentCustomerAddressTarget(organizationId: string, s
 }
 
 /** Copy only a confirmed, saved DRAFT destination through the canonical Customer writer. */
-export async function saveShipmentDestinationToCustomer(organizationId: string, shipmentId: string, actorUserId: string, input: SaveShipmentCustomerAddressInput, executor: typeof db = db) {
+export async function saveShipmentDestinationToCustomer(organizationId: string, shipmentId: string, actorUserId: string, input: SaveShipmentCustomerAddressInput, executor: typeof db = db, previewOnly = false) {
   const request = saveShipmentCustomerAddressSchema.parse(input);
   return executor.transaction(async tx=>{
     await requireCustomerEditor(tx,organizationId,actorUserId);
@@ -67,6 +67,10 @@ export async function saveShipmentDestinationToCustomer(organizationId: string, 
     const destination = shipment.shippingContext?.destination;
     if (!destination || shippingPartyValidationErrors(destination).length) throw new FulfillmentHttpError(409,'Complete and save the shipment destination before updating the customer profile.','DESTINATION_INCOMPLETE');
     const address = customerShippingAddressFromParty(destination);
+    if (previewOnly) {
+      if (target.updatedAt !== request.expectedCustomerUpdatedAt) throw new FulfillmentHttpError(409,'Customer profile changed. Review its current address.','CUSTOMER_CHANGED');
+      return { ...target, details:{customerId:target.customerId,shipmentId,previous:target.address,previousLegacy:target.legacyAddress,next:address,nextLegacy:shippingPartyAddressLines({...destination,name:null,company:null}).join(', ')} };
+    }
     await canonicalCustomerContactOperations.updateCustomerInTransaction(tx,{
       organizationId,actorUserId,customerId:target.customerId,expectedUpdatedAt:request.expectedCustomerUpdatedAt,
       patch:{...address,shippingAddress:shippingPartyAddressLines({...destination,name:null,company:null}).join(', ')},

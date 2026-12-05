@@ -1,9 +1,11 @@
 import type { Express, RequestHandler } from 'express';
 import { getRequestOrganizationId } from '../tenantContext';
-import { bulkFulfillmentOperations } from '../services/fulfillment/bulkOperations';
+import { bulkFulfillmentOperations, BulkFulfillmentOperations } from '../services/fulfillment/bulkOperations';
 import { FulfillmentHttpError } from '../services/fulfillment/types';
-import { defineStaffRead, staffActorFromRequest, staffOperationsFor, StaffOperationError } from '../operations';
-import { bulkFulfillmentPreviewSchema } from '@shared/bulkFulfillment';
+import { defineStaffProtected, defineStaffRead, staffActorFromRequest, staffOperationsFor, StaffOperationError } from '../operations';
+import { bulkFulfillmentExecuteSchema, bulkFulfillmentPreviewSchema } from '@shared/bulkFulfillment';
+import { withOperationalEventScope } from '../services/operationalDependencyEvents';
+import { db } from '../db';
 import { canEditFulfillmentHistoryNotes } from '@shared/fulfillmentHistoryNote';
 import { z } from 'zod';
 
@@ -18,6 +20,14 @@ export function registerBulkFulfillmentRoutes(app: Express, middleware: { isAuth
     available: actor => canEditFulfillmentHistoryNotes(actor.organizationRole), authorize: () => {},
     read: (actor, input) => bulkFulfillmentOperations.preview(actor.organizationId, actor.userId, input) });
   registry.register(context); registry.register(preview);
+  const bulk = defineStaffProtected({ id: 'fulfillment.execute_bulk', version: '1', description: 'Apply the reviewed bulk fulfillment decision to eligible units and record each success, failure or skip.',
+    input: bulkFulfillmentExecuteSchema, available: a => canEditFulfillmentHistoryNotes(a.organizationRole), authorize: (a,i) => { if (i.action === 'legacy' && (!i.legacyConfirmed || !['owner','admin'].includes(a.organizationRole ?? ''))) throw new FulfillmentHttpError(403,'Explicit administrative confirmation required.','LEGACY_CONFIRMATION_REQUIRED'); },
+    transports: [{ method:'POST',path:'/api/fulfillment/bulk/execute' }], effects: ['apply_selected_fulfillment_action_per_eligible_unit', 'persist_per_unit_results', 'publish_successful_units_after_commit'],
+    async preview(a,input,tx) { const plan = await (tx ? BulkFulfillmentOperations.inTransaction(tx) : bulkFulfillmentOperations).preview(a.organizationId,a.userId,{ action:input.action, selection:input.selection });
+      if (!plan.units.length || plan.previewToken !== input.previewToken) throw new FulfillmentHttpError(409,'Refresh the bulk selection before confirmation.','BULK_PREVIEW_STALE');
+      return { revision:plan.previewToken, summary:`${input.action}: ${plan.eligibleCount} eligible, ${plan.skippedCount} skipped`, details:{ ...plan, reason:input.reason, effectivePickupDate:input.effectivePickupDate ?? null } }; },
+    execute:(a,input,tx) => BulkFulfillmentOperations.inTransaction(tx).execute(a.organizationId,a.userId,input) });
+  registry.register(bulk);
   const handle = (operation: (req: any, organizationId: string, userId: string) => Promise<unknown>) => async (req: any, res: any) => {
     try {
       const orgId = getRequestOrganizationId(req), userId = String(req.user?.claims?.sub || req.user?.id || '');
@@ -35,5 +45,5 @@ export function registerBulkFulfillmentRoutes(app: Express, middleware: { isAuth
   app.get('/api/fulfillment/bulk/permissions', ...boundary, handle((_req, org, actor) => bulkFulfillmentOperations.permissions(org, actor)));
   app.get('/api/fulfillment/orders/:orderId/bulk-context', ...boundary, handle(req => registry.read(context.id, staffActorFromRequest(req), { orderId: req.params.orderId })));
   app.post('/api/fulfillment/bulk/preview', ...boundary, handle(req => registry.read(preview.id, staffActorFromRequest(req), req.body)));
-  app.post('/api/fulfillment/bulk/execute', ...boundary, handle((req, org, actor) => bulkFulfillmentOperations.execute(org, actor, req.body)));
+  app.post('/api/fulfillment/bulk/execute', ...boundary, handle(req => withOperationalEventScope(() => db.transaction(tx => registry.execute(bulk.id,staffActorFromRequest(req),req.body,tx)), { origin:'staff' })));
 }

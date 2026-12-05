@@ -9,17 +9,20 @@ import { bulkFulfillmentExecuteSchema, bulkFulfillmentPreviewSchema, type BulkFu
 import { canonicalFulfillmentOperations } from './canonicalFulfillmentOperations';
 import { validateShipmentShippingContext } from './shippingContext';
 import { FulfillmentHttpError } from './types';
+import { withOperationalEventScope } from '../operationalDependencyEvents';
+import type { StaffOperationTransaction } from '../../operations';
 
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const receiptType = 'FULFILLMENT_BULK_OPERATION';
-type Operations = typeof canonicalFulfillmentOperations;
+type Operations = Pick<typeof canonicalFulfillmentOperations, 'getBulkOrderContext' | 'getHistoricalFulfillmentReconciliationPreview' | 'getShipment' | 'adjustReadyQuantities' | 'createOrGetPickupTicket' | 'recordPickupHandoff' | 'markShipmentShipped' | 'recordDelivery' | 'archiveCompleted' | 'reconcileHistoricalFulfillment'>;
 type Context = Awaited<ReturnType<Operations['getBulkOrderContext']>>;
 type Actor = { userId: string; role: string };
 
 /** Bulk orchestration owns selection/review/receipts only. All quantity,
  * production, shipment, pickup and historical mutations remain canonical. */
 export class BulkFulfillmentOperations {
-  constructor(private readonly database = db, private readonly operations: Operations = canonicalFulfillmentOperations) {}
+  static inTransaction(tx: StaffOperationTransaction) { return new BulkFulfillmentOperations(tx as unknown as typeof db, canonicalFulfillmentOperations.inTransaction(tx), true); }
+  constructor(private readonly database = db, private readonly operations: Operations = canonicalFulfillmentOperations, private readonly savepointPerUnit = false) {}
 
   private async actor(orgId: string, userId: string): Promise<Actor> {
     const [membership] = await this.database.select({ role: userOrganizations.role, accountType: users.accountType, userRole: users.role })
@@ -134,7 +137,7 @@ export class BulkFulfillmentOperations {
     }
     if (action === 'shipped') {
       const covered = new Set<string>();
-      for (const shipmentId of shipmentIds) {
+      for (const shipmentId of Array.from(shipmentIds)) {
         const shipment = await this.operations.getShipment(orgId, shipmentId);
         if (!shipment) continue;
         const requirements: string[] = [];
@@ -149,7 +152,7 @@ export class BulkFulfillmentOperations {
         if (!shipment.packages.length || !allocations.size) requirements.push('Save packages and shipment quantities.');
         try { validateShipmentShippingContext(shipment.shippingContext, shipment.orders.map(order => order.orderId), true); }
         catch (error) { requirements.push(error instanceof Error ? error.message : 'Complete the shipment addresses.'); }
-        const items = [...allocations].map(([lineId, allocation]) => {
+        const items = Array.from(allocations).map(([lineId, allocation]) => {
           const target = selected.get(lineId);
           if (!target || target.orderId !== allocation.orderId) requirements.push('Select every order/line allocated to this shipment; bulk shipping never adds unselected units.');
           if (target) covered.add(lineId);
@@ -157,10 +160,10 @@ export class BulkFulfillmentOperations {
             eligible: Boolean(target?.eligible), requirements: target?.requirements ?? ['Allocation is not selected.'] };
         });
         units.push({ key: `shipment:${shipmentId}`, shipmentId, shipmentUpdatedAt: new Date(shipment.updatedAt).toISOString(),
-          orderIds: [...new Set(items.map(item => item.orderId))], orderNumber: shipment.shipmentReference || 'Shipment', items,
-          eligible: !requirements.length && items.every(item => item.eligible), requirements: [...new Set(requirements)] });
+          orderIds: Array.from(new Set(items.map(item => item.orderId))), orderNumber: shipment.shipmentReference || 'Shipment', items,
+          eligible: !requirements.length && items.every(item => item.eligible), requirements: Array.from(new Set(requirements)) });
       }
-      for (const [lineId, target] of selected) {
+      for (const [lineId, target] of Array.from(selected)) {
         const allocated = units.filter(unit => unit.shipmentId).flatMap(unit => unit.items).filter(item => item.orderLineItemId === lineId).reduce((sum, item) => sum + item.quantity, 0);
         if (covered.has(lineId) && allocated !== target.quantity) for (const unit of units.filter(unit => unit.items.some(item => item.orderLineItemId === lineId))) {
           unit.eligible = false; unit.requirements.push('Selected quantity differs from saved draft allocations. Review the shipment quantities.');
@@ -200,9 +203,10 @@ export class BulkFulfillmentOperations {
     for (const unit of plan.units) {
       if (results.some(result => result.key === unit.key)) continue;
       const items = unit.items.filter(item => item.eligible);
-      const result: BulkFulfillmentResult['results'][number] = { key: unit.key, orderIds: unit.orderIds, items: items.map(item => ({ orderId: item.orderId, orderLineItemId: item.orderLineItemId })), status: 'skipped', message: [...new Set([...unit.requirements, ...unit.items.flatMap(item => item.requirements)])].join(' ') || 'No eligible items.' };
+      const result: BulkFulfillmentResult['results'][number] = { key: unit.key, orderIds: unit.orderIds, items: items.map(item => ({ orderId: item.orderId, orderLineItemId: item.orderLineItemId })), status: 'skipped', message: Array.from(new Set([...unit.requirements, ...unit.items.flatMap(item => item.requirements)])).join(' ') || 'No eligible items.' };
       if (unit.eligible) try {
-        await this.perform(orgId, actor, input, unit);
+        if (this.savepointPerUnit) await withOperationalEventScope(() => this.database.transaction(tx => BulkFulfillmentOperations.inTransaction(tx).perform(orgId, actor, input, unit)));
+        else await this.perform(orgId, actor, input, unit);
         result.status = 'succeeded'; result.message = `${items.length} eligible items completed through the canonical fulfillment workflow.${unit.items.some(item => !item.eligible) ? ' Skipped lines remain selected.' : ''}`;
       } catch (error) { result.status = 'failed'; result.message = error instanceof Error ? error.message : 'Operation failed; refresh and review.'; result.code = error instanceof FulfillmentHttpError ? error.code : undefined; }
       results.push(result);

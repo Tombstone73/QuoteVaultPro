@@ -1,4 +1,4 @@
-import { withOperationalEventScope } from '../operationalDependencyEvents';
+import { afterOperationalCommit, withOperationalEventScope } from '../operationalDependencyEvents';
 import { createHash } from 'node:crypto';
 import { and, eq, inArray, isNull, notInArray, or, sql } from 'drizzle-orm';
 import { canEditFulfillmentHistoryNotes } from '@shared/fulfillmentHistoryNote';
@@ -211,12 +211,12 @@ export async function previewFulfillmentProductionOverride(input: Pick<OverrideA
   return (await readOverrideLines(input, db)).map(entry => entry.line);
 }
 
-export async function completeSelectedProductionFromFulfillment(input: OverrideActor & FulfillmentProductionOverrideRequest) {
+export async function completeSelectedProductionFromFulfillment(input: OverrideActor & FulfillmentProductionOverrideRequest, executor: typeof db = db, previewOnly = false) {
   assertFulfillmentOperator(input.actorOrgRole);
   const { organizationId, orderId, actorUserId, clientRequestId } = input;
   const items = [...input.items].sort((a, b) => a.lineItemId.localeCompare(b.lineItemId));
   const requestHash = createHash('sha256').update(JSON.stringify(items)).digest('hex');
-  const result = await withOperationalEventScope(() => db.transaction(async tx => {
+  const result = await withOperationalEventScope(() => executor.transaction(async tx => {
     const safeActorUserId = await resolveExistingActorUserId(tx, actorUserId);
     if (!safeActorUserId) throw new FulfillmentHttpError(401, 'Staff account not found.', 'FULFILLMENT_PRODUCTION_ACTOR_REQUIRED');
     // Ownership and combined-run allocation use the same sorted line locks.
@@ -257,6 +257,7 @@ export async function completeSelectedProductionFromFulfillment(input: OverrideA
       return { item, entry, newProduction: Math.max(0, item.quantity - entry.missingReady) };
     });
     let pendingHandoff: { lineItemId: string; jobId: string | null } | null = null;
+    if(previewOnly) return {replayed:false,handedOff:null,details:{orderId,items:planned.map(({item,entry,newProduction})=>({...item,newProduction,jobId:entry.job?.id??null,previousReady:entry.readyWaitingQuantity,mode:newProduction?entry.productionAction:'confirm_readiness'}))}};
     const evidence = [];
     for (const { item, entry, newProduction } of planned) {
       const mode = newProduction > 0 ? entry.productionAction : 'confirm_readiness';
@@ -312,18 +313,19 @@ export async function completeSelectedProductionFromFulfillment(input: OverrideA
   });
   if (result.handedOff) {
     const { jobId, lineItemId } = result.handedOff;
-    await applyWorkflowStatusPillFailSoft({ organizationId, orderId, triggerKey: 'sent_to_fulfillment', actorUserId, source: 'system',
+    const publish = async () => {await applyWorkflowStatusPillFailSoft({ organizationId, orderId, triggerKey: 'sent_to_fulfillment', actorUserId, source: 'system',
       reason: 'Production completion routed work to fulfillment',
-      metadata: { workflowEvent: 'sent_to_fulfillment', productionJobId: jobId, lineItemId, source: 'fulfillment' } });
+      metadata: { workflowEvent: 'sent_to_fulfillment', productionJobId: jobId, lineItemId, source: 'fulfillment' } });};
+    if(executor===db) await publish(); else afterOperationalCommit(publish);
   }
-  return { replayed: result.replayed };
+  return previewOnly ? {replayed:result.replayed,details:result.details??{orderId,replayed:true}} : { replayed: result.replayed };
 }
 
 /** One full-line standalone production completion and readiness confirmation. */
-export async function completeProductionFromFulfillment(input: FulfillmentProductionCompletionInput) {
+export async function completeProductionFromFulfillment(input: FulfillmentProductionCompletionInput, executor: typeof db = db, previewOnly = false) {
   assertFulfillmentOperator(input.actorOrgRole);
 
-  const result = await withOperationalEventScope(() => db.transaction(async (tx) => {
+  const result = await withOperationalEventScope(() => executor.transaction(async (tx) => {
     await lockOrderProductionOverrideLines(tx, input.organizationId, input.orderId);
     // Production's normal completion path uses this same job lock. It serializes
     // repeated clicks and competing Production/Fulfillment completions.
@@ -417,6 +419,7 @@ export async function completeProductionFromFulfillment(input: FulfillmentProduc
     }
 
     const previousJobStatus = job.status;
+    if(previewOnly) return {replayed:false,productionJobId:job.id,orderId:input.orderId,lineItemId:input.lineItemId,details:{jobId:job.id,lineItemId:input.lineItemId,previousJobStatus,station:job.stationKey,nextStation:'fulfillment',quantity:input.quantity,before}};
     const previousLineWorkflowState = line.workflowState;
     const completed = await completeProductionJobWorkflow(tx, {
       organizationId: input.organizationId, userId: input.actorUserId, jobId: job.id,
@@ -457,12 +460,13 @@ export async function completeProductionFromFulfillment(input: FulfillmentProduc
     return { replayed: false, productionJobId: job.id, orderId: input.orderId, lineItemId: input.lineItemId };
   }), { origin: 'staff' });
 
-  if (!result.replayed) {
-    await applyWorkflowStatusPillFailSoft({ organizationId: input.organizationId, orderId: input.orderId,
+  if (!result.replayed && !previewOnly) {
+    const publish = async () => {await applyWorkflowStatusPillFailSoft({ organizationId: input.organizationId, orderId: input.orderId,
       triggerKey: 'sent_to_fulfillment', actorUserId: input.actorUserId, source: 'system',
       reason: 'Production completion routed work to fulfillment',
       metadata: { workflowEvent: 'sent_to_fulfillment', productionJobId: result.productionJobId,
-        lineItemId: input.lineItemId, source: 'fulfillment' } });
+        lineItemId: input.lineItemId, source: 'fulfillment' } });};
+    if(executor===db) await publish(); else afterOperationalCommit(publish);
   }
   return result;
 }

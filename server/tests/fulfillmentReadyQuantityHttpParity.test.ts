@@ -31,7 +31,7 @@ const select = jest.fn(() => {
   } };
   return chain;
 });
-jest.unstable_mockModule('../db', () => ({ db: { select }, pool: {},
+jest.unstable_mockModule('../db', () => ({ db: { select, transaction: (work: (tx: unknown) => Promise<unknown>) => work({ select }) }, pool: {},
   hasQuoteAttachmentPagesTable: () => false, hasPageCountStatusColumn: () => false, probeDatabaseSchema: async () => undefined }));
 jest.unstable_mockModule('../storage', () => ({ storage: {} }));
 jest.unstable_mockModule('../fulfillmentService', () => ({ updateOrderFulfillmentStatus: jest.fn(), sendShipmentEmail: jest.fn() }));
@@ -85,6 +85,7 @@ beforeAll(async () => {
   service = new FulfillmentService({ dashboardRepo: { adjustReadyQuantities: repositoryAdjust } as never,
     shipmentRepo: {} as never, pickupRepo: {} as never, dbInstance: {} as never });
   nativeAdjust = jest.spyOn(native, 'adjustReadyQuantities').mockImplementation((...args) => service.adjustReadyQuantities(...args));
+  jest.spyOn(native, 'inTransaction').mockReturnValue({ adjustReadyQuantities: native.adjustReadyQuantities } as FulfillmentService);
   jest.spyOn(service, 'getOrderDetail').mockImplementation(async () => detail() as Awaited<ReturnType<typeof service.getOrderDetail>>);
   registerFulfillmentRoutes(app, {
   isAuthenticated: (req: any, res: any, next: any) => {

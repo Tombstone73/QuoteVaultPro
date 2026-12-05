@@ -61,7 +61,9 @@ jest.unstable_mockModule('../db', () => ({ db: { transaction: async (callback: a
   const snapshot = structuredClone(state);
   try { return await callback(tx); } catch (error) { state = snapshot; throw error; } finally { release(); }
 } } }));
-jest.unstable_mockModule('../routes/productionJobs.routes', () => ({ completeProductionJobWorkflow: completeJob }));
+jest.unstable_mockModule('../routes/productionJobs.routes', () => ({ completeProductionJobWorkflow: completeJob,markOrderReadyForFulfillmentIfProductionComplete:jest.fn() }));
+jest.unstable_mockModule('../services/canonicalProductionOperations',()=>({canonicalProductionOperations:{}}));
+jest.unstable_mockModule('../services/orderProductionOverrideBoundary',()=>({lockOrderProductionOverrideLines:jest.fn(),productionOverrideRetryError:()=>null}));
 jest.unstable_mockModule('../routes/production.shared', () => ({ getProductionConfigForOrganization: async () => ({ finishingMode }) }));
 jest.unstable_mockModule('../services/productionOwnership', () => ({
   isDesignOwnershipJob: () => false,

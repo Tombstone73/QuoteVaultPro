@@ -8,7 +8,8 @@ const write = jest.fn(() => { throw new Error('Document GET must not write'); })
 jest.unstable_mockModule('../db', () => ({ db: { insert: write, update: write, delete: write }, pool: {}, hasQuoteAttachmentPagesTable: () => false, hasPageCountStatusColumn: () => false }));
 jest.unstable_mockModule('../storage', () => ({ storage: {} }));
 jest.unstable_mockModule('../fulfillmentService', () => ({ updateOrderFulfillmentStatus: write, sendShipmentEmail: write }));
-jest.unstable_mockModule('../tenantContext', () => ({ getRequestOrganizationId: (req: any) => req.organizationId }));
+jest.unstable_mockModule('../tenantContext', () => ({ DEFAULT_ORGANIZATION_ID:'test-org',getRequestOrganizationId: (req: any) => req.organizationId }));
+jest.unstable_mockModule('../services/fulfillment/productionCompletion',()=>({completeProductionFromFulfillment:write,completeSelectedProductionFromFulfillment:write,previewFulfillmentProductionOverride:write}));
 jest.unstable_mockModule('../services/fulfillment/canonicalFulfillmentOperations', () => ({ canonicalFulfillmentOperations: { getShipmentDocument } }));
 const { registerFulfillmentRoutes } = await import('../routes/fulfillment.routes');
 
