@@ -17,7 +17,8 @@
 
 import crypto from "crypto";
 import { prepressNote, noteBody, updatePrepressNote } from '../operations/prepress';
-import { staffOperationsFor, defineStaffProtected, StaffOperationError, type StaffOperationTransaction } from '../operations';
+import { staffOperationsFor, staffActorFromRequest, defineStaffProtected, StaffOperationError, type StaffOperationTransaction } from '../operations';
+import { prepressDestination } from '../operations/prepressDestination';
 import type { Express } from "express";
 import { and, asc, desc, eq, inArray, notInArray, or, sql } from "drizzle-orm";
 import { z } from "zod";
@@ -86,7 +87,6 @@ import {
   getProductionStationLabel,
   normalizeProductionStationKey,
   readPrepressProductionDestinationOverride,
-  writePrepressProductionDestinationOverride,
 } from "@shared/productionStations";
 import {
   calculateSheetProductionLayout,
@@ -937,6 +937,7 @@ export function registerPrepressQueueRoutes(
 ): void {
   const { isAuthenticated, tenantContext, assertInternalUser } = middleware;
   staffOperationsFor(app).register(prepressNote);
+  staffOperationsFor(app).register(prepressDestination);
 
   // GET /api/prepress/queue - List line items for prepress
   app.get("/api/prepress/queue", isAuthenticated, tenantContext, async (req: any, res) => {
@@ -2450,57 +2451,12 @@ export function registerPrepressQueueRoutes(
         return res.status(400).json({ error: "Production destination must be Auto, Roll, or Flatbed" });
       }
 
-      const rows = await db
-        .select({
-          id: orderLineItems.id,
-          specsJson: orderLineItems.specsJson,
-        })
-        .from(orderLineItems)
-        .innerJoin(orders, eq(orderLineItems.orderId, orders.id))
-        .where(and(eq(orderLineItems.id, lineItemId), eq(orders.organizationId, organizationId)))
-        .limit(1);
-
-      if (!rows[0]) {
-        return res.status(404).json({ error: "Line item not found" });
-      }
-
-      const previous = readPrepressProductionDestinationOverride(rows[0].specsJson);
-      const nextSpecsJson = writePrepressProductionDestinationOverride({
-        specsJson: rows[0].specsJson,
-        selectedStationKey: selectedDestination,
-        actorUserId: userId,
-        reason: parsed.data.reason ?? null,
-      });
-
-      await db
-        .update(orderLineItems)
-        .set({ specsJson: nextSpecsJson as any, updatedAt: new Date() })
-        .where(eq(orderLineItems.id, lineItemId));
-
-      await db.insert(auditLogs).values({
-        organizationId,
-        userId,
-        userName: req.user?.email || req.user?.name || null,
-        actionType: "UPDATE",
-        entityType: "order_line_item",
-        entityId: lineItemId,
-        entityName: `Line item ${lineItemId}`,
-        description: "Updated prepress production destination",
-        oldValues: { productionDestination: previous?.selectedStationKey ?? "auto" },
-        newValues: { productionDestination: selectedDestination ?? "auto", reason: parsed.data.reason ?? null },
-        ipAddress: req.ip || null,
-        userAgent: req.headers["user-agent"] || null,
-      } as any);
-
-      res.json({
-        success: true,
-        data: {
-          lineItemId,
-          selectedProductionDestination: selectedDestination,
-          destinationOverrideActive: Boolean(selectedDestination),
-        },
-      });
+      const actor = staffActorFromRequest(req);
+      const result = await db.transaction(tx => staffOperationsFor(app).execute(prepressDestination.id, actor,
+        { lineItemId, destination: selectedDestination ?? 'auto', reason: parsed.data.reason ?? null }, tx));
+      res.json(result);
     } catch (error: any) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ error: error.message });
       console.error("[Prepress] Error updating production destination:", error);
       res.status(500).json({ error: error?.message || "Failed to update production destination" });
     }
