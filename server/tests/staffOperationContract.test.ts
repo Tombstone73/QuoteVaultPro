@@ -26,14 +26,22 @@ test('a late native route is discoverable and callable through the existing gate
   jest.unstable_mockModule('../db', () => ({ db: {}, pool: {}, hasQuoteAttachmentPagesTable: () => false, hasPageCountStatusColumn: () => false }));
   const { createCleanCapabilityGateway } = await import('../services/assistant/cleanCapabilityGateway');
   const app = express();
+  app.use((req, _res, next) => { req.user = { id: owner.userId }; req.organizationId = owner.organizationId; req.orgRole = 'owner'; next(); });
   const gateway = createCleanCapabilityGateway({ vision: false, staffOperations: staffOperationsFor(app) });
   mount(app);
   const context = { scope: { organizationId: owner.organizationId, userId: owner.userId }, actor: { userId: owner.userId, email: null, organizationRole: owner.organizationRole },
     permissions: ['assistant.internal_staff'], conversationId: 'conv', correlationId: 'turn', goal: 'Inspect sample', context: { route: '/' } } as AssistantOperatorTrustedContext;
   const discovery = await gateway.execute({ toolName: 'application.discover', arguments: { query: base.id }, context });
   expect(discovery.result?.data).toMatchObject({ operations: [{ name: base.id }] });
+  const inspected = await gateway.execute({toolName:'application.inspect', arguments:{operation:base.id}, context});
+  expect(inspected.result?.data).toMatchObject({name:base.id,inputSchema:{additionalProperties:false},choices:{ids:['north']}});
   const observation = await gateway.execute({ toolName: 'application.dispatch', arguments: { operation: base.id, arguments: { id: 'north' } }, context });
-  expect(observation.result?.data).toEqual({ by: owner.userId, id: 'north' });
+  const native = await request(app).get('/api/sample/north').expect(200);
+  expect(native.body).toEqual({ by: owner.userId, id: 'north' });
+  expect(observation.result?.data).toEqual(native.body);
+  const denied = await gateway.execute({toolName:'application.dispatch', arguments:{operation:base.id,arguments:{id:'north'}},context:{...context,actor:{...context.actor,organizationRole:'member'}}});
+  expect(denied.status).toBe('rejected');
+  expect(denied.result).toBeUndefined();
   const invalid = await gateway.execute({ toolName: 'application.dispatch', arguments: { operation: base.id, arguments: { id: 9 } }, context });
   expect(invalid).toMatchObject({ status: 'rejected', validationIssuePaths: ['id'], validationIssueCodes: ['invalid_type'] });
 });
