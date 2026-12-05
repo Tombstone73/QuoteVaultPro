@@ -103,6 +103,9 @@ export const orderUpsPayer = defineStaffRead({ ...staff, id: 'orders.upsPayer', 
   read: ({ organizationId }, { orderId }) => getOrderUpsPayerView(organizationId, orderId),
 });
 
+export const orderPayerHandoff=defineStaffRead({...staff,id:'orders.openPayerEditor',description:'Open the authenticated order editor for private payer entry. Do not send account credentials to the assistant.',transports:[{method:'GET',path:'/api/orders/:id/payer-editor'}],input:target,
+  async read({organizationId},{orderId}){await labelTarget(organizationId,orderId);return {href:`/orders/${encodeURIComponent(orderId)}/edit`,instructions:'Enter the payer in the shipping section of the authenticated order form.'};}});
+
 export const orderDiagnostic = defineStaffRead({ ...staff, id: 'orders.reconciliationDiagnostic', description: 'Inspect a redacted, read-only snapshot of historical order reconciliation evidence.',
   available: actor => hasOwnerOnlyAdminToolsRole({ orgRole: actor.organizationRole }),
   transports: [{ method: 'GET', path: '/api/orders/:orderId/reconciliation-diagnostic' }],
@@ -216,25 +219,25 @@ export const voidOrderComponent = defineStaffProtected({ ...staff, id: 'orders.v
   },
 });
 
-const headerFields = z.object({ poNumber: z.string().max(64).nullable().optional(), label: z.string().nullable().optional() }).strict()
-  .refine(fields => fields.poNumber !== undefined || fields.label !== undefined, 'Specify a PO number or job label.');
+const headerFields = z.object({ poNumber: z.string().max(64).nullable().optional(), label: z.string().nullable().optional(),priority:z.enum(['normal','rush','low']).optional(),trackingNumber:z.string().max(100).nullable().optional(),shippingInstructions:z.string().max(4000).nullable().optional() }).strict()
+  .refine(fields => Object.keys(fields).length>0, 'Specify the changed header fields.');
 
 async function headerBaseline(organizationId: string, orderId: string, tx?: StaffOperationTransaction) {
   const query = (tx ?? db).select({ orderNumber: orders.orderNumber, label: orders.label, poNumber: orders.poNumber, updatedAt: orders.updatedAt,
-    customerId: orders.customerId, contactId: orders.contactId }).from(orders).where(and(eq(orders.organizationId, organizationId), eq(orders.id, orderId))).limit(1);
+    priority:orders.priority,trackingNumber:orders.trackingNumber,shippingInstructions:orders.shippingInstructions,customerId: orders.customerId, contactId: orders.contactId }).from(orders).where(and(eq(orders.organizationId, organizationId), eq(orders.id, orderId))).limit(1);
   const [row] = await (tx ? query.for('update') : query);
   if (!row) throw new StaffOperationError(404, 'Order not found');
   if (!row.customerId && !row.contactId) throw new StaffOperationError(400, 'Select a customer or contact for this order.');
   return row;
 }
 
-export const editOrderMetadata = defineStaffProtected({ ...staff, id: 'orders.editMetadata', version: '1', description: 'Edit only the PO number or job label on a saved order.',
+export const editOrderMetadata = defineStaffProtected({ ...staff, id: 'orders.editMetadata', version: '2', description: 'Edit job label, PO number, priority, shipping instructions or tracking number together without changing ownership or billing.',
   transports: [{ method: 'PATCH', path: '/api/orders/:id' }], input: target.extend({ changes: headerFields }),
   effects: ['Save the selected order header fields', 'Record the canonical update and any changed field values in the order timeline'],
   authorizeReceipt: async ({ organizationId }, { orderId }, tx) => { await labelTarget(organizationId, orderId, tx); },
   async preview({ organizationId }, { orderId, changes }, tx) {
     const row = await headerBaseline(organizationId, orderId, tx);
-    const previous = { ...(changes.label !== undefined ? { label: row.label } : {}), ...(changes.poNumber !== undefined ? { poNumber: row.poNumber } : {}) };
+    const previous = Object.fromEntries((Object.keys(changes) as Array<keyof typeof changes>).map(key=>[key,row[key]]));
     return { summary: `Edit header metadata for order ${row.orderNumber}`, details: { orderId, orderNumber: row.orderNumber, previous, next: changes }, revision: JSON.stringify([orderId, row.updatedAt, row.customerId, row.contactId, previous]) };
   },
   async execute({ organizationId, userId, organizationRole, email }, { orderId, changes }, tx) {
@@ -242,12 +245,12 @@ export const editOrderMetadata = defineStaffProtected({ ...staff, id: 'orders.ed
     const { canonicalOrderOperations } = await import('../services/orders/canonicalOrderOperations');
     const saved = await canonicalOrderOperations.updateEditableHeader({ organizationId, orderId, actorUserId: userId, actorOrgRole: organizationRole, allowNonNew: true, changes }, tx);
     const [user] = await tx.select({ first: users.firstName, last: users.lastName }).from(users).where(eq(users.id, userId)).limit(1);
-    for (const key of ['poNumber', 'label'] as const) {
+    for (const key of ['poNumber', 'label','priority','shippingInstructions'] as const) {
       if (changes[key] === undefined) continue;
       const fromValue = row[key]?.trim() || '', toValue = saved[key]?.trim() || '';
       if (fromValue === toValue) continue;
       await tx.insert(orderAuditLog).values({ orderId, userId, userName: [user?.first, user?.last].filter(Boolean).join(' ') || email, actionType: 'order.field_changed',
-        metadata: { structuredEvent: { eventType: 'order.field_changed', entityType: 'order', entityId: orderId, displayLabel: `Order ${row.orderNumber}`, fieldKey: key === 'label' ? 'jobLabel' : 'poNumber', fromValue, toValue, actorUserId: userId, createdAt: new Date().toISOString() } } });
+        metadata: { structuredEvent: { eventType: 'order.field_changed', entityType: 'order', entityId: orderId, displayLabel: `Order ${row.orderNumber}`, fieldKey: key === 'label' ? 'jobLabel' : key==='shippingInstructions'?'customerNotes':key, fromValue, toValue, actorUserId: userId, createdAt: new Date().toISOString() } } });
     }
     return projectStaffOrder(saved);
   },

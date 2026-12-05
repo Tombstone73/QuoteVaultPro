@@ -131,6 +131,7 @@ test('configured order saved review -> GO -> replay and native staff entry use t
   const {orderCreateEffects}=await import('../services/orders/orderCreateEffects');
   const {resolveOrganizationRoleAuthority}=await import('@shared/organizationRoleAuthority');
   const middleware:express.RequestHandler=(req,_res,next)=>{Object.assign(req,{organizationId:org,orgRole:'admin',actorOrgRole:'admin',user:{id:actor}});next();};
+  (await import('../routes/jobs.routes')).registerJobsRoutes(app,{isAuthenticated:middleware,tenantContext:middleware,requireOrgOwnerAdmin:middleware,assertInternalUser:()=>true});
   registerAssistantExecutionRoutes(app,{isAuthenticated:middleware,tenantContext:middleware});
   await db.insert(schema.organizationAiSettings).values({orgId:org,isEnabled:true,assistantEnabled:true});
   const [p]=await db.insert(schema.products).values({organizationId:org,name:'Configured order sign',description:'Test',isActive:true,isTaxable:false,measurementMode:'quantity_only',pricingProfileKey:'qty_only',pricingMode:'quantity',requiresProductionJob:false}).returning();
@@ -177,7 +178,24 @@ test('configured order saved review -> GO -> replay and native staff entry use t
   const proposal={sourceNodeId:'finishing',kind:'inlineSku',title:'Grommet',qty:2,unitPriceCents:50,amountCents:100,invoiceVisibility:'rollup',effectIndex:0};
   for(const [index,order] of Array.from(editable.entries())){
     const [line]=await db.select().from(schema.orderLineItems).where(eq(schema.orderLineItems.orderId,order.id));
-    await db.update(schema.orderLineItems).set({pbv2SnapshotJson:{...(line.pbv2SnapshotJson as object),childItems:[proposal]}}).where(eq(schema.orderLineItems.id,line.id));
+    const handoff=await registry.read('orders.openPayerEditor',who,{orderId:order.id});expect(handoff).toEqual((await request(app).get(`/api/orders/${order.id}/payer-editor`).expect(200)).body);
+    await expect(registry.read('orders.openPayerEditor',who,{orderId:order.id,accountNumber:'synthetic'})).rejects.toMatchObject({status:400});
+    const header={poNumber:'QA123',priority:'rush',shippingInstructions:'Use side entrance'};
+    if(index===0){const review=await dispatchNativeGoFixture(app,gateway,who,'orders.editMetadata',{orderId:order.id,changes:header});await review.go().expect(200);await review.go().expect(200);}else await request(app).patch(`/api/orders/${order.id}`).send(header).expect(200);
+    expect((await db.select().from(schema.orders).where(eq(schema.orders.id,order.id)))[0]).toMatchObject(header);
+    const edit={description:'Updated fixture description',quantity:4};
+    if(index===0){const review=await dispatchNativeGoFixture(app,gateway,who,'orders.editSavedLine',{lineItemId:line.id,changes:edit});await review.go().expect(200);await review.go().expect(200);}else await request(app).patch(`/api/order-line-items/${line.id}`).send(edit).expect(200);
+    expect((await db.select().from(schema.orderLineItems).where(eq(schema.orderLineItems.id,line.id)))[0]).toMatchObject(edit);
+    const move={toState:'on_hold',note:'Pause fixture production'};
+    await registry.preview('orders.transitionLineWorkflow',who,{lineItemId:line.id,...move});
+    if(index===0){const review=await dispatchNativeGoFixture(app,gateway,who,'orders.transitionLineWorkflow',{lineItemId:line.id,...move});await review.go().expect(200);await review.go().expect(200);}else await request(app).post(`/api/line-items/${line.id}/workflow-transition`).send(move).expect(200);
+    if(index===0){const review=await dispatchNativeGoFixture(app,gateway,who,'orders.recomputeLinePricing',{lineItemId:line.id});await review.go().expect(200);await review.go().expect(200);}
+    else await request(app).post(`/api/order-line-items/${line.id}/pbv2/recompute`).send({}).expect(200);
+    const [recomputed]=await db.select().from(schema.orderLineItems).where(eq(schema.orderLineItems.id,line.id));
+    const w=recomputed.width===null?undefined:Number(recomputed.width),h=recomputed.height===null?undefined:Number(recomputed.height);
+    const env={quantity:recomputed.quantity,...(w!==undefined?{widthIn:w}:{}),...(h!==undefined?{heightIn:h}:{}),...(w!==undefined&&h!==undefined?{sqft:w*h/144,perimeterIn:2*(w+h)}:{})};
+    const freshSnapshot={...(recomputed.pbv2SnapshotJson as object),explicitSelections:(recomputed.optionSelectionsJson as any)?.selected??{},env,pbv2InputSignature:null,childItems:[proposal]};
+    await db.update(schema.orderLineItems).set({pbv2SnapshotJson:freshSnapshot}).where(eq(schema.orderLineItems.id,line.id));
     const price={priceOverrideMode:'override_total_after_margin',priceOverrideValueCents:1100};
     if(index===0){
       for(const [op,args] of [['orders.acceptLineComponents',{}],['orders.keepLineSnapshot',{}],['orders.correctLinePricing',price]] as const){
@@ -191,6 +209,15 @@ test('configured order saved review -> GO -> replay and native staff entry use t
     }
     const components=await db.select().from(schema.orderLineItemComponents).where(eq(schema.orderLineItemComponents.orderLineItemId,line.id));
     expect(components).toHaveLength(1);expect(components[0]).toMatchObject({title:'Grommet',amountCents:100,status:'ACCEPTED'});
+    const adjust=async(cents:number)=>db.update(schema.orderLineItems).set({pbv2SnapshotJson:{...freshSnapshot,childItems:[{...proposal,amountCents:cents}]}}).where(eq(schema.orderLineItems.id,line.id));
+    await adjust(200);
+    await registry.preview('orders.applyLineComponents',who,{lineItemId:line.id});
+    if(index===0){const stale=await dispatchNativeGoFixture(app,gateway,who,'orders.applyLineComponents',{lineItemId:line.id});await adjust(210);await stale.go().expect(409);
+      const args={lineItemId:line.id};await expect(db.transaction(async tx=>{await registry.execute('orders.applyLineComponents',who,args,tx);throw new Error('rollback component replacement');})).rejects.toThrow('rollback component replacement');
+      expect((await db.select().from(schema.orderLineItemComponents).where(eq(schema.orderLineItemComponents.orderLineItemId,line.id)))).toHaveLength(1);
+      const go=await dispatchNativeGoFixture(app,gateway,who,'orders.applyLineComponents',args);await go.go().expect(200);await go.go().expect(200);
+    }else{await adjust(210);await request(app).post(`/api/order-line-items/${line.id}/pbv2/apply`).send({}).expect(200);}
+    const replacement=await db.select().from(schema.orderLineItemComponents).where(eq(schema.orderLineItemComponents.orderLineItemId,line.id));expect(replacement).toHaveLength(2);expect(replacement.find(c=>c.status==='ACCEPTED')?.amountCents).toBe(210);
     const [revised]=await db.select().from(schema.orderLineItems).where(eq(schema.orderLineItems.id,line.id));
     expect(revised.totalPrice).toBe('11.00');
     const correction={reason:'Count verified against completed work',matchesActualCompletedWork:true,data:{quantity:3}};
@@ -199,7 +226,7 @@ test('configured order saved review -> GO -> replay and native staff entry use t
       expect((await db.select().from(schema.orderLineItems).where(eq(schema.orderLineItems.id,line.id)))[0].workflowState).toBe('in_production');await review.go().expect(200);await review.go().expect(200);
     }else{await request(app).patch(`/api/orders/${order.id}/line-items/${line.id}/status`).send({status:'complete'}).expect(200);}
     if(index===0){const review=await dispatchNativeGoFixture(app,gateway,who,'orders.correctCompletedLineMeasurements',{...correction,lineItemId:line.id});
-      expect((await db.select().from(schema.orderLineItems).where(eq(schema.orderLineItems.id,line.id)))[0].quantity).toBe(2);
+      expect((await db.select().from(schema.orderLineItems).where(eq(schema.orderLineItems.id,line.id)))[0].quantity).toBe(4);
       await review.go().expect(200);await review.go().expect(200);
     }else{await request(app).post(`/api/order-line-items/${line.id}/record-correction`).send(correction).expect(200);}
     const [corrected]=await db.select().from(schema.orderLineItems).where(eq(schema.orderLineItems.id,line.id));expect(corrected).toMatchObject({quantity:3,workflowState:'completed'});
@@ -484,6 +511,23 @@ test("pre-commit rollback removes the keyed receipt with the Order and Invoice",
   expect(await byLabel(input.label)).toHaveLength(0);
   const retry = await keyed(input, key).expect(200);
   await expectOneCommercialResult(input.label, retry.body.id);
+});
+
+test('same-order bundle relink uses identical native and reviewed prices and rejects cross-order parents',async()=>{
+  const {staffOperationsFor}=await import('../operations');const registry=staffOperationsFor(app);
+  const {resolveOrganizationRoleAuthority}=await import('@shared/organizationRoleAuthority');const who={organizationId:org,userId:actor,organizationRole:'admin',permissions:[...resolveOrganizationRoleAuthority('admin').grants]};
+  const {createCleanCapabilityGateway}=await import('../services/assistant/cleanCapabilityGateway');const gateway=createCleanCapabilityGateway({vision:false,staffOperations:registry});
+  const {dispatchNativeGoFixture}=await import('./helpers/nativeGoFixture');
+  const prices=[];let foreign='';
+  for(const mode of ['go','native']){const order=(await request(app).post('/api/orders').send(fixture(`bundle ${mode}`)).expect(200)).body;
+    const [parent,child]=order.lineItems;await db.update(schema.orderLineItems).set({lineItemRole:'parent'}).where(eq(schema.orderLineItems.id,parent.id));
+    const args={lineItemId:child.id,parentLineItemId:parent.id};
+    if(mode==='go'){foreign=parent.id;const review=await dispatchNativeGoFixture(app,gateway,who,'orders.relinkLine',args);await review.go().expect(200);await review.go().expect(200);}else{
+      await expect(registry.preview('orders.relinkLine',who,{...args,parentLineItemId:foreign})).rejects.toThrow('same quote or order');
+      await request(app).patch(`/api/order-line-items/${child.id}/parent`).send({parentLineItemId:parent.id}).expect(200);}
+    const [saved]=await db.select().from(schema.orderLineItems).where(eq(schema.orderLineItems.id,child.id));expect(saved.parentLineItemId).toBe(parent.id);
+    const [bundle]=await db.select().from(schema.orderLineItems).where(eq(schema.orderLineItems.id,parent.id));prices.push(bundle.totalPrice);
+  }expect(prices[1]).toBe(prices[0]);
 });
 
 test("a retained receipt whose result is missing returns a controlled conflict", async () => {
