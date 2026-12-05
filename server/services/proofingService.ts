@@ -1626,17 +1626,17 @@ export async function createAndSendProofVersion(tx: any, args: {
   sentToEmail?: string | null;
   customerMessage?: string | null;
   customerVisibleDisclaimer?: string | null;
-}) {
+}, preparedGeneratedAttachmentId?:string) {
   const snapshot = await buildProofInputSnapshot(tx, {
     organizationId: args.organizationId,
     lineItemId: args.lineItemId,
     selectedArtworkSourceIds: args.artworkSourceIds ?? null,
   });
 
-  let proofFileId = trimNullable(args.proofFileId);
+  let proofFileId = preparedGeneratedAttachmentId ?? trimNullable(args.proofFileId);
   let artifact: ProofArtifactSummary;
 
-  if (args.mode === "generated") {
+  if (args.mode === "generated" && !preparedGeneratedAttachmentId) {
     const sources = await loadProofArtworkSources(tx, {
       organizationId: args.organizationId,
       lineItemId: args.lineItemId,

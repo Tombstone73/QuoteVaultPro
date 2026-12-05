@@ -3437,42 +3437,18 @@ export function registerPrepressQueueRoutes(
   // POST /api/production/line-item/:lineItemId/send-to-prepress
   // Kickback from production board to prepress with a required edit-request note.
   // Canonical: completes active downstream job, creates new prepress job, all in one transaction.
-  app.post("/api/production/line-item/:lineItemId/send-to-prepress", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      if (!assertInternalUser(req, res)) return;
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
-      const userId = getUserId(req.user);
-      if (!userId) return res.status(401).json({ error: "User ID not found" });
-
-      const { lineItemId } = req.params;
-      const { note, noPrintsCompletedYet } = req.body;
-
-      // Validate note (required)
-      if (!note || typeof note !== 'string' || !note.trim()) {
-        return res.status(400).json({ error: "Note is required" });
-      }
-
-      // Verify line item belongs to org
-      const [lineItem] = await db.select({
+  const correctionInput=z.object({lineItemId:z.string().min(1),note:z.string().trim().min(1),noPrintsCompletedYet:z.boolean().default(false)}).strict();
+  async function correctionLine(organizationId:string,lineItemId:string,tx?:StaffOperationTransaction){
+      if(tx)await lockWorkflowLines(tx,organizationId,[lineItemId]);
+      const [lineItem] = await (tx??db).select({
           id: orderLineItems.id,
-          status: orderLineItems.status,
-          workflowState: orderLineItems.workflowState,
-          orderId: orderLineItems.orderId,
-        })
-        .from(orderLineItems)
-        .innerJoin(orders, eq(orderLineItems.orderId, orders.id))
-        .where(and(
-          eq(orderLineItems.id, lineItemId),
-          eq(orders.organizationId, organizationId)
-        ))
-        .limit(1);
-
-      if (!lineItem) {
-        return res.status(404).json({ error: "Line item not found" });
-      }
-
-      const result = await withOperationalEventScope(() => db.transaction(async (tx) => {
+          status: orderLineItems.status, workflowState: orderLineItems.workflowState, orderId: orderLineItems.orderId, updatedAt:orderLineItems.updatedAt,
+        }).from(orderLineItems).innerJoin(orders,eq(orderLineItems.orderId,orders.id)).where(and(eq(orderLineItems.id,lineItemId),eq(orders.organizationId,organizationId))).limit(1);
+      if(!lineItem)throw new StaffOperationError(404,'Line item not found');return lineItem;
+  }
+  const sendBack=defineStaffProtected({id:'prepress.requestProductionCorrection',version:'1',description:'Send a production line back to prepress with an edit request.',input:correctionInput,transports:[{method:'POST',path:'/api/production/line-item/:lineItemId/send-to-prepress'}],effects:['Transfer workflow ownership to prepress, flag and lock the correction session, and append the edit request to production history.'],available:()=>true,authorize:async(a,i,tx)=>{await correctionLine(a.organizationId,i.lineItemId,tx);},
+    async preview(a,i,tx){const line=await correctionLine(a.organizationId,i.lineItemId,tx),owner=await findActiveJobForLineItem(tx??db,{organizationId:a.organizationId,lineItemId:i.lineItemId});const [session]=await (tx??db).select({id:prepressSessions.id,updatedAt:prepressSessions.updatedAt}).from(prepressSessions).where(and(eq(prepressSessions.organizationId,a.organizationId),eq(prepressSessions.lineItemId,i.lineItemId),eq(prepressSessions.status,'active'))).limit(1);const details={...i,line,ownerJobId:owner?.id??null,station:owner?.stationKey??null,session:session??null};return {details,summary:`Send line to prepress for correction; ${session?'reuse':'create'} its active session`,revision:JSON.stringify(details)};},
+    async execute(a,{lineItemId,note,noPrintsCompletedYet},tx){const {organizationId,userId}=a,lineItem=await correctionLine(organizationId,lineItemId,tx);
         // 1. Check for active downstream job and complete it, creating prepress job
         const activeJob = await findActiveJobForLineItem(tx, {
           organizationId,
@@ -3559,7 +3535,7 @@ export function registerPrepressQueueRoutes(
         await tx.insert(auditLogs).values({
           organizationId,
           userId,
-          userName: req.user?.email || req.user?.name || null,
+          userName: a.email ?? null,
           actionType: "UPDATE",
           entityType: "order_line_item",
           entityId: lineItemId,
@@ -3573,8 +3549,8 @@ export function registerPrepressQueueRoutes(
             workflowState: "in_prepress",
             status: workflowTransition.lifecycleStatus,
           },
-          ipAddress: req.ip || null,
-          userAgent: req.headers["user-agent"] || null,
+          ipAddress: a.ipAddress ?? null,
+          userAgent: a.userAgent ?? null,
         } as any);
 
         await insertPrepressTimelineLog(tx, {
@@ -3595,7 +3571,12 @@ export function registerPrepressQueueRoutes(
         });
 
         return { sessionId, prepressJobId };
-      }));
+    }});
+  staffOperationsFor(app).register(sendBack);
+  app.post('/api/production/line-item/:lineItemId/send-to-prepress',isAuthenticated,tenantContext,async(req:any,res)=>{
+    try{if(!assertInternalUser(req,res))return;const a=staffActorFromRequest(req),lineItemId=req.params.lineItemId,userId=a.userId;
+      const parsed=correctionInput.safeParse({...req.body,lineItemId});if(!parsed.success)return res.status(400).json({error:'A note and valid correction details are required'});
+      const result=await withOperationalEventScope(()=>db.transaction(async tx=>await sendBack.execute(a,parsed.data,tx))) as {sessionId:string;prepressJobId:string};
 
       if (process.env.NODE_ENV !== "production") {
         console.log(`[DEV][Send to Prepress] lineItemId=${lineItemId} prepressJobId=${result.prepressJobId} userId=${userId}`);
@@ -3604,7 +3585,7 @@ export function registerPrepressQueueRoutes(
       res.json({ success: true, message: "Sent to prepress for editing", sessionId: result.sessionId, prepressJobId: result.prepressJobId });
 
     } catch (error: any) {
-      const status = error?.statusCode || 500;
+      const status = error?.statusCode || error?.status || 500;
       console.error("[Send to Prepress] Error:", error);
       res.status(status).json({ error: error?.message || "Failed to send to prepress" });
     }

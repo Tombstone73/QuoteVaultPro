@@ -5,6 +5,7 @@ import { auditLogs, customers, lineItemProofVersions, orders } from "@shared/sch
 import { db } from "../db";
 import { emailService } from "../emailService";
 import { createProofAccessToken } from './proofAccessTokenService';
+import {buildProofEmailHtml,buildDefaultProofEmailSubject,sanitizeEmailSubject} from './proofNotificationTemplate';
 
 export type ProofDelivery = { status: "pending" | "accepted" | "failed" | "unknown"; retryable: boolean; message: string };
 
@@ -65,7 +66,7 @@ export async function deliverQueuedStaffProof(attemptId?: string) {
       sql`${auditLogs.newValues}->>'dispatch' = 'queued'`, sql`${auditLogs.newValues}->>'status' = 'pending'`, attemptId ? eq(auditLogs.id, attemptId) : undefined))
       .orderBy(auditLogs.createdAt).limit(1).for('update', { skipLocked: true });
     if (!attempt?.entityId || !attempt.userId) return;
-    const payload = attempt.newValues as { recipient: string; proofFileId: string; customerId: string; origin: string };
+    const payload = attempt.newValues as { recipient: string; proofFileId: string; customerId: string; origin: string; composer?:{subject:string|null;sentToName:string|null;customerMessage:string|null;fromName:string} };
     const [current] = await tx.select({ version: lineItemProofVersions, customerId: orders.customerId }).from(lineItemProofVersions)
       .innerJoin(orders, and(eq(orders.id, lineItemProofVersions.orderId), eq(orders.organizationId, attempt.organizationId)))
       .innerJoin(customers, and(eq(customers.id, orders.customerId), eq(customers.organizationId, attempt.organizationId)))
@@ -79,9 +80,9 @@ export async function deliverQueuedStaffProof(attemptId?: string) {
     // Never automatically retry a submitting attempt: the provider might already have accepted it.
     await tx.update(auditLogs).set({ newValues: sql`${auditLogs.newValues} || '{"dispatch":"submitting"}'::jsonb` }).where(eq(auditLogs.id, attempt.id));
     return { organizationId: attempt.organizationId, attemptId: attempt.id, to: payload.recipient, version: current.version.versionNumber,
-      link: `${payload.origin}/portal/proof/${encodeURIComponent(token.rawToken)}` };
+      composer:payload.composer,link: `${payload.origin}/portal/proof/${encodeURIComponent(token.rawToken)}` };
   });
   if (!job) return;
-  return deliverProofEmail({ organizationId: job.organizationId, attemptId: job.attemptId, to: job.to, subject: `Proof Ready for Review - Version ${job.version}`,
-    html: `<p>Your proof (version ${job.version}) is ready for review.</p><p><a href="${job.link}">Review Proof</a></p>` });
+  return deliverProofEmail({ organizationId: job.organizationId, attemptId: job.attemptId, to: job.to, subject: sanitizeEmailSubject(job.composer?.subject||buildDefaultProofEmailSubject(job.version)),
+    html: job.composer?buildProofEmailHtml({...job.composer,proofLink:job.link,versionNumber:job.version}):`<p>Your proof (version ${job.version}) is ready for review.</p><p><a href="${job.link}">Review Proof</a></p>` });
 }

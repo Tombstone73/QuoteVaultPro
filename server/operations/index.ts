@@ -53,7 +53,7 @@ export function staffActorFromRequest(req: Request & { user?: unknown; actorOrgR
 }
 
 type Result<T> = T | Promise<T>;
-export type StaffOperationTransport = { method: 'GET' | 'POST' | 'PATCH' | 'DELETE' | 'PUT'; path: string };
+export type StaffOperationTransport = { method: 'GET' | 'POST' | 'PATCH' | 'DELETE' | 'PUT'; path: string; kind?: 'authenticated-binary' };
 type Schema = z.ZodType<Record<string, unknown>, z.ZodTypeDef, any>;
 type Policy<S extends Schema> = {
   id: string;

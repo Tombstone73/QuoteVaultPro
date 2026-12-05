@@ -29,3 +29,11 @@ export const publishSingle=defineStaffProtected({id:'proofing.publishSingleDraft
   async preview(a,i,tx){const {s,file,latest}=await target(a,i,tx);const details={...s.input,sourceId:i.sourceId,fileName:file.name,recordId:file.recordId,digest:s.digest,previousVersion:latest?{id:latest.id,status:latest.status,updatedAt:latest.updatedAt}:null};return {summary:`Publish ${s.input.mode} proof draft from ${file.name}`,details,revision:JSON.stringify(details)};},
   async execute(a,i,tx){const {s}=await target(a,i,tx);const input=s.input,common={...args(a,input),createdByUserId:a.userId,manualSourceAttachmentId:input.mode==='generated'?null:input.mode==='uploaded'?input.proofFileId:input.attachmentId};const version=input.mode==='generated'?(await publishGeneratedDraft(tx,common,(await generatedDraftInputs(tx,common)).snapshot,s.fileId)).proofVersion:input.mode==='uploaded'?await createLineItemProofVersion(tx,{...common,proofFileId:s.fileId,sourceAction:'proof_file_uploaded'}):await createLineItemProofVersionFromExistingAttachment(tx,{...common,attachmentId:s.fileId});
     await auditProofDraft(tx,{...a,name:a.email},input.mode,i.lineItemId,version);await tx.update(auditLogs).set({newValues:{...s,used:true}}).where(and(eq(auditLogs.organizationId,a.organizationId),eq(auditLogs.id,i.sourceId)));return {proofVersionId:version.id};}});
+
+// Only a staff-rendered, current, actor-bound original can stand in for the
+// separate storage transaction when create-and-send executes at serializable GO.
+export async function preparedSendSource(a:StaffOperationActor,i:{lineItemId:string;sourceId:string;mode:'generated'|'uploaded'},tx?:StaffOperationTransaction){
+  const {s,file,latest}=await target(a,i,tx);
+  if(s.input.mode!==i.mode || s.input.revisesProofVersionId)throw new StaffOperationError(409,'Prepare a new proof of the selected kind');
+  return {stage:s,file,latest:latest?{id:latest.id,status:latest.status,updatedAt:latest.updatedAt}:null};
+}

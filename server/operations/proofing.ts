@@ -90,7 +90,7 @@ export const reviseUploadedProof = defineStaffProtected({ ...staff, id: 'proofin
     return { proofVersionId: version.id, status: version.status };
   } });
 export const proofFile = defineStaffRead({ ...staff, id: 'proofing.file', description: 'Find the authenticated content handle for a proof version.',
-  transports: [{ method: 'GET', path: '/api/proofing/versions/:proofVersionId/file' }], input: z.object({ proofVersionId: id }).strict(),
+  transports: [{ method: 'GET', path: '/api/proofing/versions/:proofVersionId/file' },{method:'GET',path:'/api/proofing/versions/:proofVersionId/file/content',kind:'authenticated-binary'}], input: z.object({ proofVersionId: id }).strict(),
   async read({ organizationId }, { proofVersionId }) {
     const { id, fileName, mimeType, available, authenticatedUrl } = await getProofVersionFile(db, { organizationId, proofVersionId });
     return { id, fileName, mimeType, available, authenticatedUrl };

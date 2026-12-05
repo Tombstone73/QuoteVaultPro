@@ -58,6 +58,29 @@ async function fixture() {
   return { order, line, stored };
 }
 const generate = (lineId: string, key = randomUUID()) => request(app).post(`/api/proofing/line-item/${lineId}/versions`).set("Idempotency-Key", key).send({ mode: "generated" });
+test('native and saved GO create-and-send preserve original handles, composer and one committed delivery in both modes',async()=>{
+  const {registerAssistantExecutionRoutes}=await import('../routes/assistantExecution.routes');const {staffOperationsFor}=await import('../operations');const {createCleanCapabilityGateway}=await import('../services/assistant/cleanCapabilityGateway');const {dispatchNativeGoFixture}=await import('./helpers/nativeGoFixture');
+  const pass=(req:any,_res:any,next:any)=>{Object.assign(req,{organizationId:org,orgRole:'admin',user:{id:actor,role:'admin'}});next();};registerAssistantExecutionRoutes(app,{isAuthenticated:pass,tenantContext:pass});
+  await db.insert(schema.organizationAiSettings).values({orgId:org,mode:'printershero_managed',isEnabled:true,assistantEnabled:true}).onConflictDoNothing();
+  const registry=staffOperationsFor(app),gateway=createCleanCapabilityGateway({vision:false,staffOperations:registry}),operator={organizationId:org,userId:actor,organizationRole:'admin',permissions:['assistant.internal_staff']};const {emailService}=await import('../emailService');const fake=jest.spyOn(emailService,'sendEmail').mockResolvedValue('offline');const old=process.env.APP_PUBLIC_WEB_ORIGIN;process.env.APP_PUBLIC_WEB_ORIGIN='https://proof.example.invalid';
+  try{for(const mode of ['generated','uploaded'] as const){for(const path of ['native','go']){
+    const f=await fixture(),lineItemId=f.line.id,base=`/api/proofing/line-item/${lineItemId}`,draft=mode==='uploaded'?(await generate(lineItemId)).body.data.proofVersion:null,source=mode==='generated'?{mode}:{mode,proofFileId:draft.proofFileId};
+    const composer={sentToEmail:'test-proof@example.invalid',sentToName:'Offline reviewer',subject:'Reviewed subject',customerMessage:'Use the approved crop.'};const before=fake.mock.calls.length;
+    const nativeList=(await request(app).get(`${base}/eligible-artwork`).expect(200)).body.data;const projection=await registry.readWithReceipt('proofing.eligibleArtwork',operator,{lineItemId});const projected=projection.data as {sources:{id:string;authenticatedUrl:string}[]};expect(projected.sources.map(s=>s.id)).toEqual(nativeList.sources.map((s:any)=>s.id));expect(JSON.stringify(projected)).not.toMatch(/storageKey|fileUrl|signedUrl|sourceBuffer/);
+    if(mode==='generated'){
+      const selected=projected.sources[0];await request(app).get(selected.authenticatedUrl).set('x-unauthenticated','1').expect(401);
+      const preview=await request(app).get(selected.authenticatedUrl).expect(200);expect(preview.headers['content-type']).toMatch(/^image\//);
+      await db.update(schema.orderAttachments).set({thumbnailUrl:'/fixture-only/already-generated.png'}).where(eq(schema.orderAttachments.id,f.stored.linkedRecord.id));
+      if(path==='native'){await request(app).post(`/api/proofing/line-items/${lineItemId}/generate-preview`).send({sourceId:selected.id}).expect(200);}else{const saved=await dispatchNativeGoFixture(app,gateway,operator,'proofing.generateArtworkPreview',{sourceId:selected.id,lineItemId});await saved.go().expect(200);await saved.go().expect(200);}
+      expect(await db.select().from(schema.lineItemProofVersions).where(eq(schema.lineItemProofVersions.lineItemId,lineItemId))).toHaveLength(0);
+      expect(registry.coverage().flatMap(o=>o.transports).filter(t=>t.kind==='authenticated-binary').map(t=>t.path)).toEqual(expect.arrayContaining(['/api/proofing/versions/:proofVersionId/file/content','/api/proofing/line-item/:lineItemId/eligible-artwork/:sourceType/:sourceId/preview']));
+    }
+    if(path==='native'){await request(app).post(`${base}/send-proof`).send({...source,...composer}).expect(200);}else{const staged=await request(app).post(`${base}/staged-render`).send(source).expect(201);const go=await dispatchNativeGoFixture(app,gateway,operator,'proofing.createAndSend',{lineItemId,sourceId:staged.body.data.sourceId,mode,...composer});expect(fake.mock.calls).toHaveLength(before);await go.go().expect(200);await go.go().expect(200);}
+    expect(fake.mock.calls).toHaveLength(before+1);expect(fake.mock.calls[before][1]).toMatchObject({subject:composer.subject,to:composer.sentToEmail,html:expect.stringContaining(composer.customerMessage)});
+    const t=(await request(app).get(base).expect(200)).body.data,review=(await registry.readWithReceipt('proofing.lineReview',operator,{lineItemId})).data as {versions:{proofVersionId:string;authenticatedUrl:string}[]};const v=t.currentActionableProofVersion;expect(v.status).toBe('awaiting_response');const file=review.versions.find(x=>x.proofVersionId===v.id)!;await request(app).get(file.authenticatedUrl).expect(200).expect('Cache-Control','private, no-store');if(draft)expect(v.proofFileId).toBe(draft.proofFileId);
+    const [attempt]=await db.select().from(schema.auditLogs).where(and(eq(schema.auditLogs.entityId,v.id),eq(schema.auditLogs.entityType,'proof_email_delivery')));expect(attempt.newValues).toMatchObject({status:'accepted'});expect(JSON.stringify(attempt.newValues)).not.toMatch(/rawToken|\/portal\/proof\//);
+  }}}finally{fake.mockRestore();if(old===undefined)delete process.env.APP_PUBLIC_WEB_ORIGIN;else process.env.APP_PUBLIC_WEB_ORIGIN=old;}
+},120000);
 test('reviewed proof delivery never submits before commit or replays a committed submission', async () => {
   const { staffOperationsFor } = await import('../operations');
   const { withOperationalEventScope } = await import('../services/operationalDependencyEvents');

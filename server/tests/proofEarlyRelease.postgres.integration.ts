@@ -116,6 +116,11 @@ test('staff proof exceptions: mounted HTTP and persisted GO share the native tra
   await request(app).post('/api/proofing/combined/review').send(selection).expect(200);
   expect(JSON.stringify((await registry.readWithReceipt('proofing.combinedReview',admin,selection)).data)).not.toMatch(/storagePath|signedUrl|storageBucket|fileUrl/);
   await expect(registry.preview('proofing.createCombinedDraft',admin,selection)).rejects.toThrow();
+  for(const transport of ['native','go']){
+    const target=await fixture();await release(target.line.id).then(result=>expect(result.status).toBe(200));const input={lineItemId:target.line.id,note:'Repair trim before printing',noPrintsCompletedYet:true};
+    if(transport==='native')await request(app).post(`/api/production/line-item/${target.line.id}/send-to-prepress`).send(input).expect(200);else{const saved=await review('prepress.requestProductionCorrection',input);await saved.go().expect(200);await saved.go().expect(200);}
+    const active=await owners(target.line.id);expect(active).toHaveLength(1);expect(active[0].stationKey).toBe('prepress');const {prepressSessions}=await import('@shared/schema');const sessions=await db.select().from(prepressSessions).where(eq(prepressSessions.lineItemId,target.line.id));expect(sessions).toHaveLength(1);expect(sessions[0]).toMatchObject({issueType:'production_edit_request',notesText:expect.stringContaining(input.note)});
+  }
 },120000);
 
 test('pending Proofing and Prepress share exactly one physical owner; disabled proof has no actionable history entry', async () => {
