@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from "react";
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { apiRequest, queryClient } from "@/lib/queryClient";
+import { submitReviewedEmail } from '@/lib/reviewedEmail';
 import { Link } from "wouter";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -119,6 +120,7 @@ function SelectChoicesInput({ value, onChange }: { value: string; onChange: (val
 
 export function MediaLibraryTab() {
   const { toast } = useToast();
+  const [captureForReview, setCaptureForReview] = useState(false);
 
   const { data: mediaAssets, isLoading } = useQuery<MediaAsset[]>({
     queryKey: ["/api/media"],
@@ -165,6 +167,16 @@ export function MediaLibraryTab() {
   });
 
   const handleUploadedImages = async (files: Array<{ url: string; filename: string; fileSize: number; mimeType: string }>) => {
+    if (captureForReview) {
+      try {
+        for (const file of files) {
+          const response = await apiRequest('POST', '/api/media', file, { headers: { 'X-Native-Input-Mode': 'capture' } });
+          const {data} = await response.json();
+          window.prompt('Share only this reference with the assistant to add this upload to the media library. It expires in 10 minutes.', data.handle);
+        }
+      } catch { toast({ title:'Could not capture upload', variant:'destructive' }); }
+      return;
+    }
     for (const file of files) await saveAssetMutation.mutateAsync(file);
   };
 
@@ -193,6 +205,7 @@ export function MediaLibraryTab() {
           </CardDescription>
         </CardHeader>
         <CardContent>
+          <label className="mb-3 flex items-center gap-2 text-sm"><input type="checkbox" checked={captureForReview} onChange={e => setCaptureForReview(e.target.checked)} />Get a review reference instead of adding the next upload directly</label>
           <ObjectUploader
             value={mediaAssets?.map(a => a.url) || []}
             onChange={() => {}}
@@ -430,9 +443,9 @@ function GmailConnectionCard() {
 
   // Send test email
   const testMutation = useMutation({
-    mutationFn: (recipient: string) => apiRequest("POST", "/api/email/test", { recipientEmail: recipient }),
+    mutationFn: (recipient: string) => submitReviewedEmail('/api/email/test', { recipientEmail: recipient }),
     onSuccess: () => {
-      toast({ title: "Test sent", description: "Check your inbox for the test email." });
+      toast({ title: "Test email queued", description: "Delivery requested." });
       setTestEmail("");
     },
     onError: (err: Error) => {

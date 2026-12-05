@@ -197,7 +197,7 @@ export async function setupAuth(app: Express) {
               if (nodeEnv !== 'production' || process.env.DEBUG_AUTH === 'true') {
                 console.log(`[LocalAuth] User authenticated: ${email}`);
               }
-            } else if (isProduction || isPortalCustomerIdentity(user)) {
+            } else if (isProduction || user.mustSetPassword || isPortalCustomerIdentity(user)) {
               // Production and portal customers require a permanent password identity.
               return done(null, false, { message: "Invalid credentials" });
             }
@@ -518,8 +518,16 @@ export async function setupAuth(app: Express) {
       // Hash the new password with bcrypt
       const passwordHash = await bcrypt.hash(newPassword, 10);
 
+      // Consume and install atomically: an administrative invalidation or a
+      // competing redemption after the initial lookup must win before any write.
+      const changed = await db.transaction(async tx => {
+      const [consumed] = await tx.update(passwordResetTokens).set({ usedAt: new Date() }).where(and(
+        eq(passwordResetTokens.id, resetRecord.id), isNull(passwordResetTokens.usedAt), gt(passwordResetTokens.expiresAt, new Date())
+      )).returning({ id: passwordResetTokens.id });
+      if (!consumed) return false;
+
       // Update auth identity with new password hash
-      await db
+      await tx
         .insert(authIdentities)
         .values({
           userId: resetRecord.userId,
@@ -536,21 +544,21 @@ export async function setupAuth(app: Express) {
           },
         });
 
-      const [resetUser] = await db
+      const [resetUser] = await tx
         .select({ id: users.id, accountType: users.accountType, role: users.role })
         .from(users)
         .where(eq(users.id, resetRecord.userId))
         .limit(1);
 
       if (isPortalCustomerIdentity(resetUser)) {
-        const [access] = await db
+        const [access] = await tx
           .update(customerPortalAccess)
           .set({ passwordSetAt: new Date(), updatedAt: new Date() })
           .where(eq(customerPortalAccess.userId, resetRecord.userId))
           .returning();
 
         if (access) {
-          await db.insert(auditLogs).values({
+          await tx.insert(auditLogs).values({
             organizationId: access.organizationId,
             userId: resetRecord.userId,
             actionType: "PORTAL_PASSWORD_SET",
@@ -569,11 +577,10 @@ export async function setupAuth(app: Express) {
         }
       }
 
-      // Mark token as used
-      await db
-        .update(passwordResetTokens)
-        .set({ usedAt: new Date() })
-        .where(eq(passwordResetTokens.id, resetRecord.id));
+      await tx.update(users).set({ mustSetPassword:false }).where(eq(users.id, resetRecord.userId));
+      return true;
+      });
+      if (!changed) return res.status(400).json({ success:false, message:'Invalid or expired reset token' });
 
       res.json({ 
         success: true, 

@@ -239,7 +239,7 @@ export default function AdminUsers() {
               <DialogHeader>
                 <DialogTitle>Invite User to Organization</DialogTitle>
                 <DialogDescription>
-                  Send an invitation email with a temporary password. The user will be required to set a new password on first login.
+                  Send setup instructions to the staff member's email. Existing users keep their password; new users choose their own.
                 </DialogDescription>
               </DialogHeader>
               <div className="space-y-4 py-4">

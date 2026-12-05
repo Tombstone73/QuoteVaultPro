@@ -116,11 +116,11 @@ describe("users.routes organization member management", () => {
     ]);
   });
 
-  test("invite path persists user, auth identity, and org membership in one transaction", async () => {
+  test("invite queues a credential-free notice with the membership in one transaction", async () => {
     const txMock = {
-      select: jest.fn().mockReturnValue(chainResult([])),
-      insert: jest.fn().mockReturnValue(chainResult([])),
+      execute: jest.fn().mockReturnValue({rows:[]}),
     };
+    for (const row of [[{role:'admin'}],[{role:'admin'}],[],[],[{role:'admin'}],[],[],[{id:'new-staff'}],[],[{id:'notice'}],[]]) txMock.execute.mockReturnValueOnce({rows:row});
     dbMock.transaction.mockImplementation(async (callback: any) => callback(txMock));
 
     const res = await request(buildApp({ actorRole: "admin" }))
@@ -130,7 +130,9 @@ describe("users.routes organization member management", () => {
     expect(res.status).toBe(200);
     expect(res.body.success).toBe(true);
     expect(dbMock.transaction).toHaveBeenCalledTimes(1);
-    expect(txMock.insert).toHaveBeenCalledTimes(3);
+    expect(res.body.delivery).toBe('queued');
+    expect(JSON.stringify(res.body)).not.toMatch(/password|token|secret/i);
+    expect(sendEmailMock).not.toHaveBeenCalled();
   });
 
   test("cannot demote the last owner", async () => {
