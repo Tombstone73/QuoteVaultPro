@@ -28,11 +28,11 @@ const mw={isAuthenticated:auth,tenantContext:tenant,isAdminOrOwner:admin,assertI
 registerProductionConfigRoutes(app,mw);registerProductionJobsRoutes(app,mw);registerAssistantExecutionRoutes(app,mw);
 
 // Dispatch the installed Express route, including all its middleware, without opening an HTTP socket.
-function call(method:string,path:string,params:Record<string,string>,body:unknown,query:Record<string,string>={}):Promise<{status:number;body:any}>{
+function call(method:string,path:string,params:Record<string,string>,body:unknown,query:Record<string,string>={},headers:Record<string,string>={}):Promise<{status:number;body:any}>{
   const route=(app as any)._router.stack.find((l:any)=>l.route?.path===path && l.route.methods[method.toLowerCase()])?.route;
   if(!route)throw Error(`Missing mounted ${method} ${path}`);
   return new Promise((resolve,reject)=>{let status=200;const res:any={status:(n:number)=>{status=n;return res;},set:()=>res,setHeader:()=>{},json:(body:any)=>resolve({status,body:JSON.parse(JSON.stringify(body))}),sendStatus:(n:number)=>resolve({status:n,body:null})};
-    route.dispatch({method,params,body,query,headers:{},get:()=>undefined,header:()=>undefined,app,ip:'127.0.0.1'},res,reject);});
+    route.dispatch({method,params,body,query,headers,get:(k:string)=>headers[k.toLowerCase()],header:(k:string)=>headers[k.toLowerCase()],app,ip:'127.0.0.1'},res,reject);});
 }
 async function review(op:string,args:Record<string,unknown>){const {turn,context}=await saveNativeGoFixture(app,gateway,actor,op,args);
   const [{conversationId}]=await db.select({conversationId:s.aiMessages.conversationId}).from(s.aiMessages).where(and(eq(s.aiMessages.orgId,org),eq(s.aiMessages.actorUserId,user),eq(s.aiMessages.turnId,turn.turnId))).limit(1);
@@ -59,6 +59,45 @@ const state=(ids:string[])=>db.select({id:s.productionJobs.id,printer:s.producti
 const events=(ids:string[])=>db.select().from(s.productionEvents).where(inArray(s.productionEvents.productionJobId,ids)).orderBy(s.productionEvents.id);
 const path='/api/production/jobs/bulk-printer-assignment',id='production.jobs.bulk_assign_printer';
 const args=(ids:string[])=>({station:'roll',jobIds:[...ids,ids[0]],assignedPrinterName:'Synthetic only'});
+const dispatch=(operation:string,args:Record<string,unknown>,role=actor.organizationRole)=>gateway.execute({toolName:'application.dispatch',arguments:{operation,arguments:args},context:{scope:{organizationId:org,userId:user},actor:{userId:user,organizationRole:role,email:null},permissions:actor.permissions,correlationId:randomUUID(),conversationId:randomUUID(),goal:'Inspect production',context:assistantContextEnvelopeSchema.parse({contextVersion:'v1',route:'/production',pageTitle:'Production',capturedAt:new Date().toISOString(),unsavedChanges:false})}});
+
+test('mounted config, steps, rules, ink choices, location and ticket detail share authorized reads without seeding defaults',async()=>{
+  const {ids,lines}=await fixture(),jobId=ids[0];await db.update(s.orderLineItems).set({optionSelectionsJson:{privateFixture:'private-details-snapshot'}}).where(eq(s.orderLineItems.id,lines[0]));
+  await pool.query('insert into stations(id,organization_id,key,name,sort,active) values ($1,$2,$3,$4,100,true)',[randomUUID(),org,'fixture-station','Fixture station']);
+  for(const [op,path,params,query] of [
+    ['production.config.read','/api/production/config',{},{}],['production.steps.list','/api/production/steps',{},{}],['production.line_rules.list','/api/production/settings/line-item-statuses',{},{}],
+    ['production.ink.options','/api/production/ink-issue-options',{},{station:'roll'}],['production.jobs.location','/api/production/jobs/:jobId/location',{jobId},{}],['production.jobs.detail','/api/production/jobs/:jobId',{jobId},{}],
+  ] as [string,string,Record<string,string>,Record<string,string>][]){
+    const native=await call('GET',path,params,undefined,query);expect({op,status:native.status}).toEqual({op,status:200});const chat=await dispatch(op,{...params,...query});expect({op,status:chat.status}).toEqual({op,status:'succeeded'});
+    if(op==='production.jobs.detail'){expect(JSON.stringify(native.body)).toContain('private-details-snapshot');expect(JSON.stringify(chat.result)).not.toContain('private-details-snapshot');expect(native.body.data).toMatchObject(chat.result?.data as Record<string,unknown>);expect(chat.result?.provenance?.sourceLinks[0].href).toBe(`/production/jobs/${jobId}`);}
+    else if(op==='production.steps.list'){expect(chat.result?.data).toMatchObject({'fixture-station':[{key:'queued'}]});expect(native.body.data).toMatchObject(chat.result?.data as Record<string,unknown>);}
+    else expect(chat.result?.data).toEqual(native.body.data);
+  }
+  expect((await pool.query('select id from production_station_steps where organization_id=$1 and station_key=$2',[org,'fixture-station'])).rows).toEqual([]);
+  expect((await dispatch('production.steps.list',{},'member')).status).not.toBe('succeeded');expect((await dispatch('production.jobs.detail',{jobId:randomUUID()})).status).not.toBe('succeeded');
+  expect((await call('POST','/api/production/jobs/from-order/:orderId',{orderId:randomUUID()},{})).status).toBe(410);
+  for(const method of ['PATCH','DELETE'])expect((await call(method,'/api/production/notes/:noteId',{noteId:randomUUID()},{text:'deny'})).status).not.toBe(200);
+});
+
+test('native ink issue and persisted GO decrease unreserved stock exactly once and reject stale stock',async()=>{
+  const materialId=randomUUID();await db.insert(s.materials).values({id:materialId,organizationId:org,name:'Synthetic ink',sku:materialId,type:'ink',materialForm:'liquid',inventoryUnit:'milliliter',consumptionUnit:'milliliter',stockQuantity:'60',costPerUnit:'1'});
+  const choices=await call('GET','/api/production/ink-issue-options',{},undefined,{station:'roll'});const make=()=>({requestId:randomUUID(),station:'roll',machine:choices.body.data.machines[0],color:'Black',materialId,action:'ink_refill',quantity:10,unit:'inventory'});
+  const stock=async()=>Number((await db.select().from(s.materials).where(eq(s.materials.id,materialId)))[0].stockQuantity);
+  const stale=await review('production.ink.issue',make());const i=make();const native=()=>call('POST','/api/production/ink-issues',{},i,{}, {'idempotency-key':i.requestId});
+  expect(await stock()).toBe(60);expect(await native()).toMatchObject({status:201,body:{data:{duplicate:false}}});expect(await native()).toMatchObject({status:200,body:{data:{duplicate:true}}});expect(await stock()).toBe(50);
+  expect((await stale()).status).not.toBe(200);expect(await stock()).toBe(50);const a=make(),go=await review('production.ink.issue',a);expect(await stock()).toBe(50);expect(await go()).toMatchObject({status:200,body:{data:{result:{status:'succeeded'}}}});expect((await go()).status).toBe(200);expect(await stock()).toBe(40);
+  expect(await db.select().from(s.auditLogs).where(inArray(s.auditLogs.entityId,[i.requestId,a.requestId]))).toHaveLength(2);
+});
+
+test('legacy recovery protects a completed standalone ticket, reconciles durable state and replays without another event',async()=>{
+  for(const mode of ['native','go']){const {ids,orderId}=await fixture(),jobId=ids[0],reason='Recover fixture job';await db.update(s.productionJobs).set({status:'done',completedAt:new Date(),previousStatus:'paused',previousStation:'roll'}).where(eq(s.productionJobs.id,jobId));
+    if(mode==='go'){const stale=await review('production.jobs.recover_legacy',{jobId,reason});await db.update(s.orders).set({fulfillmentStatus:'shipped'}).where(eq(s.orders.id,orderId));expect((await stale()).status).not.toBe(200);expect(await events([jobId])).toHaveLength(0);await db.update(s.orders).set({fulfillmentStatus:'pending'}).where(eq(s.orders.id,orderId));}
+    const go=mode==='go'?await review('production.jobs.recover_legacy',{jobId,reason}):()=>call('POST','/api/production/jobs/:jobId/recover-legacy-completion',{jobId},{reason});expect(await events([jobId])).toHaveLength(0);expect(await go()).toMatchObject({status:200});if(mode==='go')expect(await go()).toMatchObject({status:200});
+    expect(await state([jobId])).toMatchObject([{status:'paused'}]);const history=await events([jobId]);expect(history).toHaveLength(2);
+    expect(history).toEqual(expect.arrayContaining([expect.objectContaining({payload:expect.objectContaining({eventType:'legacy_production_completion_recovered',reason})}),expect.objectContaining({payload:expect.objectContaining({eventType:'order_fulfillment_readiness_restored_by_undo',orderId})})]));
+    expect(await db.select().from(s.auditLogs).where(eq(s.auditLogs.entityId,jobId))).toHaveLength(1);
+  }
+});
 
 test('default HTTP board retains line and artwork data; every dispatch format releases only authorized display fields',async()=>{
   const {orderId,lines,ids}=await fixture();const query={orderId};

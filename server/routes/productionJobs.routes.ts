@@ -1,6 +1,6 @@
 import { withOperationalEventScope } from '../services/operationalDependencyEvents';
 import { inkIssueStationSchema, productionInkIssueSchema } from "@shared/productionInkIssue";
-import { listProductionInkOptions, ProductionInkIssueError, recordProductionInkIssue } from "../services/productionInkIssue";
+import { listProductionInkOptions, ProductionInkIssueError, recordProductionInkIssueInTransaction,reviewProductionInkIssue } from "../services/productionInkIssue";
 import { resolveProductionItemLocation } from "../services/productionItemLocation";
 import { assertPhysicalProductionProofGate } from "../services/proofGateService";
 import { lockWorkflowLines } from "../services/workflowMutationLock";
@@ -2285,25 +2285,22 @@ export function registerProductionJobsRoutes(
   });
 
   // Extra (needed for detail UI): GET /api/production/jobs/:jobId
+  const jobTarget=z.object({jobId:z.string().trim().min(1).max(160)}).strict();
+  operations.register(defineStaffRead({id:'production.jobs.location',description:'Locate the current station, workflow owner and combined run of a ticket.',transports:[{method:'GET',path:'/api/production/jobs/:jobId/location'}],available:()=>true,authorize:()=>{},input:jobTarget,read:(a,i)=>resolveProductionItemLocation(db,a.organizationId,i.jobId)}));
   app.get("/api/production/jobs/:jobId/location", isAuthenticated, tenantContext, async (req: any, res) => {
     try {
       if (!assertInternalUser(req, res)) return;
       const organizationId = getRequestOrganizationId(req);
-      const data = await resolveProductionItemLocation(db, organizationId, String(req.params.jobId));
+      const data = await operations.read('production.jobs.location',staffActorFromRequest(req),{jobId:req.params.jobId});
       return res.json({ success: true, data });
     } catch (error: any) {
       return res.status(error?.statusCode ?? 500).json({ message: error?.statusCode === 404 ? "Production item not found for this organization." : "Unable to locate the current production item. Refresh and try again." });
     }
   });
 
-  app.get("/api/production/jobs/:jobId", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      if (!assertInternalUser(req, res)) return;
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
-
-      const jobId = String(req.params.jobId || "");
-      if (!jobId.trim()) return res.status(400).json({ error: "jobId required" });
+  const detailDisplay=z.object({id:z.string(),orderId:z.string(),orderNumber:z.string(),customerName:z.string(),stationKey:z.string(),stepKey:z.string(),status:z.string(),qty:z.number().nullish(),jobDescription:z.string().nullish(),assignedPrinterName:z.string().nullish(),reprintCount:z.number(),totalSeconds:z.number()});
+  operations.register(defineStaffRead({id:'production.jobs.detail',description:'View production ticket, station, quantities, machine and elapsed time.',transports:[{method:'GET',path:'/api/production/jobs/:jobId'}],input:jobTarget,available:()=>true,authorize:()=>{},read:(a,i)=>readDetail(a.organizationId,i.jobId),projectForDispatch:(_a,data)=>detailDisplay.parse(data),sourceLinks:data=>{const j=detailDisplay.parse(data);return [{label:`Job for order ${j.orderNumber}`,entityId:j.id,href:`/production/jobs/${encodeURIComponent(j.id)}`}];}}));
+  async function readDetail(organizationId:string,jobId:string){
 
       // Fetch production job ONLY (org-scoped). Related entities are fetched separately to avoid brittle joins.
       const jobRows = await db
@@ -2336,12 +2333,12 @@ export function registerProductionJobsRoutes(
         .limit(1);
 
       const job = jobRows[0];
-      if (!job) return res.status(404).json({ error: "Production job not found" });
+      if (!job) throw new StaffOperationError(404,'Production job not found');
 
       const orderId = String(job.orderId || "");
       const lineItemId = String(job.lineItemId || "");
-      if (!orderId) return res.status(404).json({ error: "Order not found for production job" });
-      if (!lineItemId) return res.status(404).json({ error: "Line item not found for production job" });
+      if (!orderId) throw new StaffOperationError(404,'Order not found for production job');
+      if (!lineItemId) throw new StaffOperationError(404,'Line item not found for production job');
 
       const orderRows = await db
         .select({
@@ -2366,7 +2363,7 @@ export function registerProductionJobsRoutes(
         .limit(1);
 
       const order = orderRows[0];
-      if (!order) return res.status(404).json({ error: "Order not found for production job" });
+      if (!order) throw new StaffOperationError(404,'Order not found for production job');
 
       // Contact name (for production ticket). Fail-soft: never block job detail.
       let contactName: string | null = null;
@@ -2534,7 +2531,7 @@ export function registerProductionJobsRoutes(
       }));
 
       const primaryLineItem = lineItems.find((li) => li.id === lineItemId) ?? null;
-      if (!primaryLineItem) return res.status(404).json({ error: "Line item not found for production job" });
+      if (!primaryLineItem) throw new StaffOperationError(404,'Line item not found for production job');
       const primaryLineNumber = lineItems.findIndex((li) => li.id === lineItemId) + 1;
       (primaryLineItem as any).lineNumber = primaryLineNumber;
 
@@ -2961,9 +2958,7 @@ export function registerProductionJobsRoutes(
           ),
         );
 
-      res.json({
-        success: true,
-        data: {
+      return {
           id: job.id,
           stationKey: job.stationKey,
           stepKey: job.stepKey,
@@ -3066,24 +3061,14 @@ export function registerProductionJobsRoutes(
           events,
           createdAt: job.createdAt,
           updatedAt: job.updatedAt,
-        },
-      });
-
-      // DEV-only: Log once to verify payload counts (no secrets)
-      if (process.env.NODE_ENV === "development") {
-        const g: any = global as any;
-        if (!g.__dev_logged_production_job_detail_payload) {
-          g.__dev_logged_production_job_detail_payload = true;
-          console.log("[DEV][GET /api/production/jobs/:jobId] OK", {
-            jobId,
-            organizationId,
-            artworkCount: Array.isArray(artwork) ? artwork.length : 0,
-            productionFileCount: productionFiles.length,
-            otherJobsInOrderCount: Array.isArray(otherJobsInOrder) ? otherJobsInOrder.length : 0,
-          });
-        }
-      }
+      };
+  }
+  app.get('/api/production/jobs/:jobId',isAuthenticated,tenantContext,async(req:any,res)=>{
+    try{
+      if(!assertInternalUser(req,res))return;
+      return res.json({success:true,data:await operations.read('production.jobs.detail',staffActorFromRequest(req),{jobId:req.params.jobId})});
     } catch (error: any) {
+      if(error instanceof StaffOperationError)return res.status(error.status).json({error:error.message});
       if (process.env.NODE_ENV === "development") {
         console.error("[DEV] Error in GET /api/production/jobs/:jobId", {
           jobId: String(req?.params?.jobId || ""),
@@ -3910,13 +3895,15 @@ export function registerProductionJobsRoutes(
     }
   });
 
+  operations.register(defineStaffRead({id:'production.ink.options',description:'List available machines, eligible inks, balances and issue units at a print station.',available:()=>true,authorize:()=>{},input:z.object({station:inkIssueStationSchema}).strict(),transports:[{method:'GET',path:'/api/production/ink-issue-options'}],read:(a,i)=>listProductionInkOptions(a.organizationId,i.station)}));
+  operations.register(defineStaffProtected({id:'production.ink.issue',description:'Issue ink inventory to a configured production machine.',version:'1',effects:['Decrease unreserved stock, record inventory movement and create an idempotent audit receipt. No machine command is sent.'],available:()=>true,authorize:()=>{},input:productionInkIssueSchema.strict(),transports:[{method:'POST',path:'/api/production/ink-issues'}],preview:(a,i,tx)=>reviewProductionInkIssue(a.organizationId,a.userId,i,tx),execute:(a,i,tx)=>recordProductionInkIssueInTransaction(tx,a.organizationId,a.userId,i)}));
   app.get("/api/production/ink-issue-options", isAuthenticated, tenantContext, async (req, res) => {
     if (!assertInternalUser(req, res)) return;
     const station = inkIssueStationSchema.safeParse(req.query.station);
     if (!station.success) return res.status(400).json({ error: "Choose a production station." });
     try {
       res.setHeader("Cache-Control", "private, no-store");
-      return res.json({ success: true, data: await listProductionInkOptions(getRequestOrganizationId(req), station.data) });
+      return res.json({ success: true, data: await operations.read('production.ink.options',staffActorFromRequest(req),{station:station.data}) });
     } catch (error) {
       console.error("[PRODUCTION INK] Options unavailable", error);
       return res.status(503).json({ error: "Ink and machine options could not be loaded. Try again." });
@@ -3931,7 +3918,7 @@ export function registerProductionJobsRoutes(
     if (!input.success || input.data.requestId !== req.header("Idempotency-Key"))
       return res.status(400).json({ error: "Check the machine, ink, color, and quantity before submitting." });
     try {
-      const result = await recordProductionInkIssue(getRequestOrganizationId(req), userId, input.data);
+      const result = await executeJob('production.ink.issue',staffActorFromRequest(req),input.data) as Awaited<ReturnType<typeof recordProductionInkIssueInTransaction>>;
       return res.status(result.duplicate ? 200 : 201).json({ success: true, data: result });
     } catch (error) {
       if (error instanceof ProductionInkIssueError) return res.status(error.status).json({ error: error.message });
@@ -4139,19 +4126,10 @@ export function registerProductionJobsRoutes(
         };
   }
 
-  app.post("/api/production/jobs/:jobId/recover-legacy-completion", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      if (!assertInternalUser(req, res)) return;
-      if (!isAdminOrOwner(req, res)) return;
-      const organizationId = getRequestOrganizationId(req);
-      const userId = getUserId(req.user);
-      if (!organizationId || !userId) return res.status(401).json({ success: false, message: "User is not authenticated" });
-      const parsed = z.object({ reason: z.string().trim().min(1).max(2000) }).safeParse(req.body ?? {});
-      if (!parsed.success) return res.status(400).json({ success: false, message: fromZodError(parsed.error).message });
-      const jobId = String(req.params.jobId || "");
-      const result = await withOperationalEventScope(() => db.transaction(async (tx) => {
+  const legacyInput=jobTarget.extend({reason:z.string().trim().min(1).max(2000)});
+  async function legacyState(tx:Pick<typeof db,'select'>,organizationId:string,jobId:string){
         const [job] = await tx.select({ job: productionJobs, order: orders }).from(productionJobs)
-          .innerJoin(orders, eq(orders.id, productionJobs.orderId))
+           .innerJoin(orders,and(eq(orders.id,productionJobs.orderId),eq(orders.organizationId,organizationId)))
           .where(and(eq(productionJobs.organizationId, organizationId), eq(productionJobs.id, jobId))).limit(1);
         if (!job) throw Object.assign(new Error("Production job not found"), { statusCode: 404 });
         if (job.job.status !== "done" || !job.job.completedAt) throw Object.assign(new Error("Only completed production jobs can use legacy recovery"), { statusCode: 409 });
@@ -4166,18 +4144,26 @@ export function registerProductionJobsRoutes(
           const [activeOwner] = await tx.select({ id: productionJobs.id }).from(productionJobs).where(and(eq(productionJobs.organizationId, organizationId), eq(productionJobs.lineItemId, job.job.lineItemId), sql`${productionJobs.id} <> ${jobId}`, sql`lower(coalesce(${productionJobs.status}, '')) not in ('done', 'void', 'canceled', 'cancelled')`)).limit(1);
           if (activeOwner) throw Object.assign(new Error("Recovery is blocked because another active production workflow owns this line."), { statusCode: 409 });
         }
-        const now = new Date();
+        return job;
+  }
+  operations.register(defineStaffProtected({id:'production.jobs.recover_legacy',description:'Recover a completed standalone job and reconcile its parent Order.',input:legacyInput,version:'1',transports:[{method:'POST',path:'/api/production/jobs/:jobId/recover-legacy-completion'}],available:a=>hasAdminOrOwnerOperationalRole(a.organizationRole ?? ''),authorize:async(a,i,tx)=>{await productionBoardReview(a,[i.jobId],'Verify job ownership',tx);},effects:['Restore the prior station and status, reconcile Order production state, and append recovery history and audit.'],
+    preview:async(a,i,tx)=>{const row=await legacyState(tx??db,a.organizationId,i.jobId);const details={jobId:i.jobId,orderId:row.order.id,orderState:row.order.state,orderStatus:row.order.status,fulfillmentStatus:row.order.fulfillmentStatus,restoredStatus:row.job.previousStatus??'in_progress',restoredStation:row.job.previousStation??row.job.stationKey,completedAt:row.job.completedAt?.toISOString()};return {summary:'Recover completed job at '+details.restoredStation,details,revision:createHash('sha256').update(JSON.stringify([details,row.job.updatedAt,row.order.updatedAt])).digest('hex')};},
+    execute:async(actor,{jobId,reason},tx)=>{const {organizationId,userId}=actor;const job=await legacyState(tx,organizationId,jobId),now=new Date();
         const restoredStatus = String(job.job.previousStatus || "in_progress");
         const restoredStation = String(job.job.previousStation || job.job.stationKey);
-        await tx.update(productionJobs).set({ status: restoredStatus, stationKey: restoredStation, completedAt: null, completedByUserId: null, restoreUntil: null, restoredAt: now, restoredByUserId: userId, restoreReason: parsed.data.reason, updatedAt: now }).where(and(eq(productionJobs.organizationId, organizationId), eq(productionJobs.id, jobId)));
+        await tx.update(productionJobs).set({ status: restoredStatus, stationKey: restoredStation, completedAt: null, completedByUserId: null, restoreUntil: null, restoredAt: now, restoredByUserId: userId, restoreReason: reason, updatedAt: now }).where(and(eq(productionJobs.organizationId, organizationId), eq(productionJobs.id, jobId)));
         stageProductionJobOperationalDependencies({ organizationId, jobId,
           previous: job.job, next: { stationKey: restoredStation, status: restoredStatus }, origin: 'staff' });
         recordOperationalDependency({ organizationId, dependencies: ['fulfillment.queue'], entityId: job.job.orderId, origin: 'staff' });
         await restoreOrderProductionStateAfterUndo(tx, { organizationId, orderId: job.job.orderId, actorUserId: userId, productionJobId: jobId });
-        await appendEvent({ tx, organizationId, productionJobId: jobId, type: "note", actorUserId: userId, payload: { eventType: "legacy_production_completion_recovered", reason: parsed.data.reason, restoredStatus, restoredStation } });
-        await tx.insert(auditLogs).values({ organizationId, userId, userName: req.user?.email || req.user?.name || null, actionType: "UPDATE", entityType: "production_job", entityId: jobId, entityName: jobId, description: "Legacy production completion recovered", oldValues: { status: job.job.status, completedAt: toIso(job.job.completedAt) }, newValues: { status: restoredStatus, stationKey: restoredStation, reason: parsed.data.reason }, ipAddress: req.ip || null, userAgent: req.headers["user-agent"] || null } as any);
+        await appendEvent({ tx, organizationId, productionJobId: jobId, type: "note", actorUserId: userId, payload: { eventType: "legacy_production_completion_recovered", reason, restoredStatus, restoredStation } });
+        await tx.insert(auditLogs).values({ organizationId, userId, userName: actor.email ?? null, actionType: "UPDATE", entityType: "production_job", entityId: jobId, entityName: jobId, description: "Legacy production completion recovered", oldValues: { status: job.job.status, completedAt: toIso(job.job.completedAt) }, newValues: { status: restoredStatus, stationKey: restoredStation, reason }, ipAddress: actor.ipAddress ?? null, userAgent: actor.userAgent ?? null });
         return { restoredJobId: jobId, restoredStatus, restoredStation, duplicateSessionCheck: "no_active_line_owner_before_restore" };
-      }), { origin: 'staff' });
+    }}));
+  app.post('/api/production/jobs/:jobId/recover-legacy-completion',isAuthenticated,tenantContext,isAdminOrOwner,async(req:any,res)=>{
+    try{if(!assertInternalUser(req,res))return;
+      const parsed=legacyInput.safeParse({jobId:req.params.jobId,reason:req.body?.reason});if(!parsed.success)return res.status(400).json({success:false,message:fromZodError(parsed.error).message});
+      const result=await executeJob('production.jobs.recover_legacy',staffActorFromRequest(req),parsed.data);
       return res.json({ success: true, data: result });
     } catch (error: any) {
       return res.status(error?.statusCode || 500).json({ success: false, code: error?.code || "LEGACY_RECOVERY_FAILED", message: error?.message || "Unable to recover legacy production completion" });

@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "crypto";
 import { lockWorkflowLines } from '../services/workflowMutationLock';
-import type {StaffOperationTransaction} from '../operations';
+import type {StaffOperationActor,StaffOperationTransaction} from '../operations';
 import { registerProductionConfigWrites } from '../operations/productionConfiguration';
 import {registerProductionIntakeWrites,writeOrderSchedule,writeReviewedIntake} from '../operations/productionIntake';
 import { defineStaffRead, defineStaffProtected, staffOperationsFor, staffActorFromRequest, StaffOperationError } from '../operations';
@@ -47,6 +47,11 @@ export function registerProductionConfigRoutes(
 ): void {
   const { isAuthenticated, tenantContext, isAdminOrOwner, assertInternalUser } = middleware;
   const operations = staffOperationsFor(app);
+  const empty=z.object({}).strict();
+  const readAdmin=(actor:StaffOperationActor)=>hasAdminOrOwnerOperationalRole(actor.organizationRole ?? '');
+  operations.register(defineStaffRead({id:'production.config.read',description:'View enabled production boards, finishing mode and machine options.',input:empty,available:()=>true,authorize:()=>{},transports:[{method:'GET',path:'/api/production/config'}],read:a=>getProductionConfigForOrganization(a.organizationId),projectForDispatch:(_a,data)=>z.object({enabledViews:z.array(z.string()),defaultView:z.string(),finishingMode:z.string(),printerOptionsByStation:z.record(z.array(z.string()))}).parse(data)}));
+  operations.register(defineStaffRead({id:'production.steps.list',description:'Inspect station steps and configured trigger types, including computed defaults.',input:empty,available:readAdmin,authorize:()=>{},transports:[{method:'GET',path:'/api/production/steps'}],read:a=>getProductionStationStepsForOrganization(a.organizationId,false),projectForDispatch:(_a,data)=>z.record(z.array(z.object({key:z.string(),label:z.string(),sortOrder:z.number(),active:z.boolean(),triggers:z.array(z.object({type:z.string()}))}))).parse(data)}));
+  operations.register(defineStaffRead({id:'production.line_rules.list',description:'Inspect line-item status routing rules.',input:empty,available:readAdmin,authorize:()=>{},transports:[{method:'GET',path:'/api/production/settings/line-item-statuses'}],read:a=>getProductionLineItemStatusRulesForOrganization(a.organizationId)}));
   registerProductionConfigWrites(operations);
   registerProductionIntakeWrites(operations);
   operations.register(defineStaffRead({ id:'production.intake.preview', description:'Preview routing, blockers and expected effects for explicitly selected order lines.',
@@ -148,7 +153,7 @@ export function registerProductionConfigRoutes(
       if (!assertInternalUser(req, res)) return;
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
-      const config = await getProductionConfigForOrganization(organizationId);
+      const config = await operations.read('production.config.read',staffActorFromRequest(req),{});
       res.json({ success: true, data: config });
     } catch (error) {
       console.error("Error fetching production config:", error);
@@ -191,7 +196,7 @@ export function registerProductionConfigRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
 
-      const stationSteps = await getProductionStationStepsForOrganization(organizationId);
+      const stationSteps = await operations.read('production.steps.list',staffActorFromRequest(req),{});
       res.json({ success: true, data: stationSteps });
     } catch (error) {
       console.error("Error fetching production steps:", error);
@@ -327,7 +332,7 @@ export function registerProductionConfigRoutes(
         const organizationId = getRequestOrganizationId(req);
         if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
 
-        const rules = await getProductionLineItemStatusRulesForOrganization(organizationId);
+        const rules = await operations.read('production.line_rules.list',staffActorFromRequest(req),{});
         res.json({ success: true, data: rules });
       } catch (error) {
         console.error("Error fetching production line item status rules:", error);

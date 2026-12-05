@@ -173,8 +173,8 @@ export const getProductionLineItemStatusRulesForOrganization = async (organizati
   return loaded.rules;
 };
 
-export const getProductionStationStepsForOrganization = async (organizationId: string) => {
-  await db.execute(sql`
+export const getProductionStationStepsForOrganization = async (organizationId: string, persistDefaults = true) => {
+  if (persistDefaults) await db.execute(sql`
     insert into production_station_steps (
       organization_id,
       station_key,
@@ -247,7 +247,7 @@ export const getProductionStationStepsForOrganization = async (organizationId: s
     .filter((stationKey) => !Array.isArray(grouped[stationKey]) || grouped[stationKey].length === 0);
 
   for (const stationKey of stationsMissingUsableSteps) {
-    await db.execute(sql`
+    if (persistDefaults) await db.execute(sql`
       insert into production_station_steps (
         organization_id,
         station_key,
