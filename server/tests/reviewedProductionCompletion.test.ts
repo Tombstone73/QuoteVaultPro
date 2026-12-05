@@ -11,8 +11,8 @@ let failWorkflow = false, failHook = false, wrongSuccessor = false;
 const trace: string[] = [];
 const transactionOptions: any[] = [];
 const hook = jest.fn(async (_input: any): Promise<any> => {
-  trace.push("postcommit");
-  if (failHook) throw new Error("Synthetic pill hook failure after commit");
+  trace.push("enqueue");
+  if (failHook) throw new Error("Synthetic enqueue failure");
   return { status: "skipped", reason: "mapping_missing" };
 });
 const workflow = jest.fn(async (_tx: any, input: any) => {
@@ -72,7 +72,7 @@ jest.unstable_mockModule("../routes/production.shared", () => ({ getProductionCo
 jest.unstable_mockModule("../services/orderProductionOverrideBoundary", () => ({
   lockOrderProductionOverrideLines: async () => { trace.push("lock:workflow_lines"); },
 }));
-jest.unstable_mockModule("../services/workflowStatusPillService", () => ({ applyWorkflowStatusPillFailSoft: hook }));
+jest.unstable_mockModule("../services/workflowStatusPillService", () => ({ applyWorkflowStatusPill: hook }));
 jest.unstable_mockModule("../routes/productionJobs.routes", () => ({ completeProductionJobWorkflow: workflow }));
 
 let native: typeof import("../services/reviewedProductionCompletion");
@@ -104,7 +104,7 @@ describe("reviewed ordinary Production completion", () => {
     expect(trace.some(value => value.startsWith("lock:"))).toBe(false);
   });
 
-  test("uses the native completion transaction then the same ordinary fail-soft pill hook and actual readback", async () => {
+  test("uses the native completion transaction and stages the same status automation after readback", async () => {
     const preview = await native.previewReviewedProductionCompletion(scope);
     trace.length = 0;
     const result = await native.executeReviewedProductionCompletion(scope, preview);
@@ -116,7 +116,7 @@ describe("reviewed ordinary Production completion", () => {
       postcommit: [{ triggerKey: "sent_to_fulfillment", status: "skipped", reason: "mapping_missing" }] });
     expect(trace.indexOf("lock:workflow_lines")).toBeLessThan(trace.indexOf("lock:orders:update"));
     expect(trace.indexOf("lock:production_jobs:update")).toBeLessThan(trace.indexOf("workflow"));
-    expect(trace.indexOf("commit")).toBeLessThan(trace.indexOf("postcommit"));
+    expect(trace.indexOf("enqueue")).toBeLessThan(trace.indexOf("commit"));
     expect(state.nativeWrites).toBe(1);
   });
 
@@ -193,12 +193,11 @@ describe("reviewed ordinary Production completion", () => {
     expect(state.jobs).toHaveLength(1); expect(state.jobs[0].status).toBe("in_progress"); expect(state.nativeWrites).toBe(0); expect(hook).not.toHaveBeenCalled();
   });
 
-  test("postcommit hook failure returns the actual committed completion, not a failed mutation", async () => {
+  test("enqueue failure rolls back completion rather than losing the durable trigger", async () => {
     const preview = await native.previewReviewedProductionCompletion(scope);
     failHook = true;
-    await expect(native.executeReviewedProductionCompletion(scope, preview)).resolves.toMatchObject({ status: "applied", job: { status: "done" },
-      postcommit: [{ triggerKey: "sent_to_fulfillment", status: "unavailable" }] });
-    expect(state.nativeWrites).toBe(1);
+    await expect(native.executeReviewedProductionCompletion(scope, preview)).rejects.toThrow('Synthetic enqueue failure');
+    expect(state.nativeWrites).toBe(0);
   });
 
   test("intermediate finishing completion does not invent terminal line or fulfillment effects", async () => {
@@ -216,12 +215,12 @@ describe("reviewed ordinary Production completion", () => {
     expect(workflow).toHaveBeenCalledTimes(1); expect(hook).toHaveBeenCalledTimes(1); expect(state.nativeWrites).toBe(1);
   });
 
-  test("ordinary native executor keeps skip and audit inputs and shares postcommit hooks without reviewed restrictions", async () => {
+  test("ordinary native executor keeps skip and audit inputs and shares durable hooks without reviewed restrictions", async () => {
     state.jobs[0].status = "queued"; state.jobs[0].startedAt = null;
     const input = { organizationId: "org", userId: "actor", jobId: "job", skipProduction: true, auditUserName: "Synthetic operator", ipAddress: "127.0.0.1", userAgent: "unit" };
     const result = await native.completeOrdinaryProductionJob(input);
     expect(workflow).toHaveBeenCalledWith(tx, input); expect(result.completedJob.status).toBe("done");
     expect(result.actual).toBeNull(); expect(hook).toHaveBeenCalledTimes(1);
-    expect(trace.indexOf("commit")).toBeLessThan(trace.indexOf("postcommit"));
+    expect(trace.indexOf("enqueue")).toBeLessThan(trace.indexOf("commit"));
   });
 });

@@ -41,7 +41,7 @@ export class CanonicalProductionOperations {
     return withOperationalEventScope(() => db.transaction((tx) => this.startJobInTransaction(tx, input)), { origin: 'staff' });
   }
 
-  async assertStandaloneJob(tx: ProductionTransaction, organizationId: string, jobId: string) {
+  async assertStandaloneJob(tx: Pick<ProductionTransaction, 'select'>, organizationId: string, jobId: string) {
     const [member] = await tx.select({ id: productionRunMembers.id }).from(productionRunMembers)
       .innerJoin(productionRuns, eq(productionRuns.id, productionRunMembers.productionRunId))
       .where(and(eq(productionRunMembers.organizationId, organizationId), eq(productionRunMembers.productionJobId, jobId),
@@ -50,8 +50,11 @@ export class CanonicalProductionOperations {
   }
 
   async stopJobTimer(input: { organizationId: string; actorUserId?: string | null; jobId: string }) {
+    return db.transaction(tx => this.stopJobTimerInTransaction(tx, input));
+  }
+
+  async stopJobTimerInTransaction(tx: ProductionTransaction, input: { organizationId: string; actorUserId?: string | null; jobId: string }) {
     const { organizationId, jobId, actorUserId } = input;
-    return db.transaction(async tx => {
       const scope = and(eq(productionJobs.organizationId, organizationId), eq(productionJobs.id, jobId));
       const [job] = await tx.select().from(productionJobs).where(scope).for("update").limit(1);
       if (!job) throw new CanonicalProductionOperationError("Production job not found.", 404, "PRODUCTION_JOB_NOT_FOUND");
@@ -78,7 +81,6 @@ export class CanonicalProductionOperations {
         updatedAt: now,
       }).where(scope).returning();
       return updated;
-    });
   }
 
   async startJobInTransaction(tx: ProductionTransaction, input: { organizationId: string; actorUserId?: string | null; jobId: string }) {

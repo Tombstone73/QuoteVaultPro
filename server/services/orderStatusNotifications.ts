@@ -20,7 +20,7 @@ const normalizeEmail = (value: string | null) => value?.trim().toLowerCase() || 
 const orderScope = (organizationId: string, orderId: string) =>
   and(eq(orders.organizationId, organizationId), eq(orders.id, orderId));
 
-async function recipients(tx: Transaction, order: Order, kind: StatusNotificationKind, rule: Rule) {
+async function recipients(tx: Pick<Transaction, 'select'>, order: Order, kind: StatusNotificationKind, rule: Rule) {
   const { organizationId, customerId, contactId } = order;
   if (kind === "staff_email") {
     const onlyCreator = "recipients" in rule && rule.recipients === "order_creator";
@@ -60,6 +60,23 @@ async function recipients(tx: Transaction, order: Order, kind: StatusNotificatio
 
 function allowed(pill: typeof orderStatusPills.$inferSelect, kind: StatusNotificationKind) {
   return pill.isActive && pill.notificationTriggerEligible && (kind === "staff_email" || pill.customerVisible);
+}
+
+/** Read the same current targets as the scheduler without claiming an event or enqueueing delivery. */
+export async function previewStatusNotificationRecipients(tx: Pick<Transaction, 'select'>, organizationId: string, orderId: string, pillId: string) {
+  const [order] = await tx.select().from(orders).where(orderScope(organizationId, orderId));
+  const [pill] = await tx.select().from(orderStatusPills).where(and(eq(orderStatusPills.organizationId,organizationId),eq(orderStatusPills.id,pillId)));
+  const rules = statusNotificationRulesSchema.safeParse(pill?.notificationRules);
+  if (!pill || !order || !rules.success) return [];
+  const targets = [];
+  for (const kind of statusNotificationKinds) {
+    const rule = rules.data[kind];
+    if (rule.enabled && allowed(pill,kind)) {
+      const rows = await recipients(tx,order,kind,rule);
+      targets.push(...rows.map(({id,address}) => ({kind,id,address})).sort((a,b) => a.id.localeCompare(b.id)));
+    }
+  }
+  return targets;
 }
 
 /** Called only by live transition writers, inside the transaction that persisted the status event. */

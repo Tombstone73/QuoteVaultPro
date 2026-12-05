@@ -5,6 +5,8 @@ import { organizations, orderLineItems, orders, productionJobs, productionRunMem
   productionStationSteps, products, userOrganizations, users } from "@shared/schema";
 import { isCanceledOrder, isTerminalProductionStatus } from "@shared/operationalState";
 import { resolveProductionCompletionRoute } from "./productionCompletionRouting";
+import { withOperationalEventScope } from './operationalDependencyEvents';
+import type { StaffOperationTransaction } from '../operations';
 
 export const reviewedProductionCompletionScopeSchema = z.object({
   organizationId: z.string().min(1), actorUserId: z.string().min(1),
@@ -128,34 +130,26 @@ export async function previewReviewedProductionCompletion(rawScope: ReviewedProd
 type OrdinaryCompletionInput = { organizationId: string; userId: string; jobId: string; skipProduction: boolean;
   auditUserName?: string | null; ipAddress?: string | null; userAgent?: string | null };
 
-/** The ordinary POST's existing fail-soft hooks, shared without changing UI
- * request semantics. These may schedule configured status notifications. */
-async function runPostcommit(input: OrdinaryCompletionInput, job: any): Promise<ReviewedProductionCompletionResult["postcommit"]> {
+// Persist the native status event and its notification jobs in the same commit
+// as the physical handoff. Delivery workers see only committed notification rows.
+async function stageCompletionAutomation(tx: StaffOperationTransaction, input: OrdinaryCompletionInput, job: any): Promise<ReviewedProductionCompletionResult["postcommit"]> {
   const results: ReviewedProductionCompletionResult["postcommit"] = [];
-  // Import failures also happen after commit and must not hide the applied result.
-  let applyWorkflowStatusPillFailSoft: typeof import("./workflowStatusPillService").applyWorkflowStatusPillFailSoft;
-  try { ({ applyWorkflowStatusPillFailSoft } = await import("./workflowStatusPillService")); }
-  catch { return [{ triggerKey: "completion_hooks", status: "unavailable", reason: null }]; }
+  const { applyWorkflowStatusPill } = await import('./workflowStatusPillService');
   const apply = async (triggerKey: "sent_to_fulfillment" | "production_completed", reason: string, metadata: Record<string, unknown>) => {
-    try {
-      const result = await applyWorkflowStatusPillFailSoft({ organizationId: input.organizationId, orderId: job.orderId,
-        triggerKey, actorUserId: input.userId, source: "system", reason, metadata });
-      results.push({ triggerKey, status: result?.status ?? "unavailable", reason: result?.status === "skipped" ? result.reason : null });
-    } catch { results.push({ triggerKey, status: "unavailable", reason: null }); }
+    const result = await applyWorkflowStatusPill({ organizationId: input.organizationId, orderId: job.orderId,
+      triggerKey, actorUserId: input.userId, source: 'system', reason, metadata }, tx);
+    results.push({ triggerKey, status: result.status, reason: result.status === 'skipped' ? result.reason : null });
   };
   if (job?.orderId && job.nextStationKey === "fulfillment") await apply("sent_to_fulfillment",
     "Production completion routed work to fulfillment", { workflowEvent: "sent_to_fulfillment", productionJobId: job.id,
       lineItemId: job.lineItemId, previousStationKey: job.stationKey });
   if (job?.orderId && String(job.stationKey ?? "").toLowerCase() === "fulfillment") {
-    try {
-      const { db } = await import("../db");
-      const [remaining] = await db.select({ id: productionJobs.id }).from(productionJobs).where(and(
+      const [remaining] = await tx.select({ id: productionJobs.id }).from(productionJobs).where(and(
         eq(productionJobs.organizationId, input.organizationId), eq(productionJobs.orderId, job.orderId),
         sql`lower(coalesce(${productionJobs.status}, '')) not in ('done', 'void', 'canceled', 'cancelled')`,
       )).limit(1);
       if (!remaining) await apply("production_completed", "All production and fulfillment work completed",
         { workflowEvent: "production_completed", productionJobId: job.id, lineItemId: job.lineItemId });
-    } catch { results.push({ triggerKey: "production_completed", status: "unavailable", reason: null }); }
   }
   return results;
 }
@@ -174,14 +168,24 @@ function readback(snapshot: Awaited<ReturnType<typeof loadSnapshot>>, jobId: str
  * optimistic precondition, not a second production/fulfillment engine. */
 export async function completeOrdinaryProductionJob(input: OrdinaryCompletionInput,
   reviewed?: { scope: ReviewedProductionCompletionScope; preview: ReviewedProductionCompletionPreview }) {
-  const [{ db }, { lockOrderProductionOverrideLines }] = await Promise.all([import("../db"), import("./orderProductionOverrideBoundary")]);
+  const { db } = await import("../db");
   if (reviewed) reviewed = { scope: reviewedProductionCompletionScopeSchema.parse(reviewed.scope),
     preview: reviewedProductionCompletionPreviewSchema.parse(reviewed.preview) };
   if (reviewed && (input.organizationId !== reviewed.scope.organizationId || input.userId !== reviewed.scope.actorUserId ||
     input.jobId !== reviewed.preview.jobId || input.skipProduction !== false || hash(reviewed.scope) !== hash(reviewed.preview.scope))) {
     reject("PRODUCTION_COMPLETION_SCOPE_MISMATCH", "Ordinary completion arguments must match the reviewed scope without skip or override.", 403);
   }
-  const committed = await db.transaction(async tx => {
+  return withOperationalEventScope(() => db.transaction(tx => completeInTransaction(tx, input, reviewed)), { origin: 'staff' });
+}
+
+export async function completeOrdinaryProductionInTransaction(tx: import('../operations').StaffOperationTransaction,
+  input: OrdinaryCompletionInput) {
+  return completeInTransaction(tx, input);
+}
+
+async function completeInTransaction(tx: import('../operations').StaffOperationTransaction,
+  input: OrdinaryCompletionInput, reviewed?: { scope: ReviewedProductionCompletionScope; preview: ReviewedProductionCompletionPreview }) {
+    const { lockOrderProductionOverrideLines } = await import('./orderProductionOverrideBoundary');
     const authority = reviewed ? await assertAuthority(tx, reviewed.scope, true) : null;
     // Match the line-before-parent workflow lock order for BOTH callers, so a
     // normal UI click cannot deadlock a reviewed completion holding its line.
@@ -203,7 +207,10 @@ export async function completeOrdinaryProductionJob(input: OrdinaryCompletionInp
     }
     const { completeProductionJobWorkflow } = await import("../routes/productionJobs.routes");
     const completedJob = await completeProductionJobWorkflow(tx, input);
-    if (!reviewed) return { completedJob, actual: null };
+    // The canonical writer returns the unmodified row on an already-done retry;
+    // only a fresh transition returns the resolved handoff (including null).
+    const stage = () => Object.hasOwn(completedJob, 'nextStationKey') ? stageCompletionAutomation(tx, input, completedJob) : [];
+    if (!reviewed) return { completedJob, actual: null, postcommit: await stage() };
     const after = await loadSnapshot(tx, reviewed.scope, true);
     const actual = readback(after, reviewed.preview.jobId);
     const expected = reviewed.preview.route;
@@ -211,12 +218,7 @@ export async function completeOrdinaryProductionJob(input: OrdinaryCompletionInp
       actual.activeSuccessors[0].stepKey !== expected.stepKey || completedJob.nextStationKey !== expected.stationKey || completedJob.nextStepKey !== expected.stepKey) {
       reject("PRODUCTION_COMPLETION_READBACK_MISMATCH", "Native routing did not produce the reviewed successor; no changes were saved.");
     }
-    return { completedJob, actual };
-  });
-  // Never turn a committed production operation into a reported rollback because
-  // an automatic pill/read failed. The native UI and reviewed caller share this.
-  const postcommit = await runPostcommit(input, committed.completedJob);
-  return { ...committed, postcommit };
+    return { completedJob, actual, postcommit: await stage() };
 }
 
 export async function executeReviewedProductionCompletion(rawScope: ReviewedProductionCompletionScope,

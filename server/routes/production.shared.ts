@@ -414,14 +414,14 @@ export const reorderProductionStationSteps = async (args: {
   organizationId: string;
   stationKey: string;
   keys: string[];
-}) => {
-  await db.transaction(async (tx) => {
+}, tx: Pick<typeof db, 'execute'>) => {
     const existingResult = await tx.execute(sql`
       select key
       from production_station_steps
       where organization_id = ${args.organizationId}
         and station_key = ${args.stationKey}
-      order by sort_order asc, created_at asc, label asc
+       order by sort_order asc, created_at asc, label asc
+       for update
     `);
     const existingKeys = (existingResult.rows ?? []).map((row: any) => normalizeProductionStepKey(row.key)).filter(Boolean);
     const requestedKeys = args.keys.map((key) => normalizeProductionStepKey(key)).filter(Boolean);
@@ -446,7 +446,6 @@ export const reorderProductionStationSteps = async (args: {
           and key = ${key}
       `);
     }
-  });
 };
 
 export const setProductionLineItemStatusRulesForOrganization = async (
@@ -602,6 +601,8 @@ const listReservedMaterialsForLineItem = async (tx: any, args: { organizationId:
       uom: inventoryReservations.uom,
       qty: inventoryReservations.qty,
       materialForm: materials.materialForm,
+      materialName: materials.name,
+      stockQuantity: materials.stockQuantity,
       materialInventoryUnit: materials.inventoryUnit,
       materialConsumptionUnit: materials.consumptionUnit,
       materialWidth: materials.width,
@@ -656,6 +657,25 @@ const wasMaterialsLifecycleEventProcessed = async (
   });
 };
 
+function reservationDeduction(row: any, usageUom: string, qty: number) {
+  return canAutoDeductMaterialStock({ materialForm: row.materialForm, inventoryUnit: row.materialInventoryUnit,
+    consumptionUnit: row.materialConsumptionUnit, width: row.materialWidth, rollLengthFt: row.materialRollLengthFt,
+    edgeWasteInPerSide: row.materialEdgeWasteInPerSide, leadWasteFt: row.materialLeadWasteFt, tailWasteFt: row.materialTailWasteFt }, usageUom, qty);
+}
+
+export async function previewProductionMaterialConsumption(tx: Pick<typeof db, 'select'>, args: {
+  organizationId: string; orderId: string; lineItemId: string; productionJobId: string;
+}) {
+  const rows = await listReservedMaterialsForLineItem(tx, args);
+  if (!rows.length) return [];
+  const processed = await wasMaterialsLifecycleEventProcessed(tx, { ...args, eventType: 'materials_consumed', fingerprint: buildReservedFingerprintFromRows(rows) });
+  return rows.map((row: any) => {
+    const qty = toMaterialQtyNumber6dp(row.qty), decision = reservationDeduction(row, row.uom || 'each', qty);
+    return { reservationId: row.id, materialId: row.sourceKey, materialName: row.materialName, stockBefore: row.stockQuantity, quantity: row.qty, unit: row.uom, alreadyConsumed: processed,
+      stockUnit: decision.materialUom, deductQuantity: !processed && decision.allowed ? decision.convertedQuantity ?? qty : 0 };
+  }).sort((a: {reservationId:string}, b: {reservationId:string}) => a.reservationId.localeCompare(b.reservationId));
+}
+
 export const consumeReservedMaterialsForLineItem = async (
   tx: any,
   args: {
@@ -709,20 +729,7 @@ export const consumeReservedMaterialsForLineItem = async (
     const qty = toMaterialQtyNumber6dp(row.qty);
     if (!Number.isFinite(qty) || qty <= 0) continue;
     const usageUom = String(row.uom || "each");
-    const deductionDecision = canAutoDeductMaterialStock(
-      {
-        materialForm: (row as any).materialForm,
-        inventoryUnit: (row as any).materialInventoryUnit,
-        consumptionUnit: (row as any).materialConsumptionUnit,
-        width: (row as any).materialWidth,
-        rollLengthFt: (row as any).materialRollLengthFt,
-        edgeWasteInPerSide: (row as any).materialEdgeWasteInPerSide,
-        leadWasteFt: (row as any).materialLeadWasteFt,
-        tailWasteFt: (row as any).materialTailWasteFt,
-      },
-      usageUom,
-      qty,
-    );
+    const deductionDecision = reservationDeduction(row, usageUom, qty);
 
     await tx.insert(orderMaterialUsage).values({
       orderId: args.orderId,

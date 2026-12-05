@@ -99,7 +99,8 @@ import {
   hasOutstandingCanonicalProductionObligations,
   projectCanonicalProductionObligations,
 } from "../services/orderProductionCompletionPolicy";
-import { completeOrdinaryProductionJob } from "../services/reviewedProductionCompletion";
+import { staffActorFromRequest, staffOperationsFor, StaffOperationError, type StaffOperationActor, type StaffOperationTransaction } from '../operations';
+import { productionQueueQuery, recoverableFulfillmentSuccessors, registerProductionJobOperations } from '../services/productionJobOperations';
 import { listProductionJobs } from "../services/productionJobList";
 import { sortProductionQueueJobs } from "@shared/productionQueueSort";
 
@@ -953,22 +954,13 @@ export function registerProductionJobsRoutes(
 ): void {
   const { isAuthenticated, tenantContext, isAdminOrOwner, assertInternalUser } = middleware;
 
-  // 1) GET /api/production/jobs?status=&station=&orderId=
-  app.get("/api/production/jobs", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      if (!assertInternalUser(req, res)) return;
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
+  const operations = staffOperationsFor(app);
+  registerProductionJobOperations(operations, readQueue, undoCompletion);
 
-      const statusRaw = req.query.status as string | undefined;
-      const viewRaw = req.query.view as string | undefined;
-      const stationRaw = req.query.station as string | undefined;
+  async function readQueue({ organizationId }: StaffOperationActor, query: z.infer<typeof productionQueueQuery>) {
+      const { status: statusRaw, view: viewRaw, station: stationRaw, search: searchRaw,
+        sortBy: sortByRaw, sortDirection: sortDirectionRaw, orderId: orderIdRaw, productionOnly = false } = query;
       const stationCandidate = stationRaw ?? viewRaw;
-      const searchRaw = req.query.search as string | undefined;
-      const sortByRaw = req.query.sortBy as string | undefined;
-      const sortDirectionRaw = req.query.sortDirection as string | undefined;
-      const orderIdRaw = req.query.orderId as string | undefined;
-      const productionOnly = req.query.productionOnly === "true";
       const normalizedStatusFilter = normalizeProductionJobStatusFilter(statusRaw);
       const statusParsed = normalizedStatusFilter ? productionStatusSchema.safeParse(normalizedStatusFilter) : null;
       const viewParsed = viewRaw ? productionViewKeySchema.safeParse(viewRaw) : null;
@@ -976,28 +968,25 @@ export function registerProductionJobsRoutes(
       const sortByParsed = sortByRaw ? productionQueueSortBySchema.safeParse(sortByRaw) : null;
       const sortDirectionParsed = sortDirectionRaw ? productionQueueSortDirectionSchema.safeParse(sortDirectionRaw) : null;
       if (statusParsed && !statusParsed.success) {
-        return res.status(400).json({ error: "Invalid status" });
+        throw new StaffOperationError(400, 'Invalid status');
       }
       if (sortByParsed && !sortByParsed.success) {
-        return res.status(400).json({ error: "Invalid sortBy" });
+        throw new StaffOperationError(400, 'Invalid sortBy');
       }
       if (sortDirectionParsed && !sortDirectionParsed.success) {
-        return res.status(400).json({ error: "Invalid sortDirection" });
+        throw new StaffOperationError(400, 'Invalid sortDirection');
       }
       if (viewParsed && !viewParsed.success) {
-        return res.status(400).json({ error: "Invalid view" });
+        throw new StaffOperationError(400, 'Invalid view');
       }
       // BUGFIX: Make station optional to support Overview page showing ALL jobs across all stations
       if (stationCandidate && !stationParsed?.success) {
-        return res.status(400).json({ error: "Invalid station" });
+        throw new StaffOperationError(400, 'Invalid station');
       }
       const status = statusParsed?.success ? statusParsed.data : undefined;
-      const completion = req.query.completion;
-      if (completion !== undefined && !["unfinished", "terminal", "all"].includes(completion)) {
-        return res.status(400).json({ error: "Invalid completion" });
-      }
+      const completion = query.completion;
       if (status && completion && completion !== "all" && isTerminalProductionStatus(status) !== (completion === "terminal")) {
-        return res.status(400).json({ error: "Completion conflicts with status" });
+        throw new StaffOperationError(400, 'Completion conflicts with status');
       }
       const view = viewParsed?.success ? viewParsed.data : undefined;
       const station = normalizeProductionStationKey(stationParsed?.data) ?? stationParsed?.data; // May be undefined for "all stations" query
@@ -1006,13 +995,12 @@ export function registerProductionJobsRoutes(
       const sortDirection = sortDirectionParsed?.success ? sortDirectionParsed.data : "asc";
       const { rows: filteredRows, stationIssues, config } = await listProductionJobs(organizationId, {
         status, station, sortBy, sortDirection, productionOnly, orderId: orderIdRaw,
-        customerId: typeof req.query.customerId === "string" ? req.query.customerId : undefined,
-        orderState: typeof req.query.orderState === "string" ? req.query.orderState : undefined,
+        customerId: query.customerId, orderState: query.orderState,
         completion,
       });
 
       if (filteredRows.length === 0) {
-        return res.json({ success: true, data: [], stationIssues });
+        return { success: true, data: [], stationIssues };
       }
 
       const jobIds = filteredRows.map((r) => r.id);
@@ -1744,7 +1732,7 @@ export function registerProductionJobsRoutes(
         const printerOptions = resolvePrinterOptionsForStation(config, row.stationKey);
 
         // Explicit preview/file URLs for fast board/list thumbnail rendering
-        const assignedArtworkSides = resolveProductionArtworkSides(artwork);
+        const assignedArtworkSides = resolveProductionArtworkSides<(typeof artwork)[number]>(artwork);
         const primaryArt = artwork.find((a) => !!a?.isPrimary);
         const isDoubleSided = resolvedPrintSides === "Double-sided";
         // For double-sided work, Front and Back can only come from explicit side
@@ -1920,8 +1908,17 @@ export function registerProductionJobsRoutes(
         }
       }
 
-      res.json({ success: true, data: sorted, stationIssues });
+      return { success: true, data: sorted, stationIssues };
+  }
+
+  app.get("/api/production/jobs", isAuthenticated, tenantContext, async (req: any, res) => {
+    try {
+      if (!assertInternalUser(req, res)) return;
+      const query = Object.fromEntries(Object.entries(req.query).filter(([k]) => Object.hasOwn(productionQueueQuery.shape, k)));
+      query.productionOnly = query.productionOnly === 'true';
+      return res.json(await operations.read('production.jobs.queue', staffActorFromRequest(req), query));
     } catch (error) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ error: error.message });
       console.error("Error fetching production jobs:", error);
       res.status(500).json({ error: "Failed to fetch production jobs" });
     }
@@ -3661,23 +3658,17 @@ export function registerProductionJobsRoutes(
   });
 
   // 3) POST /api/production/jobs/:jobId/start
+  function executeJob(id: string, actor: StaffOperationActor, input: Record<string, unknown>) {
+    return withOperationalEventScope(() => db.transaction(tx => operations.execute(id, actor, input, tx)), { origin: 'staff' });
+  }
   app.post("/api/production/jobs/:jobId/start", isAuthenticated, tenantContext, async (req: any, res) => {
     try {
       if (!assertInternalUser(req, res)) return;
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
-      const userId = getUserId(req.user);
-
-      const jobId = req.params.jobId;
-      const result = await canonicalProductionOperations.startJob({
-        organizationId,
-        actorUserId: userId ?? null,
-        jobId,
-      });
+      const result = await executeJob('production.jobs.start', staffActorFromRequest(req), { jobId: req.params.jobId });
 
       res.json({ success: true, data: result });
     } catch (error: any) {
-      const status = error?.statusCode || 500;
+      const status = error?.statusCode || error?.status || 500;
       console.error("Error starting production timer:", error);
       res.status(status).json({ error: error?.message || "Failed to start timer" });
     }
@@ -3687,18 +3678,11 @@ export function registerProductionJobsRoutes(
   app.post("/api/production/jobs/:jobId/stop", isAuthenticated, tenantContext, async (req: any, res) => {
     try {
       if (!assertInternalUser(req, res)) return;
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
-      const userId = getUserId(req.user);
-
-      const jobId = req.params.jobId;
-      const result = await canonicalProductionOperations.stopJobTimer({
-        organizationId, jobId, actorUserId: userId ?? null,
-      });
+      const result = await executeJob('production.jobs.pause', staffActorFromRequest(req), { jobId: req.params.jobId });
 
       res.json({ success: true, data: result });
     } catch (error: any) {
-      const status = error?.statusCode || 500;
+      const status = error?.statusCode || error?.status || 500;
       console.error("Error stopping production timer:", error);
       res.status(status).json({ error: error?.message || "Failed to stop timer" });
     }
@@ -3716,19 +3700,12 @@ export function registerProductionJobsRoutes(
       const jobId = req.params.jobId;
       const skipProduction = req.body?.skipProduction === true;
 
-      const { completedJob } = await completeOrdinaryProductionJob({
-        organizationId,
-        userId,
-        jobId,
-        skipProduction,
-        auditUserName: req.user?.email || req.user?.name || null,
-        ipAddress: req.ip || null,
-        userAgent: req.headers["user-agent"] || null,
-      });
+      const actor = staffActorFromRequest(req);
+      const completedJob = await executeJob('production.jobs.complete', actor, { jobId, skipProduction });
 
       return res.json({ success: true, data: completedJob, message: "Production job completed" });
     } catch (error: any) {
-      const status = error?.statusCode || 500;
+      const status = error?.statusCode || error?.status || 500;
       console.error("Error completing production job:", error);
       res.status(status).json({ error: error?.message || "Failed to complete job" });
     }
@@ -3748,13 +3725,24 @@ export function registerProductionJobsRoutes(
         return res.status(400).json({ success: false, data: null, message: fromZodError(parsed.error).message });
       }
 
-      const now = new Date();
-      const result = await withOperationalEventScope(() => db.transaction(async (tx) => {
+      const result = await executeJob('production.jobs.undo', staffActorFromRequest(req), { jobId, ...parsed.data });
+      return res.json({ success: true, data: result, message: "Production job restored to its previous station" });
+    } catch (error: any) {
+      console.error("Error undoing production completion:", error);
+      return res.status(error?.statusCode || error?.status || 500).json({ success: false, data: null, message: error?.message || "Failed to undo production completion" });
+    }
+  });
+
+  async function undoCompletion(actor: StaffOperationActor, { jobId, reason }: { jobId: string; reason?: string | null }, tx: StaffOperationTransaction) {
+        const { organizationId, userId } = actor;
         const [job] = await tx
           .select()
           .from(productionJobs)
           .where(and(eq(productionJobs.organizationId, organizationId), eq(productionJobs.id, jobId)))
+          .for('update')
           .limit(1);
+
+        const now = new Date();
 
         if (!job) throw Object.assign(new Error("Production job not found"), { statusCode: 404 });
         if (!job.completedAt || job.status !== "done") {
@@ -3772,34 +3760,8 @@ export function registerProductionJobsRoutes(
         const restoredStatus = String(job.previousStatus || "").trim() || "in_progress";
         const restoredStation = String(job.previousStation || "").trim() || job.stationKey;
 
-        const fulfillmentRows = job.lineItemId
-          ? await tx
-            .select({
-              id: productionJobs.id,
-              status: productionJobs.status,
-            })
-            .from(productionJobs)
-            .where(and(
-              eq(productionJobs.organizationId, organizationId),
-              eq(productionJobs.lineItemId, job.lineItemId),
-              eq(productionJobs.stationKey, FULFILLMENT_STATION_KEY),
-              inArray(productionJobs.status as any, ["queued", "in_progress", "paused"]),
-            ))
-          : [];
-
-        const fulfillmentJobIds = fulfillmentRows.map((row) => row.id);
-        const createdByCompletionRows = fulfillmentJobIds.length > 0
-          ? await tx
-            .select({ productionJobId: productionEvents.productionJobId })
-            .from(productionEvents)
-            .where(and(
-              eq(productionEvents.organizationId, organizationId),
-              inArray(productionEvents.productionJobId, fulfillmentJobIds),
-              eq(productionEvents.type, "intake"),
-              sql`${productionEvents.payload}->>'previousJobId' = ${jobId}`,
-            ))
-          : [];
-        const fulfillmentJobsToCancel = new Set(createdByCompletionRows.map((row) => row.productionJobId));
+        const successors = await recoverableFulfillmentSuccessors(tx, organizationId, job);
+        const fulfillmentJobsToCancel = new Set(successors.map(row => row.id));
 
         if (fulfillmentJobsToCancel.size > 0) {
           const ids = Array.from(fulfillmentJobsToCancel);
@@ -3834,7 +3796,7 @@ export function registerProductionJobsRoutes(
             restoreUntil: null,
             restoredAt: now,
             restoredByUserId: userId,
-            restoreReason: parsed.data.reason?.trim() || null,
+            restoreReason: reason?.trim() || null,
             updatedAt: now,
           })
           .where(and(eq(productionJobs.organizationId, organizationId), eq(productionJobs.id, jobId)));
@@ -3863,14 +3825,14 @@ export function registerProductionJobsRoutes(
             restoredStatus,
             restoredStation,
             canceledFulfillmentJobIds: Array.from(fulfillmentJobsToCancel),
-            reason: parsed.data.reason?.trim() || null,
+            reason: reason?.trim() || null,
           },
         });
 
         await tx.insert(auditLogs).values({
           organizationId,
           userId,
-          userName: req.user?.email || req.user?.name || null,
+          userName: actor.email ?? null,
           actionType: "UPDATE",
           entityType: "production_job",
           entityId: jobId,
@@ -3878,8 +3840,8 @@ export function registerProductionJobsRoutes(
           description: "Production job completion undone",
           oldValues: { status: job.status, stationKey: job.stationKey, completedAt: toIso(job.completedAt) },
           newValues: { status: restoredStatus, stationKey: restoredStation, restoredAt: now.toISOString() },
-          ipAddress: req.ip || null,
-          userAgent: req.headers["user-agent"] || null,
+          ipAddress: actor.ipAddress ?? null,
+          userAgent: actor.userAgent ?? null,
         } as any);
 
         const [updated] = await tx
@@ -3892,23 +3854,7 @@ export function registerProductionJobsRoutes(
           job: updated,
           canceledFulfillmentJobIds: Array.from(fulfillmentJobsToCancel),
         };
-      }), { origin: 'staff' });
-
-      return res.json({
-        success: true,
-        data: result,
-        message: "Production job restored to its previous station",
-      });
-    } catch (error: any) {
-      const status = error?.statusCode || 500;
-      console.error("Error undoing production completion:", error);
-      return res.status(status).json({
-        success: false,
-        data: null,
-        message: error?.message || "Failed to undo production completion",
-      });
-    }
-  });
+  }
 
   app.post("/api/production/jobs/:jobId/recover-legacy-completion", isAuthenticated, tenantContext, async (req: any, res) => {
     try {

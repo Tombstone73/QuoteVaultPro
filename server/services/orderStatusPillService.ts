@@ -405,13 +405,16 @@ export async function assignOrderStatusPill(args: {
   reason?: string | null;
   metadata?: Record<string, unknown>;
   scheduleProductionJobs?: boolean;
-}): Promise<{ eventId: string | null; statusPill: OrderStatusPill | null; openCountChanged: boolean }> {
+}, transaction?: import('../operations').StaffOperationTransaction): Promise<{ eventId: string | null; statusPill: OrderStatusPill | null; openCountChanged: boolean }> {
   const {
     organizationId, orderId, statusPillId, statusPillKey, statusPillValue, actorUserId, actorUserName,
     source = 'user', reason = null, metadata = {}, scheduleProductionJobs = true,
   } = args;
 
-  const change = await withOperationalEventScope(() => db.transaction(async (tx) => {
+  // Caller-owned transactions are used for workflow mappings only. The manual
+  // production scheduler below is intentionally not a transactional adapter.
+  if (transaction && scheduleProductionJobs) throw new Error('Transactional pill assignment requires scheduling to be disabled');
+  const assign = async (tx: import('../operations').StaffOperationTransaction) => {
     const [order] = await tx
       .select()
       .from(orders)
@@ -512,7 +515,8 @@ export async function assignOrderStatusPill(args: {
       origin: source === 'user' ? 'staff' : source === 'automation' ? 'worker' : 'system', correlationId: event.id,
     });
     return { ...context, eventId: event.id, blocked: false };
-  }));
+  };
+  const change = transaction ? await assign(transaction) : await withOperationalEventScope(() => db.transaction(assign));
 
   const { previousPill, targetPill, currentState, previousPillValue, nextPillValue, shouldScheduleProductionJobs } = change;
   if (change.blocked) return { eventId: null, statusPill: previousPill ?? null, openCountChanged: false };
@@ -537,7 +541,7 @@ export async function assignOrderStatusPill(args: {
   // Keep the human-readable audit ledger aligned with the durable event stream.
   if (change.eventId) {
     try {
-      await db.insert(orderAuditLog).values({
+      await (transaction ?? db).insert(orderAuditLog).values({
       orderId,
       userId: actorUserId,
       userName: actorUserName || 'System',
@@ -559,6 +563,7 @@ export async function assignOrderStatusPill(args: {
       },
       });
     } catch (auditError) {
+      if (transaction) throw auditError;
       console.error('[OrderStatusPillService] Failed to create audit log:', auditError);
       // Don't fail the assignment if audit fails
     }
