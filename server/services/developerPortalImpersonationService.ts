@@ -120,12 +120,18 @@ export async function auditDeniedDeveloperPortalImpersonation(req: Request, reas
   });
 }
 
+// portalContext replaces req.user with the selected portal login after resolution.
+// Preserve the authenticated principal independently; never reconstruct it from the marker.
+const authenticatedDiagnosticUsers = new WeakMap<Request, NonNullable<Request['user']>>();
+export function authenticatedDiagnosticUser(req:Request) { return authenticatedDiagnosticUsers.get(req); }
+
 export async function resolveDeveloperPortalImpersonation(req: Request, marker: DeveloperPortalImpersonation) {
   if (!ownsDiagnostic(req, marker)) denied("IMPERSONATION_ACTOR_DENIED", "Developer session is unavailable.");
   if (!Number.isFinite(Date.parse(marker.expiresAt)) || Date.parse(marker.expiresAt) <= Date.now()) denied("IMPERSONATION_EXPIRED", "Customer diagnostic session expired.");
   if (!await activeDeveloperMembership(marker.actorUserId, marker.organizationId)) denied("IMPERSONATION_ACTOR_DENIED", "Developer access is no longer available.");
   const target = await resolveDiagnosticTarget(marker);
   if (target.access.accessRole !== marker.roleAtStart) denied('IMPERSONATION_SELECTION_CHANGED', 'Review the changed customer login again.', 409);
+  authenticatedDiagnosticUsers.set(req,req.user!);
   return target;
 }
 

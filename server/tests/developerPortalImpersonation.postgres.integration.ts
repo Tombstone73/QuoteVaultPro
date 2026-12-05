@@ -58,12 +58,13 @@ beforeEach(async () => {
   await db.update(customerContacts).set({ status: 'active' }).where(eq(customerContacts.id, ids.contact));
 });
 
-function app() {
+function app(sessionWitness?:{sessionID:string;sessionStore:unknown}) {
   const server = express();
   server.use(express.json());
   server.use((req, _res, next) => {
     req.user = { id: actorId, accountType: actorId === ids.portalUser ? 'PORTAL_CUSTOMER' : 'INTERNAL_USER', role: actorId === ids.portalUser ? 'customer' : 'employee' } as any;
     req.session = sessionState as any;
+    if(sessionWitness)Object.assign(req,sessionWitness);
     req.isAuthenticated = () => true;
     next();
   });
@@ -193,10 +194,16 @@ test('diagnostic cart: native HTTP and dispatch are identical, read-only and rea
   const {bindDiagnosticCart}=await import('../services/diagnosticCartAuthority');
   const {staffOperationsFor}=await import('../operations');
   const {createCleanCapabilityGateway}=await import('../services/assistant/cleanCapabilityGateway');
-  const server=app(),ops=staffOperationsFor(server), op='portal.diagnostics.cart';
-  const gateway=createCleanCapabilityGateway({staffOperations:ops,vision:false});
   const sid=randomUUID();sessionState.passport={user:ids.developer};
-  const req={sessionID:sid,session:sessionState,user:{id:ids.developer},organizationId:ids.org,isAuthenticated:()=>true,sessionStore:{get:(id:string,cb:Function)=>cb(null,id===sid?sessionState:null)}} as unknown as express.Request;
+  const {sessions}=await import('@shared/schema');
+  const {gt}=await import('drizzle-orm');
+  await db.insert(sessions).values({sid,sess:sessionState,expire:new Date(Date.now()+3600000)});
+  const persist=()=>db.update(sessions).set({sess:sessionState}).where(eq(sessions.sid,sid));
+  sessionState.save=(cb:Function)=>persist().then(()=>cb(),err=>cb(err));
+  const witness={sessionID:sid,sessionStore:{get:(id:string,cb:Function)=>db.select().from(sessions).where(and(eq(sessions.sid,id),gt(sessions.expire,new Date()))).then(rows=>cb(null,rows[0]?.sess??null),err=>cb(err))}};
+  const server=app(witness),ops=staffOperationsFor(server), op='portal.diagnostics.cart';
+  const gateway=createCleanCapabilityGateway({staffOperations:ops,vision:false});
+  const req={...witness,session:sessionState,user:{id:ids.developer},organizationId:ids.org,isAuthenticated:()=>true} as unknown as express.Request;
   const actor=()=>({organizationId:ids.org,userId:ids.developer,organizationRole:'member',permissions:['assistant.internal_staff'],diagnosticCart:bindDiagnosticCart(req)});
   const dispatch=(a:ReturnType<typeof actor>,args={})=>gateway.execute({toolName:'application.dispatch',arguments:{operation:op,arguments:args},context:{actor:a,scope:{organizationId:a.organizationId,userId:a.userId},permissions:a.permissions} as any});
   const rows=()=>db.select().from(carts).where(eq(carts.customerId,ids.customer)).orderBy(carts.id);
@@ -212,11 +219,12 @@ test('diagnostic cart: native HTTP and dispatch are identical, read-only and rea
   expect((await dispatch(a,{customerId:ids.customer,sessionID:sid})).status).toBe('rejected');
   await denied({...a,organizationId:ids.otherOrg});await denied({...a,userId:ids.admin});
   const rejectReplay=async()=>{await denied(a);await expect(ops.verifyReadReceipt(op,a,receipt)).rejects.toThrow();};
-  sessionState.passport.user=ids.admin;await rejectReplay();sessionState.passport.user=ids.developer;
-  const marker=sessionState.developerPortalImpersonation;sessionState.developerPortalImpersonation={...marker,expiresAt:new Date(0).toISOString()};await rejectReplay();sessionState.developerPortalImpersonation=marker;
+  await db.update(sessions).set({sess:{...sessionState,passport:{user:ids.admin}}}).where(eq(sessions.sid,sid));await rejectReplay();await request(server).get('/api/portal/cart').expect(404);await persist();
+  const marker=sessionState.developerPortalImpersonation;sessionState.developerPortalImpersonation={...marker,expiresAt:new Date(0).toISOString()};await persist();await rejectReplay();sessionState.developerPortalImpersonation=marker;await persist();
   await db.update(users).set({isPlatformDeveloper:false}).where(eq(users.id,ids.developer));try{await rejectReplay();}finally{await db.update(users).set({isPlatformDeveloper:true}).where(eq(users.id,ids.developer));}
   await db.update(customerPortalAccess).set({accessRole:'VIEWER'}).where(eq(customerPortalAccess.id,ids.access));await rejectReplay();
   await request(server).get('/api/portal/cart').expect(409);expect(sessionState.developerPortalImpersonation).toBeUndefined();
   expect((await start(server,ids.viewerAccess)).status).toBe(200);await rejectReplay();const other=actor();await expect(ops.verifyReadReceipt(op,other,receipt)).rejects.toThrow();
   expect(await ops.read(op,other,{})).toMatchObject({lines:[{quantity:99}]});
+  await db.delete(sessions).where(eq(sessions.sid,sid));
 });

@@ -111,6 +111,8 @@ test('grouped checkout validation remains an open intent, including if it gains 
 test('customer checkout exclusions fail closed on broader access or siblings',()=>{
   for(const [path,file,before,after] of [
     ['/api/portal/invoices/:id/payments/stripe/diagnostics','server/services/stripePaymentDiagnostics.ts','write({ ...authorized','await renewPaymentClaim(authorized); write({ ...authorized'],
+    ['/api/invoices/:id/payments/stripe/diagnostics','server/services/stripePaymentDiagnostics.ts','write({ ...authorized','await refreshAccount(authorized); write({ ...authorized'],
+    ['/api/invoices/:id/payments/stripe/diagnostics','server/routes/mvpInvoicing.routes.ts','stripeDiagnosticLimiter, isAuthenticated, existingTenantContext','stripeDiagnosticLimiter, isAuthenticated, tenantContext'],
     ['/api/portal/invoices/:id/payments/stripe/runtime-config','server/services/portalAuthorization.ts','if (req.developerPortalImpersonation) throw new PortalPermissionError();','if (false) throw new PortalPermissionError();'],
     ['/api/portal/invoices/:id/payments/stripe/create-intent','server/services/portal.service.ts','export async function createPortalStripePaymentIntent(req: Request, invoiceId: string) {','export async function createPortalStripePaymentIntent(req: Request, invoiceId: string) { await createProviderIntent();'],
     ['/api/uploads/:uploadId/chunks/:chunkIndex','server/tenantContext.ts','existingTenantContext = resolveTenantContext(false)','existingTenantContext = resolveTenantContext(true)'],
@@ -126,7 +128,6 @@ test('reviewed 45a15da7 staff reads and writes do not inherit exclusions from ch
     ['POST','/api/invoices/customer-payment/stripe/runtime-config','groupedStripePayments'],
     ['POST','/api/invoices/customer-payment/stripe/validate','groupedStripePayments'],
     ['GET','/api/invoices/:id/payments/stripe/runtime-config','mvpInvoicing'],
-    ['POST','/api/invoices/:id/payments/stripe/diagnostics','mvpInvoicing'],
     ['POST','/api/invoices/:id/payments/stripe/validate','mvpInvoicing'],
   ]) assert.equal(transferReviews([{method,path,at:`server/routes/${file}.routes.ts:1`}],read).size,0,path);
 });

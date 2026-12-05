@@ -663,7 +663,7 @@ portal.preview.profile portalGet(getPortalProfile)
 portal.preview.products portalGet(listPortalStorefrontProducts)
 portal.preview.product portalGetById(getPortalStorefrontProduct)
 portal.preview.price portalPostById(previewPortalStorefrontPrice)
-portal.preview.cart portalGet(getPortalStorefrontCart)
+portal.diagnostics.cart GET ops.read:portal.diagnostics.cart diagnosticCartActor getPortalStorefrontCart
 portal.preview.invoices portalGet(listPortalInvoices)
 portal.preview.invoice_pdf portalInvoicePdf
 portal.preview.invoice_files portalGetById(listPortalInvoiceFiles)
@@ -888,7 +888,7 @@ knowledge.documents.sync handle(sync.id) handle:execute
 knowledge.documents.feedback handle(submit.id) handle:execute
 `);
 add('groupedStripePayments',`
-payments.grouped_stripe.configuration work callback:prepareFullBalanceStripePayment
+payments.grouped_stripe.configuration ops.read(groupedCheckoutConfiguration.id) browserCheckoutConfiguration
 payments.grouped_stripe.initiate work callback:initiateFullBalanceStripePayment
 payments.grouped_stripe.validate work callback:validateGroupedStripePayment
 payments.grouped_stripe.confirm work callback:confirmGroupedStripePayment

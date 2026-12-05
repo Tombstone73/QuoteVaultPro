@@ -3,6 +3,7 @@ import { requirePortalAction } from '../services/portalAuthorization';
 import { recoverPortalGroupedStripePayment } from "../services/portal.service";
 import { validatePortalStripePayment, validatePortalGroupedStripePayment } from '../services/portal.service';
 import type { Express, Request, Response } from "express";
+import {diagnosticCartActor} from '../operations/diagnosticCart';
 import { stripeDiagnosticHandler, stripeDiagnosticLimiter } from "../services/stripePaymentDiagnostics";
 import { getPortalStripeDiagnosticScope } from "../services/portal.service";
 import { Readable } from "node:stream";
@@ -41,7 +42,7 @@ import { authorizeStaffPreviewPayment } from "../middleware/authorizeStaffPrevie
 import { registerPortalPreviewReconciliation } from '../operations/portalPreviewReconciliation';
 import { PortalProductPriceError, previewPortalStorefrontPrice } from "../services/portalStorefront.service";
 import { mountPortalPreviewReads } from '../operations/portalPreviewReads';
-import { staffOperationsFor } from '../operations';
+import { staffOperationsFor, StaffOperationError } from '../operations';
 import {
   addPortalStorefrontCartLine, getPortalStorefrontCart, removePortalStorefrontCartFile,
   removePortalStorefrontCartLine, reviewPortalStorefrontCart, submitPortalStorefrontCart,
@@ -51,6 +52,7 @@ import {
 type PortalHandler<T> = (req: Request) => Promise<T>;
 
 function sendPortalError(res: Response, error: unknown) {
+  if(error instanceof StaffOperationError && [403,404].includes(error.status))return res.status(error.status).json({success:false,message:'Portal operation unavailable.'});
   const { statusCode, message } = toPortalErrorResponse(error);
   if (error instanceof PortalProductPriceError) {
     return res.status(statusCode).json({ success: false, code: error.code, message: error.message, ...(error.referenceId ? { referenceId: error.referenceId } : {}) });
@@ -348,6 +350,7 @@ export function registerPortalRoutes(
 ): void {
   const { isAuthenticated, portalContext, tenantContext } = middleware;
   registerPortalPreviewReconciliation(staffOperationsFor(app));
+  const ops=staffOperationsFor(app);
   const { getPortalSession, getPortalDashboard, getPortalProfile, getPortalCustomerStatement, listPortalInvoices, getPortalInvoice,
     listPortalInvoiceFiles, listPortalInvoicePayments, listPortalOrders, getPortalOrder, listPortalOrderFiles, listPortalQuotes, getPortalQuote,
     listPortalQuoteFiles, listPortalProofs, getPortalProof, getPortalStorefrontProduct, listPortalStorefrontProducts } = mountPortalPreviewReads(staffOperationsFor(app));
@@ -383,7 +386,8 @@ export function registerPortalRoutes(
   app.get("/api/portal/products", ...portalMiddlewares, portalGet(listPortalStorefrontProducts));
   app.get("/api/portal/products/:id", ...portalMiddlewares, portalGetById("id", getPortalStorefrontProduct));
   app.post("/api/portal/products/:id/price", ...portalPricingPreviewMiddlewares, portalPostById("id", previewPortalStorefrontPrice));
-  app.get("/api/portal/cart", ...portalMiddlewares, portalGet(getPortalStorefrontCart));
+  app.get("/api/portal/cart", ...portalMiddlewares, portalGet(async req => req.developerPortalImpersonation
+    ? ops.read('portal.diagnostics.cart', await diagnosticCartActor(req), {}) : getPortalStorefrontCart(req)));
   app.post("/api/portal/cart/items", ...portalMiddlewares, portalPost(addPortalStorefrontCartLine));
   app.put("/api/portal/cart/items/:lineId", ...portalMiddlewares,
     portalPostById("lineId", updatePortalStorefrontCartLine));

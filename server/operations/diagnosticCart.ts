@@ -2,6 +2,16 @@ import {z} from 'zod';
 import {defineStaffRead, StaffOperationError, type StaffOperationActor, type StaffOperationRegistry} from './index';
 import {fingerprint} from './readEvidence';
 import {getPortalStorefrontCart} from '../services/portalStorefrontCheckout.service';
+import type {Request} from 'express';
+import {authenticatedDiagnosticUser,developerMembershipRole} from '../services/developerPortalImpersonationService';
+import {bindDiagnosticCart} from '../services/diagnosticCartAuthority';
+
+export async function diagnosticCartActor(req:Request):Promise<StaffOperationActor> {
+  const user=authenticatedDiagnosticUser(req) as {id?:string}|undefined, marker=req.developerPortalImpersonation;
+  if(!marker||!user?.id||req.organizationId!==marker.organizationId||req.portalCustomerId!==marker.customerId||(req.user as {id?:string}|undefined)?.id!==marker.targetUserId || (req.portalAccess as {id?:string}|undefined)?.id!==marker.accessId)throw new StaffOperationError(403,'Diagnostic cart unavailable.');
+  const principal=Object.assign(Object.create(req) as Request,{user});
+  return {userId:user.id,organizationId:req.organizationId,organizationRole:await developerMembershipRole(user.id,req.organizationId),permissions:[],diagnosticCart:bindDiagnosticCart(principal)};
+}
 
 export function mountDiagnosticCart(ops:StaffOperationRegistry) {
   const resolve=async(a:StaffOperationActor)=>{
