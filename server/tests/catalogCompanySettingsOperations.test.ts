@@ -23,7 +23,7 @@ test('mounted role predicates use tenant roles, not a global admin flag', async 
   const visible = (await registry.discover(member)).map(op => op.id);
   expect(visible.sort()).toEqual([numberingOperations.list.id, productTypeOperations.list.id].sort());
   await expect(registry.preview(productTypeOperations.create.id, member, { name: 'Banners' })).rejects.toMatchObject({ status: 404 });
-  expect((await registry.discover({ ...admin, organizationRole: 'owner' })).length).toBe(12);
+  expect((await registry.discover({ ...admin, organizationRole: 'owner' })).map(op=>op.id)).toEqual(expect.arrayContaining([companyOperations.form.id,companyOperations.replaceLogo.id]));
 });
 
 test('numbering DTO rejects unknown names and invalid stored values, and never echoes arbitrary metadata', () => {

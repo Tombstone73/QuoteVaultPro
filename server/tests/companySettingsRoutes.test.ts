@@ -52,15 +52,16 @@ jest.unstable_mockModule("../services/assets/AssetRepository", () => ({
 let registerCompanySettingsRoutes: any;
 
 function mockLogoTransaction() {
+  let selected: any;
   const tx = {
     execute: jest.fn(async () => {}),
-    select: jest.fn(() => ({ from: () => ({ where: () => ({ limit: async () => storedSettings ? [storedSettings] : [] }) }) })),
+    select: jest.fn(() => ({ from: () => ({ innerJoin:()=>({where:()=>({limit:()=>({for:async()=>selected?[{fileRecordId:selected.fileRecordId,checksum:selected.sha256}]:[]})})}), where: () => ({ limit: async () => storedSettings ? [storedSettings] : [] }) }) })),
     update: jest.fn(() => ({ set: (values: any) => ({ where: () => ({ returning: async () => {
       await updateCompanySettings(storedSettings.organizationId, storedSettings.id, Object.fromEntries(Object.entries(values).filter(([, v]) => v !== undefined)));
       return [storedSettings];
     } }) }) })),
     insert: jest.fn((table: any) => ({ values: (values: any) => ({ returning: async () => {
-      if (table === assets) return [{ id: "asset_1", ...values }];
+      if (table === assets) { selected={ id: "asset_1", ...values };return [selected]; }
       const { organizationId, ...data } = values;
       await createCompanySettings(organizationId, data);
       return [storedSettings];

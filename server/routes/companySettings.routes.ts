@@ -18,13 +18,11 @@ import sharp from "sharp";
 import { fromZodError } from "zod-validation-error";
 import { storage } from "../storage";
 import { getRequestOrganizationId } from "../tenantContext";
-import { assets, companySettings } from "@shared/schema";
-import { and, eq, sql } from "drizzle-orm";
+import { assets } from "@shared/schema";
 import {
   INVOICE_LOGO_MAX_BYTES,
   INVOICE_LOGO_TOO_LARGE_MESSAGE,
   INVOICE_LOGO_UNSUPPORTED_TYPE_MESSAGE,
-  companyInfoInvoiceBrandingSchema,
   isInvoiceLogoAcceptedMimeType,
   normalizeCompanySettingsDto,
 } from "@shared/companyInfoInvoiceBranding";
@@ -32,7 +30,7 @@ import { storageApplicationService } from "../services/storage/StorageApplicatio
 import { enrichAssetWithUrls } from "../services/assets/enrichAssetWithUrls";
 import { db } from '../db';
 import { staffActorFromRequest, staffOperationsFor, StaffOperationError } from '../operations';
-import { companyOperations, takeCompanyStaffView } from '../operations/companySettings';
+import { captureCompanyForm, captureLogo, companyOperations, takeCompanyStaffView } from '../operations/companySettings';
 
 function getUserId(user: any): string | null {
   return user?.claims?.sub || user?.id || null;
@@ -113,20 +111,6 @@ async function withInvoiceLogoDisplayUrls(rawSettings: unknown, organizationId: 
   };
 }
 
-async function updateLogoReference(tx: any, organizationId: string, assetId: string | null, logoUrl: string | null) {
-  await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${organizationId}), hashtext('company-logo'))`);
-  const [existing] = await tx.select({ id: companySettings.id }).from(companySettings)
-    .where(eq(companySettings.organizationId, organizationId)).limit(1);
-  const values = { invoiceLogoAssetId: assetId, invoiceLogoUrl: logoUrl, logoUrl };
-  if (existing) {
-    const [updated] = await tx.update(companySettings).set(values)
-      .where(and(eq(companySettings.id, existing.id), eq(companySettings.organizationId, organizationId))).returning();
-    return updated;
-  }
-  const [created] = await tx.insert(companySettings).values({ organizationId, companyName: "Company", ...values }).returning();
-  return created;
-}
-
 export function registerCompanySettingsRoutes(
   app: Express,
   middleware: {
@@ -158,17 +142,9 @@ export function registerCompanySettingsRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
       const actor = staffActorFromRequest(req);
-      const { invoiceLogoUrl, invoiceLogoAssetId, taxId, invoicePaymentInstructions, website, ...safe } = companyInfoInvoiceBrandingSchema.partial().strict().parse(req.body);
-      const settings = await db.transaction(async tx => {
-        const result = await registry.execute(patch ? companyOperations.update.id : companyOperations.save.id, actor,
-          patch ? { ...safe, id: req.params.id } : safe, tx) as { id: string };
-        const where = and(eq(companySettings.id, result.id), eq(companySettings.organizationId, organizationId));
-        // Private fields arrive only from the authenticated form, never from operation arguments.
-        if (taxId !== undefined || invoicePaymentInstructions !== undefined || website !== undefined) {
-          return (await tx.update(companySettings).set({ taxId, invoicePaymentInstructions, website }).where(where).returning())[0];
-        }
-        return (await tx.select().from(companySettings).where(where).limit(1))[0];
-      });
+      const data=captureCompanyForm(actor,patch?String(req.params.id):undefined,req.body);
+      if(req.get('X-Native-Input-Mode')==='capture') return res.set('Cache-Control','no-store').json({success:true,operation:companyOperations.form.id,data});
+      const settings=takeCompanyStaffView(await db.transaction(tx=>registry.execute(companyOperations.form.id,actor,data,tx)) as object);
       res.json(await withInvoiceLogoDisplayUrls(settings, organizationId));
     } catch (error) {
       if (error instanceof z.ZodError) {
@@ -188,6 +164,9 @@ export function registerCompanySettingsRoutes(
       if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
 
       const upload = await decodeLogoUpload(req.body);
+      const actor=staffActorFromRequest(req);
+      const captureOnly=req.get('X-Native-Input-Mode')==='capture';
+      let data: {handle:string}|undefined;
       let persistedSettings: unknown = null;
       const finalized = await storageApplicationService.finalizeUpload({
         organizationId,
@@ -223,12 +202,16 @@ export function registerCompanySettingsRoutes(
           if (!logoUrl) {
             throw new Error("Failed to save company logo reference");
           }
-          persistedSettings = await updateLogoReference(tx, organizationId, created.id, logoUrl);
-          if (!persistedSettings) throw new Error("Failed to save company logo reference");
+          data=captureLogo(actor,{assetId:created.id,fileRecordId:stored.fileRecord.id,checksum:created.sha256,logoUrl});
+          if(!captureOnly) persistedSettings=takeCompanyStaffView(await registry.execute(companyOperations.replaceLogo.id,actor,data,tx) as object);
           return created;
         },
       });
 
+      if(captureOnly) {
+        if (!data) throw new Error('No captured logo available');
+        return res.set('Cache-Control','no-store').json({success:true,operation:companyOperations.replaceLogo.id,data});
+      }
       // URL enrichment is display-only. The asset and settings reference have
       // already committed, so a missing derivative must not report a failed save.
       const asset = await enrichAssetWithUrls(finalized.linkedRecord as any)
