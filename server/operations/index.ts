@@ -79,6 +79,8 @@ type Preview = { summary: string; details: Record<string, unknown> };
 type Protected<S extends Schema> = Policy<S> & {
   humanChallenge?: Readonly<NativeHumanChallenge> | { resolve(input:z.output<S>):NativeHumanChallenge }['resolve'];
   /** Read access to the actor's receipt, NOT permission to repeat the write. Prefer current row ownership;
+  /** A narrower field contract for this actor, used for inspection and every write path. */
+  inputForActor?(actor: StaffOperationActor): Schema;
    * if the write deleted the row, use only server-reviewed ownership evidence and current grants. */
   authorizeReceipt?(actor: StaffOperationActor, input: z.output<S>, tx: StaffOperationTransaction | undefined, reviewedDetails: Readonly<Record<string, unknown>>): Result<void>;
   version: string;
@@ -214,7 +216,7 @@ export class StaffOperationRegistry {
 
   async inspect(id: string, actor: StaffOperationActor) {
     const op = await this.lookup(id, actor);
-    return { ...summary(op), inputSchema: zodToJsonSchema(op.input), choices: await op.choices?.(actor) ?? {} };
+    return { ...summary(op), inputSchema: zodToJsonSchema(op.kind === 'protected' && op.inputForActor ? op.inputForActor(actor) : op.input), choices: await op.choices?.(actor) ?? {} };
   }
 
   async authorizeReceipt(id: string, actor: StaffOperationActor, snapshot: StaffOperationPreview, tx?: StaffOperationTransaction) {
@@ -224,6 +226,7 @@ export class StaffOperationRegistry {
     if (!parsed.success) throw new StaffOperationError(404, 'Receipt unavailable');
     if (op.authorizeReceipt) await op.authorizeReceipt(actor, parsed.data, tx, snapshot.preview.details);
     else await op.authorize(actor, parsed.data, tx);
+    if (op.inputForActor && !(await op.inputForActor(actor).safeParseAsync(snapshot.input)).success) throw new StaffOperationError(404, 'Receipt unavailable');
   }
 
   private async authorizedInput(op: Operation, actor: StaffOperationActor, raw: unknown, tx?: StaffOperationTransaction) {
@@ -231,6 +234,9 @@ export class StaffOperationRegistry {
     if (!parsed.success) throw new StaffInputValidationError(parsed.error);
     await op.authorize(actor, parsed.data, tx);
     return parsed.data;
+    if (op.kind === 'protected' && op.inputForActor && !(await op.inputForActor(actor).safeParseAsync(raw)).success) {
+      throw new StaffOperationError(403, 'One or more submitted fields are not available to this staff role.');
+    }
   }
 
   async read(id: string, actor: StaffOperationActor, raw: unknown) {

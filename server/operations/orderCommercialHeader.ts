@@ -16,6 +16,7 @@ import { mergeOrderHeaderWithCustomerSnapshot } from '../services/orders/orderHe
 
 export const commercialFields=z.object({customerId:z.string().min(1).max(128).nullable().optional(),contactId:z.string().min(1).max(128).nullable().optional(),discount:z.number().min(0).optional(),taxOverrideMode:z.enum(['auto','exempt','rate']).optional(),taxRateOverride:z.number().min(0).max(1).nullable().optional(),taxOverrideReason:z.string().max(2000).nullable().optional(),billingReadyPolicy:z.enum(['all_line_items_done','manual','none']).nullable().optional(),poNumber:z.string().max(64).nullable().optional(),label:z.string().max(2000).nullable().optional(),priority:z.enum(['rush','normal','low']).optional(),trackingNumber:z.string().max(100).nullable().optional(),shippingInstructions:z.string().max(4000).nullable().optional()}).strict();
 const inputSchema=z.object({orderId:z.string().min(1),changes:commercialFields}).strict();
+const restrictedInput=inputSchema.extend({changes:commercialFields.omit({discount:true,billingReadyPolicy:true})});
 type Input=z.infer<typeof inputSchema>;
 type Snapshot=(org:string,customer:string|null,contact:string|null,method?:string|null,mode?:string|null)=>Promise<Record<string,unknown>>;
 
@@ -23,7 +24,6 @@ async function checkTarget(actor:StaffOperationActor,{orderId,changes}:Input,tx?
   const q=(tx??db).select().from(orders).where(and(eq(orders.id,orderId),eq(orders.organizationId,actor.organizationId))).limit(1);
   const [row]=await(tx?q.for('update'):q);if(!row)throw new StaffOperationError(404,'Order not found');
   const admin=hasAdminOrOwnerOperationalRole(actor.organizationRole);
-  if(!admin&&(changes.discount!==undefined||changes.billingReadyPolicy!==undefined))throw new StaffOperationError(403,'Admin or Owner required for discount or billing readiness changes');
   if(classifyTerminalOrderPatch(changes)==='high_risk'&&(isCanceledOrder(row)||(!admin&&(row.state==='closed'||row.state==='production_complete'||row.status==='completed'))))throw new StaffOperationError(403,'This terminal order cannot be edited by this action.');
   return row;
 }
@@ -51,6 +51,7 @@ export function orderCommercialHeaderOperation(snapshotCustomer:Snapshot){
   }
   const pinned=new WeakMap<StaffOperationTransaction,{key:string;plan:Awaited<ReturnType<typeof prepare>>}>();
   return defineStaffProtected({id:'orders.editCommercialHeader',version:'1',description:'Change normal billing ownership, tax or discount together with order metadata. Accounting ownership exceptions use their separate review.',input:inputSchema,transports:[{method:'PATCH',path:'/api/orders/:id'}],available:()=>true,authorize:()=>{},authorizeReceipt:async(actor,input,tx)=>{await checkTarget(actor,input,tx);},effects:['Update header and refresh snapshots for a changed customer or contact','Recalculate affected order and eligible invoice amounts; retire obsolete payment sessions on invoice owner change','Audit changes and recompute readiness when a billing policy is submitted'],
+    inputForActor:actor=>hasAdminOrOwnerOperationalRole(actor.organizationRole)?inputSchema:restrictedInput,
     async preview(actor,input,tx){const plan=await prepare(actor,input,tx);if(tx)pinned.set(tx,{key:JSON.stringify(input),plan});return {summary:`Edit commercial header of order ${plan.details.number}`,details:plan.details,revision:plan.revision};},
     async execute(actor,input,tx){const cached=pinned.get(tx);pinned.delete(tx);const {row,write}=cached?.key===JSON.stringify(input)?cached.plan:await prepare(actor,input,tx,false);
       const order=await canonicalOrderOperations.updateEditableHeader({organizationId:actor.organizationId,actorUserId:actor.userId,actorOrgRole:actor.organizationRole,orderId:input.orderId,allowNonNew:true,changes:write},tx);
