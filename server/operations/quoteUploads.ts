@@ -2,6 +2,7 @@ import { and, desc, eq, isNull } from 'drizzle-orm';
 import { z } from 'zod';
 import { quoteAttachments as a, quotes } from '@shared/schema';
 import { db } from '../db';
+import { quoteArtworkUrl } from './quoteArtwork';
 import { promoteCustomerUpload, reviewCustomerUpload } from '../services/customerUploadReview.service';
 import { defineStaffProtected, defineStaffRead, StaffOperationError, type StaffOperationActor, type StaffOperationTransaction } from './index';
 
@@ -16,12 +17,12 @@ export async function listQuoteAttachments(organizationId: string, quoteId: stri
   return db.select().from(a).where(and(eq(a.quoteId, quoteId), eq(a.organizationId, organizationId), includeLineItems ? undefined : isNull(a.quoteLineItemId))).orderBy(desc(a.createdAt));
 }
 export const quoteDocuments = defineStaffRead({ id: 'documents.quoteAttachments', description: 'List current quote attachments, review state, and authenticated quote-level download handles.',
-  transports: [{ method: 'GET', path: '/api/quotes/:quoteId/attachments' }], input: target.pick({ quoteId: true }).extend({ includeLineItems: z.boolean().default(false) }),
+  transports: [{ method: 'GET', path: '/api/quotes/:quoteId/attachments' }, { method: 'GET', path: '/api/quotes/:id/files' }], input: target.pick({ quoteId: true }).extend({ includeLineItems: z.boolean().default(false) }),
   available: () => true, authorize: () => {}, async read(actor, { quoteId, includeLineItems }) {
     const files = await listQuoteAttachments(actor.organizationId, quoteId, includeLineItems);
     return files.map(f => ({ attachmentId: f.id, quoteLineItemId: f.quoteLineItemId, fileName: f.fileName, mimeType: f.mimeType,
       category: f.portalFileCategory, status: f.customerUploadReviewStatus, promotion: f.customerUploadPromotionType,
-      authenticatedUrl: f.quoteLineItemId ? null : `/api/quotes/${encodeURIComponent(quoteId)}/attachments/${encodeURIComponent(f.id)}/download/proxy` }));
+      authenticatedUrl: quoteArtworkUrl(quoteId, f.quoteLineItemId, f.id) }));
   },
 });
 

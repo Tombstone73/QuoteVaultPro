@@ -8,10 +8,10 @@ import { readProcurementOriginal } from './vendorDocumentStage';
 
 type SourceContext={conversationId:string;activeAttachmentIds:readonly string[]};
 const stale=()=>new StaffOperationError(409,'The selected original is no longer current or available.');
-export async function readCurrentDocumentOriginal(actor:StaffOperationActor & {sourceContext?:SourceContext},id:string,tx?:StaffOperationTransaction) {
+export async function currentDocumentMetadata(actor:StaffOperationActor & {sourceContext?:SourceContext},id:string,tx?:StaffOperationTransaction) {
   const ctx=actor.sourceContext;
   // A turn with an explicit selected document cannot substitute a different staged original.
-  if(!ctx?.activeAttachmentIds.length) return readProcurementOriginal(actor,id,tx);
+   if(!ctx?.activeAttachmentIds.length) throw stale();
   if(!ctx.activeAttachmentIds.includes(id)) throw stale();
   const q=tx??db;
   if(tx) await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${ctx.conversationId}))`);
@@ -28,7 +28,12 @@ export async function readCurrentDocumentOriginal(actor:StaffOperationActor & {s
     const [latest]=await q.select({id:aiMessages.id}).from(uploads).innerJoin(aiMessages,eq(aiMessages.id,uploads.messageId)).where(and(where,eq(aiMessages.orgId,actor.organizationId),eq(aiMessages.conversationId,ctx.conversationId),eq(aiMessages.role,'user'))).orderBy(desc(aiMessages.sequence)).limit(1);
     if(!latest || row.attachment.messageId!==latest.id) throw stale();
   }
-  const raw=await readArtworkFileForOrganization({organizationId:actor.organizationId,fileRecordId:row.file.id,variant:'original'});
+   return row;
+}
+export async function readCurrentDocumentOriginal(actor:StaffOperationActor & {sourceContext?:SourceContext},id:string,tx?:StaffOperationTransaction) {
+   if(!actor.sourceContext?.activeAttachmentIds.length) return readProcurementOriginal(actor,id,tx);
+   const row=await currentDocumentMetadata(actor,id,tx);
+   const raw=await readArtworkFileForOrganization({organizationId:actor.organizationId,fileRecordId:row.file.id,variant:'original'});
   if(!raw || raw.mimeType!==row.file.mimeType || raw.filename!==row.file.originalFilename || raw.buffer.length!==row.file.sizeBytes) throw stale();
   const sha256=createHash('sha256').update(raw.buffer).digest('hex');
   if(row.file.checksum && row.file.checksum!==sha256) throw stale();

@@ -14,17 +14,17 @@
 
 import type { Express, RequestHandler } from "express";
 import { customerUploadReviewSchema, customerUploadPromotionSchema, reviewQuoteUpload, promoteQuoteUpload, listQuoteAttachments, quoteDocuments } from '../operations/quoteUploads';
-import { StaffOperationError, staffOperationsFor } from '../operations';
+import { StaffOperationError, staffActorFromRequest, staffOperationsFor } from '../operations';
+import { quoteFileLinks, quoteArtworkScope, quoteArtworkArchive, scopedArtwork, quoteVisibility, applyQuoteVisibility, removeQuoteArtwork, allocateArtwork, allocateQuoteArtwork, attachQuoteArtwork, linkCanonicalQuoteArtwork } from '../operations/quoteArtwork';
+import { withOperationalEventScope } from "../services/operationalDependencyEvents";
 import path from "path";
 import { Readable } from "stream";
-import { EPS_PREVIEW_UNSUPPORTED, isEpsArtwork } from '@shared/artworkPreview';
+import { isEpsArtwork } from '@shared/artworkPreview';
 import { promises as fsPromises } from "fs";
-import { db, hasQuoteAttachmentPagesTable } from "../db";
+import { db } from "../db";
 import {
-  auditLogs,
   quotes,
   quoteAttachments,
-  quoteAttachmentPages,
   quoteLineItems,
   orderAttachments,
   orders,
@@ -33,8 +33,6 @@ import {
   assetLinks,
 } from "@shared/schema";
 import { eq, desc, and, isNull, isNotNull, inArray, sql } from "drizzle-orm";
-import { z } from "zod";
-import { isPortalFileCategory, normalizePortalFileCategory } from "@shared/portalFileVisibility";
 import { storage } from "../storage";
 import {
   getRequestOrganizationId,
@@ -192,35 +190,12 @@ function getUserId(user: any): string | null {
   return user.id || user.claims?.sub || null;
 }
 
-const portalAttachmentVisibilitySchema = z.object({
-  customerVisible: z.boolean(),
-  portalFileCategory: z.string().trim().optional().nullable(),
-  portalDisplayName: z.string().trim().max(500).optional().nullable(),
-  portalDescription: z.string().trim().max(2000).optional().nullable(),
-});
-
-
 function assertInternalStaffUser(req: any, res: any): boolean {
   if (req.user?.role === "customer" || !req.orgRole) {
     res.status(403).json({ error: "Access denied" });
     return false;
   }
   return true;
-}
-
-function normalizePortalVisibilityPatch(input: z.infer<typeof portalAttachmentVisibilitySchema>) {
-  const category = input.customerVisible
-    ? normalizePortalFileCategory(input.portalFileCategory)
-    : input.portalFileCategory && isPortalFileCategory(input.portalFileCategory)
-      ? input.portalFileCategory
-      : null;
-
-  return {
-    customerVisible: input.customerVisible,
-    portalFileCategory: category,
-    portalDisplayName: input.portalDisplayName || null,
-    portalDescription: input.portalDescription || null,
-  };
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -284,6 +259,11 @@ export async function registerAttachmentRoutes(
   staffOperationsFor(app).register(reviewQuoteUpload);
   staffOperationsFor(app).register(promoteQuoteUpload);
   staffOperationsFor(app).register(quoteDocuments);
+  staffOperationsFor(app).register(attachQuoteArtwork);
+  staffOperationsFor(app).register(allocateArtwork);
+  staffOperationsFor(app).register(quoteVisibility);
+  staffOperationsFor(app).register(quoteArtworkArchive);
+  staffOperationsFor(app).register(quoteFileLinks);
 
   app.patch("/api/quotes/:quoteId/line-items/:lineItemId/attachments/:attachmentId/artwork-allocation", isAuthenticated, tenantContextMiddleware, async (req: any, res) => {
     const organizationId = getRequestOrganizationId(req);
@@ -293,19 +273,16 @@ export async function registerAttachmentRoutes(
     if (!organizationId || !role || (role === "artwork" && quantity !== null && (!Number.isInteger(quantity) || quantity <= 0)) || (role === "reference" && (quantity !== null || groupId !== null))) {
       return res.status(400).json({ error: "Invalid artwork allocation" });
     }
-    const [updated] = await db.update(quoteAttachments).set({
-      productionQuantity: role === "artwork" ? quantity : null,
-      productionGroupId: role === "artwork" ? groupId : null,
-      productionRole: role,
-      updatedAt: new Date(),
-    }).where(and(
-      eq(quoteAttachments.id, req.params.attachmentId),
-      eq(quoteAttachments.quoteId, req.params.quoteId),
-      eq(quoteAttachments.quoteLineItemId, req.params.lineItemId),
-      eq(quoteAttachments.organizationId, organizationId),
-    )).returning();
-    if (!updated) return res.status(404).json({ error: "Quote artwork attachment not found" });
-    return res.json({ success: true, data: updated });
+    try {
+      const actor = staffActorFromRequest(req);
+      const parsed = allocateArtwork.input.safeParse({ ...req.params, role, productionQuantity: quantity, productionGroupId: groupId });
+      if (!parsed.success) return res.status(400).json({ error: 'Invalid artwork allocation' });
+      const updated = await db.transaction(tx => allocateQuoteArtwork(tx, actor, parsed.data));
+      return res.json({ success: true, data: updated });
+    } catch (error) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ error: error.message });
+      return res.status(500).json({ error: 'Failed to update artwork allocation' });
+    }
   });
 
   const tryResolveProviderHandle = async (args: {
@@ -330,63 +307,7 @@ export async function registerAttachmentRoutes(
     });
   };
 
-  const deleteQuoteAttachmentWithCleanup = async (args: {
-    organizationId: string;
-    quoteId: string;
-    attachmentId: string;
-    quoteLineItemId: string | null;
-  }) => {
-    const predicates = [
-      eq(quoteAttachments.id, args.attachmentId),
-      eq(quoteAttachments.quoteId, args.quoteId),
-      eq(quoteAttachments.organizationId, args.organizationId),
-      args.quoteLineItemId === null
-        ? isNull(quoteAttachments.quoteLineItemId)
-        : eq(quoteAttachments.quoteLineItemId, args.quoteLineItemId),
-    ];
-
-    const [attachment] = await db
-      .select()
-      .from(quoteAttachments)
-      .where(and(...predicates))
-      .limit(1);
-
-    if (!attachment) {
-      return false;
-    }
-
-    const pagePagesTableState = hasQuoteAttachmentPagesTable();
-    const pageDerivativeRows = pagePagesTableState === true
-      ? await db
-          .select({
-            thumbFileRecordId: quoteAttachmentPages.thumbFileRecordId,
-            thumbKey: quoteAttachmentPages.thumbKey,
-            previewFileRecordId: quoteAttachmentPages.previewFileRecordId,
-            previewKey: quoteAttachmentPages.previewKey,
-          })
-          .from(quoteAttachmentPages)
-          .where(and(
-            eq(quoteAttachmentPages.attachmentId, attachment.id),
-            eq(quoteAttachmentPages.organizationId, args.organizationId),
-          ))
-      : [];
-
-    console.log('[QuoteAttachments:DELETE] page derivative preload', {
-      quoteId: args.quoteId,
-      attachmentId: attachment.id,
-      fileRecordId: attachment.fileRecordId ?? null,
-      pagesTableState: pagePagesTableState,
-      pageDerivativeRowCount: pageDerivativeRows.length,
-      pageDerivativeRows: pageDerivativeRows.map((row) => ({
-        thumbFileRecordId: row.thumbFileRecordId ?? null,
-        thumbKey: row.thumbKey ?? null,
-        previewFileRecordId: row.previewFileRecordId ?? null,
-        previewKey: row.previewKey ?? null,
-      })),
-    });
-
-    await db.delete(quoteAttachments).where(and(...predicates));
-
+  const removeFile = removeQuoteArtwork(false, async (args, attachment, pageDerivativeRows) => {
     try {
       const resolvedOriginal = attachment.fileRecordId
         ? await canonicalFileReadResolver.resolveOriginal(String(attachment.fileRecordId))
@@ -481,6 +402,7 @@ export async function registerAttachmentRoutes(
         }
       } catch (assetRefError) {
         console.error("[QuoteAttachments:DELETE] Asset reference check failed (non-blocking):", assetRefError);
+        return;
       }
 
       if (Number(quoteRefs) + Number(orderRefs) === 0 && !hasRemainingAssetLinksForFile && storageProvider) {
@@ -598,7 +520,8 @@ export async function registerAttachmentRoutes(
     }
 
     return true;
-  };
+  });
+  staffOperationsFor(app).register(removeFile);
 
   const persistQuoteAttachment = async (args: {
     quoteId: string;
@@ -607,8 +530,8 @@ export async function registerAttachmentRoutes(
     userName: string;
     description?: string | null;
     requestedTarget?: string | null;
-    thumbStatus?: string;
-    pageCountStatus?: string;
+    thumbStatus?: typeof quoteAttachments.$inferInsert.thumbStatus;
+    pageCountStatus?: typeof quoteAttachments.$inferInsert.pageCountStatus;
     source:
       | {
           kind: "buffer";
@@ -643,38 +566,7 @@ export async function registerAttachmentRoutes(
         resourceId: args.quoteId,
       },
       source: args.source,
-      persistLink: async (tx, stored) => {
-        const [created] = await tx.insert(quoteAttachments).values({
-          quoteId: args.quoteId,
-          quoteLineItemId: null,
-          organizationId: args.organizationId,
-          fileRecordId: stored.fileRecord.id,
-          uploadedByUserId: args.userId,
-          uploadedByName: args.userName,
-          description: args.description || null,
-          bucket: stored.storedObject.bucket ?? "titan-private",
-          fileName: stored.storedObject.originalFilename,
-          fileUrl: null,
-          fileSize: stored.storedObject.sizeBytes,
-          mimeType: stored.storedObject.mimeType,
-          originalFilename: stored.storedObject.originalFilename,
-          storedFilename: stored.storedObject.storedFilename,
-          relativePath: null,
-          storageProvider: null,
-          extension: stored.storedObject.extension,
-          sizeBytes: stored.storedObject.sizeBytes,
-          checksum: stored.storedObject.checksum,
-          thumbStatus: isEpsArtwork(stored.storedObject.originalFilename, stored.storedObject.mimeType) ? "thumb_failed" : (args.thumbStatus as any) ?? "uploaded",
-          thumbError: isEpsArtwork(stored.storedObject.originalFilename, stored.storedObject.mimeType) ? EPS_PREVIEW_UNSUPPORTED : null,
-          pageCountStatus: (args.pageCountStatus as any) ?? undefined,
-        }).returning();
-
-        if (!created) {
-          throw new Error("Failed to create quote attachment link");
-        }
-
-        return created;
-      },
+      persistLink: (tx, stored) => linkCanonicalQuoteArtwork(tx, args, stored.fileRecord.id, stored.storedObject),
     });
 
     void import("../workers/thumbnailWorker")
@@ -1602,17 +1494,7 @@ export async function registerAttachmentRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
 
-      const files = await db
-        .select()
-        .from(quoteAttachments)
-        .where(
-          and(
-            eq(quoteAttachments.quoteId, req.params.id),
-            isNull(quoteAttachments.quoteLineItemId),
-            eq(quoteAttachments.organizationId, organizationId)
-          )
-        )
-        .orderBy(desc(quoteAttachments.createdAt));
+      const files = await listQuoteAttachments(organizationId, req.params.id, false);
 
       const logOnce = createRequestLogOnce();
       // Enrich each attachment with signed URLs
@@ -1621,6 +1503,7 @@ export async function registerAttachmentRoutes(
       res.json({ success: true, data: enrichedFiles });
     } catch (error) {
       console.error("Error fetching quote files:", error);
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ error: error.message });
       res.status(500).json({ error: "Failed to fetch quote files" });
     }
   });
@@ -1866,30 +1749,11 @@ export async function registerAttachmentRoutes(
    */
   app.delete("/api/quotes/:id/files/:fileId", isAuthenticated, tenantContext, async (req: any, res) => {
     try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-
-      // Validate quote belongs to org (prevents cross-tenant access)
-      const [quote] = await db
-        .select({ id: quotes.id, status: quotes.status })
-        .from(quotes)
-        .where(and(eq(quotes.id, req.params.id), eq(quotes.organizationId, organizationId)))
-        .limit(1);
-      if (!quote) return res.status(404).json({ error: "Quote not found" });
-
-      if (!assertQuoteEditable(res, quote)) return;
-
-      const deleted = await deleteQuoteAttachmentWithCleanup({
-        organizationId,
-        quoteId: req.params.id,
-        attachmentId: req.params.fileId,
-        quoteLineItemId: null,
-      });
-
-      if (!deleted) return res.status(404).json({ error: "Quote attachment not found" });
-
-      res.json({ success: true });
+      const actor = staffActorFromRequest(req);
+      await withOperationalEventScope(() => db.transaction(tx => staffOperationsFor(app).execute(removeFile.id, actor, { quoteId: req.params.id, attachmentId: req.params.fileId }, tx)));
+      return res.json({ success: true });
     } catch (error) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ error: error.message });
       console.error("Error deleting quote file:", error);
       res.status(500).json({ error: "Failed to delete quote file" });
     }
@@ -2179,82 +2043,14 @@ export async function registerAttachmentRoutes(
     try {
       if (!assertInternalStaffUser(req, res)) return;
 
-      const { quoteId, attachmentId } = req.params;
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-      const userId = getUserId(req.user);
-
-      const parsed = portalAttachmentVisibilitySchema.safeParse(req.body);
-      if (!parsed.success) {
-        return res.status(400).json({ error: parsed.error.issues.map((issue) => issue.message).join("; ") || "Invalid portal visibility payload" });
-      }
-
-      const [quote] = await db
-        .select({ id: quotes.id })
-        .from(quotes)
-        .where(and(eq(quotes.id, quoteId), eq(quotes.organizationId, organizationId)))
-        .limit(1);
-      if (!quote) return res.status(404).json({ error: "Attachment not found" });
-
-      const [existing] = await db
-        .select()
-        .from(quoteAttachments)
-        .where(and(
-          eq(quoteAttachments.id, attachmentId),
-          eq(quoteAttachments.quoteId, quoteId),
-          eq(quoteAttachments.organizationId, organizationId),
-          isNull(quoteAttachments.quoteLineItemId)
-        ))
-        .limit(1);
-
-      if (!existing) return res.status(404).json({ error: "Attachment not found" });
-
-      const patch = normalizePortalVisibilityPatch(parsed.data);
-      const [updated] = await db
-        .update(quoteAttachments)
-        .set({
-          ...patch,
-          portalVisibilityUpdatedAt: new Date(),
-          portalVisibilityUpdatedBy: userId,
-          updatedAt: new Date(),
-        } as any)
-        .where(and(
-          eq(quoteAttachments.id, attachmentId),
-          eq(quoteAttachments.quoteId, quoteId),
-          eq(quoteAttachments.organizationId, organizationId),
-          isNull(quoteAttachments.quoteLineItemId)
-        ))
-        .returning();
-
-      try {
-        await db.insert(auditLogs).values({
-          organizationId,
-          userId,
-          userName: `${req.user?.firstName || ""} ${req.user?.lastName || ""}`.trim() || req.user?.email || null,
-          actionType: "portal_file_visibility.updated",
-          entityType: "quote_attachment",
-          entityId: attachmentId,
-          entityName: updated?.originalFilename || updated?.fileName || attachmentId,
-          description: patch.customerVisible
-            ? "Quote attachment marked visible in the customer portal."
-            : "Quote attachment hidden from the customer portal.",
-          oldValues: {
-            customerVisible: existing.customerVisible,
-            portalFileCategory: existing.portalFileCategory,
-            portalDisplayName: existing.portalDisplayName,
-            portalDescription: existing.portalDescription,
-          },
-          newValues: patch,
-          ipAddress: req.ip,
-          userAgent: req.get?.("user-agent") || null,
-        } as any);
-      } catch (auditError) {
-        console.error("[QuoteAttachments:PortalVisibility] Audit log failed:", auditError);
-      }
-
+      const actor = staffActorFromRequest(req);
+      const parsed = quoteVisibility.input.safeParse({ ...req.body, ...req.params });
+      if (!parsed.success) return res.status(400).json({ error: 'Invalid portal visibility payload' });
+      const updated = await db.transaction(tx => applyQuoteVisibility(actor, parsed.data, tx));
       const enriched = await enrichAttachmentWithUrls(updated);
       return res.json({ success: true, data: enriched });
     } catch (error) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ error: error.message });
       console.error("[QuoteAttachments:PortalVisibility] Error:", error);
       return res.status(500).json({ error: "Failed to update portal visibility" });
     }
@@ -2493,28 +2289,7 @@ export async function registerAttachmentRoutes(
         const organizationId = getRequestOrganizationId(req);
         if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
 
-        // Validate quote belongs to org
-        const [quote] = await db
-          .select({ id: quotes.id })
-          .from(quotes)
-          .where(and(eq(quotes.id, quoteId), eq(quotes.organizationId, organizationId)))
-          .limit(1);
-        if (!quote) return res.status(404).json({ error: "Quote not found" });
-
-        const [attachment] = await db
-          .select()
-          .from(quoteAttachments)
-          .where(
-            and(
-              eq(quoteAttachments.id, attachmentId),
-              eq(quoteAttachments.quoteId, quoteId),
-              isNull(quoteAttachments.quoteLineItemId),
-              eq(quoteAttachments.organizationId, organizationId)
-            )
-          )
-          .limit(1);
-
-        if (!attachment) return res.status(404).json({ error: "Attachment not found" });
+        const { row: attachment } = await scopedArtwork({ organizationId, quoteId, attachmentId });
 
         // Use resolver to get target file (currently returns original regardless of intent)
         const resolved = await resolveAttachmentDownloadTarget(attachment, downloadIntent);
@@ -2524,6 +2299,7 @@ export async function registerAttachmentRoutes(
         return res.redirect(`/objects/${resolved.objectPath}?download=1&filename=${encodeURIComponent(resolved.displayFilename)}`);
       } catch (error: any) {
         console.error("[QuoteAttachments:DOWNLOAD:PROXY] Error:", error);
+        if (error instanceof StaffOperationError) return res.status(error.status).json({ error: error.message });
         return res.status(500).json({ error: error.message || "Failed to download file" });
       }
     }
@@ -2535,31 +2311,11 @@ export async function registerAttachmentRoutes(
    */
   app.delete("/api/quotes/:quoteId/attachments/:attachmentId", isAuthenticated, tenantContext, async (req: any, res) => {
     try {
-      const { quoteId, attachmentId } = req.params;
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-
-      // Validate quote belongs to org (prevents cross-tenant access)
-      const [quote] = await db
-        .select({ id: quotes.id, status: quotes.status })
-        .from(quotes)
-        .where(and(eq(quotes.id, quoteId), eq(quotes.organizationId, organizationId)))
-        .limit(1);
-      if (!quote) return res.status(404).json({ error: "Quote not found" });
-
-      if (!assertQuoteEditable(res, quote)) return;
-
-      const deleted = await deleteQuoteAttachmentWithCleanup({
-        organizationId,
-        quoteId,
-        attachmentId,
-        quoteLineItemId: null,
-      });
-
-      if (!deleted) return res.status(404).json({ error: "Attachment not found" });
-
+      const actor = staffActorFromRequest(req);
+      await withOperationalEventScope(() => db.transaction(tx => staffOperationsFor(app).execute(removeFile.id, actor, { quoteId: req.params.quoteId, attachmentId: req.params.attachmentId }, tx)));
       return res.json({ success: true });
     } catch (error) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ error: error.message });
       console.error("[QuoteAttachments:DELETE] Error:", error);
       return res.status(500).json({ error: "Failed to delete quote attachment" });
     }
@@ -2576,13 +2332,7 @@ export async function registerAttachmentRoutes(
       if (!organizationId) return res.status(500).json({ message: 'Missing organization context' });
 
       // Verify quote access
-      const [quoteRow] = await db
-        .select({ id: quotes.id, quoteNumber: quotes.quoteNumber })
-        .from(quotes)
-        .where(and(eq(quotes.id, quoteId), eq(quotes.organizationId, organizationId)))
-        .limit(1);
-
-      if (!quoteRow) return res.status(404).json({ error: 'Quote not found' });
+      const quoteRow = await quoteArtworkScope({ organizationId, quoteId });
 
       // Collect all quote-level attachments
       const attachmentRows = await db
@@ -2714,6 +2464,7 @@ export async function registerAttachmentRoutes(
       await archive.finalize();
     } catch (error) {
       console.error('[QuoteAttachmentsZip:GET] Error:', error);
+      if (error instanceof StaffOperationError && !res.headersSent) return res.status(error.status).json({ error: error.message });
       if (!res.headersSent) {
         return res.status(500).json({ error: 'Failed to generate zip archive' });
       }
