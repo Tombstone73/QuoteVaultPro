@@ -1869,6 +1869,9 @@
     },
     {
       "idx":277,"version":"7","when":1797379200000,"tag":"0278_product_csv_sources","breakpoints":true
+    },
+    {
+      "idx":278,"version":"7","when":1797465600000,"tag":"0284_pricing_library_inputs","breakpoints":true
     }
   ]
 }

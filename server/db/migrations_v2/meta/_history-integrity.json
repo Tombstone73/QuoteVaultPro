@@ -1,11 +1,11 @@
 {
   "version": 1,
   "purpose": "CI trust anchor for immutable V2 migration history",
-  "entryCount": 272,
+  "entryCount": 273,
   "immutableThrough": {
-    "idx": 277,
-    "when": 1797379200000,
-    "tag": "0278_product_csv_sources"
+    "idx": 278,
+    "when": 1797465600000,
+    "tag": "0284_pricing_library_inputs"
   },
-  "canonicalSha256": "04d91774699484797bf6a56a4d7b4fbd4a7ba76bf8ba92579a73c389f7ef0684"
+  "canonicalSha256": "4f94744f345f0d3259116ac8c9c158fadc4e97f811ea4d72f3b56a09b9f3e42a"
 }

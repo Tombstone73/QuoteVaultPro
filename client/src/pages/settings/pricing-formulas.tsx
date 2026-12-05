@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef } from "react";
+import { PricingReviewInput } from '@/components/PricingReviewInput';
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   usePricingFormulas,
@@ -573,6 +574,7 @@ export default function PricingFormulasSettings() {
               <Button variant="outline" onClick={() => setIsCreateOpen(false)}>
                 Cancel
               </Button>
+              <PricingReviewInput kind="formula" fields={()=>buildFormulaSavePayload(formData)} />
               <Button
                 onClick={handleCreate}
                 disabled={!formData.name || !formData.code || createMutation.isPending}
@@ -690,6 +692,7 @@ export default function PricingFormulasSettings() {
             <Button variant="outline" onClick={() => setEditingFormula(null)}>
               Cancel
             </Button>
+            {editingFormula && <PricingReviewInput kind="formula" id={editingFormula.id} fields={()=>buildFormulaSavePayload(formData)} />}
             <Button
               onClick={handleUpdate}
               disabled={!formData.name || !formData.code || updateMutation.isPending}

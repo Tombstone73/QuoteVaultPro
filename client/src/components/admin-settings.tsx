@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef } from "react";
+import { PricingReviewInput } from '@/components/PricingReviewInput';
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { apiRequest, queryClient } from "@/lib/queryClient";
 import { submitReviewedEmail } from '@/lib/reviewedEmail';
@@ -5030,6 +5031,7 @@ export default function AdminSettings() {
                           )}
                         />
                         <DialogFooter>
+                          <PricingReviewInput kind="template" fields={()=>formulaTemplateForm.getValues()} />
                           <Button type="submit" disabled={addFormulaTemplateMutation.isPending}>
                             {addFormulaTemplateMutation.isPending ? "Adding..." : "Add Template"}
                           </Button>
@@ -5167,6 +5169,7 @@ export default function AdminSettings() {
                                           )}
                                         />
                                         <DialogFooter>
+                                          <PricingReviewInput kind="template" id={template.id} fields={()=>editFormulaTemplateForm.getValues()} />
                                           <Button type="submit" disabled={updateFormulaTemplateMutation.isPending}>
                                             {updateFormulaTemplateMutation.isPending ? "Updating..." : "Update Template"}
                                           </Button>

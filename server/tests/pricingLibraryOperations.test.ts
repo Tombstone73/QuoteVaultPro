@@ -20,7 +20,6 @@ jest.unstable_mockModule('../storage/shared.repo',()=>({SharedRepository:class {
   async deleteFormulaTemplate(org:string,id:string){writes.push({org,id});}
 }}));
 jest.unstable_mockModule('../services/assistant/assistantToolAdapters',()=>({createStage2AssistantToolAdapters:()=>({})}));
-jest.unstable_mockModule('../services/assistant/operatorCapabilityBindings',()=>({createOperatorCapabilityBindings:()=>[]}));
 const app=express(); app.use(express.json());
 const auth:express.RequestHandler=(req,_res,next)=>{Object.assign(req,{user:{id:'staff'},orgRole:req.get('role')??'admin',organizationId:req.get('org')??'shop'});next();};
 const admin:express.RequestHandler=(req,res,next)=>{if(req.orgRole==='admin')next();else res.sendStatus(403);};
@@ -35,9 +34,10 @@ test('staff pricing endpoints preserve stored costs and editor expression, tenan
   await request(app).get(path).set('org','other').expect(404);
   await request(app).delete('/api/formula-templates/template').set('role','employee').expect(403);
   const patch={expression:'existing staff editor',organizationId:'forged'};
-  await request(app).patch(path).send(patch).expect(200);
-  expect(writes).toContainEqual({org:'shop',id:'formula',patch:{expression:patch.expression}});
-  expect(audit).toContainEqual(expect.objectContaining({userId:'staff',organizationId:'shop',oldValues:stored,newValues:{...stored,expression:patch.expression}}));
+  await request(app).patch(path).send(patch).expect(400);
+  await request(app).patch(path).send({name:'Changed'}).expect(200);
+  expect(writes).toContainEqual({org:'shop',id:'formula',patch:{name:'Changed'}});
+  expect(audit).toContainEqual(expect.objectContaining({userId:'staff',organizationId:'shop',oldValues:stored,newValues:{...stored,name:'Changed'}}));
   await request(app).delete('/api/formula-templates/template').expect(200);
   expect(audit).toContainEqual(expect.objectContaining({actionType:'DELETE',oldValues:template,newValues:null}));
 });
@@ -45,7 +45,7 @@ test('staff pricing endpoints preserve stored costs and editor expression, tenan
 test('gateway dispatch reads and prepares concrete reviews but cannot write, evaluate, supply a tenant, or assume admin',async()=>{
   const {createCleanCapabilityGateway}=await import('../services/assistant/cleanCapabilityGateway');
   const gateway=createCleanCapabilityGateway({vision:false,staffOperations:staffOperationsFor(app)});
-  const call=(operation:string,args:object,role='admin',org='shop',toolName='application.dispatch')=>gateway.execute({toolName,arguments:toolName==='application.inspect'?{operation}:{operation,arguments:args},context:{scope:{organizationId:org,userId:'staff'},actor:{organizationRole:role},permissions:['assistant.internal_staff']} as never});
+  const call=(operation:string,args:object,role='admin',org='shop',toolName='application.dispatch')=>gateway.execute({toolName,arguments:toolName==='application.inspect'?{operation}:{operation,arguments:args},context:{scope:{organizationId:org,userId:'staff'},actor:{userId:'staff',organizationRole:role},permissions:['assistant.internal_staff']} as never});
   const start=[audit.length,writes.length];
   expect(await call('pricing.formula_products',{id:'formula'},'employee')).toMatchObject({status:'succeeded',result:{data:{formula:stored,products:[product]}}});
   expect(await call('pricing.edit_formula',{},'admin','shop','application.inspect')).toMatchObject({result:{data:{choices:{activeRecords:[{id:'formula',name:stored.name}]}}}});

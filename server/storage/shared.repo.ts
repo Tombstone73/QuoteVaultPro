@@ -923,9 +923,11 @@ export class SharedRepository {
             return [];
         }
 
-        // Find all products that use this exact formula within the organization
-        const allProducts = await this.dbInstance.select().from(products).where(and(eq(products.isActive, true), eq(products.organizationId, organizationId)));
-        return allProducts.filter(product => product.pricingFormula === template.formula);
+        return this.getProductsByTemplateExpression(organizationId, template.formula);
+    }
+
+    async getProductsByTemplateExpression(organizationId: string, expression: string): Promise<Product[]> {
+        return this.dbInstance.select().from(products).where(and(eq(products.isActive, true), eq(products.organizationId, organizationId), eq(products.pricingFormula, expression)));
     }
 
     // Email settings operations (tenant-scoped)
