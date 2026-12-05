@@ -163,7 +163,7 @@ test('manual shipping decision stays unchanged until human GO; repeated GO does 
   expect(fetchMock).not.toHaveBeenCalled(); expect(credentials).not.toHaveBeenCalled();
 });
 
-test('carrier GO: saved destination, fresh rates, reviewed charge, single purchase and void; repeated confirmations never call UPS again', async () => {
+test.each(['reviewed','browser'])('%s carrier submission: committed claim, purchase and void, no double billing', async transport => {
   const prepare = await mountReviews();
   await db.delete(upsPackageLabels).where(eq(upsPackageLabels.purchaseId,purchaseId));
   await db.delete(upsLabelPurchases).where(eq(upsLabelPurchases.id,purchaseId));
@@ -197,6 +197,17 @@ test('carrier GO: saved destination, fresh rates, reviewed charge, single purcha
   await stale.go().expect(409);await db.update(companySettings).set({upsShippingHandlingFeeCents:250}).where(eq(companySettings.organizationId,org));
   const bill=await select();await bill.go().expect(200);await bill.go().expect(200);
   expect((await db.select().from(orders).where(eq(orders.id,orderId)))[0].shippingCents).toBe(1450);
+  if(transport==='browser'){
+    const postBuy=()=>request(app).post(`/api/fulfillment/shipments/${shipmentId}/ups-labels/purchase`).send({quoteId:offer.quoteId,optionId:offer.optionId});
+    await failSubmissionCommit(postBuy);expect(urls.filter(u=>u.endsWith('/ship'))).toHaveLength(0);
+    const bought=await postBuy().expect(201);expect(bought.body.data).toMatchObject({carrierCostCents:1237,carrierCurrency:'USD',mappingRequired:false});
+    const id=bought.body.data.attemptId, postCancel=()=>request(app).post(`/api/fulfillment/shipments/${shipmentId}/ups-labels/${id}/void`);
+    await postBuy().expect(409);expect(urls.filter(u=>u.endsWith('/ship'))).toHaveLength(1);
+    await failSubmissionCommit(postCancel);expect(urls.filter(u=>u.includes('/void/'))).toHaveLength(0);
+    await postCancel().expect(200);const replay=await postCancel().expect(200);expect(replay.body).toEqual({success:true,data:{status:'VOID_ACCEPTED',carrierCreditConfirmed:false}});
+    expect(urls.filter(u=>u.includes('/void/'))).toHaveLength(1);expect((await db.select().from(orders).where(eq(orders.id,orderId)))[0].shippingCents).toBe(1450);
+    expect((await db.execute(sql`select operation from ups_staff_submissions where organization_id=${org} and origin='browser' and plan_id is null and state='succeeded' and purchase_id=${id} order by operation`)).rows).toEqual([{operation:'ups.purchaseLabel'},{operation:'ups.voidLabel'}]);return;
+  }
   const buy=await prepare('ups.purchaseLabel',offer);expect(urls.some(u=>u.endsWith('/ship'))).toBe(false);
   const before=urls.length; await failSubmissionCommit(buy.go);
   expect(urls).toHaveLength(before);expect((await db.execute(sql`select id from ups_staff_submissions where organization_id=${org}`)).rows).toHaveLength(0);
@@ -287,6 +298,14 @@ test('timeout remains uncertain; no retry, local reversal or replacement unlock 
     reason: 'QA', items: [{ orderLineItemId: randomUUID(), quantity: 1 }], actorUserId: actor });
   expect(result).toMatchObject({ ok: false, code: 'UPS_VOID_UNRESOLVED' });
   expect((await request(app).post(externalEndpoint()).send({ reason: 'Unknown still' })).body.code).toBe('UPS_VOID_RECONCILIATION_REQUIRED');
+});
+test('browser recovery refuses a stale native submission without credentials or carrier contact',async()=>{
+  await losePostCommitWake(async()=>{await postVoid().expect(409);});
+  await db.execute(sql`update ups_staff_submissions set created_at=now()-interval '1 hour' where organization_id=${org}`);
+  await db.update(upsLabelPurchases).set({updatedAt:new Date('2031-01-01')}).where(eq(upsLabelPurchases.id,purchaseId));
+  const {recoverQueuedUpsSubmissions}=await import('../services/ups/upsStaffSubmissions');await recoverQueuedUpsSubmissions();
+  expect((await db.execute(sql`select state from ups_staff_submissions where organization_id=${org}`)).rows).toEqual([{state:'blocked'}]);
+  expect(credentials).not.toHaveBeenCalled();expect(fetchMock).not.toHaveBeenCalled();
 });
 
 test('human GO timeout produces an unresolved receipt, not a successful void or a second carrier call', async () => {

@@ -62,7 +62,8 @@ import { shippingDocumentTypeSchema } from '@shared/shippingDocuments';
 import { fulfillmentProductionOverrideSchema } from '@shared/fulfillmentProductionOverride';
 import { UpsRateRejection } from '../services/ups/upsRates';
 import archiver from 'archiver';
-import { buyUpsLabel, voidUpsLabel, getUpsLabelHistory, readUpsLabelArchive, readUpsLabelEvidence, readUpsPackageLabel,
+import { attendedUpsResult } from '../services/ups/upsStaffSubmissions';
+import { readUpsLabelArchive, readUpsLabelEvidence, readUpsPackageLabel,
   UpsPurchaseRejectedError } from '../services/ups/upsLabels';
 import { getUpsProfitabilityReport, upsProfitabilityCsv } from '../services/ups/upsProfitability';
 import { completeUpsAuthorization, startUpsAuthorization,
@@ -264,9 +265,8 @@ export function registerFulfillmentRoutes(
     catch (error) { return upsFailure(res, error, 'Could not load UPS label history.'); }
   });
   app.post('/api/fulfillment/shipments/:shipmentId/ups-labels/purchase', isAuthenticated, tenantContext, async (req: any, res) => {
-    // Attended native requests wait for the actual UPS outcome; they do not run inside an AI confirmation transaction.
-    try { const input = upsPurchaseBody.parse(req.body), a=staffActorFromRequest(req); return res.status(201).json({ success: true,
-      data: await buyUpsLabel(a.organizationId,req.params.shipmentId,input,a.userId) }); }
+    try { const input = upsPurchaseBody.parse(req.body); return res.status(201).json({ success: true,
+      data: await attendedUpsResult('ups.purchaseLabel',()=>invoke(req,ups.purchase,{shipmentId:req.params.shipmentId,...input})) }); }
     catch (error) { return upsFailure(res, error, 'UPS label purchase needs investigation. Refresh the attempt history before taking another action.'); }
   });
   app.post('/api/fulfillment/shipments/:shipmentId/ups-labels/:purchaseId/map-packages', isAuthenticated, tenantContext, async (req: any, res) => {
@@ -288,10 +288,7 @@ export function registerFulfillmentRoutes(
     } catch (error) { return upsFailure(res, error, 'Could not retire the sample label.'); }
   });
   app.post('/api/fulfillment/shipments/:shipmentId/ups-labels/:purchaseId/void', isAuthenticated, tenantContext, requireOrgOwnerAdmin, async (req: any, res) => {
-    try { const a=staffActorFromRequest(req);
-      if(!await ups.voidLabel.available(a))return res.status(403).json({success:false,message:'Organization owner or admin required.'});
-      if(!(await getUpsLabelHistory(a.organizationId,req.params.shipmentId)).some(p=>p.id===req.params.purchaseId))return res.status(404).json({success:false,code:'NOT_FOUND',message:'UPS label not found.'});
-      return res.json({ success: true, data: await voidUpsLabel(a.organizationId,req.params.purchaseId,a.userId) }); }
+    try { return res.json({success:true,data:await attendedUpsResult('ups.voidLabel',()=>invoke(req,ups.voidLabel,{shipmentId:req.params.shipmentId,purchaseId:req.params.purchaseId}))}); }
     catch (error) { return upsFailure(res, error, 'UPS void outcome needs investigation.'); }
   });
   app.post('/api/fulfillment/shipments/:shipmentId/ups-labels/:purchaseId/external-cancellation', isAuthenticated, tenantContext, requireOrgOwnerAdmin, async (req: any, res) => {
