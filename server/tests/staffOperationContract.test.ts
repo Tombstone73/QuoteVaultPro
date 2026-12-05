@@ -46,6 +46,19 @@ test('a late native route is discoverable and callable through the existing gate
   expect(invalid).toMatchObject({ status: 'rejected', validationIssuePaths: ['id'], validationIssueCodes: ['invalid_type'] });
 });
 
+test('dispatch rejects a browser-only input before invoking the native reader', async () => {
+  const registry = staffOperationsFor(express());
+  const read = jest.fn(() => ({ id: 'north' }));
+  registry.register(defineStaffRead({ ...base,
+    input: base.input.extend({ browserFormat: z.literal('download').optional() }),
+    dispatchInput: () => base.input, read }));
+  const input = { id: 'north', browserFormat: 'download' };
+  expect((await registry.inspect(base.id, owner)).inputSchema.properties).not.toHaveProperty('browserFormat');
+  await expect(registry.readWithReceipt(base.id, owner, input)).rejects.toMatchObject({ status: 400 });
+  expect(read).not.toHaveBeenCalled();
+  await expect(registry.read(base.id, owner, input)).resolves.toEqual({ id: 'north' });
+});
+
 test.each([true, false])('native module registered once; consumer captured before mount: %s', async early => {
   const app = express();
   app.use((req, _res, next) => { req.user = { id: owner.userId }; req.organizationId = owner.organizationId; req.orgRole = 'owner'; next(); });

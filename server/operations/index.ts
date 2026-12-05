@@ -30,6 +30,9 @@ export interface StaffOperationActor {
 export class StaffOperationError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
 }
+export class StaffOperationUnavailable extends StaffOperationError {
+  constructor() { super(404,'Staff operation unavailable'); }
+}
 
 export class StaffInputValidationError extends StaffOperationError {
   readonly issues: { path: string; code: string }[];
@@ -220,13 +223,14 @@ export class StaffOperationRegistry {
     requireActor(actor);
     if (this.checkMembership && !await this.checkMembership(actor, tx)) throw new StaffOperationError(403, 'Current staff membership required');
     const op = this.operations.get(id);
-    if (!op || !(await op.available(actor, tx))) throw new StaffOperationError(404, 'Staff operation unavailable');
+    if (!op || !(await op.available(actor, tx))) throw new StaffOperationUnavailable();
     return op;
   }
 
   async inspect(id: string, actor: StaffOperationActor) {
     const op = await this.lookup(id, actor);
-    return { ...summary(op), inputSchema: zodToJsonSchema(op.kind === 'protected' && op.inputForActor ? op.inputForActor(actor) : op.input), choices: await op.choices?.(actor) ?? {} };
+    const schema = op.kind === 'read' ? op.dispatchInput?.(actor) : op.inputForActor?.(actor);
+    return { ...summary(op), inputSchema: zodToJsonSchema(schema ?? op.input), choices: await op.choices?.(actor) ?? {} };
   }
 
   async authorizeReceipt(id: string, actor: StaffOperationActor, snapshot: StaffOperationPreview, tx?: StaffOperationTransaction) {
@@ -256,8 +260,14 @@ export class StaffOperationRegistry {
   }
 
   async readWithReceipt(id:string, actor:StaffOperationActor, raw:unknown) {
-    const native=await this.read(id,actor,raw), op=this.operations.get(id);
-    const data=op?.kind==='read' && op.projectForDispatch ? op.projectForDispatch(actor,native) : native;
+    const op=await this.lookup(id,actor);
+    if(op.kind!=='read') throw new StaffOperationError(400,'Operation is not a read');
+    if(op.dispatchInput){
+      const validated=await op.dispatchInput(actor).safeParseAsync(raw);
+      if(!validated.success) throw new StaffInputValidationError(validated.error);
+    }
+    const native=await op.read(actor,await this.authorizedInput(op,actor,raw));
+    const data=op.projectForDispatch ? op.projectForDispatch(actor,native) : native;
     let receipt:ReadReceipt|null=null;
     if (op?.kind==='read' && op.evidence) try {
       const projection=readProjectionSchema.parse(op.evidence.capture(data,raw,actor)), version=op.evidence.version;
