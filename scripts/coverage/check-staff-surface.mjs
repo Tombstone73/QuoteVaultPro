@@ -1,0 +1,103 @@
+import fs from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { census } from './staff-surface.mjs';
+
+const root = fileURLToPath(new URL('../../', import.meta.url));
+export function normalRegistration({testDirectMount=false} = {}) {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => /^(path|systemroot|windir|temp|tmp|home|userprofile)$/i.test(k)));
+  const result = spawnSync(process.execPath, ['--import', 'tsx', 'scripts/coverage/mounted-operations.ts', ...(testDirectMount ? ['--test-direct-mount'] : [])], {
+    cwd:root, encoding:'utf8', timeout:180000, maxBuffer:8_000_000,
+    env:{...env, NODE_ENV:'test', AUTH_PROVIDER:'standard', DATABASE_URL:'postgres://unused:unused@127.0.0.1:1/census', SESSION_SECRET:'offline-census-only', DOTENV_CONFIG_PATH:'__nonexistent_census_env__'},
+  });
+  const json = result.stdout?.split(/\r?\n/).find(s => s.startsWith('CENSUS_RESULT '));
+  if (result.status !== 0 || !json) throw Error(`normal registration failed: ${result.error ?? result.stderr ?? result.status}`);
+  return JSON.parse(json.slice(14));
+}
+
+export function classify(r) {
+  if (r.path.includes('?') && !r.path.endsWith(':id?')) return ['unknown', 'unresolved path expression'];
+  if (r.refusal) return ['disabled', 'handler only returns a fixed refusal: '+r.refusal];
+  if (r.aliasOf) return ['alias', 'same path-array registration and handler as ' + r.aliasOf];
+  if (r.at.includes('/platform.ts:')) {
+    const roles = r.guards.includes('requirePlatformAdminOr404') ? 'platform administrator' : r.guards.includes('requirePlatformOperatorOr404') ? 'platform administrator or developer' : null;
+    return roles ? ['platform-only', `fresh DB platform flag required: ${roles}; tenant roles do not confer authority`] : ['unknown','platform bootstrap or reauthentication: no tenant role inferred'];
+  }
+  if (r.at.includes('epsCallback.routes') || /\/(?:webhook|callback)$/.test(r.path) || r.guards.includes('bridgeAuth')) return ['callback', 'provider callback path, EPS registrar or bridge agent authentication'];
+  if (/\/(?:localAuth|replitAuth)\.ts:|\/(?:auth\.routes|debug\.routes|platform|mcpBugReports\.routes)\.ts:/.test(r.at) || ['*','/api/health','/objects/health'].includes(r.path)) return ['infra', 'auth, platform, protocol, diagnostics, health or preflight registrar'];
+  if (r.at.includes('/portal.routes.ts:') && (r.guards.includes('authorizeStaffPreviewPayment') || r.guards.includes('...portalPricingPreviewMiddlewares') || (r.method==='GET' && r.guards.includes('denyStaffPreviewMutations')))) return ['unknown', 'portal context permits a staff-preview branch; actor-specific business equivalence unreviewed'];
+  if (/^\/api\/(?:portal\/proof\/|guest\/|shared\/reports\/)/.test(r.path) || r.guards.some(g=>/portalContext|\.\.\.portal(?:Payment|PricingPreview)?Middlewares/.test(g)) || /\/(?:invites|customerPortalInvitePublic\.routes)\.ts:/.test(r.at)) return ['external', 'portal context, token endpoint or public invite registrar'];
+  if (/\/(?:developerPortalImpersonation\.routes|assistantExecution\.routes|assistant\.routes)\.ts:/.test(r.at)) return ['infra', 'diagnostic impersonation or Assistant conversation/review transport; not the underlying tenant action'];
+  if (r.guards.some(g => /tenantContext|isAuthenticated|assertInternalUser|requireOrg/.test(g))) return ['business-candidate', 'authenticated native route; semantic equivalence and eligibility not inferred'];
+  return ['unknown', 'no reviewed exclusion or recognized staff guard'];
+}
+
+const key = r => `${r.method} ${r.path}`;
+export function compare(c, mounted) {
+  const staticKeys = new Set(c.routes.map(key)), live = new Set(mounted.paths), owners = new Map(), errors = [...c.issues, ...mounted.unresolved];
+  const kinds = new Map(mounted.contracts.map(op=>[op.id,op.kind]));
+  for (const op of mounted.contracts) {
+    if (!op.transports?.length) errors.push(`contract has no native transport: ${op.id}`);
+    for (const t of op.transports ?? []) {
+      const k = key(t);
+      if (!staticKeys.has(k) || !live.has(k)) errors.push(`contract without confirmed native mount: ${op.id} -> ${k}`);
+      owners.set(k,[...(owners.get(k) ?? []),op.id]);
+    }
+  }
+  for (const k of live) if (!staticKeys.has(k)) errors.push(`mounted but missing from source census: ${k}`);
+  const rows = c.routes.map(r => {
+    const k = key(r), declared = owners.get(k) ?? (r.aliasOf && owners.get(r.aliasOf)) ?? [];
+    const proof = (r.proxy ?? []).filter(p=>declared.includes(p.id) && p.kind===kinds.get(p.id) && live.has(k) && mounted.paths.filter(path=>path===k).length===1 && !r.at.includes('/platform.ts:'));
+    const ids = [...new Set(proof.map(p=>p.id))];
+    let [category, why] = classify(r);
+    if (r.at.includes('/platform.ts:') && declared.length) errors.push(`tenant registry declares platform transport without separate platform-authority proof: ${k}`);
+    if (ids.length && ['business-candidate','unknown'].includes(category)) { category='verified-proxy'; why='mounted handler dispatches the declared ID on the native per-app registry'; }
+    return {key:k, category, why, at:r.at, live:live.has(k), ids, declared, proof, guards:r.guards.join(', ')};
+  });
+  const integrityErrors = [...errors];
+  for (const r of rows) {
+    for(const id of r.declared) if(!r.ids.includes(id)) errors.push(`declared but no verified handler -> native dispatch: ${r.key} -> ${id} @ ${r.at}`);
+    if (!r.declared.length && ['unknown','business-candidate'].includes(r.category)) errors.push(`${r.category} without normal contract: ${r.key} @ ${r.at}`);
+  }
+  return {rows, errors, integrityErrors};
+}
+
+export function linkUi(ui, rows) {
+  const normalize = s => s.replace(/:[\w]+/g, ':param');
+  const index = new Map();
+  for (const r of rows) { const k=normalize(r.key); index.set(k,[...new Set([...(index.get(k) ?? []), r.key])]); }
+  return ui.map(site => {
+    const [kind,,fn,transport] = site;
+    if (kind === 'page') return ['navigation', ...site];
+    if (kind === 'event' && site[5]) return [site[5][0],...site];
+    if (kind === 'api-reference') return ['path-reference',...site];
+    if (kind !== 'call' || !transport) return [kind === 'call' && /^use/.test(fn) ? 'unresolved-hook' : 'unresolved-'+kind,...site];
+    const matches = index.get(normalize(transport)) ?? [];
+    return [matches.length === 1 ? 'transport-reference' : 'unresolved-transport',matches,...site];
+  });
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const c = census(root);
+  let mounted;
+  try { mounted = normalRegistration(); }
+  catch (e) {
+    // Never turn a failed mount into zero contracts or silently lose the independent evidence.
+    console.error(e.message);
+    mounted = {contracts:[], paths:[], unresolved:['NORMAL MOUNT FAILED: contract coverage unavailable']};
+  }
+  const {rows, errors, integrityErrors} = compare(c,mounted), ui=linkUi(c.ui,rows);
+  const counts = values => Object.fromEntries([...new Set(values)].sort().map(v => [v,values.filter(x=>x===v).length]));
+  const mountOK = !mounted.unresolved.includes('NORMAL MOUNT FAILED: contract coverage unavailable');
+  const summary = {occurrences:rows.length, distinctTransports:new Set(rows.map(r=>r.key)).size, liveTransports:mountOK ? new Set(mounted.paths).size : null, declaredContracts:mountOK ? mounted.contracts.length : null, verifiedProxyTransports:mountOK ? new Set(rows.filter(r=>r.ids.length).map(r=>r.key)).size : null, distinctStaffCandidateTransports:new Set(rows.filter(r=>['unknown','business-candidate','verified-proxy'].includes(r.category)).map(r=>r.key)).size, routeClasses:counts(rows.map(r=>r.category)), uiSites:counts(c.ui.map(r=>r[0])), uiClasses:counts(ui.map(r=>r[0])), routeCheckFailures:errors.length};
+  console.log(JSON.stringify(summary,null,2));
+  const report = [JSON.stringify(summary), ...rows.map(r => JSON.stringify(['route',r.key,r.category,r.at,r.why,r.guards,mountOK ? r.live : null,r.ids,r.declared,r.proof])), ...mounted.contracts.map(op=>JSON.stringify(['contract',op])), ...c.middleware.map(r=>JSON.stringify(['middleware',...r])), ...ui.map(r=>JSON.stringify(['ui',...r])), ...errors.map(e=>JSON.stringify(['gap',e]))].join('\n')+'\n';
+  const dest = new URL('./staff-surface.evidence.jsonl',import.meta.url);
+  if (process.argv.includes('--write-evidence') && mountOK) fs.writeFileSync(dest,report);
+  else if (!fs.existsSync(dest) || fs.readFileSync(dest,'utf8').replaceAll('\r\n','\n') !== report) { console.error('Staff surface evidence drift; regenerate and review.'); process.exitCode=1; }
+  const blocking = process.argv.includes('--check-drift') ? integrityErrors : errors;
+  if (blocking.length) {console.error(blocking.slice(0,8).join('\n')); process.exitCode=1;}
+  if (!process.argv.includes('--check-drift') && ui.some(r=>r[0].startsWith('unresolved-'))) {
+    console.error('Unresolved UI evidence remains; see uiClasses and individual source locations.'); process.exitCode=1;
+  }
+}

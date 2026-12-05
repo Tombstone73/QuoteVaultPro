@@ -1,0 +1,87 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import express from 'express';
+import { z } from 'zod';
+import { staffOperationsFor, defineStaffRead } from '../../server/operations';
+import { census } from './staff-surface.mjs';
+import { compare, linkUi, normalRegistration } from './check-staff-surface.mjs';
+import { expressTransports } from './express-transports.mjs';
+import { fileURLToPath } from 'node:url';
+import { readFileSync } from 'node:fs';
+
+test('direct mount bypass and stale normal registration fail in opposite directions', () => {
+  const app = express(), router = express.Router();
+  const registry = staffOperationsFor(app);
+  const fixture = (id:string,path:string) => defineStaffRead({id,transports:[{method:'GET',path}],description:id,
+    input:z.object({}).strict(),available:()=>true,authorize:()=>{},read:()=>({})});
+  registry.register(fixture('sample.read','/api/sample'));
+  registry.register(fixture('sample.retired','/api/retired'));
+  router.get('/sample', (_req,res)=>res.end());
+  router.post(['/bypass','/alias'], (_req,res)=>res.end()); // actual unregistered transport
+  app.use('/api',router);
+  const source = `const router=express.Router(); router.get('/sample',isAuthenticated,handle); router.post(['/bypass','/alias'],isAuthenticated,handle); app.use('/api',router);`;
+  const native = census(fileURLToPath(new URL('../../',import.meta.url)),new Map([['server/index.ts',source]]));
+  const {rows,errors} = compare(native,{...expressTransports(app),contracts:registry.coverage()});
+  assert.deepEqual(errors,[`contract without confirmed native mount: sample.retired -> GET /api/retired`,`declared but no verified handler -> native dispatch: GET /api/sample -> sample.read @ server/index.ts:1`,`business-candidate without normal contract: POST /api/bypass @ server/index.ts:1`]);
+  assert.equal(rows.find(r=>r.key==='POST /api/alias').category,'alias');
+  assert.deepEqual(rows.find(r=>r.key==='GET /api/sample').ids,[]);
+  assert.deepEqual(linkUi([['call','client.ts:2','apiRequest','POST /api/bypass']],rows)[0].slice(0,2),['transport-reference',['POST /api/bypass']]);
+});
+
+test('registered variant writers lose all proxy credit when only their native handler calls revert to direct storage', async(t)=>{
+  const root=fileURLToPath(new URL('../../',import.meta.url)), file='server/routes/products.routes.ts';
+  const source=readFileSync(new URL('../../'+file,import.meta.url),'utf8');
+  const {registerProductRoutes}=await import('../../server/routes/products.routes');
+  const app=express(), gate=(_req:unknown,_res:unknown,next:()=>void)=>next();
+  registerProductRoutes(app,{isAuthenticated:gate,isAdmin:gate,isAdminOrOwner:gate,requireOrgOwnerAdmin:gate,tenantContext:gate});
+  const contracts=staffOperationsFor(app).coverage().filter(c=>c.id==='products.edit_variant').map(op=>({...op,kind:staffOperationsFor(app).kindOf(op.id)}));
+  assert.equal(contracts.length,1);
+  const mounted={...expressTransports(app),contracts};
+  const checks=(src:string)=>{
+    const native=census(root,new Map([[file,src]]));
+    return compare(native,mounted).rows.filter(r=>r.declared.includes('products.edit_variant'));
+  };
+  const valid=checks(source);
+  assert.equal(valid.length,3);
+  assert.ok(valid.every(r=>r.ids.includes('products.edit_variant')&&r.proof.some(p=>p.via.some(v=>v.includes('writeProduct')))));
+  const mutated=source.replace(/writeProduct\(req,'products\.edit_variant',\{[^\n;]*?kind:'(create|update|delete)'[^\n;]*?\}\)/g,(_s,kind)=>`storage.${kind}ProductVariant(req.body)`);
+  const bypass=checks(mutated);
+  assert.equal(bypass.length,3);
+  assert.ok(bypass.every(row=>row.live && row.declared.length===1 && !row.ids.length));
+  const {db}=await import('../../server/db');
+  const tx=Object.freeze({});
+  t.mock.method(db,'transaction',async (work:Function)=>work(tx));
+  const observed=t.mock.method(staffOperationsFor(app),'execute'); // call through, not a replacement gateway
+  for (const {method,path} of contracts[0].transports) {
+    const route=app._router.stack.find((s:any)=>s.route?.path===path && s.route.methods[method.toLowerCase()]).route;
+    const res:any={status(){return this;},json(){return this;}};
+    await route.stack.at(-1).handle({user:{id:'actor'},organizationId:'org',actorOrgRole:'member',params:{id:'variant',productId:'product'},get:()=>null,body:{}},res);
+  }
+  assert.deepEqual(observed.mock.calls.map(c=>[c.arguments[0],(c.arguments[2] as any).change.kind,c.arguments[3]===tx]),[['products.edit_variant','create',true],['products.edit_variant','update',true],['products.edit_variant','delete',true]]);
+});
+
+test('every mounted platform management route denies org owner without current DB platform flags',async(t)=>{
+  const {registerPlatformRoutes}=await import('../../server/routes/platform'),{db}=await import('../../server/db');
+  const app=express();registerPlatformRoutes(app);
+  const denied=t.mock.method(db,'select',()=>({from:()=>({where:()=>({limit:async()=>[{isPlatformAdmin:false,isPlatformDeveloper:false}]})})}));
+  const routes=app._router.stack.find((s:any)=>s.handle?.stack)?.handle.stack.filter((s:any)=>s.route).map((s:any)=>s.route);
+  assert.ok(routes.length>=20);
+  for(const route of routes){
+    if(['/bootstrap-admin','/reauth'].includes(route.path))continue;
+    const gate=route.stack[0].handle;
+    assert.match(gate.name,/^requirePlatform(Admin|Operator)Or404$/);
+    let status=0,advanced=false;
+    await gate({user:{id:'tenant-owner',role:'owner',isPlatformAdmin:true},orgRole:'owner',isAuthenticated:()=>true},{status(n:number){status=n;return this;},json(){}},()=>{advanced=true;});
+    assert.equal(status,404,route.path);assert.equal(advanced,false);
+  }
+  assert.equal(denied.mock.callCount(),routes.length-2);
+  assert.equal(staffOperationsFor(app).coverage().length,0);
+});
+
+test('ordinary full application detects extra Express endpoint with untouched gateway and registry', () => {
+  const native=census(fileURLToPath(new URL('../../',import.meta.url)));
+  const mounted=normalRegistration({testDirectMount:true});
+  assert.ok(mounted.contracts.length>0,'must exercise the real application registration');
+  const {integrityErrors}=compare(native,mounted);
+  assert.ok(integrityErrors.includes('mounted but missing from source census: POST /api/census-direct-mount-probe'));
+});

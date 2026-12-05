@@ -1,0 +1,237 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import ts from 'typescript';
+import {nativeProxyTracer} from './native-proxy.mjs';
+
+const walk = (node, visit) => { visit(node); ts.forEachChild(node, child => walk(child, visit)); };
+const text = n => n?.getText().replace(/\s+/g, ' ') ?? '';
+const line = n => n.getSourceFile().getLineAndCharacterOfPosition(n.getStart()).line + 1;
+const loc = n => `${n.getSourceFile().fileName}:${line(n)}`;
+const verbs = /^(get|post|put|patch|delete|all|head|options)$/;
+const unwrap = n => n && (ts.isAsExpression(n) || ts.isParenthesizedExpression(n)) ? unwrap(n.expression) : n;
+
+// Resolve only same-file, uniquely bound handlers. A state setter is evidence about the
+// immediate action, not proof that a downstream effect never persists a change.
+function eventEvidence(sf) {
+  const defs = new Map(), setters = new Map();
+  function add(map,k,v) { map.set(k,map.has(k) ? null : v); }
+  walk(sf,n => {
+    if (ts.isFunctionDeclaration(n) && n.name) add(defs,n.name.text,n.body);
+    if (!ts.isVariableDeclaration(n) || !n.initializer) return;
+    if (ts.isIdentifier(n.name)) add(defs,n.name.text,n.initializer);
+    if (ts.isArrayBindingPattern(n.name) && ts.isCallExpression(n.initializer) && /^(React\.)?useState$/.test(text(n.initializer.expression)) && n.name.elements[1]) add(setters,text(n.name.elements[1].name),loc(n));
+  });
+  return attr => {
+    let e=attr.initializer?.expression;
+    if (!e) return null;
+    if (ts.isIdentifier(e) && setters.get(e.text)) return ['state-setter',setters.get(e.text)];
+    if (ts.isIdentifier(e)) e=defs.get(e.text);
+    if (!e) return null;
+    const calls=[], refs=[];
+    walk(e,n => { if(ts.isCallExpression(n)) { calls.push(text(n.expression)); if (/^(apiRequest|fetch|apiFetch|apiFetchBlob)$/.test(text(n.expression))) refs.push([uiTransport(n),loc(n)]); } });
+    if (refs.length) return ['request-in-handler',refs];
+    if (calls.length === 1 && setters.get(calls[0])) return ['state-setter',setters.get(calls[0])];
+    const mutations=calls.filter(x=>/\.mutate(Async)?$/.test(x));
+    if (mutations.length) return ['mutation-trigger',mutations];
+    return null;
+  };
+}
+
+function uiTransport(call) {
+  const fn = text(call.expression), [first, second] = call.arguments;
+  function pattern(expr) {
+    if (!expr) return '';
+    if (ts.isStringLiteralLike(expr)) return expr.text;
+    if (ts.isTemplateExpression(expr)) return expr.head.text + expr.templateSpans.map(s => ':value' + s.literal.text).join('');
+    if (ts.isCallExpression(expr) && /^(apiUrl|resolveCanonicalApiRequestUrl)$/.test(text(expr.expression))) return pattern(expr.arguments[0]);
+    return '';
+  }
+  if (/^use/.test(fn)) return null; // Query keys may be cache identifiers, not network requests.
+  let method, url;
+  if (fn === 'apiRequest') { method = pattern(first); url = pattern(second); }
+  else {
+    url = pattern(first);
+    method = !second ? 'GET' : ts.isObjectLiteralExpression(second) && !second.properties.some(ts.isSpreadAssignment) ?
+      pattern(second.properties.find(p => text(p.name) === 'method')?.initializer) || (second.properties.some(p => text(p.name) === 'method') ? '?' : 'GET') : '?';
+  }
+  return /^\/api\//.test(url) && /^[A-Z]+$/.test(method) ? `${method} ${url.split('?')[0]}` : null;
+}
+
+// Start with the native entrypoint. No operation catalog, gateway, or list of API paths is an input.
+export function census(root, overrides = new Map(), { semantic = false } = {}) {
+  const cache = new Map(), routes = [], issues = [], ui = [], middleware = [], visited = new Set(), uiRequests = [];
+  function source(file) {
+    if (!cache.has(file)) cache.set(file, ts.createSourceFile(file, overrides.get(file) ?? fs.readFileSync(path.join(root, file), 'utf8'), ts.ScriptTarget.Latest, true));
+    return cache.get(file);
+  }
+  function strings(node, scope, depth = 0) {
+    const n = unwrap(node);
+    if (!n || depth > 7) return [];
+    if (ts.isStringLiteralLike(n)) return [n.text];
+    const join = (a,b) => a.flatMap(v => b.map(w => v + w));
+    if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.PlusToken) return join(strings(n.left, scope, depth+1), strings(n.right, scope, depth+1));
+    if (ts.isTemplateExpression(n)) return n.templateSpans.reduce((paths, span) => join(paths, strings(span.expression, scope, depth+1)).map(v => v + span.literal.text), [n.head.text]);
+    if (ts.isArrayLiteralExpression(n)) return n.elements.flatMap(v => strings(v, scope, depth + 1).length ? strings(v, scope, depth + 1) : [`?${text(v)}`]);
+    if (ts.isIdentifier(n)) {
+      let result = [];
+      for (let parent=n.parent; parent; parent=parent.parent) {
+        if (ts.isForOfStatement(parent) && parent.initializer.declarations?.some(d => text(d.name) === n.text)) return strings(parent.expression, scope, depth+1);
+        if (ts.isArrowFunction(parent) && ts.isVariableDeclaration(parent.parent)) {
+          const i = parent.parameters.findIndex(p => text(p.name) === n.text);
+          if (i >= 0) {
+            const fn = text(parent.parent.name);
+            walk(scope, call => { if (ts.isCallExpression(call) && text(call.expression) === fn) result.push(...strings(call.arguments[i], scope, depth+1)); });
+            return result;
+          }
+        }
+      }
+      walk(scope, v => {
+        if (!ts.isVariableDeclaration(v) || text(v.name) !== n.text) return;
+        const loop = v.parent?.parent;
+        result = strings(v.initializer ?? (ts.isForOfStatement(loop) ? loop.expression : undefined), scope, depth + 1);
+      });
+      return result;
+    }
+    return [];
+  }
+  function scan(file, name = '', receiver = 'app') {
+    const key = `${file}#${name}:${receiver}`;
+    if (visited.has(key)) return;
+    visited.add(key);
+    const sf = source(file), scope = name ? sf.statements.find(s => s.name?.text === name) : sf;
+    if (!scope) { issues.push(`unresolved registrar ${key}`); return; }
+    const imports = new Map(), receivers = new Map([[receiver, ['']]]), arrays = new Map(), localFns=new Map();
+    const remember = (name,fn) => localFns.set(name,localFns.has(name)?null:fn);
+    for(const s of sf.statements) if(ts.isFunctionDeclaration(s) && s.name) remember(s.name.text,s);
+    walk(scope, n => {
+      if (ts.isVariableDeclaration(n) && n.initializer && ts.isArrayLiteralExpression(n.initializer)) arrays.set(text(n.name),n.initializer);
+      if(ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer && (ts.isArrowFunction(n.initializer)||ts.isFunctionExpression(n.initializer))) remember(n.name.text,n.initializer);
+    });
+    const guardText = (n, depth=0) => {
+      if (depth<3 && ts.isSpreadElement(n) && arrays.has(text(n.expression))) return [text(n), ...arrays.get(text(n.expression)).elements.flatMap(g => guardText(g,depth+1))];
+      return [text(n).slice(0,90)];
+    };
+    for (const s of sf.statements) if (ts.isImportDeclaration(s)) {
+      for (const spec of s.importClause?.namedBindings?.elements ?? []) {
+        const target = path.posix.normalize(path.posix.join(path.posix.dirname(file), s.moduleSpecifier.text));
+        imports.set(spec.name.text, [target, (spec.propertyName ?? spec.name).text]);
+      }
+    }
+    const traceProxy=nativeProxyTracer(scope,receiver,imports);
+    walk(scope, n => {
+      if (!ts.isCallExpression(n) || text(n.expression) !== `${receiver}.use`) return;
+      const [p, child] = n.arguments;
+      middleware.push([loc(n), text(p).slice(0, 100), text(child).slice(0, 70)]);
+      if (child && ts.isIdentifier(child)) receivers.set(child.text, [...(receivers.get(child.text) ?? []), ...(strings(p, sf).length ? strings(p, sf) : [`?${text(p)}`])]);
+    });
+    walk(scope, n => {
+      if (!ts.isCallExpression(n)) return;
+      const expr = n.expression, args = n.arguments;
+      if (ts.isPropertyAccessExpression(expr) || ts.isElementAccessExpression(expr)) {
+        const prefix = receivers.get(text(expr.expression));
+        if (!prefix) return;
+        const methods = ts.isPropertyAccessExpression(expr) ? [expr.name.text] : strings(expr.argumentExpression, scope);
+        if (!methods.length || methods.includes('route')) issues.push(`${loc(n)} unresolved route registration: ${text(expr)}`);
+        for (const method of methods.filter(m => verbs.test(m))) {
+          if (method === 'get' && args.length === 1 && text(args[0]).match(/^["']env["']$/)) continue;
+          const paths = strings(args[0], sf);
+          for (const base of prefix) for (const p of paths.length ? paths : [`?${text(args[0])}`]) {
+            const endpoint = `${base}${base && p === '/' ? '' : p}`;
+            const guards = args.slice(1, -1).flatMap(a => guardText(a));
+            const aliasOf = ts.isArrayLiteralExpression(args[0]) && p !== paths[0] ? `${method.toUpperCase()} ${base}${paths[0]}` : null;
+            const row = { method: method.toUpperCase(), path: endpoint, at: loc(n), guards, handler: text(args.at(-1)).slice(0, 80), registrar: key, aliasOf };
+            row.proxy=traceProxy(args.at(-1));
+            const boundHandler=ts.isIdentifier(args.at(-1)) ? localFns.get(text(args.at(-1))) : null;
+            const statements=(boundHandler ?? args.at(-1))?.body?.statements;
+            if (statements?.length===1 && ts.isReturnStatement(statements[0]) && /^res\.status\((404|405|409|410|501)\)\.json\(\{/.test(text(statements[0].expression))) row.refusal=text(statements[0]).slice(0,200);
+            if(statements?.length===1 && ts.isReturnStatement(statements[0]) && statements[0].expression && ts.isCallExpression(statements[0].expression)) {
+              const target=localFns.get(text(statements[0].expression.expression)), inner=target?.body?.statements;
+              if(inner?.length===1 && ts.isReturnStatement(inner[0]) && /^res\.status\((404|405|409|410|501)\)\.json\(\{/.test(text(inner[0].expression))) row.refusal=`${loc(target)} ${text(inner[0]).slice(0,160)}`;
+            }
+            if (semantic) {
+              const handler = args.at(-1), calls = new Set(), literalCalls=new Set(), discriminators=[];
+              walk(boundHandler?.body ?? handler, c => {
+                if (!ts.isCallExpression(c)) return;
+                const fn = text(c.expression);
+                if (ts.isPropertyAccessExpression(c.expression) && ['from','insert','update','delete'].includes(c.expression.name.text) && c.arguments[0] && ts.isIdentifier(c.arguments[0])) literalCalls.add(`${c.expression.name.text}:${text(c.arguments[0])}`);
+                if(fn==='z.discriminatedUnion' && ts.isStringLiteralLike(c.arguments[0]) && ts.isArrayLiteralExpression(c.arguments[1])) {
+                  const field=c.arguments[0].text, values=[];
+                  for(const option of c.arguments[1].elements) {
+                    if(!ts.isCallExpression(option) || !ts.isObjectLiteralExpression(option.arguments[0])) continue;
+                    const prop=option.arguments[0].properties.find(p=>text(p.name)===field);
+                    if (prop?.initializer && ts.isCallExpression(prop.initializer) && text(prop.initializer.expression)==='z.literal' && ts.isStringLiteralLike(prop.initializer.arguments[0])) values.push(prop.initializer.arguments[0].text);
+                  }
+                  if(values.length===c.arguments[1].elements.length) discriminators.push({field,values,at:loc(c),schema:'z.discriminatedUnion'});
+                }
+                if (/^(?:[\w$]+\.)*[\w$]+$/.test(fn)) for(const arg of c.arguments) if(ts.isStringLiteralLike(arg) && /^[\w.-]{1,64}$/.test(arg.text)) literalCalls.add(`${fn}:${arg.text}`);
+                if (/^(?:[\w$]+\.)*[\w$]+$/.test(fn)) for(const arg of c.arguments) if(ts.isIdentifier(arg) || (ts.isPropertyAccessExpression(arg) && /^[\w$]+(?:\.[\w$]+){1,2}$/.test(text(arg)))) literalCalls.add(`${fn}(${text(arg)})`);
+                // The inbound owner accepts multiple business decisions at one URL.
+                // Resolve the actual parser used by the handler, not an operation list.
+                if (/^inbound(?:AttachmentTrustAction|RecordTrustAction|OrderIgnoreAction|OrderBulkAction)Schema\.parse$/.test(fn) || (file.endsWith('/productionRuns.routes.ts') && /^transitionSchema\.(safeParse|parse)$/.test(fn))) {
+                  const schema=fn.split('.')[0], api=schema==='transitionSchema'?sf:source('shared/inboundOrdersApi.ts');
+                  walk(api, v=>{
+                    if (!ts.isVariableDeclaration(v) || text(v.name)!==schema || !v.initializer) return;
+                    walk(v.initializer, p=>{
+                      if (!ts.isPropertyAssignment(p) || text(p.name)!=='action' || !ts.isCallExpression(p.initializer) || text(p.initializer.expression)!=='z.enum') return;
+                      const values=strings(p.initializer.arguments[0],api);
+                      if(values.length) discriminators.push({field:'action',values,at:loc(p),schema});
+                    });
+                  });
+                  if (!discriminators.length) issues.push(`${loc(c)} unresolved action schema: ${schema}`);
+                }
+                if (/^(?:[\w$]+\.)*[\w$]+$/.test(fn) && !/^(res\.|console\.|Array\.|Object\.|Number\.|String$|Boolean$|Number$|Date\.|getRequestOrganizationId$|getUserId$|assertInternalUser$)/.test(fn) && !/\.(parse|map|filter|trim|toLowerCase|json|status)$/.test(fn)) calls.add(fn);
+              });
+              row.handlerEvidence = { at:loc(boundHandler ?? handler), reference:ts.isIdentifier(handler) || ts.isCallExpression(handler) ? text(handler).slice(0,100) : 'inline', calls:[...calls].sort(), literalCalls:[...literalCalls].sort(), discriminators };
+            }
+            routes.push(row);
+          }
+        }
+      } else if (args.some(a => text(a) === receiver)) {
+        const called = text(expr), i = args.findIndex(a => text(a) === receiver);
+        if (called === 'createServer' && imports.get(called)?.[0] === 'server/http') return; // node:http server, not an Express registrar
+        // setupAuth is selected via dynamic import in routes.ts; both deployment branches count.
+        const targets = called === 'setupAuth' && file === 'server/routes.ts' ? [['server/localAuth', called], ['server/replitAuth', called]] : [imports.get(called) ?? [file.replace(/\.ts$/, ''), called]];
+        for (const [mod, fn] of targets) {
+          const dest = fs.existsSync(path.join(root, `${mod}/index.ts`)) ? `${mod}/index.ts` : `${mod}.ts`;
+          if (!fs.existsSync(path.join(root, dest))) { issues.push(`${loc(n)} unresolved app consumer: ${called}`); continue; }
+          const f = source(dest).statements.find(s => s.name?.text === fn);
+          if (!f?.parameters?.[i]) { issues.push(`${loc(n)} unresolved app consumer: ${called}`); continue; }
+          scan(dest, fn, text(f.parameters[i].name));
+        }
+      }
+    });
+  }
+  scan('server/index.ts');
+  // All application client sources, including components whose runtime reachability is unknown.
+  function client(dir) {
+    for (const e of fs.readdirSync(path.join(root, dir), { withFileTypes: true }).sort((a,b) => a.name.localeCompare(b.name, 'en'))) {
+      const file = `${dir}/${e.name}`;
+      if (e.isDirectory()) { if (!['tests','__tests__','__mocks__'].includes(e.name)) client(file); continue; }
+      if (!/\.[jt]sx?$/.test(file) || /\.(test|spec|d)\.[jt]sx?$/.test(file)) continue;
+      const sf=source(file), evidence=eventEvidence(sf);
+      walk(sf, n => {
+        if (ts.isJsxAttribute(n) && /^on[A-Z]/.test(text(n.name))) ui.push(['event', loc(n), text(n.parent.parent.tagName), text(n.name), text(n.initializer).slice(0, 120),evidence(n)]);
+        if (ts.isJsxAttribute(n) && text(n.parent.parent.tagName) === 'Route' && text(n.name) === 'path') ui.push(['page', loc(n), text(n.initializer)]);
+        if (ts.isJsxAttribute(n) && /^(href|action|formAction)$/.test(text(n.name))) ui.push(['link',loc(n),text(n.name),text(n.initializer).slice(0,120)]);
+        // Include API paths even in custom hooks, generated links, query keys and wrappers
+        // unknown to the request recognizer. This is a reference, never an inferred verb.
+        if ((ts.isStringLiteralLike(n) || ts.isTemplateExpression(n)) && (n.text ?? n.head?.text ?? '').startsWith('/api/')) ui.push(['api-reference',loc(n),text(n).slice(0,140)]);
+        if (ts.isCallExpression(n) && /^(?:(?:window|globalThis)\.)?(?:fetch|apiFetch(?:Blob)?|apiRequest|useMutation|useQuery|useInfiniteQuery)$/.test(text(n.expression))) {
+          const transport = uiTransport(n);
+          ui.push(['call', loc(n), text(n.expression), transport, text(n.arguments[0]).slice(0, 120), text(n.arguments[1]).slice(0, 120)]);
+          if (semantic && transport) {
+            let owner = '<module>';
+            for (let p=n.parent;p;p=p.parent) {
+              if (ts.isFunctionDeclaration(p) && p.name) { owner=p.name.text; break; }
+              if (ts.isVariableDeclaration(p) && ts.isIdentifier(p.name) && p.initializer && (ts.isArrowFunction(p.initializer) || ts.isFunctionExpression(p.initializer))) { owner=p.name.text; break; }
+            }
+            uiRequests.push({transport,at:loc(n),owner});
+          }
+        }
+        if (ts.isJsxSpreadAttribute(n)) ui.push(['spread',loc(n),text(n.expression).slice(0,120)]); // may carry event handlers
+      });
+    }
+  }
+  client('client/src');
+  return { routes, ui, middleware, issues, registrars: [...visited].sort(), uiRequests };
+}
