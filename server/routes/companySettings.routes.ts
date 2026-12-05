@@ -12,7 +12,7 @@
  * Registered by: server/routes.ts via registerCompanySettingsRoutes
  */
 
-import type { Express } from "express";
+import type { Express, Request, Response } from "express";
 import { z } from "zod";
 import sharp from "sharp";
 import { fromZodError } from "zod-validation-error";
@@ -27,10 +27,12 @@ import {
   companyInfoInvoiceBrandingSchema,
   isInvoiceLogoAcceptedMimeType,
   normalizeCompanySettingsDto,
-  toCompanySettingsDbPayload,
 } from "@shared/companyInfoInvoiceBranding";
 import { storageApplicationService } from "../services/storage/StorageApplicationService";
 import { enrichAssetWithUrls } from "../services/assets/enrichAssetWithUrls";
+import { db } from '../db';
+import { staffActorFromRequest, staffOperationsFor, StaffOperationError } from '../operations';
+import { companyOperations, takeCompanyStaffView } from '../operations/companySettings';
 
 function getUserId(user: any): string | null {
   return user?.claims?.sub || user?.id || null;
@@ -134,66 +136,51 @@ export function registerCompanySettingsRoutes(
   },
 ): void {
   const { isAuthenticated, tenantContext, requireOrgOwnerAdmin } = middleware;
+  const registry = staffOperationsFor(app);
+  for (const op of Object.values(companyOperations)) registry.register(op);
 
   // Company Settings routes
   app.get("/api/company-settings", isAuthenticated, tenantContext, requireOrgOwnerAdmin, async (req: any, res) => {
     try {
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-      const settings = await storage.getCompanySettings(organizationId);
-      res.json(await withInvoiceLogoDisplayUrls(settings ?? null, organizationId));
+      const publicSettings = await registry.read(companyOperations.get.id, staffActorFromRequest(req), {}) as Record<string, unknown>;
+      const settings = takeCompanyStaffView(publicSettings);
+      res.json({ ...await withInvoiceLogoDisplayUrls(settings ?? null, organizationId), ...publicSettings });
     } catch (error) {
       console.error("Error fetching company settings:", error);
       res.status(500).json({ message: "Failed to fetch company settings" });
     }
   });
 
-  app.post("/api/company-settings", isAuthenticated, tenantContext, requireOrgOwnerAdmin, async (req: any, res) => {
+  const save = (patch: boolean) => async (req: Request, res: Response) => {
     try {
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-      const settingsData = companyInfoInvoiceBrandingSchema.parse(req.body);
-      const { logoUrl: _legacyLogo, invoiceLogoUrl: _logoUrl, invoiceLogoAssetId: _logoAsset, ...settingsPayload } = toCompanySettingsDbPayload(settingsData);
-      const existing = await storage.getCompanySettings(organizationId);
-      const settings = existing
-        ? await storage.updateCompanySettings(organizationId, existing.id, settingsPayload)
-        : await storage.createCompanySettings(organizationId, settingsPayload);
+      const actor = staffActorFromRequest(req);
+      const { invoiceLogoUrl, invoiceLogoAssetId, taxId, invoicePaymentInstructions, website, ...safe } = companyInfoInvoiceBrandingSchema.partial().strict().parse(req.body);
+      const settings = await db.transaction(async tx => {
+        const result = await registry.execute(patch ? companyOperations.update.id : companyOperations.save.id, actor,
+          patch ? { ...safe, id: req.params.id } : safe, tx) as { id: string };
+        const where = and(eq(companySettings.id, result.id), eq(companySettings.organizationId, organizationId));
+        // Private fields arrive only from the authenticated form, never from operation arguments.
+        if (taxId !== undefined || invoicePaymentInstructions !== undefined || website !== undefined) {
+          return (await tx.update(companySettings).set({ taxId, invoicePaymentInstructions, website }).where(where).returning())[0];
+        }
+        return (await tx.select().from(companySettings).where(where).limit(1))[0];
+      });
       res.json(await withInvoiceLogoDisplayUrls(settings, organizationId));
     } catch (error) {
       if (error instanceof z.ZodError) {
         return res.status(400).json({ message: getZodMessage(error) });
       }
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ message: error.message });
       console.error("Error creating company settings:", error);
       res.status(500).json({ message: "Failed to create company settings" });
     }
-  });
-
-  app.patch("/api/company-settings/:id", isAuthenticated, tenantContext, requireOrgOwnerAdmin, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-      const settingsData = companyInfoInvoiceBrandingSchema.partial().parse(req.body);
-      const existing = await storage.getCompanySettings(organizationId);
-      const merged = companyInfoInvoiceBrandingSchema.parse({
-        ...normalizeCompanySettingsDto(existing ?? null),
-        ...settingsData,
-      });
-      const { logoUrl: _legacyLogo, invoiceLogoUrl: _logoUrl, invoiceLogoAssetId: _logoAsset, ...updateData } = toCompanySettingsDbPayload({
-        ...merged,
-        upsShippingHandlingFeeCents: settingsData.upsShippingHandlingFeeCents,
-      });
-      const settings = existing
-        ? await storage.updateCompanySettings(organizationId, req.params.id, updateData)
-        : await storage.createCompanySettings(organizationId, updateData);
-      res.json(await withInvoiceLogoDisplayUrls(settings, organizationId));
-    } catch (error) {
-      if (error instanceof z.ZodError) {
-        return res.status(400).json({ message: getZodMessage(error) });
-      }
-      console.error("Error updating company settings:", error);
-      res.status(500).json({ message: "Failed to update company settings" });
-    }
-  });
+  };
+  app.post("/api/company-settings", isAuthenticated, tenantContext, requireOrgOwnerAdmin, save(false));
+  app.patch("/api/company-settings/:id", isAuthenticated, tenantContext, requireOrgOwnerAdmin, save(true));
 
   app.post("/api/company-settings/invoice-logo", isAuthenticated, tenantContext, requireOrgOwnerAdmin, async (req: any, res) => {
     try {
@@ -278,8 +265,8 @@ export function registerCompanySettingsRoutes(
     try {
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-      const { db } = await import("../db");
-      const settings = await db.transaction(tx => updateLogoReference(tx, organizationId, null, null));
+      await db.transaction(tx => registry.execute(companyOperations.removeLogo.id, staffActorFromRequest(req), {}, tx));
+      const settings = await storage.getCompanySettings(organizationId);
       res.json(await withInvoiceLogoDisplayUrls(settings, organizationId));
     } catch (error) {
       console.error("Error removing company logo:", error);

@@ -54,14 +54,15 @@ let registerCompanySettingsRoutes: any;
 function mockLogoTransaction() {
   const tx = {
     execute: jest.fn(async () => {}),
-    select: jest.fn(() => ({ from: () => ({ where: () => ({ limit: async () => storedSettings ? [{ id: storedSettings.id }] : [] }) }) })),
+    select: jest.fn(() => ({ from: () => ({ where: () => ({ limit: async () => storedSettings ? [storedSettings] : [] }) }) })),
     update: jest.fn(() => ({ set: (values: any) => ({ where: () => ({ returning: async () => {
-      storedSettings = { ...storedSettings, ...values };
+      await updateCompanySettings(storedSettings.organizationId, storedSettings.id, Object.fromEntries(Object.entries(values).filter(([, v]) => v !== undefined)));
       return [storedSettings];
     } }) }) })),
     insert: jest.fn((table: any) => ({ values: (values: any) => ({ returning: async () => {
       if (table === assets) return [{ id: "asset_1", ...values }];
-      storedSettings = { id: "settings_1", ...values };
+      const { organizationId, ...data } = values;
+      await createCompanySettings(organizationId, data);
       return [storedSettings];
     } }) })),
   };
@@ -121,6 +122,7 @@ describe("company settings routes", () => {
     getAssetById.mockResolvedValue(null);
     enrichAssetWithUrls.mockImplementation(async (asset: any) => asset);
     transaction.mockReset();
+    mockLogoTransaction();
   });
 
   test("GET returns a safe normalized empty shape when no settings row exists", async () => {
@@ -252,9 +254,9 @@ describe("company settings routes", () => {
       companyName: "Acme Print",
       address: "1 Shop Way\nDayton, OH 45402\nUS",
       remittanceAddress: expect.objectContaining({ enabled: true, line1: "PO Box 99" }),
-      invoicePaymentInstructions: "ACH details on request.",
       checksPayableTo: "Acme Print LLC",
     }));
+    expect(storedSettings.invoicePaymentInstructions).toBe('ACH details on request.');
 
     const load = await request(buildApp()).get("/api/company-settings");
     expect(load.status).toBe(200);
