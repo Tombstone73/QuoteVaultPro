@@ -28,8 +28,8 @@ import { registerPurchaseOrderOperations } from '../services/purchasing/purchase
 import { staffActorFromRequest, StaffOperationError } from '../operations';
 import { db } from '../db';
 import { purchaseOrderPdfFilename } from "../lib/purchaseOrderPdf";
-import { vendorCheckSchema } from "@shared/vendorCheck";
-import { generateVendorCheckPdf, VendorCheckLayoutError } from "../lib/vendorCheckPdf";
+import { VendorCheckLayoutError } from "../lib/vendorCheckPdf";
+import { registerPurchaseOrderPdfDelivery, renderNativePurchasePdf } from '../services/purchasing/purchaseOrderPdfDelivery';
 import { readVendorDocumentOriginal } from '../services/purchasing/vendorDocumentService';
 import { stageProcurementOriginal } from '../services/purchasing/vendorDocumentStage';
 import { readCurrentDocumentOriginal } from '../services/purchasing/currentDocumentOriginal';
@@ -76,6 +76,7 @@ export function registerProcurementRoutes(
 ): void {
   const { isAuthenticated, tenantContext, isAdminOrOwner } = middleware;
   const operations = registerPurchaseOrderOperations(app);
+  const checkPreview=registerPurchaseOrderPdfDelivery(operations);
   registerVendorOperations(operations);
   operations.register(vendorProfile);
   operations.register(purchaseOrderProfile);
@@ -361,30 +362,32 @@ export function registerProcurementRoutes(
   app.post('/api/purchase-orders/:id/check-pdf', isAuthenticated, tenantContext, isAdminOrOwner, async (req, res) => {
     res.set('Cache-Control', 'private, no-store');
     try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(403).json({ error: 'Select an organization before opening a check PDF.' });
-      const input = vendorCheckSchema.parse(req.body);
-      const po = await storage.getPurchaseOrderWithLines(organizationId, req.params.id);
-      if (!po) return res.status(404).json({ error: 'Purchase order not found.' });
-      const pdf = await generateVendorCheckPdf(po.poNumber, input);
-      const filename = input.testPrint ? 'check-alignment-test.pdf' : 'vendor-check.pdf';
-      res.set({ 'Content-Type': 'application/pdf', 'Content-Disposition': 'inline; filename="' + filename + '"' }).send(pdf);
+      const result=await operations.read('purchase_orders.check_pdf',staffActorFromRequest(req),{purchaseOrderId:req.params.id,body:req.body});
+      const pdf=await renderNativePurchasePdf(result);
+      res.set({ 'Content-Type': 'application/pdf', 'Content-Disposition': 'inline; filename="' + pdf.filename + '"' }).send(pdf.bytes);
     } catch (error) {
       if (error instanceof VendorCheckLayoutError) return res.status(422).json({ error: error.message });
       return purchaseOrderFailure(res, error);
     }
   });
 
+  app.get('/api/purchase-orders/:id/check-pdf/:previewId',isAuthenticated,tenantContext,isAdminOrOwner,async(req,res)=>{
+    res.set('Cache-Control','private, no-store');
+    try {const pdf=await checkPreview(staffActorFromRequest(req),req.params.id,req.params.previewId);
+      res.set({'Content-Type':'application/pdf','Content-Disposition':'inline; filename="'+pdf.filename+'"'}).send(pdf.bytes);
+    }catch(error){purchaseOrderFailure(res,error);}
+  });
+
   app.get('/api/purchase-orders/:id/pdf', isAuthenticated, tenantContext, async (req, res) => {
     try {
-      await operations.read('purchase_orders.pdf',staffActorFromRequest(req),{purchaseOrderId:req.params.id});
-      const saved = await storage.getCurrentPurchaseOrderPdf(getRequestOrganizationId(req), req.params.id);
+      const result=await operations.read('purchase_orders.pdf',staffActorFromRequest(req),{purchaseOrderId:req.params.id});
+      const saved=await renderNativePurchasePdf(result);
       const disposition = req.query.download === '1' ? 'attachment' : 'inline';
       res.set({
         'Content-Type': 'application/pdf',
-        'Content-Disposition': disposition + '; filename="' + purchaseOrderPdfFilename(saved.poNumber, saved.revision) + '"',
+        'Content-Disposition': disposition + '; filename="' + saved.filename + '"',
         'Cache-Control': 'private, no-store',
-      }).send(saved.pdfBytes);
+      }).send(saved.bytes);
     } catch (error) {
       purchaseOrderFailure(res, error);
     }

@@ -1,5 +1,6 @@
 import { beforeAll, expect, jest, test } from "@jest/globals";
 import { randomUUID } from "node:crypto";
+import { AccountingRepository } from '../storage/accounting.repo';
 import { createHash } from 'node:crypto';
 import { mkdtemp,writeFile,rm } from 'node:fs/promises';
 import path from 'node:path';
@@ -43,13 +44,13 @@ const foreignVendor = randomUUID();
 const alternateVendor = randomUUID();
 let orderId: string;
 const sendEmail = jest.fn<typeof emailService.sendEmail>().mockResolvedValue("gmail-accepted");
-function app(tenant = org, canWrite = true, identity: "staff" | "anonymous" | "portal" = "staff") {
+function purchaseApp(tenant = org, canWrite = true, identity: "staff" | "anonymous" | "portal" = "staff") {
   const api = express();
   api.use(express.json());
   registerProcurementRoutes(api, {
     isAuthenticated: (req: express.Request, res: express.Response, next: express.NextFunction) => {
       if (identity === "anonymous") { res.sendStatus(401); return; }
-      Object.assign(req, { user: { id: actor, firstName: "Synthetic Buyer", accountType: identity === "portal" ? "PORTAL_CUSTOMER" : "STAFF" } });
+      Object.assign(req, { user: { id: req.get('x-fixture-user')??actor, firstName: "Synthetic Buyer", accountType: identity === "portal" ? "PORTAL_CUSTOMER" : "STAFF" } });
       next();
     },
     tenantContext: identity === "portal" ? tenantContext : (req: express.Request, _res: express.Response, next: express.NextFunction) => {
@@ -60,8 +61,9 @@ function app(tenant = org, canWrite = true, identity: "staff" | "anonymous" | "p
       if (canWrite) next(); else res.sendStatus(403);
     },
   }, sendEmail);
-  return request(api);
+  return api;
 }
+const app=(...args:Parameters<typeof purchaseApp>)=>request(purchaseApp(...args));
 
 beforeAll(async () => {
   await db.insert(organizations).values([{ id: org, name: "Purchasing fixture", slug: org }, { id: otherOrg, name: "Other tenant", slug: otherOrg }]);
@@ -461,6 +463,42 @@ test("formats a legacy revision for print and download while preserving archived
   expect(sendEmail).toHaveBeenCalledTimes(1);
   expect(sendEmail.mock.calls[0][1]).toMatchObject({ attachments: [{ content: archived }] });
   expect(await db.select().from(purchaseOrderRevisions).where(id)).toEqual(revisionsBefore);
+});
+
+test('current PDF availability and vendor-check artifacts match native HTTP and gateway without exposing original bytes', async()=>{
+  const api=purchaseApp(), http=request(api), gateway=createCleanCapabilityGateway({vision:false,staffOperations:staffOperationsFor(api)});
+  const po=await create(),base=endpoint+'/'+po.id;
+  const context=assistantContextEnvelopeSchema.parse({contextVersion:'v1',route:'/purchase-orders',pageTitle:'Purchase orders',capturedAt:new Date().toISOString(),unsavedChanges:false});
+  const dispatch=(operation:string,args:Record<string,unknown>,role='admin',tenant=org)=>gateway.execute({toolName:'application.dispatch',arguments:{operation,arguments:args},context:{scope:{userId:actor,organizationId:tenant},actor:{userId:actor,email:null,organizationRole:role},permissions:['assistant.internal_staff'],goal:'Preview document',context,conversationId:randomUUID(),correlationId:randomUUID()}});
+  const target={purchaseOrderId:po.id};
+  const current=()=>dispatch('purchase_orders.pdf',target);
+  for (const stage of ['draft','issued']) {
+    if(stage==='issued')await issue(po);
+    const preview=await current();expect(preview.status).toBe('succeeded');
+    expect(preview.result?.data).toEqual({href:base+'/pdf?download=1',contentType:'application/pdf'});
+    const source=jest.spyOn(AccountingRepository.prototype,'getCurrentPurchaseOrderPdfSource');
+    try {expect((await http.get(base+'/pdf?download=1').expect(200)).type).toBe('application/pdf');expect(source).toHaveBeenCalledTimes(1);} finally{source.mockRestore();}
+  }
+  for(const [revision,status] of [[null,409],[98765,404]] as const){
+    await db.update(purchaseOrders).set({revision}).where(eq(purchaseOrders.id,po.id));
+    await http.get(base+'/pdf').expect(status);
+    expect(await current()).toMatchObject({status:'failed',warning:'PrintersHero could not complete this request. Check the inputs or try again.'});
+  }
+  expect((await dispatch('purchase_orders.pdf',target,'admin',otherOrg)).status).toBe('failed');
+  const fields={payee:'Private payee',memo:'Private memo',amount:'23.71',date:'2026-12-05',horizontalMm:2,verticalMm:-1,testPrint:false};
+  for(const testPrint of [false,true]){
+    const body={...fields,testPrint},name=testPrint?'check-alignment-test.pdf':'vendor-check.pdf';
+    const result=await dispatch('purchase_orders.check_pdf',{...target,body});expect(result.status).toBe('succeeded');
+    const data=result.result?.data as {href:string;filename:string};expect(data).toEqual({href:expect.stringMatching(/^\/api\/purchase-orders\/[\w-]+\/check-pdf\/[\w-]+$/),filename:name,contentType:'application/pdf'});
+    const download=await http.get(data.href).expect(200);expect(download.headers['content-disposition']).toContain(name);expect(download.body.subarray(0,5).toString()).toBe('%PDF-');
+    await http.get(data.href.replace(po.id,randomUUID())).expect(404);
+    await http.get(data.href).set('x-fixture-user',randomUUID()).expect(404);
+    await app(org,false).get(data.href).expect(403);await app(org,true,'anonymous').get(data.href).expect(401);
+    expect((await http.post(base+'/check-pdf').send(body).expect(200)).headers['content-disposition']).toBe(download.headers['content-disposition']);
+  }
+  expect((await dispatch('purchase_orders.check_pdf',{...target,body:fields},'member')).status).not.toBe('succeeded');
+  expect((await dispatch('purchase_orders.check_pdf',{...target,body:fields},'admin',otherOrg)).status).toBe('failed');
+  expect(await db.select().from(purchaseOrderPayments).where(eq(purchaseOrderPayments.purchaseOrderId,po.id))).toHaveLength(0);
 });
 
 test("vendor check PDFs are authorized, tenant scoped, and keep payments, inventory, and PO lifecycle intact", async () => {

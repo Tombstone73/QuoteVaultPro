@@ -117,11 +117,6 @@ export function registerPurchaseOrderOperations(app: Express) {
     if (!row) fail('Document not found.',404);
     return {...row,href:poPath(i.purchaseOrderId)+'/vendor-documents/'+encodeURIComponent(i.documentId)+'/original'};
   },true);
-  read('purchase_orders.pdf','/api/purchase-orders/:id/pdf','Get an authenticated PDF link to the current purchase order.',target,async(a,i)=>{
-    const [row]=await db.select({id:purchaseOrders.id}).from(purchaseOrders).where(and(eq(purchaseOrders.organizationId,a.organizationId),eq(purchaseOrders.id,i.purchaseOrderId)));
-    if (!row) fail('Purchase order not found.',404);
-    return {href:poPath(row.id)+'/pdf?download=1',contentType:'application/pdf'};
-  });
   read('purchase_orders.revision_pdf','/api/purchase-orders/:id/revisions/:revision/pdf','Get an authenticated PDF link to the archived revision.',target.extend({revision:version}),async(a,i)=>{
     const r=purchaseOrderRevisions;
     const [row]=await db.select({revision:r.revision}).from(r).innerJoin(purchaseOrders,eq(r.purchaseOrderId,purchaseOrders.id)).where(and(eq(purchaseOrders.organizationId,a.organizationId),eq(r.purchaseOrderId,i.purchaseOrderId),eq(r.revision,i.revision)));

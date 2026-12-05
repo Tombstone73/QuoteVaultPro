@@ -796,8 +796,8 @@ export class AccountingRepository {
         });
     }
 
-    async getCurrentPurchaseOrderPdf(organizationId: string, id: string) {
-        const saved = await this.dbInstance.transaction(async tx => {
+    async getCurrentPurchaseOrderPdfSource(organizationId: string, id: string) {
+        return this.dbInstance.transaction(async tx => {
             // PO writes lock this row first. Read the saved header and lines from
             // one version, then release the lock before rendering the printable copy.
             const [po] = await tx.select().from(purchaseOrders).where(this.poScope(organizationId, id)).for('share');
@@ -812,6 +812,14 @@ export class AccountingRepository {
             return { poNumber: revision.snapshot.poNumber, revision: revision.revision, snapshot: revision.snapshot,
                 at: revision.createdAt, lineNotes: undefined };
         });
+    }
+
+    async getCurrentPurchaseOrderPdf(organizationId: string, id: string) {
+        const saved = await this.getCurrentPurchaseOrderPdfSource(organizationId, id);
+        return this.renderCurrentPurchaseOrderPdf(organizationId, saved);
+    }
+
+    async renderCurrentPurchaseOrderPdf(organizationId: string, saved: Awaited<ReturnType<AccountingRepository['getCurrentPurchaseOrderPdfSource']>>) {
         const pdfBytes = await this.renderSnapshotPdf(organizationId, saved.snapshot, saved.revision, saved.at, saved.lineNotes);
         return { poNumber: saved.poNumber, revision: saved.revision, pdfBytes };
     }
