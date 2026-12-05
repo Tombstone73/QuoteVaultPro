@@ -4,6 +4,7 @@ import base from './jest.config.js';
 export default {
   ...base,
   testMatch: [
+    '**/tests/paymentReadiness.postgres.integration.ts',
     '**/tests/tenantLifecycle.postgres.integration.ts',
     '**/tests/chatGptRevoke.postgres.integration.ts',
     '**/tests/pricingLibrary.postgres.integration.ts',

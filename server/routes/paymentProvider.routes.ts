@@ -1,10 +1,13 @@
 import type { Express } from "express";
 import { z } from "zod";
+import type { StripeReadinessSource } from '../services/stripeReadiness.service';
+import { paymentReadinessCheck } from '../operations/paymentReadiness';
+import { paymentSettingsReceipt } from '../operations/staffBatchReceipt';
 import { getRequestOrganizationId } from "../tenantContext";
 import { defineStaffProtected, defineStaffRead, staffActorFromRequest, staffOperationsFor, StaffOperationError } from '../operations';
 import {
   createHostedSession,
-  getPaymentSettings,
+  preparePaymentSettings,
   getLocalPaymentConfiguration,
   PaymentProviderError,
   recordHostedResult,
@@ -139,6 +142,7 @@ export function registerPaymentProviderRoutes(
     isAuthenticated: any;
     tenantContext: any;
     isAdminOrOwner: any;
+    readinessSource?: StripeReadinessSource;
   },
 ): void {
   const { isAuthenticated, tenantContext, isAdminOrOwner } = middleware;
@@ -166,15 +170,11 @@ export function registerPaymentProviderRoutes(
     catch (err) { return res.status(err instanceof StaffOperationError ? err.status : 500).json({ success: false, error: 'Could not read payment configuration' }); }
   });
 
-  app.get("/api/payment-settings", isAuthenticated, tenantContext, async (req: any, res) => {
-    const organizationId = getRequestOrganizationId(req);
-    if (!organizationId) return res.status(500).json({ success: false, error: "Missing organization context" });
-    try {
-      const settings = await getPaymentSettings(organizationId);
-      return res.json({ success: true, data: settings });
-    } catch (error: any) {
-      return sendPaymentError(res, error, { route: "GET /api/payment-settings", organizationId });
-    }
+  paymentReadinessCheck(app,[isAuthenticated,tenantContext],{id:'payments.provider.settings', path:'/api/payment-settings',
+    summary:'Check effective payment routing and EPS configuration. A Stripe default may require a live readiness lookup.',
+    prepare:(org,tx)=>preparePaymentSettings(org,tx,middleware.readinessSource),
+    project: s => paymentSettingsReceipt({provider:s.provider, stripeEnabled:s.stripeEnabled, epsEnabled:s.epsEnabled, epsMode:s.epsMode,
+      epsReady:s.epsReady, epsSupportedModes:s.epsSupportedModes, epsApiKeyConfigured:s.epsApiKeyConfigured}),
   });
 
   app.patch("/api/payment-settings", isAuthenticated, tenantContext, isAdminOrOwner, async (req: any, res) => {

@@ -1,6 +1,7 @@
 import { and, eq } from "drizzle-orm";
 
 import { db } from "../db";
+import type { StaffOperationTransaction } from '../operations';
 import { integrationConnections } from "../../shared/schema";
 import { assertStripeServerConfig, getStripeClient, type StripeMode } from "../lib/stripe";
 
@@ -134,9 +135,11 @@ export function evaluateStripeReadiness(params: {
   };
 }
 
-export async function resolveStripeReadiness(organizationId: string): Promise<StripeReadiness> {
-  const config = assertStripeServerConfig();
-  const [connection] = await db.select().from(integrationConnections).where(and(
+export type StripeReadinessSource = {config:typeof assertStripeServerConfig; retrieve:(account:string)=>Promise<StripeAccountSnapshot>};
+export async function prepareStripeReadiness(organizationId: string, store: typeof db | StaffOperationTransaction = db,
+  source:StripeReadinessSource = {config:assertStripeServerConfig, retrieve:id=>getStripeClient().accounts.retrieve(id)}) {
+  const config = source.config();
+  const [connection] = await store.select().from(integrationConnections).where(and(
     eq(integrationConnections.organizationId, organizationId),
     eq(integrationConnections.provider, "stripe"),
   )).limit(1);
@@ -144,16 +147,20 @@ export async function resolveStripeReadiness(organizationId: string): Promise<St
   const base = { serverConfigured: config.ok, serverMode: config.mode, connection };
   const storedMode = normalizeMode(connection?.mode);
   const accountId = connection?.externalAccountId ? String(connection.externalAccountId) : null;
-  if (!config.ok || config.mode === "unknown" || !accountId || !storedMode || storedMode !== config.mode) {
-    return evaluateStripeReadiness(base);
-  }
+  const needsProbe = !!(config.ok && config.mode !== 'unknown' && accountId && storedMode === config.mode);
+  return {target:[connection?.updatedAt, accountId, config.mode, storedMode, config.ok], needsProbe,
+    local:{accountLinked:!!accountId, serverConfigured:config.ok, mode:config.mode, storedMode},
+    async finish():Promise<StripeReadiness> {
+      if (!needsProbe || !accountId) return evaluateStripeReadiness(base);
+      try {
+        const account = await source.retrieve(accountId);
+        return evaluateStripeReadiness({ ...base, account: account as StripeAccountSnapshot });
+      } catch { return evaluateStripeReadiness({ ...base, accountLookupFailed: true }); }
+    }};
+}
 
-  try {
-    const account = await getStripeClient().accounts.retrieve(accountId);
-    return evaluateStripeReadiness({ ...base, account: account as StripeAccountSnapshot });
-  } catch {
-    return evaluateStripeReadiness({ ...base, accountLookupFailed: true });
-  }
+export async function resolveStripeReadiness(organizationId:string):Promise<StripeReadiness> {
+  return (await prepareStripeReadiness(organizationId)).finish();
 }
 
 export class StripeReadinessError extends Error {

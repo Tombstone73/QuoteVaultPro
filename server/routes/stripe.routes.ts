@@ -19,10 +19,12 @@ import { hasAdminOrOwnerOperationalRole } from '@shared/roleAccess';
 import { z } from 'zod';
 import { defineStaffProtected, staffActorFromRequest, staffOperationsFor, StaffOperationError } from '../operations';
 import { fingerprint } from '../operations/readEvidence';
+import { paymentReadinessCheck } from '../operations/paymentReadiness';
+import { stripeReadinessReceipt } from '../operations/staffBatchReceipt';
 import { db } from "../db";
 import { getRequestOrganizationId } from "../tenantContext";
 import { assertStripeServerConfig, getStripeClient } from "../lib/stripe";
-import { resolveStripeReadiness } from "../services/stripeReadiness.service";
+import { prepareStripeReadiness, type StripeReadinessSource } from "../services/stripeReadiness.service";
 import { getStripePlatformBrowserConfig } from "../services/stripeRuntimeConfig.service";
 
 function getBaseOrigin(req: any): string {
@@ -39,6 +41,7 @@ export function registerStripeRoutes(
     isAuthenticated: any;
     tenantContext: any;
     isAdminOrOwner: any;
+    readinessSource?: StripeReadinessSource;
   },
 ): void {
   const { isAuthenticated, tenantContext, isAdminOrOwner } = middleware;
@@ -46,28 +49,24 @@ export function registerStripeRoutes(
   // ==================== Stripe (Connect) Integration Routes ====================
   // Per-organization Stripe Connect accounts (no tenant secret keys).
 
-  app.get('/api/integrations/stripe/status', isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-
-      const [readiness, platformBrowserConfig] = await Promise.all([
-        resolveStripeReadiness(organizationId),
-        Promise.resolve(getStripePlatformBrowserConfig()),
-      ]);
-      return res.json({
-        success: true,
-        data: {
+  const operations = staffOperationsFor(app);
+  paymentReadinessCheck(app,[isAuthenticated,tenantContext],{id:'payments.stripe.connection_status', path:'/api/integrations/stripe/status',
+    summary:'Check current Stripe connection readiness; may retrieve the linked account from Stripe.',
+    async prepare(org, tx) {
+      const prepared = await prepareStripeReadiness(org, tx,middleware.readinessSource);
+      const platformBrowserConfig = getStripePlatformBrowserConfig();
+      const browserConfig = platformBrowserConfig.ok ? {available:true,mode:platformBrowserConfig.data.mode} : {available:false,code:platformBrowserConfig.code};
+      return {...prepared,target:[prepared.target,browserConfig],local:{...prepared.local,browserAvailable:browserConfig.available},finish:async()=>{
+        const readiness=await prepared.finish();return {
           ...readiness,
           mode: readiness.serverMode,
-          browserConfig: platformBrowserConfig.ok
-            ? { available: true, mode: platformBrowserConfig.data.mode }
-            : { available: false, code: platformBrowserConfig.code },
-        },
-      });
-    } catch (error: any) {
-      console.error('[Stripe Status] Error:', { message: String(error?.message || error) });
-      res.status(500).json({ success: false, error: 'Failed to check Stripe status' });
-    }
+          browserConfig,
+      };}};
+    },
+    project: s => stripeReadinessReceipt({mode:s.mode, serverConfigured:s.serverConfigured, connected:s.connected, detailsSubmitted:s.detailsSubmitted,
+      chargesEnabled:s.chargesEnabled, payoutsEnabled:s.payoutsEnabled, modeMismatch:s.modeMismatch,
+      readyForTestPayments:s.readyForTestPayments, readyForProductionPayments:s.readyForProductionPayments,
+      readyForPayments:s.readyForPayments, browserAvailable:s.browserConfig.available, status:s.status}),
   });
 
   app.post('/api/integrations/stripe/connect', isAuthenticated, tenantContext, isAdminOrOwner, async (req: any, res) => {
@@ -220,7 +219,6 @@ export function registerStripeRoutes(
     }
   });
 
-  const operations = staffOperationsFor(app);
   const disconnect = defineStaffProtected({
     id: 'payments.disconnectStripe', version: '1', description: 'Disconnect the shop from Stripe locally without closing the external account.',
     transports: [{ method: 'POST', path: '/api/integrations/stripe/disconnect' }], input: z.object({}).strict(),

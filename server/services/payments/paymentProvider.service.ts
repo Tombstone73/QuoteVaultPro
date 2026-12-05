@@ -16,7 +16,7 @@ import { normalizePaymentProcessorDefault } from "../../../shared/paymentProcess
 import { reconcileInvoicePaymentStateInTransaction, refreshInvoiceStatus } from "../../invoicesService";
 import { withOperationalEventScope } from '../operationalDependencyEvents';
 import { decryptAiSecret, encryptAiSecret } from "../ai/aiSecretsEncryption";
-import { resolveStripeReadiness } from "../stripeReadiness.service";
+import { prepareStripeReadiness, resolveStripeReadiness, type StripeReadinessSource } from "../stripeReadiness.service";
 import {
   buildHostedPtkRequest,
   EpsGatewayClient,
@@ -448,14 +448,20 @@ async function audit(input: {
   }
 }
 
-export async function getPaymentSettings(organizationId: string): Promise<SafePaymentSettings> {
-  const settings = assertNoApiKeyLeak(toSafePaymentSettings(await getSettingsRow(organizationId)));
-  if (settings.provider !== "stripe") return settings;
-
-  const readiness = await resolveStripeReadiness(organizationId);
-  return readiness.readyForPayments
-    ? settings
-    : { ...settings, provider: "none", missing: [readiness.code || "stripeReadiness"] };
+export async function preparePaymentSettings(organizationId: string, store: typeof db | StaffOperationTransaction = db, source?:StripeReadinessSource) {
+  const row = await getSettingsRow(organizationId,store);
+  const settings = assertNoApiKeyLeak(toSafePaymentSettings(row));
+  const stripe = settings.provider === 'stripe' ? await prepareStripeReadiness(organizationId,store,source) : null;
+  return {target:[row?.updatedAt,stripe?.target], needsProbe:stripe?.needsProbe ?? false,
+    local:{configuredProvider:row?.provider==='stripe'?'stripe':row?.provider==='eps'?'eps':'none',stripeEnabled:settings.stripeEnabled,epsEnabled:settings.epsEnabled,epsReady:settings.epsReady,epsMode:settings.epsMode},
+    async finish():Promise<SafePaymentSettings> {
+      if (!stripe) return settings;
+      const readiness=await stripe.finish();
+      return readiness.readyForPayments ? settings : {...settings,provider:'none',missing:[readiness.code || 'stripeReadiness']};
+    }};
+}
+export async function getPaymentSettings(organizationId:string):Promise<SafePaymentSettings> {
+  return (await preparePaymentSettings(organizationId)).finish();
 }
 
 // Configuration only: unlike getPaymentSettings this does not probe a Stripe account.

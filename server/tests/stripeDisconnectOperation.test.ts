@@ -19,7 +19,7 @@ const fixture = drizzle(async (sql, params) => {
       expect(params).toContain('stripe');
       return { rows:[[account, 'connected', 'test', '2026-12-05T00:00:00Z']] };
     }
-    if (sql.includes('from "organization_payment_settings"')) return {rows:[[provider,true]]};
+    if (sql.includes('from "organization_payment_settings"')) return {rows:[sql.startsWith('select "updated_at"') ? ['2026-12-05T00:00:00Z',provider,true] : [provider,true]]};
     throw new Error('Unexpected test query');
   }
   writes.push({sql,params}); return {rows:[]};
@@ -27,20 +27,53 @@ const fixture = drizzle(async (sql, params) => {
 const db = Object.assign(fixture,{ transaction:(fn:Function)=>fn(fixture) });
 jest.unstable_mockModule('../db',()=>({db}));
 jest.unstable_mockModule('../tenantContext',()=>({getRequestOrganizationId:(req:{organizationId:string})=>req.organizationId}));
-jest.unstable_mockModule('../services/stripeRuntimeConfig.service',()=>({getStripePlatformBrowserConfig:jest.fn()}));
-jest.unstable_mockModule('../services/stripeReadiness.service',()=>({resolveStripeReadiness:jest.fn()}));
+const confidential='private-fixture-DO-NOT-RELEASE';
+const statusLookup=jest.fn(async (_org:string,_store:unknown)=>({connected:true,serverMode:'test',readyForPayments:true,status:'ready_test',
+  lastError:confidential,stripeAccountId:confidential}));
+const settingsLookup=jest.fn(async (_org:string,_store:unknown)=>({provider:'eps',stripeEnabled:false,epsEnabled:true,epsMode:'test',epsReady:true,
+  epsSupportedModes:['hosted_cnp'],epsAccountNumber:confidential,epsTestBaseUrl:confidential,epsTestApiKeyMasked:confidential}));
+jest.unstable_mockModule('../services/stripeRuntimeConfig.service',()=>({getStripePlatformBrowserConfig:()=>({ok:true,data:{mode:'test',publishableKey:confidential}})}));
+jest.unstable_mockModule('../services/productPlanningProviderSubmissions',()=>({registerDurableProviderSubmission:jest.fn()}));
+jest.unstable_mockModule('../operations/currentStaffMembership',()=>({hasCurrentStaffMembership:jest.fn()}));
+jest.unstable_mockModule('../services/stripeReadiness.service',()=>({prepareStripeReadiness:(org:string)=>({local:{mode:'test'},target:[],needsProbe:true,finish:()=>statusLookup(org,undefined)})}));
+jest.unstable_mockModule('../services/payments/paymentProvider.service',()=>({preparePaymentSettings:(org:string)=>({local:{configuredProvider:'eps'},target:[],needsProbe:false,finish:()=>settingsLookup(org,undefined)}),getLocalPaymentConfiguration:jest.fn(),
+  createHostedSession:jest.fn(),recordHostedResult:jest.fn(),updatePaymentSettings:jest.fn(),PaymentProviderError:class extends Error {}}));
 const stripeClient = jest.fn(() => { throw new Error('No external access'); });
 jest.unstable_mockModule('../lib/stripe',()=>({getStripeClient:stripeClient,assertStripeServerConfig:()=>({mode:'test'})}));
 const app = express(); app.use(express.json());
 const registry = staffOperationsFor(app);
 beforeAll(async()=>{
   const {registerStripeRoutes} = await import('../routes/stripe.routes');
-  registerStripeRoutes(app,{
+  const middleware={
     isAuthenticated:(req:express.Request,_res:express.Response,next:express.NextFunction)=>{
       Object.assign(req,{organizationId:'shop',orgRole:req.get('role'),user:{id:'person'}});next();
     }, tenantContext:(_req:unknown,_res:unknown,next:Function)=>next(),
     isAdminOrOwner:(req:express.Request,res:express.Response,next:express.NextFunction)=>hasAdminOrOwnerOperationalRole(req.get('role'))?next():res.sendStatus(403),
-  });
+  };
+  registerStripeRoutes(app,middleware);
+  const {registerPaymentProviderRoutes}=await import('../routes/paymentProvider.routes');
+  registerPaymentProviderRoutes(app,middleware);
+});
+
+test.each([
+  ['payments.stripe.connection_status','/api/integrations/stripe/status','stripeAccountId'],
+  ['payments.provider.settings','/api/payment-settings','epsAccountNumber'],
+])('mounted %s releases browser-only fields only over HTTP; local inspection never probes',async (op,path,field)=>{
+  const lookup=op.includes('stripe')?statusLookup:settingsLookup;
+  lookup.mockClear();
+  const staff={...actor,organizationRole:'employee'};
+  const local=await registry.read(op,staff,{});
+  await expect(registry.read(op,staff,{organizationId:'other'})).rejects.toMatchObject({status:400});
+  expect(lookup).not.toHaveBeenCalled();
+  const raw=await request(app).get(path).set('role','employee').expect(200);
+  expect(raw.body.data[field]).toBe(confidential);
+  expect(JSON.stringify(local)).not.toContain(confidential);
+  expect(lookup).toHaveBeenCalledTimes(1);
+  expect(lookup).toHaveBeenCalledWith('shop',undefined);
+  lookup.mockRejectedValueOnce(new Error(confidential));
+  const failed=await request(app).get(path).set('role','employee').expect(503);
+  expect(JSON.stringify(failed.body)).not.toContain(confidential);
+  expect(stripeClient).not.toHaveBeenCalled();
 });
 
 test('review binds the actual account and payment routing without revealing the account id or doing any writes',async()=>{

@@ -1,0 +1,60 @@
+import { randomUUID } from 'node:crypto';
+import express from 'express';
+import request from 'supertest';
+import { expect, test } from '@jest/globals';
+import { sql } from 'drizzle-orm';
+import { organizations, organizationAiSettings, users, userOrganizations, integrationConnections, organizationPaymentSettings } from '@shared/schema';
+import { db } from '../db';
+import { registerStripeRoutes } from '../routes/stripe.routes';
+import { registerPaymentProviderRoutes } from '../routes/paymentProvider.routes';
+import { registerAssistantExecutionRoutes } from '../routes/assistantExecution.routes';
+import { createCleanCapabilityGateway } from '../services/assistant/cleanCapabilityGateway';
+import { withOperationalEventScope } from '../services/operationalDependencyEvents';
+import { staffOperationsFor } from '../operations';
+import { dispatchNativeGoFixture } from './helpers/nativeGoFixture';
+import { safeTestDatabaseUrl } from './helpers/safeTestDatabase';
+
+const url=safeTestDatabaseUrl({TEST_DATABASE_URL:process.env.TEST_DATABASE_URL});
+if(!url||url!==process.env.DATABASE_URL||!['localhost','127.0.0.1'].includes(new URL(url).hostname))throw Error('Disposable PostgreSQL required');
+
+test.each([['payments.stripe.connection_status','/api/integrations/stripe/status'],['payments.provider.settings','/api/payment-settings']])('%s stages, rolls back, claims, completes and replays without another lookup',async (id,path)=>{
+  const organizationId=randomUUID(),userId=randomUUID(),requestId=randomUUID(), account=`fixture_${randomUUID()}`;
+  const actor={organizationId,userId,organizationRole:'member',permissions:['assistant.internal_staff']};
+  await db.insert(organizations).values({id:organizationId,name:'Synthetic',slug:organizationId});
+  await db.insert(users).values({id:userId,role:'employee'});
+  await db.insert(userOrganizations).values({userId,organizationId,role:'member'});
+  await db.insert(organizationAiSettings).values({orgId:organizationId,isEnabled:true,assistantEnabled:true,mode:'printershero_managed'});
+  await db.insert(integrationConnections).values({organizationId,provider:'stripe',status:'connected',mode:'test',externalAccountId:account});
+  await db.insert(organizationPaymentSettings).values({organizationId,provider:'stripe',stripeEnabled:true});
+  const app=express();app.use(express.json());
+  const auth:express.RequestHandler=(req,_res,next)=>{Object.assign(req,{organizationId,user:{id:userId},orgRole:'member'});next();};
+  const checks=async()=> (await db.execute(sql`select state,result,provider_request from product_planning_provider_submissions where organization_id=${organizationId}`)).rows;
+  const probes:Array<{id:string;tx:number;state:unknown}>=[];
+  const deps={isAuthenticated:auth,tenantContext:auth,isAdminOrOwner:auth,readinessSource:{config:()=>({ok:true,mode:'test' as const,webhookSecretStatus:'missing' as const}),retrieve:async(id:string)=>{
+    const other=await db.execute(sql`select count(*)::int as count from pg_stat_activity where datname=current_database() and pid<>pg_backend_pid() and xact_start is not null`);
+    probes.push({id,tx:Number(other.rows[0].count),state:(await checks())[0]?.state});
+    return {charges_enabled:true,payouts_enabled:true,details_submitted:true,capabilities:{card_payments:'active'}};
+  }}};
+  registerStripeRoutes(app,deps);registerPaymentProviderRoutes(app,deps);registerAssistantExecutionRoutes(app,deps);
+  const registry=staffOperationsFor(app), gateway=createCleanCapabilityGateway({vision:false,staffOperations:registry});
+  expect(await registry.read(id,actor,{})).toMatchObject({source:'local configuration',requiresProviderLookup:true});
+  const operation=id+'.check',args={requestId};
+  const review=await dispatchNativeGoFixture(app,gateway,actor,operation,args);
+  await expect(withOperationalEventScope(()=>db.transaction(async tx=>{
+    await registry.execute(operation,actor,args,tx);
+    expect((await tx.execute(sql`select state from product_planning_provider_submissions where organization_id=${organizationId}`)).rows).toEqual([{state:'queued'}]);
+    throw Error('Synthetic rollback after staging');
+  }))).rejects.toThrow('Synthetic rollback');
+  expect(await checks()).toEqual([]);expect(probes).toEqual([]);
+  await review.go().expect(200);await review.go().expect(200);
+  expect(probes).toEqual([{id:account,tx:0,state:'claimed'}]);
+  const result=await registry.read(id,actor,args);
+  expect(result).toMatchObject({state:'succeeded',requestId,result:id.includes('connection')?{readyForPayments:true}:{provider:'stripe'}});
+  expect((await request(app).get(path).query(args).expect(200)).body.data).toEqual(JSON.parse(JSON.stringify(result)));
+  expect(JSON.stringify([result,await checks()])).not.toContain(account);
+  await expect(registry.read(id,{...actor,userId:randomUUID()},args)).rejects.toMatchObject({status:404});
+  expect(probes).toHaveLength(1);
+  const browser=(await request(app).get(path).expect(200)).body.data;
+  expect(browser).toMatchObject(id.includes('connection')?{stripeAccountId:account,readyForPayments:true}:{provider:'stripe',epsTestAccountNumber:null});
+  expect(probes[1].tx).toBe(0);
+});
