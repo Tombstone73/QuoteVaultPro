@@ -680,6 +680,13 @@ export async function mergeCustomers(input: {
       patch[field] = (source as any)[field];
     }
     if (Object.keys(patch).length) await tx.update(customers).set({ ...patch, updatedAt: new Date() } as any).where(and(eq(customers.organizationId, input.organizationId), eq(customers.id, survivor.id)));
+    if (input.primaryContactId) {
+      // The unique active-primary constraint is immediate. Normalize before moving
+      // source links; the chosen active survivor link is validated and set below.
+      await tx.update(customerContactLinks).set({isPrimary:false,updatedAt:new Date()}).where(and(
+        eq(customerContactLinks.organizationId,input.organizationId),inArray(customerContactLinks.customerId,selectedIds),
+        eq(customerContactLinks.status,'active'),eq(customerContactLinks.isPrimary,true)));
+    }
     const [operation] = await tx.insert(customerMergeOperations).values({
       organizationId: input.organizationId,
       survivorCustomerId: survivor.id,

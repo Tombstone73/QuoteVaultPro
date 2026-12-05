@@ -161,7 +161,8 @@ export const customerFolder = defineStaffRead({ id: 'customers.production_folder
 });
 
 export const contactFields = z.object({ firstName: text.min(1).optional(), lastName: text.min(1).optional(), email: text.email().optional(),
-  title: text.optional(), mobile: text.optional(), phone: text.optional() }).strict().refine(p => Object.keys(p).length > 0);
+  title: text.nullable().optional(), mobile: text.nullable().optional(), phone: text.nullable().optional(),street1:text.max(255).optional(),street2:text.max(255).optional(),
+  city:text.max(100).optional(),state:text.max(100).optional(),postalCode:text.max(20).optional(),country:text.max(100).optional(),internalNotes:text.max(10000).nullable().optional(),flags:z.array(text).nullable().optional() }).strict().refine(p => Object.keys(p).length > 0);
 export const contactProfile = defineStaffProtected({ id: 'contacts.edit_profile', description: 'Edit contact identity or contact details.',
   transports: [{ method: 'PATCH', path: '/api/customer-contacts/:id' }], input: z.object({ contactId: id, patch: contactFields }).strict(),
   version: '1', effects: ['Update contact profile, refresh the existing company link if present, and create its audit entry.'], available: staff, authorize: scoped,
@@ -173,16 +174,19 @@ export const contactProfile = defineStaffProtected({ id: 'contacts.edit_profile'
     const linkQuery = row.customerId ? (tx ?? db).select().from(customerContactLinks).where(and(eq(customerContactLinks.organizationId, actor.organizationId),
       eq(customerContactLinks.contactId, contactId), eq(customerContactLinks.customerId, row.customerId), ne(customerContactLinks.status, 'removed'))) : null;
     const links = linkQuery ? await (tx ? linkQuery.for('update') : linkQuery) : [];
-    if (row.customerId && links.length !== 1) throw new StaffOperationError(409, 'Reconcile this contact\'s company relationship before reviewing a profile-only edit.');
+    if (links.length > 1) throw new StaffOperationError(409, 'Reconcile duplicate company relationships before editing this profile.');
+    if (row.customerId && !(await (tx??db).select({id:customers.id}).from(customers).where(and(eq(customers.organizationId,actor.organizationId),eq(customers.id,row.customerId)))).length)throw new StaffOperationError(409,'The legacy company reference must be reconciled first.');
     return { summary: `Edit ${row.firstName} ${row.lastName}`, revision: revision([row, links]),
-      details: { contactId, before: Object.fromEntries(Object.keys(patch).map(k => [k, row[k as keyof typeof patch]])), patch } };
+      details: { contactId, before: Object.fromEntries(Object.keys(patch).map(k => [k, row[k as keyof typeof patch]])), patch,relationship:row.customerId?{customerId:row.customerId,action:links.length?'refresh_timestamp':'create_active_non_primary',linkId:links[0]?.id??null}:null } };
   },
   execute: (actor, { contactId, patch }, tx) => canonicalCustomerContactOperations.updateContactInTransaction(tx, {
     organizationId: actor.organizationId, actorUserId: actor.userId, contactId, patch }),
 });
 
 // Only staff-editable profile fields; commercial, relationship, sync, and ledger fields are not profile edits.
-export const profileFields = z.object({ companyName: text.min(1).optional(), email: text.email().nullable().optional(), phone: text.nullable().optional(),
+export const profileFields = updateCustomerSchema.pick({companyName:true,email:true,phone:true,website:true,notes:true,displayName:true,customerType:true,status:true,pricingTier:true,
+  defaultDiscountPercent:true,defaultMarkupPercent:true,defaultMarginPercent:true,productVisibilityMode:true,isTaxExempt:true,alwaysRequireProof:true,blindShipping:true,taxRateOverride:true,taxExemptReason:true,
+  taxExemptCertificateRef:true,taxId:true,billingAddress:true,shippingAddress:true}).extend({ taxRateOverride:z.number().min(0).max(0.30).nullable().optional(),companyName: text.min(1).optional(), email: text.email().nullable().optional(), phone: text.nullable().optional(),
   website: text.nullable().optional(), notes: text.nullable().optional(), billingStreet1: text.max(255).optional(), billingStreet2: text.max(255).optional(),
   billingCity: text.max(255).optional(), billingState: text.max(255).optional(), billingPostalCode: text.max(64).optional(), billingCountry: text.max(255).optional(),
   shippingStreet1: text.max(255).optional(), shippingStreet2: text.max(255).optional(), shippingCity: text.max(255).optional(), shippingState: text.max(255).optional(),

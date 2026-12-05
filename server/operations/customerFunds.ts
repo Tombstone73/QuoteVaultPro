@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { randomUUID,createHash } from 'node:crypto';
 import { customerAccountCredits, invoices } from '@shared/schema';
 import { db } from '../db';
-import { issueCustomerCredit,recordCustomerAdvance } from '../services/billing/customerAccountCreditOperations';
+import { issueCustomerCredit,recordCustomerAdvance, creditReversalImpact,applicationReversalImpact,reverseCustomerCredit,reverseCustomerCreditApplication } from '../services/billing/customerAccountCreditOperations';
 import { canManageCustomerCommercialConfiguration } from '../services/customerCommercialConfigurationAccess';
 import { defineStaffProtected,StaffOperationError,type StaffOperationTransaction,type StaffOperationActor } from './index';
 import { getCustomerAccountCreditSummary } from '../services/billing/customerAccountCreditOperations';
@@ -27,3 +27,14 @@ export const issueFunds=(a:StaffOperationActor,i:z.infer<typeof issued>,tx:Staff
 export const recordFunds=(a:StaffOperationActor,i:z.infer<typeof advance>,tx:StaffOperationTransaction,key=`review:${randomUUID()}`)=>recordCustomerAdvance({...i,receivedAt:i.receivedAt?new Date(i.receivedAt):undefined,organizationId:a.organizationId,actorUserId:a.userId,idempotencyKey:key},tx);
 export const issue=defineStaffProtected({...policy,id:'customers.issue_account_credit',description:'Issue customer account credit.',input:issued,transports:[{method:'POST',path:'/api/customers/:customerId/account-credit/issue'}],preview:fundsPreview,execute:issueFunds});
 export const record=defineStaffProtected({...policy,id:'customers.record_advance',description:'Record customer funds as an advance.',input:advance,transports:[{method:'POST',path:'/api/customers/:customerId/account-credit/advance'}],preview:fundsPreview,execute:recordFunds});
+
+const reversal=z.object({customerId:z.string().min(1),reason:z.string().trim().min(1).max(5000)}).strict();
+function reviewed(summary:string,details:Record<string,unknown>){return {summary,details,revision:createHash('sha256').update(JSON.stringify(details)).digest('hex')};}
+export const reverseLot=defineStaffProtected({...policy,id:'customers.reverse_account_credit',description:'Reverse an unapplied credit lot.',input:reversal.extend({creditId:z.string().min(1)}).strict(),
+  transports:[{method:'POST',path:'/api/customers/:customerId/account-credit/:creditId/reverse'}],effects:['Reverse the lot and remove its remaining funds from available credit. Record the actor, reason and impact; no invoice or external payment changes.'],
+  async preview(a,i,tx){const work=(t:StaffOperationTransaction)=>creditReversalImpact(t,{...i,organizationId:a.organizationId});return reviewed('Reverse customer account credit',await(tx?work(tx):db.transaction(work)));},
+  execute:(a,i,tx)=>reverseCustomerCredit({...i,organizationId:a.organizationId,actorUserId:a.userId},tx)});
+export const reverseAllocation=defineStaffProtected({...policy,id:'customers.reverse_credit_application',description:'Undo one invoice allocation of customer credit.',input:reversal.extend({applicationId:z.string().min(1)}).strict(),
+  transports:[{method:'POST',path:'/api/customers/:customerId/account-credit-applications/:applicationId/reverse'}],effects:['Reverse the allocation, cancel its internal settlement, restore the credit lot and recalculate the invoice. Preserve the batch and other payments; record actor, reason and impact.'],
+  async preview(a,i,tx){const work=(t:StaffOperationTransaction)=>applicationReversalImpact(t,{...i,organizationId:a.organizationId});return reviewed('Reverse customer credit invoice allocation',await(tx?work(tx):db.transaction(work)));},
+  execute:(a,i,tx)=>reverseCustomerCreditApplication({...i,organizationId:a.organizationId,actorUserId:a.userId},tx)});

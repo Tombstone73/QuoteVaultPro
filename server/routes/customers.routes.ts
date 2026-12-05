@@ -302,6 +302,12 @@ export function registerCustomerRoutes(
       delete payload.creditLimit;
 
       const customerData = updateCustomerSchema.parse(payload);
+      const {paymentTerms,...profile}=customerData;
+      const compound={customerId:req.params.id,...(Object.keys(profile).length?{profile}:{}),paymentTerms,creditLimit:requestedCreditLimit===undefined?undefined:z.coerce.number().finite().min(0).parse(requestedCreditLimit),localCompanyFolderPath};
+      if ((paymentTerms!==undefined||requestedCreditLimit!==undefined||localCompanyFolderPath!==undefined)&&editForm.input.safeParse(compound).success) {
+        await db.transaction(tx=>operations.execute(editForm.id,staffActorFromRequest(req),compound,tx));
+        return res.json(await storage.getCustomerById(organizationId,req.params.id));
+      }
       const currentCustomer = await storage.getCustomerById(organizationId, req.params.id);
       if (!currentCustomer) {
         return res.status(404).json({ message: "Customer not found" });
@@ -417,8 +423,8 @@ export function registerCustomerRoutes(
       if (!organizationId) return res.status(500).json({ success: false, error: { code: "MISSING_ORGANIZATION_CONTEXT", message: "Missing organization context" } });
       if (!actorUserId) return res.status(401).json({ success: false, error: { code: "ACTOR_REQUIRED", message: "Authenticated user is required" } });
       const input = customerMergeSchema.parse(req.body ?? {});
-      const {primaryContactId,reviewed,...args}=input;
-      const result = !primaryContactId && mergeSelected.input.safeParse(args).success ? await withOperationalEventScope(()=>db.transaction(tx=>operations.execute(mergeSelected.id,staffActorFromRequest(req),args,tx)),{origin:'staff'}) : await mergeCustomers({ organizationId, actorUserId, ...input });
+      const {reviewed,...args}=input;
+      const result = reviewed && mergeSelected.input.safeParse(args).success ? await withOperationalEventScope(()=>db.transaction(tx=>operations.execute(mergeSelected.id,staffActorFromRequest(req),args,tx)),{origin:'staff'}) : await mergeCustomers({ organizationId, actorUserId, ...input });
       return res.json({ success: true, data: result });
     } catch (error) {
       if (error instanceof z.ZodError) return res.status(400).json({ success: false, error: { code: "VALIDATION_ERROR", message: fromZodError(error).message } });
@@ -626,6 +632,19 @@ export function registerCustomerRoutes(
     async execute(a,i,tx){const [row]=await tx.select({name:customers.companyName}).from(customers).where(and(eq(customers.organizationId,a.organizationId),eq(customers.id,i.customerId))).for('update');if(!row)throw new StaffOperationError(404,'Customer not found');
       return saveCustomerProductionFolderReference({organizationId:a.organizationId,customerId:i.customerId,companyName:row.name,pathOrUri:i.pathOrUri},new CustomerProductionFolderReferenceRepository(tx as any));}});
   operations.register(setFolder);
+  const formInput=z.object({customerId:z.string().min(1),profile:profileFields.optional(),paymentTerms:z.enum(['due_on_receipt','net_15','net_30','net_45','custom']).optional(),creditLimit:z.number().finite().min(0).optional(),localCompanyFolderPath:z.string().max(2048).nullable().optional()}).strict();
+  const editForm=defineStaffProtected({id:'customers.edit_form',version:'1',description:'Save customer profile, folder reference and optional commercial changes together.',
+    transports:[{method:'PATCH',path:'/api/customers/:id'}],available:()=>true,input:formInput,effects:['Apply selected profile and payment terms with the profile audit, save selected production reference, and record any credit-limit change with its own audit.'],
+    authorize(a,i){if(i.profile===undefined&&i.paymentTerms===undefined&&i.localCompanyFolderPath===undefined&&i.creditLimit===undefined)throw new StaffOperationError(400,'Provide a customer change.');
+      if((i.paymentTerms!==undefined||i.creditLimit!==undefined)&&!canManageCustomerCommercialConfiguration(a.organizationRole))throw new StaffOperationError(403,'Owner or Admin required for commercial configuration.');},
+    async preview(a,i,tx){const q=(tx??db).select().from(customers).where(and(eq(customers.organizationId,a.organizationId),eq(customers.id,i.customerId)));const [row]=await(tx?q.for('update'):q);if(!row)throw new StaffOperationError(404,'Customer not found');
+      const patch={...i.profile,...(i.paymentTerms===undefined?{}:{paymentTerms:i.paymentTerms})};const before=Object.fromEntries(Object.keys(patch).map(k=>[k,row[k as keyof typeof row]]));const folder=i.localCompanyFolderPath===undefined?null:await setFolder.preview(a,{customerId:i.customerId,pathOrUri:i.localCompanyFolderPath},tx);
+      return {summary:`Save changes to ${row.companyName}`,revision:createHash('sha256').update(JSON.stringify([row,folder])).digest('hex'),details:{before,patch,folder:folder?.details??null,credit:i.creditLimit===undefined?null:{before:row.creditLimit,after:i.creditLimit.toFixed(2),markConfigured:true}}};},
+    async execute(a,i,tx){const where=and(eq(customers.organizationId,a.organizationId),eq(customers.id,i.customerId));const [row]=await tx.select().from(customers).where(where).for('update');if(!row)throw new StaffOperationError(404,'Customer not found');const patch={...i.profile,...(i.paymentTerms===undefined?{}:{paymentTerms:i.paymentTerms})};
+      if(Object.keys(patch).length)await canonicalCustomerContactOperations.updateCustomerInTransaction(tx,{organizationId:a.organizationId,actorUserId:a.userId,customerId:i.customerId,patch});
+      if(i.localCompanyFolderPath!==undefined)await saveCustomerProductionFolderReference({organizationId:a.organizationId,customerId:i.customerId,companyName:row.companyName,pathOrUri:i.localCompanyFolderPath},new CustomerProductionFolderReferenceRepository(tx as any));
+      if(i.creditLimit!==undefined){const now=new Date();const [updated]=await tx.update(customers).set({creditLimit:i.creditLimit.toFixed(2),creditLimitConfiguredAt:now,updatedAt:now}).where(where).returning();await tx.insert(auditLogs).values({organizationId:a.organizationId,userId:a.userId,actionType:'customer_credit_limit_updated',entityType:'customer',entityId:i.customerId,entityName:updated.companyName,description:'Updated customer credit limit.',oldValues:{creditLimit:row.creditLimit,creditLimitConfiguredAt:row.creditLimitConfiguredAt},newValues:{creditLimit:updated.creditLimit,creditLimitConfiguredAt:now}});}
+      return {customerId:i.customerId};}});operations.register(editForm);
   app.patch("/api/customers/:id/production-folder-reference", isAuthenticated, tenantContext, async (req: any, res) => {
     try {
       const organizationId = getRequestOrganizationId(req);

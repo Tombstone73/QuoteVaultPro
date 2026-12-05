@@ -46,7 +46,7 @@ import {
 } from "@shared/schema";
 import { storage } from "../storage";
 import { staffOperationsFor, staffActorFromRequest, StaffOperationError, defineStaffRead } from '../operations';
-import { issue,record,issueFunds,recordFunds } from '../operations/customerFunds';
+import { issue,record,issueFunds,recordFunds,reverseLot,reverseAllocation } from '../operations/customerFunds';
 import { createContact, basicContactCreate, linkContact, setPrimaryContact, legacyPrimary, unlinkContact, relationshipStatus, addNote, editNote, addLedger, editLedger, adjustBalance } from '../operations/customerMaintenance';
 import { customerContactsList, customerAccountCredit, contactProfile, contactFields, contactArchive, contactDetail, contactsDirectory, customerCreditHistory, customerNotesList, customerNoteDelete } from '../operations/customers';
 import { getRequestOrganizationId } from "../tenantContext";
@@ -125,7 +125,7 @@ export function registerCustomerRelationsRoutes(
 ): void {
   const { isAuthenticated, tenantContext, isAdmin } = middleware;
   const operations = staffOperationsFor(app);
-  for(const op of [legacyPrimary,addLedger,editLedger,adjustBalance,issue,record]) operations.register(op);
+  for(const op of [legacyPrimary,addLedger,editLedger,adjustBalance,issue,record,reverseLot,reverseAllocation]) operations.register(op);
   for (const operation of [customerContactsList, customerAccountCredit, contactProfile, contactArchive, contactDetail, contactsDirectory, customerCreditHistory, customerNotesList, customerNoteDelete, createContact, linkContact, setPrimaryContact, unlinkContact, relationshipStatus, addNote, editNote]) operations.register(operation);
   const accountCreditInput = z.object({ amountCents: z.coerce.number().int().positive(), receivedMethod: z.string().max(50).optional(), receivedAt: z.string().optional(), reference: z.string().max(255).optional(), reason: z.string().max(100).optional(), notes: z.string().max(5000).optional(), sourceInvoiceId: z.string().optional().nullable() });
 

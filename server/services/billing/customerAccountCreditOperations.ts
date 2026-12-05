@@ -95,5 +95,83 @@ export async function applyCustomerCredit(input: ApplyInput) {
     return { batch, applications, availableCents: ledger.availableCents - input.amountCents, reused: false };
   }), { origin: 'staff' });
 }
-export async function reverseCustomerCredit(input: { organizationId: string; customerId: string; creditId: string; actorUserId: string; reason: string }) { if (!input.reason.trim()) throw new CustomerAccountCreditError("REVERSAL_REASON_REQUIRED", "A reversal reason is required.", 400); return db.transaction(async (tx) => { await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`customer-account-credit:${input.organizationId}:${input.customerId}`}))`); const [credit] = await tx.select().from(customerAccountCredits).where(and(eq(customerAccountCredits.id, input.creditId), eq(customerAccountCredits.organizationId, input.organizationId), eq(customerAccountCredits.customerId, input.customerId))).limit(1); if (!credit) throw new CustomerAccountCreditError("CREDIT_NOT_FOUND", "Customer account credit not found.", 404); const apps = await tx.select({ id: customerAccountCreditApplications.id }).from(customerAccountCreditApplications).where(and(eq(customerAccountCreditApplications.customerAccountCreditId, credit.id), eq(customerAccountCreditApplications.status, "active"))); if (apps.length) throw new CustomerAccountCreditError("CREDIT_HAS_APPLICATIONS", "Reverse its invoice applications before reversing this credit."); const [reversed] = await tx.update(customerAccountCredits).set({ status: "reversed", reversedAt: new Date(), reversedByUserId: input.actorUserId, reversalReason: input.reason.trim() }).where(eq(customerAccountCredits.id, credit.id)).returning(); await tx.insert(auditLogs).values({ organizationId: input.organizationId, userId: input.actorUserId, actionType: "customer_account_credit_reversed", entityType: "customer_account_credit", entityId: credit.id, entityName: input.customerId, description: "Reversed customer account credit.", newValues: { reason: input.reason.trim() } as any } as any); return reversed; }); }
-export async function reverseCustomerCreditApplication(input: { organizationId: string; customerId: string; applicationId: string; actorUserId: string; reason: string }) { if (!input.reason.trim()) throw new CustomerAccountCreditError("REVERSAL_REASON_REQUIRED", "A reversal reason is required.", 400); return withOperationalEventScope(() => db.transaction(async (tx) => { await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`customer-account-credit:${input.organizationId}:${input.customerId}`}))`); const [application] = await tx.select().from(customerAccountCreditApplications).where(and(eq(customerAccountCreditApplications.id, input.applicationId), eq(customerAccountCreditApplications.organizationId, input.organizationId), eq(customerAccountCreditApplications.customerId, input.customerId), eq(customerAccountCreditApplications.status, "active"))).limit(1); if (!application) throw new CustomerAccountCreditError("APPLICATION_NOT_FOUND", "Active customer credit application not found.", 404); const [payment] = await tx.select().from(payments).where(eq(payments.customerAccountCreditApplicationId, application.id)).limit(1); if (!payment) throw new CustomerAccountCreditError("SETTLEMENT_NOT_FOUND", "Internal credit settlement is missing.", 409); await tx.update(customerAccountCreditApplications).set({ status: "reversed", reversedAt: new Date(), reversedByUserId: input.actorUserId, reversalReason: input.reason.trim() }).where(eq(customerAccountCreditApplications.id, application.id)); await tx.update(payments).set({ status: "canceled", canceledAt: new Date(), updatedAt: new Date(), notes: `${payment.notes || "Customer Account Credit"} — reversed: ${input.reason.trim()}` }).where(eq(payments.id, payment.id)); const allPayments = await tx.select().from(payments).where(and(eq(payments.organizationId, input.organizationId), eq(payments.invoiceId, application.invoiceId))); const [invoice] = await tx.select().from(invoices).where(and(eq(invoices.id, application.invoiceId), eq(invoices.organizationId, input.organizationId))).limit(1); if (!invoice) throw new CustomerAccountCreditError("INVOICE_NOT_FOUND", "Invoice not found.", 404); const rollup = computeInvoicePaymentRollup({ invoiceTotalCents: Number(invoice.totalCents || 0), payments: allPayments.map((p: any) => ({ id: p.id, status: p.status, amountCents: Number(p.amountCents || 0) })) }); const [updated] = await tx.update(invoices).set({ amountPaid: cents(rollup.amountPaidCents), balanceDue: cents(rollup.amountDueCents), status: getInvoiceFinancialLifecycleStatus({ invoiceStatus: invoice.status, rollup }), updatedAt: new Date() }).where(eq(invoices.id, invoice.id)).returning(); stageInvoiceTransition({ organizationId: input.organizationId, invoiceId: invoice.id, previous: invoice, next: updated, origin: 'staff' }); await tx.update(customerAccountCredits).set({ status: "active" }).where(eq(customerAccountCredits.id, application.customerAccountCreditId)); await tx.insert(auditLogs).values({ organizationId: input.organizationId, userId: input.actorUserId, actionType: "customer_account_credit_application_reversed", entityType: "customer_account_credit_application", entityId: application.id, entityName: input.customerId, description: "Reversed customer account credit invoice application.", newValues: { reason: input.reason.trim(), invoiceId: application.invoiceId } as any } as any); return { applicationId: application.id, invoiceId: application.invoiceId }; }), { origin: 'staff' }); }
+type Reversal = { organizationId: string; customerId: string; reason: string };
+type LotReversal = Reversal & { creditId: string };
+type ApplicationReversal = Reversal & { applicationId: string };
+
+async function reversalLock(tx: BillingTransaction, input: Reversal) {
+  if (!input.reason.trim()) throw new CustomerAccountCreditError('REVERSAL_REASON_REQUIRED', 'A reversal reason is required.', 400);
+  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`customer-account-credit:${input.organizationId}:${input.customerId}`}))`);
+  await customer(tx, input.organizationId, input.customerId);
+}
+
+async function lotImpact(tx: BillingTransaction, i: LotReversal) {
+  const [credit] = await tx.select().from(customerAccountCredits).where(and(eq(customerAccountCredits.organizationId, i.organizationId), eq(customerAccountCredits.customerId, i.customerId), eq(customerAccountCredits.id, i.creditId))).for('update');
+  if (!credit) throw new CustomerAccountCreditError('CREDIT_NOT_FOUND', 'Customer account credit not found.', 404);
+  if (credit.status === 'reversed') throw new CustomerAccountCreditError('CREDIT_REVERSED', 'Credit was already reversed.');
+  const allocations = await tx.select({ id: customerAccountCreditApplications.id, amountCents: customerAccountCreditApplications.amountCents,
+    invoiceId: customerAccountCreditApplications.invoiceId, batchId: customerAccountCreditApplications.applicationBatchId,
+    organizationId: customerAccountCreditApplications.organizationId, customerId: customerAccountCreditApplications.customerId }).from(customerAccountCreditApplications)
+    .where(and(eq(customerAccountCreditApplications.customerAccountCreditId, credit.id), eq(customerAccountCreditApplications.status, 'active'))).orderBy(customerAccountCreditApplications.id).for('update');
+  if (allocations.some(a => a.organizationId !== i.organizationId || a.customerId !== i.customerId)) throw new CustomerAccountCreditError('ALLOCATION_MISMATCH','Credit allocations require reconciliation.');
+  const remaining = credit.originalAmountCents - allocations.reduce((n,a) => n+a.amountCents,0);
+  if (remaining < 0 || (remaining === 0 ? 'fully_applied' : 'active') !== credit.status) throw new CustomerAccountCreditError('CREDIT_INCONSISTENT','Credit balance and status require reconciliation.');
+  const {availableCents} = await creditLots(tx,i.organizationId,i.customerId);
+  return {creditId:credit.id, sourceType:credit.sourceType, sourceInvoiceId:credit.sourceInvoiceId, currency:credit.currency, status:credit.status, originalAmountCents:credit.originalAmountCents,
+    remainingCents:remaining, availableCents, allocations:allocations.map(({organizationId,customerId,...a}) => a)};
+}
+
+export async function creditReversalImpact(tx: BillingTransaction, i: LotReversal) {
+  await reversalLock(tx,i);
+  const lot = await lotImpact(tx,i);
+  if (lot.allocations.length) throw new CustomerAccountCreditError('CREDIT_HAS_APPLICATIONS','Reverse its invoice applications before reversing this credit.');
+  return {customerId:i.customerId,reason:i.reason.trim(),credit:lot,after:{status:'reversed',remainingCents:0,availableCents:lot.availableCents-lot.remainingCents},invoiceChanges:[]};
+}
+
+export async function reverseCustomerCredit(input: LotReversal & {actorUserId:string}, runner:Pick<typeof db,'transaction'>=db) {
+  return runner.transaction(async tx=>{
+    const impact=await creditReversalImpact(tx,input);
+    const [reversed]=await tx.update(customerAccountCredits).set({status:'reversed',reversedAt:new Date(),reversedByUserId:input.actorUserId,reversalReason:impact.reason})
+      .where(and(eq(customerAccountCredits.id,input.creditId),eq(customerAccountCredits.organizationId,input.organizationId),eq(customerAccountCredits.customerId,input.customerId),eq(customerAccountCredits.status,'active'))).returning();
+    if(!reversed)throw new CustomerAccountCreditError('CREDIT_STALE','Credit changed before reversal.');
+    await tx.insert(auditLogs).values({organizationId:input.organizationId,userId:input.actorUserId,actionType:'customer_account_credit_reversed',entityType:'customer_account_credit',entityId:reversed.id,entityName:input.customerId,description:'Reversed customer account credit.',newValues:impact});
+    return reversed;
+  });
+}
+
+async function applicationState(tx:BillingTransaction,i:ApplicationReversal){
+  await reversalLock(tx,i);
+  const [app]=await tx.select().from(customerAccountCreditApplications).where(and(eq(customerAccountCreditApplications.organizationId,i.organizationId),eq(customerAccountCreditApplications.customerId,i.customerId),eq(customerAccountCreditApplications.id,i.applicationId),eq(customerAccountCreditApplications.status,'active'))).for('update');
+  if(!app)throw new CustomerAccountCreditError('APPLICATION_NOT_FOUND','Active customer credit application not found.',404);
+  const lot=await lotImpact(tx,{...i,creditId:app.customerAccountCreditId});
+  await lockInvoicePaymentContext(tx,i.organizationId,[app.invoiceId]);
+  const [invoice]=await tx.select().from(invoices).where(and(eq(invoices.organizationId,i.organizationId),eq(invoices.id,app.invoiceId),eq(invoices.customerId,i.customerId))).for('update');
+  if(!invoice)throw new CustomerAccountCreditError('INVOICE_NOT_FOUND','Invoice not found for this customer.',404);
+  const rows=await tx.select().from(payments).where(and(eq(payments.organizationId,i.organizationId),eq(payments.invoiceId,invoice.id))).orderBy(payments.id).for('update');
+  const settlements=rows.filter(p=>p.customerAccountCreditApplicationId===app.id);
+  const payment=settlements[0];
+  if(settlements.length!==1 || payment.provider!=='customer_credit' || payment.status!=='succeeded' || payment.amountCents!==app.amountCents || payment.currency!==lot.currency || payment.currency!==invoice.currency)throw new CustomerAccountCreditError('SETTLEMENT_MISMATCH','A matching successful internal credit settlement is required.');
+  const entries=rows.map(p=>({id:p.id,status:p.status,amountCents:Number(p.amountCents||0)}));
+  const next=computeInvoicePaymentRollup({invoiceTotalCents:Number(invoice.totalCents||0),payments:entries.map(p=>p.id===payment.id?{...p,status:'canceled'}:p)});
+  const afterInvoice={amountPaid:cents(next.amountPaidCents),balanceDue:cents(next.amountDueCents),status:getInvoiceFinancialLifecycleStatus({invoiceStatus:invoice.status,rollup:next})};
+  const impact={customerId:i.customerId,reason:i.reason.trim(),applicationId:app.id,applicationBatchId:app.applicationBatchId,invoiceId:invoice.id,amountCents:app.amountCents,
+    credit:lot,invoice:{version:invoice.invoiceVersion,status:invoice.status,totalCents:invoice.totalCents,amountPaid:invoice.amountPaid,balanceDue:invoice.balanceDue,payments:entries},
+    settlement:{id:payment.id,status:payment.status},after:{invoice:afterInvoice,applicationStatus:'reversed',paymentStatus:'canceled',creditStatus:'active',remainingCents:lot.remainingCents+app.amountCents,availableCents:lot.availableCents+app.amountCents}};
+  return {invoice,payment,app,impact};
+}
+
+export async function applicationReversalImpact(tx:BillingTransaction,i:ApplicationReversal){return (await applicationState(tx,i)).impact;}
+
+export async function reverseCustomerCreditApplication(i:ApplicationReversal & {actorUserId:string},runner:Pick<typeof db,'transaction'>=db){
+  return withOperationalEventScope(()=>runner.transaction(async tx=>{
+    const {invoice,payment,app,impact}=await applicationState(tx,i);
+    const now=new Date();
+    await tx.update(customerAccountCreditApplications).set({status:'reversed',reversedAt:now,reversedByUserId:i.actorUserId,reversalReason:impact.reason}).where(and(eq(customerAccountCreditApplications.id,app.id),eq(customerAccountCreditApplications.organizationId,i.organizationId),eq(customerAccountCreditApplications.status,'active')));
+    await tx.update(payments).set({status:'canceled',canceledAt:now,updatedAt:now,notes:`${payment.notes||'Customer Account Credit'} — reversed: ${impact.reason}`}).where(and(eq(payments.id,payment.id),eq(payments.organizationId,i.organizationId),eq(payments.invoiceId,invoice.id)));
+    const [updated]=await tx.update(invoices).set({...impact.after.invoice,updatedAt:now}).where(and(eq(invoices.id,invoice.id),eq(invoices.organizationId,i.organizationId))).returning();
+    await tx.update(customerAccountCredits).set({status:'active'}).where(and(eq(customerAccountCredits.organizationId,i.organizationId),eq(customerAccountCredits.id,impact.credit.creditId)));
+    await tx.insert(auditLogs).values({organizationId:i.organizationId,userId:i.actorUserId,actionType:'customer_account_credit_application_reversed',entityType:'customer_account_credit_application',entityId:app.id,entityName:i.customerId,description:'Reversed customer account credit invoice application.',newValues:impact});
+    stageInvoiceTransition({organizationId:i.organizationId,invoiceId:invoice.id,previous:invoice,next:updated,origin:'staff'});
+    return {applicationId:app.id,invoiceId:invoice.id};
+  }),{origin:'staff'});
+}
