@@ -45,22 +45,16 @@ import { resolveMaterialsOverrideModeFromOrgPreferences } from "@shared/material
 import { resolveBillingInvoiceTriggerPolicyFromOrgPreferences } from "@shared/billingInvoicePolicy";
 import { resolveProofApprovalLockEnabledFromOrgPreferences, resolveProofingPolicyFromOrgPreferences } from "@shared/proofApprovalLock";
 import {
-  inboundEmailIntakeSettingsPatchSchema,
   resolveInboundEmailIntakeSettingsFromPreferences,
 } from "@shared/inboundEmailIntakeSettings";
-import { inboundEmailIntakeSettingsService } from "../services/inboundEmailIntakeSettingsService";
 import { resetTransactionalData, resetQuickBooksImportData } from "../services/orgResetService";
 import { resolveFileUploadNamingPolicyFromPreferences } from "../prepressFileService";
-import { withFilePrefixToolsSetting } from "@shared/filePrefixTools";
+import { readTax, updateTax, updatePrefixTools, updateEmailIntake } from '../operations/organizationAdmin';
 import { hasOwnerOnlyAdminToolsRole } from "@shared/roleAccess";
 import { resolveInvoiceSendAutomationPreferences } from "@shared/invoiceSendAutomation";
 import { recordOperationalDependency, withOperationalEventScope } from "../services/operationalDependencyEvents";
 import { getPickupRetentionDaysFromSettings } from "../services/fulfillment/repository";
 
-const salesTaxSettingsSchema = z.object({
-  taxEnabled: z.boolean(),
-  defaultTaxRate: z.number().finite().min(0).max(0.3),
-});
 
 function getUserId(user: any): string | undefined {
   return user?.claims?.sub || user?.id;
@@ -79,6 +73,8 @@ function resolveQuotePreferencesFromOrgPreferences(preferences: unknown, organiz
         : organizationId === TITAN_GRAPHICS_ORGANIZATION_ID,
   };
 }
+
+import { defineStaffProtected, staffOperationsFor, staffActorFromRequest, StaffOperationError, type StaffOperationTransaction } from '../operations';
 
 export function registerOrganizationRoutes(
   app: Express,
@@ -154,24 +150,17 @@ export function registerOrganizationRoutes(
     }
   });
 
+  const organizationOps = staffOperationsFor(app);
+  for (const op of [readTax, updateTax, updatePrefixTools, updateEmailIntake]) organizationOps.register(op);
+
   // Sales tax is organization-owned configuration. Rates use decimal storage
   // (0.07 = 7%) so pricing services can consume the value without conversion.
   app.get('/api/organization/tax-settings', isAuthenticated, tenantContext, requireOrgOwnerAdmin, async (req: any, res) => {
     try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(403).json({ message: "No organization context" });
-
-      const [organization] = await db.select({
-        taxEnabled: organizations.taxEnabled,
-        defaultTaxRate: organizations.defaultTaxRate,
-      }).from(organizations).where(eq(organizations.id, organizationId)).limit(1);
-      if (!organization) return res.status(404).json({ message: "Organization not found" });
-
-      return res.json({
-        taxEnabled: organization.taxEnabled !== false,
-        defaultTaxRate: Number(organization.defaultTaxRate ?? 0),
-      });
+      const actor = staffActorFromRequest(req);
+      return res.json(await organizationOps.read(readTax.id, actor, {}));
     } catch (error) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ message: error.message });
       console.error("Error fetching organization tax settings:", error);
       return res.status(500).json({ message: "Failed to fetch sales tax settings" });
     }
@@ -179,39 +168,10 @@ export function registerOrganizationRoutes(
 
   app.patch('/api/organization/tax-settings', isAuthenticated, tenantContext, requireOrgOwnerAdmin, async (req: any, res) => {
     try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(403).json({ message: "No organization context" });
-      const parsed = salesTaxSettingsSchema.safeParse(req.body);
-      if (!parsed.success) return res.status(400).json({ message: fromZodError(parsed.error).message });
-
-      const [updated] = await db.update(organizations).set({
-        taxEnabled: parsed.data.taxEnabled,
-        defaultTaxRate: parsed.data.defaultTaxRate.toFixed(4),
-        updatedAt: new Date(),
-      }).where(eq(organizations.id, organizationId)).returning({
-        taxEnabled: organizations.taxEnabled,
-        defaultTaxRate: organizations.defaultTaxRate,
-      });
-      if (!updated) return res.status(404).json({ message: "Organization not found" });
-
-      const userId = getUserId(req.user);
-      if (userId) {
-        await db.insert(auditLogs).values({
-          organizationId,
-          userId,
-          actionType: "organization.sales_tax.updated",
-          entityType: "organization",
-          entityId: organizationId,
-          description: "Updated organization sales tax settings",
-          newValues: parsed.data,
-        });
-      }
-
-      return res.json({
-        taxEnabled: updated.taxEnabled !== false,
-        defaultTaxRate: Number(updated.defaultTaxRate ?? 0),
-      });
+      const actor = staffActorFromRequest(req);
+      return res.json(await db.transaction(tx => organizationOps.execute(updateTax.id, actor, req.body, tx)));
     } catch (error) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ message: error.message });
       console.error("Error updating organization tax settings:", error);
       return res.status(500).json({ message: "Failed to update sales tax settings" });
     }
@@ -390,25 +350,11 @@ export function registerOrganizationRoutes(
   });
 
   app.patch('/api/organization/preferences/file-prefix-tools', isAuthenticated, tenantContext, requireOrgOwnerAdmin, async (req: any, res) => {
-    const organizationId = getRequestOrganizationId(req);
-    const role = String(req.actorOrgRole ?? req.orgRole ?? '').toLowerCase();
-    if (!['owner', 'admin'].includes(role)) return res.status(403).json({ message: "Only owners and admins can change File Prefix Tools" });
-    const parsed = z.object({ enabled: z.boolean() }).strict().safeParse(req.body);
-    if (!parsed.success) return res.status(400).json({ message: "Enabled must be a boolean" });
     try {
-      const enabled = await db.transaction(async (tx) => {
-        const [org] = await tx.select({ settings: organizations.settings }).from(organizations)
-          .where(eq(organizations.id, organizationId)).for("update").limit(1);
-        if (!org) return null;
-        await tx.update(organizations).set({
-          settings: withFilePrefixToolsSetting(org.settings, parsed.data.enabled) as any,
-          updatedAt: new Date(),
-        }).where(eq(organizations.id, organizationId));
-        return parsed.data.enabled;
-      });
-      if (enabled === null) return res.status(404).json({ message: "Organization not found" });
-      return res.json({ enabled });
+      const actor = staffActorFromRequest(req);
+      return res.json(await db.transaction(tx => organizationOps.execute(updatePrefixTools.id, actor, req.body, tx)));
     } catch (error) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ message: error.message });
       console.error("Error updating File Prefix Tools preference:", error);
       return res.status(500).json({ message: "Failed to update File Prefix Tools" });
     }
@@ -426,16 +372,12 @@ export function registerOrganizationRoutes(
         return res.status(403).json({ success: false, message: "Only owners and admins can update inbound email intake settings" });
       }
 
-      const patch = inboundEmailIntakeSettingsPatchSchema.parse(req.body ?? {});
-      const updated = await inboundEmailIntakeSettingsService.updateSettings(organizationId, patch, {
-        userId: getUserId(req.user) ?? null,
-        userName: req.user?.email ?? null,
-        ipAddress: req.ip ?? null,
-        userAgent: req.get?.("user-agent") ?? null,
-      });
+      const actor = staffActorFromRequest(req);
+      const updated = await db.transaction(tx => organizationOps.execute(updateEmailIntake.id, actor, req.body ?? {}, tx));
 
       res.json({ success: true, data: updated });
     } catch (error: any) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ success: false, message: error.message });
       if (error instanceof z.ZodError) {
         return res.status(400).json({ success: false, message: fromZodError(error).message });
       }
@@ -450,20 +392,7 @@ export function registerOrganizationRoutes(
   });
 
   // Safely patch ONLY the inventory policy preferences (does not overwrite other keys)
-  app.patch('/api/organization/preferences/inventory-policy', isAuthenticated, tenantContext, requireOrgOwnerAdmin, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) {
-        return res.status(403).json({ success: false, message: "No organization context" });
-      }
-
-      // Only allow owners/admins to update preferences
-      const userRole = String(req.actorOrgRole ?? req.orgRole ?? '').toLowerCase();
-      if (!['owner', 'admin'].includes(userRole)) {
-        return res.status(403).json({ success: false, message: "Only owners and admins can update preferences" });
-      }
-
-      const patchSchema = z
+  const policyPatch = z
         .object({
           enabled: z.boolean().optional(),
           reservationsEnabled: z.boolean().optional(),
@@ -491,27 +420,20 @@ export function registerOrganizationRoutes(
           }
         });
 
-      const parsed = patchSchema.safeParse(req.body);
-      if (!parsed.success) {
-        const message = fromZodError(parsed.error).toString();
-        return res.status(400).json({ success: false, message });
-      }
-
-      // Load current settings
-      const [org] = await db
+  async function preparePolicy(organizationId: string, patch: z.infer<typeof policyPatch>, tx?: StaffOperationTransaction) {
+      const query = (tx ?? db)
         .select({ settings: organizations.settings })
         .from(organizations)
         .where(eq(organizations.id, organizationId))
         .limit(1);
 
-      if (!org) {
-        return res.status(404).json({ success: false, message: "Organization not found" });
-      }
+      const [org] = await (tx ? query.for('update') : query);
+      if (!org) throw new StaffOperationError(404, 'Organization not found');
 
       const currentSettings = (org.settings || {}) as any;
       const currentPreferences = (currentSettings as any)?.preferences || {};
 
-      const normalized = normalizeInventoryPolicyPatch(parsed.data);
+      const normalized = normalizeInventoryPolicyPatch(patch);
       const updatedPreferences = mergeInventoryPolicyIntoPreferences(currentPreferences, normalized.patch);
 
       // Update organization settings without clobbering unrelated settings keys
@@ -520,7 +442,17 @@ export function registerOrganizationRoutes(
         preferences: updatedPreferences,
       };
 
-      await db
+      return { currentPreferences, updatedPreferences, updatedSettings, normalized };
+  }
+  const policyRegistry = staffOperationsFor(app);
+  policyRegistry.register(defineStaffProtected({ id: 'inventory.updatePolicy', description: 'Update organization inventory policy without changing unrelated settings', transports: [{ method: 'PATCH', path: '/api/organization/preferences/inventory-policy' }],
+    input: policyPatch, available: a => a.organizationRole === 'admin' || a.organizationRole === 'owner', authorize: () => {}, version: '1', effects: ['Update inventory reservation policy preferences; existing stock and reservations remain unchanged'],
+    async preview(a, i, tx) { const { currentPreferences, updatedPreferences, normalized } = await preparePolicy(a.organizationId, i, tx);
+      const before = resolveInventoryPolicyFromOrgPreferences(currentPreferences), after = resolveInventoryPolicyFromOrgPreferences(updatedPreferences);
+      return { revision: JSON.stringify(before), summary: `Update inventory policy (${before.mode} to ${after.mode})`, details: { before, after, warnings: normalized.warnings } }; },
+    async execute({ organizationId }, i, tx) {
+      const { updatedSettings, updatedPreferences, normalized } = await preparePolicy(organizationId, i, tx);
+      await tx
         .update(organizations)
         .set({
           settings: updatedSettings as any,
@@ -537,13 +469,20 @@ export function registerOrganizationRoutes(
         quickBooks: resolveQuickBooksPreferencesFromOrgPreferences(updatedPreferences),
       };
 
-      return res.json({
+      return {
         success: true,
         data: canonicalPreferences,
         message: "Inventory policy updated",
         ...(normalized.warnings.length > 0 ? { meta: { warnings: normalized.warnings } } : {}),
-      });
+      };
+    } }));
+  app.patch('/api/organization/preferences/inventory-policy', isAuthenticated, tenantContext, requireOrgOwnerAdmin, async (req: any, res) => {
+    try {
+      const parsed = policyPatch.parse(req.body);
+      return res.json(await db.transaction(tx => policyRegistry.execute('inventory.updatePolicy', staffActorFromRequest(req), parsed, tx)));
     } catch (error) {
+      if (error instanceof z.ZodError) return res.status(400).json({ success: false, message: fromZodError(error).toString() });
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ success: false, message: error.message });
       console.error("Error patching inventory policy:", error);
       return res.status(500).json({ success: false, message: "Failed to update inventory policy" });
     }

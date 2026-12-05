@@ -18,10 +18,12 @@
  * Registered by: server/routes.ts via registerUsersRoutes
  */
 
+import { changeMemberRole, removeMembership, directory, adminDirectory } from '../operations/memberships';
+import { staffActorFromRequest, StaffOperationError, staffOperationsFor } from '../operations';
 import type { Express } from "express";
 import { z } from "zod";
 import { fromZodError } from "zod-validation-error";
-import { eq, and, asc, sql } from "drizzle-orm";
+import { eq, and, sql } from "drizzle-orm";
 import crypto from "crypto";
 import { db } from "../db";
 import { users, userOrganizations, authIdentities } from "@shared/schema";
@@ -49,40 +51,17 @@ export function registerUsersRoutes(
 ): void {
   const { isAuthenticated, tenantContext, requireOrgOwnerAdmin, isAdminOrOwner } = middleware;
 
+  const registry = staffOperationsFor(app);
+  for (const operation of [directory, adminDirectory, changeMemberRole, removeMembership]) registry.register(operation);
+
   // User management routes - org-scoped
   // GET is scoped by tenantContext so existing workflow assignment screens can
   // list org staff without granting user-management mutation permissions.
   app.get("/api/users", isAuthenticated, tenantContext, async (req: any, res) => {
     try {
-      const organizationId = getRequestOrganizationId(req);
-
-      // Get all users in this organization with their auth status
-      const orgUsers = await db
-        .select({
-          id: users.id,
-          email: users.email,
-          firstName: users.firstName,
-          lastName: users.lastName,
-          role: users.role,
-          orgRole: userOrganizations.role,
-          isInvited: sql<boolean>`(${authIdentities.passwordHash} IS NOT NULL AND ${authIdentities.passwordSetAt} IS NULL)`,
-          createdAt: users.createdAt,
-          updatedAt: users.updatedAt,
-        })
-        .from(userOrganizations)
-        .innerJoin(users, eq(userOrganizations.userId, users.id))
-        .leftJoin(
-          authIdentities,
-          and(
-            eq(authIdentities.userId, users.id),
-            eq(authIdentities.provider, sql`'password'`)
-          )
-        )
-        .where(eq(userOrganizations.organizationId, organizationId))
-        .orderBy(asc(users.email));
-
-      res.json(orgUsers);
+      res.json(await registry.read(directory.id, staffActorFromRequest(req), {}));
     } catch (error) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ message: error.message });
       console.error("Error fetching users:", error);
       res.status(500).json({ message: "Failed to fetch users" });
     }
@@ -245,114 +224,10 @@ export function registerUsersRoutes(
 
   app.patch("/api/users/:id", isAuthenticated, tenantContext, requireOrgOwnerAdmin, async (req: any, res) => {
     try {
-      const { id } = req.params;
-      const { orgRole } = req.body;
-      const currentUserId = getUserId(req.user);
-      const organizationId = getRequestOrganizationId(req);
-
-      console.log('[PATCH /api/users/:id] Request:', {
-        userId: id,
-        orgRole,
-        currentUserId,
-        organizationId,
-        body: req.body
-      });
-
-      // Prevent users from modifying themselves
-      if (id === currentUserId) {
-        console.log('[PATCH /api/users/:id] Blocked: Cannot modify self');
-        return res.status(400).json({ message: "You cannot modify your own membership" });
-      }
-
-      // Check target membership and protect the last owner.
-      const [targetMembership] = await db
-        .select()
-        .from(userOrganizations)
-        .where(
-          and(
-            eq(userOrganizations.userId, id),
-            eq(userOrganizations.organizationId, organizationId)
-          )
-        )
-        .limit(1);
-
-      console.log('[PATCH /api/users/:id] Target membership:', targetMembership);
-
-      if (!targetMembership) {
-        console.log('[PATCH /api/users/:id] Error: User not found in organization');
-        return res.status(404).json({ message: "User not found in organization" });
-      }
-
-      // Validate org role
-      if (!orgRole) {
-        console.log('[PATCH /api/users/:id] Error: orgRole is required');
-        return res.status(400).json({ message: "orgRole is required" });
-      }
-
-      if (!['owner', 'admin', 'manager', 'member'].includes(orgRole)) {
-        console.log('[PATCH /api/users/:id] Error: Invalid org role:', orgRole);
-        return res.status(400).json({ message: "Invalid org role" });
-      }
-
-      if (targetMembership.role === 'owner' && orgRole !== 'owner') {
-        if (req.actorOrgRole !== 'owner') {
-          console.log('[PATCH /api/users/:id] Blocked: Only owner can modify another owner');
-          return res.status(403).json({ message: "Only an owner can modify another owner" });
-        }
-
-        const [ownerCountRow] = await db
-          .select({ count: sql<number>`count(*)::int` })
-          .from(userOrganizations)
-          .where(
-            and(
-              eq(userOrganizations.organizationId, organizationId),
-              eq(userOrganizations.role, 'owner')
-            )
-          )
-          .limit(1);
-
-        if ((ownerCountRow?.count ?? 0) <= 1) {
-          console.log('[PATCH /api/users/:id] Blocked: Cannot remove last owner role');
-          return res.status(400).json({ message: "Cannot remove the last owner" });
-        }
-      }
-
-      // Enforce role-assignment scope for the actor.
-      // req.actorOrgRole is set by requireOrgOwnerAdmin.
-      // This guards against future changes where lower roles might reach this handler.
-      if (!canAssignOrgRole(req.actorOrgRole, orgRole)) {
-        console.log('[PATCH /api/users/:id] Blocked: actor role cannot assign target role', { actorOrgRole: req.actorOrgRole, orgRole });
-        return res.status(403).json({ message: `Your role (${req.actorOrgRole}) is not permitted to assign the '${orgRole}' role.` });
-      }
-
-      // Update user's role in this organization
-      console.log('[PATCH /api/users/:id] Executing update...', {
-        userId: id,
-        organizationId,
-        newRole: orgRole
-      });
-
-      const result = await db
-        .update(userOrganizations)
-        .set({ role: orgRole, updatedAt: sql`now()` })
-        .where(
-          and(
-            eq(userOrganizations.userId, id),
-            eq(userOrganizations.organizationId, organizationId)
-          )
-        )
-        .returning();
-
-      console.log('[PATCH /api/users/:id] Update result:', result);
-
-      if (result.length === 0) {
-        console.log('[PATCH /api/users/:id] Error: Update affected 0 rows');
-        return res.status(404).json({ message: "User not found in organization" });
-      }
-
-      console.log('[PATCH /api/users/:id] Success - role updated to:', result[0].role);
-      res.json({ success: true, updatedRole: result[0].role });
+      const actor = staffActorFromRequest(req);
+      res.json(await db.transaction(tx => registry.execute(changeMemberRole.id, actor, { ...req.body, memberId: req.params.id }, tx)));
     } catch (error) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ message: error.message });
       console.error("Error updating user:", error);
       res.status(500).json({ message: "Failed to update user" });
     }
@@ -360,63 +235,10 @@ export function registerUsersRoutes(
 
   app.delete("/api/users/:id", isAuthenticated, tenantContext, requireOrgOwnerAdmin, async (req: any, res) => {
     try {
-      const { id } = req.params;
-      const currentUserId = getUserId(req.user);
-      const organizationId = getRequestOrganizationId(req);
-
-      // Prevent users from removing themselves
-      if (id === currentUserId) {
-        return res.status(400).json({ message: "You cannot remove yourself from the organization" });
-      }
-
-      const [targetMembership] = await db
-        .select()
-        .from(userOrganizations)
-        .where(
-          and(
-            eq(userOrganizations.userId, id),
-            eq(userOrganizations.organizationId, organizationId)
-          )
-        )
-        .limit(1);
-
-      if (!targetMembership) {
-        return res.status(404).json({ message: "User not found in organization" });
-      }
-
-      if (targetMembership.role === 'owner') {
-        if (req.actorOrgRole !== 'owner') {
-          return res.status(403).json({ message: "Only an owner can remove another owner" });
-        }
-
-        const [ownerCountRow] = await db
-          .select({ count: sql<number>`count(*)::int` })
-          .from(userOrganizations)
-          .where(
-            and(
-              eq(userOrganizations.organizationId, organizationId),
-              eq(userOrganizations.role, 'owner')
-            )
-          )
-          .limit(1);
-
-        if ((ownerCountRow?.count ?? 0) <= 1) {
-          return res.status(400).json({ message: "Cannot remove the last owner" });
-        }
-      }
-
-      // Remove user from organization
-      await db
-        .delete(userOrganizations)
-        .where(
-          and(
-            eq(userOrganizations.userId, id),
-            eq(userOrganizations.organizationId, organizationId)
-          )
-        );
-
-      res.json({ success: true });
+      const actor = staffActorFromRequest(req);
+      res.json(await db.transaction(tx => registry.execute(removeMembership.id, actor, { memberId: req.params.id }, tx)));
     } catch (error) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ message: error.message });
       console.error("Error removing user:", error);
       res.status(500).json({ message: "Failed to remove user" });
     }
@@ -429,32 +251,9 @@ export function registerUsersRoutes(
   // List all users in organization (owner/admin only)
   app.get("/api/admin/users", isAuthenticated, tenantContext, isAdminOrOwner, async (req: any, res) => {
     try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) {
-        return res.status(403).json({ message: "No organization context" });
-      }
-
-      // Get all users in this organization via userOrganizations table
-      const orgUsers = await db
-        .select({
-          userId: userOrganizations.userId,
-          role: userOrganizations.role,
-          isDefault: userOrganizations.isDefault,
-          id: users.id,
-          email: users.email,
-          firstName: users.firstName,
-          lastName: users.lastName,
-          isAdmin: users.isAdmin,
-          mustSetPassword: users.mustSetPassword,
-          createdAt: users.createdAt,
-        })
-        .from(userOrganizations)
-        .innerJoin(users, eq(userOrganizations.userId, users.id))
-        .where(eq(userOrganizations.organizationId, organizationId))
-        .orderBy(asc(users.email));
-
-      res.json({ success: true, data: orgUsers });
+      res.json({ success: true, data: await registry.read(adminDirectory.id, staffActorFromRequest(req), {}) });
     } catch (error) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ message: error.message });
       console.error("Error fetching admin users:", error);
       res.status(500).json({ message: "Failed to fetch users" });
     }
