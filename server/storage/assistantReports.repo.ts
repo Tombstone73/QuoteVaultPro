@@ -1,4 +1,4 @@
-import { and, desc, eq, gt, isNull, max, sql } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, isNull, max, sql } from "drizzle-orm";
 import { db } from "../db";
 import { aiReportShares, aiReportVersions, aiReports, aiReportViews } from "@shared/schema";
 import { reportDefinitionSchema, type ReportDefinition } from "@shared/aiReportingContracts";
@@ -219,9 +219,10 @@ export class AssistantReportsRepository {
     return row ? toReport(row) : null;
   }
 
-  async listForOwner(organizationId: string, ownerUserId: string, includeArchived = false): Promise<AssistantReportRecord[]> {
+  async listForOwner(organizationId: string, ownerUserId: string, includeArchived = false, onlyIds?: string[]): Promise<AssistantReportRecord[]> {
     const rows = await this.dbInstance.select().from(aiReports).where(and(
       eq(aiReports.organizationId, organizationId), eq(aiReports.ownerUserId, ownerUserId),
+      ...(onlyIds ? [inArray(aiReports.id,onlyIds)] : []),
       ...(includeArchived ? [] : [isNull(aiReports.archivedAt)]),
     )).orderBy(desc(aiReports.updatedAt)).limit(100);
     return rows.map(toReport);

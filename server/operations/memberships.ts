@@ -68,7 +68,7 @@ export const directory = defineStaffRead({
         lastName: users.lastName,
         role: users.role,
         orgRole: userOrganizations.role,
-        isInvited: sql<boolean>`(${authIdentities.passwordHash} IS NOT NULL AND ${authIdentities.passwordSetAt} IS NULL)`,
+        isInvited: sql<boolean>`(${users.mustSetPassword} OR (${authIdentities.passwordHash} IS NOT NULL AND ${authIdentities.passwordSetAt} IS NULL))`,
         createdAt: users.createdAt,
         updatedAt: users.updatedAt,
       })
