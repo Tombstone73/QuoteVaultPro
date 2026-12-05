@@ -14,7 +14,7 @@ import { lockOrderWorkflow } from '../services/orderWorkflowService';
 import { recordOperationalDependency, withOperationalEventScope } from "../services/operationalDependencyEvents";
 import { orderLifecycleDependencies } from "../services/orderOperationalDependencies";
 import { lineWorkflowOperationalDependencies } from "../services/lineWorkflowOperationalDependencies";
-import { projectOrderCreditHolds, overrideOrderProductionCredit } from "../services/orderCreditHoldService";
+import { getOrderCreditHold, projectOrderCreditHolds, overrideOrderProductionCredit } from "../services/orderCreditHoldService";
 import { materialFamilyAssignmentService, MaterialFamilyAssignmentError } from "../services/materialFamilyAssignment.service";
 import { materialFamilyLifecycleService, MaterialFamilyLifecycleError } from "../services/materialFamilyLifecycle.service";
 import { materialMutationService, MaterialMutationError } from "../services/materialMutation.service";
@@ -253,7 +253,7 @@ import {
 import { validateDirectOrderDiscount } from "../services/orders/directOrderDiscount";
 import { mergeOrderHeaderWithCustomerSnapshot, normalizeOrderPatchFulfillmentMethod, normalizeOrderPatchShipping } from "../services/orders/orderHeaderUpdatePolicy";
 import { classifyTerminalOrderPatch } from "@shared/terminalOrderEditPolicy";
-import { CustomerCreditPolicyError } from "../services/customerCreditPolicyService";
+import { canOverrideCustomerCredit, CustomerCreditPolicyError } from "../services/customerCreditPolicyService";
 import { canonicalFulfillmentOperations } from "../services/fulfillment/canonicalFulfillmentOperations";
 import { parseUpsPayerInput } from "../services/ups/upsPayers";
 import { FulfillmentHttpError } from "../services/fulfillment/types";
@@ -2294,15 +2294,34 @@ export async function registerOrderRoutes(
         }
     });
 
+    const orderTarget = z.object({ orderId: z.string().min(1).max(128) }).strict();
+    const reviewedCredit = new WeakMap<StaffOperationTransaction, string>();
+    const creditOverride = defineStaffProtected({
+        id: 'orders.overrideProductionCredit', version: '1', description: 'Override a production credit hold at the reviewed customer financial position.',
+        transports: [{ method: 'POST', path: '/api/orders/:id/credit-override' }],
+        input: orderTarget.extend({ reason: z.string().trim().min(1).max(2000), confirmed: z.literal(true) }),
+        available: a => canOverrideCustomerCredit(a.organizationRole), authorize: async (a,i,tx) => { await scopedOrder(a.organizationId,i.orderId,tx); },
+        effects: ['If held, record an audited exception for this credit position and allow physical production release. No payment is recorded or job routed.'],
+        async preview(a,i,tx) {
+            const position = await getOrderCreditHold(tx ?? db, { organizationId: a.organizationId, orderId: i.orderId });
+            if (tx) reviewedCredit.set(tx, JSON.stringify(position));
+            const details = { position, reason: i.reason, actorUserId: a.userId, audit: position.creditHold.held, resultingHold: position.creditHold.held ? { ...position.creditHold, held: false, overrideApplied: true } : position.creditHold };
+            return { summary: `Override production credit for order ${i.orderId}`, details, revision: workflowRevision(details) };
+        },
+        execute: (a,i,tx) => overrideOrderProductionCredit({ ...i, organizationId:a.organizationId, actorUserId:a.userId, actorOrgRole:a.organizationRole }, tx, reviewedCredit.get(tx)),
+    });
+    staffOps.register(creditOverride);
     app.post("/api/orders/:id/credit-override", isAuthenticated, tenantContext, async (req: any, res) => {
         try {
             const organizationId = getRequestOrganizationId(req);
             const actorUserId = getUserId(req.user);
             if (!organizationId || !actorUserId) return res.status(401).json({ message: "Staff authorization required." });
-            const creditHold = await overrideOrderProductionCredit({ organizationId, orderId: req.params.id, actorUserId,
-                actorOrgRole: req.actorOrgRole ?? req.orgRole, reason: req.body?.reason, confirmed: req.body?.confirmed === true });
+            const actor = staffActorFromRequest(req);
+            if (!canOverrideCustomerCredit(actor.organizationRole)) throw new StaffOperationError(403,'Owner or Admin required');
+            const creditHold = await db.transaction(tx => staffOps.execute(creditOverride.id, actor, { ...req.body, orderId: req.params.id }, tx));
             return res.json({ creditHold });
         } catch (error: any) {
+            if (error instanceof StaffOperationError) return res.status(error.status).json({message:error.message});
             return res.status(error.statusCode || 500).json({ message: error.statusCode ? error.message : "Unable to override credit hold." });
         }
     });
@@ -2340,22 +2359,9 @@ export async function registerOrderRoutes(
         },
     });
 
-    app.patch("/api/orders/:orderId/proof-policy", isAuthenticated, tenantContext, isAdminOrOwner, async (req: any, res) => {
-        try {
-            const organizationId = getRequestOrganizationId(req);
-            if (!organizationId) return res.status(500).json({ success: false, message: "Missing organization context" });
-            const actorUserId = getUserId(req.user);
-            if (!actorUserId) return res.status(401).json({ success: false, message: "User ID not found" });
-
-            const parsed = z.object({
-                policy: z.enum(["inherit_default", "force_required", "bypass"]),
-                reason: z.string().max(1000).optional().nullable(),
-            }).safeParse(req.body);
-            if (!parsed.success) {
-                return res.status(400).json({ success: false, message: fromZodError(parsed.error).message });
-            }
-
-            const [existingOrder] = await db
+    const proofPolicyInput = orderTarget.extend({ policy:z.enum(['inherit_default','force_required','bypass']), reason:z.string().max(1000).nullable().optional() });
+    async function proofPolicyState(organizationId:string, orderId:string, tx?:StaffOperationTransaction) {
+            const query = (tx ?? db)
                 .select({
                     id: orders.id,
                     orderNumber: orders.orderNumber,
@@ -2365,47 +2371,52 @@ export async function registerOrderRoutes(
                     proofApprovalOverrideByUserId: orders.proofApprovalOverrideByUserId,
                 })
                 .from(orders)
-                .where(and(eq(orders.id, req.params.orderId), eq(orders.organizationId, organizationId)))
+                .where(and(eq(orders.id, orderId), eq(orders.organizationId, organizationId)))
                 .limit(1);
-
-            if (!existingOrder) {
-                return res.status(404).json({ success: false, message: "Order not found" });
-            }
-
-            const reason = parsed.data.reason?.trim() || null;
-            const overrideAt = parsed.data.policy === "inherit_default" ? null : new Date();
-            const overrideBy = parsed.data.policy === "inherit_default" ? null : actorUserId;
-
-            const [updatedOrder] = await withOperationalEventScope(async () => {
-                const [saved] = await db
+            const [row] = await (tx ? query.for('update') : query);
+            if (!row) throw new StaffOperationError(404,'Order not found');
+            return row;
+    }
+    const proofPolicy = defineStaffProtected({
+        id:'orders.setProofPolicy', version:'1', description:'Set or clear the order proof approval policy.', input:proofPolicyInput,
+        transports:[{ method:'PATCH',path:'/api/orders/:orderId/proof-policy' }], available:workflowAdmin,
+        authorize:async(a,i,tx)=>{await proofPolicyState(a.organizationId,i.orderId,tx);},
+        effects:['Update the policy, override reason, actor and time; append the before/after order audit; invalidate the proofing queue when policy changes.'],
+        async preview(a,i,tx){const previous=await proofPolicyState(a.organizationId,i.orderId,tx);const inherit=i.policy==='inherit_default';
+            const details={previous,policy:i.policy,reason:inherit?null:i.reason?.trim()||null,overrideBy:inherit?null:a.userId,overrideAt:inherit?null:'execution time',invalidateProofQueue:previous.proofApprovalPolicyOverride!==i.policy};
+            return {summary:`Set proof policy for order ${previous.orderNumber} to ${i.policy}`,details,revision:workflowRevision(details)};},
+        async execute(actor,input,tx){
+            const {organizationId,userId:actorUserId}=actor;
+            const existingOrder=await proofPolicyState(organizationId,input.orderId,tx);
+            const reason=input.reason?.trim()||null;
+            const overrideAt=input.policy==='inherit_default'?null:new Date();
+            const overrideBy=overrideAt?actorUserId:null;
+            const [updatedOrder] = await tx
                 .update(orders)
                 .set({
-                    proofApprovalPolicyOverride: parsed.data.policy,
-                    proofApprovalOverrideReason: parsed.data.policy === "inherit_default" ? null : reason,
+                    proofApprovalPolicyOverride: input.policy,
+                    proofApprovalOverrideReason: input.policy === "inherit_default" ? null : reason,
                     proofApprovalOverrideAt: overrideAt,
                     proofApprovalOverrideByUserId: overrideBy,
                     updatedAt: new Date().toISOString(),
                 } as any)
-                .where(and(eq(orders.id, req.params.orderId), eq(orders.organizationId, organizationId)))
+                .where(and(eq(orders.id, input.orderId), eq(orders.organizationId, organizationId)))
                 .returning();
-                if (saved && existingOrder.proofApprovalPolicyOverride !== parsed.data.policy) {
+                if (existingOrder.proofApprovalPolicyOverride !== input.policy) {
                     recordOperationalDependency({ organizationId, dependencies: ['proofing.queue'],
-                        entityId: saved.id, origin: 'staff' });
+                        entityId: updatedOrder.id, origin: 'staff' });
                 }
-                return [saved];
-            });
-
-            await db.insert(auditLogs).values({
+            await tx.insert(auditLogs).values({
                 organizationId,
                 userId: actorUserId,
-                userName: req.user?.email || req.user?.name || null,
+                userName: actor.email || null,
                 actionType: "UPDATE",
                 entityType: "order",
                 entityId: existingOrder.id,
                 entityName: existingOrder.orderNumber,
-                description: parsed.data.policy === "bypass"
+                description: input.policy === "bypass"
                     ? "Proof approval bypass enabled for order"
-                    : parsed.data.policy === "force_required"
+                    : input.policy === "force_required"
                         ? "Proof approval forced for order"
                         : "Proof approval policy reset to product defaults",
                 oldValues: {
@@ -2415,26 +2426,36 @@ export async function registerOrderRoutes(
                     proofApprovalOverrideByUserId: existingOrder.proofApprovalOverrideByUserId,
                 },
                 newValues: {
-                    proofApprovalPolicyOverride: parsed.data.policy,
-                    proofApprovalOverrideReason: parsed.data.policy === "inherit_default" ? null : reason,
+                    proofApprovalPolicyOverride: input.policy,
+                    proofApprovalOverrideReason: input.policy === "inherit_default" ? null : reason,
                     proofApprovalOverrideAt: overrideAt,
                     proofApprovalOverrideByUserId: overrideBy,
                 },
-                ipAddress: req.ip || null,
-                userAgent: req.headers["user-agent"] || null,
+                ipAddress: actor.ipAddress || null,
+                userAgent: actor.userAgent || null,
             } as any);
-
+            return projectStaffOrder(updatedOrder);
+        }
+    });
+    staffOps.register(proofPolicy);
+    app.patch("/api/orders/:orderId/proof-policy", isAuthenticated, tenantContext, isAdminOrOwner, async (req: any, res) => {
+        try {
+            const actor=staffActorFromRequest(req);
+            const updatedOrder=await withOperationalEventScope(()=>db.transaction(tx=>staffOps.execute(proofPolicy.id,actor,{...req.body,orderId:req.params.orderId},tx)),{origin:'staff'});
             return res.json({ success: true, data: updatedOrder, message: "Proof policy updated" });
         } catch (error: any) {
+            if(error instanceof StaffOperationError)return res.status(error.status).json({success:false,message:error.message});
             console.error("[PATCH /api/orders/:orderId/proof-policy] Error:", error);
             return res.status(error?.statusCode || 500).json({ success: false, message: error?.message || "Failed to update proof policy" });
         }
     });
 
-    app.get("/api/orders/:orderId/proof-recipients", isAuthenticated, tenantContext, async (req: any, res) => {
-        try {
-            const organizationId = getRequestOrganizationId(req);
-            if (!organizationId) return res.status(500).json({ success: false, message: "Missing organization context" });
+    const proofRecipients = defineStaffRead({
+        id: 'orders.proofRecipients', description: 'List contact options and the default recipient for order proof delivery. Does not send a proof.',
+        input: z.object({ orderId: z.string().min(1).max(128) }).strict(),
+        transports: [{ method: 'GET', path: '/api/orders/:orderId/proof-recipients' }],
+        pureReadFields: { orderId: 'uuid' }, available: () => true, authorize: () => {},
+        async read({ organizationId }, { orderId }) {
 
             const [orderRow] = await db
                 .select({
@@ -2447,11 +2468,11 @@ export async function registerOrderRoutes(
                     customerEmail: customers.email,
                 })
                 .from(orders)
-                .leftJoin(customers, eq(orders.customerId, customers.id))
-                .where(and(eq(orders.id, req.params.orderId), eq(orders.organizationId, organizationId)))
+                .leftJoin(customers, and(eq(orders.customerId, customers.id), eq(customers.organizationId, organizationId)))
+                .where(and(eq(orders.id, orderId), eq(orders.organizationId, organizationId)))
                 .limit(1);
 
-            if (!orderRow) return res.status(404).json({ success: false, message: "Order not found" });
+            if (!orderRow) throw new StaffOperationError(404, 'Order not found');
 
             const contacts = orderRow.customerId ? await db
                 .select({
@@ -2463,8 +2484,8 @@ export async function registerOrderRoutes(
                     flags: customerContacts.flags,
                 })
                 .from(customerContacts)
-                .where(eq(customerContacts.customerId, orderRow.customerId))
-                .orderBy(desc(customerContacts.isPrimary), asc(customerContacts.lastName), asc(customerContacts.firstName)) : [];
+                .where(and(eq(customerContacts.customerId, orderRow.customerId), eq(customerContacts.organizationId, organizationId)))
+                .orderBy(desc(customerContacts.isPrimary), asc(customerContacts.lastName), asc(customerContacts.firstName), asc(customerContacts.id)) : [];
 
             const normalizedContacts = contacts
                 .filter((contact) => String(contact.email || "").trim())
@@ -2502,16 +2523,17 @@ export async function registerOrderRoutes(
                     }
                     : null);
 
-            return res.json({
-                success: true,
-                data: {
-                    defaultRecipient: selected,
-                    contacts: normalizedContacts,
-                },
-            });
+            return { defaultRecipient: selected, contacts: normalizedContacts };
+        },
+    });
+    staffOps.register(proofRecipients);
+    app.get("/api/orders/:orderId/proof-recipients", isAuthenticated, tenantContext, async (req: any, res) => {
+        try {
+            const data = await staffOps.read(proofRecipients.id, staffActorFromRequest(req), { orderId: req.params.orderId });
+            return res.json({ success: true, data });
         } catch (error: any) {
             console.error("[GET /api/orders/:orderId/proof-recipients] Error:", error);
-            return res.status(error?.statusCode || 500).json({ success: false, message: error?.message || "Failed to load proof recipients" });
+            return res.status(error instanceof StaffOperationError ? error.status : 500).json({ success: false, message: error instanceof StaffOperationError ? error.message : 'Failed to load proof recipients' });
         }
     });
 
@@ -2967,28 +2989,43 @@ export async function registerOrderRoutes(
         }
     });
 
+    const reviewedRouting = new WeakMap<StaffOperationTransaction,string>();
+    const routeEligible = defineStaffProtected({
+        id:'orders.routeEligibleLineItems', version:'1', description:'Route eligible order lines to Design, Proofing or Prepress after saving.', input:orderTarget,
+        transports:[{method:'POST',path:'/api/orders/:orderId/route-eligible-line-items'}], available:()=>true,
+        authorize:async(a,i,tx)=>{await scopedOrder(a.organizationId,i.orderId,tx);},
+        effects:['Apply each reviewed workflow and owner change; synchronize parent order status, reconcile sessions and jobs, record route audits and emit queue updates. Blocked or skipped lines stay unchanged.'],
+        async preview(a,i,tx){
+            const inspect=async(t:StaffOperationTransaction)=>{
+                const state:Record<string,unknown>[]=[];
+                const order=await scopedOrder(a.organizationId,i.orderId,t);
+                const results=await routeEligibleOrderLineItems(t,{...i,organizationId:a.organizationId,actorUserId:a.userId,actorName:a.email??a.userId,mode:'route_eligible',review:f=>state.push(f)});
+                if(tx)reviewedRouting.set(tx,workflowRevision(results));
+                const details={orderId:i.orderId,orderNumber:order.orderNumber,orderState:order.state,orderStatus:order.status,canceledAt:order.canceledAt,startedProductionAt:order.startedProductionAt,state,results};
+                return {summary:`Route eligible lines for order ${order.orderNumber}`,details,revision:workflowRevision(details)};
+            };return tx?inspect(tx):db.transaction(inspect);
+        },
+        async execute(a,i,tx){
+            const [user]=await tx.select({first:users.firstName,last:users.lastName,email:users.email}).from(users).where(eq(users.id,a.userId)).limit(1);
+            const results=await routeEligibleOrderLineItems(tx,{...i,organizationId:a.organizationId,actorUserId:a.userId,actorName:[user?.first,user?.last].filter(Boolean).join(' ')||user?.email||a.userId,mode:'route_eligible'});
+            const expected=reviewedRouting.get(tx);
+            if(expected && expected!==workflowRevision(results))throw new StaffOperationError(409,'Routing results changed. Review the order again.');
+            return results;
+        },
+    });
+    staffOps.register(routeEligible);
     app.post("/api/orders/:orderId/route-eligible-line-items", isAuthenticated, tenantContext, async (req: any, res) => {
         try {
             const organizationId = getRequestOrganizationId(req);
             const userId = getUserId(req.user);
             if (!organizationId || !userId) return res.status(401).json({ success: false, message: "Authentication and organization context are required." });
             const orderId = String(req.params.orderId);
-            const [order] = await db.select({ id: orders.id })
-                .from(orders)
-                .innerJoin(organizations, eq(organizations.id, orders.organizationId))
-                .where(and(eq(orders.id, orderId), eq(orders.organizationId, organizationId)))
-                .limit(1);
-            if (!order) return res.status(404).json({ success: false, message: "Order not found." });
-            const routingResult = await withOperationalEventScope(() => db.transaction((tx) => routeEligibleOrderLineItems(tx, {
-                organizationId,
-                orderId,
-                actorUserId: userId,
-                actorName: `${req.user.firstName || ''} ${req.user.lastName || ''}`.trim() || req.user.email,
-                mode: "route_eligible",
-            })));
+            const actor=staffActorFromRequest(req);
+            const routingResult=await withOperationalEventScope(()=>db.transaction(tx=>staffOps.execute(routeEligible.id,actor,{...req.body,orderId},tx)),{origin:'staff'});
             return res.json({ success: true, data: { orderId, routingResult } });
         } catch (error: any) {
             console.error("[OrderSaveRouting] Failed", error);
+            if(error instanceof StaffOperationError)return res.status(error.status).json({success:false,message:error.message});
             return res.status(500).json({ success: false, message: "Order was saved, but routing could not be completed.", error: error?.message });
         }
     });
