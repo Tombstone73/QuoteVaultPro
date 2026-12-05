@@ -4,6 +4,7 @@ import {census} from './staff-surface.mjs';
 import {classify} from './check-staff-surface.mjs';
 import {reviewed} from './native-intents.mjs';
 import {reviewedHandler} from './reviewed-handlers.mjs';
+import {reviewedDisposition} from './review-dispositions.mjs';
 
 const normalize = k => k.replace(/:[\w]+/g, ':param');
 const keyOf = (file, transport) => `${file}#${transport}`;
@@ -41,12 +42,25 @@ export function semanticInventory(source, definitions = reviewed) {
       else if(file.endsWith('/customerPortalAccess.routes.ts') && row.handlerEvidence.calls.some(f=>['previewCustomerPortalInvite','acceptCustomerPortalInvite','requestCustomerPortalAccess'].includes(f))) disposition='public portal onboarding';
       else if(file.endsWith('/guestInvoicePayment.routes.ts') && row.handlerEvidence.calls.some(f=>/^(getGuest|createGuest|validateGuest|confirmGuest)/.test(f))) disposition='guest-token invoice access or payment';
       else if(file.endsWith('/chatGptConnection.routes.ts') && row.handlerEvidence.calls.some(f=>f.startsWith('ory.') && f.includes('OAuth2'))) disposition='OAuth handoff or consent protocol';
-      else if(classification==='platform-only') disposition=evidence;
+      else if(classification==='platform-only') disposition='conditional platform operation requires semantic review: '+evidence;
+      else if(file.endsWith('/platform.ts') && row.handlerEvidence.calls.includes('bootstrapPlatformAdmin') && row.handlerEvidence.calls.includes('timingSafeTokenMatch')) disposition='one-time token-bound platform bootstrap; not an organization role';
+      else if(file.endsWith('/platform.ts') && row.handlerEvidence.calls.includes('bcrypt.compare') && row.handlerEvidence.literalCalls.includes('from:authIdentities')) disposition='password reauthentication; no platform role granted';
+      else if(file.endsWith('/portalProof.routes.ts') && row.handlerEvidence.calls.includes('validateProofToken')) disposition='token-bound customer proof viewer or response';
+      else if(file.endsWith('/invites.ts') && row.handlerEvidence.calls.includes('sha256Hex') && row.handlerEvidence.literalCalls.includes('from:orgInvites')) disposition='invitation token holder; not a staff invitation-management action';
+      else if(file.endsWith('/mvpInvoicing.routes.ts') && row.handlerEvidence.calls.includes('stripe.webhooks.constructEvent')) disposition='provider-signed payment observation';
+      else if(file.endsWith('/orders.routes.ts') && row.handlerEvidence.calls.includes('getPortalCustomer')) disposition='customer-identity scoped legacy portal handler';
+      else if(file.endsWith('/index.ts') && row.method==='OPTIONS' && row.handlerEvidence.calls.includes('cors')) disposition='CORS transport negotiation';
+      else if(file.endsWith('/epsCallback.routes.ts') && (row.handlerEvidence.calls.includes('randomUUID') || row.handlerEvidence.literalCalls.includes('res.setHeader:POST'))) disposition='EPS callback refusal; no payment posting';
+      else if(file.endsWith('/replitAuth.ts') && row.handlerEvidence.calls.some(f=>['passport.authenticate','client.buildEndSessionUrl'].includes(f))) disposition='OIDC session lifecycle';
+      else if(file.endsWith('/localAuth.ts') && (row.handlerEvidence.calls.some(f=>['getMustChangePassword','recordPortalLogin','getSessionCookieName','bcrypt.hash','storage.upsertUser'].includes(f)) || row.handlerEvidence.literalCalls.includes('insert:passwordResetTokens'))) disposition='local identity, invitation password or session lifecycle';
+      else if(file.endsWith('/auth.routes.ts') && (row.handlerEvidence.calls.includes('bcrypt.compare') || row.handlerEvidence.calls.includes('storage.getUser'))) disposition='authenticated identity or password self-service';
+      else if(file.endsWith('/mcpBugReports.routes.ts') && (row.handlerEvidence.calls.includes('scopeRequired') || row.handlerEvidence.literalCalls.includes('res.set:no-store'))) disposition='OAuth resource discovery or scoped MCP transport';
       else if(file.endsWith('/assistant.routes.ts') && row.handlerEvidence.calls.includes('resolveScope') && row.handlerEvidence.calls.some(f=>f.startsWith('service.') || /^(aiDiagnosticEnvelopeSchema.safeParse|readAssistantImage|uploadAssistantImage|removeAssistantImage)$/.test(f))) disposition='Assistant conversation transport, not underlying native action';
       else if(file.endsWith('/assistantExecution.routes.ts') && row.handlerEvidence.calls.some(f=>/^(service\.(confirmAndExecute|listConversationPlans|cancelPlan|createPlan)|restoredPlan)$/.test(f))) disposition='Assistant review lifecycle, not underlying native action';
       else if(portal && row.guards.includes('authorizeStaffPreviewPayment')) disposition='conditional staff preview payment';
       else if(portal && (row.guards.includes('...portalPricingPreviewMiddlewares') || (row.method==='GET' && row.guards.includes('denyStaffPreviewMutations')))) disposition='conditional staff preview read';
       else if(portal && row.guards.includes('denyStaffPreviewMutations') && ['POST','PUT','DELETE','PATCH'].includes(row.method)) disposition='customer mutation; staff preview denied';
+      if(disposition==='unresolved')disposition=reviewedDisposition(file,row)??disposition;
       remainder.push({transport,nativeOwner:file,at:row.at,classification,evidence,disposition,handler:row.handlerEvidence,guards:row.guards,ui,ambiguous:rule.ambiguous});
       continue;
     }
@@ -58,7 +72,8 @@ export function semanticInventory(source, definitions = reviewed) {
       const variant=action===null ? definition.variant : `${definition.variant}.${action}`;
       const semanticId=`${definition.id}.${variant}`;
       const entry=operations.get(semanticId) ?? {semanticId, owner:definition.id.split('.')[0], family:definition.id, variant, native:[]};
-      entry.native.push({transport,at:row.at,handler:row.handlerEvidence,witness:definition.witness,guards:row.guards,aliasOf:row.aliasOf,ui,uiStatus:!unique?'ambiguous route':ui.length?(discriminator?'request to transport; body selector not proven':'direct request'):'no statically resolved direct request'});
+      const actorScope=file.endsWith('/platform.ts')?classify(row)[1]:file.endsWith('/portal.routes.ts')?(row.guards.includes('authorizeStaffPreviewPayment')?'customer context or authorized staff preview payment; requirePortalAction(payment)': 'customer context or active staff preview scoped to selected customer; not tenant-wide access'):undefined;
+      entry.native.push({transport,at:row.at,handler:row.handlerEvidence,witness:definition.witness,guards:row.guards,actorScope,aliasOf:row.aliasOf,ui,uiStatus:!unique?'ambiguous route':ui.length?(discriminator?'request to transport; body selector not proven':'direct request'):'no statically resolved direct request'});
       operations.set(semanticId,entry);
     }
     mappedTransportKeys.add(transport);
@@ -86,7 +101,7 @@ export function checkSemantic(result, prior, mode) {
   const evidence=lines.map(row=>JSON.stringify(row)).join('\n')+'\n';
   const errors=[...result.errors];
   if (mode!=='write' && prior?.replaceAll('\r\n','\n')!==evidence) errors.push('semantic evidence drift; review the diff after --write-evidence');
-  if (mode==='strict' && result.remainder.some(r=>r.disposition==='unresolved' || r.disposition.startsWith('conditional '))) errors.push('native actions still need semantic review');
+  if (mode==='strict' && result.remainder.some(r=>r.disposition==='unresolved' || /^(conditional |classified, semantic equivalence pending:)/.test(r.disposition))) errors.push('native actions still need semantic review');
   return {evidence,errors};
 }
 

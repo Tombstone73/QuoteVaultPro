@@ -76,10 +76,17 @@ export function census(root, overrides = new Map(), { semantic = false } = {}) {
       let result = [];
       for (let parent=n.parent; parent; parent=parent.parent) {
         if (ts.isForOfStatement(parent) && parent.initializer.declarations?.some(d => text(d.name) === n.text)) return strings(parent.expression, scope, depth+1);
-        if (ts.isArrowFunction(parent) && ts.isVariableDeclaration(parent.parent)) {
+        if(ts.isForOfStatement(parent)) {
+          const binding=parent.initializer.declarations?.[0]?.name, tuples=unwrap(parent.expression);
+          if(binding && ts.isArrayBindingPattern(binding) && ts.isArrayLiteralExpression(tuples)) {
+            const i=binding.elements.findIndex(e=>text(e.name)===n.text);
+            if(i>=0)return tuples.elements.flatMap(tuple=>ts.isArrayLiteralExpression(tuple)?strings(tuple.elements[i],scope,depth+1):[]);
+          }
+        }
+        if ((ts.isArrowFunction(parent) && ts.isVariableDeclaration(parent.parent)) || ts.isFunctionDeclaration(parent)) {
           const i = parent.parameters.findIndex(p => text(p.name) === n.text);
           if (i >= 0) {
-            const fn = text(parent.parent.name);
+            const fn = text(ts.isFunctionDeclaration(parent)?parent.name:parent.parent.name);
             walk(scope, call => { if (ts.isCallExpression(call) && text(call.expression) === fn) result.push(...strings(call.arguments[i], scope, depth+1)); });
             return result;
           }
@@ -150,9 +157,33 @@ export function census(root, overrides = new Map(), { semantic = false } = {}) {
             }
             if (semantic) {
               const handler = args.at(-1), calls = new Set(), literalCalls=new Set(), discriminators=[];
+              // Bind sibling callbacks to their individual route, not the whole registrar.
+              for(let parent=n.parent;parent && parent!==scope;parent=parent.parent){
+                if(ts.isFunctionDeclaration(parent)||ts.isArrowFunction(parent)){
+                  const fn=ts.isFunctionDeclaration(parent)?text(parent.name):ts.isVariableDeclaration(parent.parent)?text(parent.parent.name):'';
+                  const k=parent.parameters.findIndex(param=>text(param.name)==='path');
+                  if(!fn||k<0)continue;
+                  walk(scope,site=>{if(!ts.isCallExpression(site)||text(site.expression)!==fn)return;
+                    const val=site.arguments[k];if(!val||!ts.isStringLiteralLike(val)||!(p===val.text || p.endsWith('/'+val.text)))return;
+                    site.arguments.forEach((arg,i)=>{
+                      if(ts.isStringLiteralLike(arg) && i!==k) literalCalls.add(`binding:${text(parent.parameters[i]?.name)}=${arg.text}`);
+                      if(ts.isArrowFunction(arg))walk(arg.body,v=>{if(ts.isCallExpression(v))calls.add(`callback:${text(v.expression)}`);});
+                    });
+                  });
+                }
+                if(ts.isForOfStatement(parent)){
+                  const names=parent.initializer.declarations?.[0]?.name,tuples=unwrap(parent.expression);
+                  if(!names || !ts.isArrayBindingPattern(names)||!ts.isArrayLiteralExpression(tuples))continue;
+                  for(const tuple of tuples.elements)if(ts.isArrayLiteralExpression(tuple)&&ts.isStringLiteralLike(tuple.elements[0])&&tuple.elements[0].text===p)tuple.elements.slice(1).forEach((v,i)=>literalCalls.add(`binding:${text(names.elements[i+1]?.name)}=${text(v)}`));
+                }
+              }
               walk(boundHandler?.body ?? handler, c => {
+                if(ts.isPropertyAssignment(c) && text(c.name)==='finalized' && c.initializer.kind===ts.SyntaxKind.FalseKeyword)literalCalls.add('finalized=false');
+                if(ts.isPropertyAssignment(c) && ['type','toState','deleteState','actionType','action','mode','status','provider','service'].includes(text(c.name)) && ts.isStringLiteralLike(c.initializer)) literalCalls.add(`${text(c.name)}=${c.initializer.text}`);
                 if (!ts.isCallExpression(c)) return;
                 const fn = text(c.expression);
+                if(fn==='res.status' && c.arguments[0] && ts.isNumericLiteral(c.arguments[0]))literalCalls.add(`res.status:${c.arguments[0].text}`);
+                if(fn==='res.redirect' && c.arguments[0] && ts.isStringLiteralLike(c.arguments[0]))literalCalls.add(`res.redirect:${c.arguments[0].text}`);
                 if (ts.isPropertyAccessExpression(c.expression) && ['from','insert','update','delete'].includes(c.expression.name.text) && c.arguments[0] && ts.isIdentifier(c.arguments[0])) literalCalls.add(`${c.expression.name.text}:${text(c.arguments[0])}`);
                 if(fn==='z.discriminatedUnion' && ts.isStringLiteralLike(c.arguments[0]) && ts.isArrayLiteralExpression(c.arguments[1])) {
                   const field=c.arguments[0].text, values=[];
