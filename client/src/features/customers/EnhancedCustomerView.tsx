@@ -1250,6 +1250,7 @@ export function ContactsPanel({ customer, layoutMode }: ContactsPanelProps) {
 type PortalStatus = "DISABLED" | "PENDING_INVITE" | "ACTIVE" | "SUSPENDED";
 
 interface PortalAccessRecord {
+  selectionRevision?: string;
   id: string;
   contactId: string | null;
   userId: string | null;
@@ -1335,7 +1336,9 @@ function PortalAccessPanel({ customer, layoutMode, children }: ContactsPanelProp
 
   const runAction = (path: string, label: string) => portalMutation.mutate({ path, label, requestKey:crypto.randomUUID() });
 
-  const loginAsCustomer = async (accessId: string) => {
+  const loginAsCustomer = async (access: PortalAccessRecord) => {
+    const accessId = access.id;
+    if (!access.selectionRevision || !window.confirm(`Open a read-only diagnostic view for ${access.email} (${access.accessRole}) at ${customer.companyName}?`)) return;
     const portalWindow = window.open("about:blank", "_blank");
     if (portalWindow) portalWindow.opener = null;
     setImpersonationPendingId(accessId);
@@ -1343,6 +1346,7 @@ function PortalAccessPanel({ customer, layoutMode, children }: ContactsPanelProp
       const response = await apiRequest("POST", "/api/portal/impersonation/start", {
         customerId: customer.id,
         accessId,
+        selectionRevision: access.selectionRevision,
         returnTo: `${window.location.pathname}${window.location.search}`,
       });
       const payload = await response.json() as { data?: { redirectTo?: string } };
@@ -1398,7 +1402,7 @@ function PortalAccessPanel({ customer, layoutMode, children }: ContactsPanelProp
     return <div className="flex flex-wrap items-center justify-end gap-2">
       <span className={cn("rounded px-1.5 py-0.5 text-xs font-medium", portalStatusClass(status))}>{access ? portalStatusLabel(status) : 'Not enabled'}</span>
       {access?.accessRole && <span className="text-xs text-titan-text-secondary">{access.accessRole.replaceAll("_", " ").toLowerCase()}</span>}
-      {isPlatformDeveloper && access?.status === "ACTIVE" && access.userId && <Button type="button" size="sm" variant="outline" className="h-7 px-2 text-xs" disabled={Boolean(impersonationPendingId)} onClick={() => void loginAsCustomer(access.id)}>Login as Customer</Button>}
+      {isPlatformDeveloper && access?.status === "ACTIVE" && access.userId && access.selectionRevision && <Button type="button" size="sm" variant="outline" className="h-7 px-2 text-xs" disabled={Boolean(impersonationPendingId)} onClick={() => void loginAsCustomer(access)}>Login as Customer</Button>}
 
       {!contact.email && <span className="text-titan-text-secondary">Add an email to create access.</span>}
       {(!access || status === "DISABLED") && (<Button

@@ -79,7 +79,9 @@ function app() {
 }
 
 async function start(server: ReturnType<typeof app>, accessId = ids.access, customerId = ids.customer) {
-  return request(server).post('/api/portal/impersonation/start').send({ accessId, customerId, returnTo: `/customers/${ids.customer}` });
+  const list = await request(server).get(`/api/customers/${customerId}/portal-impersonation/access`);
+  const selectionRevision = list.body.data?.find((row: {id:string}) => row.id === accessId)?.selectionRevision ?? '0'.repeat(64);
+  return request(server).post('/api/portal/impersonation/start').send({ accessId, customerId, selectionRevision, returnTo: `/customers/${ids.customer}` });
 }
 
 test('exact active portal identity uses its current role, preserves staff session, and reports actual customer payment eligibility', async () => {
@@ -152,13 +154,15 @@ test('Developer authority, tenant, exact customer and account activation are req
   expect(sessionState.developerPortalImpersonation).toBeUndefined();
 });
 
-test('role changes take effect on refresh, and exit or expiration cannot regain customer access', async () => {
+test('role changes invalidate the reviewed session, and exit or expiration cannot regain customer access', async () => {
   const server = app();
   expect((await start(server)).status).toBe(200);
   await db.update(customerPortalAccess).set({ accessRole: 'VIEWER' }).where(eq(customerPortalAccess.id, ids.access));
-  expect((await request(server).get('/api/portal/me')).body.data.permissions.canPayInvoices).toBe(false);
-  expect((await request(server).get(`/api/portal/invoices/${ids.invoice}`)).body.data.paymentEligibility.payable).toBe(false);
-  const ended = await request(server).post('/api/portal/impersonation/end').send({});
+  expect((await request(server).get('/api/portal/me')).status).toBe(409);
+  expect(sessionState.developerPortalImpersonation).toBeUndefined();
+  expect((await start(server)).status).toBe(200);
+  const { accessId, startedAt } = sessionState.developerPortalImpersonation;
+  const ended = await request(server).post('/api/portal/impersonation/end').send({accessId, startedAt});
   expect(ended.status).toBe(200);
   expect(ended.body.data.returnTo).toBe(`/customers/${ids.customer}`);
   expect(sessionState.developerPortalImpersonation).toBeUndefined();
