@@ -18,6 +18,7 @@ function makeApp() {
   const app = express();
   app.use(express.json());
   const service = {
+    lockInkMaster: jest.fn(async () => {}),
     listInkMasterPrinters: jest.fn(async (org: string) => [{ id: `${org}-printer`, organizationId: org }]),
     createInkMasterPrinter: jest.fn(async (org: string) => ({ id: `${org}-new`, organizationId: org })),
     updateInkMasterPrinter: jest.fn(async () => ({ id: "updated" })),
@@ -33,10 +34,12 @@ function makeApp() {
     tenantContext: (req: any, res: any, next: any) => {
       const org = req.header("x-test-org");
       if (!org) return res.status(403).json({ error: "Organization required" });
+      req.user = { id: 'staff-id', accountType: req.header('x-fixture-account') || 'STAFF' };
+      req.orgRole = 'employee';
       req.organizationId = org;
       return next();
     },
-  }, service as any);
+  }, service as any, work => work({ fixture: 'tx' } as any));
   return { app, service };
 }
 
@@ -84,7 +87,7 @@ describe("Ink Master API boundaries", () => {
     expect(service.createInkMasterSpec).not.toHaveBeenCalled();
     const valid = await request(app).post(`${base}/printers`).set(headers).send(printer);
     expect(valid.status).toBe(201);
-    expect(service.createInkMasterPrinter).toHaveBeenCalledWith("org-a", printer);
+    expect(service.createInkMasterPrinter).toHaveBeenCalledWith("org-a", printer, {fixture:'tx'});
   });
 
   test("last-printer protection returns a conflict instead of success", async () => {
@@ -94,6 +97,17 @@ describe("Ink Master API boundaries", () => {
       .set("x-test-user", "staff").set("x-test-org", "org-a");
     expect(response.status).toBe(409);
     expect(response.body.success).toBe(false);
-    expect(service.setInkMasterPrinterActive).toHaveBeenCalledWith("org-a", "p1", false);
+    expect(service.setInkMasterPrinterActive).toHaveBeenCalledWith("org-a", "p1", false, {fixture:'tx'});
+  });
+  test('authenticated portal identity cannot borrow the tenant role, and reads never initialize defaults', async () => {
+    const {app,service}=makeApp(), path='/api/mini-apps/ink-master/printers';
+    const headers={'x-test-user':'staff','x-test-org':'org-a'};
+    await request(app).get(path).set(headers).set('x-fixture-account','PORTAL_CUSTOMER').expect(403);
+    await request(app).post(path).set(headers).set('x-fixture-account','PORTAL_CUSTOMER').send(printer).expect(403);
+    service.listInkMasterPrinters.mockResolvedValueOnce([]);
+    await request(app).get(path).set(headers).expect(200, {success:true,data:[]});
+    expect(service.listInkMasterPrinters).toHaveBeenCalledTimes(1);
+    expect(service.createInkMasterPrinter).not.toHaveBeenCalled();
+    expect(service.lockInkMaster).not.toHaveBeenCalled();
   });
 });

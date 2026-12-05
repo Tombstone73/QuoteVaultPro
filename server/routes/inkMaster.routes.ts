@@ -1,24 +1,19 @@
 import type { Express, Request, Response } from "express";
-import { z } from "zod";
-import { inkMasterPrinterInputSchema, inkMasterSpecInputSchema } from "@shared/inkMaster";
-import { getRequestOrganizationId } from "../tenantContext";
+import { staffActorFromRequest, staffOperationsFor, StaffOperationError, type StaffOperationTransaction } from '../operations';
+import { inkMasterOperations } from '../operations/inkMaster';
+import { db } from '../db';
 import * as inkMasterService from "../services/inkMasterService";
 
-const idSchema = z.string().min(1).max(100);
-const printerPatchSchema = inkMasterPrinterInputSchema.partial().refine((value) => Object.keys(value).length > 0);
-const specPatchSchema = inkMasterSpecInputSchema.partial().refine((value) => Object.keys(value).length > 0);
-
 function respondError(res: Response, error: unknown) {
-  if (error instanceof z.ZodError) {
-    return res.status(400).json({ success: false, code: "INK_MASTER_VALIDATION_ERROR", error: "Invalid Ink Master input", details: error.errors });
-  }
   if (error instanceof inkMasterService.InkMasterError) {
     return res.status(error.status).json({ success: false, code: error.status === 404 ? "INK_MASTER_NOT_FOUND" : "INK_MASTER_CONFLICT", error: error.message });
   }
-  if ((error as { code?: string })?.code === "23505") {
+  if (error instanceof StaffOperationError) return res.status(error.status).json({ success: false, code: error.status === 400 ? 'INK_MASTER_VALIDATION_ERROR' : 'INK_MASTER_ACCESS_DENIED', error: error.message });
+  const pg = (error as { cause?: { code?: string } })?.cause ?? error as { code?: string };
+  if (pg?.code === "23505") {
     return res.status(409).json({ success: false, code: "INK_MASTER_DUPLICATE", error: "A printer with this name already exists" });
   }
-  if ((error as { code?: string })?.code === "23503") {
+  if (pg?.code === "23503") {
     return res.status(409).json({ success: false, code: "INK_MASTER_PRINTER_UNAVAILABLE", error: "Select a printer in this organization" });
   }
   console.error("[Ink Master] Request failed", error);
@@ -40,28 +35,25 @@ export function registerInkMasterRoutes(
   app: Express,
   middleware: { isAuthenticated: any; tenantContext: any },
   service: typeof inkMasterService = inkMasterService,
+  transaction: (work: (tx: StaffOperationTransaction) => Promise<unknown>) => Promise<unknown> = work => db.transaction(work),
 ) {
   const { isAuthenticated, tenantContext } = middleware;
-  const base = "/api/mini-apps/ink-master";
-
-  // tenantContext requires an active staff membership and rejects portal users.
-  app.get(`${base}/printers`, isAuthenticated, tenantContext,
-    handle((req) => service.listInkMasterPrinters(getRequestOrganizationId(req))));
-  app.post(`${base}/printers`, isAuthenticated, tenantContext,
-    handle((req) => service.createInkMasterPrinter(getRequestOrganizationId(req), inkMasterPrinterInputSchema.parse(req.body)), 201));
-  app.patch(`${base}/printers/:id`, isAuthenticated, tenantContext,
-    handle((req) => service.updateInkMasterPrinter(getRequestOrganizationId(req), idSchema.parse(req.params.id), printerPatchSchema.parse(req.body))));
-  app.delete(`${base}/printers/:id`, isAuthenticated, tenantContext,
-    handle((req) => service.setInkMasterPrinterActive(getRequestOrganizationId(req), idSchema.parse(req.params.id), false)));
-  app.post(`${base}/printers/:id/activate`, isAuthenticated, tenantContext,
-    handle((req) => service.setInkMasterPrinterActive(getRequestOrganizationId(req), idSchema.parse(req.params.id), true)));
-
-  app.get(`${base}/specs`, isAuthenticated, tenantContext,
-    handle((req) => service.listInkMasterSpecs(getRequestOrganizationId(req))));
-  app.post(`${base}/specs`, isAuthenticated, tenantContext,
-    handle((req) => service.createInkMasterSpec(getRequestOrganizationId(req), inkMasterSpecInputSchema.parse(req.body)), 201));
-  app.patch(`${base}/specs/:id`, isAuthenticated, tenantContext,
-    handle((req) => service.updateInkMasterSpec(getRequestOrganizationId(req), idSchema.parse(req.params.id), specPatchSchema.parse(req.body))));
-  app.delete(`${base}/specs/:id`, isAuthenticated, tenantContext,
-    handle((req) => service.deleteInkMasterSpec(getRequestOrganizationId(req), idSchema.parse(req.params.id))));
+  const registry = staffOperationsFor(app);
+  const ops = inkMasterOperations(service);
+  for (const op of Object.values(ops)) {
+    registry.register(op);
+    const { method, path } = op.transports[0];
+    const route = app.route(path);
+    route[method.toLowerCase() as 'get' | 'post' | 'patch' | 'delete'](isAuthenticated, tenantContext, handle(async req => {
+      const actor = staffActorFromRequest(req);
+      if (op.kind === 'read') return registry.read(op.id, actor, req.query);
+      let input: unknown = req.body ?? {};
+      if (method === 'PATCH') input = { id: req.params.id, patch: input };
+      else if (req.params.id) {
+        if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).length) throw new StaffOperationError(400, 'Unexpected request body');
+        input = { id: req.params.id };
+      }
+      return transaction(tx => registry.execute(op.id, actor, input, tx));
+    }, op === ops.createPrinter || op === ops.createSpec ? 201 : 200));
+  }
 }
