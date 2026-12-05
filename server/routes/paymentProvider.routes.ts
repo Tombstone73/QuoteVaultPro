@@ -4,7 +4,7 @@ import type { StripeReadinessSource } from '../services/stripeReadiness.service'
 import { paymentReadinessCheck } from '../operations/paymentReadiness';
 import { hasPaymentRecordPermission,registerEpsOperations,stageHostedAttestation } from '../operations/epsHostedCheckout';
 import {db} from '../db';
-import {currencyEvidencePath,currencyEvidenceRead,currencyEvidenceApply,registerMerchantEvidence,stageMerchantEvidence} from '../operations/epsMerchantEvidence';
+import {currencyEvidenceRead,currencyEvidenceApply,registerMerchantEvidence,stageMerchantEvidence} from '../operations/epsMerchantEvidence';
 import { paymentSettingsReceipt } from '../operations/staffBatchReceipt';
 import { getRequestOrganizationId } from "../tenantContext";
 import { defineStaffProtected, defineStaffRead, staffActorFromRequest, staffOperationsFor, StaffOperationError } from '../operations';
@@ -138,11 +138,10 @@ export function registerPaymentProviderRoutes(
   const operations = staffOperationsFor(app);
   registerEpsOperations(operations);
   registerMerchantEvidence(operations);
-  const evidenceBoundary=[isAuthenticated,tenantContext,isAdminOrOwner];
   const evidenceError=(res:any,e:unknown)=>res.status(e instanceof StaffOperationError?e.status:e instanceof z.ZodError?400:500).json({error:e instanceof StaffOperationError?e.message:'Currency verification unavailable.'});
-  app.get(currencyEvidencePath,...evidenceBoundary,async(req,res)=>{try{return res.json(await operations.read(currencyEvidenceRead,staffActorFromRequest(req),{}));}catch(e){return evidenceError(res,e);}});
-  app.post(currencyEvidencePath+'/stage',...evidenceBoundary,async(req,res)=>{try{return res.json(await stageMerchantEvidence(staffActorFromRequest(req),req.body));}catch(e){return evidenceError(res,e);}});
-  app.post(currencyEvidencePath,...evidenceBoundary,async(req,res)=>{try{return res.json(await db.transaction(tx=>operations.execute(currencyEvidenceApply,staffActorFromRequest(req),req.body,tx)));}catch(e){return evidenceError(res,e);}});
+  app.get('/api/payment-settings/eps-merchant-currency',isAuthenticated,tenantContext,isAdminOrOwner,async(req,res)=>{try{return res.json(await operations.read(currencyEvidenceRead,staffActorFromRequest(req),{}));}catch(e){return evidenceError(res,e);}});
+  app.post('/api/payment-settings/eps-merchant-currency/stage',isAuthenticated,tenantContext,isAdminOrOwner,async(req,res)=>{try{return res.json(await stageMerchantEvidence(staffActorFromRequest(req),req.body));}catch(e){return evidenceError(res,e);}});
+  app.post('/api/payment-settings/eps-merchant-currency',isAuthenticated,tenantContext,isAdminOrOwner,async(req,res)=>{try{return res.json(await db.transaction(tx=>operations.execute(currencyEvidenceApply,staffActorFromRequest(req),req.body,tx)));}catch(e){return evidenceError(res,e);}});
   const readEps=(name:string)=>(req:any,res:any)=>operations.read(name,staffActorFromRequest(req),req.body).then(data=>res.json({success:true,data})).catch(()=>res.status(409).json({success:false,error:'EPS review unavailable.'}));
   const applyEps=(name:string)=>async(req:any,res:any)=>{try{const data=await operations.preview(name,staffActorFromRequest(req),req.body);return res.json({success:true,data});}catch{return res.status(409).json({success:false,error:'EPS review unavailable or changed.'});}};
   app.post('/api/payments/eps/prepare',isAuthenticated,tenantContext,readEps('payments.prepareHostedEps'));
