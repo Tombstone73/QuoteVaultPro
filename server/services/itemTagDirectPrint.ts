@@ -109,7 +109,7 @@ function sameSelection(a: ItemTagPrintContext["selection"], b: ItemTagPrintConte
     (a.scope !== "partial" || (b.scope === "partial" && a.quantity === b.quantity));
 }
 
-async function loadItemTagArtwork(organizationId: string, lineItemId: string) {
+export async function loadItemTagArtwork(organizationId: string, lineItemId: string) {
   const artwork = await lineItemArtworkReadResolver.resolveForLineItems({
     organizationId, lineItemIds: [lineItemId], purpose: "print_ticket",
   });

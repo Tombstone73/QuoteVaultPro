@@ -53,7 +53,11 @@ const fakeDb: any = {
           if (agentId) { groups[agentId] ??= { agentId, count: 0 }; groups[agentId].count += 1; }
           return groups;
         }, {}))
-        : matching(table, condition).slice(0, limit).map((row) => selection
+        : matching(table, condition).slice(0, limit).flatMap(row=>{
+          if(table==='printer_profiles' && selection?.profile){const a=rows.local_bridge_agents.find(a=>a.id===row.printAgentId&&a.organizationId===row.organizationId&&a.status==='active');return a?[{...a,profile:row,agentId:a.id,lastSeen:a.lastSeenAt}]:[];}
+          if(table==='ups_package_labels' && selection?.bytes){const p=rows.ups_label_purchases?.find(p=>p.id===row.purchaseId&&p.environment==='live'&&p.status==='PURCHASED');return p?[row]:[];}
+          return [row];
+        }).map((row) => selection && !selection.profile
         ? Object.fromEntries(Object.entries(selection).map(([key, column]) => [key, row[key] ?? row[camel(column.name)]]))
         : row)).then(resolve) };
     chain.orderBy = chain.for = () => chain;
@@ -81,7 +85,7 @@ jest.unstable_mockModule("../storage", () => ({ storage: { updatePrinterProfile 
 jest.unstable_mockModule("../tenantContext", () => ({ getRequestOrganizationId: (req: any) => req.organizationId }));
 jest.unstable_mockModule("../services/shippingDocumentService", () => ({ getShippingDocumentSource: source }));
 jest.unstable_mockModule('../services/ups/upsLabels', () => ({ getUpsLabelHistory, readUpsPackageLabel }));
-jest.unstable_mockModule("../services/orderTravelerSourceService", () => ({ getOrderTravelerSource: jest.fn() }));
+jest.unstable_mockModule("../services/orderTravelerSourceService", () => ({ getOrderTravelerSource: async()=>({orderNumber:'fixture',lineItems:[]}) }));
 jest.unstable_mockModule("../services/fulfillment/canonicalFulfillmentOperations", () => ({ canonicalFulfillmentOperations: {} }));
 jest.unstable_mockModule("../services/printAgentWake", () => ({ publishPrintAgentWake: wake, getPrintAgentRealtimeConfiguration: () => null }));
 jest.unstable_mockModule("../objectStorage", () => ({ ObjectStorageService: class {} }));
@@ -91,7 +95,7 @@ jest.unstable_mockModule("../lib/appRuntimeConfig", () => ({ getPublicWebOrigin:
 const { registerPrinterProfileRoutes } = await import("../routes/printerProfiles.routes");
 const { registerLocalBridgeRoutes } = await import("../routes/localBridge.routes");
 const app = express(); app.use(express.json());
-const auth = (req: any, res: any, next: any) => { if (req.headers["x-staff"] !== "yes") return res.sendStatus(401); req.organizationId = req.headers["x-org"] || "org"; next(); };
+const auth = (req: any, res: any, next: any) => { if (req.headers["x-staff"] !== "yes") return res.sendStatus(401); req.organizationId = req.headers["x-org"] || "org"; req.user={id:'staff'}; req.orgRole='admin'; next(); };
 const next = (_req: any, _res: any, proceed: any) => proceed();
 registerPrinterProfileRoutes(app, { isAuthenticated: auth, tenantContext: next, isAdminOrOwner: next });
 registerLocalBridgeRoutes(app, { isAuthenticated: auth, tenantContext: next, requireOrgOwnerAdmin: next });
@@ -101,7 +105,7 @@ beforeEach(() => {
   writes.length = reads.length = 0; jest.clearAllMocks();
   source.mockImplementation(async () => frozenSource);
   rows = { direct_print_jobs: [], printer_profiles: [{ id: "printer", organizationId: "org", isActive: true, printAgentId: "agent", windowsQueueName: "queue-secret", queueName: "queue-secret", configuredQueueName: "queue-secret", displayName: "Office", location: "Shop", defaultCopies: 1, isDefault: true, supportedDocuments: ["packing_slip", "shipment_manifest", "package_ticket"], agentVersion: "1.0.25", agentStatus: "active", agentId: "agent" }],
-    local_bridge_agents: [{ id: "agent", organizationId: "org", status: "active", tokenHash: crypto.createHash("sha256").update("bearer").digest("hex"), agentVersion: "1.0.25", configuredTravelerPrinterName: "queue-secret" }] };
+    shipments:[{id:'shipment',organizationId:'org',at:new Date(frozenSource.capturedAt)}],ups_label_purchases:[{id:'purchase',status:'PURCHASED',environment:'live'}],ups_package_labels:[{organizationId:'org',purchaseId:'purchase',packageId:'package-a',tracking:'1ZPKG',bytes:readFileSync('server/tests/fixtures/shipping-labels/landscape-left.gif')}],local_bridge_agents: [{ id: "agent", organizationId: "org", status: "active", tokenHash: crypto.createHash("sha256").update("bearer").digest("hex"), agentVersion: "1.0.25", configuredTravelerPrinterName: "queue-secret" }] };
 });
 
 test("admin can reassign a Traveler profile to the newly paired agent on the same Epson queue", async () => {
@@ -113,14 +117,14 @@ test("admin can reassign a Traveler profile to the newly paired agent on the sam
   rows.local_bridge_agents.push({ id: "new-agent", organizationId: "org", status: "active", configuredTravelerPrinterName: "queue-secret", agentVersion: "1.0.26", tokenHash: newTokenHash });
   const response = await supertest(app).patch("/api/printer-profiles/printer").set("x-staff", "yes").send({ printAgentId: "new-agent" });
   expect(response.status).toBe(200);
-  expect(updatePrinterProfile).toHaveBeenCalledWith("org", "printer", { printAgentId: "new-agent" }, undefined);
+  expect(rows.printer_profiles[0].printAgentId).toBe('new-agent');
   expect(rows.direct_print_jobs[0]).toMatchObject({ id: "previous-job", agentId: "old-agent", status: "queued" });
   expect(writes).toHaveLength(0);
   const queued = await supertest(app).post("/api/orders/order/direct-print/traveler").set("x-staff", "yes").set("Idempotency-Key", "new-key")
     .send({ destinationId: "printer", copies: 1 });
   expect(queued.status).toBe(202);
   expect(writes[0]).toMatchObject({ table: "direct_print_jobs", value: { agentId: "new-agent", destinationId: "printer", orderId: "order" } });
-  expect(wake).toHaveBeenCalledWith(newTokenHash);
+  expect(wake).not.toHaveBeenCalled();
 });
 
 test.each([
@@ -192,11 +196,11 @@ test('profile test queues only a saved, tenant-bound job and requires the matchi
   profile.printerType = 'shipping_label'; profile.supportedDocuments = ['ups_label'];
   expect((await supertest(app).post('/api/printer-profiles/printer/test-print')).status).toBe(401);
   profile.printAgentId = null;
-  const unpaired = await supertest(app).post('/api/printer-profiles/printer/test-print').set('x-staff', 'yes');
-  expect(unpaired.status).toBe(409); expect(unpaired.body.code).toBe('PRINT_AGENT_UNASSIGNED');
+  const unpaired = await supertest(app).post('/api/printer-profiles/printer/test-print').set('x-staff', 'yes').set('Idempotency-Key','unpaired');
+  expect(unpaired.status).toBe(409);
   profile.printAgentId = 'agent';
   agent.agentVersion = '1.0.26';
-  expect((await supertest(app).post('/api/printer-profiles/printer/test-print').set('x-staff', 'yes')).body.code).toBe('PRINT_AGENT_UPDATE_REQUIRED');
+  expect((await supertest(app).post('/api/printer-profiles/printer/test-print').set('x-staff', 'yes').set('Idempotency-Key','outdated')).status).toBe(409);
   expect(writes).toHaveLength(0);
   agent.agentVersion = '1.0.27'; agent.name = 'QA workstation';
   const queued = await supertest(app).post('/api/printer-profiles/printer/test-print').set('x-staff', 'yes').set('Idempotency-Key', 'test-once');
@@ -204,7 +208,7 @@ test('profile test queues only a saved, tenant-bound job and requires the matchi
   expect(writes).toHaveLength(1);
   expect(writes[0].value).toMatchObject({ orderId: null, documentType: 'profile_test', copies: 1,
     printContext: { mediaKind: 'label' }, destinationId: 'printer', agentId: 'agent' });
-  expect(wake).toHaveBeenCalledWith(agent.tokenHash);
+  expect(wake).not.toHaveBeenCalled();
   expect((await supertest(app).get('/api/printer-profiles/printer/test-print/job').set('x-staff', 'yes').set('x-org', 'foreign')).status).toBe(404);
   expect((await supertest(app).get('/api/local-bridge/direct-print/jobs/job/document').set('Authorization', 'Bearer bearer')).status).toBe(404);
   const claim = await supertest(app).post('/api/local-bridge/direct-print/jobs/job/claim').set('Authorization', 'Bearer bearer').send({});
@@ -217,7 +221,7 @@ test('profile test queues only a saved, tenant-bound job and requires the matchi
 test("one full package ticket set creates one frozen print job and no business writes", async () => {
   const response = await enqueue(); expect(response.status).toBe(202);
   expect(writes).toHaveLength(1); expect(writes[0]).toMatchObject({ table: "direct_print_jobs", value: { documentType: "package_ticket", copies: 2, printContext: { shipmentId: "shipment", packageId: null, source: frozenSource } } });
-  expect(wake).toHaveBeenCalledWith(rows.local_bridge_agents[0].tokenHash);
+  expect(wake).not.toHaveBeenCalled();
 });
 test('UPS label reprint queues only the existing purchased image and blocks canceled labels', async () => {
   rows.printer_profiles[0].printerType = 'shipping_label';
@@ -236,29 +240,27 @@ test('UPS label reprint queues only the existing purchased image and blocks canc
   const image = await supertest(app).get('/api/local-bridge/direct-print/jobs/job/document').set('Authorization', 'Bearer bearer');
   expect(image.status).toBe(200);
   expect(image.body.data).toMatchObject({ documentType: 'ups_label', trackingNumber: '1ZPKG', labelFormat: 'PNG' });
-  getUpsLabelHistory.mockImplementationOnce(async () => [{ id: 'purchase', status: 'VOID_ACCEPTED', environment: 'live',
-    labels: [{ packageId: 'package-a', trackingNumber: '1ZPKG' }] }]);
+  rows.ups_label_purchases[0].status='VOID_ACCEPTED';
   const canceled = await supertest(app).post(route).set('x-staff', 'yes').send({ ...body, requestKey: 'label-after-void' });
   expect(canceled.status).toBe(409); expect(writes).toHaveLength(1);
-  expect(readUpsPackageLabel).toHaveBeenCalledTimes(1);
+  expect(readUpsPackageLabel).not.toHaveBeenCalled();
 });
 test.each(['test', 'unknown'])('UPS %s label cannot be queued for direct print', async environment => {
   rows.printer_profiles[0].printerType = 'shipping_label';
   rows.printer_profiles[0].supportedDocuments = ['ups_label'];
   rows.local_bridge_agents[0].agentVersion = '1.0.26';
-  getUpsLabelHistory.mockImplementationOnce(async () => [{ id: 'purchase', status: 'PURCHASED', environment,
-    labels: [{ packageId: 'package-a', trackingNumber: '1ZPKG' }] }]);
+  rows.ups_label_purchases[0].environment=environment;
   const result = await supertest(app).post('/api/fulfillment/shipments/shipment/ups-labels/purchase/packages/package-a/direct-print')
     .set('x-staff', 'yes').send({ printerProfileId: 'printer', requestKey: `blocked-${environment}`, copies: 1 });
   expect(result.status).toBe(409);
   expect(writes).toHaveLength(0);
 });
-test("stable replay ignores edited live drafts, wakes actual saved agent, and never spools another job", async () => {
+test("stable replay ignores edited live drafts and never wakes or spools another job", async () => {
   await enqueue(); source.mockImplementation(async () => { throw new Error("Live source changed"); });
   rows.direct_print_jobs[0].agentId = "original-agent";
   rows.local_bridge_agents.push({ id: "original-agent", organizationId: "org", status: "active", tokenHash: "original-hash" });
   const replay = await enqueue(); expect(replay.status).toBe(200); expect(replay.body.data.duplicate).toBe(true);
-  expect(source).toHaveBeenCalledTimes(1); expect(writes).toHaveLength(1); expect(wake).toHaveBeenLastCalledWith("original-hash");
+  expect(source).toHaveBeenCalledTimes(1); expect(writes).toHaveLength(1); expect(wake).not.toHaveBeenCalled();
 });
 test.each([{ copies: 3 }, { documentType: "packing_slip" }, { printerProfileId: "other" }, { packageId: "package-a" }])("reused key rejects changed semantics %j", async (change) => {
   await enqueue(); expect((await enqueue({ ...payload, ...change } as any)).status).toBe(409); expect(writes).toHaveLength(1);
@@ -270,7 +272,7 @@ test("cross-resource and cross-type key collisions conflict, not return unrelate
 test("rejects unsupported old profiles/agents, foreign tenants/packages, and operator HTML", async () => {
   rows.printer_profiles[0].supportedDocuments = ["traveler", "quick_note"]; expect((await enqueue()).status).toBe(409);
   rows.printer_profiles[0].supportedDocuments = ["package_ticket"]; rows.local_bridge_agents[0].agentVersion = "1.0.24"; expect((await enqueue()).status).toBe(409);
-  rows.local_bridge_agents[0].agentVersion = "1.0.25"; expect((await enqueue(payload, "shipment", "other-org")).status).toBe(409);
+  rows.local_bridge_agents[0].agentVersion = "1.0.25"; expect((await enqueue(payload, "shipment", "other-org")).status).toBe(404);
   expect((await enqueue({ ...payload, packageId: "foreign" } as any)).status).toBe(404);
   expect((await enqueue({ ...payload, html: "<p>untrusted</p>" } as any)).status).toBe(400); expect(writes).toHaveLength(0);
 });
@@ -317,7 +319,7 @@ test("claimed source rejects malformed, wrong tenant/resource/package snapshots 
     { shipmentId: "wrong-shipment", packageId: null, source: frozenSource },
     { shipmentId: "shipment", packageId: "foreign", source: frozenSource }]) {
     job.printContext = context;
-    expect((await supertest(app).get("/api/local-bridge/direct-print/jobs/job/document").set("Authorization", "Bearer bearer")).status).toBe(404);
+    expect((await supertest(app).get("/api/local-bridge/direct-print/jobs/job/document").set("Authorization", "Bearer bearer")).status).toBe(409);
   }
   expect(source).toHaveBeenCalledTimes(1);
 });

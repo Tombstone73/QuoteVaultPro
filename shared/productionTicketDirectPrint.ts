@@ -13,8 +13,8 @@ const row = z.object({
     fontWeight: z.enum(["normal", "bold"]),
     align: z.enum(["left", "center", "right"]),
     dividerBefore: z.boolean(), dividerAfter: z.boolean(),
-  }),
-});
+  }).strict(),
+}).strict();
 const thumbnail = z.string().max(85000).regex(/^data:image\/jpeg;base64,[a-z0-9+/]+={0,2}$/i);
 
 export const productionTicketSnapshotSchema = z.object({
@@ -27,9 +27,9 @@ export const productionTicketSnapshotSchema = z.object({
     artwork: z.array(z.object({
       id: z.string().max(256), fileName: z.string().max(1024), side: z.string().max(64).nullable(),
       thumbnail: thumbnail.optional(),
-    })).max(50),
-  })).max(50),
-}).superRefine((snapshot, ctx) => {
+    }).strict()).max(50),
+  }).strict()).max(50),
+}).strict().superRefine((snapshot, ctx) => {
   const imageSize = snapshot.artworkSets.reduce((total, set) =>
     total + set.artwork.reduce((size, art) => size + (art.thumbnail?.length ?? 0), 0), 0);
   if (imageSize > 1_500_000) ctx.addIssue({ code: "custom", message: "Artwork exceeds the direct print size limit." });

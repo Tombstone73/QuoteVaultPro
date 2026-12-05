@@ -21,7 +21,7 @@ type AgentInfo = { connectionHealth?: BridgeConnectionHealth | null; id: string;
   configuredTravelerPrinterName: string | null; knownWindowsQueues: string[]; inventoryReportedAt: string | null;
   servesMultipleQueues: boolean; lastSeenAt: string | null; createdAt: string; revokedAt: string | null;
   profiles: AgentProfile[]; outstandingPrintJobs: number; outstandingCopyJobs: number };
-type ReplacementPreview = { sourceId: string; targetId: string; outstandingPrintJobs: number; warning: string | null;
+type ReplacementPreview = { sourceId: string; targetId: string; reviewRevision: string; outstandingPrintJobs: number; warning: string | null;
   profiles: Array<AgentProfile & { targetHasQueue: boolean }> };
 
 export default function LocalBridgeSettings() {
@@ -43,7 +43,7 @@ export default function LocalBridgeSettings() {
     if (!preview) throw new Error("Load the replacement preview first.");
     const response = await apiFetch(`/api/local-bridge/admin/agents/${preview.sourceId}/reassign-profiles`, {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ targetAgentId: preview.targetId, expectedProfileIds: preview.profiles.map(profile => profile.id) }),
+      body: JSON.stringify({ targetAgentId: preview.targetId, expectedProfileIds: preview.profiles.map(profile => profile.id), reviewRevision:preview.reviewRevision }),
     });
     const body = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(body.error || "Could not reassign printer profiles.");
@@ -64,6 +64,8 @@ export default function LocalBridgeSettings() {
       const body = await response.json().catch(() => ({})); if (!response.ok) throw new Error(body.error || "Could not retire Print Agent."); },
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ["/api/local-bridge/admin/agents"] }),
   });
+  const issue = useMutation({mutationFn: async (id:string) => (await apiRequest('POST',`/api/local-bridge/admin/agents/${id}/issue-credential`,{})).json(),
+    onSuccess: result=>{setToken(result.data.token);setCopyFeedback(null);void queryClient.invalidateQueries({queryKey:['/api/local-bridge/admin/agents']});}});
   const allAgents = agents.data?.data ?? [];
   const activeAgents = allAgents.filter(agent => agent.status === "active");
   const copyToken = async () => {
@@ -134,6 +136,7 @@ export default function LocalBridgeSettings() {
               {possibleReplacement ? <p className="text-xs text-amber-700">Possible duplicate or replacement identity on this workstation. Matching name alone does not prove which installation is current; compare queues, version, last contact, and assigned profiles.</p> : null}
             </div>
             <div className="flex flex-wrap gap-2">
+              {agent.status === 'pending' && <Button size="sm" disabled={issue.isPending} onClick={()=>issue.mutate(agent.id)}>Issue pairing token</Button>}
               {agent.status === "active" && agent.profiles.length > 0 ? <Button variant="outline" size="sm" onClick={() => { setReplacementSourceId(agent.id); setReplacementTargetId(""); setReplacementError(null); }}>Review replacement</Button> : null}
               {agent.status === "active" ? <Button variant="destructive" size="sm" disabled={!canRetire || revoke.isPending} title={!canRetire ? "Resolve assigned profiles and unfinished jobs first" : undefined}
                 onClick={() => { if (window.confirm(`Retire “${agent.name}”? Its token will stop working. Existing history remains.`)) revoke.mutate(agent.id); }}>Retire identity</Button> : null}
@@ -142,6 +145,7 @@ export default function LocalBridgeSettings() {
           );
         })}
         {revoke.error ? <p role="alert" className="text-sm text-destructive">{revoke.error.message}</p> : null}
+        {issue.error && <p role="alert" className="text-sm text-destructive">{issue.error.message}</p>}
       </div>
       <Dialog open={Boolean(replacementSourceId)} onOpenChange={(open) => { if (!open && !reassign.isPending) { setReplacementSourceId(null); setReplacementTargetId(""); } }}>
         <DialogContent>

@@ -1,4 +1,5 @@
 import { readProductionTicketPrintContext } from "../services/productionTicketDirectPrint";
+import { verifiedPrintQueue, savedUpsLabel, printPayload } from '../services/reviewedDirectPrint';
 import crypto from "crypto";
 import { bridgeConnectionSchema } from "@shared/printBridgeConnection";
 import { FulfillmentHttpError } from "../services/fulfillment/types";
@@ -6,13 +7,15 @@ import { renderUpsLabelImage } from "../services/ups/upsLabelRendering";
 import path from "path";
 import fs from "fs";
 import archiver from "archiver";
-import type { Express } from "express";
-import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
+import * as bridge from '../operations/localBridgeAdmin';
+import { hasCurrentStaffMembership } from '../operations/currentStaffMembership';
+import { staffOperationsFor, staffActorFromRequest, StaffOperationError } from '../operations';
+import type { Express, Request, RequestHandler } from "express";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "../db";
 import { ObjectStorageService } from "../objectStorage";
-import { auditLogs, customers, directPrintJobs, localBridgeAgents, localFileCopyJobs, localFileDestinations, lineItemFiles, orders, printerProfiles, productionRuns } from "@shared/schema";
-import { getRequestOrganizationId } from "../tenantContext";
+import { auditLogs, directPrintJobs, localBridgeAgents, localFileCopyJobs, localFileDestinations, lineItemFiles, orders, printerProfiles, productionRuns } from "@shared/schema";
 import { getOrderTravelerSource } from "../services/orderTravelerSourceService";
 import { buildClaimedTravelerWebUrl, getCanonicalTravelerWebOrigin } from "../lib/directTravelerPrintUrl";
 import { getPublicWebOrigin } from "../lib/appRuntimeConfig";
@@ -55,139 +58,50 @@ async function verifyClaimedQuickNote(job: typeof directPrintJobs.$inferSelect) 
 }
 export function registerLocalBridgeRoutes(app: Express, deps: { isAuthenticated: any; tenantContext: any; requireOrgOwnerAdmin: any }) {
   const admin = [deps.isAuthenticated, deps.tenantContext, deps.requireOrgOwnerAdmin];
-  app.post("/api/local-bridge/admin/agents", ...admin, async (req: any, res) => { const organizationId = getRequestOrganizationId(req); const rawToken = crypto.randomBytes(32).toString("base64url"); const [agent] = await db.insert(localBridgeAgents).values({ organizationId, name: String(req.body?.name || "Local Bridge"), tokenHash: tokenHash(rawToken), status: "active" }).returning(); res.json({ success: true, data: { agent, token: rawToken } }); });
-  // Tokens are never returned. Revoked identities remain visible for audit
-  // and for comparing historical registrations with current installations.
-  app.get("/api/local-bridge/admin/agents", ...admin, async (req: any, res) => {
-    const organizationId = getRequestOrganizationId(req);
-    const [agents, profiles, outstanding, copyJobs] = await Promise.all([
-      db.select({ id: localBridgeAgents.id, name: localBridgeAgents.name, status: localBridgeAgents.status,
-        connectionHealth: localBridgeAgents.connectionHealth, machineLabel: localBridgeAgents.machineLabel, agentVersion: localBridgeAgents.agentVersion,
-        configuredTravelerPrinterName: localBridgeAgents.configuredTravelerPrinterName,
-        knownWindowsQueues: localBridgeAgents.knownWindowsQueues, inventoryReportedAt: localBridgeAgents.inventoryReportedAt,
-        lastSeenAt: localBridgeAgents.lastSeenAt, createdAt: localBridgeAgents.createdAt, revokedAt: localBridgeAgents.revokedAt,
-      }).from(localBridgeAgents).where(eq(localBridgeAgents.organizationId, organizationId)).orderBy(desc(localBridgeAgents.updatedAt)),
-      db.select({ id: printerProfiles.id, printAgentId: printerProfiles.printAgentId, displayName: printerProfiles.displayName,
-        windowsQueueName: printerProfiles.windowsQueueName, isActive: printerProfiles.isActive,
-      }).from(printerProfiles).where(eq(printerProfiles.organizationId, organizationId)),
-      db.select({ agentId: directPrintJobs.agentId, count: sql<number>`count(*)::int` }).from(directPrintJobs)
-        .where(and(eq(directPrintJobs.organizationId, organizationId), inArray(directPrintJobs.status, ["queued", "claimed", "rendering"])))
-        .groupBy(directPrintJobs.agentId),
-      db.select({ agentId: localFileCopyJobs.claimedByAgentId, count: sql<number>`count(*)::int` }).from(localFileCopyJobs)
-        .where(and(eq(localFileCopyJobs.organizationId, organizationId), eq(localFileCopyJobs.status, "claimed")))
-        .groupBy(localFileCopyJobs.claimedByAgentId),
-    ]);
-    res.json({ success: true, data: agents.map(agent => ({ ...agent,
-      servesMultipleQueues: supportsMultiQueueAgent(agent.agentVersion),
-      profiles: profiles.filter(profile => profile.printAgentId === agent.id),
-      outstandingPrintJobs: outstanding.find(row => row.agentId === agent.id)?.count ?? 0,
-      outstandingCopyJobs: copyJobs.find(row => row.agentId === agent.id)?.count ?? 0,
-    })) });
-  });
-  app.get("/api/local-bridge/admin/agents/:id/replacement-preview", ...admin, async (req: any, res) => {
-    const organizationId = getRequestOrganizationId(req);
-    const targetId = String(req.query.targetAgentId || "");
-    const [source, target] = await Promise.all([req.params.id, targetId].map(async id =>
-      (await db.select().from(localBridgeAgents).where(and(eq(localBridgeAgents.id, id),
-        eq(localBridgeAgents.organizationId, organizationId))).limit(1))[0]));
-    if (!source || !target || source.id === target.id || target.status !== "active")
-      return res.status(409).json({ error: "Choose a different active Print Agent in this organization." });
-    const [profiles, pending] = await Promise.all([
-      db.select({ id: printerProfiles.id, displayName: printerProfiles.displayName,
-        windowsQueueName: printerProfiles.windowsQueueName, isActive: printerProfiles.isActive })
-        .from(printerProfiles).where(and(eq(printerProfiles.organizationId, organizationId), eq(printerProfiles.printAgentId, source.id))),
-      db.select({ id: directPrintJobs.id }).from(directPrintJobs).where(and(eq(directPrintJobs.organizationId, organizationId),
-        eq(directPrintJobs.agentId, source.id), inArray(directPrintJobs.status, ["queued", "claimed", "rendering"]))),
-    ]);
-    return res.json({ success: true, data: { sourceId: source.id, targetId: target.id,
-      profiles: profiles.map(profile => ({ ...profile, targetHasQueue: canAgentServeQueue(target, profile.windowsQueueName) })),
-      outstandingPrintJobs: pending.length,
-      warning: pending.length ? "Existing unfinished jobs remain assigned to the old agent. Resolve those jobs before retiring it." : null,
-    } });
-  });
-  app.post("/api/local-bridge/admin/agents/:id/reassign-profiles", ...admin, async (req: any, res) => {
-    const parsed = z.object({ targetAgentId: z.string().uuid(), expectedProfileIds: z.array(z.string().uuid()).max(100) }).strict().safeParse(req.body);
-    if (!parsed.success) return res.status(400).json({ error: "Select a replacement agent and refresh the profile preview." });
-    const organizationId = getRequestOrganizationId(req);
+  const ops = staffOperationsFor(app);
+  for (const op of [bridge.listAgents, bridge.previewReplacement, bridge.reassign, bridge.revoke, bridge.readDestination,
+    bridge.saveDestination, bridge.disableDestination, bridge.copyJobs, bridge.registerAgent, bridge.pairing, bridge.legacyPackage, bridge.travelerPackage]) ops.register(op);
+  const read = (req: Request, op: {id:string}, input:unknown = {}) => ops.read(op.id,staffActorFromRequest(req),input);
+  const execute = (req: Request, op: {id:string}, input:unknown) => db.transaction(tx => ops.execute(op.id,staffActorFromRequest(req),input,tx));
+  const json = (fn:(req:Request)=>Promise<unknown>):RequestHandler => async(req,res,next)=>{
+    try { res.json({success:true,data:await fn(req)}); } catch(e){ if(e instanceof StaffOperationError || e instanceof z.ZodError) res.status(e instanceof StaffOperationError?e.status:400).json({success:false,error:e instanceof StaffOperationError?e.message:'Invalid bridge input'}); else next(e); }
+  };
+  app.get('/api/local-bridge/admin/pairing-handoff', ...admin, json(req=>read(req,bridge.pairing)));
+  app.post('/api/local-bridge/admin/agents', ...admin, (_req,res,next)=>{res.set('Cache-Control','no-store');next();},json(async req=>{
+    const actor=staffActorFromRequest(req);
+    return db.transaction(async tx=>{const pending=await ops.execute(bridge.registerAgent.id,actor,{name:'Local Bridge',...req.body},tx) as {id:string};return bridge.issueBrowserCredential(actor,pending.id,tx);});
+  }));
+  app.post('/api/local-bridge/admin/agents/:id/issue-credential', ...admin, (_req,res,next)=>{res.set('Cache-Control','no-store');next();},json(async req=>{
+    const actor=staffActorFromRequest(req);return db.transaction(async tx=>{if(!await hasCurrentStaffMembership(actor,tx))throw new StaffOperationError(403,'Current staff membership required');return bridge.issueBrowserCredential(actor,String(req.params.id),tx);});
+  }));
+  app.get('/api/local-bridge/admin/agents', ...admin,json(req=>read(req,bridge.listAgents)));
+  app.get('/api/local-bridge/admin/agents/:id/replacement-preview', ...admin,json(req=>read(req,bridge.previewReplacement,{sourceId:req.params.id,targetAgentId:req.query.targetAgentId})));
+  app.post('/api/local-bridge/admin/agents/:id/reassign-profiles', ...admin,json(req=>execute(req,bridge.reassign,{...req.body,sourceId:req.params.id})));
+  app.post('/api/local-bridge/admin/agents/:id/revoke', ...admin,json(req=>execute(req,bridge.revoke,{agentId:req.params.id})));
+  app.get('/api/local-bridge/admin/jobs', ...admin,json(req=>read(req,bridge.copyJobs)));
+  app.get('/api/local-bridge/admin/destinations', ...admin,json(req=>read(req,bridge.readDestination,req.query)));
+  const capture = (req:Request)=>bridge.folderCapture.capture(staffActorFromRequest(req),bridge.folderInput.parse(req.body));
+  app.post('/api/local-bridge/admin/destinations/capture', ...admin,json(async req=>capture(req)));
+  app.post('/api/local-bridge/admin/destinations', ...admin,json(async req=>{
+    const captured=capture(req);
+    try {return await execute(req,bridge.saveDestination,captured);} finally {bridge.folderCapture.discard(captured.handle);}
+  }));
+  app.delete('/api/local-bridge/admin/destinations', ...admin,json(req=>execute(req,bridge.disableDestination,req.body)));
+  const download = (op:typeof bridge.legacyPackage):RequestHandler=>async(req,res,next)=>{
     try {
-      const reassigned = await db.transaction(async tx => {
-        const [source, target] = await Promise.all([req.params.id, parsed.data.targetAgentId].map(async id =>
-          (await tx.select().from(localBridgeAgents).where(and(eq(localBridgeAgents.id, id),
-            eq(localBridgeAgents.organizationId, organizationId))).limit(1))[0]));
-        if (!source || !target || source.id === target.id || target.status !== "active")
-          throw Object.assign(new Error("Choose a different active Print Agent in this organization."), { statusCode: 409 });
-        const profiles = await tx.select().from(printerProfiles).where(and(eq(printerProfiles.organizationId, organizationId),
-          eq(printerProfiles.printAgentId, source.id))).for("update");
-        if (profiles.length !== parsed.data.expectedProfileIds.length ||
-          profiles.some(profile => !parsed.data.expectedProfileIds.includes(profile.id)))
-          throw Object.assign(new Error("Printer assignments changed. Refresh the replacement preview."), { statusCode: 409 });
-        const unsupported = profiles.find(profile => !canAgentServeQueue(target, profile.windowsQueueName));
-        if (unsupported) throw Object.assign(new Error(`The replacement workstation has not reported Windows queue “${unsupported.windowsQueueName}”. Install that queue there and refresh its agent before reassigning.`), { statusCode: 409 });
-        for (const profile of profiles) {
-          await tx.update(printerProfiles).set({ printAgentId: target.id, updatedAt: new Date() })
-            .where(and(eq(printerProfiles.id, profile.id), eq(printerProfiles.organizationId, organizationId)));
-          await tx.insert(auditLogs).values({ organizationId, userId: req.user?.claims?.sub ?? req.user?.id ?? null,
-            actionType: "PRINT_PROFILE_AGENT_REASSIGNED", entityType: "printer_profile", entityId: profile.id,
-            entityName: profile.displayName, description: "Future print jobs reassigned to a paired workstation.",
-            oldValues: { printAgentId: source.id, windowsQueueName: profile.windowsQueueName },
-            newValues: { printAgentId: target.id, windowsQueueName: profile.windowsQueueName },
-          } as typeof auditLogs.$inferInsert);
-        }
-        return profiles.length;
-      });
-      return res.json({ success: true, data: { reassignedProfiles: reassigned, futureJobsOnly: true } });
-    } catch (error: any) {
-      return res.status(error?.statusCode ?? 500).json({ error: error?.statusCode ? error.message : "Could not reassign printer profiles." });
-    }
-  });
-  app.post("/api/local-bridge/admin/agents/:id/revoke", ...admin, async (req: any, res) => {
-    const organizationId = getRequestOrganizationId(req);
-    const [outstanding] = await db.select({ id: directPrintJobs.id }).from(directPrintJobs)
-      .where(and(eq(directPrintJobs.organizationId, organizationId), eq(directPrintJobs.agentId, req.params.id),
-        inArray(directPrintJobs.status, ["queued", "claimed", "rendering"]))).limit(1);
-    if (outstanding) return res.status(409).json({ error: "This agent has unfinished print jobs. Resolve them before retiring its identity." });
-    const [copyJob, profile] = await Promise.all([
-      db.select({ id: localFileCopyJobs.id }).from(localFileCopyJobs).where(and(eq(localFileCopyJobs.organizationId, organizationId),
-        eq(localFileCopyJobs.claimedByAgentId, req.params.id), eq(localFileCopyJobs.status, "claimed"))).limit(1),
-      db.select({ id: printerProfiles.id }).from(printerProfiles).where(and(eq(printerProfiles.organizationId, organizationId),
-        eq(printerProfiles.printAgentId, req.params.id))).limit(1),
-    ]);
-    if (copyJob.length || profile.length) return res.status(409).json({ error: "This agent still owns a claimed local-copy job or printer profile. Resolve those assignments before retiring it." });
-    const [revoked] = await db.update(localBridgeAgents).set({ status: "revoked", revokedAt: new Date(), updatedAt: new Date() })
-      .where(and(eq(localBridgeAgents.id, req.params.id), eq(localBridgeAgents.organizationId, organizationId), eq(localBridgeAgents.status, "active"))).returning({ id: localBridgeAgents.id });
-    if (!revoked) return res.status(404).json({ error: "Active Print Agent not found." });
-    res.json({ success: true, data: {} });
-  });
-  app.post("/api/local-bridge/admin/destinations", ...admin, async (req: any, res) => {
-    const organizationId = getRequestOrganizationId(req); const customerId = String(req.body?.customerId || ""); const localPath = String(req.body?.localPath || "").trim();
-    if (!customerId || !localPath) return res.status(400).json({ success: false, error: "customerId and localPath are required" });
-    const [customer] = await db.select({ id: customers.id }).from(customers).where(and(eq(customers.id, customerId), eq(customers.organizationId, organizationId))).limit(1);
-    if (!customer) return res.status(404).json({ success: false, error: "Customer not found" });
-    const [existing] = await db.select({ id: localFileDestinations.id }).from(localFileDestinations).where(and(eq(localFileDestinations.organizationId, organizationId), eq(localFileDestinations.customerId, customerId), eq(localFileDestinations.destinationType, "customer_art_folder"))).orderBy(desc(localFileDestinations.updatedAt)).limit(1);
-    const [destination] = existing
-      ? await db.update(localFileDestinations).set({ localPath, enabled: req.body?.enabled !== false, updatedAt: new Date() }).where(eq(localFileDestinations.id, existing.id)).returning()
-      : await db.insert(localFileDestinations).values({ organizationId, customerId, localPath, destinationType: "customer_art_folder", enabled: req.body?.enabled !== false }).returning();
-    res.json({ success: true, data: destination });
-  });
-  app.delete("/api/local-bridge/admin/destinations", ...admin, async (req: any, res) => {
-    const organizationId = getRequestOrganizationId(req); const customerId = String(req.body?.customerId || "");
-    if (!customerId) return res.status(400).json({ success: false, error: "customerId is required" });
-    const [customer] = await db.select({ id: customers.id }).from(customers).where(and(eq(customers.id, customerId), eq(customers.organizationId, organizationId))).limit(1);
-    if (!customer) return res.status(404).json({ success: false, error: "Customer not found" });
-    const updated = await db.update(localFileDestinations).set({ enabled: false, updatedAt: new Date() }).where(and(eq(localFileDestinations.organizationId, organizationId), eq(localFileDestinations.customerId, customerId), eq(localFileDestinations.destinationType, "customer_art_folder"))).returning();
-    res.json({ success: true, data: updated[0] ?? null });
-  });
-  app.get("/api/local-bridge/admin/destinations", ...admin, async (req: any, res) => { const organizationId = getRequestOrganizationId(req); const customerId = String(req.query.customerId || ""); if (!customerId) return res.status(400).json({ error: "customerId is required" }); const [destination] = await db.select().from(localFileDestinations).where(and(eq(localFileDestinations.organizationId, organizationId), eq(localFileDestinations.customerId, customerId), eq(localFileDestinations.destinationType, "customer_art_folder"))).orderBy(desc(localFileDestinations.updatedAt)).limit(1); res.json({ success: true, data: destination ?? null }); });
-  app.get("/api/local-bridge/admin/jobs", ...admin, async (req: any, res) => { const organizationId = getRequestOrganizationId(req); res.json({ success: true, data: await db.select().from(localFileCopyJobs).where(eq(localFileCopyJobs.organizationId, organizationId)).limit(50) }); });
-  app.get("/api/local-bridge/admin/agent-package", ...admin, async (_req: any, res) => { const dir = [path.resolve(process.cwd(), "dist/local-bridge-agent"), path.resolve(process.cwd(), "local-bridge-agent")].find(fs.existsSync); if (!dir) return res.status(404).json({ error: "Agent package unavailable" }); res.attachment("printershero-local-bridge-agent-v1.zip"); const zip = archiver("zip"); zip.pipe(res); zip.directory(dir, "printershero-local-bridge-agent"); await zip.finalize(); });
-  app.get("/api/local-bridge/admin/traveler-print-agent-package", ...admin, async (_req: any, res) => {
-    const packagePath = [
-      path.resolve(process.cwd(), "dist", "print-agent", travelerPrintAgentPackageName),
-      path.resolve(process.cwd(), "server", "assets", "print-agent", travelerPrintAgentPackageName),
-    ].find(fs.existsSync);
-    if (!packagePath) return res.status(404).json({ error: "PrintersHero Print Agent package unavailable" });
-    return res.download(packagePath, "PrintersHero-Print-Agent-win-x64.zip");
-  });
+      const handoff = await read(req,op) as {package:string};
+      if(handoff.package==='agent-package') {
+        const dir = [path.resolve(process.cwd(), 'dist/local-bridge-agent'), path.resolve(process.cwd(), 'local-bridge-agent')].find(fs.existsSync);
+        if(!dir) {res.status(404).json({error:'Agent package unavailable'});return;}
+        res.attachment('printershero-local-bridge-agent-v1.zip'); const zip=archiver('zip'); zip.pipe(res); zip.directory(dir,'printershero-local-bridge-agent'); await zip.finalize();return;
+      }
+      const packagePath = [path.resolve(process.cwd(), "dist", "print-agent", travelerPrintAgentPackageName), path.resolve(process.cwd(), "server", "assets", "print-agent", travelerPrintAgentPackageName)].find(fs.existsSync);
+      if (!packagePath) {res.status(404).json({ error: 'PrintersHero Print Agent package unavailable' });return;}
+      res.download(packagePath, "PrintersHero-Print-Agent-win-x64.zip");
+    }catch(e){if(e instanceof StaffOperationError)res.status(e.status).json({error:e.message});else next(e);}
+  };
+  app.get("/api/local-bridge/admin/agent-package", ...admin, download(bridge.legacyPackage));
+  app.get("/api/local-bridge/admin/traveler-print-agent-package", ...admin, download(bridge.travelerPackage));
   app.post("/api/local-bridge/heartbeat", bridgeAuth, async (req: any, res) => {
     const agent = req.bridgeAgent;
     const reportedVersion = typeof req.body?.agentVersion === "string" ? req.body.agentVersion.trim() : undefined;
@@ -277,7 +191,11 @@ export function registerLocalBridgeRoutes(app: Express, deps: { isAuthenticated:
   });
   // A print host only sees jobs assigned to its paired identity. Claiming is a
   // single conditional update so two agents cannot submit the same Traveler.
-  app.get("/api/local-bridge/direct-print/jobs", bridgeAuth, async (req: any, res) => { const agent = req.bridgeAgent; await recordBridgeActivity(agent.id); const rows = await db.select({ id: directPrintJobs.id, orderId: directPrintJobs.orderId, documentType: directPrintJobs.documentType, printContext: sql`case when ${directPrintJobs.documentType} in ('production_ticket', 'quick_note') then null else ${directPrintJobs.printContext} end`, copies: directPrintJobs.copies, printNote: directPrintJobs.printNote, trailingFeedMm: directPrintJobs.trailingFeedMm, queueName: sql`case when ${directPrintJobs.documentType} = 'quick_note' then null else ${printerProfiles.windowsQueueName} end`, destinationName: printerProfiles.displayName, location: printerProfiles.location }).from(directPrintJobs).innerJoin(printerProfiles, and(eq(directPrintJobs.destinationId, printerProfiles.id), eq(printerProfiles.organizationId, agent.organizationId))).where(and(eq(directPrintJobs.organizationId, agent.organizationId), eq(directPrintJobs.agentId, agent.id), eq(directPrintJobs.status, "queued"), inArray(directPrintJobs.documentType, supportedBridgeJobTypes(agent.agentVersion)))).limit(10); res.json({ success: true, data: rows }); });
+  app.get('/api/local-bridge/direct-print/jobs', bridgeAuth, async (req:any,res)=>{
+    const agent=req.bridgeAgent; await recordBridgeActivity(agent.id);
+    const rows=await db.select({id:directPrintJobs.id,orderId:directPrintJobs.orderId,documentType:directPrintJobs.documentType,copies:directPrintJobs.copies,queueName:sql`null`,printContext:sql`null`}).from(directPrintJobs).where(and(eq(directPrintJobs.organizationId,agent.organizationId),eq(directPrintJobs.agentId,agent.id),eq(directPrintJobs.status,'queued'),inArray(directPrintJobs.documentType,supportedBridgeJobTypes(agent.agentVersion)))).limit(10);
+    res.json({success:true,data:rows});
+  });
   app.post("/api/local-bridge/direct-print/jobs/:id/claim", bridgeAuth, async (req: any, res) => {
     let canonicalWebOrigin: string; try { canonicalWebOrigin = getCanonicalTravelerWebOrigin(getPublicWebOrigin()); } catch (error: any) { return res.status(503).json({ error: error?.message || "Print web application origin is unavailable." }); }
 
@@ -285,6 +203,17 @@ export function registerLocalBridgeRoutes(app: Express, deps: { isAuthenticated:
     const [job] = await db.update(directPrintJobs).set({ status: "claimed", claimedAt: new Date(), attempts: sql`${directPrintJobs.attempts} + 1`, updatedAt: new Date() }).where(and(eq(directPrintJobs.id, req.params.id), eq(directPrintJobs.organizationId, agent.organizationId), eq(directPrintJobs.agentId, agent.id), eq(directPrintJobs.status, "queued"), inArray(directPrintJobs.documentType, supportedBridgeJobTypes(agent.agentVersion)))).returning();
     if (!job) return res.status(409).json({ error: "Print job is no longer available" });
     await recordBridgeActivity(agent.id);
+
+    if (!['quick_note','production_item_label'].includes(job.documentType) && !(job.documentType === 'production_ticket' && !job.printContext?.reviewedPrint)) {
+      const queueName = await verifiedPrintQueue(job);
+      if (!queueName) {
+        await db.update(directPrintJobs).set({ status:'failed', failedAt:new Date(), lastError:'Original document or printer mapping cannot be verified. Review a new submission.', updatedAt:new Date() }).where(and(eq(directPrintJobs.id,job.id),eq(directPrintJobs.agentId,agent.id),eq(directPrintJobs.status,'claimed')));
+        return res.status(409).json({error:'Original print destination or source is no longer verifiable.'});
+      }
+      const traveler = ['item_tag','traveler','pickup_traveler'].includes(job.documentType);
+      return res.json({ success:true,data:{...job, printContext:null, queueName, documentType:job.documentType==='item_tag'?'traveler':job.documentType,
+        travelerUrl:traveler ? buildClaimedTravelerWebUrl(canonicalWebOrigin,job.orderId!,job.id)+(job.documentType==='item_tag'?'&itemTag=1':'') : `${canonicalWebOrigin}/print-agent/documents/${encodeURIComponent(job.id)}` }});
+    }
 
     if (job.documentType === "item_tag") {
       const context = itemTagPrintContextSchema.safeParse(job.printContext);
@@ -328,33 +257,18 @@ export function registerLocalBridgeRoutes(app: Express, deps: { isAuthenticated:
       return res.json({ success: true, data: { ...job, printContext: null, queueName: context.queueName,
         travelerUrl: `${canonicalWebOrigin}/print/quick-note?${new URLSearchParams({ directPrintJobId: job.id })}` } });
     }
-    const [destination] = await db.select({ windowsQueueName: printerProfiles.windowsQueueName }).from(printerProfiles).where(and(eq(printerProfiles.id, job.destinationId), eq(printerProfiles.organizationId, agent.organizationId))).limit(1);
-    let travelerUrl: string;
-    switch (job.documentType) {
-      case "traveler":
-      case "pickup_traveler":
-        if (!job.orderId) return res.status(409).json({ error: "Traveler print job is missing its order" });
-        travelerUrl = buildClaimedTravelerWebUrl(canonicalWebOrigin, job.orderId, job.id); break;
-      case "packing_slip":
-      case "shipment_manifest":
-      case "package_ticket": travelerUrl = `${canonicalWebOrigin}/print-agent/documents/${encodeURIComponent(job.id)}`; break;
-      case "ups_label": travelerUrl = `${canonicalWebOrigin}/print-agent/documents/${encodeURIComponent(job.id)}`; break;
-      case "profile_test": travelerUrl = `${canonicalWebOrigin}/print-agent/documents/${encodeURIComponent(job.id)}`; break;
-      default: return res.status(409).json({ error: "Unsupported print document type" });
-    }
-    return res.json({
-      success: true,
-      data: {
-        ...job,
-        queueName: destination?.windowsQueueName ?? null,
-        travelerUrl,
-      },
-    });
+    return res.status(409).json({error:'Unsupported print document type'});
   });
   // This endpoint is deliberately job-scoped: it returns the exact source
   // consumed by the existing React Traveler page, never an arbitrary URL or
   // file. A claimed job is the only way an agent credential can read it.
-  app.get("/api/local-bridge/direct-print/jobs/:id/traveler", bridgeAuth, async (req: any, res) => { try { const agent = req.bridgeAgent; const [job] = await db.select({ orderId: directPrintJobs.orderId, documentType: directPrintJobs.documentType, printContext: directPrintJobs.printContext }).from(directPrintJobs).where(and(eq(directPrintJobs.id, req.params.id), eq(directPrintJobs.agentId, agent.id), eq(directPrintJobs.organizationId, agent.organizationId), eq(directPrintJobs.status, "claimed"), inArray(directPrintJobs.documentType, ["traveler", "pickup_traveler"]))).limit(1); if (!job || !job.orderId || !["traveler", "pickup_traveler"].includes(job.documentType)) return res.status(404).json({ error: "Print job not claimed" }); const context = job.documentType === "pickup_traveler" ? pickupTravelerContext(job.printContext) : null; if (job.documentType === "pickup_traveler" && !context) return res.status(409).json({ error: "Pickup traveler print context is unavailable" }); const traveler = await (context ? getOrderTravelerSource(agent.organizationId, job.orderId, context) : getOrderTravelerSource(agent.organizationId, job.orderId)); if (!traveler) return res.status(404).json({ error: "Order not found" }); res.json({ success: true, data: traveler }); } catch (error: any) { const status = Number(error?.status) || 500; if (status >= 500) console.error("[PICKUP TRAVELER] Source read failed", error); return res.status(status).json({ error: status < 500 ? error.message : "Could not load Traveler" }); } });
+  app.get('/api/local-bridge/direct-print/jobs/:id/traveler', bridgeAuth, async (req:any,res)=>{
+    const agent=req.bridgeAgent;
+    const [job]=await db.select().from(directPrintJobs).where(and(eq(directPrintJobs.id,req.params.id),eq(directPrintJobs.agentId,agent.id),eq(directPrintJobs.organizationId,agent.organizationId),eq(directPrintJobs.status,'claimed'),inArray(directPrintJobs.documentType,['traveler','pickup_traveler'])));
+    if(!job) return res.status(404).json({error:'Print job not claimed'});
+    if(!await verifiedPrintQueue(job)) return res.status(409).json({error:'Reviewed printer or document changed'});
+    res.setHeader('Cache-Control','private, no-store');return res.json({success:true,data:printPayload(job).source});
+  });
 
   async function readClaimedItemTag(agent: { id: string; organizationId: string }, id: string) {
     const [job] = await db.select().from(directPrintJobs).where(and(
@@ -362,8 +276,10 @@ export function registerLocalBridgeRoutes(app: Express, deps: { isAuthenticated:
       eq(directPrintJobs.organizationId, agent.organizationId), eq(directPrintJobs.status, "claimed"),
       eq(directPrintJobs.documentType, "item_tag"),
     )).limit(1);
-    const context = itemTagPrintContextSchema.safeParse(job?.printContext);
-    return job?.orderId && context.success ? { orderId: job.orderId, context: context.data } : null;
+    if (!job?.orderId || !await verifiedPrintQueue(job)) return null;
+    const { source, ...tag } = printPayload(job);
+    const context = itemTagPrintContextSchema.safeParse(tag);
+    return source && context.success ? { orderId:job.orderId,source:source as NonNullable<Awaited<ReturnType<typeof getOrderTravelerSource>>>,context:context.data } : null;
   }
 
   app.get("/api/local-bridge/direct-print/jobs/:id/item-tag", bridgeAuth, async (req: any, res) => {
@@ -371,7 +287,7 @@ export function registerLocalBridgeRoutes(app: Express, deps: { isAuthenticated:
       const { organizationId } = req.bridgeAgent;
       const job = await readClaimedItemTag(req.bridgeAgent, req.params.id);
       if (!job) return res.status(404).json({ error: "Item tag job is not claimed by this agent." });
-      const source = await getOrderTravelerSource(organizationId, job.orderId);
+      const source = job.source;
       const { selection, orderedQuantity } = job.context;
       if (!source || (selection.scope !== "order" && !source.lineItems.some(
         line => line.orderLineItemId === selection.lineItemId && line.quantity === orderedQuantity,
@@ -409,6 +325,7 @@ export function registerLocalBridgeRoutes(app: Express, deps: { isAuthenticated:
       eq(directPrintJobs.agentId, agentForLabels.id), eq(directPrintJobs.organizationId, agentForLabels.organizationId),
       eq(directPrintJobs.status, "claimed"), eq(directPrintJobs.documentType, "production_ticket"))).limit(1);
     if (ticketJob) {
+      if (ticketJob.printContext?.reviewedPrint && !await verifiedPrintQueue(ticketJob)) return res.status(409).json({error:'Reviewed printer changed'});
       const context = await readProductionTicketPrintContext(ticketJob);
       if (!context) return res.status(409).json({ error: "The production ticket or its printer configuration is unavailable." });
       res.setHeader("Cache-Control", "private, no-store");
@@ -430,6 +347,8 @@ export function registerLocalBridgeRoutes(app: Express, deps: { isAuthenticated:
       eq(directPrintJobs.agentId, agent.id), eq(directPrintJobs.organizationId, agent.organizationId),
       eq(directPrintJobs.status, 'claimed'), eq(directPrintJobs.documentType, 'profile_test'))).limit(1);
     if (testJob) {
+      if (!await verifiedPrintQueue(testJob)) return res.status(409).json({error:'Reviewed printer changed'});
+      const frozen = printPayload(testJob);
       if (!supportsProfileTestAgent(agent.agentVersion)) return res.status(409).json({ error: 'Print Agent 1.0.27 or newer required.' });
       const [profile] = await db.select({ displayName: printerProfiles.displayName, printerType: printerProfiles.printerType,
         windowsQueueName: printerProfiles.windowsQueueName, receiptWidthMm: printerProfiles.receiptWidthMm })
@@ -437,14 +356,13 @@ export function registerLocalBridgeRoutes(app: Express, deps: { isAuthenticated:
       if (!profile || !canAgentServeQueue(agent, profile.windowsQueueName)) return res.status(409).json({ error: 'Test print queue is not in the paired agent inventory. Update the agent or choose a reported queue.' });
       const mediaKind = profile.printerType === 'shipping_label' ? 'label' : profile.printerType === 'production_ticket' ? 'receipt' : 'document';
       res.setHeader('Cache-Control', 'private, no-store');
-      return res.json({ success: true, data: { jobId: testJob.id, documentType: 'profile_test', profileName: profile.displayName,
-        workstation: agent.machineLabel ?? agent.name, queueName: profile.windowsQueueName, createdAt: testJob.createdAt,
-        mediaKind, receiptWidthMm: Number(profile.receiptWidthMm) || 80 } });
+      return res.json({ success:true,data:{jobId:testJob.id,documentType:'profile_test',createdAt:testJob.createdAt,...frozen} });
     }
     const [upsJob] = await db.select().from(directPrintJobs).where(and(eq(directPrintJobs.id, req.params.jobId),
       eq(directPrintJobs.agentId, agent.id), eq(directPrintJobs.organizationId, agent.organizationId),
       eq(directPrintJobs.status, 'claimed'), eq(directPrintJobs.documentType, 'ups_label'))).limit(1);
     if (upsJob) {
+      if (!await verifiedPrintQueue(upsJob)) return res.status(409).json({error:'Reviewed printer changed'});
       if (!supportsUpsLabelAgent(agent.agentVersion)) return res.status(409).json({ error: 'Print Agent 1.0.26 or newer required.' });
       const context = upsJob.printContext as { shipmentId?: unknown; purchaseId?: unknown; packageId?: unknown } | null;
       if (typeof context?.shipmentId !== 'string' || typeof context.purchaseId !== 'string' || typeof context.packageId !== 'string')
@@ -454,12 +372,13 @@ export function registerLocalBridgeRoutes(app: Express, deps: { isAuthenticated:
       if (purchase?.status !== 'PURCHASED' || purchase.environment !== 'live' ||
         !purchase.labels.some(label => label.packageId === context.packageId && label.trackingNumber.toUpperCase() !== '1ZXXXXXXXXXXXXXXXX'))
         return res.status(409).json({ error: 'Only verified live UPS labels can be printed.' });
-      const label = await readUpsPackageLabel(agent.organizationId, context.shipmentId, context.purchaseId, context.packageId);
+      const label = await savedUpsLabel(db,agent.organizationId,{shipmentId:context.shipmentId,purchaseId:context.purchaseId,packageId:context.packageId});
+      if (label.hash !== upsJob.printContext?.artifactHash) return res.status(409).json({error:'Saved label artifact changed'});
       res.setHeader('Cache-Control', 'private, no-store');
       try {
       const rendered = await renderUpsLabelImage(label.bytes);
       return res.json({ success: true, data: { jobId: upsJob.id, documentType: 'ups_label',
-        purchaseId: context.purchaseId, packageId: context.packageId, trackingNumber: label.trackingNumber,
+         purchaseId: context.purchaseId, packageId: context.packageId, trackingNumber: label.tracking,
         labelFormat: 'PNG', labelBase64: rendered.bytes.toString('base64'), copies: upsJob.copies } });
       } catch (error) {
         return res.status(error instanceof FulfillmentHttpError ? error.status : 500).json({ error: error instanceof FulfillmentHttpError ? error.message : 'UPS label rendering failed. Download original evidence for review.' });
@@ -469,7 +388,10 @@ export function registerLocalBridgeRoutes(app: Express, deps: { isAuthenticated:
     const [job] = await db.select().from(directPrintJobs).where(and(eq(directPrintJobs.id, req.params.jobId),
       eq(directPrintJobs.agentId, agent.id), eq(directPrintJobs.organizationId, agent.organizationId), eq(directPrintJobs.status, "claimed"),
       inArray(directPrintJobs.documentType, ["packing_slip", "shipment_manifest", "package_ticket"]))).limit(1);
-    const parsedContext = shippingPrintContextSchema.safeParse(job?.printContext);
+    if (!job) return res.status(404).json({error:'Document not claimed'});
+    if (!await verifiedPrintQueue(job)) return res.status(409).json({error:'Reviewed document unavailable'});
+    const { queueName: _queue, ...document } = printPayload(job);
+    const parsedContext = shippingPrintContextSchema.safeParse(document);
     const context = parsedContext.success ? parsedContext.data : null;
     if (!job || !isShippingDocumentType(job.documentType) || !context?.source || context.source.version !== 1
       || context.source.organizationId !== agent.organizationId || context.source.shipmentId !== context.shipmentId

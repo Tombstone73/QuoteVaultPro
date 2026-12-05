@@ -1,0 +1,68 @@
+import { randomUUID } from 'node:crypto';
+import express from 'express';
+import request from 'supertest';
+import { test, expect } from '@jest/globals';
+import { eq } from 'drizzle-orm';
+import { auditLogs, customers, directPrintJobs, localBridgeAgents, localFileDestinations, organizations, organizationAiSettings, printerProfiles, userOrganizations, users } from '@shared/schema';
+import { db } from '../db';
+import { staffOperationsFor } from '../operations';
+import { hasCurrentStaffMembership } from '../operations/currentStaffMembership';
+import { registerLocalBridgeRoutes } from '../routes/localBridge.routes';
+import { registerAssistantExecutionRoutes } from '../routes/assistantExecution.routes';
+import { createCleanCapabilityGateway } from '../services/assistant/cleanCapabilityGateway';
+import { dispatchNativeGoFixture } from './helpers/nativeGoFixture';
+import { safeTestDatabaseUrl } from './helpers/safeTestDatabase';
+
+const url=safeTestDatabaseUrl({TEST_DATABASE_URL:process.env.TEST_DATABASE_URL});
+if(!url||url!==process.env.DATABASE_URL||new URL(url).hostname!=='127.0.0.1') throw Error('Disposable loopback database required');
+test('native bridge administration and ordinary GO bind tenant, destination and exact effects',async()=>{
+  const org=randomUUID(),other=randomUUID(),user=randomUUID(),customerId=randomUUID();
+  await db.insert(organizations).values([org,other].map(id=>({id,name:'Bridge fixture',slug:id})));
+  await db.insert(users).values({id:user,email:`${user}@example.test`});
+  await db.insert(userOrganizations).values([{organizationId:org,userId:user,role:'admin'},{organizationId:other,userId:user,role:'member'}]);
+  await db.insert(organizationAiSettings).values({orgId:org,mode:'printershero_managed',isEnabled:true,assistantEnabled:true});
+  await db.insert(customers).values({id:customerId,organizationId:org,companyName:'Fixture'});
+  const app=express();app.use(express.json());const guard:express.RequestHandler=(req,res,next)=>{
+    if(req.get('x-anonymous')){res.sendStatus(401);return;} Object.assign(req,{organizationId:org,orgRole:'admin',user:{id:user,accountType:'INTERNAL_USER'}});next();};
+  registerLocalBridgeRoutes(app,{isAuthenticated:guard,tenantContext:guard,requireOrgOwnerAdmin:guard});
+  registerAssistantExecutionRoutes(app,{isAuthenticated:guard,tenantContext:guard,assertInternalUser:()=>true});
+  const ops=staffOperationsFor(app);ops.useMembershipCheck(hasCurrentStaffMembership);
+  const actor={organizationId:org,userId:user,organizationRole:'admin',permissions:['assistant.internal_staff']};
+  const gateway=createCleanCapabilityGateway({staffOperations:ops,vision:false});
+  const prepare=(id:string,input:Record<string,unknown>)=>dispatchNativeGoFixture(app,gateway,actor,id,input);
+  const dispatch=(operation:string,args={})=>gateway.execute({toolName:'application.dispatch',arguments:{operation,arguments:args},context:{scope:{organizationId:org,userId:user},actor,permissions:actor.permissions} as any});
+  const base='/api/local-bridge/admin', queue='private-queue',path='C:\\private-fixture\\art';
+  const issue=async()=> (await request(app).post(`${base}/agents`).send({name:'fixture'}).expect(200).expect('Cache-Control','no-store')).body.data;
+  const first=await issue(),second=await issue();expect(first.agent).not.toHaveProperty('tokenHash');expect(first.token).not.toBe(second.token);
+  const registration=await prepare('bridge.registerAgent',{name:'Pending registration'});const registered=await registration.go().expect(200);await registration.go().expect(200);
+  const pending=await db.select().from(localBridgeAgents).where(eq(localBridgeAgents.organizationId,org));expect(pending).toHaveLength(3);const pendingAgent=pending.find(row=>row.status==='pending')!;
+  expect(JSON.stringify(registered.body)).not.toContain(pendingAgent.tokenHash);
+  const redeem=`${base}/agents/${pendingAgent.id}/issue-credential`;await request(app).post(redeem).set('x-anonymous','1').expect(401);
+  const credential=await request(app).post(redeem).expect(200).expect('Cache-Control','no-store');expect(credential.body.data.token).toHaveLength(43);await request(app).post(redeem).expect(409);
+  for(const kind of ['agent-package','traveler-print-agent-package'])await request(app).get(`${base}/${kind}`).set('x-anonymous','1').expect(401);
+  expect((await ops.readWithReceipt('bridge.travelerPackage',actor,{})).data).toMatchObject({package:'traveler-print-agent-package'});
+  expect(await ops.discover({...actor,organizationId:other,organizationRole:'member'})).toEqual([]);
+  const profileId=randomUUID();await db.update(localBridgeAgents).set({agentVersion:'1.0.28',knownWindowsQueues:[queue,'replacement-queue']}).where(eq(localBridgeAgents.id,second.agent.id));
+  await db.insert(printerProfiles).values({id:profileId,organizationId:org,printAgentId:first.agent.id,displayName:'Fixture',windowsQueueName:queue,printerType:'production_ticket',supportedDocuments:['traveler']});
+  const [job]=await db.insert(directPrintJobs).values({organizationId:org,agentId:first.agent.id,destinationId:profileId,documentType:'profile_test',copies:1,requestKey:randomUUID()}).returning();
+  const pair={sourceId:first.agent.id,targetAgentId:second.agent.id,expectedProfileIds:[profileId]};
+  const read=await ops.readWithReceipt('bridge.agents',actor,{});for(const privateValue of [queue,first.token,'tokenHash','machineLabel'])expect(JSON.stringify(read)).not.toContain(privateValue);
+  for(const [op,args] of [['bridge.agents',{}],['bridge.copyJobs',{}],['bridge.replacement',{sourceId:first.agent.id,targetAgentId:second.agent.id}],['bridge.travelerPackage',{}],['bridge.legacyPackage',{}]] as const){
+    const result=await dispatch(op,args);expect(result.status).toBe('succeeded');for(const privateValue of [queue,first.token,'tokenHash','machineLabel'])expect(JSON.stringify(result)).not.toContain(privateValue);
+  }
+  const stale=await prepare('bridge.reassignProfiles',pair);await db.update(printerProfiles).set({windowsQueueName:'replacement-queue'}).where(eq(printerProfiles.id,profileId));expect((await stale.go()).status).not.toBe(200);
+  const move=await prepare('bridge.reassignProfiles',pair);await move.go().expect(200);await move.go().expect(200);
+  expect((await db.select().from(printerProfiles).where(eq(printerProfiles.id,profileId)))[0]).toMatchObject({printAgentId:second.agent.id,windowsQueueName:'replacement-queue'});
+  expect(await db.select().from(auditLogs).where(eq(auditLogs.entityId,profileId))).toHaveLength(1);
+  expect(await db.select().from(directPrintJobs).where(eq(directPrintJobs.organizationId,org))).toEqual([job]);
+  await request(app).post(`${base}/agents/${first.agent.id}/revoke`).expect(409);
+  const spare=await issue(),revoke=await prepare('bridge.revoke',{agentId:spare.agent.id});await revoke.go().expect(200);
+  const capture=(await request(app).post(`${base}/destinations/capture`).send({customerId,localPath:path}).expect(200)).body.data;
+  const save=await prepare('bridge.saveDestination',capture);expect(JSON.stringify(save.plan)).not.toContain(path);await save.go().expect(200);
+  expect((await request(app).get(`${base}/destinations`).query({customerId})).body.data.localPath).toEqual(path);
+  expect((await ops.readWithReceipt('bridge.destination',actor,{customerId})).data).not.toHaveProperty('localPath');
+  const disable=await prepare('bridge.disableDestination',{customerId});await request(app).post(`${base}/destinations`).send({customerId,localPath:'C:\\changed'}).expect(200);expect((await disable.go()).status).not.toBe(200);
+  const fresh=await prepare('bridge.disableDestination',{customerId});await fresh.go().expect(200);expect((await db.select().from(localFileDestinations).where(eq(localFileDestinations.customerId,customerId)))[0].enabled).toBe(false);
+  const lostAuthority=await prepare('bridge.registerAgent',{name:'not allowed'});await db.update(userOrganizations).set({role:'member'}).where(eq(userOrganizations.userId,user));expect((await lostAuthority.go()).status).not.toBe(200);
+  expect(await db.select().from(localBridgeAgents).where(eq(localBridgeAgents.name,'not allowed'))).toHaveLength(0);
+},120000);

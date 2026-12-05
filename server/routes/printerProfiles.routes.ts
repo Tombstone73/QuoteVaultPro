@@ -1,5 +1,6 @@
 import { listDirectPrintJobDiagnostics } from '../services/directPrintJobDiagnostics';
 import { printDigest, registerReviewedDirectPrint } from '../services/reviewedDirectPrint';
+import { boundedStaffDocument } from '../operations/boundedStaffDocument';
 import { buildPickupTravelerProgressSnapshot, pickupTravelerBoxSchema, pickupTravelerContext } from "@shared/pickupTravelerProgress";
 import { createHash, randomUUID } from "node:crypto";
 import { defineStaffProtected, defineStaffRead, staffActorFromRequest, staffOperationsFor, StaffOperationError, type StaffOperationTransaction } from '../operations';
@@ -95,6 +96,7 @@ function sendError(res: any, error: unknown, fallback: string) {
 async function getAvailableTravelerDestination(organizationId: string, destinationId: string) {
   const [destination] = await db.select({
     id: printerProfiles.id,
+    displayName: printerProfiles.displayName,
     printAgentId: printerProfiles.printAgentId,
     windowsQueueName: printerProfiles.windowsQueueName,
   }).from(printerProfiles).where(and(
@@ -141,11 +143,14 @@ export function registerPrinterProfileRoutes(
   const operations = staffOperationsFor(app);
   registerReviewedDirectPrint(operations);
   const admin = (a: {organizationRole?:string|null})=>hasAdminOrOwnerOperationalRole(a.organizationRole ?? '');
+  operations.register(defineStaffRead({id:'printing.jobs.selected_status',description:'Inspect selected tenant print receipts.',transports:[{method:'GET',path:'/api/direct-print/jobs/status'}],input:z.object({ids:z.array(z.string().regex(/^[a-zA-Z0-9_-]{1,160}$/)).min(1).max(100)}).strict(),available:()=>true,authorize:()=>{},read:(a,i)=>listDirectPrintJobDiagnostics(a.organizationId,i.ids)}));
+  operations.register(defineStaffRead({id:'printing.jobs.history',description:'Inspect recent tenant printer diagnostics.',transports:[{method:'GET',path:'/api/printer-profiles/print-jobs'}],input:z.object({}).strict(),available:admin,authorize:()=>{},read:a=>listDirectPrintJobDiagnostics(a.organizationId)}));
+  operations.register(defineStaffRead({id:'printing.profiles.list',description:'List saved printer profiles.',transports:[{method:'GET',path:'/api/printer-profiles'}],input:z.object({activeOnly:z.boolean().optional(),intendedUse:z.string().max(80).optional(),printerType:z.string().max(80).optional()}).strict(),available:()=>true,authorize:()=>{},read:(a,i)=>storage.listPrinterProfiles(a.organizationId,i)}));
   for (const [id,path,read] of [['printing.ticket.destinations','/api/direct-print/production-ticket-destinations',listProductionTicketPrinters],['printing.item_tag.destinations','/api/direct-print/item-tag-destinations',listItemTagDestinations]] as const) operations.register(defineStaffRead({id, description:'Find saved compatible printers.',transports:[{method:'GET',path}],input:z.object({}).strict(),available:()=>true,authorize:()=>{},read:a=>read(a.organizationId)}));
   for(const action of ['create','edit','delete','mark_used'] as const) {
     const profileId=z.string().min(1).max(160);
-    const input=action==='create'?z.object({profile:insertPrinterProfileSchema}).strict():action==='edit'?z.object({profileId,profile:updatePrinterProfileSchema}).strict():z.object({profileId}).strict();
-    async function load(org:string,i:z.infer<typeof input>,store:Pick<typeof db,'select'>) {
+    const input=action==='create'?z.object({profile:boundedStaffDocument(insertPrinterProfileSchema.strict())}).strict():action==='edit'?z.object({profileId,profile:boundedStaffDocument(updatePrinterProfileSchema.strict())}).strict():z.object({profileId}).strict();
+    const load = async (org:string,i:z.infer<typeof input>,store:Pick<typeof db,'select'>) => {
       const all=await store.select().from(printerProfiles).where(eq(printerProfiles.organizationId,org)).orderBy(printerProfiles.id);
       const current='profileId' in i?all.find(p=>p.id===i.profileId):null;
       if('profileId' in i && !current)throw new StaffOperationError(404,'Printer profile not found');
@@ -261,21 +266,17 @@ export function registerPrinterProfileRoutes(
       const ids = z.string().max(17000).parse(req.query.ids).split(',');
       z.array(z.string().regex(/^[a-zA-Z0-9_-]{1,160}$/)).min(1).max(100).parse(ids);
       res.setHeader('Cache-Control','private, no-store');
-      return res.json({success:true,data:await listDirectPrintJobDiagnostics(getRequestOrganizationId(req),ids)});
+      return res.json({success:true,data:await operations.read('printing.jobs.selected_status',staffActorFromRequest(req),{ids})});
     } catch(error) {return sendError(res,error,'Could not load print job status.');}
   });
   app.get('/api/printer-profiles/print-jobs', isAuthenticated, tenantContext, isAdminOrOwner, async (req: any, res) => {
     try {
       res.setHeader('Cache-Control','private, no-store');
-      return res.json({success:true,data:await listDirectPrintJobDiagnostics(getRequestOrganizationId(req))});
+      return res.json({success:true,data:await operations.read('printing.jobs.history',staffActorFromRequest(req),{})});
     } catch(error) {return sendError(res,error,'Could not load print history.');}
   });
 
-  app.get("/api/fulfillment/shipping-print-destinations", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(401).json({ error: "Organization required" });
-      const documentType = z.union([shippingDocumentTypeSchema, z.literal('ups_label')]).parse(req.query.documentType);
+  operations.register(defineStaffRead({id:'printing.shipping.destinations',description:'Find compatible shipping document printers.',transports:[{method:'GET',path:'/api/fulfillment/shipping-print-destinations'}],input:z.object({documentType:z.union([shippingDocumentTypeSchema,z.literal('ups_label')])}).strict(),available:()=>true,authorize:()=>{},read:async({organizationId},{documentType})=>{
       const destinations = await db.select({ id: printerProfiles.id, displayName: printerProfiles.displayName, location: printerProfiles.location,
         defaultCopies: printerProfiles.defaultCopies, isDefault: printerProfiles.isDefault, agentId: printerProfiles.printAgentId,
         printerType: printerProfiles.printerType,
@@ -283,7 +284,7 @@ export function registerPrinterProfileRoutes(
         knownWindowsQueues: localBridgeAgents.knownWindowsQueues, agentVersion: localBridgeAgents.agentVersion, agentStatus: localBridgeAgents.status }).from(printerProfiles)
         .leftJoin(localBridgeAgents, and(eq(printerProfiles.printAgentId, localBridgeAgents.id), eq(localBridgeAgents.organizationId, organizationId)))
         .where(and(eq(printerProfiles.organizationId, organizationId), eq(printerProfiles.isActive, true), sql`${printerProfiles.supportedDocuments} ? ${documentType}`));
-      return res.json({ success: true, data: destinations.map((item) => {
+      return destinations.map((item) => {
         const unavailableReason = documentType === 'ups_label' && item.printerType !== 'shipping_label' ? 'UPS_LABEL_PRINTER_TYPE'
           : !item.agentId || item.agentStatus !== "active" ? "DIRECT_PRINT_UNAVAILABLE"
           : !(documentType === 'ups_label' ? supportsUpsLabelAgent(item.agentVersion) : supportsShippingDocumentAgent(item.agentVersion)) ? "PRINT_AGENT_UPDATE_REQUIRED"
@@ -291,7 +292,10 @@ export function registerPrinterProfileRoutes(
             knownWindowsQueues: item.knownWindowsQueues }, item.queueName) ? "PRINT_AGENT_CONFIGURATION_MISMATCH" : null;
         return { id: item.id, displayName: item.displayName, location: item.location, defaultCopies: item.defaultCopies,
           isDefault: item.isDefault, agentVersion: item.agentVersion, available: !unavailableReason, unavailableReason };
-      }) });
+      });
+  }}));
+  app.get("/api/fulfillment/shipping-print-destinations", isAuthenticated, tenantContext, async (req: any, res) => {
+    try {return res.json({success:true,data:await operations.read('printing.shipping.destinations',staffActorFromRequest(req),{documentType:req.query.documentType})});
     } catch (error) { return sendError(res, error, "Could not load shipping print destinations"); }
   });
 
@@ -317,7 +321,7 @@ export function registerPrinterProfileRoutes(
     try {
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ success: false, error: "Missing organization context" });
-      const profiles = await storage.listPrinterProfiles(organizationId, {
+      const profiles = await operations.read('printing.profiles.list',staffActorFromRequest(req), {
         activeOnly: req.query.active === "true",
         intendedUse: typeof req.query.intendedUse === "string" ? req.query.intendedUse : undefined,
         printerType: typeof req.query.printerType === "string" ? req.query.printerType : undefined,
@@ -330,24 +334,21 @@ export function registerPrinterProfileRoutes(
 
   // Direct printing exposes only destination metadata. A browser never receives
   // a raw queue name and can submit only a tenant-owned profile id.
-  app.get("/api/direct-print/traveler-destinations", isAuthenticated, tenantContext, async (req: any, res) => {
-    const organizationId = getRequestOrganizationId(req);
-    if (!organizationId) return res.status(500).json({ success: false, error: "Missing organization context" });
+  operations.register(defineStaffRead({id:'printing.traveler.destinations',description:'Find tenant traveler printers and availability.',transports:[{method:'GET',path:'/api/direct-print/traveler-destinations'}],input:z.object({}).strict(),available:()=>true,authorize:()=>{},read:async({organizationId})=>{
     const destinations = await db.select({ id: printerProfiles.id, displayName: printerProfiles.displayName, location: printerProfiles.location, defaultCopies: printerProfiles.defaultCopies, trailingFeedMm: printerProfiles.trailingFeedMm, isDefault: printerProfiles.isDefault, agentId: printerProfiles.printAgentId, agentName: localBridgeAgents.name, agentStatus: localBridgeAgents.status, lastSeenAt: localBridgeAgents.lastSeenAt, configuredQueueName: localBridgeAgents.configuredTravelerPrinterName, knownWindowsQueues: localBridgeAgents.knownWindowsQueues, agentVersion: localBridgeAgents.agentVersion, queueMapped: printerProfiles.windowsQueueName }).from(printerProfiles).leftJoin(localBridgeAgents, eq(printerProfiles.printAgentId, localBridgeAgents.id)).where(and(eq(printerProfiles.organizationId, organizationId), eq(printerProfiles.isActive, true), sql`${printerProfiles.supportedDocuments} ? 'traveler'`));
     // Realtime wake keeps a durable queue viable while a workstation is
     // temporarily disconnected. `lastSeenAt` is therefore informational,
     // never a gate that makes an otherwise mapped destination unqueueable.
-    res.json({ success: true, data: destinations.map((item) => ({ ...item, available: Boolean(item.agentId && item.agentStatus === "active" && canAgentServeQueue({ agentVersion: item.agentVersion, configuredTravelerPrinterName: item.configuredQueueName, knownWindowsQueues: item.knownWindowsQueues }, item.queueMapped)) })) });
+    return destinations.map(item=>({id:item.id,displayName:item.displayName,location:item.location,defaultCopies:item.defaultCopies,trailingFeedMm:item.trailingFeedMm,isDefault:item.isDefault,agentName:item.agentName,lastSeenAt:item.lastSeenAt,available:Boolean(item.agentId && item.agentStatus==='active' && canAgentServeQueue({agentVersion:item.agentVersion,configuredTravelerPrinterName:item.configuredQueueName,knownWindowsQueues:item.knownWindowsQueues},item.queueMapped))}));
+  }}));
+  app.get("/api/direct-print/traveler-destinations", isAuthenticated, tenantContext, async (req: any, res) => {
+    try {return res.json({success:true,data:await operations.read('printing.traveler.destinations',staffActorFromRequest(req),{})});}catch(e){return sendError(res,e,'Printer list unavailable');}
   });
 
   // This preference is intentionally separate from Quick Note destinations:
   // Traveler selection is a per-user, per-organization operational default.
-  app.get("/api/direct-print/traveler-preferences", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      const userId = getUserId(req.user);
-      if (!organizationId || !userId) return res.status(401).json({ success: false, error: "Authentication is required" });
-      const [stored] = await db.select({ settingsJson: listSettings.settingsJson })
+  const preference=async(organizationId:string,userId:string,store:Pick<typeof db,'select'>=db)=>{
+      const [stored] = await store.select({ settingsJson: listSettings.settingsJson })
         .from(listSettings)
         .where(and(
           eq(listSettings.organizationId, organizationId),
@@ -358,24 +359,23 @@ export function registerPrinterProfileRoutes(
       const savedDestinationId = !Array.isArray(stored?.settingsJson) && typeof stored?.settingsJson?.defaultDestinationId === "string"
         ? stored.settingsJson.defaultDestinationId
         : null;
-      return res.json({ success: true, data: { defaultDestinationId: savedDestinationId, hasSavedDefault: Boolean(savedDestinationId) } });
+      return { defaultDestinationId:savedDestinationId,hasSavedDefault:Boolean(savedDestinationId) };
+  };
+  operations.register(defineStaffRead({id:'printing.traveler.preferences',description:'Read your preferred traveler printer.',transports:[{method:'GET',path:'/api/direct-print/traveler-preferences'}],input:z.object({}).strict(),available:()=>true,authorize:()=>{},read:a=>preference(a.organizationId,a.userId)}));
+  app.get("/api/direct-print/traveler-preferences", isAuthenticated, tenantContext, async (req: any, res) => {
+    try {return res.json({success:true,data:await operations.read('printing.traveler.preferences',staffActorFromRequest(req),{})});
     } catch (error) {
       return sendError(res, error, "Could not load your Traveler printer preference");
     }
   });
 
-  app.put("/api/direct-print/traveler-preferences", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      const userId = getUserId(req.user);
-      if (!organizationId || !userId) return res.status(401).json({ success: false, error: "Authentication is required" });
-      const { defaultDestinationId } = travelerPrinterPreferenceSchema.parse(req.body || {});
+  operations.register(defineStaffProtected({id:'printing.traveler.save_preferences',description:'Choose your preferred traveler printer.',transports:[{method:'PUT',path:'/api/direct-print/traveler-preferences'}],input:travelerPrinterPreferenceSchema.strict(),available:()=>true,authorize:()=>{},version:'1',effects:['Change your own saved printer preference; does not submit a print job.'],preview:async(a,i,tx)=>{const d=await getAvailableTravelerDestination(a.organizationId,i.defaultDestinationId);if(!d)throw new StaffOperationError(409,'Printer unavailable');const details={before:await preference(a.organizationId,a.userId,tx),after:d};return {summary:`Prefer ${d.displayName}`,revision:printDigest(details),details};},execute:async({organizationId,userId},{defaultDestinationId},tx)=>{
       const destination = await getAvailableTravelerDestination(organizationId, defaultDestinationId);
       if (!destination) {
-        return res.status(409).json({ success: false, code: "TRAVELER_DESTINATION_UNAVAILABLE", error: "This Traveler destination is not available for your organization." });
+        throw new StaffOperationError(409,'This traveler destination is unavailable.');
       }
       const settingsJson = { defaultDestinationId: destination.id };
-      await db.insert(listSettings).values({
+      await tx.insert(listSettings).values({
         organizationId,
         userId,
         listKey: TRAVELER_PRINTER_PREFERENCE_LIST_KEY,
@@ -385,7 +385,10 @@ export function registerPrinterProfileRoutes(
         target: [listSettings.organizationId, listSettings.userId, listSettings.listKey],
         set: { settingsJson, updatedAt: new Date() },
       });
-      return res.json({ success: true, data: { defaultDestinationId: destination.id, hasSavedDefault: true } });
+      return { defaultDestinationId:destination.id,hasSavedDefault:true };
+  }}));
+  app.put("/api/direct-print/traveler-preferences", isAuthenticated, tenantContext, async (req: any, res) => {
+    try {return res.json({success:true,data:await db.transaction(tx=>operations.execute('printing.traveler.save_preferences',staffActorFromRequest(req),req.body,tx))});
     } catch (error) {
       return sendError(res, error, "Could not save your Traveler printer preference");
     }
@@ -444,7 +447,7 @@ export function registerPrinterProfileRoutes(
     try {
       if (!assertDirectPrintStaff(req,res)) return;
       const requestKey = printRequestKey(req);
-      const job = await db.transaction(tx => operations.execute('printing.traveler.pickup_job', staffActorFromRequest(req), { ...req.body, orderId:req.params.orderId, requestKey }, tx), { isolationLevel:'repeatable read' }) as {duplicate:boolean};
+      const job = await db.transaction(tx => operations.execute('printing.traveler.pickup_job', staffActorFromRequest(req), { request:{ ...req.body, orderId:req.params.orderId, requestKey },requestKey }, tx), { isolationLevel:'repeatable read' }) as {duplicate:boolean};
       return res.status(job.duplicate ? 200 : 202).json({success:true,data:job});
     } catch(error) { return sendError(res,error,'Could not submit print job'); }
   });
@@ -466,15 +469,16 @@ export function registerPrinterProfileRoutes(
     } catch(error) { return sendError(res,error,'Could not submit print job'); }
   });
 
-  app.get("/api/printer-profiles/:id/test-print/:jobId", isAuthenticated, tenantContext, isAdminOrOwner, async (req: any, res) => {
-    const organizationId = getRequestOrganizationId(req);
+  operations.register(defineStaffRead({id:'printing.profiles.test_status',description:'Inspect a test job on its original printer.',transports:[{method:'GET',path:'/api/printer-profiles/:id/test-print/:jobId'}],input:z.object({profileId:z.string().min(1),jobId:z.string().min(1)}).strict(),available:admin,authorize:()=>{},read:async({organizationId},i)=>{
     const [job] = await db.select({ id: directPrintJobs.id, status: directPrintJobs.status, lastError: directPrintJobs.lastError,
       submittedAt: directPrintJobs.submittedAt, claimedAt: directPrintJobs.claimedAt })
-      .from(directPrintJobs).where(and(eq(directPrintJobs.id, req.params.jobId), eq(directPrintJobs.destinationId, req.params.id),
+      .from(directPrintJobs).where(and(eq(directPrintJobs.id, i.jobId), eq(directPrintJobs.destinationId, i.profileId),
         eq(directPrintJobs.organizationId, organizationId), eq(directPrintJobs.documentType, 'profile_test'))).limit(1);
-    if (!job) return res.status(404).json({ code: 'TEST_PRINT_NOT_FOUND', error: 'Test print job not found.' });
-    return res.json({ success: true, data: { ...job,
-      lastError: job.lastError ? job.lastError.replace(/[\r\n\x00-\x1f]/g, ' ').slice(0, 240) : null } });
+    if (!job) throw new StaffOperationError(404,'Test print job not found.');
+    return { ...job,lastError:job.lastError?.replace(/[\r\n\x00-\x1f]/g,' ').slice(0,240)??null };
+  }}));
+  app.get("/api/printer-profiles/:id/test-print/:jobId", isAuthenticated, tenantContext, isAdminOrOwner, async (req: any, res) => {
+    try {return res.json({success:true,data:await operations.read('printing.profiles.test_status',staffActorFromRequest(req),{profileId:req.params.id,jobId:req.params.jobId})});}catch(e){return sendError(res,e,'Test receipt unavailable');}
   });
 
   app.post("/api/printer-profiles/:id/default", isAuthenticated, tenantContext, isAdminOrOwner, async (req: any, res) => {

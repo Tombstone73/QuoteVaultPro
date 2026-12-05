@@ -1,5 +1,7 @@
 import { afterAll, beforeAll, expect, jest, test } from '@jest/globals';
 import { createHash, randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { shipments, shipmentPackages, upsLabelPurchases, upsPackageLabels, upsShipmentRateQuotes } from '@shared/schema';
 import express from 'express';
 import request from 'supertest';
 import { eq } from 'drizzle-orm';
@@ -39,15 +41,66 @@ beforeAll(async () => {
 });
 afterAll(() => pool.end());
 
+test('native and GO print the identical durable selection through authenticated fake-agent claim and document delivery', async () => {
+  const token=randomUUID(), queue='Offline fixture', alternate='Other fixture';
+  const [agent]=await db.insert(localBridgeAgents).values({organizationId,name:'Fake workstation',status:'active',tokenHash:createHash('sha256').update(token).digest('hex'),agentVersion:'1.0.33',knownWindowsQueues:[queue,alternate],lastSeenAt:new Date()}).returning();
+  const profile={displayName:'Fixture receipt',printerType:'production_ticket',receiptWidthMm:'80',windowsQueueName:queue,printAgentId:agent.id,supportedDocuments:['traveler','packing_slip','package_ticket','shipment_manifest']};
+  await (await review('printing.profiles.create',{profile})).go().expect(200);
+  const [printer]=await db.select().from(printerProfiles).where(eq(printerProfiles.printAgentId,agent.id));
+  const [product]=await db.insert(products).values({organizationId,name:'Printed fixture',description:'Synthetic'}).returning();
+  const [order]=await db.insert(orders).values({organizationId,orderNumber:randomUUID(),createdByUserId:userId,shippingMethod:'pickup'}).returning();
+  const [line]=await db.insert(orderLineItems).values({orderId:order.id,productId:product.id,description:'Reviewed text',quantity:2,unitPrice:'1',totalPrice:'2'}).returning();
+  const [job]=await db.insert(productionJobs).values({organizationId,orderId:order.id,lineItemId:line.id,stationKey:'roll',status:'queued'}).returning();
+  const origin=process.env.APP_PUBLIC_WEB_ORIGIN;process.env.APP_PUBLIC_WEB_ORIGIN='https://dev.printershero.com';
+  const rows=[{key:'orderNumber',label:'Order',value:'Reviewed text',format:{show:true,order:1,fontSize:'normal',fontWeight:'normal',align:'left',dividerBefore:false,dividerAfter:false}}];
+  try {
+    const cases:[string,string,Record<string,string>,Record<string,unknown>,string][]=[
+      ['printing.ticket.queue',`/api/production/jobs/${job.id}/direct-print/ticket`,{jobId:job.id},{destinationId:printer.id,ticket:{reason:'standard',rows,reprintCount:0,artworkSets:[]}},'document'],
+      ['printing.traveler.direct_job',`/api/orders/${order.id}/direct-print/traveler`,{orderId:order.id},{destinationId:printer.id,copies:2},'traveler'],
+      ['printing.item_tag.queue',`/api/orders/${order.id}/direct-print/item-tag`,{orderId:order.id},{destinationId:printer.id,selection:{scope:'order'}},'item-tag'],
+      ['printing.traveler.pickup_job',`/api/orders/${order.id}/direct-print/pickup-travelers`,{orderId:order.id},{destinationId:printer.id,lineQuantities:[{orderLineItemId:line.id,quantity:1}]},'traveler'],
+      ['printing.profiles.test_job',`/api/printer-profiles/${printer.id}/test-print`,{profileId:printer.id},{},'document'],
+    ];
+    const shipmentId=randomUUID(),packageId=randomUUID();
+    const party={name:'Fixture',company:null,address1:null,address2:null,city:null,state:null,postalCode:null,country:null,phone:null,email:null};
+    await db.insert(shipments).values({id:shipmentId,organizationId,orderId:order.id,status:'SHIPPED',documentSnapshot:{version:1,basis:'shipped',organizationId,shipmentId,capturedAt:new Date().toISOString(),shipmentReference:'Synthetic shipment',shipDate:null,carrier:null,serviceLevel:null,trackingNumber:null,destination:party,sender:party,blindShipping:false,orders:[],lines:[],internalNotes:null,packages:[{id:packageId,ordinal:1,packageReference:'Box A',weightLbs:null,dimLengthIn:null,dimWidthIn:null,dimHeightIn:null,internalNotes:null,lines:[]}]}});
+    for(const documentType of ['packing_slip','shipment_manifest','package_ticket']) cases.push(['printing.shipping.document',`/api/fulfillment/shipments/${shipmentId}/direct-print`,{shipmentId},{printerProfileId:printer.id,copies:1,documentType,...(documentType==='package_ticket'?{packageId}:{})},'document']);
+    await db.insert(shipmentPackages).values({organizationId,shipmentId,id:packageId,ordinal:1,packageReference:'Fixture box'});
+    const [labelPrinter]=await db.insert(printerProfiles).values({organizationId,displayName:'Fixture label',printAgentId:agent.id,windowsQueueName:queue,printerType:'shipping_label',supportedDocuments:['ups_label']}).returning();
+    const [quote]=await db.insert(upsShipmentRateQuotes).values({organizationId,shipmentId,requestFingerprint:'f'.repeat(64),rates:[],expiresAt:new Date()}).returning();
+    const [purchase]=await db.insert(upsLabelPurchases).values({organizationId,shipmentId,quoteId:quote.id,status:'PURCHASED',environment:'live',serviceCode:'00',serviceName:'Fixture',estimateCents:0,estimateCurrency:'USD',providerTransactionId:randomUUID().replace(/-/g,''),requestFingerprint:'f'.repeat(64)}).returning();
+    const bytes=readFileSync('server/tests/fixtures/shipping-labels/landscape-left.gif');
+    await db.insert(upsPackageLabels).values({organizationId,purchaseId:purchase.id,packageId,labelBytes:bytes,labelSha256:createHash('sha256').update(bytes).digest('hex'),trackingNumber:'SYNTHETIC-FIXTURE',labelFormat:'GIF'});
+    cases.push(['printing.shipping.ups_label',`/api/fulfillment/shipments/${shipmentId}/ups-labels/${purchase.id}/packages/${packageId}/direct-print`,{shipmentId,purchaseId:purchase.id,packageId},{printerProfileId:labelPrinter.id,copies:1},'document']);
+    for(const [id,path,params,body,renderer] of cases){
+      const requestKey=randomUUID(), args={...params,...body,requestKey};
+      const go=await review(id,id==='printing.traveler.pickup_job'?{request:args,requestKey}:id==='printing.shipping.document'?{...params,request:{...body,requestKey},requestKey}:args); await go.go().expect(200); await go.go().expect(200);
+      const result=await request(app).post(path).set('Idempotency-Key',requestKey).send({...body,requestKey}).expect(200);
+      expect(result.body.data.duplicate).toBe(true);
+      const url=`/api/local-bridge/direct-print/jobs/${result.body.data.id}`;
+      const claimed=await request(app).post(url+'/claim').auth(token,{type:'bearer'}).expect(200);expect(claimed.body.data.queueName).toBe(queue);
+      await request(app).post(url+'/claim').auth(token,{type:'bearer'}).expect(409);
+      await db.update(orderLineItems).set({description:'Unreviewed change'}).where(eq(orderLineItems.id,line.id));
+      expect(JSON.stringify((await request(app).get(url+'/'+renderer).auth(token,{type:'bearer'}).expect(200)).body)).not.toContain('Unreviewed change');
+      await db.update(orderLineItems).set({description:'Reviewed text'}).where(eq(orderLineItems.id,line.id));
+      const fresh=await request(app).post(path).set('Idempotency-Key',randomUUID()).send(body).expect(202);
+      const changed=id==='printing.shipping.ups_label'?labelPrinter.id:printer.id;
+      await request(app).patch('/api/printer-profiles/'+changed).send({windowsQueueName:alternate}).expect(200);
+      await request(app).post(`/api/local-bridge/direct-print/jobs/${fresh.body.data.id}/claim`).auth(token,{type:'bearer'}).expect(409);
+      await request(app).patch('/api/printer-profiles/'+changed).send({windowsQueueName:queue}).expect(200);
+    }
+  } finally {if(origin===undefined)delete process.env.APP_PUBLIC_WEB_ORIGIN;else process.env.APP_PUBLIC_WEB_ORIGIN=origin;}
+});
+
 test('Quick Note freezes mapped destination, queues only after approval, never accepts arbitrary delivery, and deduplicates across UI and review', async () => {
   const token = randomUUID(); // synthetic bridge identity, never used by a real agent
   const [agent] = await db.insert(localBridgeAgents).values({ organizationId, name: 'Unconnected fixture', status: 'active', tokenHash: createHash('sha256').update(token).digest('hex'), agentVersion: '1.0.33', knownWindowsQueues: ['fixture A', 'fixture B'] }).returning();
   const [printer] = await db.insert(printerProfiles).values({ organizationId, displayName: 'Packing', printerType: 'production_ticket', windowsQueueName: 'fixture A', printAgentId: agent.id, supportedDocuments: ['traveler'] }).returning();
   const id = 'printing.quickNote.submit', path = '/api/direct-print/quick-note';
   const input = { destinationId: printer.id, requestKey: randomUUID(), copies: 2, note: 'Check sleeve count' };
-  const jobs = () => db.select().from(directPrintJobs).where(eq(directPrintJobs.organizationId, organizationId));
+  const jobs = () => db.select().from(directPrintJobs).where(eq(directPrintJobs.agentId, agent.id));
   const listed = await request(app).get(path + '-destinations').expect(200);
-  expect(listed.body.data).toEqual([expect.objectContaining({ id: printer.id, available: true })]);
+  expect(listed.body.data).toContainEqual(expect.objectContaining({ id: printer.id, available: true }));
   expect(JSON.stringify(listed.body)).not.toContain('fixture A');
   await expect(registry.preview(id, actor, { ...input, url: 'https://example.invalid' })).rejects.toMatchObject({ status: 400 });
   await expect(registry.preview(id, { ...actor, organizationId: randomUUID() }, input)).rejects.toMatchObject({ status: 409 });

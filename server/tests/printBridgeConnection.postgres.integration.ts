@@ -18,7 +18,7 @@ const previousWebOrigin = process.env.APP_PUBLIC_WEB_ORIGIN;
 const app = express(); app.use(express.json());
 const middleware = {
   isAuthenticated: (req: any, res: any, next: any) => req.headers['x-staff'] ? (req.user = {role: req.headers['x-staff'] === 'portal' ? 'customer' : 'employee'}, next()) : res.sendStatus(401),
-  tenantContext: (req: any, _res: any, next: any) => { req.organizationId = req.headers['x-other-tenant'] ? otherOrg : org; next(); },
+  tenantContext: (req: any, _res: any, next: any) => { req.organizationId = req.headers['x-other-tenant'] ? otherOrg : org; req.orgRole=req.headers['x-staff']==='admin'?'admin':'member';req.user.id='test-staff'; next(); },
   requireOrgOwnerAdmin: (req: any, res: any, next: any) => req.headers['x-staff'] === 'admin' ? next() : res.sendStatus(403),
 };
 registerLocalBridgeRoutes(app, middleware);
