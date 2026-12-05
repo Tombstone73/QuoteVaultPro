@@ -83,6 +83,7 @@ export function projectStaffOrder<T extends { carrierAccountNumber?: unknown; cr
 }
 
 export const orderDetail = defineStaffRead({ ...staff, id: 'orders.detail', description: 'Read order detail, current billing eligibility, credit holds and shipment tracking.',
+  pureReadFields:{orderId:'uuid'},
   transports: [{ method: 'GET', path: '/api/orders/:id' }], input: target,
   async read({ organizationId }, { orderId }) {
     const order = await storage.getOrderById(organizationId, orderId);
@@ -94,6 +95,7 @@ export const orderDetail = defineStaffRead({ ...staff, id: 'orders.detail', desc
 });
 
 export const orderDeadline = defineStaffRead({ ...staff, id: 'orders.deadlineContext', description: 'Read the organization timezone for order deadlines.',
+  pureReadFields:{},
   transports: [{ method: 'GET', path: '/api/orders/deadline-context' }], input: z.object({}).strict(),
   async read({ organizationId }) { return { timezone: await getOrganizationTimezone(organizationId) }; },
 });
@@ -114,11 +116,13 @@ export const orderDiagnostic = defineStaffRead({ ...staff, id: 'orders.reconcili
 });
 
 export const orderCancellationEligibility = defineStaffRead({ ...staff, id: 'orders.cancellationEligibility', description: 'Check order cancellation eligibility without canceling the order.',
+  pureReadFields:{orderId:'uuid'},
   transports: [{ method: 'GET', path: '/api/orders/:id/cancellation-eligibility' }], input: target,
   read: ({ organizationId }, { orderId }) => assessOrderCancellationEligibility({ organizationId, orderId }),
 });
 
 export const orderDesignBilling = defineStaffRead({ ...staff, id: 'orders.designBillingVisibility', description: 'Inspect design billing for this order.',
+  pureReadFields:{orderId:'uuid'},
   transports: [{ method: 'GET', path: '/api/orders/:id/design-billing-visibility' }], input: target,
   read: ({ organizationId }, { orderId }) => listOrderDesignBillingVisibility({ organizationId, orderId }),
 });

@@ -12,6 +12,7 @@ import { AccountingRepository } from '../../storage/accounting.repo';
 import { InventoryRepository } from '../../storage/inventory.repo';
 import { defineStaffRead, defineStaffProtected, staffOperationsFor, type StaffOperationActor, type StaffOperationTransaction, type StaffOperationTransport } from '../../operations';
 import { listVendorDocuments } from './vendorDocumentService';
+import {listReadEvidence,type ReadEvidencePolicy,type PureReadFields} from '../../operations/readEvidence';
 
 const id = z.string().min(1);
 const version = z.number().int().nonnegative();
@@ -97,14 +98,15 @@ export function registerPurchaseOrderOperations(app: Express) {
   const registry = staffOperationsFor(app);
   const repo = new AccountingRepository();
   function read<S extends z.ZodType<Record<string,unknown>,z.ZodTypeDef,any>>(id:string, path:string,description:string,input:S,
-    run:(actor:Actor,input:z.output<S>)=>Promise<unknown>, adminOnly=false) {
-    registry.register(defineStaffRead({id,description,input,transports:[{method:'GET',path}],
+    run:(actor:Actor,input:z.output<S>)=>Promise<unknown>, adminOnly=false, replay?:{evidence:ReadEvidencePolicy}|{pureReadFields:PureReadFields}) {
+    registry.register(defineStaffRead({id,description,input,...replay,transports:[{method:'GET',path}],
       available:a=>!adminOnly || hasAdminOrOwnerOperationalRole(a.organizationRole),
       authorize:()=>{}, // Each native read scopes its query to the actor's organization.
       read:run}));
   }
-  read('vendors.list','/api/vendors','List vendors with staff search and pagination.',z.object({search:z.string().optional(),isActive:z.boolean().optional(),page:z.number().optional(),pageSize:z.number().optional()}).strict(),(a,i)=>repo.getVendors(a.organizationId,i));
-  read('vendors.detail','/api/vendors/:id','Read a vendor in this organization.',z.object({vendorId:id}).strict(),(a,i)=>repo.getVendorById(a.organizationId,i.vendorId));
+  read('vendors.list','/api/vendors','List vendors with staff search and pagination.',z.object({search:z.string().optional(),isActive:z.boolean().optional(),page:z.number().optional(),pageSize:z.number().optional()}).strict(),(a,i)=>repo.getVendors(a.organizationId,i),false,
+    {evidence:listReadEvidence((a,ids)=>repo.getVendors(a.organizationId,{pageSize:Math.max(1,ids.length)},ids))});
+  read('vendors.detail','/api/vendors/:id','Read a vendor in this organization.',z.object({vendorId:id}).strict(),(a,i)=>repo.getVendorById(a.organizationId,i.vendorId),false,{pureReadFields:{vendorId:'uuid'}});
   read('purchase_orders.list','/api/purchase-orders','List purchase orders with staff filters.',z.object({vendorId:id.optional(),status:z.string().optional(),search:z.string().optional(),startDate:z.string().optional(),endDate:z.string().optional()}).strict(),(a,i)=>repo.getPurchaseOrders(a.organizationId,i));
   read('purchase_orders.related_orders','/api/purchase-orders/related-orders/search','Find eligible related jobs and orders.',z.object({query:z.string().optional(),limit:z.number().optional(),recent:z.boolean().optional()}).strict(),(a,i)=>repo.searchPurchaseOrderRelatedOrders(a.organizationId,i));
   read('purchase_orders.detail','/api/purchase-orders/:id','Read a purchase order, its lines, revisions and timeline.',target,(a,i)=>repo.getPurchaseOrderWithLines(a.organizationId,i.purchaseOrderId));

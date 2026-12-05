@@ -4,7 +4,9 @@ import type {StaffOperationActor} from './index';
 
 const hash = z.string().regex(/^[a-f0-9]{64}$/);
 // No free text, query parameters, raw results or bearer tokens in durable receipts.
-export const readProjectionSchema = z.object({view:z.number().int().min(0).max(255), rows:z.array(z.object({ref:z.string().uuid(), fingerprint:hash}).strict()).max(200), sealedPreview:z.string().min(38).max(32768).regex(/^[A-Za-z0-9_-]+$/).optional()}).strict();
+const safeSelector=z.union([z.string().uuid(),z.string().date(),z.number().int().min(0).max(127)]);
+const selectors=z.array(safeSelector.nullable()).max(8);
+export const readProjectionSchema = z.object({view:z.number().int().min(0).max(255), rows:z.array(z.object({ref:z.string().uuid(), fingerprint:hash}).strict()).max(200), sealedPreview:z.string().min(38).max(32768).regex(/^[A-Za-z0-9_-]+$/).optional(),exact:z.object({selectors,display:hash,contract:hash}).strict().optional()}).strict();
 export const readReceiptSchema = z.object({version:z.number().int().positive(), projection:readProjectionSchema, binding:hash}).strict();
 export type ReadProjection = z.infer<typeof readProjectionSchema>;
 export type ReadReceipt = z.infer<typeof readReceiptSchema>;
@@ -14,6 +16,35 @@ export interface ReadEvidencePolicy {
   version:number;
   capture(result:unknown,input?:unknown,actor?:StaffOperationActor):ReadProjection;
   reauthorize(actor:StaffOperationActor, projection:ReadProjection):Promise<boolean>;
+}
+
+/** A domain declaration of purity and nonsecret selectors; never derive this from a GET verb or field name. */
+export type PureReadFields = Readonly<Record<string,'uuid'|'date'|readonly string[]>>;
+export function pureReadEvidence(fields:PureReadFields,reload:(actor:StaffOperationActor,input:Record<string,unknown>)=>Promise<unknown>):ReadEvidencePolicy {
+  const entries=Object.entries(fields).sort(([a],[b])=>a.localeCompare(b)), contract=fingerprint(entries);
+  if(entries.length>8 || entries.some(([,type])=>Array.isArray(type) && (type.length>128 || new Set(type).size!==type.length))) throw new Error('Invalid pure read options');
+  return {version:1,capture(display,input) {
+    const args=z.record(z.unknown()).parse(input);
+    if(Object.keys(args).some(key=>!Object.hasOwn(fields,key))) throw new Error('Unreviewed replay field');
+    const values=entries.map(([key,type])=>{
+      const v=args[key]; if(v===undefined) return null;
+      if(type==='uuid') return z.string().uuid().parse(v);
+      if(type==='date') return z.string().date().parse(v);
+      const index=type.indexOf(z.string().parse(v)); if(index<0) throw new Error('Unknown replay option');return index;
+    });
+    return {view:3,rows:[],exact:{contract,selectors:values,display:fingerprint(display)}};
+  },async reauthorize(actor,{view,exact}) {
+    if(view!==3 || exact?.contract!==contract || exact.selectors.length!==entries.length) return false;
+    const args:Record<string,unknown>={};
+    for(let index=0;index<entries.length;index++) {
+      const [key,type]=entries[index];
+      const v=exact.selectors[index]; if(v===null) continue;
+      if(type==='uuid') args[key]=z.string().uuid().parse(v);
+      else if(type==='date') args[key]=z.string().date().parse(v);
+      else {if(typeof v!=='number' || v>=type.length)return false;args[key]=type[v];}
+    }
+    return fingerprint(await reload(actor,args))===exact.display;
+  }};
 }
 
 /** One exact displayed result, followed by opaque selectors for rebuilding its conditional view. */

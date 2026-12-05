@@ -6,6 +6,7 @@ import type { db } from '../db';
 import { nativeHumanChallengeSchema, type NativeHumanChallenge } from '@shared/nativeHumanChallenge';
 import { isBoundedStaffDocument } from './boundedStaffDocument';
 import {fingerprint,readReceiptSchema,readProjectionSchema,type ReadEvidencePolicy,type ReadReceipt} from './readEvidence';
+import {pureReadEvidence,type PureReadFields} from './readEvidence';
 
 export type StaffOperationTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
 export interface StaffOperationActor {
@@ -67,6 +68,7 @@ type Read<S extends Schema> = Policy<S> & {
   /** Optional narrower projection for release outside the native UI (e.g. raw audit payloads). */
   projectForDispatch?(actor: StaffOperationActor, data: unknown): unknown;
   evidence?: ReadEvidencePolicy;
+  pureReadFields?: PureReadFields;
   /** Reduced DTO safe for bounded continuation after verifying its native receipt. */
   retainProjection?: boolean;
   /** Single-record result with a canonical staff link; null means the record was not visible. */
@@ -159,6 +161,14 @@ export class StaffOperationRegistry {
   }
 
   private install(op: Operation, composed: boolean) {
+    if(op.kind==='read' && op.pureReadFields) {
+      if(op.evidence || !op.transports.length || op.transports.some(t=>t.method!=='GET')) throw new Error('Invalid replayable read declaration');
+      const read=op;
+      op={...read,evidence:pureReadEvidence(read.pureReadFields!,async(a,args)=>{
+        const data=await this.read(read.id,a,args);
+        return read.projectForDispatch ? read.projectForDispatch(a,data) : data;
+      })};
+    }
     if (!/^[a-z][a-zA-Z0-9_.-]*$/.test(op.id) || !op.description.trim()) throw new Error('Invalid staff operation metadata');
     if (this.operations.has(op.id)) throw new Error(`Duplicate staff operation: ${op.id}`);
     checkSchema(op.input, true);

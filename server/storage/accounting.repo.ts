@@ -28,7 +28,7 @@ import { buildDocumentAddressBlock, buildDocumentCompanyBranding, resolveCompany
 import { isInvoiceLogoDataUrl } from "@shared/companyInfoInvoiceBranding";
 import { recoverPurchaseOrderIssuance } from "../lib/purchaseOrderLegacyBaseline";
 import { formatNormalizedMaterialCost, normalizeMaterialPurchaseUnit } from "@shared/materialVendorCost";
-import { eq, and, or, gte, lte, ilike, desc, getTableColumns, sql } from "drizzle-orm";
+import { eq, and, or, gte, lte, ilike, desc, getTableColumns, inArray, sql } from "drizzle-orm";
 import {
     allocateDocumentNumber,
     isDocumentNumberUniqueViolation,
@@ -71,8 +71,9 @@ export class AccountingRepository {
     constructor(private readonly dbInstance: PurchaseOrderExecutor = db) { }
 
     // Vendor Operations
-    async getVendors(organizationId: string, filters?: { search?: string; isActive?: boolean; page?: number; pageSize?: number }): Promise<Vendor[]> {
+    async getVendors(organizationId: string, filters?: { search?: string; isActive?: boolean; page?: number; pageSize?: number }, onlyIds?:string[]): Promise<Vendor[]> {
         const conditions: any[] = [eq(vendors.organizationId, organizationId)];
+        if(onlyIds) conditions.push(inArray(vendors.id,onlyIds));
         if (filters?.search) {
             const s = `%${filters.search}%`;
             conditions.push(or(

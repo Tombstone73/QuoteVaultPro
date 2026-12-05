@@ -237,3 +237,37 @@ test('composer history denies a changed option label even when product and activ
   await relabel(original);
   expect((await reload().expect(200)).body.data.messages.at(-1).content).toBe(original);
 });
+
+test('ordinary report detail can be followed by a separate rename review; demotion still hides history', async () => {
+  const url=await conversation(), title='Report follow-up';
+  const [report]=await db.insert(s.aiReports).values({organizationId:org,ownerUserId:actor,title,dataSnapshotAt:new Date(),definitionJson:{version:'v1',title,audience:'private',timezone:'UTC',dataSnapshotAt:new Date().toISOString(),filters:{},sources:[],sections:[{kind:'kpi_grid',title:'Orders',items:[{label:'Count',value:'3'}]}]}}).returning();
+  decide=async({observations})=>observations.length ? {kind:'complete',response:`Report: ${(observations[0].result?.data as {title:string}).title}`} : dispatch('reports.saved_get',{reportId:report.id});
+  const answer=await request(app).post(`${url}/turns`).set(signed()).send({context,message:'Open this report',clientRequestId:randomUUID()}).expect(201);
+  expect(answer.body.data.message.content).toContain(title);
+  await request(app).get(url).set(signed()).expect(200);
+  decide=async()=>dispatch('reports.saved_update',{reportId:report.id,title:'Renamed from follow-up'});
+  const review=await reviewed(url,'Rename that report.','reports.saved_update');review.assertReload();
+  const membership=and(eq(s.userOrganizations.organizationId,org),eq(s.userOrganizations.userId,actor));
+  try {
+    await db.update(s.userOrganizations).set({role:'member'}).where(membership);
+    const denied=await request(app).get(url).set(signed()).expect(403);expect(denied.text).not.toContain(title);
+  } finally {await db.update(s.userOrganizations).set({role:'admin'}).where(membership);}
+  await review.confirm().set(signed()).expect(200);
+  expect((await db.select().from(s.aiReports).where(eq(s.aiReports.id,report.id)))[0].title).toBe('Renamed from follow-up');
+});
+
+test('ordinary vendor search follow-up ignores new rows but cannot expose an edited historical result', async()=>{
+  const url=await conversation(), name=`Vendor ${randomUUID()}`;
+  const [vendor]=await db.insert(s.vendors).values({organizationId:org,name}).returning();
+  const args={context,message:'Find this supplier',clientRequestId:randomUUID()};
+  decide=async({observations})=>observations.length?{kind:'complete',response:(observations[0].result!.data as unknown as {name:string}[])[0].name}:dispatch('vendors.list',{search:name});
+  expect((await request(app).post(`${url}/turns`).set(signed()).send(args).expect(201)).body.data.message.content).toBe(name);
+  await db.insert(s.vendors).values({organizationId:org,name:name+' other'});
+  decide=async()=>({kind:'complete',response:'Follow-up available.'});
+  await request(app).post(`${url}/turns`).set(signed()).send({context,message:'Summarize',clientRequestId:randomUUID()}).expect(201);
+  await request(app).get(url).set(signed()).expect(200);
+  await db.update(s.vendors).set({name:'Changed vendor'}).where(eq(s.vendors.id,vendor.id));
+  let calls=0;decide=async()=>{calls++;return {kind:'complete',response:'Unexpected provider call'};};
+  const denied=await request(app).post(`${url}/turns`).set(signed()).send({context,message:'Repeat'}).expect(403);
+  expect(denied.text).not.toContain(name);expect(calls).toBe(0);
+});
