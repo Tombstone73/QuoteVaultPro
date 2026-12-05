@@ -50,6 +50,7 @@ import {
 import { resetTransactionalData, resetQuickBooksImportData } from "../services/orgResetService";
 import { resolveFileUploadNamingPolicyFromPreferences } from "../prepressFileService";
 import { readTax, updateTax, updatePrefixTools, updateEmailIntake } from '../operations/organizationAdmin';
+import { currentOrg, orgMemberships, readCurrentOrg } from '../operations/organizationDiscovery';
 import { hasOwnerOnlyAdminToolsRole } from "@shared/roleAccess";
 import { resolveInvoiceSendAutomationPreferences } from "@shared/invoiceSendAutomation";
 import { recordOperationalDependency, withOperationalEventScope } from "../services/operationalDependencyEvents";
@@ -137,13 +138,7 @@ export function registerOrganizationRoutes(
         return res.status(403).json({ message: "No organization context" });
       }
 
-      const [org] = await db
-        .select()
-        .from(organizations)
-        .where(eq(organizations.id, req.organizationId))
-        .limit(1);
-
-      res.json(org);
+      res.json(await readCurrentOrg(req.organizationId));
     } catch (error) {
       console.error("Error fetching current organization:", error);
       res.status(500).json({ message: "Failed to fetch organization" });
@@ -151,7 +146,7 @@ export function registerOrganizationRoutes(
   });
 
   const organizationOps = staffOperationsFor(app);
-  for (const op of [readTax, updateTax, updatePrefixTools, updateEmailIntake]) organizationOps.register(op);
+  for (const op of [orgMemberships, currentOrg, readTax, updateTax, updatePrefixTools, updateEmailIntake]) organizationOps.register(op);
 
   // Sales tax is organization-owned configuration. Rates use decimal storage
   // (0.07 = 7%) so pricing services can consume the value without conversion.

@@ -16,7 +16,8 @@ import { db } from "../db";
 import { users, userOrganizations, organizations } from "@shared/schema";
 import { eq, and } from "drizzle-orm";
 import { writePlatformAuditLog } from "../services/platformAuditLogService";
-import { resolveActiveOrganization } from "@shared/activeOrganization";
+import { orgSelection, readMyOrgSelection } from '../operations/organizationDiscovery';
+import { staffOperationsFor } from '../operations';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -35,6 +36,7 @@ const setActiveOrgBodySchema = z.object({
 
 export function registerMeRoutes(app: Express) {
   const router = Router();
+  staffOperationsFor(app).register(orgSelection);
 
   // ── GET /api/me/orgs ────────────────────────────────────────────────────────
   router.get("/orgs", async (req, res) => {
@@ -48,41 +50,7 @@ export function registerMeRoutes(app: Express) {
     }
 
     try {
-      // Fetch all org memberships for the user
-      const memberships = await db
-        .select({
-          id: organizations.id,
-          name: organizations.name,
-          slug: organizations.slug,
-          isArchived: organizations.isArchived,
-          role: userOrganizations.role,
-          isDefault: userOrganizations.isDefault,
-        })
-        .from(userOrganizations)
-        .innerJoin(
-          organizations,
-          eq(userOrganizations.organizationId, organizations.id)
-        )
-        .where(and(eq(userOrganizations.userId, userId), eq(organizations.isArchived, false)));
-
-      // Fetch current lastActiveOrgId
-      const [userRow] = await db
-        .select({ lastActiveOrgId: users.lastActiveOrgId })
-        .from(users)
-        .where(eq(users.id, userId))
-        .limit(1);
-
-      const activeOrganization = resolveActiveOrganization(memberships, userRow?.lastActiveOrgId);
-
-      return res.json({
-        success: true,
-        data: {
-          orgs: memberships,
-          // Return the same effective membership tenantContext will use when a
-          // legacy session has not yet persisted an active organization.
-          lastActiveOrgId: activeOrganization?.id ?? null,
-        },
-      });
+      return res.json({ success: true, data: await readMyOrgSelection(userId) });
     } catch (err) {
       console.error("[me/orgs] error:", err);
       return res.status(500).json({ success: false, message: "Failed to fetch organizations." });
