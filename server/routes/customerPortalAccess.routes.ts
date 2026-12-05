@@ -194,7 +194,7 @@ export function registerCustomerPortalAccessAdminRoutes(app: Express, deps: Admi
 
   app.get("/api/customer-portal-onboarding/export.csv", ...adminGuards, async (req, res) => {
     try {
-      const result = await operations.read('portal.companies', staffActorFromRequest(req), req.query) as { rows: PortalOnboardingCompanyRow[] };
+      const result = await operations.read('portal.exportOnboarding', staffActorFromRequest(req), req.query) as { rows: PortalOnboardingCompanyRow[] };
       res.setHeader("Content-Type", "text/csv; charset=utf-8");
       res.setHeader('Cache-Control', 'private, no-store');
       res.setHeader("Content-Disposition", "attachment; filename=\"customer-portal-onboarding-review.csv\"");

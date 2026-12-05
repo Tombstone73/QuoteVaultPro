@@ -34,9 +34,20 @@ async function companySelection(a: StaffOperationActor, ids: string[], tx?: Staf
 }
 
 export function registerCustomerPortalOperations(ops: StaffOperationRegistry) {
+  const filters = z.object({ filter: z.string().max(80).optional(), search: z.string().max(256).optional() }).strict();
   ops.register(defineStaffRead({ id: 'portal.companies', description: 'Review portal onboarding eligibility and invitations.', available,
-    transports: [{ method: 'GET', path: '/api/customer-portal-onboarding/companies' }], input: z.object({ filter: z.string().max(80).optional(), search: z.string().max(256).optional() }).strict(),
+    transports: [{ method: 'GET', path: '/api/customer-portal-onboarding/companies' }], input: filters,
     authorize: () => {}, read: (a, args) => listPortalOnboardingCompanies(a.organizationId, args) }));
+  const csvPath = '/api/customer-portal-onboarding/export.csv';
+  ops.register(defineStaffRead({ id: 'portal.exportOnboarding', description: 'Download the current filtered onboarding review as a CSV.', available,
+    transports: [{ method: 'GET', path: csvPath }], input: filters, authorize: () => {},
+    async read(actor, args) {
+      const query = new URLSearchParams();
+      if (args.filter !== undefined) query.set('filter',args.filter);
+      if (args.search !== undefined) query.set('search',args.search);
+      const {rows} = await listPortalOnboardingCompanies(actor.organizationId,args);
+      return {rows,href:query.size ? `${csvPath}?${query}` : csvPath};
+    }, projectForDispatch: (_actor, result) => ({href:(result as {href:string}).href,contentType:'text/csv'}) }));
   ops.register(defineStaffRead({ id: 'portal.batches', description: 'List portal onboarding batch outcomes.', available,
     transports: [{ method: 'GET', path: '/api/customer-portal-onboarding/batches' }], input: z.object({ limit: z.number().int().min(1).max(50).optional() }).strict(), authorize: () => {},
     read: async (a, { limit }) => (await listPortalOnboardingBatches(a.organizationId, limit)).map(({ id, action, status, total, pending, sent, failed, skipped, accepted, startedAt, completedAt, createdAt, errorMessage }) => ({ id, action, status, total, pending, sent, failed, skipped, accepted, startedAt, completedAt, createdAt, needsReconciliation:errorMessage==='PORTAL_MAIL_RECONCILIATION_REQUIRED' })) }));
