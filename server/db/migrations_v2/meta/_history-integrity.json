@@ -1,11 +1,11 @@
 {
   "version": 1,
   "purpose": "CI trust anchor for immutable V2 migration history",
-  "entryCount": 277,
+  "entryCount": 279,
   "immutableThrough": {
-    "idx": 282,
-    "when": 1797811200000,
-    "tag": "0288_gmail_browser_states"
+    "idx": 284,
+    "when": 1797984000000,
+    "tag": "0290_object_policy_publications"
   },
-  "canonicalSha256": "ca2ae805c73bc90b0cb3241c7af5953d354940e43ee97556c976355ee105bfad"
+  "canonicalSha256": "5ef3122d25770cb4fc0b2f38a50da61ea1fb2e4fca138a414d6405be5a3a5553"
 }
