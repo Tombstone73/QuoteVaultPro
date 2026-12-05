@@ -1,4 +1,5 @@
 import type { Express, Request } from 'express';
+import { bindPlatformSession, type PlatformSessionAuthority } from '../services/platformSessionAuthority';
 import { z } from 'zod';
 import { zodToJsonSchema } from 'zod-to-json-schema';
 import { normalizeOrganizationRole, resolveOrganizationRoleAuthority } from '@shared/organizationRoleAuthority';
@@ -10,8 +11,9 @@ import {pureReadEvidence,type PureReadFields} from './readEvidence';
 
 export type StaffOperationTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
 export interface StaffOperationActor {
+  readonly platformSession?: PlatformSessionAuthority;
   /** Issued only by the validated GO transaction, never parsed from a transport. */
-  readonly confirmedReview?: { readonly planId:string; readonly operation:string; readonly version:string; readonly revision:string };
+  readonly confirmedReview?: { readonly planId:string; readonly operation:string; readonly version:string; readonly revision:string; readonly browserSession?:import('./nativeBrowserDelivery').BrowserSession };
   readonly documentVision?: boolean;
   readonly currentOrderId?: string;
   readonly previewReads?: import('../services/staffPreviewReadAuthority').PreviewReadAuthority;
@@ -51,12 +53,12 @@ export function staffActorFromRequest(req: Request & { user?: unknown; actorOrgR
     (user?.id && user.claims?.sub && user.id !== user.claims.sub)) {
     throw new StaffOperationError(403, 'Staff organization context required');
   }
-  return { organizationId: req.organizationId, userId, organizationRole: authority.role,
+  return { organizationId: req.organizationId, userId, organizationRole: authority.role, platformSession: bindPlatformSession(req),
     permissions: authority.grants, email: user?.email ?? null, ipAddress: req.ip ?? null, userAgent: req.get('user-agent') ?? null };
 }
 
 type Result<T> = T | Promise<T>;
-export type StaffOperationTransport = { method: 'GET' | 'POST' | 'PATCH' | 'DELETE' | 'PUT'; path: string; kind?: 'authenticated-binary' };
+export type StaffOperationTransport = { method: 'GET' | 'POST' | 'PATCH' | 'DELETE' | 'PUT'; path: string; kind?: 'authenticated-binary' | 'attended-selector' };
 type Schema = z.ZodType<Record<string, unknown>, z.ZodTypeDef, any>;
 type Policy<S extends Schema> = {
   id: string;
@@ -201,10 +203,6 @@ export class StaffOperationRegistry {
       mounted.available === def.available && mounted.authorize === def.authorize;
   }
   kindOf(id: string) { return this.operations.get(id)?.kind; }
-  dispatchInput(id: string, actor: StaffOperationActor) {
-    const op = this.operations.get(id);
-    return op?.kind === 'read' && op.dispatchInput ? zodToJsonSchema(op.dispatchInput(actor)) : undefined;
-  }
   retainsProjection(id: string) { const op = this.operations.get(id); return op?.kind === 'read' && op.retainProjection === true && !!op.evidence; }
 
   coverage() {

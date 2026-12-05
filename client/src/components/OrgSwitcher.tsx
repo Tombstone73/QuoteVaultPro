@@ -1,4 +1,3 @@
-import { useNavigate } from "react-router-dom";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { Building2, ChevronsUpDown, Check, Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -12,7 +11,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { fetchMyOrgs, setActiveOrg } from "@/lib/api/me";
 import { getApiUrl } from "@/lib/apiConfig";
-import { clearNotificationSession } from "@/hooks/use-toast";
+import { finishOrgSelection } from '@/lib/finishOrgSelection';
 import { useOptionalNavigationGuard } from '@/contexts/navigationGuardRegistration';
 
 /**
@@ -21,7 +20,6 @@ import { useOptionalNavigationGuard } from '@/contexts/navigationGuardRegistrati
  * Shows current active org name and a dropdown to switch.
  */
 export function OrgSwitcher() {
-  const navigate = useNavigate();
   const queryClient = useQueryClient();
   const guard = useOptionalNavigationGuard();
 
@@ -36,14 +34,7 @@ export function OrgSwitcher() {
 
   const switchMutation = useMutation({
     mutationFn: (orgId: string) => setActiveOrg(orgId),
-    onSuccess: async (result) => {
-      if (!result.success) return;
-      clearNotificationSession();
-      // Permission and tenant data must not render from the previous active org.
-      await queryClient.cancelQueries();
-      queryClient.clear();
-      navigate("/dashboard", { replace: true });
-    },
+    onSuccess: () => finishOrgSelection(queryClient),
   });
 
   // Only show when user has multiple orgs

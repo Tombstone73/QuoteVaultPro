@@ -84,5 +84,5 @@ test('bootstrap HTTP is identity-only; chat is staff-scoped and cannot target an
     expect((await dispatch(operation,{},'shop',[])).status).toBe('permission_denied');
   }
   expect(staffOperationsFor(app).coverage().flatMap(o => o.transports).filter(t => /set-default|active-org/.test(t.path)))
-    .toEqual([{ method: 'POST', path: '/api/organizations/:id/set-default' }]);
+    .toEqual([{method:'POST',path:'/api/me/active-org',kind:'attended-selector'}, { method: 'POST', path: '/api/organizations/:id/set-default' }]);
 });

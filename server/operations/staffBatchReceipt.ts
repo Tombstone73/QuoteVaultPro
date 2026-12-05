@@ -2,6 +2,11 @@
 // ordered, de-duplicated rows of the immutable review, never storage/provider IDs.
 const summaries=new WeakMap<object,string>();
 const partial = new WeakSet<object>();
+export function copyOutcomeReceipt<T extends object>(handle:T,created:boolean,failed:boolean){
+  if(failed)partial.add(handle);
+  summaries.set(handle,created?(failed?'Organization created and owner invitation issued. Configuration copy failed; inspect the failed job.':'Organization created and owner invitation issued.'):
+    failed?'Configuration copy failed. The failed job and destination setup state were recorded.':'Configuration copy completed.');return handle;
+}
 export function isPartialBatch(value:unknown) {return typeof value==='object' && value!==null && partial.has(value);}
 export function intakeBatchReceipt<T extends {data:{scheduled:unknown[];failed:{lineItemId:string}[];skippedNonProductionCount:number}}>(result:T,selected:string[]) {
   const {scheduled,failed,skippedNonProductionCount}=result.data;

@@ -1,5 +1,5 @@
 import crypto from "crypto";
-import { and, desc, eq, inArray, ne, sql } from "drizzle-orm";
+import { and, desc, eq, getTableName, inArray, ne, sql } from "drizzle-orm";
 import { db } from "../db";
 import { assertProductionMapReady, DEFAULT_PRODUCTION_STATIONS, ensureProductionMapForOrg } from "./productionMapService";
 import { seedDefaultPillsForOrg } from "./orderStatusPillService";
@@ -63,7 +63,8 @@ export class OrganizationConfigurationCopyError extends Error {
   }
 }
 
-type DbClient = typeof db;
+type Tx = import('../operations').StaffOperationTransaction;
+type DbClient = typeof db | Tx;
 type TxClient = any;
 
 const CONFIG_TABLES_WITH_ORG = [
@@ -304,9 +305,9 @@ async function validateCopiedGraph(client: TxClient, sourceOrganizationId: strin
   }
 }
 
-export async function getConfigurationCopyPreview(sourceOrganizationId: string): Promise<ConfigurationCopyPreview> {
-  const source = await assertSourceEligible(db, sourceOrganizationId);
-  const entityCounts = await countRowsByOrg(db, sourceOrganizationId);
+export async function getConfigurationCopyPreview(sourceOrganizationId: string, store:DbClient=db): Promise<ConfigurationCopyPreview> {
+  const source = await assertSourceEligible(store, sourceOrganizationId);
+  const entityCounts = await countRowsByOrg(store, sourceOrganizationId);
   return {
     sourceOrganizationId,
     sourceOrganizationName: source.name,
@@ -353,13 +354,27 @@ export async function listRecentConfigurationCopyJobs(limit = 10) {
     .limit(Math.max(1, Math.min(limit, 50)));
 }
 
-export async function getConfigurationCopyJob(jobId: string) {
-  const [job] = await db
+export async function getConfigurationCopyJob(jobId: string, tx?:Tx) {
+  const q = (tx ?? db)
     .select()
     .from(organizationConfigurationCopyJobs)
     .where(eq(organizationConfigurationCopyJobs.id, jobId))
     .limit(1);
+  const [job]=await (tx?q.for('update'):q);
   return job ?? null;
+}
+
+/** Bind the reviewed graph without exposing configuration values. Counts alone miss same-size edits. */
+export async function configurationCopyRevision(orgId:string, store:DbClient=db, destination=false) {
+  if(destination)await assertDestinationEligible(store,orgId);else await assertSourceEligible(store,orgId);
+  const scoped = [...CONFIG_TABLES_WITH_ORG.map(({table})=>getTableName(table)),'stations'];
+  const digest=sql`encode(sha256(convert_to(coalesce(string_agg(id::text || ':' || xmin::text, ',' order by id), ''), 'UTF8')), 'hex')`;
+  const queries=[...scoped.map(name=>sql`select ${digest} as revision from ${sql.identifier(name)} where organization_id=${orgId}`),
+    ...[productVariants,productOptions].map(table=>sql`select ${digest} as revision from ${table} where product_id in (select id from products where organization_id=${orgId})`),
+    sql`select ${digest} as revision from organizations where id=${orgId}`];
+  const revisions=[];
+  for(const q of queries)revisions.push((await store.execute(q)).rows[0]?.revision);
+  return crypto.createHash('sha256').update(JSON.stringify(revisions)).digest('hex');
 }
 
 export async function copyOrganizationConfiguration(params: {
@@ -367,18 +382,20 @@ export async function copyOrganizationConfiguration(params: {
   destinationOrganizationId: string;
   requestedByUserId: string;
   existingJobId?: string;
-}): Promise<ConfigurationCopyResult> {
+}, tx?:Tx): Promise<ConfigurationCopyResult> {
+  if (!tx) return db.transaction(t=>copyOrganizationConfiguration(params,t),{isolationLevel:'serializable'});
+  const store=tx;
   const { sourceOrganizationId, destinationOrganizationId, requestedByUserId, existingJobId } = params;
   if (sourceOrganizationId === destinationOrganizationId) {
     throw new OrganizationConfigurationCopyError("Source and destination organizations must be different.", "SOURCE_DESTINATION_MATCH", 400);
   }
 
-  await assertSourceEligible(db, sourceOrganizationId);
-  await assertDestinationEligible(db, destinationOrganizationId);
+  await assertSourceEligible(store, sourceOrganizationId);
+  await assertDestinationEligible(store, destinationOrganizationId);
 
   let copyJobId = existingJobId;
   if (copyJobId) {
-    const job = await getConfigurationCopyJob(copyJobId);
+    const job = await getConfigurationCopyJob(copyJobId,store);
     if (!job) {
       throw new OrganizationConfigurationCopyError("Copy job not found.", "JOB_NOT_FOUND", 404);
     }
@@ -389,7 +406,7 @@ export async function copyOrganizationConfiguration(params: {
       throw new OrganizationConfigurationCopyError("Retry job source/destination mismatch.", "JOB_SCOPE_MISMATCH", 409);
     }
   } else {
-    const [job] = await db
+    const [job] = await store
       .insert(organizationConfigurationCopyJobs)
       .values({
         sourceOrganizationId,
@@ -401,7 +418,7 @@ export async function copyOrganizationConfiguration(params: {
     copyJobId = job.id;
   }
 
-  await db
+  await store
     .update(organizationConfigurationCopyJobs)
     .set({
       status: "copying",
@@ -413,10 +430,11 @@ export async function copyOrganizationConfiguration(params: {
       updatedAt: new Date(),
     })
     .where(eq(organizationConfigurationCopyJobs.id, copyJobId));
-  await setOrganizationSetupStatus(db, destinationOrganizationId, "CONFIGURATION_COPYING", copyJobId);
+  await setOrganizationSetupStatus(store, destinationOrganizationId, "CONFIGURATION_COPYING", copyJobId);
+  const id=copyJobId;
 
   try {
-    const { counts, warnings } = await db.transaction(async (tx) => {
+    const { counts, warnings } = await store.transaction(async (tx) => {
       await assertSourceEligible(tx, sourceOrganizationId);
       await assertDestinationEligible(tx, destinationOrganizationId);
 
@@ -762,10 +780,7 @@ export async function copyOrganizationConfiguration(params: {
       assertProductionMapReady(productionMap);
       await seedDefaultPillsForOrg(destinationOrganizationId, tx);
       warnings.push(...productionMap.invalidRules.map((warning) => `Production map: ${warning}`));
-      return { counts, warnings };
-    });
-
-    await db
+    await tx
       .update(organizationConfigurationCopyJobs)
       .set({
         status: "completed",
@@ -777,8 +792,10 @@ export async function copyOrganizationConfiguration(params: {
         errorDetails: null,
         updatedAt: new Date(),
       })
-      .where(eq(organizationConfigurationCopyJobs.id, copyJobId));
-    await setOrganizationSetupStatus(db, destinationOrganizationId, "READY", copyJobId);
+      .where(eq(organizationConfigurationCopyJobs.id, id));
+    await setOrganizationSetupStatus(tx, destinationOrganizationId, "READY", id);
+      return { counts, warnings };
+    });
 
     return {
       copyJobId,
@@ -792,7 +809,7 @@ export async function copyOrganizationConfiguration(params: {
     };
   } catch (error) {
     const { summary, details } = sanitizeError(error);
-    await db
+    await store
       .update(organizationConfigurationCopyJobs)
       .set({
         status: "failed",
@@ -802,7 +819,7 @@ export async function copyOrganizationConfiguration(params: {
         updatedAt: new Date(),
       })
       .where(eq(organizationConfigurationCopyJobs.id, copyJobId));
-    await setOrganizationSetupStatus(db, destinationOrganizationId, "COPY_FAILED", copyJobId);
+    await setOrganizationSetupStatus(store, destinationOrganizationId, "COPY_FAILED", copyJobId);
 
     return {
       copyJobId,
@@ -817,8 +834,9 @@ export async function copyOrganizationConfiguration(params: {
   }
 }
 
-export async function retryConfigurationCopyJob(jobId: string, requestedByUserId: string): Promise<ConfigurationCopyResult> {
-  const job = await getConfigurationCopyJob(jobId);
+export async function retryConfigurationCopyJob(jobId: string, requestedByUserId: string,tx?:Tx): Promise<ConfigurationCopyResult> {
+  if (!tx) return db.transaction(t=>retryConfigurationCopyJob(jobId,requestedByUserId,t),{isolationLevel:'serializable'});
+  const job = await getConfigurationCopyJob(jobId,tx);
   if (!job) {
     throw new OrganizationConfigurationCopyError("Copy job not found.", "JOB_NOT_FOUND", 404);
   }
@@ -827,5 +845,5 @@ export async function retryConfigurationCopyJob(jobId: string, requestedByUserId
     destinationOrganizationId: job.destinationOrganizationId,
     requestedByUserId,
     existingJobId: job.id,
-  });
+  },tx);
 }

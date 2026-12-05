@@ -91,11 +91,14 @@ export async function readGroupedStripePayment(input: BatchLookup) {
         ...computeInvoicePaymentRollup({ invoiceTotalCents: Number(row.totalCents || 0), payments: allPayments.filter(p => p.invoiceId === row.id).map(p => ({ id: p.id, status: p.status, amountCents: Number(p.amountCents || 0) })) }) })) };
   }, { isolationLevel: "repeatable read", accessMode: "read only" });
 }
-export async function confirmGroupedStripePayment(input: BatchAccess & { actorUserId?: string }) {
+export async function confirmGroupedStripePayment(input: BatchAccess & { actorUserId?: string; reauthorize?:(batch:typeof customerPaymentBatches.$inferSelect)=>Promise<void> }) {
   const { batch } = await authorizedBatch(input);
+  await input.reauthorize?.(batch);
   const success=await verifyGroupedStripeSuccess(batch);
-  await applyGroupedStripeSuccess(success,batch,input.actorUserId);
-  return readGroupedStripePayment(input);
+  await input.reauthorize?.(batch);
+  const applied=await applyGroupedStripeSuccess(success,batch,input.actorUserId);
+  const ledger=await readGroupedStripePayment(input);
+  return applied.reconciliationRequired ? {...ledger,finalized:false,reconciliationRequired:true} : ledger;
 }
 
 export async function applyGroupedStripeSuccess(success:Awaited<ReturnType<typeof verifyGroupedStripeSuccess>>,batch:typeof customerPaymentBatches.$inferSelect,actorUserId?:string,tx?:StaffOperationTransaction){
@@ -104,13 +107,16 @@ export async function applyGroupedStripeSuccess(success:Awaited<ReturnType<typeo
     if(row?.evidence?.reconciliationRequired===true)return {paymentBatchId:batch.id,reconciliationRequired:true};throw error;}
 }
 
+export class GroupedStripeNotSettled extends GroupedStripeInitiationError {
+  constructor(readonly paymentStatus:string){super(409,'Payment has not succeeded yet.');}
+}
 export async function verifyGroupedStripeSuccess(batch: typeof customerPaymentBatches.$inferSelect) {
   const account = String(batch.stripeAccountId || "");
   if (!account || !batch.stripePaymentIntentId) throw new GroupedStripeInitiationError(409, "Payment identity is missing.");
   const intent = await getStripeClient().paymentIntents.retrieve(batch.stripePaymentIntentId, { stripeAccount: account });
   if (intent.id!==batch.stripePaymentIntentId || intent.metadata.organizationId !== batch.organizationId || intent.metadata.customerPaymentBatchId !== batch.id ||
       intent.metadata.customerId !== batch.customerId) throw new GroupedStripeInitiationError(409, "Payment identity does not match.");
-  if (intent.status !== "succeeded") throw new GroupedStripeInitiationError(409, "Payment has not succeeded yet.");
+  if (intent.status !== "succeeded") throw new GroupedStripeNotSettled(intent.status);
   return { organizationId: batch.organizationId, paymentIntentId: intent.id, amountCents: intent.amount_received,
     currency: intent.currency, stripeAccountId: account, source: 'browser_confirmation' as const };
 }

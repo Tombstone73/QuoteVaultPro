@@ -1,5 +1,6 @@
 import { and, eq, ne } from "drizzle-orm";
 import { db } from "../db";
+import type { StaffOperationTransaction } from '../operations';
 import { organizations } from "@shared/schema";
 import { slugify } from "./orgOnboardingService";
 
@@ -112,8 +113,8 @@ export async function getEditableOrganizations(): Promise<EditableOrganization[]
     .orderBy(organizations.name);
 }
 
-export async function updateOrganizationForPlatform(input: UpdateOrganizationInput): Promise<OrganizationUpdateResult> {
-  const [previous] = await db
+export async function loadEditableOrganization(organizationId: string, tx?: StaffOperationTransaction) {
+  const query = (tx ?? db)
     .select({
       id: organizations.id,
       name: organizations.name,
@@ -127,12 +128,17 @@ export async function updateOrganizationForPlatform(input: UpdateOrganizationInp
       updatedAt: organizations.updatedAt,
     })
     .from(organizations)
-    .where(eq(organizations.id, input.organizationId))
+    .where(eq(organizations.id, organizationId))
     .limit(1);
-
+  const [previous] = await (tx ? query.for('update') : query);
   if (!previous) {
     throw new OrganizationEditorError("Organization not found.", "ORG_NOT_FOUND", 404);
   }
+  return previous;
+}
+
+export async function updateOrganizationForPlatform(input: UpdateOrganizationInput, tx?: StaffOperationTransaction): Promise<OrganizationUpdateResult> {
+  const previous = await loadEditableOrganization(input.organizationId, tx);
 
   const updateValues: Record<string, unknown> = {
     updatedAt: new Date(),
@@ -144,7 +150,7 @@ export async function updateOrganizationForPlatform(input: UpdateOrganizationInp
 
   if (input.slug !== undefined) {
     const normalizedSlug = normalizeEditableOrganizationSlug(input.slug, String(updateValues.name ?? previous.name));
-    const [conflict] = await db
+    const [conflict] = await (tx ?? db)
       .select({ id: organizations.id })
       .from(organizations)
       .where(and(eq(organizations.slug, normalizedSlug), ne(organizations.id, input.organizationId)))
@@ -163,7 +169,7 @@ export async function updateOrganizationForPlatform(input: UpdateOrganizationInp
     updateValues.archivedByUserId = input.isArchived ? input.actorUserId : null;
   }
 
-  const [organization] = await db
+  const [organization] = await (tx ?? db)
     .update(organizations)
     .set(updateValues)
     .where(eq(organizations.id, input.organizationId))

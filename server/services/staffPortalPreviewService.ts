@@ -81,11 +81,16 @@ export function isStaffPortalPreviewPaymentActor(input: {
 }
 
 /** Read without reloading or saving the browser request: another tab can end or replace its preview. */
-export async function currentStoredPreview(req: Request, expected: StaffPortalPreviewSession) {
+export async function currentStoredPreview(req: Request, expected: StaffPortalPreviewSession, requireLogin = false) {
   if (!req.sessionID || !req.sessionStore || isStaffPortalPreviewExpired(expected)) return null;
   const session = await new Promise<import('express-session').SessionData | null | undefined>((resolve,reject) =>
     req.sessionStore.get(req.sessionID,(err,value) => err ? reject(err) : resolve(value)));
   const current = session?.staffPortalPreview;
+  if (requireLogin) {
+    const login = (session as {passport?: {user?: string | {id?: string; claims?: {sub?: string}}}} | null)?.passport?.user;
+    const id = typeof login === 'string' ? login : login?.id ?? login?.claims?.sub;
+    if (id !== expected.actorUserId || (typeof login === 'object' && login?.claims?.sub && login.claims.sub !== id)) return null;
+  }
   return current && !session?.developerPortalImpersonation && !isStaffPortalPreviewExpired(current) &&
     current.actorUserId === expected.actorUserId && current.organizationId === expected.organizationId && current.customerId === expected.customerId &&
     current.instanceId === expected.instanceId && current.startedAt === expected.startedAt && current.expiresAt === expected.expiresAt ? current : null;
@@ -95,9 +100,11 @@ export async function currentStoredPreview(req: Request, expected: StaffPortalPr
 export async function canExecuteStaffPortalPreviewPayment(req: Request): Promise<boolean> {
   const preview = req.staffPortalPreview;
   const user = req.user as { id?: string } | undefined;
-  if (!preview || !user?.id || !req.organizationId || !req.portalCustomerId || !await currentStoredPreview(req, preview)) return false;
+  if (!preview || !user?.id || !req.organizationId || !req.portalCustomerId || !await currentStoredPreview(req, preview, true)) return false;
   const [authority] = await db.select({
     isPlatformDeveloper: users.isPlatformDeveloper,
+    accountType: users.accountType,
+    role: users.role,
     membershipActive: sql<boolean>`user_organizations.is_active`,
     deleteState: organizations.deleteState,
     isArchived: organizations.isArchived,
@@ -110,7 +117,7 @@ export async function canExecuteStaffPortalPreviewPayment(req: Request): Promise
     .where(eq(users.id, user.id)).limit(1);
   return isStaffPortalPreviewPaymentActor({
     preview, user, organizationId: req.organizationId, customerId: req.portalCustomerId,
-    isPlatformDeveloper: authority?.isPlatformDeveloper === true,
+    isPlatformDeveloper: authority?.isPlatformDeveloper === true && !isPortalCustomerIdentity(authority),
     hasActiveOrganizationMembership: authority?.membershipActive === true && authority?.deleteState === "active" && authority?.isArchived === false,
   });
 }

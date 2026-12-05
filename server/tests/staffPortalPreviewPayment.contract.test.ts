@@ -26,7 +26,7 @@ describe("developer Staff Preview payment boundary", () => {
     expect(policy).toContain("userOrganizations.organizationId, preview.organizationId");
   });
 
-  test("the server session capability drives the same real Elements checkout for one or many invoices", () => {
+  test("the UI has attended Elements controls; their presence is not proof of checkout authorization", () => {
     const service = read("server/services/portal.service.ts");
     const dto = read("client/src/hooks/usePortal.ts");
     const detail = read("client/src/pages/portal/invoice-detail.tsx");

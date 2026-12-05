@@ -15,35 +15,33 @@
  */
 
 import { Router, type RequestHandler } from "express";
-import type { Request, Response, NextFunction } from "express";
+import type { Request, Response } from "express";
 import { getPublicWebOrigin } from "../lib/appRuntimeConfig";
 import bcrypt from "bcryptjs";
+import { platformReads } from '../operations/platform';
+import { editPlatformOrganization, platformEditBody, platformOrganizationEdit } from '../operations/platformOrganizationEdit';
+import { PlatformLifecycleConflict, platformFinalizeDelete, platformRestore, transitionPlatformOrganization } from '../operations/platformLifecycle';
+import { createPlatformMigrationBatch, platformMigrationBatch } from '../operations/platformMigrationBatch';
+import { withOperationalEventScope } from '../services/operationalDependencyEvents';
+import { staffOperationsFor, StaffOperationError } from '../operations';
+import { hasPlatformRole, loadPlatformUser, withinPlatformWindow, type PlatformRole } from '../services/platformSessionAuthority';
 import crypto from "crypto";
-import rateLimit, { ipKeyGenerator } from "express-rate-limit";
+import {createPlatformOrg, retryPlatformJob, provisionOrganization, retryPlatformCopy, orgCreateRateLimit, createOrgBodySchema} from '../operations/platformProvisioning';
+import {migrationDecisionBody,platformReviewDecision,platformFinalizeMigration,reviewPlatformMigration,finalizePlatformMigration} from '../operations/platformMigrationReview';
 import { z } from "zod";
 import { db } from "../db";
 import { authIdentities, users } from "@shared/schema";
 import { eq, and } from "drizzle-orm";
 import { writePlatformAuditLog } from "../services/platformAuditLogService";
-import { createOrgWithInvite, slugify, DuplicateInviteError } from "../services/orgOnboardingService";
-import { organizations, auditLogs } from "@shared/schema";
-import { notifyDevCritical, notifyDev } from "../services/devNotify";
+import { slugify, DuplicateInviteError } from "../services/orgOnboardingService";
 import { bootstrapAdminBodySchema, bootstrapPlatformAdmin } from "../services/bootstrapAdminService";
 import {
-  copyOrganizationConfiguration,
-  getConfigurationCopyJob,
-  getConfigurationCopyPreview,
-  listRecentConfigurationCopyJobs,
   OrganizationConfigurationCopyError,
-  retryConfigurationCopyJob,
 } from "../services/organizationConfigurationCopyService";
 import {
-  getEditableOrganizations,
   OrganizationEditorError,
-  updateOrganizationForPlatform,
 } from "../services/organizationEditorService";
 import { customerContactMigrationService } from "../services/customerContactMigration/service";
-import { assertProductionMapReady, ensureProductionMapForOrg } from "../services/productionMapService";
 
 // ─── Session type augmentation ────────────────────────────────────────────────
 declare module "express-session" {
@@ -94,7 +92,7 @@ function timingSafeTokenMatch(expected: string, provided: string): boolean {
  * Returns 404 for unauthenticated requests AND for authenticated non-platform-admins.
  * This way the route's existence is never revealed to non-admins.
  */
-const requirePlatformAdminOr404: RequestHandler = async (req, res, next) => {
+const requirePlatformRole = (role:PlatformRole):RequestHandler => async (req, res, next) => {
   if (!req.isAuthenticated()) {
     return res.status(404).json({ message: "Not Found" });
   }
@@ -104,42 +102,15 @@ const requirePlatformAdminOr404: RequestHandler = async (req, res, next) => {
     return res.status(404).json({ message: "Not Found" });
   }
 
-  // Fetch fresh from DB to prevent session-cached stale value
-  const [dbUser] = await db
-    .select({ isPlatformAdmin: users.isPlatformAdmin })
-    .from(users)
-    .where(eq(users.id, userId))
-    .limit(1);
-
-  if (!dbUser?.isPlatformAdmin) {
+  if (!hasPlatformRole(await loadPlatformUser(userId), role)) {
     return res.status(404).json({ message: "Not Found" });
   }
 
   next();
 };
 
-const requirePlatformOperatorOr404: RequestHandler = async (req, res, next) => {
-  if (!req.isAuthenticated()) {
-    return res.status(404).json({ message: "Not Found" });
-  }
-
-  const userId = getUserId(req.user);
-  if (!userId) {
-    return res.status(404).json({ message: "Not Found" });
-  }
-
-  const [dbUser] = await db
-    .select({ isPlatformAdmin: users.isPlatformAdmin, isPlatformDeveloper: users.isPlatformDeveloper })
-    .from(users)
-    .where(eq(users.id, userId))
-    .limit(1);
-
-  if (!dbUser?.isPlatformAdmin && !dbUser?.isPlatformDeveloper) {
-    return res.status(404).json({ message: "Not Found" });
-  }
-
-  next();
-};
+const requirePlatformAdminOr404 = requirePlatformRole('admin');
+const requirePlatformOperatorOr404 = requirePlatformRole('operator');
 
 // ─── Middleware: requireStepUp ────────────────────────────────────────────────
 const REAUTH_WINDOW_MS = 10 * 60 * 1000;   // 10 minutes
@@ -150,7 +121,7 @@ const requireStepUp: RequestHandler = async (req, res, next) => {
 
   // (a) Recent explicit re-auth via /api/platform/reauth
   const reauthAt = req.session.platformReauthAt;
-  if (reauthAt && now - reauthAt < REAUTH_WINDOW_MS) {
+  if (withinPlatformWindow(reauthAt, REAUTH_WINDOW_MS, now)) {
     if (req.path.includes("/customer-contact-migrations/") && req.path.endsWith("/finalize")) {
       console.info("[platform/step-up] accepted", { path: req.path, source: "reauth" });
     }
@@ -167,8 +138,7 @@ const requireStepUp: RequestHandler = async (req, res, next) => {
       .limit(1);
 
     if (dbUser?.lastLoginAt) {
-      const loginAge = now - new Date(dbUser.lastLoginAt).getTime();
-      if (loginAge < LOGIN_WINDOW_MS) {
+      if (withinPlatformWindow(new Date(dbUser.lastLoginAt).getTime(), LOGIN_WINDOW_MS, now)) {
         if (req.path.includes("/customer-contact-migrations/") && req.path.endsWith("/finalize")) {
           console.info("[platform/step-up] accepted", { path: req.path, source: "recent_login" });
         }
@@ -184,35 +154,12 @@ const requireStepUp: RequestHandler = async (req, res, next) => {
 };
 
 // ─── Rate limiter: 5 org creations per hour per IP ───────────────────────────
-const orgCreateRateLimit = rateLimit({
-  windowMs: 60 * 60 * 1000, // 1 hour
-  max: 5,
-  standardHeaders: true,
-  legacyHeaders: false,
-  keyGenerator: (req: Request) => {
-    // Combine IPv6-safe IP + userId for per-user limiting where possible.
-    // ipKeyGenerator normalises IPv6 addresses to avoid ERR_ERL_KEY_GEN_IPV6.
-    const ipKey = ipKeyGenerator(req.ip ?? "unknown");
-    const userId = getUserId(req.user) ?? "anon";
-    return `${ipKey}:${userId}`;
-  },
-  message: { success: false, message: "Too many organization creation requests. Try again later." },
-});
 
 // ─── Zod schemas ──────────────────────────────────────────────────────────────
 const reauthBodySchema = z.object({
   password: z.string().min(1, "Password required"),
 });
 
-const createOrgBodySchema = z.object({
-  name: z.string().min(1, "Org name required").max(255),
-  slug: z.string().max(100).regex(/^[a-z0-9-]*$/, "Slug must be lowercase alphanumeric with hyphens").optional(),
-  ownerEmail: z.string().email("A valid owner email is required"),
-  seedConfiguration: z.object({
-    enabled: z.boolean().default(false),
-    sourceOrganizationId: z.string().min(1).optional(),
-  }).optional(),
-});
 
 const copyPreviewParamsSchema = z.object({
   organizationId: z.string().min(1),
@@ -226,13 +173,6 @@ const updateOrgParamsSchema = z.object({
   orgId: z.string().min(1),
 });
 
-const updateOrgBodySchema = z.object({
-  name: z.string().min(1).max(255).optional(),
-  slug: z.string().min(1).max(100).optional(),
-  isArchived: z.boolean().optional(),
-}).strict().refine((body) => body.name !== undefined || body.slug !== undefined || body.isArchived !== undefined, {
-  message: "At least one editable field is required.",
-});
 
 const migrationBatchCreateSchema = z.object({
   organizationId: z.string().min(1),
@@ -265,18 +205,20 @@ const migrationBatchFinalizeSchema = z.object({
   allowUnresolvedSkips: z.boolean().optional(),
 });
 
-const migrationReviewDecisionSchema = z.object({
-  organizationId: z.string().min(1),
-  recordType: z.enum(["company", "contact"]),
-  recordId: z.string().min(1),
-  action: z.enum(["accept_proposed", "choose_existing", "create_new", "select_staged", "consolidate_staged", "link_company", "ignore"]),
-  selectedEntityId: z.string().min(1).optional(),
-  selectedEntityIds: z.array(z.string().min(1)).optional(),
-});
 
 // ─── Router ───────────────────────────────────────────────────────────────────
 export function registerPlatformRoutes(app: import("express").Express): void {
   const router = Router();
+  const ops = staffOperationsFor(app);
+  for (const contract of Object.values(platformReads)) ops.register(contract.operation);
+  ops.register(platformOrganizationEdit);
+  ops.register(platformRestore);
+  ops.register(platformFinalizeDelete);
+  ops.register(platformMigrationBatch);
+  ops.register(createPlatformOrg);
+  ops.register(retryPlatformJob);
+  ops.register(platformReviewDecision);
+  ops.register(platformFinalizeMigration);
 
   /**
    * POST /api/platform/bootstrap-admin
@@ -431,7 +373,7 @@ export function registerPlatformRoutes(app: import("express").Express): void {
    */
   router.get("/orgs", requirePlatformOperatorOr404, async (_req: Request, res: Response) => {
     try {
-      const orgs = await getEditableOrganizations();
+      const orgs = await platformReads.organizations.nativeRead({});
       return res.json({ success: true, data: orgs });
     } catch (error) {
       console.error("[platform/orgs] list error:", error);
@@ -453,7 +395,7 @@ export function registerPlatformRoutes(app: import("express").Express): void {
         return res.status(400).json({ success: false, message: "Invalid organization ID." });
       }
 
-      const body = updateOrgBodySchema.safeParse(req.body);
+      const body = platformEditBody.safeParse(req.body);
       if (!body.success) {
         return res.status(400).json({
           success: false,
@@ -468,30 +410,9 @@ export function registerPlatformRoutes(app: import("express").Express): void {
       }
 
       try {
-        const result = await updateOrganizationForPlatform({
-          organizationId: params.data.orgId,
-          actorUserId: userId,
-          ...body.data,
-        });
-
-        await writePlatformAuditLog({
-          action: "org.update",
-          actorUserId: userId,
-          actorEmail,
-          req,
-          orgId: result.organization.id,
-          metadata: {
-            organizationId: result.organization.id,
-            previousName: result.previous.name,
-            newName: result.organization.name,
-            previousSlug: result.previous.slug,
-            newSlug: result.organization.slug,
-            previousArchiveState: result.previous.isArchived,
-            newArchiveState: result.organization.isArchived,
-          },
-        });
-
-        return res.json({ success: true, data: result.organization });
+        const result = await db.transaction(tx=>editPlatformOrganization({userId,email:actorEmail,ipAddress:req.ip,userAgent:req.get('user-agent')},
+          {organizationId:params.data.orgId,...body.data},tx));
+        return res.json({ success: true, data: result });
       } catch (error: any) {
         if (error instanceof OrganizationEditorError) {
           return res.status(error.statusCode).json({
@@ -520,7 +441,7 @@ export function registerPlatformRoutes(app: import("express").Express): void {
         return res.status(400).json({ success: false, message: "Invalid organization ID." });
       }
       try {
-        const preview = await getConfigurationCopyPreview(params.data.organizationId);
+        const preview = await platformReads.preview.nativeRead(params.data);
         return res.json({ success: true, data: preview });
       } catch (error: any) {
         if (error instanceof OrganizationConfigurationCopyError) {
@@ -539,7 +460,7 @@ export function registerPlatformRoutes(app: import("express").Express): void {
   router.get("/organization-copy-jobs", requirePlatformAdminOr404, async (req: Request, res: Response) => {
     try {
       const limit = Number.parseInt(String(req.query.limit ?? "10"), 10);
-      const jobs = await listRecentConfigurationCopyJobs(Number.isFinite(limit) ? limit : 10);
+      const jobs = await platformReads.jobs.nativeRead({limit:Number.isFinite(limit) ? limit : 10});
       return res.json({ success: true, data: jobs });
     } catch (error) {
       console.error("[platform/organization-copy-jobs] list error:", error);
@@ -555,11 +476,8 @@ export function registerPlatformRoutes(app: import("express").Express): void {
     if (!params.success) {
       return res.status(400).json({ success: false, message: "Invalid copy job ID." });
     }
-    const job = await getConfigurationCopyJob(params.data.jobId);
-    if (!job) {
-      return res.status(404).json({ success: false, message: "Copy job not found." });
-    }
-    return res.json({ success: true, data: job });
+    try { return res.json({success:true,data:await platformReads.job.nativeRead(params.data)}); }
+    catch (error) { if (error instanceof StaffOperationError) return res.status(error.status).json({success:false,message:error.message}); throw error; }
   });
 
   /**
@@ -580,15 +498,7 @@ export function registerPlatformRoutes(app: import("express").Express): void {
         return res.status(401).json({ success: false, message: "Unauthorized" });
       }
       try {
-        const result = await retryConfigurationCopyJob(params.data.jobId, userId);
-        await writePlatformAuditLog({
-          action: "org.configuration_copy.retry",
-          actorUserId: userId,
-          actorEmail,
-          req,
-          orgId: result.destinationOrganizationId,
-          metadata: { configurationCopy: result },
-        });
+        const result=await db.transaction(tx=>retryPlatformCopy({userId,email:actorEmail,ipAddress:req.ip,userAgent:req.get('user-agent')},params.data.jobId,tx),{isolationLevel:'serializable'});
         const status = result.status === "completed" ? 200 : 500;
         return res.status(status).json({ success: result.status === "completed", data: result, message: result.errorSummary ?? undefined });
       } catch (error: any) {
@@ -612,7 +522,7 @@ export function registerPlatformRoutes(app: import("express").Express): void {
       return res.status(400).json({ success: false, message: "organizationId query parameter is required." });
     }
     try {
-      const status = await customerContactMigrationService.getQuickBooksSourceStatus(organizationId);
+      const {status} = await platformReads.status.nativeRead({organizationId});
       return res.json({ success: true, data: status });
     } catch (error) {
       console.error("[platform/customer-contact-migrations/qb-source/status] error:", error);
@@ -697,7 +607,7 @@ export function registerPlatformRoutes(app: import("express").Express): void {
     }
     const limit = Number.parseInt(String(req.query.limit ?? "25"), 10);
     try {
-      const batches = await customerContactMigrationService.listBatches(organizationId, Number.isFinite(limit) ? limit : 25);
+      const batches = await platformReads.batches.nativeRead({organizationId,limit:Number.isFinite(limit) ? limit : 25});
       return res.json({ success: true, data: batches });
     } catch (error) {
       console.error("[platform/customer-contact-migrations] list error:", error);
@@ -714,27 +624,8 @@ export function registerPlatformRoutes(app: import("express").Express): void {
     if (!actorUserId) return res.status(401).json({ success: false, message: "Unauthorized" });
 
     try {
-      const result = await customerContactMigrationService.createBatch({
-        organizationId: parse.data.organizationId,
-        actorUserId,
-        sourceLabel: parse.data.sourceLabel,
-        quickBooksSourceSnapshotId: parse.data.quickBooksSourceSnapshotId,
-        qbSourceLabel: parse.data.qbSourceLabel,
-        quickBooksCustomers: parse.data.quickBooksCustomers,
-        infoFloCompanyCsv: parse.data.infoFloCompanyCsv,
-        infoFloCompanyFilename: parse.data.infoFloCompanyFilename,
-        infoFloContactsCsv: parse.data.infoFloContactsCsv,
-        infoFloContactsFilename: parse.data.infoFloContactsFilename,
-      });
-
-      await writePlatformAuditLog({
-        action: "customer_contact_migration.batch_created",
-        actorUserId,
-        actorEmail: (req.user as any)?.email ?? "unknown",
-        req,
-        orgId: parse.data.organizationId,
-        metadata: { batchId: result.batch.id, summary: result.summary },
-      });
+      const result = await db.transaction(tx=>createPlatformMigrationBatch({userId:actorUserId,email:(req.user as any)?.email,
+        ipAddress:req.ip,userAgent:req.get('user-agent')},parse.data,tx));
 
       return res.status(201).json({ success: true, data: result });
     } catch (error: any) {
@@ -753,54 +644,29 @@ export function registerPlatformRoutes(app: import("express").Express): void {
     if (!organizationId) return res.status(400).json({ success: false, message: "organizationId query parameter is required." });
 
     try {
-      const batch = await customerContactMigrationService.getBatch(organizationId, params.data.batchId);
-      if (!batch) return res.status(404).json({ success: false, message: "Migration batch not found." });
+      const batch = await platformReads.batch.nativeRead({organizationId,batchId:params.data.batchId});
       return res.json({ success: true, data: batch });
     } catch (error) {
       console.error("[platform/customer-contact-migrations] get error:", error);
+      if (error instanceof StaffOperationError) return res.status(error.status).json({success:false,message:error.message});
       return res.status(500).json({ success: false, message: "Failed to load migration batch." });
     }
   });
 
   router.post("/customer-contact-migrations/:batchId/review-decision", requirePlatformOperatorOr404, async (req: Request, res: Response) => {
     const params = migrationBatchParamsSchema.safeParse(req.params);
-    const body = migrationReviewDecisionSchema.safeParse(req.body);
+    const body = migrationDecisionBody.safeParse(req.body);
     if (!params.success) return res.status(400).json({ success: false, message: "Invalid batch ID." });
     if (!body.success) return res.status(400).json({ success: false, message: body.error.issues[0]?.message ?? "Invalid review decision." });
     const actorUserId = getUserId(req.user);
     if (!actorUserId) return res.status(401).json({ success: false, message: "Unauthorized" });
 
     try {
-      await customerContactMigrationService.applyReviewDecision({
-        organizationId: body.data.organizationId,
-        batchId: params.data.batchId,
-        recordType: body.data.recordType,
-        recordId: body.data.recordId,
-        action: body.data.action,
-        selectedEntityId: body.data.selectedEntityId,
-        selectedEntityIds: body.data.selectedEntityIds,
-        actorUserId,
-      });
-
-      const batch = await customerContactMigrationService.getBatch(body.data.organizationId, params.data.batchId);
-      await writePlatformAuditLog({
-        action: "customer_contact_migration.review_decision",
-        actorUserId,
-        actorEmail: (req.user as any)?.email ?? "unknown",
-        req,
-        orgId: body.data.organizationId,
-        metadata: {
-          batchId: params.data.batchId,
-          recordType: body.data.recordType,
-          recordId: body.data.recordId,
-          decision: body.data.action,
-          selectedEntityId: body.data.selectedEntityId,
-          selectedEntityIds: body.data.selectedEntityIds,
-        },
-      });
+      const batch=await db.transaction(tx=>reviewPlatformMigration({userId:actorUserId,email:(req.user as any)?.email,ipAddress:req.ip,userAgent:req.get('user-agent')},
+        {...body.data,batchId:params.data.batchId},tx),{isolationLevel:'serializable'});
       return res.json({ success: true, data: batch });
     } catch (error: any) {
-      const status = error?.statusCode ?? 500;
+      const status = error?.statusCode ?? error?.status ?? 500;
       console.error("[platform/customer-contact-migrations] review decision error:", error);
       return res.status(status).json({ success: false, message: error?.message ?? "Failed to save review decision." });
     }
@@ -825,34 +691,12 @@ export function registerPlatformRoutes(app: import("express").Express): void {
           allowUnresolvedSkips: body.data.allowUnresolvedSkips === true,
           stepUpAuthenticated: true,
         });
-        const result = await customerContactMigrationService.finalizeBatch(
-          body.data.organizationId,
-          params.data.batchId,
-          actorUserId,
-          body.data.confirmation,
-          body.data.allowUnresolvedSkips === true,
-        );
-
-        try {
-          await writePlatformAuditLog({
-            action: "customer_contact_migration.batch_finalized",
-            actorUserId,
-            actorEmail: (req.user as any)?.email ?? "unknown",
-            req,
-            orgId: body.data.organizationId,
-            metadata: { batchId: params.data.batchId, counts: result.counts },
-          });
-        } catch (auditError: any) {
-          console.error("[platform/customer-contact-migrations] post-finalize audit failed", {
-            organizationId: body.data.organizationId,
-            batchId: params.data.batchId,
-            message: auditError?.message ?? "Failed to write platform audit log.",
-          });
-        }
+        const result=await db.transaction(tx=>finalizePlatformMigration({userId:actorUserId,email:(req.user as any)?.email,ipAddress:req.ip,userAgent:req.get('user-agent')},
+          {organizationId:body.data.organizationId,batchId:params.data.batchId,allowUnresolvedSkips:body.data.allowUnresolvedSkips},body.data.confirmation,tx),{isolationLevel:'serializable'});
 
         return res.json({ success: true, data: result });
       } catch (error: any) {
-        const status = error?.statusCode ?? 500;
+        const status = error?.statusCode ?? error?.status ?? 500;
         const code = error?.code ?? (status === 404
           ? "BATCH_NOT_FOUND"
           : status === 409 && String(error?.message || "").includes("unresolved")
@@ -888,11 +732,11 @@ export function registerPlatformRoutes(app: import("express").Express): void {
     if (!params.success) return res.status(400).json({ success: false, message: "Invalid batch ID." });
     if (!organizationId) return res.status(400).json({ success: false, message: "organizationId query parameter is required." });
 
-    const batch = await customerContactMigrationService.getBatch(organizationId, params.data.batchId);
-    if (!batch) return res.status(404).json({ success: false, message: "Migration batch not found." });
-
-    const report = customerContactMigrationService.buildReportCsv(kind, params.data.batchId, batch);
-    if (!report) return res.status(400).json({ success: false, message: "Unknown report kind." });
+    const args = platformReads.report.operation.input.safeParse({organizationId,batchId:params.data.batchId,kind});
+    if (!args.success) return res.status(400).json({success:false,message:'Unknown report kind.'});
+    let report;
+    try { report = await platformReads.report.nativeRead(args.data); }
+    catch (error) { if (error instanceof StaffOperationError) return res.status(error.status).json({success:false,message:error.message}); throw error; }
     res.setHeader("Content-Type", report.contentType);
     res.setHeader("Content-Disposition", report.contentDisposition);
     return res.send(report.body);
@@ -930,54 +774,14 @@ export function registerPlatformRoutes(app: import("express").Express): void {
       const actorEmail = (req.user as any)?.email ?? "unknown";
 
       try {
-        if (shouldSeedConfiguration && sourceOrganizationId) {
-          await getConfigurationCopyPreview(sourceOrganizationId);
-        }
-
-        const result = await createOrgWithInvite({
-          name,
-          slug: resolvedSlug,
-          createdByUserId: userId,
-          ownerEmail,
-        });
-
+        const result=await db.transaction(tx=>provisionOrganization({userId,email:actorEmail,ipAddress:req.ip,userAgent:req.get('user-agent')},parse.data,tx),{isolationLevel:'serializable'});
+        res.set('Cache-Control','private, no-store');
         const inviteLink = `${getBaseUrl(req)}/accept-invite?token=${result.inviteToken}`;
         // Log domain+path only — never log the raw token
         console.log(`[platform/orgs] Invite link generated: ${getBaseUrl(req)}/accept-invite (token omitted)`);
 
-        await writePlatformAuditLog({
-          action: "org.create",
-          actorUserId: userId,
-          actorEmail,
-          req,
-          orgId: result.orgId,
-          metadata: {
-            orgId: result.orgId,
-            name,
-            slug: resolvedSlug,
-            ownerEmail: result.ownerEmail,
-            inviteCreated: true,
-          },
-        });
-
-        let configurationCopy = null;
-        if (shouldSeedConfiguration && sourceOrganizationId) {
-          configurationCopy = await copyOrganizationConfiguration({
-            sourceOrganizationId,
-            destinationOrganizationId: result.orgId,
-            requestedByUserId: userId,
-          });
-
-          await writePlatformAuditLog({
-            action: configurationCopy.status === "completed" ? "org.configuration_copy.completed" : "org.configuration_copy.failed",
-            actorUserId: userId,
-            actorEmail,
-            req,
-            orgId: result.orgId,
-            metadata: { configurationCopy },
-          });
-
-          if (configurationCopy.status !== "completed") {
+        const configurationCopy=result.configurationCopy;
+          if (configurationCopy && configurationCopy.status !== "completed") {
             return res.status(500).json({
               success: false,
               code: "CONFIGURATION_COPY_FAILED",
@@ -991,19 +795,6 @@ export function registerPlatformRoutes(app: import("express").Express): void {
               },
             });
           }
-        } else {
-          await db
-            .update(organizations)
-            .set({
-              settings: { setupStatus: "READY" },
-              updatedAt: new Date(),
-            } as any)
-            .where(eq(organizations.id, result.orgId));
-
-          // The setup-status write intentionally replaces the initial settings
-          // object, so restore the canonical routing settings afterwards.
-          assertProductionMapReady(await ensureProductionMapForOrg(result.orgId));
-        }
 
         return res.status(201).json({
           success: true,
@@ -1073,99 +864,10 @@ export function registerPlatformRoutes(app: import("express").Express): void {
       }
 
       try {
-        // Get org details
-        const [org] = await db
-          .select({
-            id: organizations.id,
-            slug: organizations.slug,
-            name: organizations.name,
-            deleteState: organizations.deleteState,
-          })
-          .from(organizations)
-          .where(eq(organizations.id, orgId))
-          .limit(1);
-
-        if (!org) {
-          return res.status(404).json({ success: false, message: "Organization not found" });
-        }
-
-        // Validate org is in pending_delete state
-        if (org.deleteState !== 'pending_delete') {
-          return res.status(409).json({
-            success: false,
-            code: "ORG_NOT_PENDING_DELETE",
-            message: `Organization is in ${org.deleteState} state, must be pending_delete to finalize`,
-            deleteState: org.deleteState,
-          });
-        }
-
-        // Extract IP and user agent
-        const ip = req.ip || req.socket.remoteAddress || 'unknown';
-        const userAgent = req.get('user-agent') || 'unknown';
-
-        // Update org to soft_deleted state
-        await db
-          .update(organizations)
-          .set({
-            deleteState: 'soft_deleted',
-            deletedAt: new Date(),
-            deletedByUserId: userId,
-            deleteConfirmedAt: new Date(),
-            deleteConfirmedByUserId: userId,
-            deletedIp: ip,
-            deletedUserAgent: userAgent,
-          })
-          .where(eq(organizations.id, orgId));
-
-        // Audit log
-        await db.insert(auditLogs).values({
-          organizationId: orgId,
-          userId,
-          actionType: "org.delete.finalized",
-          entityType: "organization",
-          entityId: orgId,
-          description: `Organization "${org.slug}" soft-deleted by platform admin`,
-          newValues: {
-            deleteState: 'soft_deleted',
-            orgSlug: org.slug,
-            orgName: org.name,
-            ip,
-            userAgent,
-          },
-        });
-
-        // Platform audit log
-        await writePlatformAuditLog({
-          action: "org.delete.finalized",
-          actorUserId: userId,
-          actorEmail,
-          req,
-          metadata: {
-            orgId,
-            orgSlug: org.slug,
-            orgName: org.name,
-          },
-        });
-
-        // Notify devs (critical priority)
-        await notifyDevCritical(
-          'org.delete.finalized',
-          `Organization "${org.slug}" (${org.name}) soft-deleted by platform admin ${actorEmail}`,
-          {
-            orgId,
-            orgSlug: org.slug,
-            orgName: org.name,
-            platformAdminId: userId,
-            platformAdminEmail: actorEmail,
-          }
-        );
-
-        return res.json({
-          success: true,
-          message: `Organization "${org.slug}" has been soft-deleted and is no longer accessible`,
-          deleteState: 'soft_deleted',
-        });
+        return res.json(await withOperationalEventScope(()=>db.transaction(tx=>transitionPlatformOrganization('finalize-delete',
+          {userId,email:actorEmail,ipAddress:req.ip || req.socket.remoteAddress,userAgent:req.get('user-agent')},orgId,tx))));
       } catch (error: any) {
+        if(error instanceof StaffOperationError) return res.status(error.status).json({success:false,message:error.message,...(error instanceof PlatformLifecycleConflict && {code:error.code,deleteState:error.deleteState})});
         console.error("[Platform] Finalize delete error:", error);
         return res.status(500).json({ success: false, message: "Failed to finalize organization deletion" });
       }
@@ -1191,98 +893,10 @@ export function registerPlatformRoutes(app: import("express").Express): void {
       }
 
       try {
-        // Get org details
-        const [org] = await db
-          .select({
-            id: organizations.id,
-            slug: organizations.slug,
-            name: organizations.name,
-            deleteState: organizations.deleteState,
-          })
-          .from(organizations)
-          .where(eq(organizations.id, orgId))
-          .limit(1);
-
-        if (!org) {
-          return res.status(404).json({ success: false, message: "Organization not found" });
-        }
-
-        // Validate org is soft_deleted or pending_delete
-        if (org.deleteState === 'active') {
-          return res.status(409).json({
-            success: false,
-            code: "ORG_ALREADY_ACTIVE",
-            message: "Organization is already active",
-          });
-        }
-
-        // Restore org to active state (clear delete tracking fields)
-        await db
-          .update(organizations)
-          .set({
-            deleteState: 'active',
-            deleteRequestedAt: null,
-            deleteRequestedByUserId: null,
-            deleteConfirmedAt: null,
-            deleteConfirmedByUserId: null,
-            deletedAt: null,
-            deletedByUserId: null,
-            deleteReason: null,
-            deletedIp: null,
-            deletedUserAgent: null,
-          })
-          .where(eq(organizations.id, orgId));
-
-        // Audit log
-        await db.insert(auditLogs).values({
-          organizationId: orgId,
-          userId,
-          actionType: "org.delete.restored",
-          entityType: "organization",
-          entityId: orgId,
-          description: `Organization "${org.slug}" restored by platform admin`,
-          newValues: {
-            deleteState: 'active',
-            orgSlug: org.slug,
-            orgName: org.name,
-          },
-        });
-
-        // Platform audit log
-        await writePlatformAuditLog({
-          action: "org.delete.restored",
-          actorUserId: userId,
-          actorEmail,
-          req,
-          metadata: {
-            orgId,
-            orgSlug: org.slug,
-            orgName: org.name,
-          },
-        });
-
-        // Notify devs
-        await notifyDev({
-          eventName: 'org.delete.restored',
-          priority: 'high',
-          organizationId: orgId,
-          userId,
-          message: `Organization "${org.slug}" (${org.name}) restored by platform admin ${actorEmail}`,
-          metadata: {
-            orgId,
-            orgSlug: org.slug,
-            orgName: org.name,
-            platformAdminId: userId,
-            platformAdminEmail: actorEmail,
-          },
-        });
-
-        return res.json({
-          success: true,
-          message: `Organization "${org.slug}" has been restored and is now accessible`,
-          deleteState: 'active',
-        });
+        return res.json(await withOperationalEventScope(()=>db.transaction(tx=>transitionPlatformOrganization('restore',
+          {userId,email:actorEmail,ipAddress:req.ip || req.socket.remoteAddress,userAgent:req.get('user-agent')},orgId,tx))));
       } catch (error: any) {
+        if(error instanceof StaffOperationError) return res.status(error.status).json({success:false,message:error.message,...(error instanceof PlatformLifecycleConflict && {code:error.code})});
         console.error("[Platform] Restore org error:", error);
         return res.status(500).json({ success: false, message: "Failed to restore organization" });
       }

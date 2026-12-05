@@ -341,6 +341,7 @@ export type PortalGroupedStripePaymentIntentResult = PortalGroupedStripePaymentI
 };
 
 export type PortalStripeConfirmDto = {
+  allocation: 'posted' | 'held' | 'not_posted' | 'unknown';
   payment: PortalInvoicePaymentDto | null;
   paymentStatus?: string;
   invoice: InvoicePortalDto;
@@ -2420,16 +2421,41 @@ export async function validatePortalGroupedStripePayment(req: Request) {
   await requirePortalAction(req, "payment");
   return validateGroupedStripePayment(portalGroupedPaymentAccess(req));
 }
+/** Both entry points release only the selected linked batch, never other claims on its invoices. */
+export async function preparePortalPreviewBatchRelease(req:Request,batch:typeof customerPaymentBatches.$inferSelect,invoiceIds:string[]) {
+  const {organizationId,customerId}=getPortalScope(req);
+  const ids=batch.providerEvidence.allocations as {invoiceId:string}[]|undefined;
+  if (!req.staffPortalPreview || batch.organizationId!==organizationId || batch.customerId!==customerId || batch.providerEvidence.portal!==true ||
+      !batch.stripePaymentIntentId || !batch.stripeAccountId || !ids || ids.length!==invoiceIds.length ||
+      new Set(invoiceIds).size!==ids.length || !ids.every(a=>invoiceIds.includes(a.invoiceId))) throw new PortalAccessError(409,'Select one complete linked portal batch for release.');
+  const guard=()=>requirePortalAction(req,'payment');await guard();
+  let persist:((tx:import('../operations').StaffOperationTransaction)=>Promise<void>)|undefined;
+  const result=await recoverStripeInvoiceClaims({organizationId,customerId,invoiceIds,cancelUnfunded:true,reviewedBatch:{id:batch.id,intentId:batch.stripePaymentIntentId,
+    account:batch.stripeAccountId,currency:batch.currency,amountCents:batch.amountCents,reauthorize:guard,defer:save=>{persist=save;}}});
+  if(result.recovered!==1 || !persist) throw new PortalAccessError(409,'Cancellation not verified.');
+  const save=persist;
+  return async(tx:import('../operations').StaffOperationTransaction)=>{await guard();await save(tx);return result;};
+}
 export async function recoverPortalGroupedStripePayment(req: Request) {
   await requirePortalAction(req, "payment");
   const scope = getPortalScope(req);
   const selected = z.object({ invoiceIds: z.array(z.string().min(1)).min(1).max(50) }).parse(req.body);
   const access = portalGroupedPaymentAccess(req);
   for (const id of selected.invoiceIds) await access.authorizeInvoice(id);
+  if (req.staffPortalPreview) {
+    // Preview may release one linked, fully selected portal batch. Never sweep
+    // unrelated claims or resume an unlinked intent under customer credentials.
+    const batches=await db.select().from(customerPaymentBatches).where(and(eq(customerPaymentBatches.organizationId,scope.organizationId),
+      eq(customerPaymentBatches.customerId,scope.customerId),eq(customerPaymentBatches.provider,'stripe'),eq(customerPaymentBatches.status,'pending'),
+      sql`${customerPaymentBatches.providerEvidence}->'allocations' @> ${JSON.stringify([{invoiceId:selected.invoiceIds[0]}])}::jsonb`));
+    const [batch]=batches;
+    if(batches.length!==1) throw new PortalAccessError(409,'Select one complete linked portal batch for release.');
+    return db.transaction(await preparePortalPreviewBatchRelease(req,batch,selected.invoiceIds));
+  }
   return recoverStripeInvoiceClaims({ organizationId: scope.organizationId, customerId: scope.customerId,
     invoiceIds: selected.invoiceIds, cancelUnfunded: true });
 }
-export async function confirmPortalStripePayment(req: Request, invoiceId: string): Promise<PortalStripeConfirmDto | null> {
+export async function confirmPortalStripePayment(req: Request, invoiceId: string, reviewed?: {attemptId:string;amountCents:number;currency:string}): Promise<PortalStripeConfirmDto | null> {
   await requirePortalAction(req, "payment");
   const scope = getPortalScope(req);
   const invoice = await getPortalInvoiceForPayment(scope, invoiceId);
@@ -2447,7 +2473,7 @@ export async function confirmPortalStripePayment(req: Request, invoiceId: string
   const piStatus = String((pi as any).status || "").toLowerCase();
   const metadata = ((pi as any).metadata || {}) as Record<string, any>;
 
-  if (String(metadata.organizationId || "") !== scope.organizationId || String(metadata.invoiceId || "") !== invoice.id) {
+  if (pi.id !== paymentIntentId || String(metadata.organizationId || "") !== scope.organizationId || String(metadata.invoiceId || "") !== invoice.id) {
     throw new PortalAccessError(404, "Not found");
   }
 
@@ -2478,23 +2504,36 @@ export async function confirmPortalStripePayment(req: Request, invoiceId: string
     (attempt ? attempt.stripeAccountId : contextMetadata?.stripeAccountId) !== stripeAccountId) {
     throw new PortalAccessError(409, "Payment billing context changed");
   }
-  if (attempt) assertStripeAttemptIntent(attempt as any, pi);
+  if (attempt) {
+    if (piStatus !== 'succeeded') assertStripeAttemptIntent(attempt as any, pi);
+    else if (metadata.stripePaymentAttemptId !== attempt.id || metadata.stripeAccountId !== attempt.stripeAccountId) {
+      throw new PortalAccessError(409,'Payment attempt identity changed.');
+    }
+  }
+  if (reviewed) {
+    if (!attempt || attempt.channel !== 'portal' || attempt.id !== reviewed.attemptId || attempt.amountCents !== reviewed.amountCents || attempt.currency.toUpperCase() !== reviewed.currency) {
+      throw new PortalAccessError(409, 'Reviewed attempt changed.');
+    }
+  }
+  if (req.staffPortalPreview) await requirePortalAction(req, 'payment');
   if (piStatus !== "succeeded" && !['succeeded', 'captured'].includes(String(payment?.status))) {
     assertPortalInvoicePayable(invoice, await loadPortalInvoicePaymentRows(scope.organizationId, invoice.id));
   }
+  let allocation:PortalStripeConfirmDto['allocation']='not_posted';
   if (["succeeded", "payment_failed", "requires_payment_method", "canceled"].includes(piStatus)) {
     const type = piStatus === 'succeeded' ? 'payment_intent.succeeded'
       : piStatus === 'canceled' ? 'payment_intent.canceled' : 'payment_intent.payment_failed';
-    await captureAndApplyStripeObservation({
+    const receipt=await captureAndApplyStripeObservation({
       eventId: `stripe-portal-confirm:v3:${paymentIntentId}:${type}`, type,
       organizationId: scope.organizationId, invoiceId: invoice.id, paymentIntentId,
       paymentAttemptId: attempt?.id || (payment?.metadata as any)?.stripePaymentAttemptId || null,
-      stripeAccountId, amountCents: Number(pi.amount_received), currency: pi.currency, occurredAt: new Date(),
+      stripeAccountId, providerPayerId:metadata.customerId ?? null, amountCents: Number(pi.amount_received), currency: pi.currency, occurredAt: new Date(),
     });
+    if (piStatus==='succeeded') allocation=receipt.reconciliationRequired?'held':receipt.processed && receipt.effect==='succeeded'?'posted':'unknown';
   }
   const updatedPayment = (await loadPortalInvoicePaymentRows(scope.organizationId, invoice.id))
     .find(row => row.stripePaymentIntentId === paymentIntentId);
-  if (!updatedPayment) return { payment: null, paymentStatus: piStatus, invoice: await refreshPortalInvoiceDto(req, invoice.id) };
+  if (!updatedPayment) return { allocation:allocation==='posted'?'unknown':allocation, payment: null, paymentStatus: piStatus, invoice: await refreshPortalInvoiceDto(req, invoice.id) };
 
   if (String(updatedPayment.status || "").toLowerCase() === "succeeded") {
     try {
@@ -2525,6 +2564,7 @@ export async function confirmPortalStripePayment(req: Request, invoiceId: string
   }
 
   return {
+    allocation,
     payment: mapPayment(updatedPayment),
     paymentStatus: piStatus,
     invoice: await refreshPortalInvoiceDto(req, invoice.id),
@@ -2535,7 +2575,10 @@ export async function confirmPortalStripePayment(req: Request, invoiceId: string
  * finalizeStripeCustomerPaymentBatch so browser and signed webhook converge. */
 export async function confirmPortalGroupedStripePayment(req: Request): Promise<PortalGroupedStripeConfirmDto> {
   await requirePortalAction(req, "payment");
-  return confirmGroupedStripePayment(portalGroupedPaymentAccess(req));
+  return confirmGroupedStripePayment({...portalGroupedPaymentAccess(req),...(req.staffPortalPreview && {reauthorize:async(batch:typeof customerPaymentBatches.$inferSelect)=>{
+    if (batch.providerEvidence.portal!==true) throw new PortalAccessError(404,'Payment not found.');
+    await requirePortalAction(req,'payment');
+  }})});
 }
 async function visiblePortalInvoicePdf(req: Request, invoiceId: string) {
   const scope = getPortalScope(req);

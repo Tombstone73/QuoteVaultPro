@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
 import { isStaffLinkDelivery } from '../../../operations/staffLinkDelivery';
+import {hasOwnerInvite} from '../../../operations/ownerInviteDelivery';
+import { isBrowserDelivery, type BrowserSession } from '../../../operations/nativeBrowserDelivery';
 import { isPartialBatch, staffBatchSummary } from '../../../operations/staffBatchReceipt';
 import { isDeepStrictEqual } from 'node:util';
 import { and, eq } from 'drizzle-orm';
@@ -15,7 +17,7 @@ import { ExecutionPlanError, type ExecutionCommandDefinition } from './types';
 import { withOperationalEventScope } from '../../operationalDependencyEvents';
 
 export async function runNativeReview(registry: StaffOperationRegistry, actor: StaffOperationActor, conversationId: string, turnId: string,
-  review: NativeReview, context: AssistantContextEnvelope, confirmation?: {planId: string; token: string; expectedVersion: number; humanChallenge?: string}) {
+  review: NativeReview, context: AssistantContextEnvelope, confirmation?: {planId: string; token: string; expectedVersion: number; humanChallenge?: string; browserSession?: BrowserSession}) {
   const stale = () => new ExecutionPlanError('PLAN_STALE', 'The operation or its reviewed state changed. Request a fresh proposal.');
   const transaction = () => db.transaction(async tx => {
     const owner = {...actor, conversationId, turnId};
@@ -51,9 +53,9 @@ export async function runNativeReview(registry: StaffOperationRegistry, actor: S
       revalidate: async () => { await current(); return {valid: true}; },
       execute: async () => {
         const writerResult = await registry.execute(review.operation, {...sourceActor, confirmedReview: confirmation && {
-          planId: confirmation.planId, operation: review.operation, version: review.snapshot.version, revision: review.snapshot.revision,
+          planId: confirmation.planId, operation: review.operation, version: review.snapshot.version, revision: review.snapshot.revision, browserSession:confirmation.browserSession,
         }}, review.snapshot.input, tx, {humanChallenge:confirmation?.humanChallenge});
-        if (isStaffLinkDelivery(writerResult)) deliveryHandle = writerResult;
+        if (isStaffLinkDelivery(writerResult) || isBrowserDelivery(writerResult) || hasOwnerInvite(writerResult)) deliveryHandle = writerResult;
         const summary = staffBatchSummary(writerResult)??`Completed ${review.operation}.`;
         const partial = isPartialBatch(writerResult);
         return {status: partial ? 'partially_failed' : 'succeeded', summary, steps: [{commandName: review.operation, commandVersion: review.snapshot.version, status: partial ? 'failed' : 'succeeded', summary}]};
@@ -78,7 +80,7 @@ export async function runNativeReview(registry: StaffOperationRegistry, actor: S
         if (!used || plan.contextHash !== createHash('sha256').update(JSON.stringify(context)).digest('hex')) throw stale();
       }
       const executed = await service.confirmAndExecute(scope, {planId:confirmation.planId, expectedVersion:confirmation.expectedVersion,token:confirmation.token,context});
-      return {kind: 'executed' as const, ...executed, deliveryHandle: executed.plan.status === 'succeeded' ? deliveryHandle : undefined};
+      return {kind: 'executed' as const, ...executed, deliveryHandle: executed.plan.status === 'succeeded' || (executed.plan.status === 'partially_failed' && hasOwnerInvite(deliveryHandle)) ? deliveryHandle : undefined};
     }
     await current();
     plan ??= await service.createPlan(scope, {conversationId, turnId, nativeReviewPlanId: review.proposalId, context, arguments: review, commandName: nativeReviewAction});

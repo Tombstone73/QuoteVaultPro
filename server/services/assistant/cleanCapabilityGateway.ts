@@ -2,7 +2,7 @@ import { z } from 'zod';
 import type { AssistantToolExecutionAudit } from './orchestration';
 import type { AssistantOperatorToolExecutor, AssistantOperatorTrustedContext } from './operatorRuntime';
 import { readInputJsonSchema } from './readToolDescriptor';
-import { StaffInputValidationError, StaffOperationError, type StaffOperationActor, type StaffOperationRegistry } from '../../operations';
+import { StaffInputValidationError, StaffOperationError, StaffOperationUnavailable, type StaffOperationActor, type StaffOperationRegistry } from '../../operations';
 import { makeNativeOperationCard } from './execution/nativeOperationReview';
 import type { NativeHistoryCheck } from '@shared/assistantOperatorEvidence';
 import { captureCatalogCheck, captureInspectCheck } from './nativeHistoryAuthority';
@@ -34,6 +34,7 @@ function staffActor(context: AssistantOperatorTrustedContext): StaffOperationAct
   return { ...context.scope, organizationRole: context.actor.organizationRole ?? null, email: context.actor.email,
     currentOrderId: context.context?.entityType === 'order' ? context.context.entityId ?? undefined : undefined,
     previewReads: context.actor.userId === context.scope.userId ? context.actor.previewReads : undefined,
+    platformSession: context.actor.userId === context.scope.userId ? context.actor.platformSession : undefined,
     permissions: context.permissions, releasedDataset: releasedObservation(context), sourceContext: { conversationId: context.conversationId, activeAttachmentIds: context.activeAttachmentIds ?? [] } };
 }
 
@@ -78,7 +79,7 @@ export function createCleanCapabilityGateway(options: {
             if (!inspect.safeParse(args).success) return rejected;
              const spec = await staff.inspect(id, actor);
              options.recordHistoryCheck?.(captureInspectCheck(id,spec));
-             return success({...spec, inputSchema: staff.dispatchInput(id, actor) ?? spec.inputSchema, name: id, kind: spec.kind === 'protected' ? 'preparation' : 'read', confirmation: spec.kind === 'protected' ? 'GO after review' : 'not_required'});
+             return success({...spec, name: id, kind: spec.kind === 'protected' ? 'preparation' : 'read', confirmation: spec.kind === 'protected' ? 'GO after review' : 'not_required'});
           }
           const parsed = dispatch.safeParse(args);
           if (!parsed.success) return rejected;
@@ -102,6 +103,7 @@ export function createCleanCapabilityGateway(options: {
             ? {kind: 'review', operation: id, proposalId: card.plan.proposalId} : {kind: 'blocked'});
           return { toolName: id, status: 'succeeded', presentation: { cards: [card] } };
          } catch (err) {
+           if (err instanceof StaffOperationUnavailable) return rejected;
           if (err instanceof StaffInputValidationError) return { toolName: id, status: 'rejected', warning: err.message,
             validationIssuePaths: err.issues.map(issue => issue.path), validationIssueCodes: err.issues.map(issue => issue.code) };
           // Unlike structural validation, domain errors can describe protected row state.

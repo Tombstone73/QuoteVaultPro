@@ -38,7 +38,7 @@ import {
   type NormalizedContactSource,
 } from "./matching";
 
-type DbClient = typeof db;
+type DbClient = typeof db | import('../../operations').StaffOperationTransaction;
 type CsvReportKind = "completed-mappings" | "exceptions" | "rejected-records" | "conflicts" | "failed-records";
 type ReviewRecordType = "company" | "contact";
 type ReviewDecisionAction = "accept_proposed" | "choose_existing" | "create_new" | "select_staged" | "consolidate_staged" | "link_company" | "ignore";
@@ -598,7 +598,7 @@ const unresolvedCompanyStatuses = new Set(["ambiguous", "failed"]);
 const unresolvedContactStatuses = new Set(["ambiguous_person", "company_missing", "failed"]);
 const unresolvedRelationshipStatuses = new Set(["ambiguous", "failed"]);
 
-function firstCandidateId(row: { matchCandidatesJson?: unknown }): string | null {
+export function firstCandidateId(row: { matchCandidatesJson?: unknown }): string | null {
   const candidates = Array.isArray(row.matchCandidatesJson) ? row.matchCandidatesJson as Array<Record<string, unknown>> : [];
   const sorted = [...candidates].sort((a, b) => Number(b.score ?? 0) - Number(a.score ?? 0));
   const id = sorted[0]?.id;
@@ -1640,9 +1640,9 @@ export class CustomerContactMigrationService {
       .limit(1);
     if (!batch) return null;
     const [companyRows, contactRows, relationshipRows] = await Promise.all([
-      this.dbClient.select().from(customerContactImportCompanyRecords).where(eq(customerContactImportCompanyRecords.batchId, batch.id)).orderBy(customerContactImportCompanyRecords.rowNumber),
-      this.dbClient.select().from(customerContactImportContactRecords).where(eq(customerContactImportContactRecords.batchId, batch.id)).orderBy(customerContactImportContactRecords.rowNumber),
-      this.dbClient.select().from(customerContactImportRelationshipRecords).where(eq(customerContactImportRelationshipRecords.batchId, batch.id)).orderBy(customerContactImportRelationshipRecords.createdAt),
+      this.dbClient.select().from(customerContactImportCompanyRecords).where(and(eq(customerContactImportCompanyRecords.organizationId, organizationId), eq(customerContactImportCompanyRecords.batchId, batch.id))).orderBy(customerContactImportCompanyRecords.rowNumber),
+      this.dbClient.select().from(customerContactImportContactRecords).where(and(eq(customerContactImportContactRecords.organizationId, organizationId), eq(customerContactImportContactRecords.batchId, batch.id))).orderBy(customerContactImportContactRecords.rowNumber),
+      this.dbClient.select().from(customerContactImportRelationshipRecords).where(and(eq(customerContactImportRelationshipRecords.organizationId, organizationId), eq(customerContactImportRelationshipRecords.batchId, batch.id))).orderBy(customerContactImportRelationshipRecords.createdAt),
     ]);
     const reviewContext = await buildBatchReviewContext(this.dbClient, organizationId, { companyRows, contactRows, relationshipRows });
     return { batch, companyRows, contactRows, relationshipRows, finalizePreview: buildFinalizePreviewCounts({ companyRows, contactRows, relationshipRows }), reviewContext };
@@ -1769,6 +1769,7 @@ export class CustomerContactMigrationService {
               .set({ ...dependentPatch, updatedAt: now })
               .where(and(
                 eq(customerContactImportContactRecords.batchId, input.batchId),
+                eq(customerContactImportContactRecords.organizationId, input.organizationId),
                 inArray(customerContactImportContactRecords.id, dependentContactIds),
                 eq(customerContactImportContactRecords.status, "company_pending"),
               ));
@@ -1812,6 +1813,7 @@ export class CustomerContactMigrationService {
           })
           .where(and(
             eq(customerContactImportRelationshipRecords.batchId, input.batchId),
+            eq(customerContactImportRelationshipRecords.organizationId, input.organizationId),
             eq(customerContactImportRelationshipRecords.contactRecordId, input.recordId),
           ));
       }

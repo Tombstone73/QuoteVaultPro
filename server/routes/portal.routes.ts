@@ -38,6 +38,7 @@ import { isSupabaseConfigured, SupabaseStorageService } from "../supabaseStorage
 import { resolveLocalStoragePath } from "../services/localStoragePath";
 import { isStaffPortalPreviewReadMethod } from "../services/staffPortalPreviewService";
 import { authorizeStaffPreviewPayment } from "../middleware/authorizeStaffPreviewPayment";
+import { registerPortalPreviewReconciliation } from '../operations/portalPreviewReconciliation';
 import { PortalProductPriceError, previewPortalStorefrontPrice } from "../services/portalStorefront.service";
 import { mountPortalPreviewReads } from '../operations/portalPreviewReads';
 import { staffOperationsFor } from '../operations';
@@ -346,6 +347,7 @@ export function registerPortalRoutes(
   },
 ): void {
   const { isAuthenticated, portalContext, tenantContext } = middleware;
+  registerPortalPreviewReconciliation(staffOperationsFor(app));
   const { getPortalSession, getPortalDashboard, getPortalProfile, getPortalCustomerStatement, listPortalInvoices, getPortalInvoice,
     listPortalInvoiceFiles, listPortalInvoicePayments, listPortalOrders, getPortalOrder, listPortalOrderFiles, listPortalQuotes, getPortalQuote,
     listPortalQuoteFiles, listPortalProofs, getPortalProof, getPortalStorefrontProduct, listPortalStorefrontProducts } = mountPortalPreviewReads(staffOperationsFor(app));

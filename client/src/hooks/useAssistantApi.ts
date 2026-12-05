@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { isPurchasingCommand } from "@shared/purchasingAssistantCommands";
+import { isNativeBrowserRoute } from '@shared/nativeBrowserRoutes';
 import { apiRequest, ApiRequestError } from "@/lib/queryClient";
 import { invalidateFulfillment } from "./useFulfillment";
 import { ASSISTANT_MESSAGE_MAX_CONTENT_CHARS, ASSISTANT_MESSAGE_TOO_LONG_MESSAGE } from "@shared/assistantContracts";
@@ -272,9 +273,11 @@ export function useConfirmAssistantQuoteInternalNote(onPrivateLink?: (url: strin
         context,
         ...(humanChallenge && {humanChallenge}),
       });
-      const data = unwrap<{ plan?: unknown; result?: unknown; staffDelivery?: { url?: unknown } }>(await response.json());
+      const data = unwrap<{ plan?: unknown; result?: unknown; staffDelivery?: { url?: unknown }; ownerInvite?:unknown; browserDelivery?: {route?:unknown} }>(await response.json());
+      if (isNativeBrowserRoute(data.browserDelivery?.route)) window.location.assign(data.browserDelivery.route);
       const url = data.staffDelivery?.url;
       if (typeof url === 'string' && /^\/shared\/reports\/[A-Za-z0-9_-]{43}$/.test(url)) onPrivateLink?.(url);
+      if (typeof data.ownerInvite === 'string' && /^\/accept-invite\?token=[a-f0-9]{64}$/.test(data.ownerInvite)) onPrivateLink?.(data.ownerInvite);
       // Mutation cache and persisted workspace plan contain only the receipt.
       return { plan: data.plan, result: data.result };
     },

@@ -103,7 +103,7 @@ export function mountPortalPreviewReads(ops: StaffOperationRegistry) {
   register({ id: 'portal.preview.payment_handoff', description: 'Open attended invoice checkout in the active platform-developer preview. Does not initiate or submit payment.',
     input: empty, transports: [get('preview/handoff/payment')], available: paymentAllowed, authorize,
     read: async actor => { if (!await paymentAllowed(actor)) throw new StaffOperationError(403,'Preview payment unavailable.');
-      return {browserOnly:true,href:'/portal/invoices',instruction:'Select the invoice or invoices in the portal and use its attended payment controls.'}; } });
+      return {browserOnly:true,href:'/portal/invoices',instruction:'Checkout requires a permitted customer sign-in. Card entry and any bank authentication stay in the customer browser. Preview cannot authorize payment.'}; } });
   return {
     getPortalSession: list('session', ['me'], portal.getPortalSession), getPortalDashboard: list('dashboard', ['dashboard'], portal.getPortalDashboard),
     getPortalProfile: list('profile', ['profile'], portal.getPortalProfile), getPortalCustomerStatement: list('statement', ['statement'], portal.getPortalCustomerStatement),

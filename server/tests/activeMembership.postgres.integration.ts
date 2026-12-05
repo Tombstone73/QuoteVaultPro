@@ -1,16 +1,19 @@
 import { randomUUID } from 'node:crypto';
 import express from 'express';
+import session from 'express-session';
+import { z } from 'zod';
 import request from 'supertest';
 import { expect, test } from '@jest/globals';
 import { and, eq } from 'drizzle-orm';
 import { assistantStructuredCardSchema } from '@shared/assistantContracts';
-import { listSettings, organizationAiSettings, organizations, userOrganizations, users } from '@shared/schema';
+import { aiIdempotencyRecords, listSettings, organizationAiSettings, organizations, userOrganizations, users } from '@shared/schema';
 import { db } from '../db';
 import { DEFAULT_ORGANIZATION_ID, optionalTenantContext, tenantContext } from '../tenantContext';
 import { registerOrganizationRoutes } from '../routes/organization.routes';
 import { registerAssistantExecutionRoutes } from '../routes/assistantExecution.routes';
 import { registerMeRoutes } from '../routes/me';
-import { staffOperationsFor } from '../operations';
+import { defineStaffProtected, StaffOperationError, staffOperationsFor } from '../operations';
+import { defineBrowserHandoff } from '../operations/nativeBrowserDelivery';
 import { hasCurrentStaffMembership } from '../operations/currentStaffMembership';
 import { createCleanCapabilityGateway } from '../services/assistant/cleanCapabilityGateway';
 import { runNativeReview } from '../services/assistant/execution/nativeOperationExecution';
@@ -121,6 +124,71 @@ test('browser bootstrap and reviewed preference share effects without moving an 
   expect(committed.map(m=>[m.organizationId,m.isDefault])).toEqual(browserFlags);
   expect((await db.select().from(users).where(eq(users.id,user)))[0].lastActiveOrgId).toBeNull();
   expect((await db.select().from(userOrganizations).where(eq(userOrganizations.userId,other)))[0]).toMatchObject({organizationId:outside,isDefault:true});
+},120000);
+
+test('only an attended membership selection redeems the scoped GO cookie', async () => {
+  const [user, other, a, b, outside]=Array.from({length:5},()=>randomUUID());
+  await db.insert(organizations).values([a,b,outside].map(id=>({id,slug:id,name:`Private ${id}`})));
+  await db.insert(users).values([{id:user},{id:other}]);
+  await db.insert(userOrganizations).values([user,other].flatMap(userId=>[a,b].map(organizationId=>({userId,organizationId,role:'member' as const}))));
+  await db.insert(organizationAiSettings).values([a,b].map(orgId=>({orgId,isEnabled:true,assistantEnabled:true})));
+  const app=express();app.use(express.json());
+  const store=new session.MemoryStore();
+  const login=(sid:string,id:string)=>store.set(sid,{cookie:new session.Cookie(),passport:{user:id}} as session.SessionData);
+  login('first-browser',user);login('different-browser',user);
+  app.use((req,_res,next)=>{Object.assign(req,{user:{id:req.get('test-user')??user},isAuthenticated:()=>true,sessionStore:store,sessionID:req.get('test-session')??'first-browser'});next();});
+  registerMeRoutes(app);registerAssistantExecutionRoutes(app,{isAuthenticated:(_q,_s,n)=>n(),tenantContext});
+  const http=request(app), path='/api/me/active-org', registry=staffOperationsFor(app),op='organization.openMembershipSelector';
+  const actor={userId:user,organizationId:a,organizationRole:'member',permissions:['assistant.internal_staff']};
+  const gateway=createCleanCapabilityGateway({vision:false,staffOperations:registry});
+  expect((await http.get('/api/me/orgs').expect(200)).body.data.orgs.map((m:any)=>m.id).sort()).toEqual([a,b].sort());
+  await http.post(path).send({orgId:outside}).expect(404);
+  await http.post(path).send({orgId:a,userId:other}).expect(200,{success:true,data:{lastActiveOrgId:a}});
+  await expect(registry.preview(op,actor,{orgId:b})).rejects.toMatchObject({status:400});
+  const review=await dispatchNativeGoFixture(app,gateway,actor,op,{}), go=await review.go().expect(200);
+  expect(go.body.data.browserDelivery).toEqual({route:'/select-org?reviewed=1'});
+  const header=go.get('Set-Cookie')![0],cookie=header.split(';')[0];
+  expect(header).toMatch(/HttpOnly/);expect(header).toMatch(/SameSite=Strict/);
+  for(const value of [b,'Private ',cookie.split('=')[1],'first-browser']) expect(JSON.stringify([go.body,review.turn,review.plan])).not.toContain(value);
+  const replay=await review.go().expect(200);expect(replay.get('Set-Cookie')).toBeUndefined();expect(replay.body.data.browserDelivery).toBeUndefined();
+  const selected=async(id:string)=>(await db.select().from(users).where(eq(users.id,id)))[0].lastActiveOrgId;
+  expect(await selected(user)).toBe(a);expect(await selected(other)).toBeNull();
+  const pick=(id:string)=>http.post(path).set('Cookie',cookie).send({orgId:id,reviewedSelector:true});
+  await pick(b).set('test-session','different-browser').expect(409);await pick(b).set('test-user',other).expect(409);
+  // Still authenticated in the request snapshot, but the stored login was revoked/replaced.
+  store.destroy('first-browser');await pick(b).expect(409);
+  login('first-browser',other);await pick(b).expect(409);login('first-browser',user);
+  await pick(outside).expect(404);
+  await db.update(organizations).set({isArchived:true}).where(eq(organizations.id,b));await pick(b).expect(404);
+  await db.update(organizations).set({isArchived:false}).where(eq(organizations.id,b));
+  const source=and(eq(userOrganizations.userId,user),eq(userOrganizations.organizationId,a));
+  await db.update(userOrganizations).set({isActive:false}).where(source);await pick(b).expect(404);
+  await db.update(userOrganizations).set({isActive:true}).where(source);
+  const expired=await dispatchNativeGoFixture(app,gateway,actor,op,{}), res=await expired.go().expect(200);
+  await db.update(aiIdempotencyRecords).set({expiresAt:new Date(0)}).where(and(eq(aiIdempotencyRecords.planId,expired.plan.id),eq(aiIdempotencyRecords.commandName,op)));
+  await pick(b).set('Cookie',res.get('Set-Cookie')![0].split(';')[0]).expect(409);
+  // Unrelated PH fixture: same confirmation/response path, different destination,
+  // cookie path and consumer. No chat registration or operation-name branch.
+  const fixtureId='fixture.openDashboard', fixturePath='/api/fixture/dashboard';
+  const fixture=defineBrowserHandoff(fixtureId,'/dashboard',fixturePath);
+  registry.register(defineStaffProtected({id:fixtureId,version:'1',description:'Open dashboard fixture',effects:['Open browser fixture'],
+    transports:[{method:'POST',path:fixturePath}],input:z.object({}).strict(),available:()=>true,authorize:()=>{},
+    preview:()=>({summary:'Open dashboard fixture',details:{},revision:'1'}),execute:(a,_i,tx)=>fixture.issue(a,tx)}));
+  app.post(fixturePath,async(req,res)=>{try {
+    await db.transaction(tx=>fixture.redeem(tx,user,req));res.sendStatus(204);
+  } catch(err){res.sendStatus(err instanceof StaffOperationError?err.status:500);} });
+  const second=await dispatchNativeGoFixture(app,gateway,actor,fixtureId,{});
+  const opened=await second.go().expect(200), secondCookie=opened.get('Set-Cookie')![0].split(';')[0];
+  expect(opened.body.data.browserDelivery).toEqual({route:'/dashboard'});
+  for (const secret of [secondCookie.split('=')[1],'first-browser']) expect(JSON.stringify([second.turn,second.plan,opened.body])).not.toContain(secret);
+  await http.post(fixturePath).set('Cookie',cookie).expect(409);
+  await pick(b).set('Cookie',secondCookie).expect(409);
+  await http.post(fixturePath).set('Cookie',secondCookie).set('test-session','different-browser').expect(409);
+  await http.post(fixturePath).set('Cookie',secondCookie).expect(204);
+  await http.post(fixturePath).set('Cookie',secondCookie).expect(409);
+  expect((await Promise.all([pick(b),pick(b)])).map(r=>r.status).sort()).toEqual([200,409]);
+  expect(await selected(user)).toBe(b);expect(await selected(other)).toBeNull();
+  await http.get(`/api/assistant/conversations/${review.plan.conversationId}/plans`).expect(404); // old chat is unavailable in B
 },120000);
 
 test('only genuinely tenantless dev/test staff can be provisioned in an accessible default org', async () => {

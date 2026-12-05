@@ -8,7 +8,10 @@ import { and, eq, inArray } from "drizzle-orm";
 import { aiIdempotencyRecords } from "@shared/schema";
 import { db } from "../db";
 import { staffOperationsFor, staffActorFromRequest, StaffOperationError } from '../operations';
+import { bindPreviewReads } from '../services/staffPreviewReadAuthority';
 import { takeStaffLinkDelivery } from '../operations/staffLinkDelivery';
+import {consumeOwnerInvite} from '../operations/ownerInviteDelivery';
+import { bindBrowserSession, deliverToBrowser } from '../operations/nativeBrowserDelivery';
 import { nativeReviewAction, readNativeReview } from '../services/assistant/execution/nativeOperationReview';
 import { runNativeReview } from '../services/assistant/execution/nativeOperationExecution';
 import {
@@ -381,7 +384,7 @@ export function registerAssistantExecutionRoutes(app: Express, middleware: { isA
       const conversationId = req.params.conversationId;
       const proposal = reviewedProposal(production.metadataRegistry, conversation, conversationId, input.turnId);
       if (proposal.native) {
-        const prepared = await runNativeReview(native, staffActorFromRequest(req), conversationId, input.turnId, proposal.native, input.context);
+        const prepared = await runNativeReview(native, {...staffActorFromRequest(req),previewReads:bindPreviewReads(req)}, conversationId, input.turnId, proposal.native, input.context);
         if (prepared.kind !== 'prepared') throw freshProposal();
         return res.status(201).json({success: true, data: {plan: planDto(prepared.plan), confirmationToken: prepared.token}});
       }
@@ -398,11 +401,14 @@ export function registerAssistantExecutionRoutes(app: Express, middleware: { isA
   const isNativeHistory = (plan: ExecutionPlanRecord) => plan.commandName === nativeReviewAction && ['succeeded', 'cancelled', 'failed', 'invalidated', 'expired'].includes(plan.status);
   async function authorizeNativeView(req: Request, plan: ExecutionPlanRecord) {
     if (!plan.turnId) throw freshProposal();
-    const actor = staffActorFromRequest(req);
+    const actor = {...staffActorFromRequest(req),previewReads:bindPreviewReads(req)};
     const review = readNativeReview(plan.sanitizedArguments, {...actor, conversationId: plan.conversationId, turnId: plan.turnId});
     if (!actor.permissions.includes('assistant.internal_staff')) throw freshProposal();
     if (isNativeHistory(plan)) await native.authorizeReceipt(review.operation, actor, review.snapshot);
-    else await native.preview(review.operation, actor, review.snapshot.input);
+    else {
+      const current=await native.preview(review.operation,actor,review.snapshot.input);
+      if (current.revision !== review.snapshot.revision) throw freshProposal();
+    }
   }
   const isExecutingIntake = (plan: ExecutionPlanRecord) => plan.commandName === productionIntakeCommandName && plan.status === "executing";
   async function restoredDtos(actor: ExecutionActorScope, plans: ExecutionPlanRecord[], conversation?: Awaited<ReturnType<DrizzleAssistantRepository["getConversation"]>>) {
@@ -481,11 +487,14 @@ export function registerAssistantExecutionRoutes(app: Express, middleware: { isA
        const proposal = reviewedProposal(production.metadataRegistry, conversation, plan.conversationId, plan.turnId);
        verifyPlan(plan, proposal, plan.conversationId, plan.turnId);
        if (proposal.native) {
-         const result = await runNativeReview(native, staffActorFromRequest(req), plan.conversationId, plan.turnId, proposal.native, input.context,
-            {planId: plan.id, expectedVersion: input.expectedPlanVersion, token: input.confirmationToken, humanChallenge:input.humanChallenge});
+         const result = await runNativeReview(native, {...staffActorFromRequest(req),previewReads:bindPreviewReads(req)}, plan.conversationId, plan.turnId, proposal.native, input.context,
+             {planId: plan.id, expectedVersion: input.expectedPlanVersion, token: input.confirmationToken, humanChallenge:input.humanChallenge,
+               browserSession: bindBrowserSession(req)});
          if (result.kind !== 'executed') throw freshProposal();
-          const staffDelivery = takeStaffLinkDelivery(result.deliveryHandle);
-          return res.set('Cache-Control', 'private, no-store').json({success: true, data: {plan: planDto(result.plan), result: result.result, accepted: true, executionStarted: Boolean(result.result), ...(staffDelivery && { staffDelivery })}});
+           const staffDelivery = takeStaffLinkDelivery(result.deliveryHandle);
+           const ownerInvite = consumeOwnerInvite(result.deliveryHandle);
+           const browserDelivery = deliverToBrowser(result.deliveryHandle,res);
+            return res.set('Cache-Control', 'private, no-store').json({success: true, data: {plan: planDto(result.plan), result: result.result, accepted: true, executionStarted: Boolean(result.result), ...(staffDelivery && { staffDelivery }), ...(ownerInvite && {ownerInvite}), ...(browserDelivery && { browserDelivery })}});
        }
       const result = await service.confirmAndExecute(actor, { planId: req.params.planId, expectedVersion: input.expectedPlanVersion, token: input.confirmationToken, context: input.context });
       return res.json({ success: true, data: { plan: planDto(result.plan, Boolean(result.result)), result: result.result ?? null, accepted: true, executionStarted: Boolean(result.result) } });

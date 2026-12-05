@@ -44,6 +44,7 @@ export class AssistantServiceError extends Error {
 
 export interface AssistantActor {
   previewReads?: import('../staffPreviewReadAuthority').PreviewReadAuthority;
+  platformSession?: import('../platformSessionAuthority').PlatformSessionAuthority;
   organizationRole?: string | null;
   userId: string;
   email: string | null;

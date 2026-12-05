@@ -50,9 +50,8 @@ describe("remaining tenant authorization hardening", () => {
     expect(reminderJob).toContain("getInvoiceReminderSettingsForOrg(organizationId)");
   });
 
-  test("portal management remains organization-scoped while legacy object ACL remains platform-only", () => {
+  test("legacy object ACL requires both platform authority and tenant context", () => {
     expect(portalAccess).toContain("deps.requireOrgOwnerAdmin");
-    expect(attachments).toContain('app.post("/api/objects/acl", isAuthenticated, platformIsAdmin');
-    expect(attachments).toContain("Object paths are not tenant-scoped by this legacy endpoint");
+    expect(attachments).toContain('app.post("/api/objects/acl", isAuthenticated, platformIsAdmin, tenantContextMiddleware');
   });
 });

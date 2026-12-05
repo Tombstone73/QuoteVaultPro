@@ -10,14 +10,14 @@ jest.mock("@/lib/queryClient", () => ({ apiRequest: jest.fn() }));
 jest.mock("@/lib/apiConfig", () => ({ getApiUrl: jest.fn() }));
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-it('delivers a report link to the active UI only, outside return data and mutation cache', async () => {
+it.each(['report','owner invitation'])('delivers a %s link to the active UI only, outside return data and mutation cache', async (kind) => {
   const queries = new QueryClient(), deliver = jest.fn();
   const root = createRoot(document.createElement('div'));
-  const url = `/shared/reports/${'x'.repeat(43)}`;
+  const url = kind==='report'?`/shared/reports/${'x'.repeat(43)}`:`/accept-invite?token=${'a'.repeat(64)}`;
   let confirm!: ReturnType<typeof useConfirmAssistantQuoteInternalNote>['mutateAsync'];
   function Probe() { confirm = useConfirmAssistantQuoteInternalNote(deliver).mutateAsync; return null; }
   const receipt = {plan: { id: 'plan-1' }, result: { status: 'succeeded' }};
-  jest.mocked(apiRequest).mockResolvedValueOnce({json: async () => ({data: {...receipt, staffDelivery: {url}}})} as Response);
+  jest.mocked(apiRequest).mockResolvedValueOnce({json: async () => ({data: {...receipt, ...(kind==='report'?{staffDelivery:{url}}:{ownerInvite:url})}})} as Response);
   try {
     act(() => root.render(<QueryClientProvider client={queries}><Probe /></QueryClientProvider>));
     await act(async () => { expect(await confirm({ planId: 'plan-1', expectedPlanVersion: 2, confirmationToken: 'test', context: buildSafeAssistantContext('/', 'Reports') })).toEqual(receipt); });

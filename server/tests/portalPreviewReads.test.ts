@@ -22,7 +22,7 @@ async function fixture() {
   const { mountPortalPreviewReads } = await import('../operations/portalPreviewReads');
   const { createCleanCapabilityGateway } = await import('../services/assistant/cleanCapabilityGateway');
   const preview = buildStaffPortalPreviewSession({ actorUserId: actor.userId, organizationId: actor.organizationId, customerId: customer.id, customerName: customer.companyName });
-  const session = { staffPortalPreview: preview }, stored = { ...session };
+  const session = { staffPortalPreview: preview, passport:{user:actor.userId} }, stored = { ...session };
   const req = { user: { id: 'staff', role: 'employee' }, organizationId: 'tenant', sessionID: 'existing', session,
     sessionStore: { get: (sid: string, cb: Function) => cb(null, sid === 'existing' ? stored : null) } } as unknown as Request;
   const ops = new StaffOperationRegistry(); const browser = mountPortalPreviewReads(ops);
@@ -166,4 +166,32 @@ test('missing, expired, replaced, impersonated and wrong-actor sessions fail clo
   stored.staffPortalPreview = preview;
   try { customerRow = null; expect(await dispatch('portal.preview.orders')).toMatchObject({status:'permission_denied'}); }
   finally { customerRow = customer; }
+});
+
+test('protected settlement is not a tenant grant; current login, developer privilege and exact preview are required', async () => {
+  const {ops,previewReads,stored,preview,req,bindPreviewReads} = await fixture();
+  const {registerPortalPreviewReconciliation} = await import('../operations/portalPreviewReconciliation');
+  const {assertCustomerCheckoutAccess} = await import('../services/portalPaymentAvailability');
+  registerPortalPreviewReconciliation(ops);
+  const bound = {...actor,previewReads};
+  for (const op of ['portal.preview.payment_confirm','portal.preview.grouped_confirm','portal.preview.grouped_recover']) {
+    const denied = () => expect(ops.preview(op,bound,{})).rejects.toMatchObject({status:404});
+    try {
+      await denied(); // Tenant owner without platform privilege.
+      paymentAuthority.isPlatformDeveloper = true;
+      expect(await ops.inspect(op,bound)).toMatchObject({kind:'protected'});
+      await expect(ops.preview(op,bound,{authorized:true,card:'test'})).rejects.toMatchObject({status:400});
+      await expect(assertCustomerCheckoutAccess(await previewReads.resolve(actor))).rejects.toMatchObject({statusCode:403});
+      expect(bindPreviewReads({...req,sessionID:'another'} as Request)?.reviewBinding()).not.toBe(previewReads.reviewBinding());
+      paymentAuthority.membershipActive = false;
+      await denied(); paymentAuthority.membershipActive = true;
+      stored.passport.user = 'different-login'; await denied(); stored.passport.user = actor.userId;
+      for (const change of [{instanceId:'new-preview'}, {customerId:'other'}, {expiresAt:new Date(0).toISOString()}]) {
+        stored.staffPortalPreview = {...preview,...change}; await denied();
+      }
+    } finally {
+      stored.staffPortalPreview=preview; stored.passport.user=actor.userId;
+      paymentAuthority.membershipActive=true; paymentAuthority.isPlatformDeveloper=false;
+    }
+  }
 });

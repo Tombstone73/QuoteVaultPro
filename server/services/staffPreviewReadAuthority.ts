@@ -1,9 +1,10 @@
 import type { Request } from 'express';
-import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHmac, hkdfSync, randomBytes } from 'node:crypto';
 import { canStartStaffPortalPreview, currentStoredPreview, isStaffPortalPreviewExpired, loadCustomerForStaffPortalPreview } from './staffPortalPreviewService';
 
 type Scope = { userId: string; organizationId: string };
 export type PreviewReadAuthority = {
+  reviewBinding(): string;
   available(scope: Scope): boolean;
   resolve(scope: Scope): Promise<Request>;
   seal(operation: string, input: unknown, digest: string): string;
@@ -24,6 +25,7 @@ export function bindPreviewReads(req: Request): PreviewReadAuthority | undefined
     preview.actorUserId, preview.organizationId, preview.customerId, preview.instanceId, preview.startedAt, preview.expiresAt,
   ]), 32));
   return { available,
+    reviewBinding: () => createHmac('sha256',key).update('payment-review:v1').digest('hex'),
     seal(operation,input,digest) {
       const plain = Buffer.from(JSON.stringify({input,digest}));
       if (plain.length > 24_000) throw new Error('Preview selectors too large');

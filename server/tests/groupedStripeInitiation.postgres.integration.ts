@@ -203,6 +203,91 @@ test('EPS concurrent native and reviewed-service starts reserve once; changed me
     expect((await db.select().from(invoices).where(eq(invoices.id,invoiceId)))[0].status).toBe('void');
   }finally{release();fake.mockRestore();}
 });
+test('staff-preview POST and persisted GO share single/grouped accounting decisions, not just route declarations',async()=>{
+  const {registerPortalRoutes}=await import('../routes/portal.routes');
+  const {registerAssistantExecutionRoutes}=await import('../routes/assistantExecution.routes');
+  const {buildStaffPortalPreviewSession}=await import('../services/staffPortalPreviewService');
+  const {bindPreviewReads}=await import('../services/staffPreviewReadAuthority');
+  const {staffOperationsFor}=await import('../operations');
+  const {createCleanCapabilityGateway}=await import('../services/assistant/cleanCapabilityGateway');
+  const {dispatchNativeGoFixture}=await import('./helpers/nativeGoFixture');
+  const {userOrganizations,organizationAiSettings}=await import('@shared/schema');
+  await db.insert(userOrganizations).values({organizationId,userId,role:'admin'}).onConflictDoNothing();
+  await db.insert(organizationAiSettings).values({orgId:organizationId,isEnabled:true,assistantEnabled:true,mode:'printershero_managed'}).onConflictDoNothing();
+  await db.update(users).set({isPlatformDeveloper:true}).where(eq(users.id,userId));
+  const [customer]=await db.select().from(customers).where(eq(customers.id,customerId));
+  const session={staffPortalPreview:buildStaffPortalPreviewSession({actorUserId:userId,organizationId,customerId,customerName:'Fixture'}),passport:{user:userId}};
+  const fields={organizationId,orgRole:'admin',actorOrgRole:'admin',user:{id:userId,role:'admin'},sessionID:randomUUID(),session,sessionStore:{get:(_id:string,cb:Function)=>cb(null,session)},portalCustomer:customer,portalCustomerId:customerId};
+  const actor={organizationId,userId,organizationRole:'admin',permissions:['assistant.internal_staff'],previewReads:bindPreviewReads(fields as any)};
+  const app=express();app.use(express.json());const auth:express.RequestHandler=(req,_res,next)=>{Object.assign(req,fields,{staffPortalPreview:session.staffPortalPreview});next();};
+  registerPortalRoutes(app,{isAuthenticated:auth,tenantContext:auth,portalContext:auth});registerAssistantExecutionRoutes(app,{isAuthenticated:auth,tenantContext:auth});
+  const gateway=createCleanCapabilityGateway({vision:false,staffOperations:staffOperationsFor(app)});
+  for(const viaGo of [false,true]) for(const mode of ['single','grouped','release'] as const){
+    const f=await fixture(), invoiceId=f.invoiceIds[0];
+    let recordId:string,pi:any;
+    if(mode==='single'){
+      const {attempt}=await reserveStripePaymentAttempt({...single(f),channel:'portal',metadata:{customerId}});recordId=attempt.id;
+      pi=await create({amount:10000,currency:'eur',metadata:{organizationId,customerId,invoiceId,stripePaymentAttemptId:recordId,stripeAccountId:'acct_test'}},{idempotencyKey:attempt.idempotencyKey});
+      await recordStripePaymentAttemptIntent({organizationId,attemptId:recordId,stripePaymentIntentId:pi.id});
+    }else {const b=await initiateGroupedStripePayment(f);recordId=b.paymentBatchId;pi=Array.from(intents.values()).find(p=>p.metadata.customerPaymentBatchId===recordId);}
+    if(mode!=='release'){pi.status='succeeded';pi.amount_received=9765;}
+    const op=mode==='single'?'payment_confirm':mode==='release'?'grouped_recover':'grouped_confirm';
+    if(viaGo){
+      const args={requestId:randomUUID(),recordId,customerId,currency:'USD',allocations:mode==='single'?f.allocations.slice(0,1):f.allocations};
+      const plan=await dispatchNativeGoFixture(app,gateway,actor,'portal.preview.'+op,args);await plan.go().expect(200);
+      const {rows:[saved]}=await db.execute(sql`select state,result from product_planning_provider_submissions where organization_id=${organizationId} and actor_user_id=${userId} and input->>'requestId'=${args.requestId}`);
+      expect(saved).toMatchObject({state:'succeeded',result:{recordId,...(mode!=='release'&&{allocation:'held'})}});
+    }else {
+      const url=mode==='single'?`/api/portal/invoices/${invoiceId}/payments/stripe/confirm`:`/api/portal/payments/stripe/${mode==='release'?'recover':'confirm'}`;
+      const body=mode==='release'?{invoiceIds:f.invoiceIds}:{paymentIntentId:pi.id};
+      const response=await request(app).post(url).send(body).expect(200);
+      expect(response.body.data).toMatchObject(mode==='single'?{allocation:'held'}:mode==='release'?{recovered:1}:{finalized:false,reconciliationRequired:true});
+    }
+    const [inv]=await db.select().from(invoices).where(eq(invoices.id,invoiceId));expect(inv.balanceDue).toBe('100.00');
+    if(mode==='single'){
+      const [held]=await db.select().from(payments).where(eq(payments.stripePaymentIntentId,pi.id));expect(held).toMatchObject({status:'pending',metadata:{receivedAmountCents:9765,receivedCurrency:'EUR',reconciliationRequired:true}});
+    }else {
+      const [batch]=await db.select().from(customerPaymentBatches).where(eq(customerPaymentBatches.id,recordId));
+      expect(batch).toMatchObject(mode==='release'?{status:'canceled'}:{status:'pending',providerEvidence:{stripeSuccessMismatch:{amountCents:9765},reconciliationRequired:true}});
+      expect(await db.select().from(payments).where(eq(payments.customerPaymentBatchId,recordId))).toHaveLength(0);
+    }
+  }
+  for(const viaGo of [false,true]) for(const status of ['posted','requires_action','unknown'] as const){
+    const f=await fixture(),b=await initiateGroupedStripePayment(f),pi=Array.from(intents.values()).find(p=>p.metadata.customerPaymentBatchId===b.paymentBatchId);
+    if(status==='unknown') intents.delete(pi.id); else {pi.status=status==='posted'?'succeeded':status;pi.amount_received=status==='posted'?f.amountCents:0;}
+    if(viaGo){
+      const args={requestId:randomUUID(),recordId:b.paymentBatchId,customerId,currency:'USD',allocations:f.allocations};
+      const plan=await dispatchNativeGoFixture(app,gateway,actor,'portal.preview.grouped_confirm',args);await plan.go().expect(200);
+      const {rows:[saved]}=await db.execute(sql`select state,result from product_planning_provider_submissions where actor_user_id=${userId} and organization_id=${organizationId} and input->>'requestId'=${args.requestId}`);
+      expect(saved).toMatchObject(status==='unknown'?{state:'uncertain',result:null}:{state:'succeeded',result:{allocation:status==='posted'?'posted':'not_posted'}});
+    }else {
+      const response=await request(app).post('/api/portal/payments/stripe/confirm').send({paymentIntentId:pi.id});
+      if(status==='posted')expect(response.body.data).toMatchObject({finalized:true});else expect(response.body.success).toBe(false);
+    }
+    const children=await db.select().from(payments).where(eq(payments.customerPaymentBatchId,b.paymentBatchId));expect(children.length).toBe(status==='posted'?2:0);
+  }
+  for(const viaGo of [false,true]) for(const status of ['requires_payment_method','unknown'] as const){
+    const f=await fixture(),invoiceId=f.invoiceIds[0];
+    const {attempt}=await reserveStripePaymentAttempt({...single(f),channel:'portal',metadata:{customerId}});
+    const pi=await create({amount:10000,currency:'usd',metadata:{organizationId,customerId,invoiceId,stripePaymentAttemptId:attempt.id,stripeAccountId:'acct_test'}},{idempotencyKey:attempt.idempotencyKey});
+    await recordStripePaymentAttemptIntent({organizationId,attemptId:attempt.id,stripePaymentIntentId:pi.id});if(status==='unknown')intents.delete(pi.id);
+    if(viaGo){
+      const args={requestId:randomUUID(),recordId:attempt.id,customerId,currency:'USD',allocations:f.allocations.slice(0,1)};
+      const plan=await dispatchNativeGoFixture(app,gateway,actor,'portal.preview.payment_confirm',args);await plan.go().expect(200);
+      const {rows:[saved]}=await db.execute(sql`select state,result from product_planning_provider_submissions where organization_id=${organizationId} and actor_user_id=${userId} and input->>'requestId'=${args.requestId}`);
+      expect(saved).toMatchObject(status==='unknown'?{state:'uncertain',result:null}:{state:'succeeded',result:{allocation:'not_posted',paymentStatus:status}});
+    }else {
+      const res=await request(app).post(`/api/portal/invoices/${invoiceId}/payments/stripe/confirm`).send({paymentIntentId:pi.id});
+      if(status==='unknown')expect(res.body.success).toBe(false);else expect(res.body.data).toMatchObject({allocation:'not_posted',paymentStatus:status});
+    }
+    expect(await db.select().from(payments).where(eq(payments.stripePaymentIntentId,pi.id))).toHaveLength(0);
+  }
+  await db.update(users).set({isPlatformDeveloper:false}).where(eq(users.id,userId));
+  const calls=retrieve.mock.calls.length;
+  await request(app).post('/api/portal/payments/stripe/confirm').send({paymentIntentId:'untrusted'}).expect(403);
+  expect(retrieve.mock.calls.length).toBe(calls);
+},120000);
+
 test('concurrent same grouped operation creates one intent and replays the durable batch', async () => {
   const input = await fixture(), before = keys.size;
   const results = await Promise.allSettled([initiateGroupedStripePayment(input), initiateGroupedStripePayment(input)]);

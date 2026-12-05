@@ -1,5 +1,4 @@
 import { useEffect } from "react";
-import { useNavigate } from "react-router-dom";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { Building2, ChevronRight, Loader2 } from "lucide-react";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -7,10 +6,10 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { fetchMyOrgs, setActiveOrg, type OrgSummary } from "@/lib/api/me";
 import { getApiUrl } from "@/lib/apiConfig";
-import { clearNotificationSession } from "@/hooks/use-toast";
+import { finishOrgSelection } from '@/lib/finishOrgSelection';
 
 export default function SelectOrgPage() {
-  const navigate = useNavigate();
+  const reviewed = new URLSearchParams(window.location.search).get('reviewed') === '1';
   const queryClient = useQueryClient();
 
   const { data, isLoading } = useQuery({
@@ -24,21 +23,15 @@ export default function SelectOrgPage() {
 
   // Auto-select if exactly one org
   useEffect(() => {
-    if (!isLoading && orgs.length === 1) {
+    if (!reviewed && !isLoading && orgs.length === 1) {
       handleSelect(orgs[0]);
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isLoading, orgs.length]);
+  }, [isLoading, orgs.length, reviewed]);
 
   const selectMutation = useMutation({
-    mutationFn: (orgId: string) => setActiveOrg(orgId),
-    onSuccess: async (result) => {
-      if (!result.success) return;
-      clearNotificationSession();
-      await queryClient.cancelQueries();
-      queryClient.clear();
-      navigate("/dashboard", { replace: true });
-    },
+    mutationFn: (orgId: string) => setActiveOrg(orgId, reviewed),
+    onSuccess: () => finishOrgSelection(queryClient),
   });
 
   function handleSelect(org: OrgSummary) {
@@ -77,10 +70,11 @@ export default function SelectOrgPage() {
           <Building2 className="mx-auto mb-2 h-10 w-10 text-muted-foreground" />
           <h1 className="text-2xl font-semibold tracking-tight">Select Organization</h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            Choose the organization you want to work in.
+            Choose the organization you want to work in. Your previous workspace and chat will not move with you.
           </p>
         </div>
 
+        {selectMutation.error && <p role="alert">{selectMutation.error.message}</p>}
         <div className="space-y-2">
           {orgs.map((org) => (
             <Card
