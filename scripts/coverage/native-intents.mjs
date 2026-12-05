@@ -190,7 +190,6 @@ shipping.labels POST:recover /shipments/:shipmentId/ups-labels/:purchaseId/recov
 shipping.labels POST:void /shipments/:shipmentId/ups-labels/:purchaseId/void
 pickup.tickets POST:create /pickup/:orderId
 pickup.tickets POST:ready /pickup/:ticketId/ready
-pickup.tickets POST:picked_up /pickup/:ticketId/picked-up
 pickup.handoffs POST:record /pickup/:ticketId/handoffs
 pickup.handoffs POST:reverse /pickup/handoffs/:handoffId/reverse
 pickup.handoffs PUT:note /orders/:orderId/pickup-handoffs/:handoffId/note
