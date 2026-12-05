@@ -16,6 +16,13 @@ jobs:
           node-version: 20
           cache: npm
       - run: npm ci
+      - name: Locate PostgreSQL binaries for disposable parity tests
+        run: |
+          pg_bin="$(pg_config --bindir)"
+          for tool in initdb pg_ctl createdb psql; do
+            test -x "$pg_bin/$tool" || { echo "Missing PostgreSQL test tool: $tool" >&2; exit 1; }
+          done
+          echo "$pg_bin" >> "$GITHUB_PATH"
       - name: Strict semantic parity (not a baseline check)
         run: node scripts/coverage/semantic-inventory.mjs
       - name: Strict transport and UI parity
