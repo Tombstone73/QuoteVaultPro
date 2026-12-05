@@ -69,9 +69,8 @@
 ### Phase E: Diagnostics
 
 **Added**: `GET /api/debug/user-customer-linkage` (dev only)
-- Shows all users and their customer linkage status
-- Shows sample quotes with their customer assignments
-- Helps verify sync worked correctly
+- Shows active tenant owners/admins aggregate linkage counts, including possible email matches and quotes without a tenant customer.
+- Returns no account details, names, emails, credentials, or sample records.
 
 ## Commands to Run
 
@@ -146,7 +145,7 @@ http://localhost:5000/api/debug/user-customer-linkage
 
 - [ ] Migration applied successfully (`npm run db:push`)
 - [ ] Sync completed without errors (`npm run db:sync-users`)
-- [ ] All users have linked customers (check `/api/debug/user-customer-linkage`)
+- [ ] Check the active tenant's linkage counts at `/api/debug/user-customer-linkage`
 - [ ] New customer quick quote has `customerId` set
 - [ ] Customer can convert their quick quote to order
 - [ ] Staff can create internal quote and convert to order

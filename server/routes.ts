@@ -440,7 +440,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   registerSearchRoutes(app, { isAuthenticated, tenantContext });
 
   // Debug routes extracted to ./routes/debug.routes.ts (do NOT re-add here)
-  registerDebugRoutes(app, { isAuthenticated });
+  registerDebugRoutes(app, { isAuthenticated, tenantContext });
 
   // Pricing audit route (admin only, read-only)
   registerPricingAuditRoutes(app, { isAuthenticated, tenantContext, isAdmin: requireOrgAdmin });
