@@ -5,6 +5,7 @@ import { companySettings, fulfillmentEvents, invoices, orderLineItems, orders, s
   upsCarrierAdjustments, upsLabelPurchases, upsLabelPurchaseOrders, upsPackageLabels, upsShipmentRateQuotes } from '@shared/schema';
 import type { ShippingParty } from '@shared/shippingDocuments';
 import { db } from '../../db';
+import type { StaffOperationTransaction } from '../../operations';
 import { isFulfillmentQueueEligibleOrder } from '../fulfillment/eligibility';
 import { FulfillmentDashboardRepo, ShipmentRepo } from '../fulfillment/repository';
 import { FulfillmentHttpError } from '../fulfillment/types';
@@ -327,7 +328,7 @@ export async function buyUpsLabel(orgId: string, shipmentId: string, input: {
   optionId: string;
   customerCharge?: { source: 'selected_rate'; expectedShippingCents?: number }
     | { source: 'manual'; shippingCents: number; expectedOrderUpdatedAt: string };
-}, actorUserId?: string | null) {
+}, actorUserId?: string | null, beforeClaim?: (tx: StaffOperationTransaction) => Promise<void>, recordClaim?: (tx: StaffOperationTransaction, attemptId:string) => Promise<void>) {
   const details = await resolveUpsShippingContext(orgId, shipmentId);
   const credentials = await upsRateCredentials(orgId);
   if (!details.packages.length) throw new FulfillmentHttpError(409, 'All boxes already have external tracking.', 'UPS_NO_UNLABELED_PACKAGES');
@@ -429,6 +430,7 @@ export async function buyUpsLabel(orgId: string, shipmentId: string, input: {
         Boolean(shipment.repackSourceId && qty > projection.productionCompleteQuantity - projection.operationallyFulfilledQuantity);
     })) throw new FulfillmentHttpError(409,
       'Shipment quantities are no longer ready and unreserved. Review the draft before buying labels.', 'UPS_ALLOCATION_INCOMPLETE');
+    await beforeClaim?.(tx);
     const estimateCents = cents(rate.total);
     if (estimateCents == null) throw new FulfillmentHttpError(409, 'UPS rate amount is invalid. Get fresh rates.', 'UPS_RATE_STALE');
     if (useSelectedRate || override) {
@@ -464,6 +466,7 @@ export async function buyUpsLabel(orgId: string, shipmentId: string, input: {
         selectedQuoteCurrency: rate.currency },
       providerTransactionId: randomUUID().replace(/-/g, ''), requestFingerprint: fingerprint,
       createdByUserId: actorUserId ?? null }).returning();
+    await recordClaim?.(tx,created.id);
     return created;
   });
   // No automatic retry after this point. UPS does not document a create-shipment idempotency guarantee for transId.
@@ -672,7 +675,7 @@ export async function verifyUpsPackageLabelMapping(orgId: string, shipmentId: st
   });
 }
 
-export async function voidUpsLabel(orgId: string, purchaseId: string, actorUserId?: string | null) {
+export async function voidUpsLabel(orgId: string, purchaseId: string, actorUserId?: string | null, beforeClaim?: (tx: StaffOperationTransaction) => Promise<void>, recordClaim?: (tx: StaffOperationTransaction, attemptId:string) => Promise<void>) {
   const [candidate] = await db.select().from(upsLabelPurchases).where(and(
     eq(upsLabelPurchases.organizationId, orgId), eq(upsLabelPurchases.id, purchaseId))).limit(1);
   if (!candidate) throw new FulfillmentHttpError(404, 'UPS purchase not found.', 'NOT_FOUND');
@@ -698,11 +701,13 @@ export async function voidUpsLabel(orgId: string, purchaseId: string, actorUserI
     const labels = await tx.select({ trackingNumber: upsPackageLabels.trackingNumber }).from(upsPackageLabels).where(and(
       eq(upsPackageLabels.organizationId, orgId), eq(upsPackageLabels.purchaseId, row.id)));
     if (!labels.length) throw new FulfillmentHttpError(409, 'Stored UPS label identities are missing. Contact UPS before proceeding.', 'UPS_VOID_UNAVAILABLE');
+    await beforeClaim?.(tx);
     await tx.update(upsLabelPurchases).set({ status: 'VOID_REQUESTING', voidRequestedAt: new Date(),
       errorCode: null, updatedAt: new Date() }).where(eq(upsLabelPurchases.id, row.id));
     await tx.insert(fulfillmentEvents).values({ organizationId: orgId, actorUserId: actorUserId ?? null,
       entityType: 'SHIPMENT', entityId: row.shipmentId, eventType: 'SHIPMENT_UPDATED',
       payloadJson: { action: 'ups_label_void_requested', purchaseId, providerShipmentId: row.providerShipmentId } });
+    await recordClaim?.(tx,row.id);
     return { ...row, trackingNumbers: labels.map(label => label.trackingNumber) };
   });
   if (!attempt) return { status: 'VOID_ACCEPTED', carrierCreditConfirmed: false };

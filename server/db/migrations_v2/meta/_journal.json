@@ -1878,6 +1878,9 @@
     },
     {
       "idx":280,"version":"7","when":1797638400000,"tag":"0286_chatgpt_revoke_submissions","breakpoints":true
+    },
+    {
+      "idx":281,"version":"7","when":1797724800000,"tag":"0287_ups_staff_submissions","breakpoints":true
     }
   ]
 }

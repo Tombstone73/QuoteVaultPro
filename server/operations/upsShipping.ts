@@ -1,6 +1,6 @@
-import { and, eq } from 'drizzle-orm';
+import { and, desc, eq, sql } from 'drizzle-orm';
 import { z } from 'zod';
-import { invoices, shipments, upsLabelPurchases, userOrganizations } from '@shared/schema';
+import { companySettings, invoices, shipments, upsLabelPurchases, upsShipmentRateQuotes, userOrganizations } from '@shared/schema';
 import { fulfillmentShipmentDetailHref } from '@shared/fulfillmentNavigation';
 import { hasAdminOrOwnerOperationalRole } from '@shared/roleAccess';
 import { db } from '../db';
@@ -8,8 +8,13 @@ import { storage } from '../storage';
 import { organizationBusinessToday } from '../lib/orderDueDate';
 import { getOrganizationTimezone } from '../services/orderDueDateService';
 import { upsEnvironmentMode, upsConnectionStatus } from '../services/ups/upsConnection';
-import { billShipmentCustomerCharge, getUpsCustomerCharges, manualCustomerShippingCharge } from '../services/ups/upsCharges';
+import { applyUpsRateToCustomerCharge, billShipmentCustomerCharge, customerShippingChargeFromUpsRate, getUpsCustomerCharges, manualCustomerShippingCharge } from '../services/ups/upsCharges';
 import { getUpsLabelHistory, recoverRecordedUpsPurchase } from '../services/ups/upsLabels';
+import { enqueueUpsSubmission } from '../services/ups/upsStaffSubmissions';
+import { getUpsRates, resolveUpsShippingContext, selectedUpsQuoteRate, verifyUpsShipmentDestination } from '../services/ups/upsRates';
+import { canonicalFulfillmentOperations } from '../services/fulfillment/canonicalFulfillmentOperations';
+import { FulfillmentHttpError } from '../services/fulfillment/types';
+import { upsRatesReceipt, upsVerificationReceipt } from './staffBatchReceipt';
 import { getShipmentUpsPayerView } from '../services/ups/upsPayers';
 import { getUpsProfitabilityReport } from '../services/ups/upsProfitability';
 import { defineStaffProtected, defineStaffRead, StaffOperationError, type StaffOperationActor, type StaffOperationTransaction } from './index';
@@ -90,9 +95,89 @@ export const recover = defineStaffProtected({ ...admin, id: 'ups.recoverRecorded
     return { revision: fingerprint(row), summary: 'Recover the recorded UPS purchase without sending a new request', details: { ...i, environment: row.environment } };
   }, execute: (a, i, tx) => recoverRecordedUpsPurchase(a.organizationId, i.shipmentId, i.purchaseId, a.userId, tx) });
 
-// Never dispatch a carrier POST from a read, including rating and address verification.
-// The attended page owns private inputs, carrier confirmation and native attempt recovery.
-export const handoff = defineStaffRead({ ...staff, id: 'ups.shipmentHandoff', description: 'Open the attended UPS workflow for address verification, rates, payer, customer charge, label purchase, package mapping, or label downloads. Admins can also investigate, recover, retire, void or record a carrier adjustment.',
+const selection = shipment.extend({ quoteId:z.string().uuid(), optionId:z.string().min(1).max(12) }).strict();
+const cents = z.number().int().min(0).max(2_147_483_647);
+type Target = {shipmentId:string;quoteId:string;optionId:string};
+async function selectedOffer(a: StaffOperationActor, i: Target, tx?: StaffOperationTransaction) {
+  const runner = tx ?? db;
+  const [quote] = await runner.select().from(upsShipmentRateQuotes).where(and(eq(upsShipmentRateQuotes.organizationId,a.organizationId),
+    eq(upsShipmentRateQuotes.shipmentId,i.shipmentId),eq(upsShipmentRateQuotes.id,i.quoteId))).limit(1);
+  const rate = quote && selectedUpsQuoteRate(quote.rates,i.optionId);
+  if (!rate || quote.expiresAt.getTime() <= Date.now() || quote.environment !== upsEnvironmentMode()) throw new StaffOperationError(409,'Get fresh UPS rates for this shipment.');
+  const [settings] = await runner.select({ fee:companySettings.upsShippingHandlingFeeCents }).from(companySettings).where(eq(companySettings.organizationId,a.organizationId)).limit(1);
+  const charges = await getUpsCustomerCharges(a.organizationId,i.shipmentId,runner);
+  const details = await resolveUpsShippingContext(a.organizationId,i.shipmentId);
+  const fee = details.payer.mode === 'company' ? settings?.fee ?? 0 : 0;
+  return { rate, quote, fee, details, charges, display:{ service:rate.serviceName, estimate:rate.total, currency:rate.currency,
+    environment:quote.environment, expiresAt:quote.expiresAt.toISOString(), payer:details.payer.mode, handlingFeeCents:fee,
+    orders:charges.map(o=>({orderId:o.orderId, shippingCents:o.shippingCents, decision:o.shippingChargeDecision, billingStatus:o.billingStatus})),
+    packageCount:details.packages.length, shipmentStatus:details.shipment.status } };
+}
+export const savedRates = defineStaffRead({ ...staff, id:'ups.savedRates', description:'Inspect the most recent saved UPS quote for this shipment, including individual service options, prices and expiry. Does not contact UPS.',
+  transports:get(`${base}/ups-rates`),input:shipment,async read(a,i){
+    const [row] = await db.select({ quoteId:upsShipmentRateQuotes.id,rates:upsShipmentRateQuotes.rates,expiresAt:upsShipmentRateQuotes.expiresAt,environment:upsShipmentRateQuotes.environment })
+      .from(upsShipmentRateQuotes).where(and(eq(upsShipmentRateQuotes.organizationId,a.organizationId),eq(upsShipmentRateQuotes.shipmentId,i.shipmentId)))
+      .orderBy(desc(upsShipmentRateQuotes.createdAt),desc(upsShipmentRateQuotes.id)).limit(1);
+    return row ?? null;
+  } });
+
+export const rate = defineStaffProtected({ ...staff, id:'ups.requestRates', version:'1',description:'Request UPS service prices for saved shipment boxes. Only GO submits the saved addresses and packages. Does not buy or bill.',
+  input:shipment.extend({packages:z.array(z.object({id:z.string().min(1),packagingType:z.enum(['02','21']),weightLbs:z.number().positive(),lengthIn:z.number().positive(),widthIn:z.number().positive(),heightIn:z.number().positive()}).strict()).min(1).max(20).optional()}).strict(),
+  transports:[{method:'POST',path:`${base}/ups-rates`}],effects:['Verify saved shipping addresses with UPS','Request and save a rate quote'],
+  async preview(a,i){const d=await resolveUpsShippingContext(a.organizationId,i.shipmentId);
+    if (!d.packages.length || d.packages.length>20 || (i.packages && fingerprint(i.packages)!==fingerprint(d.packages))) throw new StaffOperationError(409,'Save current package measurements before requesting rates.');
+    return {summary:`Request UPS rates for ${d.packages.length} saved boxes; no purchase`,revision:fingerprint([d.shipment.updatedAt,d.origin,d.sender,d.destination,d.packages,d.payer,upsEnvironmentMode(),d.customerShippingHandlingFeeCents]),
+      details:{shipmentId:i.shipmentId,packages:d.packages,environment:upsEnvironmentMode(),payer:d.payer.mode,handlingFeeCents:d.customerShippingHandlingFeeCents}};
+  }, async execute(a,i){const packages=i.packages ?? (await resolveUpsShippingContext(a.organizationId,i.shipmentId)).packages;
+    return upsRatesReceipt(await getUpsRates(a.organizationId,i.shipmentId,packages));} });
+
+export const verify = defineStaffProtected({ ...staff,id:'ups.verifyDestination',version:'1',description:'Verify the saved draft destination with UPS on GO. Review suggested corrections privately; never replace a saved address automatically.',
+  input:shipment,transports:[{method:'POST',path:`${base}/ups-verify-address`}],effects:['Submit the saved destination for UPS address validation'],
+  async preview(a,i){const d=await canonicalFulfillmentOperations.getShipment(a.organizationId,i.shipmentId);
+    if(!d?.shippingContext || d.status!=='DRAFT')throw new StaffOperationError(409,'Save a draft destination before verifying it.');
+    return {summary:'Verify saved destination; no address change or label purchase',revision:fingerprint([d.updatedAt,d.shippingContext.destination,upsEnvironmentMode()]),details:{shipmentId:i.shipmentId,environment:upsEnvironmentMode()}};
+  },async execute(a,i){return upsVerificationReceipt(await verifyUpsShipmentDestination(a.organizationId,i.shipmentId));} });
+
+export const selectRate = defineStaffProtected({ ...staff,id:'ups.applySelectedRate',version:'1',description:'Apply the reviewed UPS rate and handling fee to the linked order and billing. Does not buy a label.',
+  input:selection.extend({intent:z.enum(['use_ups_rate','default_if_unset']),expectedShippingCents:cents.optional()}).strict(),transports:[{method:'POST',path:`${base}/ups-customer-charge`}],
+  effects:['Apply native customer shipping decision','Amend applicable invoice or create supplemental invoice'],
+  async preview(a,i,tx){const v=await selectedOffer(a,i,tx);
+    if(v.details.payer.mode!=='company' || v.details.shipment.repackSourceId || v.charges.length!==1 || v.details.shipment.packages.some(p=>p.manualTrackingNumber))throw new StaffOperationError(409,'Selected rate cannot be billed for this shipment.');
+    const preserved=i.intent==='default_if_unset' && v.charges[0].shippingChargeDecision!=='unset';
+    const total=preserved?v.charges[0].shippingCents:customerShippingChargeFromUpsRate(i.quoteId,v.rate,v.fee).shippingCents;
+    if(!preserved && (i.expectedShippingCents===undefined?v.fee!==0:total!==i.expectedShippingCents))throw new StaffOperationError(409,'Specify the exact UPS customer charge including the handling fee.');
+    return {summary:preserved?'Preserve existing shipping decision':`Apply USD ${(total/100).toFixed(2)} in shipping`,revision:fingerprint([v.display,v.charges,v.details.shipment.updatedAt]),details:{...v.display,customerShippingCents:total,preserveExisting:preserved}};
+  },async execute(a,i,tx){return applyUpsRateToCustomerCharge({...i,organizationId:a.organizationId,actorUserId:a.userId},tx);} });
+
+export const purchase = defineStaffProtected({ ...staff,id:'ups.purchaseLabel',version:'2',description:'Queue the reviewed UPS purchase for post-commit submission. The estimate is not a guaranteed final carrier cost. Do not retry an uncertain purchase.',
+  input:selection.extend({customerCharge:z.discriminatedUnion('source',[
+    z.object({source:z.literal('selected_rate'),expectedShippingCents:cents.optional()}).strict(),
+    z.object({source:z.literal('manual'),shippingCents:cents,expectedOrderUpdatedAt:z.string().datetime({offset:true})}).strict()]).optional()}).strict(),
+  transports:[{method:'POST',path:`${base}/ups-labels/purchase`}],effects:['Commit native billing decision and purchase claim','Request UPS labels once; retain uncertain attempts for investigation'],
+  async preview(a,i,tx){const v=await selectedOffer(a,i,tx);
+    const history=await getUpsLabelHistory(a.organizationId,i.shipmentId);
+    if(history.some(p=>['REQUESTING','UNCERTAIN','PURCHASED','MAPPING_REQUIRED','VOID_REQUESTING','VOID_UNCERTAIN'].includes(p.status)))throw new StaffOperationError(409,'Existing or uncertain purchase: inspect attempt history.');
+    const automatic=v.details.payer.mode==='company'&&!v.details.shipment.repackSourceId&&v.charges.some(o=>o.shippingChargeDecision==='unset');
+    if(automatic && !i.customerCharge)throw new StaffOperationError(409,'Choose and review the customer shipping charge first.');
+    const total=i.customerCharge?.source==='manual'?i.customerCharge.shippingCents:i.customerCharge?.source==='selected_rate'&&automatic?customerShippingChargeFromUpsRate(i.quoteId,v.rate,v.fee).shippingCents:null;
+    if(i.customerCharge?.source==='selected_rate' && i.customerCharge.expectedShippingCents !== (total ?? v.charges[0]?.shippingCents))throw new StaffOperationError(409,'Specify the exact reviewed customer shipping amount.');
+    return {summary:`Purchase ${v.rate.serviceName}: estimated ${v.rate.currency} ${v.rate.total}`,revision:fingerprint([v.display,v.charges,v.details.shipment.updatedAt,history.map(p=>[p.id,p.status,p.updatedAt])]),details:{...v.display,customerCharge:total===null?'preserve existing':'set reviewed amount',newCustomerShippingCents:total}};
+  },execute:(a,i,tx)=>enqueueUpsSubmission(a,'ups.purchaseLabel','2',i,tx) });
+
+export const voidLabel = defineStaffProtected({ ...admin,id:'ups.voidLabel',version:'2',description:'Queue an owner/admin UPS void after commit. Carrier acceptance and credits are not implied.',
+  input:shipment.extend({purchaseId:z.string().uuid()}).strict(),transports:[{method:'POST',path:`${base}/ups-labels/:purchaseId/void`}],effects:['Claim native void attempt','Submit void for the purchased label; do not reverse order charges or infer a refund'],
+  async preview(a,i){const p=(await getUpsLabelHistory(a.organizationId,i.shipmentId)).find(p=>p.id===i.purchaseId);
+    if(!p||!['PURCHASED','MAPPING_REQUIRED'].includes(p.status)||!p.labels.length||p.environment!==upsEnvironmentMode())throw new StaffOperationError(409,'No eligible UPS label in its original environment.');
+    return {summary:`Void ${p.labels.length} UPS box label(s); no credit confirmed`,revision:fingerprint([p.id,p.status,p.updatedAt,p.labels.map(l=>l.id)]),details:{...i,environment:p.environment,status:p.status,carrierCostCents:p.carrierCostCents,currency:p.carrierCurrency,creditConfirmed:false}};
+  },execute:(a,i,tx)=>enqueueUpsSubmission(a,'ups.voidLabel','2',i,tx) });
+
+export const submissionStatus = defineStaffRead({...staff,id:'ups.submissionStatus',description:'Read a committed UPS submission. Queued is not accepted. A claimed or uncertain submission must never be resubmitted automatically.',
+  transports:get('/api/fulfillment/ups-submissions/:submissionId'),input:z.object({submissionId:z.string().uuid()}).strict(),async read(a,i){
+    const {rows:[row]}=await db.execute(sql`select id,state,operation,shipment_id,purchase_id,updated_at from ups_staff_submissions where organization_id=${a.organizationId} and actor_user_id=${a.userId} and id=${i.submissionId}`);
+    if(!row)throw new FulfillmentHttpError(404,'Submission not found.','NOT_FOUND');return row;
+  }});
+
+export const handoff = defineStaffRead({ ...staff, id: 'ups.shipmentHandoff', description: 'Open the authenticated shipment page to capture private payer details, review an address candidate, visually match box labels or download label bytes. Carrier requests and billing are separate reviewed operations.',
   transports: get(`${base}/ups-handoff`), input: shipment, read: async (a, i) => {
     const [target] = await db.select({ id: shipments.id }).from(shipments).where(and(eq(shipments.organizationId, a.organizationId), eq(shipments.id, i.shipmentId))).limit(1);
     if (!target) throw new StaffOperationError(404, 'Shipment not found');

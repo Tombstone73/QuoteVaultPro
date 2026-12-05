@@ -6,7 +6,7 @@ import { and, eq, sql } from 'drizzle-orm';
 import { db, pool } from '../db';
 import { staffOperationsFor } from '../operations';
 import { resolveOrganizationRoleAuthority } from '@shared/organizationRoleAuthority';
-import { customers, fulfillmentEvents, invoices, orders, organizations, organizationAiSettings, userOrganizations, shipmentOrders, shipmentPackages, shipments,
+import { customers, companySettings, products, orderLineItems, fulfillmentReadyQuantities, shipmentItems, fulfillmentEvents, invoices, orders, organizations, organizationAiSettings, userOrganizations, shipmentOrders, shipmentPackages, shipments,
   upsLabelPurchases, upsPackageLabels, upsShipmentRateQuotes, users } from '@shared/schema';
 
 const realConnection = await import('../services/ups/upsConnection');
@@ -82,6 +82,21 @@ async function mountReviews() {
   const identityActor = { organizationId: org, userId: actor, organizationRole: 'admin', permissions: [...resolveOrganizationRoleAuthority('admin').grants] };
   return (name: string, args: Record<string, unknown>) => dispatchNativeGoFixture(app, gateway, identityActor, name, args);
 }
+
+// Deferred trigger fires at COMMIT, after the writer and GO receipt have returned to the transaction.
+async function failSubmissionCommit(go:()=>PromiseLike<{status:number}>) {
+  await db.execute(sql`create function qa_fail_ups_commit() returns trigger language plpgsql as $$ begin raise exception 'synthetic deferred failure'; end $$`);
+  await db.execute(sql`create constraint trigger qa_fail_ups_commit after insert on ups_staff_submissions deferrable initially deferred for each row execute function qa_fail_ups_commit()`);
+  try { expect((await go()).status).toBeGreaterThanOrEqual(400); }
+  finally { await db.execute(sql`drop trigger qa_fail_ups_commit on ups_staff_submissions`);await db.execute(sql`drop function qa_fail_ups_commit()`); }
+}
+
+async function losePostCommitWake<T>(work:()=>Promise<T>) {
+  await db.execute(sql`create function qa_skip_ups_claim() returns trigger language plpgsql as $$ begin return null; end $$`);
+  await db.execute(sql`create trigger qa_skip_ups_claim before update on ups_staff_submissions for each row when (new.state='claimed') execute function qa_skip_ups_claim()`);
+  try{return await work();}
+  finally{await db.execute(sql`drop trigger qa_skip_ups_claim on ups_staff_submissions`);await db.execute(sql`drop function qa_skip_ups_claim()`);}
+}
 test('manual shipping decision stays unchanged until human GO; repeated GO does not rebill', async () => {
   const prepare = await mountReviews();
   await db.delete(invoices).where(eq(invoices.orderId, orderId));
@@ -91,6 +106,56 @@ test('manual shipping decision stays unchanged until human GO; repeated GO does 
   await review.go().expect(200); await review.go().expect(200);
   expect((await db.select().from(orders).where(eq(orders.id, orderId)))[0]).toMatchObject({ shippingCents: 0, shippingChargeDecision: 'free' });
   expect(fetchMock).not.toHaveBeenCalled(); expect(credentials).not.toHaveBeenCalled();
+});
+
+test('carrier GO: saved destination, fresh rates, reviewed charge, single purchase and void; repeated confirmations never call UPS again', async () => {
+  const prepare = await mountReviews();
+  await db.delete(upsPackageLabels).where(eq(upsPackageLabels.purchaseId,purchaseId));
+  await db.delete(upsLabelPurchases).where(eq(upsLabelPurchases.id,purchaseId));
+  await db.delete(invoices).where(eq(invoices.orderId,orderId));
+  const address = {name:'Synthetic customer',company:'QA',address1:'Private QA Street',address2:null,city:'Los Angeles',state:'CA',postalCode:'90001',country:'US',phone:null,email:null};
+  await db.insert(companySettings).values({organizationId:org,companyName:'Synthetic shop',physicalAddress:{line1:'Private origin',city:'Los Angeles',state:'CA',postalCode:'90002',country:'US'},upsShippingHandlingFeeCents:250});
+  await db.update(orders).set({state:'production_complete',status:'ready_for_shipment',shippingChargeDecision:'unset',shippingCents:0}).where(eq(orders.id,orderId));
+  await db.update(shipments).set({status:'DRAFT',trackingNumber:null,carrierShipmentId:null,shippingContext:{version:1,source:'staff',sourceOrderId:orderId,destination:address,blindShipping:false,blindSender:null}}).where(eq(shipments.id,shipmentId));
+  const [pkg,other] = await db.update(shipmentPackages).set({upsPackagingType:'02',weightLbs:'1',dimLengthIn:'6',dimWidthIn:'4',dimHeightIn:'2'}).where(eq(shipmentPackages.shipmentId,shipmentId)).returning();
+  await db.delete(shipmentPackages).where(eq(shipmentPackages.id,other.id));
+  const [product]=await db.insert(products).values({organizationId:org,name:'Synthetic sign',description:'QA',requiresProductionJob:true}).returning();
+  const [line]=await db.insert(orderLineItems).values({orderId,productId:product.id,quantity:1,description:'QA',unitPrice:'1',totalPrice:'1',standaloneProductionCompletedQuantity:1,workflowState:'completed',status:'complete'}).returning();
+  await db.insert(fulfillmentReadyQuantities).values({organizationId:org,orderId,orderLineItemId:line.id,readyWaitingQuantity:1});
+  await db.insert(shipmentItems).values({organizationId:org,orderId,orderLineItemId:line.id,packageId:pkg.id,shipmentId,quantity:1});
+  const urls:string[]=[];
+  credentials.mockResolvedValue({row:{mode:'live',verifiedAt:new Date()},accountNumber:'TEST',token:'synthetic',baseUrl:'https://ups.invalid'});
+  fetchMock.mockImplementation(async url=>{const path=new URL(String(url));expect(path.hostname).toBe('ups.invalid');urls.push(path.pathname);
+    if(path.pathname.includes('addressvalidation'))return carrier({XAVResponse:{NoCandidatesIndicator:''}});
+    if(path.pathname.includes('rating'))return carrier({RateResponse:{RatedShipment:{Service:{Code:'03'},TotalCharges:{CurrencyCode:'USD',MonetaryValue:'12.00'}}}});
+    if(path.pathname.endsWith('/ship'))return carrier({ShipmentResponse:{ShipmentResults:{ShipmentIdentificationNumber:tracks[0],ShipmentCharges:{TotalCharges:{CurrencyCode:'USD',MonetaryValue:'12.37'}},PackageResults:{TrackingNumber:tracks[0],ShippingLabel:{ImageFormat:{Code:'GIF'},GraphicImage:'R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7'}}}}});
+    if(path.pathname.includes('/void/'))return carrier({VoidShipmentResponse:{Response:{ResponseStatus:{Code:'1'}},SummaryResult:{Status:{Code:'1'}}}});
+    throw new Error('Unexpected carrier call');});
+  const verify=await prepare('ups.verifyDestination',{shipmentId});expect(JSON.stringify(verify.plan)).not.toContain(address.address1);expect(urls).toEqual([]);
+  await verify.go().expect(200);await verify.go().expect(200);expect(urls.length).toBe(1);
+  const rate=await prepare('ups.requestRates',{shipmentId});expect(JSON.stringify(rate.plan)).not.toContain('Private origin');expect(urls.length).toBe(1);
+  await rate.go().expect(200);await rate.go().expect(200);expect(urls.filter(u=>u.includes('rating'))).toHaveLength(1);
+  const {body}=await request(app).get(`/api/fulfillment/shipments/${shipmentId}/ups-rates`).expect(200);
+  const offer={shipmentId,quoteId:body.data.quoteId,optionId:body.data.rates[0].optionId};
+  const select=()=>prepare('ups.applySelectedRate',{...offer,intent:'use_ups_rate',expectedShippingCents:1450});
+  const stale=await select();await db.update(companySettings).set({upsShippingHandlingFeeCents:251}).where(eq(companySettings.organizationId,org));
+  await stale.go().expect(409);await db.update(companySettings).set({upsShippingHandlingFeeCents:250}).where(eq(companySettings.organizationId,org));
+  const bill=await select();await bill.go().expect(200);await bill.go().expect(200);
+  expect((await db.select().from(orders).where(eq(orders.id,orderId)))[0].shippingCents).toBe(1450);
+  const buy=await prepare('ups.purchaseLabel',offer);expect(urls.some(u=>u.endsWith('/ship'))).toBe(false);
+  const before=urls.length; await failSubmissionCommit(buy.go);
+  expect(urls).toHaveLength(before);expect((await db.execute(sql`select id from ups_staff_submissions where organization_id=${org}`)).rows).toHaveLength(0);
+  // Simulate loss of the immediate post-commit wake-up. Leave a real committed queued row for restart recovery.
+  await losePostCommitWake(async()=>{const submitted=await buy.go().expect(200);expect(JSON.stringify(submitted.body)).toContain('Queued UPS submission');});
+  expect(urls).toHaveLength(before);
+  const {recoverQueuedUpsSubmissions}=await import('../services/ups/upsStaffSubmissions');
+  await Promise.all([recoverQueuedUpsSubmissions(),recoverQueuedUpsSubmissions(),buy.go().expect(200)]);
+  expect(urls.filter(u=>u.endsWith('/ship'))).toHaveLength(1);
+  const [attempt]=await db.select().from(upsLabelPurchases).where(eq(upsLabelPurchases.shipmentId,shipmentId));expect(attempt).toMatchObject({status:'PURCHASED',estimateCents:1200,carrierCostCents:1237});
+  const cancel=await prepare('ups.voidLabel',{shipmentId,purchaseId:attempt.id});await failSubmissionCommit(cancel.go);expect(urls.filter(u=>u.includes('/void/'))).toHaveLength(0);
+  await cancel.go().expect(200);await cancel.go().expect(200);expect(urls.filter(u=>u.includes('/void/'))).toHaveLength(1);
+  expect((await db.select().from(upsLabelPurchases).where(eq(upsLabelPurchases.id,attempt.id)))[0].status).toBe('VOID_ACCEPTED');
+  expect((await db.select().from(orders).where(eq(orders.id,orderId)))[0].shippingCents).toBe(1450);
 });
 
 test('only human GO recovers saved carrier evidence, preserving authoritative costs and package labels on replay', async () => {
@@ -168,6 +233,33 @@ test('timeout remains uncertain; no retry, local reversal or replacement unlock 
   expect(result).toMatchObject({ ok: false, code: 'UPS_VOID_UNRESOLVED' });
   expect((await request(app).post(externalEndpoint()).send({ reason: 'Unknown still' })).body.code).toBe('UPS_VOID_RECONCILIATION_REQUIRED');
 });
+
+test('human GO timeout produces an unresolved receipt, not a successful void or a second carrier call', async () => {
+  const prepare=await mountReviews();
+  const pending=await prepare('ups.voidLabel',{shipmentId,purchaseId});
+  expect(fetchMock).not.toHaveBeenCalled();
+  fetchMock.mockRejectedValueOnce(new DOMException('Synthetic carrier timeout','TimeoutError'));
+  const first=await pending.go().expect(200);
+  expect(JSON.stringify(first.body)).toContain('Queued UPS submission');
+  const {rows:[submission]}=await db.execute(sql`select id,state from ups_staff_submissions where organization_id=${org}`);
+  expect(submission.state).toBe('uncertain');expect((await request(app).get(`/api/fulfillment/ups-submissions/${submission.id}`).expect(200)).body.data.state).toBe('uncertain');
+  const {recoverQueuedUpsSubmissions}=await import('../services/ups/upsStaffSubmissions');await recoverQueuedUpsSubmissions();
+  await pending.go().expect(200);
+  expect((await purchase()).status).toBe('VOID_UNCERTAIN');expect(fetchMock).toHaveBeenCalledTimes(1);
+});
+
+test.each(['revoked','changed label','changed input','changed version','crashed after claim'])('restart cannot submit a %s void',async variant=>{
+  const prepare=await mountReviews(), plan=await prepare('ups.voidLabel',{shipmentId,purchaseId});
+  await losePostCommitWake(async()=>{await plan.go().expect(200);});
+  if(variant==='revoked')await db.update(userOrganizations).set({isActive:false}).where(and(eq(userOrganizations.organizationId,org),eq(userOrganizations.userId,actor)));
+  if(variant==='changed label')await db.update(upsLabelPurchases).set({updatedAt:new Date('2030-01-01')}).where(eq(upsLabelPurchases.id,purchaseId));
+  if(variant==='changed input')await db.execute(sql`update ups_staff_submissions set reviewed_input=reviewed_input || jsonb_build_object('purchaseId',gen_random_uuid()) where organization_id=${org}`);
+  if(variant==='changed version')await db.execute(sql`update ups_staff_submissions set operation_version='obsolete' where organization_id=${org}`);
+  if(variant==='crashed after claim')await db.execute(sql`update ups_staff_submissions set state='claimed',updated_at=now()-interval '3 days' where organization_id=${org}`);
+  const {recoverQueuedUpsSubmissions}=await import('../services/ups/upsStaffSubmissions');await recoverQueuedUpsSubmissions();
+  const {rows:[row]}=await db.execute(sql`select state from ups_staff_submissions where organization_id=${org}`);
+  expect(row.state).toBe(variant==='crashed after claim'?'claimed':'blocked');expect(fetchMock).not.toHaveBeenCalled();expect(credentials).not.toHaveBeenCalled();
+});
 test('partial multi-package void records exact results and requires confirmation of every UPS tracking identity', async () => {
   fetchMock.mockResolvedValueOnce(carrier(response(['1', '0'])));
   expect((await postVoid()).body.code).toBe('UPS_VOID_UNCERTAIN'); expect((await purchase()).status).toBe('VOID_UNCERTAIN');
@@ -188,7 +280,7 @@ test('concurrent duplicate clicks serialize before the one external call', async
 });
 test('tenant, shipment identity, environment and existing owner/admin permission are enforced', async () => {
   expect((await request(application(org, false)).post(endpoint())).status).toBe(403);
-  expect((await request(application('other-tenant')).post(endpoint())).status).toBe(404);
+  expect((await request(application('other-tenant')).post(endpoint())).status).toBe(403);
   expect((await request(app).post(endpoint().replace(shipmentId, randomUUID()))).status).toBe(404);
   credentials.mockResolvedValue({ row: { mode: 'test' } }); expect((await postVoid()).body.code).toBe('UPS_VOID_ENVIRONMENT_MISMATCH');
   expect(fetchMock).not.toHaveBeenCalled(); expect((await purchase()).status).toBe('PURCHASED');

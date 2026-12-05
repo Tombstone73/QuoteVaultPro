@@ -60,12 +60,11 @@ import { canonicalFulfillmentOperations } from "../services/fulfillment/canonica
 import { methodChangeAccountingBlock } from "../services/fulfillment/methodChangePolicy";
 import { shippingDocumentTypeSchema } from '@shared/shippingDocuments';
 import { fulfillmentProductionOverrideSchema } from '@shared/fulfillmentProductionOverride';
-import { getUpsRates, UpsRateRejection, verifyUpsShipmentDestination } from '../services/ups/upsRates';
+import { UpsRateRejection } from '../services/ups/upsRates';
 import archiver from 'archiver';
-import { buyUpsLabel, getUpsLabelHistory, readUpsLabelArchive, readUpsLabelEvidence, readUpsPackageLabel,
-  retireUpsSampleLabel, UpsPurchaseRejectedError, verifyUpsPackageLabelMapping, voidUpsLabel } from '../services/ups/upsLabels';
+import { buyUpsLabel, voidUpsLabel, getUpsLabelHistory, readUpsLabelArchive, readUpsLabelEvidence, readUpsPackageLabel,
+  retireUpsSampleLabel, UpsPurchaseRejectedError, verifyUpsPackageLabelMapping } from '../services/ups/upsLabels';
 import { reportExternalUpsCancellation } from '../services/ups/upsLabels';
-import { applyUpsRateToCustomerCharge } from '../services/ups/upsCharges';
 import { getUpsProfitabilityReport, recordUpsCarrierAdjustment, upsProfitabilityCsv } from '../services/ups/upsProfitability';
 import { completeUpsAuthorization, disconnectUps, startUpsAuthorization,
   validUpsAuthorizationState, type UpsPendingAuthorization } from '../services/ups/upsConnection';
@@ -167,7 +166,7 @@ export function registerFulfillmentRoutes(
   app.post('/api/fulfillment/shipments/:shipmentId/ups-rates', isAuthenticated, tenantContext, async (req: any, res) => {
     try {
       const { packages } = z.object({ packages: z.array(upsPackageSchema).min(1).max(20) }).strict().parse(req.body);
-      return res.json({ success: true, data: await getUpsRates(getRequestOrganizationId(req), req.params.shipmentId, packages) });
+      return res.json({ success: true, data: await invoke(req,ups.rate,{shipmentId:req.params.shipmentId,packages}) });
     } catch (error) {
       if (error instanceof z.ZodError) return res.status(400).json({ success: false, message: 'Enter a supported package type and positive weight and dimensions for every package.', code: 'UPS_INVALID_PACKAGE' });
       if (error instanceof UpsRateRejection) return res.status(error.status).json({ success: false, message: error.message,
@@ -178,7 +177,7 @@ export function registerFulfillmentRoutes(
     }
   });
   app.post('/api/fulfillment/shipments/:shipmentId/ups-verify-address', isAuthenticated, tenantContext, async (req: any, res) => {
-    try { return res.json({ success: true, data: await verifyUpsShipmentDestination(getRequestOrganizationId(req), req.params.shipmentId) }); }
+    try { return res.json({ success: true, data: await invoke(req,ups.verify,{shipmentId:req.params.shipmentId}) }); }
     catch (error) {
       if (error instanceof FulfillmentHttpError) return res.status(error.status).json({ success: false, code: error.code, message: error.message });
       return res.status(503).json({ success: false, code: 'UPS_VERIFY_UNAVAILABLE', message: 'Address verification is unavailable. You can still request rates.' });
@@ -199,10 +198,9 @@ export function registerFulfillmentRoutes(
       ]).parse(req.body);
       const actorUserId = getUserId(req.user);
       if (!actorUserId) return res.status(401).json({ success: false, message: 'Authentication required.' });
-      const context = { organizationId: getRequestOrganizationId(req), shipmentId: req.params.shipmentId, actorUserId };
       const data = input.intent === 'bill_manual'
         ? await invoke(req, ups.manualCharge, { shipmentId: req.params.shipmentId, ...input })
-        : await applyUpsRateToCustomerCharge({ ...context, ...input });
+        : await invoke(req, ups.selectRate, { shipmentId:req.params.shipmentId,...input });
       return res.json({ success: true, data });
     } catch (error) {
       if (error instanceof z.ZodError) return res.status(400).json({ success: false, code: 'SHIPPING_CHARGE_INVALID',
@@ -251,8 +249,9 @@ export function registerFulfillmentRoutes(
     catch (error) { return upsFailure(res, error, 'Could not load UPS label history.'); }
   });
   app.post('/api/fulfillment/shipments/:shipmentId/ups-labels/purchase', isAuthenticated, tenantContext, async (req: any, res) => {
-    try { const input = upsPurchaseBody.parse(req.body); return res.status(201).json({ success: true,
-      data: await buyUpsLabel(getRequestOrganizationId(req), req.params.shipmentId, input, getUserId(req.user)) }); }
+    // Attended native requests wait for the actual UPS outcome; they do not run inside an AI confirmation transaction.
+    try { const input = upsPurchaseBody.parse(req.body), a=staffActorFromRequest(req); return res.status(201).json({ success: true,
+      data: await buyUpsLabel(a.organizationId,req.params.shipmentId,input,a.userId) }); }
     catch (error) { return upsFailure(res, error, 'UPS label purchase needs investigation. Refresh the attempt history before taking another action.'); }
   });
   app.post('/api/fulfillment/shipments/:shipmentId/ups-labels/:purchaseId/map-packages', isAuthenticated, tenantContext, async (req: any, res) => {
@@ -280,9 +279,10 @@ export function registerFulfillmentRoutes(
     } catch (error) { return upsFailure(res, error, 'Could not retire the sample label.'); }
   });
   app.post('/api/fulfillment/shipments/:shipmentId/ups-labels/:purchaseId/void', isAuthenticated, tenantContext, requireOrgOwnerAdmin, async (req: any, res) => {
-    try { const history = await getUpsLabelHistory(getRequestOrganizationId(req), req.params.shipmentId);
-      if (!history.some(row => row.id === req.params.purchaseId)) return res.status(404).json({ success: false, code: 'NOT_FOUND', message: 'UPS label not found.' });
-      return res.json({ success: true, data: await voidUpsLabel(getRequestOrganizationId(req), req.params.purchaseId, getUserId(req.user)) }); }
+    try { const a=staffActorFromRequest(req);
+      if(!await ups.voidLabel.available(a))return res.status(403).json({success:false,message:'Organization owner or admin required.'});
+      if(!(await getUpsLabelHistory(a.organizationId,req.params.shipmentId)).some(p=>p.id===req.params.purchaseId))return res.status(404).json({success:false,code:'NOT_FOUND',message:'UPS label not found.'});
+      return res.json({ success: true, data: await voidUpsLabel(a.organizationId,req.params.purchaseId,a.userId) }); }
     catch (error) { return upsFailure(res, error, 'UPS void outcome needs investigation.'); }
   });
   app.post('/api/fulfillment/shipments/:shipmentId/ups-labels/:purchaseId/external-cancellation', isAuthenticated, tenantContext, requireOrgOwnerAdmin, async (req: any, res) => {
@@ -946,6 +946,14 @@ export function registerFulfillmentRoutes(
   app.get('/api/fulfillment/shipments/:shipmentId/ups-handoff', isAuthenticated, tenantContext, async (req: any, res) => {
     try { return res.json({ success: true, data: await invoke(req, ups.handoff, { shipmentId: req.params.shipmentId }) }); }
     catch (error) { return upsFailure(res, error, 'Shipment unavailable.'); }
+  });
+  app.get('/api/fulfillment/shipments/:shipmentId/ups-rates', isAuthenticated, tenantContext, async (req: any, res) => {
+    try { return res.json({ success:true,data:await invoke(req,ups.savedRates,{shipmentId:req.params.shipmentId}) }); }
+    catch(error){return upsFailure(res,error,'Could not load saved UPS rates.');}
+  });
+  app.get('/api/fulfillment/ups-submissions/:submissionId', isAuthenticated, tenantContext, async (req:any,res)=>{
+    try{return res.json({success:true,data:await invoke(req,ups.submissionStatus,{submissionId:req.params.submissionId})});}
+    catch(error){return upsFailure(res,error,'Could not load UPS submission.');}
   });
 
   // Legacy shipment mutation path is intentionally blocked during fulfillment contract tightening.

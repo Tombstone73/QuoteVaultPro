@@ -1,6 +1,7 @@
 import { registerEpsCallbackRoutes } from "./routes/epsCallback.routes";
 import { cleanupLineCreateRequests } from "./services/lineCreateRequests";
 import { runShipmentTrackingTick } from './services/shipmentTrackingService';
+import { recoverQueuedUpsSubmissions } from './services/ups/upsStaffSubmissions';
 import { cleanupAbandonedPortalCarts } from './services/portalStorefrontCartRetention';
 import { cleanupAssistantPendingImages } from './services/assistantImageAttachments';
 import "dotenv/config";
@@ -324,6 +325,12 @@ process.on('uncaughtException', (error) => {
           });
       }
       
+      if (isWorkerEnabled('UPS_SUBMISSIONS', true)) {
+        const tick = () => recoverQueuedUpsSubmissions().catch(() => console.warn('[UPS] Queued submission recovery did not finish.'));
+        const timer = setInterval(() => { void tick(); }, 60_000);
+        timer.unref(); void tick();
+      }
+
       // QuickBooks Workers (only if credentials exist)
       const hasQbCreds = !!(process.env.QUICKBOOKS_CLIENT_ID && process.env.QUICKBOOKS_CLIENT_SECRET);
       
