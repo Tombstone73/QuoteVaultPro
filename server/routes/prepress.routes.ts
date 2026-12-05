@@ -17,7 +17,7 @@
 
 import crypto from "crypto";
 import { prepressNote, noteBody, updatePrepressNote } from '../operations/prepress';
-import { staffOperationsFor, staffActorFromRequest, defineStaffProtected, StaffOperationError, type StaffOperationTransaction } from '../operations';
+import { staffOperationsFor, staffActorFromRequest, defineStaffRead, defineStaffProtected, StaffOperationError, type StaffOperationTransaction } from '../operations';
 import { prepressDestination } from '../operations/prepressDestination';
 import type { Express } from "express";
 import { and, asc, desc, eq, inArray, notInArray, or, sql } from "drizzle-orm";
@@ -203,8 +203,8 @@ const PRODUCTION_TERMINAL_STATUSES = new Set(["produced", "done", "complete", "c
 // Module-private helpers
 // ---------------------------------------------------------------------------
 
-const getMaterialsOverrideMode = async (organizationId: string) => {
-  const [org] = await db
+const getMaterialsOverrideMode = async (organizationId: string, runner: typeof db | StaffOperationTransaction = db) => {
+  const [org] = await runner
     .select({ settings: organizations.settings })
     .from(organizations)
     .where(eq(organizations.id, organizationId))
@@ -940,24 +940,20 @@ export function registerPrepressQueueRoutes(
   staffOperationsFor(app).register(prepressDestination);
 
   // GET /api/prepress/queue - List line items for prepress
-  app.get("/api/prepress/queue", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      if (!assertInternalUser(req, res)) return;
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
-
-      const statusFilter = req.query.status ? String(req.query.status).split(",") : [];
-      const destinationFilterRaw = req.query.destination ?? req.query.printType;
+  const queueInput = z.object({ status: z.string().optional(), destination: z.string().optional(), printType: z.string().optional(), search: z.string().optional(), sortBy: z.string().optional(), sortOrder: z.string().optional(), rush: z.string().optional(), lineItemId: z.string().trim().min(1).max(128).optional() }).strict();
+  async function readQueue(organizationId: string, query: z.infer<typeof queueInput>, repairAllocations = false) {
+      const statusFilter = query.status ? query.status.split(",") : [];
+      const destinationFilterRaw = query.destination ?? query.printType;
       const destinationFilter = String(destinationFilterRaw || "all").toLowerCase() === "all"
         ? "all"
         : normalizeProductionStationKey(destinationFilterRaw);
       if (destinationFilterRaw && String(destinationFilterRaw).toLowerCase() !== "all" && !destinationFilter) {
-        return res.status(400).json({ error: "Invalid production destination filter" });
+        throw new StaffOperationError(400, "Invalid production destination filter");
       }
-      const searchQuery = req.query.search as string | undefined;
-      const sortBy = typeof req.query.sortBy === "string" ? req.query.sortBy : "due_date";
-      const sortOrder = String(req.query.sortOrder || "asc").toLowerCase() === "desc" ? "desc" : "asc";
-      const rushOnly = String(req.query.rush || "").toLowerCase() === "true";
+      const searchQuery = query.search;
+      const sortBy = query.sortBy ?? 'due_date';
+      const sortOrder = String(query.sortOrder || "asc").toLowerCase() === "desc" ? "desc" : "asc";
+      const rushOnly = String(query.rush || "").toLowerCase() === "true";
 
       // Resolve canonical default queue membership shared with the navigation badge.
       // The status filter param is kept for UI compatibility and maps to derived prepress stage.
@@ -973,9 +969,8 @@ export function registerPrepressQueueRoutes(
           : sql`false`,
       ];
 
-      if (req.query.lineItemId !== undefined) {
-        if (typeof req.query.lineItemId !== "string" || !req.query.lineItemId.trim() || req.query.lineItemId.length > 128) return res.status(400).json({ error: "Invalid line item navigation target" });
-        conditions.push(eq(orderLineItems.id, req.query.lineItemId));
+      if (query.lineItemId !== undefined) {
+        conditions.push(eq(orderLineItems.id, query.lineItemId));
       }
 
       // Get line items with order/customer/material data (session is resolved separately)
@@ -1082,7 +1077,7 @@ export function registerPrepressQueueRoutes(
 
       // Get file counts for each line item
       const lineItemIdsForQueue = queueItems.map((i) => i.lineItemId);
-      await Promise.all(lineItemIdsForQueue.map((lineItemId) => normalizeFinalProductionArtworkAllocations({
+      if (repairAllocations) await Promise.all(lineItemIdsForQueue.map((lineItemId) => normalizeFinalProductionArtworkAllocations({
         organizationId,
         lineItemId,
       })));
@@ -1817,17 +1812,30 @@ export function registerPrepressQueueRoutes(
         console.log(`[Prepress Queue] org=${organizationId} ownerDrivenQueue=${sortedQueue.length}`);
       }
 
-      res.json({
+      return {
         success: true,
         data: sortedQueue,
         meta: {
           totalCount: queue.length,
           filteredCount: sortedQueue.length,
         },
-      });
+      };
+  }
+  const queueRead = defineStaffRead({ id: 'prepress.queue', description: 'Read the native prepress queue using its current filters and ordering.', input: queueInput,
+    transports: [{ method: 'GET', path: '/api/prepress/queue' }], available: () => true, authorize: () => {}, read: (actor, query) => readQueue(actor.organizationId, query),
+    projectForDispatch: (_actor, data) => (data as Awaited<ReturnType<typeof readQueue>>).data.map(row => ({ lineItemId: row.lineItemId, orderId: row.orderId, jobNumber: row.jobNumber, workflowState: row.workflowState, productName: row.productName, sessionId: row.sessionId, dueDate: row.dueDate })) });
+  staffOperationsFor(app).register(queueRead);
+  app.get('/api/prepress/queue', isAuthenticated, tenantContext, async (req: any, res) => {
+    try {
+      if (!assertInternalUser(req, res)) return;
+      const organizationId = getRequestOrganizationId(req);
+      if (!organizationId) return res.status(500).json({error:'Missing organization context'});
+      const parsed = queueInput.strip().safeParse(req.query);
+      if (!parsed.success) return res.status(400).json({error:fromZodError(parsed.error).message});
+      return res.json(await readQueue(organizationId, parsed.data, true));
     } catch (error: any) {
       console.error("[Prepress] Error fetching queue:", error);
-      res.status(500).json({ error: error?.message || "Failed to fetch prepress queue" });
+      res.status(error instanceof StaffOperationError ? error.status : 500).json({ error: error?.message || "Failed to fetch prepress queue" });
     }
   });
 
@@ -1975,52 +1983,14 @@ export function registerPrepressQueueRoutes(
     }
   });
 
-  // POST /api/prepress/line-items/:lineItemId/material-overrides - Append a sparse material override op
-  app.post("/api/prepress/line-items/:lineItemId/material-overrides", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      if (!assertInternalUser(req, res)) return;
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) {
-        return res.status(500).json({ success: false, data: null, message: "Missing organization context" });
-      }
-
-      const userId = getUserId(req.user) || undefined;
-      const { lineItemId } = req.params;
-
-      const context = await getPrepressMaterialContext(organizationId, lineItemId);
-      if (!context) {
-        return res.status(404).json({ success: false, data: null, message: "Line item not found" });
-      }
-
-      const overrideMode = await getMaterialsOverrideMode(organizationId);
-      const access = evaluateMaterialsOverrideAccess(context.lineItem.status, overrideMode);
-      if (!access.allowed) {
-        return res.status(400).json({
-          success: false,
-          data: null,
-          message: access.message || "Material overrides are not allowed for the current line item status",
-        });
-      }
-
-      const parsed = materialOverrideOpInputSchema.safeParse((req.body as any)?.op);
-      if (!parsed.success) {
-        return res.status(400).json({
-          success: false,
-          data: null,
-          message: parsed.error.issues[0]?.message || "Invalid override payload",
-        });
-      }
-
-      const persistedOp = withServerDefaultsForOverride(parsed.data, userId);
-      let updatedSpecsJson: Record<string, any> | null = null;
-
-      await withOperationalEventScope(() => db.transaction(async (tx) => {
+  async function applyMaterialOverride(tx: StaffOperationTransaction, organizationId: string, userId: string | undefined, lineItemId: string, context: NonNullable<Awaited<ReturnType<typeof getPrepressMaterialContext>>>, op: z.infer<typeof materialOverrideOpInputSchema>) {
+      const persistedOp = withServerDefaultsForOverride(op, userId);
         await lockWorkflowLines(tx, organizationId, [lineItemId]);
         const [current] = await tx.select().from(orderLineItems).where(eq(orderLineItems.id, lineItemId));
         if (!current || new Date(current.updatedAt).getTime() !== new Date(context.lineItem.updatedAt).getTime()) {
           throw Object.assign(new Error("Prepress work changed. Refresh before changing materials."), { statusCode: 409 });
         }
-        updatedSpecsJson = appendMaterialOverrideToSpecsJson(current.specsJson, persistedOp);
+        const updatedSpecsJson = appendMaterialOverrideToSpecsJson(current.specsJson, persistedOp);
 
         await tx
           .update(orderLineItems)
@@ -2101,7 +2071,68 @@ export function registerPrepressQueueRoutes(
             diffSummary: effectiveForAudit.diffSummary,
           },
         });
-      }));
+      return updatedSpecsJson;
+
+  }
+
+  // POST /api/prepress/line-items/:lineItemId/material-overrides - Append a sparse material override op
+  const overrideInput = z.object({ lineItemId:z.string().min(1), op:materialOverrideOpInputSchema }).strict();
+  async function overrideTarget(organizationId:string, input:z.infer<typeof overrideInput>, tx?:StaffOperationTransaction) {
+    if (tx) await lockWorkflowLines(tx,organizationId,[input.lineItemId]);
+    const context = await getPrepressMaterialContext(organizationId,input.lineItemId,tx);
+    if (!context) throw new StaffOperationError(404,'Line item not found');
+    const mode = await getMaterialsOverrideMode(organizationId,tx);
+    const access = evaluateMaterialsOverrideAccess(context.lineItem.status,mode);
+    if (!access.allowed) throw new StaffOperationError(400,access.message);
+    const ids = input.op.op === 'replace' ? [input.op.fromMaterialId,input.op.toMaterialId] : [input.op.materialId];
+    const selected = await (tx ?? db).select({ id:materials.id,name:materials.name }).from(materials).where(and(eq(materials.organizationId,organizationId),inArray(materials.id,ids))).orderBy(materials.id);
+    if (selected.length !== new Set(ids).size) throw new StaffOperationError(404,'Selected material not found');
+    return {context,mode,selected};
+  }
+  staffOperationsFor(app).register(defineStaffProtected({ id:'prepress.materialOverride',version:'1',description:'Change the selected materials for a line using the native material override policy.',input:overrideInput,
+    transports:[{method:'POST',path:'/api/prepress/line-items/:lineItemId/material-overrides'}],available:()=>true,authorize:async(a,i,tx)=>{ await overrideTarget(a.organizationId,i,tx); },
+    effects:['Append the reviewed override, rebalance existing reservations and record the production history.'],
+    async preview(a,i,tx) { const {context,mode,selected}=await overrideTarget(a.organizationId,i,tx);
+      const current=await buildPrepressMaterialsEffectivePayload({organizationId:a.organizationId,lineItem:context.lineItem,treeJson:context.treeJson});
+      const details={...i,orderId:context.lineItem.orderId,updatedAt:context.lineItem.updatedAt,mode,selected,currentMaterials:current.effectiveMaterials,fingerprint:current.effectiveFingerprint};
+      return {summary:'Apply a material override to this line',details,revision:JSON.stringify(details)}; },
+    async execute(a,i,tx) { const {context}=await overrideTarget(a.organizationId,i,tx); await applyMaterialOverride(tx,a.organizationId,a.userId,i.lineItemId,context,i.op); return {lineItemId:i.lineItemId,op:i.op}; } }));
+  app.post("/api/prepress/line-items/:lineItemId/material-overrides", isAuthenticated, tenantContext, async (req: any, res) => {
+    try {
+      if (!assertInternalUser(req, res)) return;
+      const organizationId = getRequestOrganizationId(req);
+      if (!organizationId) {
+        return res.status(500).json({ success: false, data: null, message: "Missing organization context" });
+      }
+
+      const userId = getUserId(req.user) || undefined;
+      const { lineItemId } = req.params;
+
+      const context = await getPrepressMaterialContext(organizationId, lineItemId);
+      if (!context) {
+        return res.status(404).json({ success: false, data: null, message: "Line item not found" });
+      }
+
+      const overrideMode = await getMaterialsOverrideMode(organizationId);
+      const access = evaluateMaterialsOverrideAccess(context.lineItem.status, overrideMode);
+      if (!access.allowed) {
+        return res.status(400).json({
+          success: false,
+          data: null,
+          message: access.message || "Material overrides are not allowed for the current line item status",
+        });
+      }
+
+      const parsed = materialOverrideOpInputSchema.safeParse((req.body as any)?.op);
+      if (!parsed.success) {
+        return res.status(400).json({
+          success: false,
+          data: null,
+          message: parsed.error.issues[0]?.message || "Invalid override payload",
+        });
+      }
+
+      const updatedSpecsJson = await withOperationalEventScope(() => db.transaction(tx => applyMaterialOverride(tx, organizationId, userId, lineItemId, context, parsed.data)));
 
       const payload = await buildPrepressMaterialsEffectivePayload({
         organizationId,
@@ -2133,14 +2164,9 @@ export function registerPrepressQueueRoutes(
   });
 
   // GET /api/prepress/line-item/:lineItemId/history - Timeline for prepress/production activity
-  app.get("/api/prepress/line-item/:lineItemId/history", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      if (!assertInternalUser(req, res)) return;
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
-
-      const { lineItemId } = req.params;
-
+  const historyRead = defineStaffRead({ id: 'prepress.history', description: 'Read the production and prepress timeline for a line item.',
+    transports: [{ method: 'GET', path: '/api/prepress/line-item/:lineItemId/history' }], input: z.object({ lineItemId: z.string().min(1) }).strict(),
+    available: () => true, authorize: () => {}, async read({ organizationId }, { lineItemId }) {
       const [lineItem] = await db
         .select({ id: orderLineItems.id })
         .from(orderLineItems)
@@ -2149,7 +2175,7 @@ export function registerPrepressQueueRoutes(
         .limit(1);
 
       if (!lineItem) {
-        return res.status(404).json({ error: "Line item not found" });
+        throw new StaffOperationError(404, 'Line item not found');
       }
 
       const sessions = await db
@@ -2285,10 +2311,16 @@ export function registerPrepressQueueRoutes(
         .filter((entry) => !!entry.at)
         .sort((a, b) => new Date(b.at as any).getTime() - new Date(a.at as any).getTime());
 
-      res.json({ success: true, data: timeline });
+      return timeline;
+  } });
+  staffOperationsFor(app).register(historyRead);
+  app.get('/api/prepress/line-item/:lineItemId/history', isAuthenticated, tenantContext, async (req: any, res) => {
+    try {
+      if (!assertInternalUser(req, res)) return;
+      return res.json({ success: true, data: await staffOperationsFor(app).read(historyRead.id, staffActorFromRequest(req), req.params) });
     } catch (error: any) {
       console.error("[Prepress] Error fetching history:", error);
-      res.status(500).json({ error: error?.message || "Failed to fetch prepress history" });
+      res.status(error instanceof StaffOperationError ? error.status : 500).json({ error: error?.message || "Failed to fetch prepress history" });
     }
   });
 

@@ -102,20 +102,15 @@ export function registerPrepressFileRoutes(
   const downloadLineItemFile = middleware.downloadLineItemFile ?? prepressFileService.downloadLineItemFile;
   const downloadProductionFileForJob = middleware.downloadProductionFileForJob ?? prepressFileService.downloadProductionFileForJob;
 
-  app.get("/api/production/jobs/:jobId/files/download-all", isAuthenticated, tenantContext, async (req: any, res) => {
-    if (!assertInternalUser(req, res)) return;
-    const organizationId = getRequestOrganizationId(req);
-    if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
-    try {
+  async function jobArchive(organizationId:string, jobId:string, scope:unknown) {
       const [job] = await db.select({ orderId: productionJobs.orderId, lineItemId: productionJobs.lineItemId, orderNumber: orders.orderNumber })
         .from(productionJobs)
         .innerJoin(orders, and(eq(orders.id, productionJobs.orderId), eq(orders.organizationId, organizationId)))
         .innerJoin(orderLineItems, and(eq(orderLineItems.id, productionJobs.lineItemId), eq(orderLineItems.orderId, orders.id)))
-        .where(and(eq(productionJobs.id, req.params.jobId), eq(productionJobs.organizationId, organizationId)))
+        .where(and(eq(productionJobs.id, jobId), eq(productionJobs.organizationId, organizationId)))
         .limit(1);
-      if (!job?.lineItemId) return res.status(404).json({ error: "Production job not found" });
-      const scope = req.query.scope;
-      if (scope !== "artwork" && scope !== "production") return res.status(400).json({ error: "Select artwork or production scope" });
+      if (!job?.lineItemId) throw new StaffOperationError(404, 'Production job not found');
+      if (scope !== "artwork" && scope !== "production") throw new StaffOperationError(400, 'Select artwork or production scope');
       const finals = await db.select({ fileRecordId: lineItemFiles.fileRecordId, originalFilename: lineItemFiles.originalFilename })
         .from(lineItemFiles)
         .where(and(eq(lineItemFiles.organizationId, organizationId), eq(lineItemFiles.orderId, job.orderId),
@@ -128,32 +123,43 @@ export function registerPrepressFileRoutes(
               .filter((artwork) => artwork.orderId === job.orderId),
             productionFileRecordIds: finals.map((file) => file.fileRecordId),
           }).map((artwork) => ({ fileRecordId: artwork.fileRecordId, filename: artwork.file.originalFilename || "artwork" }));
-      if (files.some((file) => !file.fileRecordId)) return res.status(409).json({ error: "A production file has no canonical storage record; archive unavailable" });
-      await sendScopedFileArchive({ organizationId, files: files as Array<{ fileRecordId: string; filename: string }>,
-        downloadName: `${job.orderNumber}-${scope === "artwork" ? "artwork" : "production-files"}.zip`, res });
+      if (files.some((file) => !file.fileRecordId)) throw new StaffOperationError(409, 'A production file has no canonical storage record; archive unavailable');
+      return {organizationId,files:files as Array<{fileRecordId:string;filename:string}>,downloadName:`${job.orderNumber}-${scope === 'artwork' ? 'artwork' : 'production-files'}.zip`};
+  }
+  ops.register(defineStaffRead({id:'prepress.jobArchive',description:'Get a staff download handle and filenames for the job artwork or production ZIP.',transports:[{method:'GET',path:'/api/production/jobs/:jobId/files/download-all'}],
+    input:z.object({jobId:z.string().min(1),scope:z.enum(['artwork','production'])}).strict(),available:()=>true,authorize:()=>{},async read(a,i){const m=await jobArchive(a.organizationId,i.jobId,i.scope);return {filenames:m.files.map(f=>f.filename),authenticatedUrl:`/api/production/jobs/${encodeURIComponent(i.jobId)}/files/download-all?scope=${i.scope}`};}}));
+  app.get('/api/production/jobs/:jobId/files/download-all', isAuthenticated, tenantContext, async (req:any,res) => {
+    if (!assertInternalUser(req,res)) return;
+    const organizationId=getRequestOrganizationId(req); if (!organizationId) return res.status(500).json({error:'Missing organization context'});
+    try {
+      await sendScopedFileArchive({...await jobArchive(organizationId,req.params.jobId,req.query.scope),res});
     } catch (error) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({error:error.message});
       console.error("[Production] Job archive failed", error);
       if (!res.headersSent) res.status(500).json({ error: "Unable to download production job files" });
     }
   });
 
-  app.get("/api/production/runs/:runId/files/download-all", isAuthenticated, tenantContext, async (req: any, res) => {
-    if (!assertInternalUser(req, res)) return;
-    const organizationId = getRequestOrganizationId(req);
-    if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
-    try {
+  async function runArchive(organizationId:string,runId:string) {
       const [run] = await db.select({ id: productionRuns.id, runNumber: productionRuns.runNumber }).from(productionRuns)
-        .where(and(eq(productionRuns.id, req.params.runId), eq(productionRuns.organizationId, organizationId))).limit(1);
-      if (!run) return res.status(404).json({ error: "Production run not found" });
+        .where(and(eq(productionRuns.id, runId), eq(productionRuns.organizationId, organizationId))).limit(1);
+      if (!run) throw new StaffOperationError(404, 'Production run not found');
       const files = await db.select({ fileRecordId: lineItemFiles.fileRecordId, filename: lineItemFiles.originalFilename })
         .from(lineItemFiles)
         .where(and(eq(lineItemFiles.organizationId, organizationId), eq(lineItemFiles.productionRunId, run.id),
           eq(lineItemFiles.role, "final"), eq(lineItemFiles.status, "active")))
         .orderBy(lineItemFiles.createdAt, lineItemFiles.id);
-      if (files.some((file) => !file.fileRecordId)) return res.status(409).json({ error: "A run file has no canonical storage record; archive unavailable" });
-      await sendScopedFileArchive({ organizationId, files: files as Array<{ fileRecordId: string; filename: string }>,
-        downloadName: `PR-${String(run.runNumber).padStart(4, "0")}-production-files.zip`, res });
+      if (files.some((file) => !file.fileRecordId)) throw new StaffOperationError(409, 'A run file has no canonical storage record; archive unavailable');
+      return {organizationId,files:files as Array<{fileRecordId:string;filename:string}>,downloadName:`PR-${String(run.runNumber).padStart(4,'0')}-production-files.zip`};
+  }
+  ops.register(defineStaffRead({id:'prepress.runArchive',description:'Get the authenticated production run ZIP handle and its current filenames.',transports:[{method:'GET',path:'/api/production/runs/:runId/files/download-all'}],
+    input:z.object({runId:z.string().min(1)}).strict(),available:()=>true,authorize:()=>{},async read(a,i){const m=await runArchive(a.organizationId,i.runId);return {filenames:m.files.map(f=>f.filename),authenticatedUrl:`/api/production/runs/${encodeURIComponent(i.runId)}/files/download-all`};}}));
+  app.get('/api/production/runs/:runId/files/download-all',isAuthenticated,tenantContext,async(req:any,res)=>{
+    if (!assertInternalUser(req,res)) return;
+    const organizationId=getRequestOrganizationId(req); if(!organizationId) return res.status(500).json({error:'Missing organization context'});
+    try { await sendScopedFileArchive({...await runArchive(organizationId,req.params.runId),res});
     } catch (error) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({error:error.message});
       console.error("[Production] Run archive failed", error);
       if (!res.headersSent) res.status(500).json({ error: "Unable to download production run files" });
     }

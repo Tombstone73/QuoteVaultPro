@@ -231,6 +231,19 @@ test("combined proof generation reads back a durable multi-page original without
   expect(await db.select().from(schema.proofVersionLineItems).where(eq(schema.proofVersionLineItems.proofVersionId, updated.body.data.proofVersion.id))).toHaveLength(2);
   expect((await PDFDocument.load((await proofing.readProofVersionFile(db, { organizationId: org, proofVersionId: updated.body.data.proofVersion.id })).buffer)).getPageCount()).toBe(3);
 
+  const {registerAssistantExecutionRoutes}=await import('../routes/assistantExecution.routes');
+  const {staffOperationsFor}=await import('../operations');
+  const {createCleanCapabilityGateway}=await import('../services/assistant/cleanCapabilityGateway');
+  const {dispatchNativeGoFixture}=await import('./helpers/nativeGoFixture');
+  const pass=(req:any,_res:any,next:any)=>{Object.assign(req,{organizationId:org,orgRole:'admin',user:{id:actor,role:'admin'}});next();};
+  registerAssistantExecutionRoutes(app,{isAuthenticated:pass,tenantContext:pass});
+  await db.insert(schema.organizationAiSettings).values({orgId:org,mode:'printershero_managed',isEnabled:true,assistantEnabled:true}).onConflictDoNothing();
+  const lineItemIds=[f.line.id,second.id]; const stage=await request(app).post('/api/proofing/combined/staged-render').send({lineItemIds}).expect(201);
+  const go=await dispatchNativeGoFixture(app,createCleanCapabilityGateway({vision:false,staffOperations:staffOperationsFor(app)}),{organizationId:org,userId:actor,organizationRole:'admin',permissions:['assistant.internal_staff']},'proofing.createCombinedDraft',{lineItemIds,sourceId:stage.body.data.sourceId});
+  const applied=await go.go(); expect({status:applied.status,error:applied.body.error,message:applied.body.message}).toEqual({status:200,error:undefined,message:undefined}); await go.go().expect(200);
+  const versions=await db.select().from(schema.lineItemProofVersions).where(eq(schema.lineItemProofVersions.orderId,f.order.id));
+  expect(versions).toHaveLength(3);
+
 }, 120000);
 test("upload failure publishes no version and the same request can safely retry", async () => {
   const f = await fixture(), key = randomUUID();

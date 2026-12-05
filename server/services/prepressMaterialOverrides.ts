@@ -7,7 +7,7 @@ export const materialOverridePriceImpactSchema = z.enum(["none", "potential", "c
 const baseOpInputSchema = z.object({
   reasonNote: z.string().trim().min(1, "reasonNote is required"),
   priceImpact: materialOverridePriceImpactSchema.optional(),
-});
+}).strict();
 
 export const materialOverrideOpInputSchema = z.discriminatedUnion("op", [
   baseOpInputSchema.extend({
