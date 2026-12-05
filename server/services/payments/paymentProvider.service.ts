@@ -1,6 +1,7 @@
 import { configuredEpsHostedUrls } from "./epsHostedUrls";
 import { and, desc, eq, sql } from "drizzle-orm";
 import { db } from "../../db";
+import type { StaffOperationTransaction } from '../../operations';
 import {
   auditLogs,
   customerContacts,
@@ -184,8 +185,8 @@ function assertNoApiKeyLeak(settings: SafePaymentSettings): SafePaymentSettings 
   return settings;
 }
 
-async function getSettingsRow(organizationId: string): Promise<OrganizationPaymentSettings | null> {
-  const [row] = await db
+async function getSettingsRow(organizationId: string, store: typeof db | StaffOperationTransaction = db): Promise<OrganizationPaymentSettings | null> {
+  const [row] = await store
     .select()
     .from(organizationPaymentSettings)
     .where(eq(organizationPaymentSettings.organizationId, organizationId))
@@ -457,6 +458,14 @@ export async function getPaymentSettings(organizationId: string): Promise<SafePa
     : { ...settings, provider: "none", missing: [readiness.code || "stripeReadiness"] };
 }
 
+// Configuration only: unlike getPaymentSettings this does not probe a Stripe account.
+export async function getLocalPaymentConfiguration(org: string, tx?: StaffOperationTransaction) {
+  const row = await getSettingsRow(org, tx);
+  const { stripeEnabled, epsEnabled, epsReady, epsMode } = toSafePaymentSettings(row);
+  const configuredProvider = row?.provider === 'stripe' || row?.provider === 'eps' ? row.provider : 'none';
+  return { configuredProvider, stripeEnabled, epsEnabled, epsConfigured: epsReady, epsMode, revision: row?.updatedAt?.toISOString() ?? 'new' };
+}
+
 export async function updatePaymentSettings(
   organizationId: string,
   input: Partial<{
@@ -479,8 +488,9 @@ export async function updatePaymentSettings(
     epsDeviceSerialNumber: string | null;
     epsSupportedModes: EpsMode[];
   }>,
+  store: typeof db | StaffOperationTransaction = db,
 ): Promise<SafePaymentSettings> {
-  const existing = await getSettingsRow(organizationId);
+  const existing = await getSettingsRow(organizationId, store);
   const now = new Date();
   const nextTestApiKey = Object.prototype.hasOwnProperty.call(input, "epsTestApiKey")
     ? (asString(input.epsTestApiKey) ? encryptAiSecret(asString(input.epsTestApiKey)).encrypted : null)
@@ -556,7 +566,7 @@ export async function updatePaymentSettings(
   }
   values.provider = normalizedProvider;
 
-  const [row] = await db
+  const [row] = await store
     .insert(organizationPaymentSettings)
     .values(values as any)
     .onConflictDoUpdate({
@@ -588,7 +598,7 @@ export async function updatePaymentSettings(
   const credentialsUpdated = Object.prototype.hasOwnProperty.call(input, "epsTestApiKey") || Object.prototype.hasOwnProperty.call(input, "epsLiveApiKey");
   const modeChanged = (existing as any)?.epsMode !== values.epsMode;
   if (credentialsUpdated || modeChanged) {
-    await db.insert(auditLogs).values({
+    await store.insert(auditLogs).values({
       organizationId,
       actionType: "eps_settings_updated",
       entityType: "organization_payment_settings",

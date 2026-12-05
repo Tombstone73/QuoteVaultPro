@@ -1,9 +1,11 @@
 import type { Express } from "express";
 import { z } from "zod";
 import { getRequestOrganizationId } from "../tenantContext";
+import { defineStaffProtected, defineStaffRead, staffActorFromRequest, staffOperationsFor, StaffOperationError } from '../operations';
 import {
   createHostedSession,
   getPaymentSettings,
+  getLocalPaymentConfiguration,
   PaymentProviderError,
   recordHostedResult,
   updatePaymentSettings,
@@ -140,6 +142,29 @@ export function registerPaymentProviderRoutes(
   },
 ): void {
   const { isAuthenticated, tenantContext, isAdminOrOwner } = middleware;
+  const operations = staffOperationsFor(app);
+  const localStatus = defineStaffRead({ id: 'payments.provider_configuration', description: 'Inspect local payment provider configuration. Does not check live Stripe readiness.',
+    transports: [{ method: 'GET', path: '/api/payment-settings/configuration' }], input: z.object({}).strict(), available: () => true, authorize: () => {},
+    read: a => getLocalPaymentConfiguration(a.organizationId),
+  });
+  operations.register(localStatus);
+  operations.register(defineStaffProtected({ id: 'payments.update_provider_configuration', version: '1', description: 'Change payment processor selection, enabled flags, or EPS mode without changing credentials.',
+    transports: [{ method: 'PATCH', path: '/api/payment-settings' }], available: a => ['admin', 'owner'].includes(a.organizationRole ?? ''), authorize: () => {},
+    input: paymentSettingsPatchSchema.pick({ provider: true, stripeEnabled: true, epsEnabled: true, epsMode: true }).strict().refine(v => Object.keys(v).length > 0),
+    effects: ['Change payment routing for future transactions; Stripe selection may query Stripe readiness. Does not charge a payment.'],
+    preview: async (a, changes, tx) => {
+      const { revision, ...before } = await getLocalPaymentConfiguration(a.organizationId, tx);
+      return { revision, summary: 'Update payment provider configuration', details: { before, requested: changes } };
+    },
+    execute: async (a, changes, tx) => {
+      try { await updatePaymentSettings(a.organizationId, { ...changes, epsSupportedModes: ['hosted_cnp'] }, tx); }
+      catch { throw new StaffOperationError(409, 'Payment provider settings could not be updated. Check configuration in payment settings.'); }
+    },
+  }));
+  app.get('/api/payment-settings/configuration', isAuthenticated, tenantContext, async (req, res) => {
+    try { return res.json({ success: true, data: await operations.read(localStatus.id, staffActorFromRequest(req), {}) }); }
+    catch (err) { return res.status(err instanceof StaffOperationError ? err.status : 500).json({ success: false, error: 'Could not read payment configuration' }); }
+  });
 
   app.get("/api/payment-settings", isAuthenticated, tenantContext, async (req: any, res) => {
     const organizationId = getRequestOrganizationId(req);

@@ -2,6 +2,7 @@ import { withBillingOwnershipSyncGuard, assertBillingOwnershipReconciled } from 
 import OAuthClient from 'intuit-oauth';
 import crypto from 'crypto';
 import { db } from './db';
+import type { StaffOperationTransaction } from './operations';
 import { withOperationalEventScope } from './services/operationalDependencyEvents';
 import { stageInvoiceTimestampChange, stageInvoiceTransition } from './services/invoiceOperationalDependencies';
 import { oauthConnections, accountingSyncJobs, auditLogs, customers, customerContacts, customerContactLinks, customerPaymentBatches, invoices, orders, payments, invoiceLineItems, type OAuthConnection } from '../shared/schema';
@@ -409,9 +410,9 @@ export function parseOAuthState(state: string | undefined | null): { organizatio
 /**
  * Get the active QuickBooks OAuth connection for the company
  */
-export async function getActiveConnection(organizationId: string) {
+export async function getActiveConnection(organizationId: string, store: typeof db | StaffOperationTransaction = db) {
   const orgId = requireQuickBooksOrganizationId(organizationId, 'getActiveConnection');
-  const connections = await db
+  const connections = await store
     .select()
     .from(oauthConnections)
     .where(and(eq(oauthConnections.provider, 'quickbooks'), eq(oauthConnections.organizationId, orgId)))
@@ -745,9 +746,10 @@ export async function queueSyncJobs(
 export async function queueSyncJobsForOrganization(
   organizationId: string,
   direction: 'push' | 'pull',
-  resources: Array<'customers' | 'invoices' | 'orders'>
+  resources: Array<'customers' | 'invoices' | 'orders'>,
+  store: typeof db | StaffOperationTransaction = db,
 ): Promise<void> {
-  const connection = await getActiveConnection(organizationId);
+  const connection = await getActiveConnection(organizationId, store);
   if (!connection) {
     throw new Error('QuickBooks not connected');
   }
@@ -760,7 +762,7 @@ export async function queueSyncJobsForOrganization(
     organizationId,
   }));
 
-  await db.insert(accountingSyncJobs).values(jobs);
+  await store.insert(accountingSyncJobs).values(jobs);
 }
 
 // ==================== QB Contact Mapping Helpers ====================

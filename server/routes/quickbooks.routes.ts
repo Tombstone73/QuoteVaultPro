@@ -43,6 +43,13 @@ import {
 import { resolveQuickBooksPreferencesFromOrgPreferences } from "@shared/quickBooksPreferences";
 import { requireDeveloperAccess } from "../middleware/requireDeveloperAccess";
 import { z } from 'zod';
+import { createHash } from 'node:crypto';
+import { defineStaffProtected, defineStaffRead, staffOperationsFor, StaffOperationError, type StaffOperationActor, type StaffOperationTransaction } from '../operations';
+
+async function syncPolicy(organizationId: string, tx?: StaffOperationTransaction) {
+  const [org] = await (tx ?? db).select({ settings: organizations.settings }).from(organizations).where(eq(organizations.id, organizationId)).limit(1);
+  return resolveQuickBooksPreferencesFromOrgPreferences((org?.settings as any)?.preferences ?? {}).syncPolicy;
+}
 
 export function registerQuickBooksRoutes(
   app: Express,
@@ -53,6 +60,34 @@ export function registerQuickBooksRoutes(
   },
 ): void {
   const { isAuthenticated, tenantContext, isAdminOrOwner } = middleware;
+  const operations = staffOperationsFor(app);
+  const admin = { available: (a: StaffOperationActor) => ['owner', 'admin'].includes(a.organizationRole ?? ''), authorize: () => {} };
+  const base = '/api/integrations/quickbooks';
+  operations.register(defineStaffRead({ ...admin, id: 'quickbooks.status', description: 'Check QuickBooks connection and health without returning OAuth diagnostics.',
+    input: z.object({}).strict(), transports: [{ method: 'GET', path: `${base}/status` }],
+    read: async a => {
+      const { connected, state, authState, healthState, requiresUserAction } = await quickbooksService.getQuickBooksCustomerMigrationSourceStatus(a.organizationId);
+      return { connected, state, authState, healthState, requiresUserAction };
+    },
+  }));
+  for (const direction of ['pull', 'push'] as const) {
+    operations.register(defineStaffProtected({ ...admin, id: `quickbooks.queue_${direction}`, version: '1',
+      description: `Queue QuickBooks ${direction} jobs for the selected resources; does not run the worker inline.`,
+      input: z.object({ resources: z.array(z.enum(['customers', 'invoices', 'orders'])).min(1).max(100) }).strict(),
+      transports: [{ method: 'POST', path: `${base}/sync/${direction}` }],
+      effects: [direction === 'push' ? 'Queue jobs to send organization records to QuickBooks' : 'Queue jobs to import QuickBooks records into this organization'],
+      authorize: async (a, _i, tx) => {
+        if (direction === 'push' && await syncPolicy(a.organizationId, tx) === 'queue_only') throw new StaffOperationError(409, 'QuickBooks push is disabled by syncPolicy=queue_only');
+      },
+      preview: async (a, { resources }, tx) => {
+        const connection = await quickbooksService.getActiveConnection(a.organizationId, tx);
+        if (!connection) throw new StaffOperationError(409, 'QuickBooks not connected');
+        const revision = createHash('sha256').update(JSON.stringify([connection.id, connection.companyId])).digest('hex');
+        return { summary: `Queue ${resources.length} QuickBooks ${direction} job(s)`, details: { resources, direction }, revision };
+      },
+      execute: (a, { resources }, tx) => quickbooksService.queueSyncJobsForOrganization(a.organizationId, direction, resources, tx),
+    }));
+  }
 
   // ==================== QuickBooks Integration Routes ====================
   // Note: QuickBooks connection is currently per-organization (stored with organizationId).
@@ -455,14 +490,7 @@ export function registerQuickBooksRoutes(
       const { resources } = req.body;
 
       // Enforce queue-only policy by default: disable legacy "push" job queuing.
-      const [org] = await db
-        .select({ settings: organizations.settings })
-        .from(organizations)
-        .where(eq(organizations.id, organizationId))
-        .limit(1);
-      const rawPreferences = (org?.settings as any)?.preferences;
-      const preferences = rawPreferences && typeof rawPreferences === 'object' ? rawPreferences : {};
-      const qbSyncPolicy = resolveQuickBooksPreferencesFromOrgPreferences(preferences).syncPolicy;
+      const qbSyncPolicy = await syncPolicy(organizationId);
       if (qbSyncPolicy === 'queue_only') {
         return res.status(409).json({
           success: false,

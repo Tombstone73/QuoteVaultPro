@@ -21,6 +21,7 @@ class MockPaymentProviderError extends Error {
 jest.unstable_mockModule("../services/payments/paymentProvider.service", () => ({
   createHostedSession,
   getPaymentSettings,
+  getLocalPaymentConfiguration: jest.fn(),
   recordHostedResult,
   updatePaymentSettings,
   PaymentProviderError: MockPaymentProviderError,
