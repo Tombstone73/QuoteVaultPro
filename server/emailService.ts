@@ -351,6 +351,7 @@ class EmailService {
       cc?: string[];
       bcc?: string[];
       quoteSnapshot?: QuoteEmailDocument;
+      beforeProviderSubmission?: () => Promise<void>;
       attachments?: Array<{ filename: string; content: Buffer; contentType: string }>;
     } = {},
   ): Promise<string> {
@@ -414,6 +415,7 @@ class EmailService {
       subject,
       html: htmlContent,
       replyTo: templates.replyToEmail,
+      beforeProviderSubmission: options.beforeProviderSubmission,
       attachments: options.attachments,
     });
     if (providerMessageId === 'no-message-id') {

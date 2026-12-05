@@ -20,6 +20,8 @@
  */
 
 import crypto from "crypto";
+import { staffActorFromRequest, staffOperationsFor, StaffOperationError } from '../operations';
+import { deliverQueuedQuoteEmail, quoteSend, stageQuoteEmail } from '../services/quotes/quoteEmailQueue';
 import type { Express } from "express";
 import { google } from "googleapis";
 import { auditLogs, organizations } from "@shared/schema";
@@ -108,7 +110,8 @@ export function registerEmailRoutes(
   },
 ): void {
   const { isAuthenticated, tenantContext, isAdmin } = middleware;
-  const quoteSendAttempts = new OrderCreationIdempotencyStore();
+  const staffOps = staffOperationsFor(app);
+  staffOps.register(quoteSend);
 
   // ==================== Email Sending Routes ====================
 
@@ -146,56 +149,14 @@ export function registerEmailRoutes(
       const userRole = normalizeRole(req.actorOrgRole ?? req.orgRole);
       const isInternalUser = ['owner', 'admin', 'manager', 'employee'].includes(userRole);
 
-      const send = () => sendQuoteEmailWithRecipientFallback(
-        {
-          getQuoteById: storage.getQuoteById.bind(storage),
-          getCustomerContacts: storage.getCustomerContacts.bind(storage),
-          updateCustomerContactForOrganization: storage.updateCustomerContactForOrganization.bind(storage),
-          createCustomerContactForOrganization: async (orgId, customerId, data) =>
-            storage.createCustomerContactForOrganization(orgId, customerId, data as any, { rejectDuplicateEmail: true }),
-          getOrganizationById: async (orgId) => {
-            const [organization] = await db
-              .select()
-              .from(organizations)
-              .where(eq(organizations.id, orgId))
-              .limit(1);
-            return organization as any;
-          },
-          getCompanySettings: storage.getCompanySettings.bind(storage),
-          getArtworkThumbnails: isInternalUser ? getQuotePdfArtworkThumbnails : undefined,
-          sendQuoteEmail: emailService.sendQuoteEmail.bind(emailService),
-          createAuditLog: async (entry) => {
-            await db.insert(auditLogs).values(entry as any);
-          },
-        },
-        {
-          organizationId,
-          quoteId: id,
-          userId,
-          userName: req.user?.email || req.user?.username || req.user?.name || null,
-          isInternalUser,
-          payload: req.body,
-          ipAddress: req.ip,
-          userAgent: req.get?.("user-agent") ?? null,
-        },
-      );
-
-      const { value } = await quoteSendAttempts.run({
-        scope: JSON.stringify([organizationId, userId, id]),
-        key: req.get("Idempotency-Key"),
-        fingerprint: buildOrderCreationFingerprint(req.body),
-      }, async () => {
-        try {
-          return { status: 200, result: await send() };
-        } catch (error) {
-          if (error instanceof QuoteEmailRecipientError && error.result?.code === "EMAIL_DELIVERY_UNCONFIRMED") {
-            return { status: error.statusCode, result: error.result };
-          }
-          throw error;
-        }
-      });
-      res.status(value.status).json(value.result);
+      if (!userId) return res.sendStatus(401);
+      const input = { quoteId:id, requestKey:req.get('Idempotency-Key') || crypto.randomUUID(), message:req.body };
+      const actor = isInternalUser ? staffActorFromRequest(req) : { organizationId, userId, organizationRole:null, permissions:[], email:req.user?.email, ipAddress:req.ip, userAgent:req.get('user-agent') };
+      const {jobId} = await db.transaction(tx=>isInternalUser ? staffOps.execute(quoteSend.id,actor,input,tx) as Promise<{jobId:string}> : stageQuoteEmail(actor,input,tx));
+      const value=await deliverQueuedQuoteEmail(jobId);
+      return res.status(value!.status).json(value!.result);
     } catch (error) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({success:false,message:error.message});
       if (error instanceof QuoteEmailRecipientError) {
         return res.status(error.statusCode).json(error.result ?? {
           success: false,
