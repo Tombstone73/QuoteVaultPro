@@ -11,7 +11,6 @@ import { db } from "../db";
 
 import { createDrizzleCloneInactiveProductDraftStore } from "../services/assistant/cloneInactiveProductDraftPersistence";
 import { CloneInactiveProductDraftService } from "../services/assistant/cloneInactiveProductDraftService";
-import { createProductCloneApplicationTool } from "../services/assistant/productCloneApplicationTool";
 import { resolveAssistantActorAuthority } from "../services/assistant/actorAuthorityResolver";
 
 // Only native image processing is unrelated to this synthetic Product test.
@@ -73,21 +72,25 @@ async function fixture() {
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 
 // Seed the exact historical card format without restoring its old gateway binding.
-async function historicalTurn(f: Fixture, message: string, args: Record<string, unknown>, retainedId?: string) {
-  const context=retainedId?{...f.trusted.context,entityId:retainedId}:f.trusted.context;
-  const result=await createProductCloneApplicationTool().execute({arguments:args,context:{...f.trusted,goal:message,context}});
-  const turn=await f.repo.createFoundationTurn({...f.scope,conversationId:f.conversation.id,actor:f.actor,message,context,correlationId:randomUUID(),response:'Historical product review',structuredCards:result.presentation?.cards??[]});
+async function historicalTurn(f: Fixture, corruptFingerprint=false) {
+  const proposal=await new CloneInactiveProductDraftService(createDrizzleCloneInactiveProductDraftStore()).prepareProposal({organizationId:f.org.id,actorUserId:f.user.id,sourceProductId:f.source.id,requestedChanges:{newName}});
+  const summary=`Clone Translucent as ${newName}. Preserve inherited pricing, options, requirements, routing, material references and PBV2 configuration; explicit changes: Name: ${newName}. Destination: inactive Product with a PBV2 DRAFT. Source unchanged. No Product has been created; GO is required.`;
+  const turn=await f.repo.createFoundationTurn({...f.scope,conversationId:f.conversation.id,actor:f.actor,message:'Duplicate Translucent.',context:f.trusted.context,correlationId:randomUUID(),response:summary,structuredCards:[{
+    kind:'action_proposal',title:`Review Product clone: ${newName}`,summary,
+    sourceLinks:[{label:'Translucent',href:`/products/${f.source.id}/edit`,entityType:'product',entityId:f.source.id}],
+    plan:{action:'products.clone_to_inactive_draft',proposalId:proposal.id,proposalFingerprint:corruptFingerprint?'0'.repeat(64):proposal.fingerprint},
+  }]});
   if(!turn)throw new Error('Historical turn not saved');return turn;
 }
 
-async function prepareGo(f: Fixture, turnId: string) {
-  const response = await request(f.app).post(`/api/assistant/conversations/${f.conversation.id}/plans`).send({ turnId, context: f.trusted.context });
+async function prepareGo(f: Fixture, turnId: string, context=f.trusted.context) {
+  const response = await request(f.app).post(`/api/assistant/conversations/${f.conversation.id}/plans`).send({ turnId, context });
   expect(response.status).toBe(201);
   expect(response.body.data.plan.status).toBe("awaiting_confirmation");
   return response.body.data;
 }
-async function go(f: Fixture, prepared: any) {
-  return request(f.app).post(`/api/assistant/plans/${prepared.plan.id}/confirmations`).send({ expectedPlanVersion: prepared.plan.planVersion, confirmationToken: prepared.confirmationToken, context: f.trusted.context });
+async function go(f: Fixture, prepared: any, context=f.trusted.context) {
+  return request(f.app).post(`/api/assistant/plans/${prepared.plan.id}/confirmations`).send({ expectedPlanVersion: prepared.plan.planVersion, confirmationToken: prepared.confirmationToken, context });
 }
 async function rows(f: Fixture) { return db.select().from(products).where(eq(products.organizationId, f.org.id)); }
 async function sourceReadback(f: Fixture) { return { product: (await rows(f)).find((row) => row.id === f.source.id), tree: (await db.select().from(pbv2TreeVersions).where(eq(pbv2TreeVersions.id, f.tree.id)))[0] }; }
@@ -105,7 +108,8 @@ describe("Operator clone integration on disposable PostgreSQL 16", () => {
     const nativeTree={schemaVersion:2,nodes:{},edges:[],rootNodeIds:[],meta:f.treeJson.meta};
     await db.update(pbv2TreeVersions).set({treeJson:{...nativeTree,status:'ACTIVE'}}).where(eq(pbv2TreeVersions.id,f.tree.id));
     const [draft]=await db.insert(pbv2TreeVersions).values({organizationId:f.org.id,productId:f.source.id,status:'DRAFT',schemaVersion:2,treeJson:{...nativeTree,status:'DRAFT',draftMarker:'native-draft'}}).returning();
-    await db.insert(products).values({organizationId:f.org.id,name:'Translucent Matte',description:'another candidate'});
+    const [other]=await db.insert(products).values({organizationId:f.org.id,name:'Translucent Matte',description:'another candidate'}).returning();
+    await db.insert(productOptions).values({productId:f.source.id,name:'Legacy option',type:'select'});
     const requestedChanges={newName,basePricing:{perSqftCents:390}};
     const query={query:'Translucent',requestedChanges};
     const nativeChoices=(await request(f.app).post('/api/products/clone-candidates').send(query).expect(200)).body;
@@ -121,19 +125,21 @@ describe("Operator clone integration on disposable PostgreSQL 16", () => {
     });
     const service=new AssistantService(f.repo,{getCapabilities:async()=>({enabled:true,toolsEnabled:true,providerConfigured:true})},()=>({decide}),{resolveProvider:async()=>({enabled:true,provider:'openai',model:'synthetic'})} as never,registry);
     (await import('../routes/assistant.routes')).registerAssistantRoutes(f.app,f.middleware,{repository:f.repo,service});
-    const turn=(message:string)=>request(f.app).post(`/api/assistant/conversations/${f.conversation.id}/turns`).send({context:f.trusted.context,message,clientRequestId:randomUUID()});
+    const pageContext={...f.trusted.context,entityId:other.id}; // Not the chosen clone source.
+    const turn=(message:string)=>request(f.app).post(`/api/assistant/conversations/${f.conversation.id}/turns`).send({context:pageContext,message,clientRequestId:randomUUID()});
     await turn('Find source choices').expect(201);
     const result=(await turn('Select the original Translucent').expect(201)).body.data;
     const card=result.message.structuredCards.find((c:any)=>c.kind==='action_proposal');
     expect(card.plan).toMatchObject({action:'native.reviewed_operation',operation:'products.duplicate',snapshot:{preview:{details:{sourceTreeId:draft.id,requestedChanges}}}});
-    const prepared=await prepareGo(f,result.turnId);
+    const prepared=await prepareGo(f,result.turnId,pageContext);
     expect(await rows(f)).toHaveLength(2);
-    expect((await go(f,prepared)).status).toBe(200);
-    expect((await go(f,prepared)).status).toBe(200);
+    expect((await go(f,prepared,pageContext)).status).toBe(200);
+    expect((await go(f,prepared,pageContext)).status).toBe(200);
     const chat=(await rows(f)).find(p=>p.name===newName)!;
     const native=(await request(f.app).post(`/api/products/${f.source.id}/clone`).send({requestedChanges:{...requestedChanges,newName:'Native copy'}}).expect(200)).body;
     for(const id of [chat.id,native.id]){const [tree]=await db.select().from(pbv2TreeVersions).where(eq(pbv2TreeVersions.productId,id));expect(tree).toMatchObject({status:'DRAFT',treeJson:{draftMarker:'native-draft',meta:{pricingV2:{base:{perSqftCents:390}}}}});}
     expect(await rows(f)).toHaveLength(4);
+    for(const id of [chat.id,native.id])expect(await db.select().from(productOptions).where(eq(productOptions.productId,id))).toEqual([expect.objectContaining({name:'Legacy option'})]);
   });
 
   test('candidate proof rejects altered instructions, conversation and same-ID source revisions before mutation',async()=>{
@@ -147,15 +153,9 @@ describe("Operator clone integration on disposable PostgreSQL 16", () => {
     await db.update(pbv2TreeVersions).set({treeJson:{...f.treeJson,versionMarker:'changed'}}).where(eq(pbv2TreeVersions.id,f.tree.id));
     await expect(registry.preview('products.duplicate',a,args)).rejects.toMatchObject({status:409});expect(await rows(f)).toHaveLength(1);
   });
-  test.each([
-    "Duplicate this Product and name it Transparent PET Film (non-adhesive). Keep everything else the same.",
-    "Clone Translucent and name the copy Transparent PET Film (non-adhesive).",
-    "Copy Translucent and rename it Transparent PET Film (non-adhesive). Keep all existing pricing and options.",
-    "Make another Product identical to Translucent called Transparent PET Film (non-adhesive).",
-    "Use Translucent as the starting point for Transparent PET Film (non-adhesive).",
-  ])("saved historical clone card -> HTTP GO -> persisted readback: %s", async (message) => {
+  test("saved historical clone card -> HTTP GO -> persisted readback", async () => {
     const f = await fixture(); const original = await sourceReadback(f);
-    const result = await historicalTurn(f, message, { ...(message.includes("this Product") ? {} : { sourceQuery: "Translucent" }), requestedChanges: { newName } });
+    const result = await historicalTurn(f);
     const card: any = result.assistantMessage.structuredCards?.find((item: any) => item.kind === "action_proposal");
     expect(card.plan.action).toBe("products.clone_to_inactive_draft");
     expect(card.summary).toContain("Source unchanged");
@@ -183,36 +183,15 @@ describe("Operator clone integration on disposable PostgreSQL 16", () => {
     expect(await rows(f)).toHaveLength(2);
   });
 
-  test("explicit current source wins over retained Product context", async () => {
-    const f = await fixture();
-    const [retained] = await db.insert(products).values({ organizationId: f.org.id, name: "Old unrelated context", description: "Must not clone" }).returning();
-    const result = await historicalTurn(f, "Duplicate Translucent, name it Transparent PET Film (non-adhesive).", { sourceQuery: "Translucent", requestedChanges: { newName } }, retained.id);
-    const card: any = result.assistantMessage.structuredCards?.find((item: any) => item.kind === "action_proposal");
-    expect((await createDrizzleCloneInactiveProductDraftStore().getProposal({ organizationId: f.org.id, proposalId: card.plan.proposalId }))?.sourceProductId).toBe(f.source.id);
-  });
-
-  test("ambiguous sources use saved candidates and retain exact requested changes", async () => {
-    const f = await fixture();
-    await db.update(products).set({ name: "Translucent Gloss" }).where(eq(products.id, f.source.id));
-    const [other] = await db.insert(products).values({ organizationId: f.org.id, name: "Translucent Matte", description: "Second candidate" }).returning();
-    await db.insert(pbv2TreeVersions).values({ organizationId: f.org.id, productId: other.id, status: "DRAFT", schemaVersion: 2, treeJson: { ...f.treeJson, status: "DRAFT" } });
-    const result = await historicalTurn(f, "Copy Translucent as Transparent PET Film (non-adhesive) at $4 per square foot.", { sourceQuery: "Translucent", requestedChanges: { newName, basePricing: { perSqftCents: 400 } } });
-    const selection: any = result.assistantMessage.structuredCards?.find((item: any) => item.kind === "product_candidate_selection");
-    expect(selection.details.candidates).toHaveLength(2);
-    expect(await rows(f)).toHaveLength(2);
-    const continued = await historicalTurn(f, `Select ${f.source.id}`, { candidateId: f.source.id });
-    const card: any = continued.assistantMessage.structuredCards?.find((item: any) => item.kind === "action_proposal");
-    const proposal = await createDrizzleCloneInactiveProductDraftStore().getProposal({ organizationId: f.org.id, proposalId: card.plan.proposalId });
-    expect(proposal?.preview.requestedChanges).toEqual({ newName, basePricing: { perSqftCents: 400 } });
-    const executed = await go(f, await prepareGo(f, continued.turnId));
-    expect(executed.body.data.result.status).toBe("succeeded");
-    const readback = await createDrizzleCloneInactiveProductDraftStore().loadSource({ organizationId: f.org.id, productId: executed.body.data.result.details.cloneInactiveDraft.productId });
-    expect(readback?.pbv2Tree.treeJson).toEqual({ ...f.treeJson, status: "DRAFT", meta: { ...f.treeJson.meta, pricingV2: { base: { ...f.treeJson.meta.pricingV2.base, perSqftCents: 400 } } } });
+  test('historical card with a mismatched fingerprint cannot issue a plan',async()=>{
+    const f=await fixture(),turn=await historicalTurn(f,true);
+    await request(f.app).post(`/api/assistant/conversations/${f.conversation.id}/plans`).send({turnId:turn.turnId,context:f.trusted.context}).expect(409);
+    expect(await rows(f)).toHaveLength(1);
   });
 
   test.each(["tree", "proof", "name_collision", "expired"])("GO blocks %s changes without creating a clone", async (failure) => {
     const f = await fixture();
-    const result = await historicalTurn(f, "Duplicate this Product and rename the copy.", { requestedChanges: { newName } });
+    const result = await historicalTurn(f);
     const prepared = await prepareGo(f, result.turnId);
     if (failure === "tree") await db.update(pbv2TreeVersions).set({ treeJson: { ...f.treeJson, nodes: {} }, updatedAt: new Date() }).where(eq(pbv2TreeVersions.id, f.tree.id));
     if (failure === "proof") await db.update(products).set({ requiresProofApproval: false }).where(eq(products.id, f.source.id));
@@ -223,36 +202,28 @@ describe("Operator clone integration on disposable PostgreSQL 16", () => {
     expect(await rows(f)).toHaveLength(failure === "name_collision" ? 2 : 1);
   });
 
-  test("unsupported related configuration is explicit and cannot produce partial success", async () => {
-    const f = await fixture();
-    await db.insert(productOptions).values({ productId: f.source.id, name: "Legacy option", type: "select" });
-    const result = await createProductCloneApplicationTool().execute({ arguments: { requestedChanges: { newName } }, context: f.trusted });
-    expect(result).toMatchObject({ status: "rejected", failureCode: "CLONE_CONFIGURATION_UNSUPPORTED", warning: expect.stringContaining("options") });
-    expect(await rows(f)).toHaveLength(1);
-  });
-
   test("missing source, cross-tenant source, invalid changes and unauthorized preparation fail closed", async () => {
-    const f = await fixture(); const foreign = await fixture(); const tool = createProductCloneApplicationTool();
-    const invoke = (args: Record<string, unknown>, trusted = f.trusted) => tool.execute({ arguments: args, context: trusted });
-    expect(await invoke({ sourceQuery: "No such source", requestedChanges: { newName } })).toMatchObject({ status: "rejected", failureCode: "CLONE_SOURCE_NOT_FOUND" });
-    expect(await invoke({ requestedChanges: { newName } }, { ...f.trusted, context: { ...f.trusted.context, entityId: foreign.source.id } })).toMatchObject({ status: "rejected", failureCode: "CLONE_SOURCE_NOT_FOUND" });
-    expect(await invoke({ requestedChanges: { newName, inventedOptions: [] } })).toMatchObject({ status: "rejected", failureCode: "CLONE_ARGUMENTS_INVALID" });
-    expect(await invoke({ requestedChanges: { newName } }, { ...f.trusted, permissions: [] })).toMatchObject({ status: "permission_denied" });
+    const f=await fixture(), foreign=await fixture(),registry=staffOperationsFor(f.app);
+    const actor={...f.scope,organizationRole:'admin',permissions:['assistant.internal_staff']};
+    const args={productId:f.source.id,requestedChanges:{newName}};
+    for(const productId of [randomUUID(),foreign.source.id])await expect(registry.preview('products.duplicate',actor,{...args,productId})).rejects.toMatchObject({status:404});
+    await expect(registry.preview('products.duplicate',actor,{...args,requestedChanges:{newName,inventedOptions:[]}})).rejects.toMatchObject({status:400});
+    await expect(registry.preview('products.duplicate',{...actor,organizationRole:'employee'},args)).rejects.toMatchObject({status:404});
     expect(await rows(f)).toHaveLength(1);
   });
 
   test("permission loss before GO prevents execution", async () => {
     const f = await fixture();
-    const turn = await historicalTurn(f, "Clone this Product and rename it.", { requestedChanges: { newName } });
+    const turn = await historicalTurn(f);
     const prepared = await prepareGo(f, turn.turnId);
     f.changeRole("employee");
     expect((await go(f, prepared)).status).toBe(409);
     expect(await rows(f)).toHaveLength(1);
   });
 
-  test("concurrent canonical clone transactions create only one Product", async () => {
+  test("concurrent executions of one historical proposal create only one Product", async () => {
     const f = await fixture();
-    const result = await historicalTurn(f, "Duplicate this Product and rename it.", { requestedChanges: { newName } });
+    const result = await historicalTurn(f);
     // Exercise the canonical transaction race itself; UI GO gating is verified above.
     const card: any = result.assistantMessage.structuredCards?.find((item: any) => item.kind === "action_proposal");
     const clones = new CloneInactiveProductDraftService(createDrizzleCloneInactiveProductDraftStore());
