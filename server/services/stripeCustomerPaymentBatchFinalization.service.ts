@@ -63,6 +63,9 @@ export async function finalizeStripeCustomerPaymentBatch(input: ProviderSuccessI
     const lineage = await resolveStripePaymentLineage(tx, {
       organizationId: input.organizationId,
       stripePaymentIntentId: input.paymentIntentId,
+      // Allocation commits in a separate transaction. Serialize this status read
+      // with its batch update, not just with other evidence writers.
+      lockBatch: true,
     });
     if (lineage?.source !== "customer_payment_batch" || !lineage.batch) {
       failure("STRIPE_BATCH_NOT_FOUND", "No pending customer payment batch owns this Stripe PaymentIntent.");

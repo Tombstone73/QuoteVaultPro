@@ -2,12 +2,13 @@ import { and, eq } from "drizzle-orm";
 import { customerPaymentBatches, payments } from "../../shared/schema";
 
 /** Resolves the one economic Stripe collection without copying its id to allocations. */
-export async function resolveStripePaymentLineage(tx: any, input: { organizationId: string; stripePaymentIntentId: string }) {
-  const [batch] = await tx.select().from(customerPaymentBatches).where(and(
+export async function resolveStripePaymentLineage(tx: any, input: { organizationId: string; stripePaymentIntentId: string; lockBatch?: boolean }) {
+  const query = tx.select().from(customerPaymentBatches).where(and(
     eq(customerPaymentBatches.organizationId, input.organizationId),
     eq(customerPaymentBatches.provider, "stripe"),
     eq(customerPaymentBatches.stripePaymentIntentId, input.stripePaymentIntentId),
   )).limit(1);
+  const [batch] = await (input.lockBatch ? query.for('update') : query);
   if (batch) {
     const children = await tx.select().from(payments).where(and(eq(payments.organizationId, input.organizationId), eq(payments.customerPaymentBatchId, batch.id)));
     return { source: "customer_payment_batch" as const, batch, children, payment: null };

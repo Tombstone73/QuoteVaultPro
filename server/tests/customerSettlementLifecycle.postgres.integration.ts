@@ -5,10 +5,12 @@ import { db } from '../db';
 import {
   auditLogs, customerAccountCreditApplicationBatches, customerAccountCreditApplications,
   customerAccountCredits, customerPaymentBatches, customers, invoices, organizations,
-  payments, users, integrationConnections,
+  payments, users, integrationConnections, paymentWebhookEvents,
 } from '@shared/schema';
 import { recordCustomerPayment } from '../services/billing/customerPaymentOperations';
 import { finalizeStripeCustomerPaymentBatch } from '../services/stripeCustomerPaymentBatchFinalization.service';
+import { captureAndApply } from '../services/stripePaymentReconciliationService';
+import { refreshInvoiceStatus } from '../invoicesService';
 import { applyCustomerCredit, recordCustomerAdvance, reverseCustomerCreditApplication } from '../services/billing/customerAccountCreditOperations';
 
 const fixtures: Array<{ organizationId: string; userId: string }> = [];
@@ -64,6 +66,7 @@ async function apply(f: Awaited<ReturnType<typeof fixture>>, amountCents: number
 
 afterEach(async () => {
   for (const f of fixtures.splice(0)) {
+    await db.delete(paymentWebhookEvents).where(eq(paymentWebhookEvents.organizationId, f.organizationId));
     await db.delete(integrationConnections).where(eq(integrationConnections.organizationId, f.organizationId));
     await db.delete(payments).where(eq(payments.organizationId, f.organizationId));
     await db.delete(customerAccountCreditApplications).where(eq(customerAccountCreditApplications.organizationId, f.organizationId));
@@ -78,10 +81,18 @@ afterEach(async () => {
 });
 
 describe('customer settlement lifecycle on isolated PostgreSQL', () => {
+  test('refreshing an unpaid draft projects billed without creating money or approving or releasing it', async () => {
+    const f = await fixture('draft');
+    await refreshInvoiceStatus(f.invoice.id);
+    const result = await readback(f);
+    expect(result.invoice).toMatchObject({ status: 'billed', amountPaid: '0.00', balanceDue: '100.00', accountingApprovedAt: null, customerReleasedAt: null });
+    expect(result.paymentRows).toHaveLength(0);
+  });
   test.each([
-    { name: 'full', secondCents: 10000, totalCents: 20000, secondStatus: 'paid', secondBalance: '0.00' },
-    { name: 'partial', secondCents: 3000, totalCents: 13000, secondStatus: 'partially_paid', secondBalance: '70.00' },
-  ])('Stripe batch $name settlement and concurrent callback replay allocate once', async ({ secondCents, totalCents, secondStatus, secondBalance }) => {
+    { name: 'full', throughEvent: false, secondCents: 10000, totalCents: 20000, secondStatus: 'paid', secondBalance: '0.00' },
+    { name: 'partial', throughEvent: false, secondCents: 3000, totalCents: 13000, secondStatus: 'partially_paid', secondBalance: '70.00' },
+    { name: 'duplicate event', throughEvent: true, secondCents: 3000, totalCents: 13000, secondStatus: 'partially_paid', secondBalance: '70.00' },
+  ])('Stripe batch $name settlement and concurrent callback replay allocate once', async ({ throughEvent, secondCents, totalCents, secondStatus, secondBalance }) => {
     const f = await fixture();
     const [second] = await db.insert(invoices).values({
       organizationId: f.organization.id, invoiceNumber: Math.floor(Math.random() * 1_000_000_000),
@@ -103,12 +114,24 @@ describe('customer settlement lifecycle on isolated PostgreSQL', () => {
     const before = await readback(f);
     expect(before.paymentRows).toHaveLength(0);
     const input = { organizationId: f.organization.id, paymentIntentId: intent, amountCents: totalCents, currency: 'USD', stripeAccountId: account, source: 'stripe_webhook' as const };
-    const results = await Promise.all([finalizeStripeCustomerPaymentBatch(input), finalizeStripeCustomerPaymentBatch(input)]);
-    expect(results.filter(result => result.reused)).toHaveLength(1);
+    if (!throughEvent) {
+      const results = await Promise.all([finalizeStripeCustomerPaymentBatch(input), finalizeStripeCustomerPaymentBatch(input)]);
+      expect(results.filter(result => result.reused)).toHaveLength(1);
+    } else {
+      // Simulate duplicate verified provider deliveries at the durable observation boundary.
+      const observation = { ...input, type: 'payment_intent.succeeded', eventId: `evt_fixture_${randomUUID()}` };
+      const results = await Promise.all([captureAndApply(observation), captureAndApply(observation)]);
+      expect(results.map(r => r.alreadyProcessed).sort()).toEqual([false, true]);
+      const events = await db.select().from(paymentWebhookEvents).where(eq(paymentWebhookEvents.eventId, observation.eventId));
+      expect(events).toHaveLength(1); expect(events[0].status).toBe('processed');
+      await expect(captureAndApply({ ...observation, amountCents: totalCents + 1 })).rejects.toMatchObject({ code: 'STRIPE_EVENT_CONFLICT' });
+    }
+    await expect(finalizeStripeCustomerPaymentBatch({ ...input, stripeAccountId: 'unrelated-account' })).rejects.toMatchObject({ code: 'STRIPE_BATCH_ACCOUNT_MISMATCH' });
     const stored = await db.select().from(payments).where(eq(payments.customerPaymentBatchId, batch.id));
     const [firstReadback] = await db.select().from(invoices).where(eq(invoices.id, f.invoice.id));
     const [secondReadback] = await db.select().from(invoices).where(eq(invoices.id, second.id));
     expect(stored).toHaveLength(2);
+    expect(stored.reduce((sum, row) => sum + Number(row.amountCents), 0)).toBe(totalCents);
     expect(stored.map(row => row.amountCents).sort((a, b) => a - b)).toEqual([secondCents, 10000].sort((a, b) => a - b));
     expect(stored.every(row => row.stripePaymentIntentId === null && row.syncStatus === 'skipped')).toBe(true);
     expect(firstReadback).toMatchObject({ status: 'paid', balanceDue: '0.00' });
