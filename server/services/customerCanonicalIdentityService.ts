@@ -65,7 +65,7 @@ export class CustomerIdentityConflictError extends Error {
   }
 }
 
-const mergeSelectableFields = [
+export const mergeSelectableFields = [
   "companyName", "displayName", "email", "phone", "website",
   "billingAddress", "billingStreet1", "billingStreet2", "billingCity", "billingState", "billingPostalCode", "billingCountry",
   "shippingAddress", "shippingStreet1", "shippingStreet2", "shippingCity", "shippingState", "shippingPostalCode", "shippingCountry",
@@ -576,10 +576,11 @@ export async function mergeDuplicateCustomers(input: {
   });
 }
 
+const defaultMergeReader = db;
 export async function getCustomerMergePreview(input: {
   organizationId: string;
   customerIds: string[];
-}) {
+}, db: Pick<typeof defaultMergeReader,'select'> = defaultMergeReader) {
   const customerIds = Array.from(new Set(input.customerIds.map((id) => id.trim()).filter(Boolean)));
   if (customerIds.length < 2) throw new CustomerIdentityConflictError("MERGE_SELECTION_TOO_SMALL", "Select at least two customers to merge.");
   const rows = await db.select().from(customers).where(and(
@@ -624,7 +625,7 @@ export async function getCustomerMergePreview(input: {
     firstName: customerContacts.firstName,
     lastName: customerContacts.lastName,
     email: customerContacts.email,
-  }).from(customerContactLinks).innerJoin(customerContacts, eq(customerContacts.id, customerContactLinks.contactId)).where(and(
+  }).from(customerContactLinks).innerJoin(customerContacts, and(eq(customerContacts.id, customerContactLinks.contactId),eq(customerContacts.organizationId,input.organizationId))).where(and(
     eq(customerContactLinks.organizationId, input.organizationId),
     inArray(customerContactLinks.customerId, ids),
     eq(customerContactLinks.status, "active"),
@@ -643,11 +644,11 @@ export async function mergeCustomers(input: {
   primaryContactId?: string | null;
   reviewed: boolean;
   reason?: string | null;
-}) {
+}, txContext?: Parameters<Parameters<typeof db.transaction>[0]>[0]) {
   const sourceCustomerIds = Array.from(new Set(input.sourceCustomerIds.map((id) => id.trim()).filter((id) => id && id !== input.survivorCustomerId)));
   if (!input.reviewed) throw new CustomerIdentityConflictError("REVIEW_REQUIRED", "Confirm the reviewed customer merge before it can execute.");
   if (!sourceCustomerIds.length) throw new CustomerIdentityConflictError("MERGE_SELECTION_TOO_SMALL", "Select at least one source customer in addition to the survivor.");
-  const preview = await getCustomerMergePreview({ organizationId: input.organizationId, customerIds: [input.survivorCustomerId, ...sourceCustomerIds] });
+  const preview = await getCustomerMergePreview({ organizationId: input.organizationId, customerIds: [input.survivorCustomerId, ...sourceCustomerIds] }, txContext??db);
   for (const field of Object.keys(preview.conflicts)) {
     const choice = input.fieldChoices[field as MergeSelectableField];
     if (!choice || ![input.survivorCustomerId, ...sourceCustomerIds].includes(choice)) {
@@ -658,7 +659,7 @@ export async function mergeCustomers(input: {
     throw new CustomerIdentityConflictError("PRIMARY_CONTACT_RESOLUTION_REQUIRED", "Choose the primary contact for the surviving customer.", { primaryContacts: preview.primaryContacts });
   }
 
-  return withOperationalEventScope(() => db.transaction(async (tx: any) => {
+  const run = async (tx: Parameters<Parameters<typeof db.transaction>[0]>[0]) => {
     const selectedIds = [input.survivorCustomerId, ...sourceCustomerIds];
     const selected = await tx.select().from(customers).where(and(eq(customers.organizationId, input.organizationId), inArray(customers.id, selectedIds))).orderBy(asc(customers.id)).for("update");
     if (selected.length !== selectedIds.length) throw new CustomerIdentityConflictError("CUSTOMER_NOT_FOUND", "Every selected customer must belong to this organization.");
@@ -698,7 +699,7 @@ export async function mergeCustomers(input: {
         reviewed: true,
         reason: input.reason ?? null,
         mergeOperationId: operation.id,
-        dbClient: tx,
+        dbClient: tx as unknown as DbClient,
       }));
     }
     const relationshipCounts = results.reduce((total, result) => {
@@ -733,5 +734,6 @@ export async function mergeCustomers(input: {
       newValues: { mergeOperationId: operation.id, sourceCustomerIds, fieldChoices: input.fieldChoices, relationshipCounts, quickBooksResolutions } as any,
     } as any);
     return { success: true, mergeOperationId: operation.id, survivorCustomerId: survivor.id, sourceCustomerIds, fieldChoices: input.fieldChoices, relationshipCounts, quickBooksResolutions };
-  }), { origin: 'staff' });
+  };
+  return txContext ? run(txContext) : withOperationalEventScope(() => db.transaction(run),{origin:'staff'});
 }

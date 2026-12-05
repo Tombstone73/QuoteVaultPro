@@ -29,8 +29,8 @@ async function creditLots(tx: BillingTransaction, organizationId: string, custom
   return { credits, remaining, availableCents: Array.from(remaining.values()).reduce((sum, value) => sum + value, 0) };
 }
 
-export async function getCustomerAccountCreditSummary(input: { organizationId: string; customerId: string }) {
-  return db.transaction(async (tx) => {
+export async function getCustomerAccountCreditSummary(input: { organizationId: string; customerId: string }, runner:Pick<typeof db,'transaction'> = db) {
+  return runner.transaction(async (tx) => {
     await customer(tx, input.organizationId, input.customerId);
     const ledger = await creditLots(tx, input.organizationId, input.customerId);
     return { availableCents: ledger.availableCents, credits: ledger.credits.map((credit) => ({ ...credit, appliedCents: Number(credit.originalAmountCents) - (ledger.remaining.get(credit.id) || 0), remainingCents: ledger.remaining.get(credit.id) || 0 })) };
@@ -38,12 +38,15 @@ export async function getCustomerAccountCreditSummary(input: { organizationId: s
 }
 
 type CreateInput = { organizationId: string; customerId: string; actorUserId: string; amountCents: number; idempotencyKey: string; sourceType: "customer_advance" | "issued_credit"; receivedMethod?: string; receivedAt?: Date; sourceInvoiceId?: string | null; reference?: string; reason?: string; notes?: string };
-async function createCredit(input: CreateInput) {
+async function createCredit(input: CreateInput, runner:Pick<typeof db,'transaction'> = db) {
   assertCents(input.amountCents); if (!input.idempotencyKey.trim()) throw new CustomerAccountCreditError("IDEMPOTENCY_KEY_REQUIRED", "An idempotency key is required.", 400);
-  return db.transaction(async (tx) => {
+  return runner.transaction(async (tx) => {
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`customer-account-credit:${input.organizationId}:${input.customerId}`}))`);
     const [existing] = await tx.select().from(customerAccountCredits).where(and(eq(customerAccountCredits.organizationId, input.organizationId), eq(customerAccountCredits.idempotencyKey, input.idempotencyKey))).limit(1);
-    if (existing) return { credit: existing, reused: true };
+    if (existing) {
+      if(existing.customerId!==input.customerId || existing.sourceType!==input.sourceType || Number(existing.originalAmountCents)!==input.amountCents) throw new CustomerAccountCreditError('IDEMPOTENCY_KEY_CONFLICT','This request key already identifies a different credit.');
+      return { credit: existing, reused: true };
+    }
     await customer(tx, input.organizationId, input.customerId);
     if (input.sourceInvoiceId) {
       await lockInvoicePaymentContext(tx, input.organizationId, [input.sourceInvoiceId]);
@@ -56,8 +59,8 @@ async function createCredit(input: CreateInput) {
     return { credit, reused: false };
   });
 }
-export const recordCustomerAdvance = (input: Omit<CreateInput, "sourceType">) => createCredit({ ...input, sourceType: "customer_advance" });
-export const issueCustomerCredit = (input: Omit<CreateInput, "sourceType">) => createCredit({ ...input, sourceType: "issued_credit" });
+export const recordCustomerAdvance = (input: Omit<CreateInput, "sourceType">,runner?:Pick<typeof db,'transaction'>) => createCredit({ ...input, sourceType: "customer_advance" },runner);
+export const issueCustomerCredit = (input: Omit<CreateInput, "sourceType">,runner?:Pick<typeof db,'transaction'>) => createCredit({ ...input, sourceType: "issued_credit" },runner);
 
 type ApplyInput = { organizationId: string; customerId: string; actorUserId: string; invoiceIds: string[]; amountCents: number; allocationMode: CustomerPaymentAllocationMode; customAllocations?: CustomerPaymentAllocation[]; expectedRemainingCents?: Record<string, number>; expectedAvailableCents?: number; idempotencyKey: string; appliedAt: Date };
 async function loadInvoices(tx: BillingTransaction, input: ApplyInput) {

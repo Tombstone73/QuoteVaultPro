@@ -12,12 +12,13 @@ export class CanonicalCustomerContactError extends Error {
 type PrimaryContactInput = { firstName: string; lastName: string; email: string; phone?: string; title?: string; isPrimary?: boolean };
 type CustomerUpdateInput = { organizationId: string; actorUserId: string; customerId: string; patch: Record<string, unknown>; auditReference?: string; expectedUpdatedAt?: string };
 type CustomerTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+type ContactUpdate = { organizationId: string; actorUserId: string; contactId: string; patch: Record<string, unknown>; customerId?: string | null; role?: string | null; isBilling?: boolean; auditReference?: string };
 
 /** Shared tenant/actor/audit boundary for reviewed Customer and Contact operations. */
 export class CanonicalCustomerContactOperations {
-  async createCustomer(input: { organizationId: string; actorUserId: string; customer: Record<string, unknown>; primaryContact?: PrimaryContactInput | null; portalAccessRole?: PortalRole; rejectExactDuplicate?: boolean; auditReference?: string }) {
+  async createCustomer(input: { organizationId: string; actorUserId: string; customer: Record<string, unknown>; primaryContact?: PrimaryContactInput | null; portalAccessRole?: PortalRole; rejectExactDuplicate?: boolean; auditReference?: string }, runner: Pick<typeof db,'transaction'> = db) {
     const customer = insertCustomerSchema.parse(input.customer) as any;
-    return db.transaction(async (tx) => {
+    return runner.transaction(async (tx) => {
       if (input.rejectExactDuplicate) {
         const normalizedName = String(customer.companyName || "").trim().toLowerCase();
         await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`${input.organizationId}:customer:${normalizedName}`}))`);
@@ -56,13 +57,13 @@ export class CanonicalCustomerContactOperations {
     return updated;
   }
 
-  async createContact(input: { organizationId: string; actorUserId: string; customerId?: string | null; contact: Record<string, unknown>; role?: string | null; isBilling?: boolean; portalAccessRole?: PortalRole; auditReference?: string }) {
+  async createContact(input: { organizationId: string; actorUserId: string; customerId?: string | null; contact: Record<string, unknown>; role?: string | null; isBilling?: boolean; portalAccessRole?: PortalRole; auditReference?: string }, runner: Pick<typeof db,'transaction'> = db) {
     const parsed = insertCustomerContactSchema.parse({ ...input.contact, organizationId: input.organizationId, customerId: input.customerId ?? null }) as any;
     const { organizationId: _org, customerId: _customer, ...fields } = parsed;
     if (input.isBilling === true && !hasUsableInvoiceRecipientEmail(fields.email)) {
       throw new CanonicalCustomerContactError("CONTACT_EMAIL_REQUIRED", "Add a valid email address before enabling Receives Invoices.", 400);
     }
-    return db.transaction(async (tx) => {
+    return runner.transaction(async (tx) => {
       const repository = new CustomersRepository(tx as any);
       const created = input.customerId
         ? await repository.createCustomerContactForOrganization(input.organizationId, input.customerId, fields, { portalAccessRole: input.portalAccessRole })
@@ -74,11 +75,14 @@ export class CanonicalCustomerContactOperations {
     });
   }
 
-  async updateContact(input: { organizationId: string; actorUserId: string; contactId: string; patch: Record<string, unknown>; customerId?: string | null; role?: string | null; isBilling?: boolean; auditReference?: string }) {
+  async updateContact(input: ContactUpdate) {
+    return db.transaction(tx => this.updateContactInTransaction(tx, input));
+  }
+
+  async updateContactInTransaction(tx: CustomerTransaction, input: ContactUpdate) {
     const parsedPatch = updateCustomerContactSchema.parse(input.patch) as any;
     const { isPrimary, customerId: _legacyCustomerId, organizationId: _organizationId, ...patch } = parsedPatch;
     if (!Object.keys(patch).length && input.role === undefined && input.isBilling === undefined && isPrimary === undefined) throw new CanonicalCustomerContactError("CONTACT_PATCH_EMPTY", "Provide at least one contact field to update.", 400);
-    return db.transaction(async (tx) => {
       const repository = new CustomersRepository(tx as any);
       const previous = await repository.getContactWithRelations(input.contactId, input.organizationId);
       if (!previous) throw new CanonicalCustomerContactError("CONTACT_NOT_FOUND", "Contact not found.", 404);
@@ -98,7 +102,6 @@ export class CanonicalCustomerContactOperations {
       }
       await tx.insert(auditLogs).values({ organizationId: input.organizationId, userId: input.actorUserId, actionType: "customer_contact_updated", entityType: "customer_contact", entityId: input.contactId, entityName: `${updated.firstName} ${updated.lastName}`.trim(), description: "Updated contact through canonical Contact operation.", oldValues: previous as any, newValues: { patch, role: input.role, isBilling: input.isBilling, auditReference: input.auditReference ?? null } as any } as any);
       return updated;
-    });
   }
 }
 

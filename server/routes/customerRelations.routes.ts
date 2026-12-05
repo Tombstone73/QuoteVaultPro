@@ -45,6 +45,10 @@ import {
   updateCustomerCreditTransactionSchema,
 } from "@shared/schema";
 import { storage } from "../storage";
+import { staffOperationsFor, staffActorFromRequest, StaffOperationError, defineStaffRead } from '../operations';
+import { issue,record,issueFunds,recordFunds } from '../operations/customerFunds';
+import { createContact, basicContactCreate, linkContact, setPrimaryContact, legacyPrimary, unlinkContact, relationshipStatus, addNote, editNote, addLedger, editLedger, adjustBalance } from '../operations/customerMaintenance';
+import { customerContactsList, customerAccountCredit, contactProfile, contactFields, contactArchive, contactDetail, contactsDirectory, customerCreditHistory, customerNotesList, customerNoteDelete } from '../operations/customers';
 import { getRequestOrganizationId } from "../tenantContext";
 import { PORTAL_ROLES } from "@shared/portalPermissions";
 import { hasAdminOrOwnerOperationalRole } from "@shared/roleAccess";
@@ -120,18 +124,21 @@ export function registerCustomerRelationsRoutes(
   },
 ): void {
   const { isAuthenticated, tenantContext, isAdmin } = middleware;
+  const operations = staffOperationsFor(app);
+  for(const op of [legacyPrimary,addLedger,editLedger,adjustBalance,issue,record]) operations.register(op);
+  for (const operation of [customerContactsList, customerAccountCredit, contactProfile, contactArchive, contactDetail, contactsDirectory, customerCreditHistory, customerNotesList, customerNoteDelete, createContact, linkContact, setPrimaryContact, unlinkContact, relationshipStatus, addNote, editNote]) operations.register(operation);
   const accountCreditInput = z.object({ amountCents: z.coerce.number().int().positive(), receivedMethod: z.string().max(50).optional(), receivedAt: z.string().optional(), reference: z.string().max(255).optional(), reason: z.string().max(100).optional(), notes: z.string().max(5000).optional(), sourceInvoiceId: z.string().optional().nullable() });
 
   app.get("/api/customers/:customerId/account-credit", isAuthenticated, tenantContext, async (req: any, res) => {
-    try { const organizationId = getRequestOrganizationId(req); if (!organizationId) return jsonError(res, 500, "Missing organization context"); return res.json(await getCustomerAccountCreditSummary({ organizationId, customerId: req.params.customerId })); }
-    catch (error: any) { return res.status(error?.statusCode || 500).json({ message: error?.message || "Unable to load customer account credit.", code: error?.code }); }
+    try { const organizationId = getRequestOrganizationId(req); if (!organizationId) return jsonError(res, 500, "Missing organization context"); return res.json(await operations.read(customerAccountCredit.id, staffActorFromRequest(req), { customerId: req.params.customerId })); }
+    catch (error: any) { return res.status(error?.statusCode || error?.status || 500).json({ message: error?.message || "Unable to load customer account credit.", code: error?.code }); }
   });
   app.post("/api/customers/:customerId/account-credit/advance", isAuthenticated, tenantContext, isAdmin, async (req: any, res) => {
-    try { const organizationId = getRequestOrganizationId(req); const actorUserId = getUserId(req.user); if (!organizationId || !actorUserId) return jsonError(res, 401, "Missing organization or user context"); const body = accountCreditInput.parse(req.body || {}); const receivedAt = body.receivedAt ? new Date(body.receivedAt) : new Date(); if (Number.isNaN(receivedAt.getTime())) return jsonError(res, 400, "Invalid received date"); const key = String(req.headers['idempotency-key'] || '').trim(); if (!key) return res.status(400).json({ message: "Idempotency-Key header is required", code: "IDEMPOTENCY_KEY_REQUIRED" }); return res.json(await recordCustomerAdvance({ organizationId, customerId: req.params.customerId, actorUserId, amountCents: body.amountCents, receivedMethod: body.receivedMethod, receivedAt, reference: body.reference, notes: body.notes, idempotencyKey: `ui:${key}` })); }
+    try { const organizationId = getRequestOrganizationId(req); const actorUserId = getUserId(req.user); if (!organizationId || !actorUserId) return jsonError(res, 401, "Missing organization or user context"); const body = accountCreditInput.parse(req.body || {}); const receivedAt = body.receivedAt ? new Date(body.receivedAt) : new Date(); if (Number.isNaN(receivedAt.getTime())) return jsonError(res, 400, "Invalid received date"); const key = String(req.headers['idempotency-key'] || '').trim(); if (!key) return res.status(400).json({ message: "Idempotency-Key header is required", code: "IDEMPOTENCY_KEY_REQUIRED" }); return res.json(await db.transaction(tx=>recordFunds(staffActorFromRequest(req),{customerId:req.params.customerId,amountCents:body.amountCents,receivedMethod:body.receivedMethod,receivedAt:receivedAt.toISOString(),reference:body.reference,notes:body.notes},tx,`ui:${key}`))); }
     catch (error: any) { return res.status(error?.statusCode || (error instanceof z.ZodError ? 400 : 500)).json({ message: error?.message || "Unable to record customer funds.", code: error?.code }); }
   });
   app.post("/api/customers/:customerId/account-credit/issue", isAuthenticated, tenantContext, isAdmin, async (req: any, res) => {
-    try { const organizationId = getRequestOrganizationId(req); const actorUserId = getUserId(req.user); if (!organizationId || !actorUserId) return jsonError(res, 401, "Missing organization or user context"); const body = accountCreditInput.extend({ reason: z.string().min(1).max(100) }).parse(req.body || {}); const key = String(req.headers['idempotency-key'] || '').trim(); if (!key) return res.status(400).json({ message: "Idempotency-Key header is required", code: "IDEMPOTENCY_KEY_REQUIRED" }); return res.json(await issueCustomerCredit({ organizationId, customerId: req.params.customerId, actorUserId, amountCents: body.amountCents, sourceInvoiceId: body.sourceInvoiceId, reason: body.reason, notes: body.notes, reference: body.reference, idempotencyKey: `ui:${key}` })); }
+    try { const organizationId = getRequestOrganizationId(req); const actorUserId = getUserId(req.user); if (!organizationId || !actorUserId) return jsonError(res, 401, "Missing organization or user context"); const body = accountCreditInput.extend({ reason: z.string().min(1).max(100) }).parse(req.body || {}); const key = String(req.headers['idempotency-key'] || '').trim(); if (!key) return res.status(400).json({ message: "Idempotency-Key header is required", code: "IDEMPOTENCY_KEY_REQUIRED" }); return res.json(await db.transaction(tx=>issueFunds(staffActorFromRequest(req),{customerId:req.params.customerId,amountCents:body.amountCents,reason:body.reason,notes:body.notes,reference:body.reference,sourceInvoiceId:body.sourceInvoiceId},tx,`ui:${key}`))); }
     catch (error: any) { return res.status(error?.statusCode || (error instanceof z.ZodError ? 400 : 500)).json({ message: error?.message || "Unable to issue customer credit.", code: error?.code }); }
   });
   app.post("/api/customers/:customerId/account-credit/:creditId/reverse", isAuthenticated, tenantContext, isAdmin, async (req: any, res) => {
@@ -151,11 +158,9 @@ export function registerCustomerRelationsRoutes(
     try {
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return jsonError(res, 500, "Missing organization context");
-      const customer = await storage.getCustomerById(organizationId, req.params.customerId);
-      if (!customer) return jsonError(res, 404, "Customer not found");
-      const contacts = await storage.getCustomerContacts(req.params.customerId);
-      res.json(contacts);
+      res.json(await operations.read(customerContactsList.id, staffActorFromRequest(req), { customerId: req.params.customerId }));
     } catch (error) {
+      if (error instanceof StaffOperationError) return jsonError(res, error.status, error.message);
       console.error("Error fetching customer contacts:", error);
       jsonError(res, 500, "Failed to fetch customer contacts");
     }
@@ -176,17 +181,9 @@ export function registerCustomerRelationsRoutes(
         ? req.query.customerId.trim()
         : undefined;
 
-      const result = await storage.getContactsPaged(organizationId, { search, page, pageSize, sortBy, sortDir, filter, customerId });
-      res.json({
-        contacts: result.items,
-        total: result.total,
-        page: result.page,
-        pageSize: result.pageSize,
-        totalPages: result.totalPages,
-        hasNextPage: result.hasNextPage,
-        hasPreviousPage: result.hasPreviousPage,
-      });
+      res.json(await operations.read(contactsDirectory.id, staffActorFromRequest(req), { search, page, pageSize, sortBy, sortDir, filter, customerId }));
     } catch (error) {
+      if (error instanceof StaffOperationError) return jsonError(res, error.status, error.message);
       console.error("Error fetching contacts:", error);
       jsonError(res, 500, "Failed to fetch contacts");
     }
@@ -197,36 +194,9 @@ export function registerCustomerRelationsRoutes(
     try {
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return jsonError(res, 500, "Missing organization context");
-      const contactWithCustomer = await storage.getContactWithRelations(req.params.id, organizationId);
-      if (!contactWithCustomer) {
-        return jsonError(res, 404, "Contact not found");
-      }
-
-      const { customer, ...contact } = contactWithCustomer;
-
-      // Fetch recent orders for this contact
-      const recentOrdersQuery = await db
-        .select()
-        .from(orders)
-        .where(eq(orders.contactId, contact.id))
-        .orderBy(desc(orders.createdAt))
-        .limit(10);
-
-      // Fetch recent quotes for this contact
-      const recentQuotesQuery = await db
-        .select()
-        .from(quotes)
-        .where(eq(quotes.contactId, contact.id))
-        .orderBy(desc(quotes.createdAt))
-        .limit(10);
-
-      res.json({
-        contact,
-        customer: customer || null,
-        recentOrders: recentOrdersQuery || [],
-        recentQuotes: recentQuotesQuery || [],
-      });
+      res.json(await operations.read(contactDetail.id, staffActorFromRequest(req), { contactId: req.params.id }));
     } catch (error) {
+      if (error instanceof StaffOperationError) return jsonError(res, error.status, error.message);
       console.error("Error fetching contact detail:", error);
       jsonError(res, 500, "Failed to fetch contact detail");
     }
@@ -248,7 +218,8 @@ export function registerCustomerRelationsRoutes(
       }
       const actorUserId = getUserId(req.user);
       if (!actorUserId) return jsonError(res, 401, "Authenticated user is required");
-      const contact = await canonicalCustomerContactOperations.createContact({
+      const basic = basicContactCreate.safeParse({ customerId, contact: contactFields, isBilling, portalAccessRole });
+      const contact = basic.success ? await db.transaction(tx => operations.execute(createContact.id, staffActorFromRequest(req), basic.data, tx)) : await canonicalCustomerContactOperations.createContact({
         organizationId,
         actorUserId,
         customerId,
@@ -287,7 +258,8 @@ export function registerCustomerRelationsRoutes(
       }
       const actorUserId = getUserId(req.user);
       if (!actorUserId) return jsonError(res, 401, "Authenticated user is required");
-      const contact = await canonicalCustomerContactOperations.createContact({
+      const basic = basicContactCreate.safeParse({ customerId, contact: contactFields, portalAccessRole });
+      const contact = basic.success ? await db.transaction(tx => operations.execute(createContact.id, staffActorFromRequest(req), basic.data, tx)) : await canonicalCustomerContactOperations.createContact({
         organizationId,
         actorUserId,
         customerId,
@@ -319,9 +291,6 @@ export function registerCustomerRelationsRoutes(
 
       const targetCustomer = await storage.getCustomerById(organizationId, customerId);
       if (!targetCustomer) return jsonError(res, 404, "Customer not found");
-      if (["archived", "superseded"].includes(String(targetCustomer.status || "").toLowerCase())) {
-        return jsonError(res, 409, `Cannot link contacts to ${targetCustomer.status} customer ${targetCustomer.companyName}. Use the canonical active company record.`);
-      }
 
       const existingContact = await storage.getContactWithRelations(contactId, organizationId);
       if (!existingContact) return jsonError(res, 404, "Contact not found");
@@ -329,14 +298,7 @@ export function registerCustomerRelationsRoutes(
       const fromCustomer = customerLinkContext(existingContact.customer);
       const toCustomer = customerLinkContext(targetCustomer);
 
-      const linkedContact = await storage.createCustomerContactLinkForOrganization(
-        organizationId,
-        customerId,
-        contactId,
-        {
-          isPrimary: setPrimary,
-        },
-      );
+      const linkedContact = await db.transaction(tx=>operations.execute(linkContact.id,staffActorFromRequest(req),{customerId,contactId,setPrimary},tx));
 
       res.json({
         contact: linkedContact,
@@ -354,6 +316,7 @@ export function registerCustomerRelationsRoutes(
         return jsonError(res, 404, error.message);
       }
       console.error("Error linking customer contact:", error);
+      if(error instanceof StaffOperationError)return jsonError(res,error.status,error.message);
       jsonError(res, 500, "Failed to link contact");
     }
   });
@@ -363,8 +326,7 @@ export function registerCustomerRelationsRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return jsonError(res, 500, "Missing organization context");
 
-      await storage.unlinkCustomerContactForOrganization(organizationId, req.params.customerId, req.params.contactId);
-      res.json({ success: true });
+      res.json(await db.transaction(tx => operations.execute(unlinkContact.id, staffActorFromRequest(req), req.params, tx)));
     } catch (error) {
       console.error("Error unlinking customer contact:", error);
       jsonError(res, 500, "Failed to unlink contact");
@@ -377,12 +339,7 @@ export function registerCustomerRelationsRoutes(
       if (!organizationId) return jsonError(res, 500, "Missing organization context");
       const status = z.enum(["active", "former", "removed"]).parse(req.body?.status);
 
-      const link = await storage.setCustomerContactLinkStatusForOrganization(
-        organizationId,
-        req.params.customerId,
-        req.params.contactId,
-        status,
-      );
+      const link = await db.transaction(tx => operations.execute(relationshipStatus.id, staffActorFromRequest(req), { ...req.params, status }, tx));
       res.json(link);
     } catch (error) {
       if (error instanceof z.ZodError) return jsonError(res, 400, fromZodError(error).message);
@@ -397,12 +354,7 @@ export function registerCustomerRelationsRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return jsonError(res, 500, "Missing organization context");
 
-      const contact = await storage.createCustomerContactLinkForOrganization(
-        organizationId,
-        req.params.customerId,
-        req.params.contactId,
-        { isPrimary: true, status: "active" },
-      );
+      const contact = await db.transaction(tx=>operations.execute(setPrimaryContact.id,staffActorFromRequest(req),req.params,tx));
 
       res.json(contact);
     } catch (error) {
@@ -422,11 +374,7 @@ export function registerCustomerRelationsRoutes(
       const contactWithCustomer = await storage.getContactWithRelations(req.params.id, organizationId);
       if (!contactWithCustomer) return jsonError(res, 404, "Contact not found");
 
-      const contact = await storage.updateCustomerContactForOrganization(
-        organizationId,
-        req.params.id,
-        { isPrimary: true },
-      );
+      const contact = await db.transaction(tx=>operations.execute(legacyPrimary.id,staffActorFromRequest(req),{contactId:req.params.id},tx));
 
       res.json(contact);
     } catch (error) {
@@ -446,7 +394,9 @@ export function registerCustomerRelationsRoutes(
       const { relationshipCustomerId, isBilling, ...contactPatch } = contactData;
       const actorUserId = getUserId(req.user);
       if (!actorUserId) return jsonError(res, 401, "Authenticated user is required");
-      const contact = await canonicalCustomerContactOperations.updateContact({
+      const contact = !relationshipCustomerId && isBilling === undefined && contactFields.safeParse(contactPatch).success
+        ? await db.transaction(tx => operations.execute(contactProfile.id, staffActorFromRequest(req), { contactId: req.params.id, patch: contactPatch }, tx))
+        : await canonicalCustomerContactOperations.updateContact({
         organizationId,
         actorUserId,
         contactId: req.params.id,
@@ -464,6 +414,7 @@ export function registerCustomerRelationsRoutes(
       }
       if (error instanceof CanonicalCustomerContactError) return jsonError(res, error.statusCode, error.message);
       console.error("Error updating customer contact:", error);
+      if (error instanceof StaffOperationError) return jsonError(res, error.status, error.message);
       jsonError(res, 500, "Failed to update customer contact");
     }
   });
@@ -474,34 +425,9 @@ export function registerCustomerRelationsRoutes(
       if (!organizationId) return jsonError(res, 500, "Missing organization context");
       const contactId = req.params.id;
 
-      // Get contact details before deletion for audit log
-      const contact = await storage.getContactWithRelations(contactId, organizationId);
-      if (!contact) {
-        return jsonError(res, 404, "Contact not found");
-      }
-
-      // Delete the contact
-      await storage.deleteCustomerContact(contactId);
-
-      // Create audit log
-      const userId = getUserId(req.user);
-      const userName = req.user?.name || req.user?.email || 'Unknown';
-      await storage.createAuditLog(organizationId, {
-        userId,
-        userName,
-        actionType: 'delete',
-        entityType: 'contact',
-        entityId: contactId,
-        entityName: `${contact.firstName} ${contact.lastName}`,
-        description: `Deleted contact ${contact.firstName} ${contact.lastName} (${contact.email || 'no email'})`,
-        oldValues: contact,
-        newValues: null,
-        ipAddress: req.ip || req.connection.remoteAddress,
-        userAgent: req.get('user-agent'),
-      });
-
-      res.json({ message: "Customer contact deleted successfully" });
+      res.json(await db.transaction(tx => operations.execute(contactArchive.id, staffActorFromRequest(req), { contactId }, tx)));
     } catch (error) {
+      if (error instanceof StaffOperationError) return jsonError(res, error.status, error.message);
       console.error("Error deleting customer contact:", error);
       jsonError(res, 500, "Failed to delete customer contact");
     }
@@ -519,10 +445,9 @@ export function registerCustomerRelationsRoutes(
         noteType: req.query.noteType as string | undefined,
         assignedTo: req.query.assignedTo as string | undefined,
       };
-      const notes = await storage.getCustomerNotesForOrganization(organizationId, req.params.customerId, filters);
-      if (!notes) return jsonError(res, 404, "Customer not found");
-      res.json(notes);
+      res.json(await operations.read(customerNotesList.id, staffActorFromRequest(req), { customerId: req.params.customerId, ...filters }));
     } catch (error) {
+      if (error instanceof StaffOperationError) return jsonError(res, error.status, error.message);
       console.error("Error fetching customer notes:", error);
       res.status(500).json({ message: "Failed to fetch customer notes" });
     }
@@ -538,14 +463,14 @@ export function registerCustomerRelationsRoutes(
         customerId: req.params.customerId,
         userId,
       });
-      const note = await storage.createCustomerNoteForOrganization(organizationId, req.params.customerId, noteData);
-      if (!note) return jsonError(res, 404, "Customer not found");
+      const note = await db.transaction(tx => operations.execute(addNote.id, staffActorFromRequest(req), {customerId:req.params.customerId,note:noteData.note,isInternal:noteData.isInternal}, tx));
       res.json(note);
     } catch (error) {
       if (error instanceof z.ZodError) {
         return res.status(400).json({ message: fromZodError(error).message });
       }
       console.error("Error creating customer note:", error);
+      if (error instanceof StaffOperationError) return jsonError(res,error.status,error.message);
       res.status(500).json({ message: "Failed to create customer note" });
     }
   });
@@ -555,7 +480,8 @@ export function registerCustomerRelationsRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return jsonError(res, 500, "Missing organization context");
       const noteData = updateCustomerNoteSchema.parse(req.body);
-      const note = await storage.updateCustomerNoteForOrganization(organizationId, req.params.id, noteData);
+      const args={noteId:req.params.id,patch:noteData};
+      const note = editNote.input.safeParse(args).success ? await db.transaction(tx=>operations.execute(editNote.id,staffActorFromRequest(req),args,tx)) : await storage.updateCustomerNoteForOrganization(organizationId, req.params.id, noteData);
       if (!note) return jsonError(res, 404, "Customer note not found");
       res.json(note);
     } catch (error) {
@@ -563,6 +489,7 @@ export function registerCustomerRelationsRoutes(
         return res.status(400).json({ message: fromZodError(error).message });
       }
       console.error("Error updating customer note:", error);
+      if (error instanceof StaffOperationError) return jsonError(res,error.status,error.message);
       res.status(500).json({ message: "Failed to update customer note" });
     }
   });
@@ -571,10 +498,9 @@ export function registerCustomerRelationsRoutes(
     try {
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return jsonError(res, 500, "Missing organization context");
-      const deleted = await storage.deleteCustomerNoteForOrganization(organizationId, req.params.id);
-      if (!deleted) return jsonError(res, 404, "Customer note not found");
-      res.json({ message: "Customer note deleted successfully" });
+      res.json(await db.transaction(tx => operations.execute(customerNoteDelete.id, staffActorFromRequest(req), { noteId: req.params.id }, tx)));
     } catch (error) {
+      if (error instanceof StaffOperationError) return jsonError(res, error.status, error.message);
       console.error("Error deleting customer note:", error);
       res.status(500).json({ message: "Failed to delete customer note" });
     }
@@ -588,10 +514,9 @@ export function registerCustomerRelationsRoutes(
     try {
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return jsonError(res, 500, "Missing organization context");
-      const transactions = await storage.getCustomerCreditTransactionsForOrganization(organizationId, req.params.customerId);
-      if (!transactions) return jsonError(res, 404, "Customer not found");
-      res.json(transactions);
+      res.json(await operations.read(customerCreditHistory.id, staffActorFromRequest(req), { customerId: req.params.customerId }));
     } catch (error) {
+      if (error instanceof StaffOperationError) return jsonError(res, error.status, error.message);
       console.error("Error fetching customer credit transactions:", error);
       res.status(500).json({ message: "Failed to fetch customer credit transactions" });
     }
@@ -607,7 +532,9 @@ export function registerCustomerRelationsRoutes(
         customerId: req.params.customerId,
         userId,
       });
-      const transaction = await storage.createCustomerCreditTransactionForOrganization(
+      const {userId:_user,customerId,...transactionFields}=transactionData;
+      const args={customerId,transaction:transactionFields};
+      const transaction = addLedger.input.safeParse(args).success ? await db.transaction(tx=>operations.execute(addLedger.id,staffActorFromRequest(req),args,tx)) : await storage.createCustomerCreditTransactionForOrganization(
         organizationId,
         req.params.customerId,
         transactionData,
@@ -619,6 +546,7 @@ export function registerCustomerRelationsRoutes(
         return res.status(400).json({ message: fromZodError(error).message });
       }
       console.error("Error creating customer credit transaction:", error);
+      if(error instanceof StaffOperationError)return jsonError(res,error.status,error.message);
       res.status(500).json({ message: "Failed to create customer credit transaction" });
     }
   });
@@ -628,7 +556,8 @@ export function registerCustomerRelationsRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return jsonError(res, 500, "Missing organization context");
       const transactionData = updateCustomerCreditTransactionSchema.parse(req.body);
-      const transaction = await storage.updateCustomerCreditTransactionForOrganization(
+      const args={transactionId:req.params.id,patch:transactionData};
+      const transaction = editLedger.input.safeParse(args).success ? await db.transaction(tx=>operations.execute(editLedger.id,staffActorFromRequest(req),args,tx)) : await storage.updateCustomerCreditTransactionForOrganization(
         organizationId,
         req.params.id,
         transactionData,
@@ -655,7 +584,8 @@ export function registerCustomerRelationsRoutes(
         return res.status(400).json({ message: "Amount, type, and reason are required" });
       }
 
-      const customer = await storage.updateCustomerBalance(
+      const args={customerId:req.params.customerId,amount:parseFloat(amount),type,reason};
+      const customer = adjustBalance.input.safeParse(args).success ? await db.transaction(tx=>operations.execute(adjustBalance.id,staffActorFromRequest(req),args,tx)) : await storage.updateCustomerBalance(
         organizationId,
         req.params.customerId,
         parseFloat(amount),
@@ -697,23 +627,22 @@ export function registerCustomerRelationsRoutes(
   // Sort stability: primary = date desc/asc, secondary = id asc (deterministic tiebreaker)
   // ============================================================
 
-  app.get("/api/customers/:id/transactions", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-
-      const customerId = req.params.id;
+  const transactionQuery = z.object({ customerId: z.string().min(1), dateFrom: z.string().optional(), dateTo: z.string().optional(), search: z.string().optional(),
+    type: z.string().optional(), sort: z.string().optional(), page: z.string().optional(), pageSize: z.string().optional() }).strict();
+  const transactions = defineStaffRead({ id: 'customers.transactions', description: 'Read filtered customer transactions and totals.', input: transactionQuery,
+    transports: [{ method: 'GET', path: '/api/customers/:id/transactions' }], available: () => true, authorize: () => {},
+    async read({ organizationId }, { customerId, ...query }) {
 
       // Validate customer belongs to this org
       const customer = await storage.getCustomerById(organizationId, customerId);
       if (!customer) {
-        return res.status(404).json({ message: "Customer not found" });
+        throw new StaffOperationError(404, 'Customer not found');
       }
 
       // â”€â”€ Parse & normalise filters â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
-      const rawDateFrom = (req.query.dateFrom as string) || null;
-      const rawDateTo   = (req.query.dateTo   as string) || null;
+      const rawDateFrom = query.dateFrom || null;
+      const rawDateTo   = query.dateTo || null;
 
       // Ensure dateTo is end-of-day when a date-only string (10 chars) is given,
       // so that records from that calendar day are included.
@@ -724,13 +653,13 @@ export function registerCustomerRelationsRoutes(
           : rawDateTo
         : null;
 
-      const search    = ((req.query.search as string) || "").toLowerCase().trim();
-      const typeFilter: string[] | null = req.query.type
-        ? (req.query.type as string).split(",").map((t) => t.trim()).filter(Boolean)
+      const search    = (query.search || "").toLowerCase().trim();
+      const typeFilter: string[] | null = query.type
+        ? query.type.split(",").map((t) => t.trim()).filter(Boolean)
         : null;
-      const sort      = req.query.sort === "asc" ? "asc" : "desc";
-      const page      = Math.max(1, parseInt((req.query.page     as string) || "1",  10));
-      const pageSize  = Math.min(100, Math.max(1, parseInt((req.query.pageSize as string) || "50", 10)));
+      const sort      = query.sort === "asc" ? "asc" : "desc";
+      const page      = Math.max(1, parseInt(query.page || "1", 10));
+      const pageSize  = Math.min(100, Math.max(1, parseInt(query.pageSize || "50", 10)));
 
       // â”€â”€ Types â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
@@ -1079,7 +1008,7 @@ export function registerCustomerRelationsRoutes(
       const totalPages   = Math.max(1, Math.ceil(total / pageSize));
       const paginatedRows = rows.slice((page - 1) * pageSize, page * pageSize);
 
-      res.json({
+      return {
         rows: paginatedRows,
         summary: {
           invoicedTotal:  invoicedTotal.toFixed(2),
@@ -1096,8 +1025,14 @@ export function registerCustomerRelationsRoutes(
           hasNextPage:     page < totalPages,
           hasPreviousPage: page > 1,
         },
-      });
+      };
+    } });
+  operations.register(transactions);
+  app.get("/api/customers/:id/transactions", isAuthenticated, tenantContext, async (req: any, res) => {
+    try {
+      res.json(await operations.read(transactions.id, staffActorFromRequest(req), transactionQuery.strip().parse({ ...req.query, customerId: req.params.id })));
     } catch (error) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ message: error.message });
       console.error("Error fetching customer transactions:", error);
       res.status(500).json({ message: "Failed to fetch customer transactions" });
     }
@@ -1116,12 +1051,8 @@ export function registerCustomerRelationsRoutes(
   // Uses 3 cheap aggregate queries against existing tables.
   // ============================================================
 
-  app.get("/api/customers/:id/activity", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-
-      const customerId = req.params.id;
+  const activity = defineStaffRead({ id: 'customers.activity', description: 'Read customer order, invoice, payment and portal activity summary.', input: z.object({customerId:z.string().min(1)}).strict(),
+    transports: [{ method: 'GET', path: '/api/customers/:id/activity' }], available: () => true, authorize: () => {}, async read({organizationId}, {customerId}) {
 
       // Verify customer belongs to this org
       const [customerRow] = await db
@@ -1129,7 +1060,7 @@ export function registerCustomerRelationsRoutes(
         .from(customers)
         .where(and(eq(customers.organizationId, organizationId), eq(customers.id, customerId)))
         .limit(1);
-      if (!customerRow) return res.status(404).json({ message: "Customer not found" });
+      if (!customerRow) throw new StaffOperationError(404, 'Customer not found');
 
       // 1. Orders: open count + last order date
       const [orderAgg] = await db
@@ -1197,7 +1128,7 @@ export function registerCustomerRelationsRoutes(
 
       const portalProfileFields = (latestPortalProfileUpdate?.newValues as any)?.fields;
 
-      return res.json({
+      return {
         openOrderCount:      Number(orderAgg?.openOrderCount   ?? 0),
         lastOrderDate:       orderAgg?.lastOrderDate            ?? null,
         overdueInvoiceCount: Number(invoiceAgg?.overdueInvoiceCount ?? 0),
@@ -1210,8 +1141,14 @@ export function registerCustomerRelationsRoutes(
               fieldCount: portalProfileFields && typeof portalProfileFields === "object" ? Object.keys(portalProfileFields).length : 0,
             }
           : null,
-      });
+      };
+    } });
+  operations.register(activity);
+  app.get("/api/customers/:id/activity", isAuthenticated, tenantContext, async (req: any, res) => {
+    try {
+      res.json(await operations.read(activity.id, staffActorFromRequest(req), {customerId:req.params.id}));
     } catch (error) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ message: error.message });
       console.error("Error fetching customer activity:", error);
       return res.status(500).json({ message: "Failed to fetch customer activity" });
     }
@@ -1237,26 +1174,19 @@ export function registerCustomerRelationsRoutes(
   //   - Optional date fields (dueDate, closedAt) safely return null when absent
   // ============================================================
 
-  app.get("/api/customers/:id/statement", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-
-      const customerId = req.params.id;
+  const statementQuery = z.object({customerId: z.string().min(1), dateFrom: z.string().optional(), dateTo: z.string().optional(), status: z.enum(['open','completed','all']).default('all'),
+    search: z.string().optional(), includeInvoices: z.boolean().default(true), includeQuotes: z.boolean().default(false)}).strict();
+  const statement = defineStaffRead({id:'customers.statement', description:'Read the filtered customer statement with unfiltered summary totals.', input:statementQuery,
+    transports:[{method:'GET',path:'/api/customers/:id/statement'}], available:()=>true, authorize:()=>{}, async read({organizationId}, {customerId, status:statusFilter, includeInvoices, includeQuotes, ...query}) {
 
       // â”€â”€ Validate customer belongs to this org â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
       const customer = await storage.getCustomerById(organizationId, customerId);
-      if (!customer) return res.status(404).json({ message: "Customer not found" });
+      if (!customer) throw new StaffOperationError(404, 'Customer not found');
 
       // â”€â”€ Parse filters â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-      const dateFrom      = (req.query.dateFrom as string) || null;
-      const dateTo        = normaliseDateTo((req.query.dateTo as string) || null);
-      const statusFilter  = (["open", "completed", "all"].includes(req.query.status as string)
-        ? (req.query.status as "open" | "completed" | "all")
-        : "all");
-      const search        = ((req.query.search as string) || "").toLowerCase().trim();
-      const includeInvoices = req.query.includeInvoices !== "false";
-      const includeQuotes   = req.query.includeQuotes === "true";
+      const dateFrom = query.dateFrom || null;
+      const dateTo = normaliseDateTo(query.dateTo || null);
+      const search = (query.search || '').toLowerCase().trim();
 
       // â”€â”€ Customer identity block â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
       const primaryContact = ((customer as any).contacts || [])
@@ -1570,7 +1500,7 @@ export function registerCustomerRelationsRoutes(
       );
 
       // â”€â”€ Response â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-      res.json({
+      return {
         customer: customerIdentity,
         filtersEcho: {
           dateFrom,
@@ -1587,8 +1517,15 @@ export function registerCustomerRelationsRoutes(
           quotes:          quoteSection,     // null when includeQuotes=false
         },
         summary,
-      });
+      };
+    } });
+  operations.register(statement);
+  app.get("/api/customers/:id/statement", isAuthenticated, tenantContext, async (req: any, res) => {
+    try {
+      res.json(await operations.read(statement.id, staffActorFromRequest(req), {customerId:req.params.id, dateFrom:req.query.dateFrom, dateTo:req.query.dateTo,
+        search:req.query.search, status:['open','completed'].includes(req.query.status) ? req.query.status : 'all', includeInvoices:req.query.includeInvoices !== 'false', includeQuotes:req.query.includeQuotes === 'true'}));
     } catch (error) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ message: error.message });
       console.error("Error fetching customer statement:", error);
       res.status(500).json({ message: "Failed to fetch customer statement" });
     }

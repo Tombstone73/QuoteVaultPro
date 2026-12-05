@@ -245,7 +245,7 @@ export class CustomersRepository {
             const matchedContacts = await this.dbInstance
                 .select({ customerId: customerContactLinks.customerId })
                 .from(customerContactLinks)
-                .innerJoin(customerContacts, eq(customerContactLinks.contactId, customerContacts.id))
+                .innerJoin(customerContacts, and(eq(customerContactLinks.contactId, customerContacts.id),eq(customerContactLinks.organizationId,customerContacts.organizationId)))
                 .where(and(
                     eq(customerContactLinks.organizationId, organizationId),
                     eq(customerContacts.organizationId, organizationId),
@@ -306,7 +306,7 @@ export class CustomersRepository {
                 ? await this.dbInstance
                     .select({ contact: customerContacts, link: customerContactLinks })
                     .from(customerContactLinks)
-                    .innerJoin(customerContacts, eq(customerContactLinks.contactId, customerContacts.id))
+                    .innerJoin(customerContacts, and(eq(customerContactLinks.contactId, customerContacts.id),eq(customerContactLinks.organizationId,customerContacts.organizationId)))
                     .where(and(
                         eq(customerContactLinks.organizationId, organizationId),
                         inArray(customerContactLinks.customerId, allCustomerIds),
@@ -353,7 +353,7 @@ export class CustomersRepository {
             ? await this.dbInstance
                 .select({ contact: customerContacts, link: customerContactLinks })
                 .from(customerContactLinks)
-                .innerJoin(customerContacts, eq(customerContactLinks.contactId, customerContacts.id))
+                .innerJoin(customerContacts, and(eq(customerContactLinks.contactId, customerContacts.id),eq(customerContactLinks.organizationId,customerContacts.organizationId)))
                 .where(and(
                     eq(customerContactLinks.organizationId, organizationId),
                     inArray(customerContactLinks.customerId, allCustomerIds),
@@ -382,7 +382,7 @@ export class CustomersRepository {
         const contactRows = await this.dbInstance
             .select({ contact: customerContacts, link: customerContactLinks })
             .from(customerContactLinks)
-            .innerJoin(customerContacts, eq(customerContactLinks.contactId, customerContacts.id))
+            .innerJoin(customerContacts, and(eq(customerContactLinks.contactId, customerContacts.id),eq(customerContactLinks.organizationId,customerContacts.organizationId)))
             .where(and(
                 eq(customerContactLinks.organizationId, organizationId),
                 eq(customerContactLinks.customerId, id),
@@ -400,8 +400,9 @@ export class CustomersRepository {
             isPortal: link.isPortal,
         }));
 
+        const authorFields = { id: users.id, firstName: users.firstName, lastName: users.lastName, email: users.email, profileImageUrl: users.profileImageUrl };
         const notesWithUsers = await this.dbInstance
-            .select()
+            .select({customer_notes:customerNotes, users:authorFields})
             .from(customerNotes)
             .leftJoin(users, eq(customerNotes.userId, users.id))
             .where(eq(customerNotes.customerId, id))
@@ -413,7 +414,7 @@ export class CustomersRepository {
         })) as (CustomerNote & { user: User })[];
 
         const transactionsWithUsers = await this.dbInstance
-            .select()
+            .select({customer_credit_transactions:customerCreditTransactions,users:authorFields})
             .from(customerCreditTransactions)
             .leftJoin(users, eq(customerCreditTransactions.userId, users.id))
             .where(eq(customerCreditTransactions.customerId, id))
@@ -424,7 +425,8 @@ export class CustomersRepository {
             user: row.users || { id: '', email: null, firstName: null, lastName: null, profileImageUrl: null, isAdmin: false, role: 'employee', createdAt: new Date(), updatedAt: new Date() }
         })) as (CustomerCreditTransaction & { user: User })[];
 
-        const customerQuotes = await this.dbInstance.select().from(quotes).where(eq(quotes.customerId, id)).orderBy(desc(quotes.createdAt)).catch(() => []);
+        const customerQuotes = await this.dbInstance.select({id:quotes.id,quoteNumber:quotes.quoteNumber,status:quotes.status,totalPrice:quotes.totalPrice,createdAt:quotes.createdAt,
+            numberCore:quotes.numberCore,displayNumber:quotes.displayNumber}).from(quotes).where(and(eq(quotes.organizationId,organizationId),eq(quotes.customerId, id))).orderBy(desc(quotes.createdAt)).catch(() => []);
         const [productionFolderReference] = await this.dbInstance
             .select()
             .from(customerProductionFolderReferences)
@@ -655,7 +657,7 @@ export class CustomersRepository {
                 await tx
                     .update(customerContactLinks)
                     .set({ isPrimary: false, updatedAt: new Date() })
-                    .where(and(eq(customerContactLinks.customerId, customerId), eq(customerContactLinks.status, "active")));
+                    .where(and(eq(customerContactLinks.organizationId, organizationId), eq(customerContactLinks.customerId, customerId), eq(customerContactLinks.status, "active")));
             }
 
             const [existingLink] = await tx
@@ -664,6 +666,7 @@ export class CustomersRepository {
                 .where(and(
                     eq(customerContactLinks.customerId, customerId),
                     eq(customerContactLinks.contactId, contactId),
+                    eq(customerContactLinks.organizationId, organizationId),
                     sql`${customerContactLinks.status} <> 'removed'`,
                 ))
                 .limit(1);
@@ -858,6 +861,7 @@ export class CustomersRepository {
                     .select()
                     .from(customerContactLinks)
                     .where(and(
+                        eq(customerContactLinks.organizationId, organizationId),
                         eq(customerContactLinks.customerId, nextCustomerId),
                         eq(customerContactLinks.contactId, id),
                         sql`${customerContactLinks.status} <> 'removed'`,
@@ -1170,7 +1174,7 @@ export class CustomersRepository {
                 .update(customers)
                 .set({
                     currentBalance: sql`${customers.currentBalance} + ${balanceChange}`,
-                    updatedAt: new Date().toISOString(),
+                    updatedAt: new Date(),
                 } as any)
                 .where(and(eq(customers.id, customerId), eq(customers.organizationId, organizationId)))
                 .returning();
@@ -1201,9 +1205,10 @@ export class CustomersRepository {
             .from(customerContacts)
             .leftJoin(customerContactLinks, and(
                 eq(customerContactLinks.contactId, customerContacts.id),
+                eq(customerContactLinks.organizationId, customerContacts.organizationId),
                 eq(customerContactLinks.status, "active"),
             ))
-            .leftJoin(customers, eq(customerContactLinks.customerId, customers.id))
+            .leftJoin(customers, and(eq(customerContactLinks.customerId, customers.id), eq(customerContactLinks.organizationId, customers.organizationId)))
             .where(
                 organizationId
                     ? and(eq(customerContacts.id, id), eq(customerContacts.organizationId, organizationId))
@@ -1293,7 +1298,7 @@ export class CustomersRepository {
             const byContact = await this.dbInstance
                 .select({ customerId: customerContactLinks.customerId })
                 .from(customerContactLinks)
-                .innerJoin(customerContacts, eq(customerContactLinks.contactId, customerContacts.id))
+                .innerJoin(customerContacts, and(eq(customerContactLinks.contactId, customerContacts.id),eq(customerContactLinks.organizationId,customerContacts.organizationId)))
                 .where(and(
                     eq(customerContactLinks.organizationId, organizationId),
                     eq(customerContacts.organizationId, organizationId),
@@ -1357,7 +1362,7 @@ export class CustomersRepository {
                 ? await this.dbInstance
                     .select({ contact: customerContacts, link: customerContactLinks })
                     .from(customerContactLinks)
-                    .innerJoin(customerContacts, eq(customerContactLinks.contactId, customerContacts.id))
+                    .innerJoin(customerContacts, and(eq(customerContactLinks.contactId, customerContacts.id),eq(customerContactLinks.organizationId,customerContacts.organizationId)))
                     .where(and(
                         inArray(customerContactLinks.customerId, pageIds),
                         sql`${customerContactLinks.status} <> 'removed'`,
@@ -1561,14 +1566,16 @@ export class CustomersRepository {
             }
             const companyName = associatedCustomers.map((customer) => customer.companyName).join(", ") || "Unlinked";
 
-            const [ordersRow] = await this.dbInstance.select({ count: sql<number>`count(*)` }).from(orders).where(eq(orders.contactId, contact.id));
+            const orderScope = and(eq(orders.organizationId, organizationId), eq(orders.contactId, contact.id));
+            const quoteScope = and(eq(quotes.organizationId, organizationId), eq(quotes.contactId, contact.id));
+            const [ordersRow] = await this.dbInstance.select({ count: sql<number>`count(*)` }).from(orders).where(orderScope);
             const ordersCount = Number(ordersRow?.count ?? 0);
 
-            const [quotesRow] = await this.dbInstance.select({ count: sql<number>`count(*)` }).from(quotes).where(eq(quotes.contactId, contact.id));
+            const [quotesRow] = await this.dbInstance.select({ count: sql<number>`count(*)` }).from(quotes).where(quoteScope);
             const quotesCount = Number(quotesRow?.count ?? 0);
 
-            const [lastOrder] = await this.dbInstance.select({ createdAt: orders.createdAt }).from(orders).where(eq(orders.contactId, contact.id)).orderBy(desc(orders.createdAt)).limit(1);
-            const [lastQuote] = await this.dbInstance.select({ createdAt: quotes.createdAt }).from(quotes).where(eq(quotes.contactId, contact.id)).orderBy(desc(quotes.createdAt)).limit(1);
+            const [lastOrder] = await this.dbInstance.select({ createdAt: orders.createdAt }).from(orders).where(orderScope).orderBy(desc(orders.createdAt)).limit(1);
+            const [lastQuote] = await this.dbInstance.select({ createdAt: quotes.createdAt }).from(quotes).where(quoteScope).orderBy(desc(quotes.createdAt)).limit(1);
 
             let lastActivityAt: string | null = null;
             if (lastOrder?.createdAt && lastQuote?.createdAt) {

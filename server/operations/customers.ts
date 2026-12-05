@@ -1,0 +1,224 @@
+import { createHash } from 'node:crypto';
+import { and, desc, eq, inArray, ne } from 'drizzle-orm';
+import { z } from 'zod';
+import { bulkCustomerCommercialConfigurationSchema } from '@shared/customerCommercialConfiguration';
+import { CUSTOMER_CREDIT_LIMIT_FILTERS, CUSTOMER_TERMS_FILTERS } from '@shared/customerListCommercialFilters';
+import { auditLogs, customerContactLinks, customerContacts, customerNotes, customers, quotes, orders, updateCustomerSchema, updateCustomerContactSchema } from '@shared/schema';
+import { parseCustomerListCommercialFilters } from '../routes/customerListCommercialFilters';
+import { getCustomerAccountCreditSummary } from '../services/billing/customerAccountCreditOperations';
+import { customerProductionFolderReferenceRepository } from '../storage/customerProductionFolderReference.repo';
+import { db } from '../db';
+import { storage } from '../storage';
+import { getCustomerCreditExposure, getCustomerCreditExposures } from '../services/customerCreditExposureService';
+import { canManageCustomerCommercialConfiguration } from '../services/customerCommercialConfigurationAccess';
+import { updateCustomersCommercialConfigurationInTransaction } from '../services/customerBulkCommercialConfiguration.service';
+import { canonicalCustomerContactOperations } from '../services/customers/canonicalCustomerContactOperations';
+import { defineStaffProtected, defineStaffRead, StaffOperationError, type StaffOperationTransaction } from './index';
+
+const text = z.string();
+const id = text.trim().min(1);
+const target = z.object({ customerId: id }).strict();
+const staff = () => true; // Authentication and membership are enforced by the shared registry.
+const scoped = () => {}; // Reads query by actor organization and identifier together.
+const revision = (rows: unknown) => createHash('sha256').update(JSON.stringify(rows)).digest('hex');
+
+export function projectCustomerForList(customer: Record<string, unknown>, commercial: boolean) {
+  if (commercial) return customer;
+  const { paymentTerms, creditLimit, creditLimitConfiguredAt, creditLimitConfigured, creditLimitCents,
+    outstandingAr, outstandingArCents, pendingBilling, pendingBillingCents, unbilledOpenOrders,
+    unbilledOpenOrdersCents, creditExposure, creditExposureCents, availableCredit, availableCreditCents,
+    overLimitCents, currentBalance, ...permitted } = customer;
+  return permitted;
+}
+
+export const customerList = defineStaffRead({
+  transports: [{ method: 'GET', path: '/api/customers' }],
+  id: 'customers.list', description: 'List or search customers using the staff customer list filters and field visibility.',
+  input: z.object({ search: text.optional(), status: text.optional(), customerType: text.optional(), assignedTo: text.optional(),
+    terms: z.enum(CUSTOMER_TERMS_FILTERS).optional(), creditLimit: z.enum(CUSTOMER_CREDIT_LIMIT_FILTERS).optional(),
+    page: z.number().int().optional(), pageSize: z.number().int().max(200).optional(), sortBy: text.optional(), sortDir: text.optional() }).strict(),
+  available: staff,
+  authorize(actor, input) {
+    const parsed = parseCustomerListCommercialFilters(actor.organizationRole, input);
+    if (!parsed.ok) throw new StaffOperationError(parsed.status, parsed.message);
+  },
+  async read(actor, input) {
+    const org = actor.organizationId;
+    const page = input.page !== undefined || input.pageSize !== undefined ? await storage.getCustomersPaged(org, input) : undefined;
+    const rows = page?.items ?? (await storage.getAllCustomers(org, input)).slice(0, 500);
+    const commercial = canManageCustomerCommercialConfiguration(actor.organizationRole);
+    const exposures = commercial ? await getCustomerCreditExposures(org, rows) : new Map();
+    const items = rows.map(row => projectCustomerForList({ ...row, ...exposures.get(row.id) }, commercial));
+    return page ? { success: true, data: { customers: items, pagination: { page: page.page, pageSize: page.pageSize, total: page.total, totalPages: page.totalPages } } } : items;
+  },
+});
+
+export const customerDetail = defineStaffRead({ id: 'customers.detail', description: 'Open a customer detail including credit exposure.', input: target,
+  transports: [{ method: 'GET', path: '/api/customers/:id' }],
+  available: staff, authorize: scoped, async read(actor, { customerId }) {
+    const row = await storage.getCustomerById(actor.organizationId, customerId);
+    if (!row) throw new StaffOperationError(404, 'Customer not found');
+    return { ...row, ...await getCustomerCreditExposure(actor.organizationId, row) };
+  } });
+
+export const customerContactsList = defineStaffRead({ id: 'customers.contacts', description: 'Read contacts linked to one customer.', input: target,
+  transports: [{ method: 'GET', path: '/api/customers/:customerId/contacts' }],
+  available: staff, authorize: scoped, async read(actor, { customerId }) {
+    if (!await storage.getCustomerById(actor.organizationId, customerId)) throw new StaffOperationError(404, 'Customer not found');
+    return storage.getCustomerContacts(customerId);
+  } });
+
+export const customerCommercial = defineStaffProtected({ id: 'customers.configure_commercial', version: '1',
+  transports: [{ method: 'POST', path: '/api/customers/bulk-commercial-configuration' }],
+  description: 'Set payment terms, credit limit or tax status for selected customers.', effects: ['Update the selected customer records and write their audit entries.'],
+  input: z.object({ update: bulkCustomerCommercialConfigurationSchema }).strict(),
+  available: actor => canManageCustomerCommercialConfiguration(actor.organizationRole), authorize: scoped,
+  async preview(actor, { update }, tx) {
+    const query = (tx ?? db).select({ id: customers.id, name: customers.companyName, updatedAt: customers.updatedAt,
+      creditLimit: customers.creditLimit, configuredAt: customers.creditLimitConfiguredAt, terms: customers.paymentTerms, taxExempt: customers.isTaxExempt })
+      .from(customers).where(and(eq(customers.organizationId, actor.organizationId), inArray(customers.id, update.customerIds))).orderBy(customers.id);
+    const rows = await (tx ? query.for('update') : query);
+    if (rows.length !== update.customerIds.length) throw new StaffOperationError(404, 'One or more selected customers are unavailable in this organization.');
+    const before = rows.map(({ updatedAt, configuredAt, ...fields }) => ({ ...fields, updatedAt: updatedAt.toISOString(), configuredAt: configuredAt?.toISOString() ?? null }));
+    return { summary: `Change commercial configuration for ${rows.length} customer(s)`, revision: revision(rows), details: { before, update } };
+  },
+  execute: (actor, { update }, tx) => updateCustomersCommercialConfigurationInTransaction(tx, { organizationId: actor.organizationId, actorUserId: actor.userId, update }),
+});
+
+export const customerAccountCredit = defineStaffRead({ id: 'customers.account_credit', description: 'Read customer account-credit balance and ledger.', input: target,
+  transports: [{ method: 'GET', path: '/api/customers/:customerId/account-credit' }], available: staff, authorize: scoped,
+  read: (actor, { customerId }) => getCustomerAccountCreditSummary({ organizationId: actor.organizationId, customerId }),
+});
+
+export const customerNotesList = defineStaffRead({ id: 'customers.notes', description: 'Read notes on one customer.',
+  transports: [{ method: 'GET', path: '/api/customers/:customerId/notes' }], available: staff, authorize: scoped,
+  input: target.extend({ noteType: text.optional(), assignedTo: text.optional() }).strict(),
+  async read(actor, { customerId, ...filters }) {
+    const notes = await storage.getCustomerNotesForOrganization(actor.organizationId, customerId, filters);
+    if (!notes) throw new StaffOperationError(404, 'Customer not found');
+    return notes;
+  } });
+
+export const customerCreditHistory = defineStaffRead({ id: 'customers.credit_transactions', description: 'Read customer credit transaction history.',
+  transports: [{ method: 'GET', path: '/api/customers/:customerId/credit-transactions' }], available: staff, authorize: scoped, input: target,
+  async read(actor, { customerId }) {
+    const rows = await storage.getCustomerCreditTransactionsForOrganization(actor.organizationId, customerId);
+    if (!rows) throw new StaffOperationError(404, 'Customer not found');
+    return rows;
+  } });
+
+export const customerNoteDelete = defineStaffProtected({ id: 'customers.delete_note', description: 'Permanently delete one customer note.',
+  transports: [{ method: 'DELETE', path: '/api/customer-notes/:id' }], available: staff, authorize: scoped, version: '1',
+  input: z.object({ noteId: id }).strict(), effects: ['Permanently remove the reviewed customer note.'],
+  async preview(actor, { noteId }, tx) {
+    const query = (tx ?? db).select({ note: customerNotes, company: customers.companyName }).from(customerNotes)
+      .innerJoin(customers, eq(customerNotes.customerId, customers.id)).where(and(eq(customers.organizationId, actor.organizationId), eq(customerNotes.id, noteId)));
+    const [row] = await (tx ? query.for('update') : query);
+    if (!row) throw new StaffOperationError(404, 'Customer note not found');
+    return { summary: `Delete note from ${row.company}`, revision: revision(row), details: { customerId: row.note.customerId, noteId, note: row.note.note } };
+  },
+  async execute(actor, { noteId }, tx) {
+    const [deleted] = await tx.delete(customerNotes).where(and(eq(customerNotes.id, noteId),
+      inArray(customerNotes.customerId, tx.select({ id: customers.id }).from(customers).where(eq(customers.organizationId, actor.organizationId))))).returning({ id: customerNotes.id });
+    if (!deleted) throw new StaffOperationError(404, 'Customer note not found');
+    return { message: 'Customer note deleted successfully' };
+  } });
+
+export const contactsDirectory = defineStaffRead({ id: 'contacts.list', description: 'Search the staff contact directory and linked companies.',
+  transports: [{ method: 'GET', path: '/api/contacts' }], available: staff, authorize: scoped,
+  input: z.object({ customerId: id.optional(), search: text.optional(), page: z.number().int().optional(), pageSize: z.number().int().max(200).optional(),
+    sortBy: text.optional(), sortDir: text.optional(), filter: text.optional() }).strict(),
+  async read(actor, input) {
+    const { items: contacts, ...pagination } = await storage.getContactsPaged(actor.organizationId, input);
+    return { contacts, ...pagination };
+  } });
+
+// This is the native contact detail's recent activity, not the ordinary Quote list or approval queue.
+export const contactDetail = defineStaffRead({ id: 'contacts.detail', description: 'Open a contact with linked customer and recent activity.',
+  transports: [{ method: 'GET', path: '/api/contacts/:id' }], available: staff, authorize: scoped, input: z.object({ contactId: id }).strict(),
+  async read(actor, { contactId }) {
+    const row = await storage.getContactWithRelations(contactId, actor.organizationId);
+    if (!row) throw new StaffOperationError(404, 'Contact not found');
+    const { customer, ...contact } = row;
+    const [recentOrders, recentQuotes] = await Promise.all([
+      db.select({ id: orders.id, displayNumber: orders.displayNumber, numberCore: orders.numberCore, orderNumber: orders.orderNumber,
+        status: orders.status, createdAt: orders.createdAt, total: orders.total }).from(orders)
+        .where(and(eq(orders.organizationId, actor.organizationId), eq(orders.contactId, contactId))).orderBy(desc(orders.createdAt)).limit(10),
+      db.select({ id: quotes.id, displayNumber: quotes.displayNumber, numberCore: quotes.numberCore, quoteNumber: quotes.quoteNumber,
+        status: quotes.status, createdAt: quotes.createdAt, totalPrice: quotes.totalPrice }).from(quotes)
+        .where(and(eq(quotes.organizationId, actor.organizationId), eq(quotes.contactId, contactId))).orderBy(desc(quotes.createdAt)).limit(10),
+    ]);
+    return { contact, customer: customer ? {id:customer.id,companyName:customer.companyName,email:customer.email,phone:customer.phone,website:customer.website} : null, recentOrders, recentQuotes };
+  } });
+
+export const customerFolder = defineStaffRead({ id: 'customers.production_folder', description: 'Read customer production folder reference.', input: target,
+  transports: [{ method: 'GET', path: '/api/customers/:id/production-folder-reference' }], available: staff, authorize: scoped,
+  async read(actor, { customerId }) {
+    if (!await storage.getCustomerById(actor.organizationId, customerId)) throw new StaffOperationError(404, 'Customer not found');
+    return { success: true, data: await customerProductionFolderReferenceRepository.getForCustomer(actor.organizationId, customerId) ?? {
+      customerId, folderType: 'production_destination', pathOrUri: null, status: 'missing', validationError: null } };
+  },
+});
+
+export const contactFields = z.object({ firstName: text.min(1).optional(), lastName: text.min(1).optional(), email: text.email().optional(),
+  title: text.optional(), mobile: text.optional(), phone: text.optional() }).strict().refine(p => Object.keys(p).length > 0);
+export const contactProfile = defineStaffProtected({ id: 'contacts.edit_profile', description: 'Edit contact identity or contact details.',
+  transports: [{ method: 'PATCH', path: '/api/customer-contacts/:id' }], input: z.object({ contactId: id, patch: contactFields }).strict(),
+  version: '1', effects: ['Update contact profile, refresh the existing company link if present, and create its audit entry.'], available: staff, authorize: scoped,
+  async preview(actor, { contactId, patch }, tx) {
+    const query = (tx ?? db).select().from(customerContacts).where(and(eq(customerContacts.organizationId, actor.organizationId), eq(customerContacts.id, contactId)));
+    const [row] = await (tx ? query.for('update') : query);
+    if (!row) throw new StaffOperationError(404, 'Contact not found');
+    updateCustomerContactSchema.parse(patch);
+    const linkQuery = row.customerId ? (tx ?? db).select().from(customerContactLinks).where(and(eq(customerContactLinks.organizationId, actor.organizationId),
+      eq(customerContactLinks.contactId, contactId), eq(customerContactLinks.customerId, row.customerId), ne(customerContactLinks.status, 'removed'))) : null;
+    const links = linkQuery ? await (tx ? linkQuery.for('update') : linkQuery) : [];
+    if (row.customerId && links.length !== 1) throw new StaffOperationError(409, 'Reconcile this contact\'s company relationship before reviewing a profile-only edit.');
+    return { summary: `Edit ${row.firstName} ${row.lastName}`, revision: revision([row, links]),
+      details: { contactId, before: Object.fromEntries(Object.keys(patch).map(k => [k, row[k as keyof typeof patch]])), patch } };
+  },
+  execute: (actor, { contactId, patch }, tx) => canonicalCustomerContactOperations.updateContactInTransaction(tx, {
+    organizationId: actor.organizationId, actorUserId: actor.userId, contactId, patch }),
+});
+
+// Only staff-editable profile fields; commercial, relationship, sync, and ledger fields are not profile edits.
+export const profileFields = z.object({ companyName: text.min(1).optional(), email: text.email().nullable().optional(), phone: text.nullable().optional(),
+  website: text.nullable().optional(), notes: text.nullable().optional(), billingStreet1: text.max(255).optional(), billingStreet2: text.max(255).optional(),
+  billingCity: text.max(255).optional(), billingState: text.max(255).optional(), billingPostalCode: text.max(64).optional(), billingCountry: text.max(255).optional(),
+  shippingStreet1: text.max(255).optional(), shippingStreet2: text.max(255).optional(), shippingCity: text.max(255).optional(), shippingState: text.max(255).optional(),
+  shippingPostalCode: text.max(64).optional(), shippingCountry: text.max(255).optional() }).strict().refine(p => Object.keys(p).length > 0);
+
+export const customerProfile = defineStaffProtected({ id: 'customers.edit_profile', version: '1', description: 'Edit selected customer identity, address, or notes fields.',
+  transports: [{ method: 'PATCH', path: '/api/customers/:id' }],
+  effects: ['Update customer profile and create its audit entry.'], input: target.extend({ patch: profileFields }).strict(), available: staff, authorize: scoped,
+  async preview(actor, { customerId, patch }, tx) {
+    const query = (tx ?? db).select().from(customers).where(and(eq(customers.organizationId, actor.organizationId), eq(customers.id, customerId)));
+    const [row] = await (tx ? query.for('update') : query);
+    if (!row) throw new StaffOperationError(404, 'Customer not found');
+    updateCustomerSchema.parse(patch);
+    const before = Object.fromEntries(Object.keys(patch).map(key => [key, row[key as keyof typeof patch]]));
+    return { summary: `Edit ${row.companyName}`, revision: revision(row), details: { customerId, before, patch } };
+  },
+  execute: (actor, { customerId, patch }, tx) => canonicalCustomerContactOperations.updateCustomerInTransaction(tx, {
+    organizationId: actor.organizationId, actorUserId: actor.userId, customerId, patch }),
+});
+
+export const contactArchive = defineStaffProtected({ id: 'contacts.archive', version: '1', description: 'Archive a customer contact (the staff Delete Contact action).',
+  transports: [{ method: 'DELETE', path: '/api/customer-contacts/:id' }],
+  effects: ['Mark the contact archived and record the deletion audit entry.'], input: z.object({ contactId: id }).strict(), available: staff, authorize: scoped,
+  async preview(actor, { contactId }, tx) {
+    const query = (tx ?? db).select().from(customerContacts).where(and(eq(customerContacts.organizationId, actor.organizationId), eq(customerContacts.id, contactId)));
+    const [row] = await (tx ? query.for('update') : query);
+    if (!row) throw new StaffOperationError(404, 'Contact not found');
+    return { summary: `Archive ${row.firstName} ${row.lastName}`, revision: revision(row), details: { contactId, status: row.status, nextStatus: 'archived' } };
+  },
+  async execute(actor, { contactId }, tx: StaffOperationTransaction) {
+    const where = and(eq(customerContacts.organizationId, actor.organizationId), eq(customerContacts.id, contactId));
+    const [contact] = await tx.select().from(customerContacts).where(where).for('update');
+    if (!contact) throw new StaffOperationError(404, 'Contact not found');
+    await tx.update(customerContacts).set({ status: 'archived', updatedAt: new Date() }).where(where);
+    await tx.insert(auditLogs).values({ organizationId: actor.organizationId, userId: actor.userId, userName: actor.email ?? 'Unknown', actionType: 'delete', entityType: 'contact',
+      entityId: contactId, entityName: `${contact.firstName} ${contact.lastName}`, description: `Deleted contact ${contact.firstName} ${contact.lastName} (${contact.email || 'no email'})`,
+      oldValues: contact, newValues: null, ipAddress: actor.ipAddress, userAgent: actor.userAgent });
+    return { message: 'Customer contact deleted successfully' };
+  } });

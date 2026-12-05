@@ -10,17 +10,22 @@ export class CustomerBulkCommercialConfigurationError extends Error {
   }
 }
 
-export async function updateCustomersCommercialConfiguration(input: {
+type CommercialUpdate = {
   organizationId: string;
   actorUserId: string;
   update: BulkCustomerCommercialConfigurationInput;
-}) {
+};
+
+export async function updateCustomersCommercialConfiguration(input: CommercialUpdate) {
+  return db.transaction(tx => updateCustomersCommercialConfigurationInTransaction(tx, input));
+}
+
+export async function updateCustomersCommercialConfigurationInTransaction(tx: Parameters<Parameters<typeof db.transaction>[0]>[0], input: CommercialUpdate) {
   const customerIds = input.update.customerIds;
   if (!customerIds.length) {
     throw new CustomerBulkCommercialConfigurationError(400, "CUSTOMER_SELECTION_REQUIRED", "Select at least one customer.");
   }
 
-  return db.transaction(async (tx) => {
     const selectedCustomers = await tx
       .select({
         id: customers.id,
@@ -31,7 +36,7 @@ export async function updateCustomersCommercialConfiguration(input: {
         isTaxExempt: customers.isTaxExempt,
       })
       .from(customers)
-      .where(and(eq(customers.organizationId, input.organizationId), inArray(customers.id, customerIds)));
+      .where(and(eq(customers.organizationId, input.organizationId), inArray(customers.id, customerIds))).orderBy(customers.id).for('update');
 
     if (selectedCustomers.length !== customerIds.length) {
       throw new CustomerBulkCommercialConfigurationError(404, "CUSTOMER_NOT_FOUND", "One or more selected customers are unavailable in this organization.");
@@ -99,5 +104,4 @@ export async function updateCustomersCommercialConfiguration(input: {
       newValues: { creditLimit: persistedCreditLimit, creditLimitConfiguredAt: configuredAt, bulk: true },
     })));
     return { updatedCount: selectedCustomers.length, customerIds, operation: input.update.operation, creditLimit: creditLimit === null ? null : persistedCreditLimit };
-  });
 }

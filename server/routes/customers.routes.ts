@@ -35,7 +35,7 @@ import {
   updateCustomerSchema,
   updateCustomerProductionFolderReferenceSchema,
 } from "@shared/schema";
-import { customerProductionFolderReferenceRepository } from "../storage/customerProductionFolderReference.repo";
+import { CustomerProductionFolderReferenceRepository, customerProductionFolderReferenceRepository } from "../storage/customerProductionFolderReference.repo";
 import {
   CustomerIdentityConflictError,
   getCustomerMergePreview,
@@ -46,11 +46,15 @@ import {
   CanonicalCustomerContactError,
   canonicalCustomerContactOperations,
 } from "../services/customers/canonicalCustomerContactOperations";
-import { getCustomerCreditExposure, getCustomerCreditExposures } from "../services/customerCreditExposureService";
+import { customerList, customerDetail, customerProfile, profileFields, customerCommercial, customerFolder } from '../operations/customers';
+import { staffOperationsFor, staffActorFromRequest, StaffOperationError, defineStaffProtected, defineStaffRead, type StaffOperationTransaction } from '../operations';
+import { CustomersRepository } from '../storage/customers.repo';
+import { createHash } from 'node:crypto';
+import { createCustomer, basicCustomerCreate, mergePreview, mergeDuplicate, mergeSelected, deleteCustomer } from '../operations/customerMaintenance';
+import { withOperationalEventScope } from '../services/operationalDependencyEvents';
 import { canManageCustomerCommercialConfiguration as canManageCustomerCommercialConfigurationAccess } from "../services/customerCommercialConfigurationAccess";
 import {
   CustomerBulkCommercialConfigurationError,
-  updateCustomersCommercialConfiguration,
 } from "../services/customerBulkCommercialConfiguration.service";
 import { bulkCustomerCommercialConfigurationSchema } from "@shared/customerCommercialConfiguration";
 import { parseCustomerListCommercialFilters } from "./customerListCommercialFilters";
@@ -69,31 +73,6 @@ export function canManageCustomerCredit(role: unknown): boolean {
 // and the mutation boundary aligned so a lower-privilege client cannot obtain or
 // change a value simply by bypassing the Customer List UI.
 export const canManageCustomerCommercialConfiguration = canManageCustomerCredit;
-
-function projectCustomerForList(customer: Record<string, unknown>, canViewCommercialConfiguration: boolean) {
-  if (canViewCommercialConfiguration) return customer;
-  const {
-    paymentTerms,
-    creditLimit,
-    creditLimitConfiguredAt,
-    creditLimitConfigured,
-    creditLimitCents,
-    outstandingAr,
-    outstandingArCents,
-    pendingBilling,
-    pendingBillingCents,
-    unbilledOpenOrders,
-    unbilledOpenOrdersCents,
-    creditExposure,
-    creditExposureCents,
-    availableCredit,
-    availableCreditCents,
-    overLimitCents,
-    currentBalance,
-    ...customerWithoutCommercialConfiguration
-  } = customer;
-  return customerWithoutCommercialConfiguration;
-}
 
 // =============================
 // Customer Production Folder Helpers
@@ -138,9 +117,9 @@ const saveCustomerProductionFolderReference = async (args: {
   customerId: string;
   companyName: string;
   pathOrUri: string | null | undefined;
-}) => {
+}, writer = customerProductionFolderReferenceRepository) => {
   const draft = resolveProductionFolderReferenceDraft(args.pathOrUri);
-  return customerProductionFolderReferenceRepository.upsertForCustomer(args.organizationId, args.customerId, {
+  return writer.upsertForCustomer(args.organizationId, args.customerId, {
     label: `${args.companyName} Production Folder`,
     folderType: "production_destination",
     pathOrUri: draft.pathOrUri,
@@ -158,13 +137,14 @@ export function registerCustomerRoutes(
   },
 ): void {
   const { isAuthenticated, tenantContext, isAdmin } = middleware;
+  const operations = staffOperationsFor(app);
+  for (const operation of [customerList, customerDetail, customerProfile, customerCommercial, customerFolder, createCustomer, mergePreview, mergeDuplicate, mergeSelected, deleteCustomer]) operations.register(operation);
 
   app.get("/api/customers", isAuthenticated, tenantContext, async (req: any, res) => {
     try {
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
 
-      const canViewCommercialConfiguration = canManageCustomerCommercialConfiguration(req.actorOrgRole ?? req.orgRole);
       const commercialFilters = parseCustomerListCommercialFilters(req.actorOrgRole ?? req.orgRole, req.query);
       if (!commercialFilters.ok) return res.status(commercialFilters.status).json({ message: commercialFilters.message });
 
@@ -176,57 +156,13 @@ export function registerCustomerRoutes(
         ...commercialFilters.filters,
       };
 
-      // Paginated path: when page/pageSize are explicitly provided the caller expects
-      // a paginated envelope { items, total, page, pageSize, totalPages, … }.
-      const hasPaginationParams = req.query.page !== undefined || req.query.pageSize !== undefined;
-      if (hasPaginationParams) {
-        const page = parseInt(req.query.page as string) || 1;
-        const pageSize = Math.min(200, parseInt(req.query.pageSize as string) || 50);
-        const result = await storage.getCustomersPaged(organizationId, {
-          ...filters,
-          page,
-          pageSize,
-          sortBy: req.query.sortBy as string | undefined,
-          sortDir: req.query.sortDir as string | undefined,
-        });
-
-        const exposures = canViewCommercialConfiguration
-          ? await getCustomerCreditExposures(organizationId, result.items)
-          : new Map();
-        const customersWithCredit = result.items.map((customer: any) => projectCustomerForList({
-          ...customer,
-          ...(exposures.get(customer.id) ?? {}),
-        }, canViewCommercialConfiguration));
-
-        return res.json({
-          success: true,
-          data: {
-            customers: customersWithCredit,
-            pagination: {
-              page: result.page,
-              pageSize: result.pageSize,
-              total: result.total,
-              totalPages: result.totalPages,
-            },
-          },
-        });
-      }
-
-      // Legacy flat-array path (backward compat for edit-quote, order-detail, customer-form, etc.)
-      // Cap at 500 to avoid unbounded queries.
-      const customers = await storage.getAllCustomers(organizationId, filters);
-      const capped = customers.slice(0, 500);
-
-      const exposures = canViewCommercialConfiguration
-        ? await getCustomerCreditExposures(organizationId, capped)
-        : new Map();
-      const customersWithCredit = capped.map((customer: any) => projectCustomerForList({
-        ...customer,
-        ...(exposures.get(customer.id) ?? {}),
-      }, canViewCommercialConfiguration));
-
-      res.json(customersWithCredit);
+      res.json(await operations.read(customerList.id, staffActorFromRequest(req), {
+        ...filters, sortBy: req.query.sortBy, sortDir: req.query.sortDir,
+        page: req.query.page === undefined ? undefined : parseInt(req.query.page) || 1,
+        pageSize: req.query.pageSize === undefined ? undefined : Math.min(200, parseInt(req.query.pageSize) || 50),
+      }));
     } catch (error) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ message: error.message });
       console.error("Error fetching customers:", error);
       res.status(500).json({ message: "Failed to fetch customers" });
     }
@@ -272,7 +208,8 @@ export function registerCustomerRoutes(
 
       const actorUserId = getUserId(req.user);
       if (!actorUserId) return res.status(401).json({ message: "Authenticated user is required" });
-      const result = await canonicalCustomerContactOperations.createCustomer({
+      const basic = basicCustomerCreate.safeParse(req.body);
+      const result = basic.success ? await db.transaction(tx => operations.execute(createCustomer.id, staffActorFromRequest(req), basic.data, tx)) as Awaited<ReturnType<typeof canonicalCustomerContactOperations.createCustomer>> : await canonicalCustomerContactOperations.createCustomer({
         organizationId,
         actorUserId,
         customer: customerData,
@@ -327,11 +264,12 @@ export function registerCustomerRoutes(
         return res.status(403).json({ success: false, error: { code: "CUSTOMER_COMMERCIAL_CONFIGURATION_FORBIDDEN", message: "Organization Owner or Admin permission is required to change customer terms, credit limits, or tax status." } });
       }
       const update = bulkCustomerCommercialConfigurationSchema.parse(req.body ?? {});
-      const result = await updateCustomersCommercialConfiguration({ organizationId, actorUserId, update });
+      const result = await db.transaction(tx => operations.execute(customerCommercial.id, staffActorFromRequest(req), { update }, tx));
       return res.json({ success: true, data: result });
     } catch (error) {
       if (error instanceof z.ZodError) return res.status(400).json({ success: false, error: { code: "VALIDATION_ERROR", message: fromZodError(error).message } });
       if (error instanceof CustomerBulkCommercialConfigurationError) return res.status(error.statusCode).json({ success: false, error: { code: error.code, message: error.message } });
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ success: false, error: { code: 'CUSTOMER_CONFIGURATION_UNAVAILABLE', message: error.message } });
       console.error("Error applying bulk customer commercial configuration:", error);
       return res.status(500).json({ success: false, error: { code: "CUSTOMER_BULK_COMMERCIAL_UPDATE_FAILED", message: "Unable to update the selected customers." } });
     }
@@ -372,7 +310,9 @@ export function registerCustomerRoutes(
       if (Object.keys(customerData).length > 0) {
         const actorUserId = getUserId(req.user);
         if (!actorUserId) return res.status(401).json({ message: "Authenticated user is required" });
-        await canonicalCustomerContactOperations.updateCustomer({
+        if (profileFields.safeParse(customerData).success) {
+          await db.transaction(tx => operations.execute(customerProfile.id, staffActorFromRequest(req), { customerId: req.params.id, patch: customerData }, tx));
+        } else await canonicalCustomerContactOperations.updateCustomer({
           organizationId,
           actorUserId,
           customerId: req.params.id,
@@ -428,6 +368,7 @@ export function registerCustomerRoutes(
         return res.status(error.statusCode).json({ message: error.message, code: error.code });
       }
       console.error("Error updating customer:", error);
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ message: error.message });
       res.status(500).json({ message: "Failed to update customer" });
     }
   });
@@ -436,8 +377,7 @@ export function registerCustomerRoutes(
     try {
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-      await storage.deleteCustomer(organizationId, req.params.id);
-      res.json({ message: "Customer deleted successfully" });
+      res.json(await db.transaction(tx=>operations.execute(deleteCustomer.id,staffActorFromRequest(req),{customerId:req.params.id},tx)));
     } catch (error) {
       console.error("Error deleting customer:", error);
       res.status(500).json({ message: "Failed to delete customer" });
@@ -461,7 +401,7 @@ export function registerCustomerRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ success: false, error: { code: "MISSING_ORGANIZATION_CONTEXT", message: "Missing organization context" } });
       const input = customerMergePreviewSchema.parse(req.body ?? {});
-      return res.json({ success: true, data: await getCustomerMergePreview({ organizationId, customerIds: input.customerIds }) });
+      return res.json({ success: true, data: await operations.read(mergePreview.id, staffActorFromRequest(req), input) });
     } catch (error) {
       if (error instanceof z.ZodError) return res.status(400).json({ success: false, error: { code: "VALIDATION_ERROR", message: fromZodError(error).message } });
       if (error instanceof CustomerIdentityConflictError) return res.status(409).json({ success: false, error: { code: error.code, message: error.message, details: error.details } });
@@ -477,7 +417,8 @@ export function registerCustomerRoutes(
       if (!organizationId) return res.status(500).json({ success: false, error: { code: "MISSING_ORGANIZATION_CONTEXT", message: "Missing organization context" } });
       if (!actorUserId) return res.status(401).json({ success: false, error: { code: "ACTOR_REQUIRED", message: "Authenticated user is required" } });
       const input = customerMergeSchema.parse(req.body ?? {});
-      const result = await mergeCustomers({ organizationId, actorUserId, ...input });
+      const {primaryContactId,reviewed,...args}=input;
+      const result = !primaryContactId && mergeSelected.input.safeParse(args).success ? await withOperationalEventScope(()=>db.transaction(tx=>operations.execute(mergeSelected.id,staffActorFromRequest(req),args,tx)),{origin:'staff'}) : await mergeCustomers({ organizationId, actorUserId, ...input });
       return res.json({ success: true, data: result });
     } catch (error) {
       if (error instanceof z.ZodError) return res.status(400).json({ success: false, error: { code: "VALIDATION_ERROR", message: fromZodError(error).message } });
@@ -504,7 +445,7 @@ export function registerCustomerRoutes(
       }
 
       const input = mergeSchema.parse(req.body || {});
-      const result = await mergeDuplicateCustomers({
+      const result = input.reviewed ? await withOperationalEventScope(()=>db.transaction(tx=>operations.execute(mergeDuplicate.id,staffActorFromRequest(req),{survivorCustomerId:req.params.survivorId,duplicateCustomerId:input.duplicateCustomerId,reason:input.reason},tx)),{origin:'staff'}) : await mergeDuplicateCustomers({
         organizationId,
         survivorCustomerId: String(req.params.survivorId),
         duplicateCustomerId: input.duplicateCustomerId,
@@ -543,8 +484,8 @@ export function registerCustomerRoutes(
   // =============================
   // Customer CSV Import/Export
   // =============================
-  app.get("/api/customers/csv-template", isAuthenticated, tenantContext, isAdmin, async (req: any, res) => {
-    try {
+  const csvReadPolicy={input:z.object({}).strict(),available:(a:{organizationRole:string|null})=>canManageCustomerCommercialConfiguration(a.organizationRole),authorize:()=>{}};
+  const csvTemplate=defineStaffRead({...csvReadPolicy,id:'customers.csv_template',description:'Read the customer import template.',transports:[{method:'GET',path:'/api/customers/csv-template'}],read(){
       const templateData = [
         {
           'Customer ID': '',
@@ -583,7 +524,11 @@ export function registerCustomerRoutes(
         },
       ];
 
-      const csv = Papa.unparse(templateData);
+      return Papa.unparse(templateData);
+  }});operations.register(csvTemplate);
+  app.get("/api/customers/csv-template", isAuthenticated, tenantContext, isAdmin, async (req: any, res) => {
+    try {
+      const csv=await operations.read(csvTemplate.id,staffActorFromRequest(req),{});
       res.setHeader('Content-Type', 'text/csv');
       res.setHeader('Content-Disposition', 'attachment; filename="customer-import-template.csv"');
       res.send(csv);
@@ -593,11 +538,7 @@ export function registerCustomerRoutes(
     }
   });
 
-  app.get("/api/customers/export", isAuthenticated, tenantContext, isAdmin, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: 'Missing organization context' });
-
+  const csvExport=defineStaffRead({...csvReadPolicy,id:'customers.export_csv',description:'Export customer CSV using the native admin export fields.',transports:[{method:'GET',path:'/api/customers/export'}],async read({organizationId}){
       const customers = await storage.getAllCustomers(organizationId, {});
 
       const exportData = customers.map((customer: any) => ({
@@ -636,7 +577,11 @@ export function registerCustomerRoutes(
         'External Accounting ID': customer.externalAccountingId || '',
       }));
 
-      const csv = Papa.unparse(exportData);
+      return Papa.unparse(exportData);
+  }});operations.register(csvExport);
+  app.get("/api/customers/export", isAuthenticated, tenantContext, isAdmin, async (req: any, res) => {
+    try {
+      const csv=await operations.read(csvExport.id,staffActorFromRequest(req),{});
       res.setHeader('Content-Type', 'text/csv');
       res.setHeader('Content-Disposition', 'attachment; filename="customers.csv"');
       res.send(csv);
@@ -650,13 +595,9 @@ export function registerCustomerRoutes(
     try {
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-      const customer = await storage.getCustomerById(organizationId, req.params.id);
-      if (!customer) {
-        return res.status(404).json({ message: "Customer not found" });
-      }
-      const exposure = await getCustomerCreditExposure(organizationId, customer);
-      res.json({ ...customer, ...exposure });
+      res.json(await operations.read(customerDetail.id, staffActorFromRequest(req), { customerId: req.params.id }));
     } catch (error) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ message: error.message });
       console.error("Error fetching customer:", error);
       res.status(500).json({ message: "Failed to fetch customer" });
     }
@@ -667,29 +608,24 @@ export function registerCustomerRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
 
-      const customer = await storage.getCustomerById(organizationId, req.params.id);
-      if (!customer) {
-        return res.status(404).json({ error: "Customer not found" });
-      }
-
-      const reference = await customerProductionFolderReferenceRepository.getForCustomer(organizationId, req.params.id);
-      return res.json({
-        success: true,
-        data:
-          reference ?? {
-            customerId: req.params.id,
-            folderType: "production_destination",
-            pathOrUri: null,
-            status: "missing",
-            validationError: null,
-          },
-      });
+      return res.json(await operations.read(customerFolder.id, staffActorFromRequest(req), { customerId: req.params.id }));
     } catch (error) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ error: error.message });
       console.error("Error fetching customer production folder reference:", error);
       return res.status(500).json({ error: "Failed to fetch customer production folder reference" });
     }
   });
 
+  const setFolder=defineStaffProtected({id:'customers.set_production_folder',description:'Configure or disable the production folder reference. Does not access the filesystem.',version:'1',
+    input:z.object({customerId:z.string().min(1),pathOrUri:z.string().max(2048).nullable().optional()}).strict(),available:()=>true,authorize:()=>{},
+    transports:[{method:'PATCH',path:'/api/customers/:id/production-folder-reference'}],effects:['Save the reviewed folder reference and validation status.'],
+    async preview(a,i,tx){const runner=tx??db;const q=runner.select({name:customers.companyName}).from(customers).where(and(eq(customers.organizationId,a.organizationId),eq(customers.id,i.customerId)));
+      const [row]=await(tx?q.for('update'):q);if(!row)throw new StaffOperationError(404,'Customer not found');const repo=tx?new CustomerProductionFolderReferenceRepository(tx as any):customerProductionFolderReferenceRepository;
+      const before=await repo.getForCustomer(a.organizationId,i.customerId);const details={customerId:i.customerId,companyName:row.name,before:before??null,after:resolveProductionFolderReferenceDraft(i.pathOrUri)};
+      return {summary:`Set folder reference for ${row.name}`,revision:createHash('sha256').update(JSON.stringify(details)).digest('hex'),details};},
+    async execute(a,i,tx){const [row]=await tx.select({name:customers.companyName}).from(customers).where(and(eq(customers.organizationId,a.organizationId),eq(customers.id,i.customerId))).for('update');if(!row)throw new StaffOperationError(404,'Customer not found');
+      return saveCustomerProductionFolderReference({organizationId:a.organizationId,customerId:i.customerId,companyName:row.name,pathOrUri:i.pathOrUri},new CustomerProductionFolderReferenceRepository(tx as any));}});
+  operations.register(setFolder);
   app.patch("/api/customers/:id/production-folder-reference", isAuthenticated, tenantContext, async (req: any, res) => {
     try {
       const organizationId = getRequestOrganizationId(req);
@@ -708,12 +644,7 @@ export function registerCustomerRoutes(
         .parse(req.body || {});
 
       const nextPath = input.disable ? "" : input.pathOrUri;
-      const saved = await saveCustomerProductionFolderReference({
-        organizationId,
-        customerId: req.params.id,
-        companyName: customer.companyName,
-        pathOrUri: nextPath,
-      });
+      const saved = await db.transaction(tx=>operations.execute(setFolder.id,staffActorFromRequest(req),{customerId:req.params.id,pathOrUri:nextPath},tx));
 
       return res.json({ success: true, data: saved });
     } catch (error) {
@@ -725,16 +656,7 @@ export function registerCustomerRoutes(
     }
   });
 
-  app.post("/api/customers/import", isAuthenticated, tenantContext, isAdmin, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: 'Missing organization context' });
-
-      const { csvData, dryRun } = req.body as { csvData?: unknown; dryRun?: unknown };
-      if (!csvData || typeof csvData !== 'string') {
-        return res.status(400).json({ message: 'CSV data is required' });
-      }
-
+  function parseCustomerCsv(csvData: string) {
       const parseResult = Papa.parse(csvData, {
         header: true,
         skipEmptyLines: true,
@@ -743,15 +665,12 @@ export function registerCustomerRoutes(
 
       if (parseResult.errors.length > 0) {
         console.error('Customer CSV parsing errors:', parseResult.errors);
-        return res.status(400).json({
-          message: 'CSV parsing failed',
-          errors: parseResult.errors.map((e) => e.message),
-        });
+        throw Object.assign(new StaffOperationError(400, 'CSV parsing failed'), { errors: parseResult.errors.map(e=>e.message) });
       }
 
       const rows = parseResult.data as Record<string, string>[];
       if (rows.length === 0) {
-        return res.status(400).json({ message: 'CSV must contain at least one data row' });
+        throw new StaffOperationError(400, 'CSV must contain at least one data row');
       }
 
       const parseBool = (v: unknown) => {
@@ -779,8 +698,7 @@ export function registerCustomerRoutes(
         return n;
       };
 
-      let created = 0;
-      let updated = 0;
+      const changes: Array<{row:number, customerId:string, update:z.output<typeof updateCustomerSchema>} | {row:number, create:z.output<typeof insertCustomerSchemaRefined>}> = [];
       let skipped = 0;
       const rowErrors: Array<{ row: number; message: string }> = [];
 
@@ -842,20 +760,11 @@ export function registerCustomerRoutes(
             if (parsedUpdate.isTaxExempt && !parsedUpdate.taxExemptReason) {
               throw new Error('Tax exempt reason is required when marking customer as tax exempt');
             }
-            if (!dryRun) {
-              await storage.updateCustomer(organizationId, customerId, parsedUpdate);
-            }
-            updated++;
+            changes.push({row:i+2, customerId, update:parsedUpdate});
           } else {
             // Create
             const parsedCreate = insertCustomerSchemaRefined.parse(payload);
-            if (!dryRun) {
-              await storage.createCustomerWithPrimaryContact(organizationId, {
-                customer: parsedCreate,
-                primaryContact: null,
-              });
-            }
-            created++;
+            changes.push({row:i+2,create:parsedCreate});
           }
         } catch (err: any) {
           const message = err instanceof z.ZodError ? fromZodError(err).message : (err?.message || 'Unknown error');
@@ -863,12 +772,47 @@ export function registerCustomerRoutes(
         }
       }
 
-      res.json({
-        message: dryRun ? 'Customer import validated' : 'Customers imported successfully',
-        imported: { created, updated, skipped },
-        errors: rowErrors,
-      });
+      return {changes,skipped,rowErrors};
+  }
+
+  async function applyCsv(organizationId:string,csvData:string,dryRun:boolean,tx?:StaffOperationTransaction) {
+    const {changes,skipped,rowErrors}=parseCustomerCsv(csvData);
+    let created=0,updated=0;
+    const writer=tx?new CustomersRepository(tx as any):storage;
+    for(const change of changes){
+      try {
+        if ('update' in change) {if (!dryRun) await writer.updateCustomer(organizationId,change.customerId,change.update);updated++;}
+        else {if (!dryRun) await writer.createCustomerWithPrimaryContact(organizationId,{customer:change.create,primaryContact:null});created++;}
+      } catch(error:any) {if(tx)throw error;rowErrors.push({row:change.row,message:error.message||'Unknown error'});}
+    }
+    return {message:dryRun?'Customer import validated':'Customers imported successfully',imported:{created,updated,skipped},errors:rowErrors.sort((a,b)=>a.row-b.row)};
+  }
+  const csvInput=z.object({csvData:z.string().min(1).max(24000)}).strict();
+  const csvPolicy={input:csvInput,transports:[{method:'POST',path:'/api/customers/import'}] as const,
+    available:(a:{organizationRole:string|null})=>canManageCustomerCommercialConfiguration(a.organizationRole),authorize:()=>{}};
+  const csvValidate=defineStaffRead({...csvPolicy,id:'customers.validate_csv',description:'Validate a customer CSV without applying changes.', read:(a,i)=>applyCsv(a.organizationId,i.csvData,true)});
+  const csvApply=defineStaffProtected({...csvPolicy,id:'customers.import_csv',description:'Apply a reviewed customer CSV batch.',version:'1',effects:['Create or update each customer shown in the review.'],
+    async preview(a,i,tx){const {changes,skipped,rowErrors}=parseCustomerCsv(i.csvData);
+      if(rowErrors.length || !changes.length || changes.length>50)throw new StaffOperationError(400,'Review requires 1 to 50 valid customer rows.');
+      const seen=new Set<string>();const rows=[];
+      for(const change of changes){if(!('update' in change)){rows.push(change);continue;}
+        if(seen.has(change.customerId))throw new StaffOperationError(400,'Repeated customer in CSV');seen.add(change.customerId);
+        const q=(tx??db).select().from(customers).where(and(eq(customers.organizationId,a.organizationId),eq(customers.id,change.customerId)));
+        const [before]=await(tx?q.for('update'):q);if(!before)throw new StaffOperationError(404,'CSV customer not found');
+        const fields=Object.keys(change.update).filter(k=>change.update[k as keyof typeof change.update]!==undefined);
+        rows.push({row:change.row,customerId:change.customerId,updatedAt:before.updatedAt.toISOString(),before:Object.fromEntries(fields.map(k=>[k,before[k as keyof typeof before]])),update:Object.fromEntries(fields.map(k=>[k,change.update[k as keyof typeof change.update]]))});
+      }
+      const details=JSON.parse(JSON.stringify({rows,skipped}));return {summary:`Import ${rows.length} customer rows`,revision:createHash('sha256').update(JSON.stringify(details)).digest('hex'),details};},
+    execute:(a,i,tx)=>applyCsv(a.organizationId,i.csvData,false,tx)});
+  operations.register(csvValidate);operations.register(csvApply);
+  app.post("/api/customers/import", isAuthenticated, tenantContext, isAdmin, async (req: any, res) => {
+    try {
+      const organizationId=getRequestOrganizationId(req);if(!organizationId)return res.status(500).json({message:'Missing organization context'});
+      const {csvData,dryRun}=req.body??{};if(typeof csvData!=='string'||!csvData)return res.status(400).json({message:'CSV data is required'});
+      // Native imports preserve per-row success/failure and support larger files. Review execution is all-or-nothing.
+      res.json(dryRun && csvInput.safeParse({csvData}).success ? await operations.read(csvValidate.id,staffActorFromRequest(req),{csvData}) : await applyCsv(organizationId,csvData,!!dryRun));
     } catch (error) {
+      if(error instanceof StaffOperationError)return res.status(error.status).json({message:error.message,...('errors' in error?{errors:error.errors}:{})});
       console.error('Error importing customers:', error);
       res.status(500).json({ message: 'Failed to import customers' });
     }

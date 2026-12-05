@@ -10,7 +10,7 @@ describe("bulk customer commercial configuration", () => {
     expect(routes).toContain('app.post("/api/customers/bulk-commercial-configuration", isAuthenticated, tenantContext');
     expect(routes).toContain("canManageCustomerCommercialConfiguration(req.actorOrgRole ?? req.orgRole)");
     expect(routes).toContain("bulkCustomerCommercialConfigurationSchema.parse(req.body ?? {})");
-    expect(routes).toContain("updateCustomersCommercialConfiguration({ organizationId, actorUserId, update })");
+    expect(routes).toContain("operations.execute(customerCommercial.id, staffActorFromRequest(req), { update }, tx)");
   });
 
   test("updates only supported fields atomically after all selected customers are tenant verified", () => {
