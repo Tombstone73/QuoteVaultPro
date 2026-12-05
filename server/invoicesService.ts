@@ -1681,8 +1681,8 @@ export async function appendInvoiceInternalNoteCanonical(input: { organizationId
   }), { origin: 'staff' });
 }
 
-export async function getInvoiceWithRelations(id: string) {
-  const [invoice] = await db.select().from(invoices).where(eq(invoices.id, id));
+export async function getInvoiceWithRelations(id: string, organizationId?: string) {
+  const [invoice] = await db.select().from(invoices).where(and(eq(invoices.id, id), organizationId === undefined ? undefined : eq(invoices.organizationId, organizationId)));
   if (!invoice) return null;
   const customerContext = await getCanonicalInvoiceCustomerContext({
     organizationId: invoice.organizationId,
@@ -1996,13 +1996,16 @@ export async function reconcileInvoicePaymentStateInTransaction(input: {
 }
 
 /** Soft-void a manual payment and rebuild its invoice rollup atomically. */
-export async function voidManualPaymentCanonical(input: {
+type VoidManualPaymentInput = {
   organizationId: string;
   invoiceId: string;
   paymentId: string;
   userId: string;
-}) {
-  return withOperationalEventScope(() => db.transaction(async (tx) => {
+};
+export async function voidManualPaymentCanonical(input: VoidManualPaymentInput) {
+  return withOperationalEventScope(() => db.transaction(tx => voidManualPaymentCanonicalInTransaction(input, tx)), { origin: 'staff' });
+}
+export async function voidManualPaymentCanonicalInTransaction(input: VoidManualPaymentInput, tx: import('./operations').StaffOperationTransaction) {
     await lockInvoicePaymentContext(tx, input.organizationId, [input.invoiceId]);
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`invoice-rollup:${input.invoiceId}`}))`);
     const [invoice] = await tx.select({ id: invoices.id, invoiceNumber: invoices.invoiceNumber }).from(invoices).where(and(
@@ -2039,7 +2042,6 @@ export async function voidManualPaymentCanonical(input: {
       } as any);
     }
     return { payment: updatedPayment, invoice: reconciled?.updated ?? null };
-  }), { origin: 'staff' });
 }
 
 export async function refreshInvoiceStatus(id: string, options?: {

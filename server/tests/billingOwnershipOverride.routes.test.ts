@@ -2,19 +2,19 @@ import { beforeAll, beforeEach, describe, expect, jest, test } from '@jest/globa
 import express from 'express';
 import request from 'supertest';
 const update = jest.fn<any>();
-const acknowledge = jest.fn<any>();
+const audit = jest.fn<any>();
+const invoice = { id: 'invoice', organizationId: 'tenant-from-session', invoiceNumber: 123, status: 'draft' };
+const transaction = { select: () => ({ from: () => ({ where: () => ({ for: async () => [invoice] }) }) }),
+  execute: async () => ({ rows: [{ id: 'event' }] }), insert: () => ({ values: audit }),
+  update: () => ({ set: () => ({ where: () => ({ returning: async () => [invoice] }) }) }) };
 const checkCustomerChange = jest.fn<any>();
 jest.unstable_mockModule('../services/orders/canonicalOrderOperations', () => ({
   CanonicalOrderOperationError: Error,
   canonicalOrderOperations: { updateEditableHeader: update, checkCustomerChange },
 }));
-jest.unstable_mockModule('../db', () => ({ db: {} }));
+jest.unstable_mockModule('../db', () => ({ db: { transaction: (fn: any) => fn(transaction) } }));
+jest.unstable_mockModule('../services/invoicePaymentSession.service', () => ({ lockInvoicePaymentContext: jest.fn() }));
 jest.unstable_mockModule('../tenantContext', () => ({ getRequestOrganizationId: (req: any) => req.organizationId }));
-jest.unstable_mockModule('../services/billingOwnershipReview.service', () => ({
-  BillingOwnershipReviewError: Error,
-  acknowledgeBillingOwnershipReview: acknowledge, getBillingOwnershipReview: jest.fn(),
-  requireBillingOwnershipReviewer: (role: string) => { if (!['admin', 'owner'].includes(role)) throw Object.assign(new Error('Admin or Owner required.'), { statusCode: 403 }); },
-}));
 let app: express.Express;
 beforeAll(async () => {
   const { registerBillingOwnershipRoutes } = await import('../routes/billingOwnership.routes');
@@ -24,7 +24,7 @@ beforeAll(async () => {
     tenantContext: (req: any, _res: any, next: any) => { req.organizationId = 'tenant-from-session'; req.actorOrgRole = req.headers['x-test-role'] || 'employee'; next(); },
   });
 });
-beforeEach(() => { update.mockReset().mockResolvedValue({ id: 'order' }); acknowledge.mockReset().mockResolvedValue(undefined); });
+beforeEach(() => { update.mockReset().mockResolvedValue({ id: 'order' }); audit.mockReset(); });
 const body = { customerId: null, contactId: 'janet', invoiceId: 'invoice', invoiceVersion: 3, orderUpdatedAt: '2026-09-28T17:00:00.000Z', reason: 'Correct billing identity.', confirmed: true };
 describe('billing ownership override HTTP boundary', () => {
   test('global admin flags and forged body roles cannot bypass organization membership', async () => {
@@ -45,7 +45,8 @@ describe('billing ownership override HTTP boundary', () => {
     expect((await request(app).post(path).send({ overrideId: 'event', reason: 'Corrected', confirmed: true })).status).toBe(403);
     expect((await request(app).post(path).set('x-test-role', 'admin').send({ overrideId: 'event', reason: '', confirmed: true })).status).toBe(400);
     expect((await request(app).post(path).set('x-test-role', 'admin').send({ overrideId: 'event', reason: 'Corrected in QB', confirmed: true })).status).toBe(200);
-    expect(acknowledge).toHaveBeenCalledWith(expect.objectContaining({ organizationId: 'tenant-from-session', overrideId: 'event', actorUserId: 'staff' }));
+    expect(audit).toHaveBeenCalledTimes(1);
+    expect(audit).toHaveBeenCalledWith(expect.objectContaining({ organizationId: 'tenant-from-session', newValues: expect.objectContaining({ overrideId: 'event' }), userId: 'staff' }));
   });
 });
 

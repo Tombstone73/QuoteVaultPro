@@ -5,7 +5,9 @@ import { invoices } from '@shared/schema';
 import { db } from '../db';
 import { getRequestOrganizationId } from '../tenantContext';
 import { canonicalOrderOperations, CanonicalOrderOperationError } from '../services/orders/canonicalOrderOperations';
-import { acknowledgeBillingOwnershipReview, BillingOwnershipReviewError, getBillingOwnershipReview, requireBillingOwnershipReviewer } from '../services/billingOwnershipReview.service';
+import { invoiceOwnershipReview, resolveInvoiceOwnershipReview, BillingOwnershipReviewError, getBillingOwnershipReview, requireBillingOwnershipReviewer } from '../services/billingOwnershipReview.service';
+import { staffActorFromRequest, staffOperationsFor, StaffOperationError } from '../operations';
+import { withOperationalEventScope } from '../services/operationalDependencyEvents';
 import { orderCustomerTransferConfirmation, orderCustomerTransferTarget } from '@shared/orderCustomerTransfer';
 
 const confirmation = z.object({ confirmed: z.literal(true), reason: z.string().trim().min(1).max(2000) });
@@ -14,13 +16,16 @@ const overrideSchema = confirmation.extend({ customerId: z.string().min(1).nulla
 
 export function registerBillingOwnershipRoutes(app: Express, middleware: { isAuthenticated: any; tenantContext: any }) {
   const auth = [middleware.isAuthenticated, middleware.tenantContext];
+  const operations = staffOperationsFor(app);
+  operations.register(invoiceOwnershipReview);
+  operations.register(resolveInvoiceOwnershipReview);
   const context = (req: any) => {
     const organizationId = getRequestOrganizationId(req);
     const actorUserId = req.user?.claims?.sub || req.user?.id;
     if (!organizationId || !actorUserId) throw Object.assign(new Error('Missing organization or user context.'), { statusCode: 401 });
     return { organizationId, actorUserId, actorOrgRole: String(req.actorOrgRole ?? req.orgRole ?? '') };
   };
-  const failure = (res: any, error: any) => res.status(error instanceof z.ZodError ? 400 : error.statusCode || 409).json({ message: error.message, code: error.code });
+  const failure = (res: any, error: any) => res.status(error instanceof z.ZodError ? 400 : error instanceof StaffOperationError ? error.status : error.statusCode || 409).json({ message: error.message, code: error.code });
 
   app.post('/api/orders/:id/customer-transfer/requirement', ...auth, async (req: any, res) => {
     try {
@@ -71,25 +76,28 @@ export function registerBillingOwnershipRoutes(app: Express, middleware: { isAut
     } catch (error) { return failure(res, error); }
   });
 
-  for (const resource of ['orders', 'invoices'] as const) {
-    app.get(`/api/${resource}/:id/billing-ownership-review`, ...auth, async (req: any, res) => {
+  app.get('/api/invoices/:id/billing-ownership-review', ...auth, async (req: any, res) => {
+    try {
+      context(req);
+      return res.json(await operations.read(invoiceOwnershipReview.id, staffActorFromRequest(req), { invoiceId: req.params.id }));
+    } catch (error) { return failure(res, error); }
+  });
+    app.get('/api/orders/:id/billing-ownership-review', ...auth, async (req: any, res) => {
       try {
         const actor = context(req);
         const linked = await db.select({ id: invoices.id }).from(invoices).where(and(eq(invoices.organizationId, actor.organizationId),
-          resource === 'orders' ? and(eq(invoices.orderId, req.params.id), ne(invoices.status, 'void')) : eq(invoices.id, req.params.id)));
-        if (!linked.length && resource === 'invoices') return res.status(404).json({ message: 'Invoice not found.' });
+          eq(invoices.orderId, req.params.id), ne(invoices.status, 'void')));
         const holds = await Promise.all(linked.map(invoice => getBillingOwnershipReview(actor.organizationId, invoice.id)));
         const hold = holds.find(Boolean) ?? null;
         return res.json({ hold });
       } catch (error) { return failure(res, error); }
     });
-  }
   app.post('/api/invoices/:id/billing-ownership-review/resolve', ...auth, async (req: any, res) => {
     try {
       const actor = context(req);
       requireBillingOwnershipReviewer(actor.actorOrgRole);
       const body = confirmation.extend({ overrideId: z.string().min(1) }).strict().parse(req.body);
-      await acknowledgeBillingOwnershipReview({ ...actor, ...body, invoiceId: req.params.id });
+      await withOperationalEventScope(() => db.transaction(tx => operations.execute(resolveInvoiceOwnershipReview.id, staffActorFromRequest(req), { ...body, invoiceId: req.params.id }, tx)), { origin: 'staff' });
       return res.json({ success: true });
     } catch (error) { return failure(res, error); }
   });

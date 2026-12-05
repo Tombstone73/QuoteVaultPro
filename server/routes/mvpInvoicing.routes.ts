@@ -1,4 +1,6 @@
 import { registerPaymentHistoryRoutes } from "./paymentHistory.routes";
+import { defineStaffRead, staffActorFromRequest, staffOperationsFor, StaffOperationError, type StaffOperationActor } from '../operations';
+import { voidManualPaymentOperation } from '../services/billing/manualPaymentVoidOperation';
 import { registerGroupedStripePaymentRoutes } from "./groupedStripePayments.routes";
 import { registerInvoiceCustomerReleaseRoutes } from './invoiceCustomerRelease.routes';
 import { getInvoiceCustomerReleaseDisplay, isInvoiceCustomerVisible } from '../lib/invoiceCustomerRelease';
@@ -252,6 +254,31 @@ export async function registerMvpInvoicingRoutes(
 ) {
   const { isAuthenticated, tenantContext, requireOrgOwnerAdmin } = deps;
   registerInvoiceCustomerReleaseRoutes(app, deps);
+  const operations = staffOperationsFor(app);
+  operations.register(voidManualPaymentOperation);
+  const ownerAdmin = (actor: StaffOperationActor) => actor.organizationRole === 'owner' || actor.organizationRole === 'admin';
+  operations.register(defineStaffRead({
+    id: 'invoices.emailQueue', description: 'Inspect the organization invoice email queue without processing delivery jobs.',
+    transports: [{ method: 'GET', path: '/api/invoices/email-queue' }], available: ownerAdmin, authorize: () => {},
+    input: z.object({ view: z.enum(['active','failed','sent','canceled','superseded','all']).default('active'), page: z.number().int().positive().default(1), pageSize: z.number().int().min(1).max(100).default(25) }).strict(),
+    read: (actor, input) => listInvoiceEmailDeliveryJobs({ ...input, organizationId: actor.organizationId }),
+  }));
+  operations.register(defineStaffRead({
+    id: 'invoices.inspectQueueReconciliation', description: 'Inspect invoice email queue supersession without resolving or retrying delivery.',
+    transports: [{ method: 'GET', path: '/api/invoices/email-queue/reconciliation' }], available: ownerAdmin, authorize: () => {},
+    input: z.object({ invoiceId: z.string().min(1).max(128) }).strict(),
+    read: (actor, { invoiceId }) => inspectInvoiceQueueSupersession(actor.organizationId, invoiceId),
+  }));
+  operations.register(defineStaffRead({
+    id: 'invoices.reminderSettings', description: 'Read organization invoice reminder settings.',
+    transports: [{ method: 'GET', path: '/api/invoices/reminder-settings' }], available: ownerAdmin, authorize: () => {}, input: z.object({}).strict(),
+    read: actor => getInvoiceReminderSettingsForOrg(actor.organizationId),
+  }));
+  operations.register(defineStaffRead({
+    id: 'invoices.reminderPreview', description: 'Read reminder eligibility for open invoices without sending email.',
+    transports: [{ method: 'GET', path: '/api/invoices/reminder-preview' }], available: ownerAdmin, authorize: () => {}, input: z.object({}).strict(),
+    read: actor => getInvoiceReminderPreviewForOrg(actor.organizationId),
+  }));
   registerGroupedStripePaymentRoutes(app, deps);
 
   async function resolveInvoiceEmailRecipientsForOperations(input: {
@@ -1605,7 +1632,7 @@ export async function registerMvpInvoicingRoutes(
       const paymentId = String(req.params.paymentId || '');
       if (!paymentId) return res.status(400).json({ error: 'Missing paymentId' });
 
-      const result = await voidManualPaymentCanonical({ organizationId, invoiceId: inv.id, paymentId, userId });
+      const result = await withOperationalEventScope(() => db.transaction(tx => operations.execute(voidManualPaymentOperation.id, staffActorFromRequest(req), { invoiceId: inv.id, paymentId }, tx)), { origin: 'staff' }) as Awaited<ReturnType<typeof voidManualPaymentCanonical>>;
       const paymentRowsAfter = await db.select().from(payments).where(and(
         eq(payments.invoiceId, inv.id),
         eq(payments.organizationId, organizationId),
@@ -1617,6 +1644,7 @@ export async function registerMvpInvoicingRoutes(
       return res.json({ success: true, data: { payment: result.payment, invoice: result.invoice, rollup } });
     } catch (error: any) {
       console.error('Error voiding manual payment:', error);
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ error: error.message });
       return res.status(500).json({ error: error.message || 'Failed to void payment' });
     }
   });
@@ -2117,26 +2145,28 @@ export async function registerMvpInvoicingRoutes(
   // ------------------------------------------------------------
   // Invoices: list/detail (tenant-scoped)
   // ------------------------------------------------------------
-  app.get("/api/invoices", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
-
-      const statusValues = invoiceListQueryValues(req.query.status, ['draft', 'finalized', 'sent', 'unpaid', 'partially_paid', 'credit', 'paid', 'paid_historical', 'overdue', 'billed', 'void'], 'status');
-      const customerId = req.query.customerId as string | undefined;
-      const customerIds = invoiceListQueryIds(req.query.customerIds);
-      const orderId = req.query.orderId as string | undefined;
-      const search = req.query.search as string | undefined;
-      const sortBy = req.query.sortBy as string | undefined;
-      const sortDir = req.query.sortDir as string | undefined;
-      const includePaidHistorical = invoiceListQueryBoolean(req.query.includePaidHistorical, 'includePaidHistorical');
-      const includeCanceled = invoiceListQueryBoolean(req.query.includeCanceled, 'includeCanceled');
-      const columnFilters = invoiceListColumnFilters(req.query);
-      const includeSummary = String(req.query.includeSummary || '') === '1';
-      const requestedPageSize = Number.parseInt(String(req.query.pageSize ?? req.query.limit ?? "50"), 10);
+  const text = z.string().optional();
+  const values = z.union([z.string(), z.array(z.string())]).optional();
+  const listQuery = z.object({ status: values, customerId: text, customerIds: values, orderId: text, search: text,
+    sortBy: text, sortDir: text, includePaidHistorical: text, includeCanceled: text, includeSummary: text, pageSize: text, limit: text,
+    page: text, offset: text, accountingApproval: values, customer: text, contact: text, jobName: text, purchaseOrderNumber: text,
+    columnOrderNumber: text, invoiceNumber: text, issueDateFrom: text, issueDateTo: text, dueDateFrom: text, dueDateTo: text,
+    sendStatus: values, lastSent: text, totalMin: text, totalMax: text, paidMin: text, paidMax: text, balanceMin: text,
+    balanceMax: text, jobStatus: values, excludeCustomerId: text, excludeCustomerIds: values }).strict();
+  operations.register(defineStaffRead({ id: 'invoices.list', description: 'List organization invoices with staff filters, payment and delivery state, and optional dashboard totals.',
+    transports: [{ method: 'GET', path: '/api/invoices' }], input: listQuery, available: () => true, authorize: () => {},
+    async read({ organizationId }, query) {
+      const statusValues = invoiceListQueryValues(query.status, ['draft', 'finalized', 'sent', 'unpaid', 'partially_paid', 'credit', 'paid', 'paid_historical', 'overdue', 'billed', 'void'], 'status');
+      const { customerId, orderId, search, sortBy, sortDir } = query;
+      const customerIds = invoiceListQueryIds(query.customerIds);
+      const includePaidHistorical = invoiceListQueryBoolean(query.includePaidHistorical, 'includePaidHistorical');
+      const includeCanceled = invoiceListQueryBoolean(query.includeCanceled, 'includeCanceled');
+      const columnFilters = invoiceListColumnFilters(query);
+      const includeSummary = query.includeSummary === '1';
+      const requestedPageSize = Number.parseInt(query.pageSize ?? query.limit ?? "50", 10);
       const limit = Math.min(Math.max(Number.isFinite(requestedPageSize) ? requestedPageSize : 50, 1), 200);
-      const requestedPage = Number.parseInt(String(req.query.page ?? ""), 10);
-      const requestedOffset = Number.parseInt(String(req.query.offset ?? ""), 10);
+      const requestedPage = Number.parseInt(query.page ?? "", 10);
+      const requestedOffset = Number.parseInt(query.offset ?? "", 10);
       const offset = Number.isFinite(requestedOffset) && requestedOffset >= 0
         ? requestedOffset
         : (Math.max(Number.isFinite(requestedPage) ? requestedPage : 1, 1) - 1) * limit;
@@ -2211,7 +2241,7 @@ export async function registerMvpInvoicingRoutes(
         orgSettings,
       );
 
-      res.json({
+      return {
         success: true,
         data: rows.map((row) => withNormalizedInvoiceDisplay(
           {
@@ -2258,10 +2288,18 @@ export async function registerMvpInvoicingRoutes(
         // Dashboard facts are tenant-wide by design. They intentionally do
         // not fluctuate with the current search/filter/page result.
         ...(summary ? { summary } : {}),
-      });
+      };
+    },
+  }));
+  app.get("/api/invoices", isAuthenticated, tenantContext, async (req: any, res) => {
+    try {
+      if (!getRequestOrganizationId(req)) return res.status(500).json({ error: 'Missing organization context' });
+      // Preserve legacy HTTP tolerance of unrelated query parameters. Native inputs remain strict.
+      const query = Object.fromEntries(Object.keys(listQuery.shape).filter(key => req.query[key] !== undefined).map(key => [key, req.query[key]]));
+      res.json(await operations.read('invoices.list', staffActorFromRequest(req), query));
     } catch (error: any) {
       console.error("Error fetching invoices:", error);
-      res.status(error?.statusCode || 500).json({ error: error.message || "Failed to fetch invoices" });
+      res.status(error?.statusCode || error?.status || 500).json({ error: error.message || "Failed to fetch invoices" });
     }
   });
 
@@ -2273,10 +2311,10 @@ export async function registerMvpInvoicingRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ success: false, error: "Missing organization context" });
       const view = ["active", "failed", "sent", "canceled", "superseded", "all"].includes(String(req.query.view)) ? String(req.query.view) as any : "active";
-      const data = await listInvoiceEmailDeliveryJobs({ organizationId, view, page: Math.max(1, Number(req.query.page || 1)), pageSize: Math.max(1, Math.min(100, Number(req.query.pageSize || 25))) });
+      const data = await operations.read('invoices.emailQueue', staffActorFromRequest(req), { view, page: Math.max(1, Number(req.query.page || 1)), pageSize: Math.max(1, Math.min(100, Number(req.query.pageSize || 25))) });
       return res.json({ success: true, data });
     } catch (error: any) {
-      return res.status(500).json({ success: false, error: error.message || "Failed to list invoice email queue" });
+      return res.status(error instanceof StaffOperationError ? error.status : 500).json({ success: false, error: error.message || "Failed to list invoice email queue" });
     }
   });
 
@@ -2301,9 +2339,9 @@ export async function registerMvpInvoicingRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(401).json({ success: false, error: "Missing organization context" });
       const invoiceId = z.string().min(1).parse(req.query.invoiceId);
-      return res.json({ success: true, data: await inspectInvoiceQueueSupersession(organizationId, invoiceId), dryRun: true });
+      return res.json({ success: true, data: await operations.read('invoices.inspectQueueReconciliation', staffActorFromRequest(req), { invoiceId }), dryRun: true });
     } catch (error: any) {
-      return res.status(error?.name === "ZodError" ? 400 : 500).json({ success: false, error: error.message || "Unable to inspect queue supersession" });
+      return res.status(error?.name === "ZodError" ? 400 : error instanceof StaffOperationError ? error.status : 500).json({ success: false, error: error.message || "Unable to inspect queue supersession" });
     }
   });
 
@@ -2384,10 +2422,11 @@ export async function registerMvpInvoicingRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ success: false, error: "Missing organization context" });
 
-      const settings = await getInvoiceReminderSettingsForOrg(organizationId);
+      const settings = await operations.read('invoices.reminderSettings', staffActorFromRequest(req), {});
       return res.json({ success: true, data: settings ?? null });
     } catch (error) {
       console.error("Error fetching reminder settings:", error);
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ success: false, error: error.message });
       return res.status(500).json({ success: false, error: "Failed to fetch reminder settings" });
     }
   });
@@ -2399,38 +2438,37 @@ export async function registerMvpInvoicingRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ success: false, error: "Missing organization context" });
 
-      const preview = await getInvoiceReminderPreviewForOrg(organizationId);
+      const preview = await operations.read('invoices.reminderPreview', staffActorFromRequest(req), {});
       return res.json({ success: true, data: preview });
     } catch (error) {
       console.error("Error generating reminder preview:", error);
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ success: false, error: error.message });
       return res.status(500).json({ success: false, error: "Failed to generate reminder preview" });
     }
   });
 
-  app.get("/api/invoices/:id", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
+  operations.register(defineStaffRead({ id: 'invoices.detail', description: 'Read the staff invoice detail, payment rollup and imported line presentation.',
+    transports: [{ method: 'GET', path: '/api/invoices/:id' }], input: z.object({ invoiceId: z.string().min(1).max(128) }).strict(), available: () => true, authorize: () => {},
+    async read(actor, { invoiceId }) {
+      const organizationId = actor.organizationId;
+      const rel = await getInvoiceWithRelations(invoiceId, organizationId);
+      if (!rel || rel.invoice.organizationId !== organizationId) throw new StaffOperationError(404, 'Invoice not found');
 
-      const rel = await getInvoiceWithRelations(req.params.id);
-      if (!rel) return res.status(404).json({ error: "Invoice not found" });
-      if ((rel.invoice as any).organizationId !== organizationId) return res.status(404).json({ error: "Invoice not found" });
-
-      const sendTracking = await getInvoiceSendStatus(req.params.id);
+      const sendTracking = await getInvoiceSendStatus(invoiceId);
       const normalizedInvoice = withNormalizedInvoiceDisplay({ ...(rel.invoice as any), ...sendTracking }, rel.payments as any);
       const normalizedQuickBooksLines = normalizeQuickBooksLineItemsSnapshot((rel.invoice as any).qbLineItemsSnapshot);
 
       if (normalizedInvoice.isImportedFromQuickBooks) {
         try {
-          const userId = getUserId(req.user);
-          const userName = String(req.user?.email || req.user?.claims?.email || req.user?.name || '').trim() || null;
+          const userId = actor.userId;
+          const userName = actor.email ?? null;
           await storage.createAuditLog(organizationId, {
             userId,
             userName,
             actionType: 'quickbooks_invoice_detail_normalized',
             entityType: 'invoice',
-            entityId: String((rel.invoice as any).id || req.params.id),
-            entityName: String((rel.invoice as any).qbDocNumber || (rel.invoice as any).invoiceNumber || req.params.id),
+            entityId: String((rel.invoice as any).id || invoiceId),
+            entityName: String((rel.invoice as any).qbDocNumber || (rel.invoice as any).invoiceNumber || invoiceId),
             description: 'Normalized QuickBooks invoice detail for display',
             newValues: {
               displayStatus: normalizedInvoice.displayStatus,
@@ -2440,25 +2478,29 @@ export async function registerMvpInvoicingRoutes(
               accountingSource: normalizedInvoice.accountingSource,
               importedQuickBooksLineItemCount: normalizedQuickBooksLines.lines.length,
             },
-            ipAddress: req.ip ?? null,
-            userAgent: req.get('user-agent') || null,
+            ipAddress: actor.ipAddress ?? null,
+            userAgent: actor.userAgent ?? null,
           });
         } catch (auditError: any) {
           console.error('[InvoiceDetail] quickbooks_invoice_detail_normalized audit failed:', auditError?.message || auditError);
         }
       }
 
-      res.json({
-        success: true,
-        data: {
+      return {
           ...rel,
           invoice: normalizedInvoice,
           importedQuickBooksLineItems: normalizedQuickBooksLines.lines,
           importedQuickBooksLineItemsUnavailableMessage: normalizedQuickBooksLines.unavailableMessage,
-        },
-      });
+      };
+    },
+  }));
+  app.get("/api/invoices/:id", isAuthenticated, tenantContext, async (req: any, res) => {
+    try {
+      if (!getRequestOrganizationId(req)) return res.status(500).json({ error: 'Missing organization context' });
+      res.json({ success: true, data: await operations.read('invoices.detail', staffActorFromRequest(req), { invoiceId: req.params.id }) });
     } catch (error: any) {
       console.error("Error fetching invoice:", error);
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ error: error.message });
       res.status(500).json({ error: error.message || "Failed to fetch invoice" });
     }
   });
@@ -3691,16 +3733,12 @@ export async function registerMvpInvoicingRoutes(
       const paymentRows = await db.select().from(payments).where(and(eq(payments.id, paymentId), eq(payments.organizationId, organizationId)));
       const payment = paymentRows[0];
       if (!payment) return res.status(404).json({ error: 'Payment not found' });
-      const result = await voidManualPaymentCanonical({
-        organizationId,
-        invoiceId: payment.invoiceId,
-        paymentId,
-        userId,
-      });
+      const result = await withOperationalEventScope(() => db.transaction(tx => operations.execute(voidManualPaymentOperation.id, staffActorFromRequest(req), { invoiceId: payment.invoiceId, paymentId }, tx)), { origin: 'staff' });
       res.json({ success: true, data: result });
     } catch (error: any) {
       const code = error?.code;
       if (code === 'PAYMENT_VOID_NOT_ALLOWED') return res.status(400).json({ error: error.message, code });
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ error: error.message });
       if (code === 'INVOICE_NOT_FOUND' || code === 'PAYMENT_NOT_FOUND') return res.status(404).json({ error: error.message, code });
       console.error('Error voiding legacy payment deletion:', error);
       res.status(500).json({ error: error.message || 'Failed to void payment' });
