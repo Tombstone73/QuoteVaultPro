@@ -25,20 +25,27 @@ describe("remaining tenant authorization hardening", () => {
     expect(productionRuns).toContain("hasAdminOrOwnerOperationalRole(actorRole(req))");
     expect(productionRuns).not.toContain("req.user?.isAdmin === true");
     expect(prepressFiles).toContain("normalizeRole(req.actorOrgRole ?? req.orgRole)");
-    expect(prepressFiles).toContain("hasAdminOrOwnerOperationalRole(actorRole)");
+    expect(prepressFiles).toContain('retireFinal(tx,actor,');
+    const removal = fs.readFileSync(path.join(root, 'server/operations/prepressFileActions.ts'), 'utf8');
+    expect(removal).toContain('normalizeRole(a.organizationRole),admin=hasAdminOrOwnerOperationalRole(role)');
+    expect(removal).toContain('if(completed&&!admin)');
     expect(prepressFiles).not.toContain("req.user?.isAdmin === true");
   });
 
   test("inbound mailbox administration and email staff behavior use tenant membership", () => {
     expect(inbound).toContain("hasAdminOrOwnerOperationalRole(String(req.actorOrgRole ?? req.orgRole ?? \"\"))");
     expect(inbound).not.toContain("const role = req.user?.role");
-    expect(email.match(/normalizeRole\(req\.actorOrgRole \?\? req\.orgRole\)/g)).toHaveLength(2);
+    expect(email).toContain('normalizeRole(req.actorOrgRole ?? req.orgRole)'); // quote/portal compatibility path
+    expect(email).toContain('reviewedSend(orderEmail)'); // mounted HTTP/GO policy exercised in organizationEmail.postgres.integration
     expect(email).not.toContain("const userRole = req.user.role");
   });
 
   test("manual reminder runs are owner/admin scoped and process only the active organization", () => {
     expect(reminderRoute).toContain("[isAuthenticated, tenantContext, requireOrgOwnerAdmin]");
-    expect(reminderRoute).toContain("runInvoiceReminderJob(new Date(), undefined, organizationId)");
+    expect(reminderRoute).toContain('operations.execute(queueReminderRun.id,staffActorFromRequest(req),{},tx)');
+    const operation = fs.readFileSync(path.join(root, 'server/operations/invoiceReminders.ts'), 'utf8');
+    expect(operation).toContain('emailAdmin(a)&&activeEmailActor(a,tx)');
+    expect(operation).toContain('getInvoiceReminderPreviewForOrg(a.organizationId)');
     expect(reminderJob).toContain("organizationId?: string");
     expect(reminderJob).toContain("getInvoiceReminderSettingsForOrg(organizationId)");
   });
