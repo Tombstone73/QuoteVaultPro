@@ -12,6 +12,11 @@ function proposal(action: string) {
 }
 
 describe("generic assistant action proposal adapter", () => {
+  test('shows the same native record revision that GO revalidates', () => {
+    const card = {kind:'action_proposal',turnId:'turn',plan:{action:'native.reviewed_operation',operation:'future.change',proposalFingerprint:fingerprint,
+      snapshot:{version:'1',revision:'record-42',input:{},effects:['Change record'],preview:{summary:'Review change',details:{}}}}};
+    expect(toGenericActionProposal(card)?.parameters).toContainEqual({label:'Reviewed revision',value:'record-42'});
+  });
   test.each(["purchasing.attach_vendor_document", "purchasing.create_draft_from_vendor_document"])('retains the reviewed target and all purchasing fields for %s', action => {
     const proposal = { action, proposalId:'task', vendorId:'vendor', ...(action === 'purchasing.attach_vendor_document' ? {purchaseOrderId:'po'} : {}), proposalFingerprint:fingerprint, turnId:'turn' };
     const parameters = Array.from({length:103}, (_,i) => ({label:`Row ${i}`,value:`${i}.00` }));

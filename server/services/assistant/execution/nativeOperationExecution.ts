@@ -42,7 +42,7 @@ export async function runNativeReview(registry: StaffOperationRegistry, actor: S
       if (!isDeepStrictEqual(normalizeNativeSnapshot(actual), review.snapshot)) throw stale();
     };
     const presentation = {title: review.operation, summary: review.snapshot.preview.summary,
-      nativeReview: {operation: review.operation, input: review.snapshot.input, details: review.snapshot.preview.details, revision: review.snapshot.preview.revision}, sideEffects: review.snapshot.effects, affectedRecords: []};
+      nativeReview: {operation: review.operation, input: review.snapshot.input, details: review.snapshot.preview.details, revision: review.snapshot.revision}, sideEffects: review.snapshot.effects, affectedRecords: []};
     // Never include a writer response in a plan, execution result, or audit.
     // Only the fresh invocation can hand a private delivery handle to HTTP.
     let deliveryHandle: unknown;
