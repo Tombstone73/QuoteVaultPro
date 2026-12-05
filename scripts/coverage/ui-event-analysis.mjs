@@ -1,4 +1,5 @@
 import path from 'node:path';
+import {fileURLToPath} from 'node:url';
 import {createHash} from 'node:crypto';
 import ts from 'typescript';
 
@@ -23,19 +24,25 @@ function overlaps(method,url,r){
 // Source and runtime are independent inputs. A matching URL alone does not
 // identify a live handler; unresolved partial traces are never reconsidered.
 export function mountedUiEvent(evidence,rows,mounted){
-  if(evidence?.[0]!=='ui-native-request')return evidence??['unresolved-event'];
-  const proof=evidence[1],requests=proof.effects.filter(e=>e.kind==='request');
-  const confirmed=requests.length&&mounted&&!mounted.unresolved?.length&&requests.every(e=>{
+  function attachment(e){if(!mounted||mounted.unresolved?.length)return null;
     const method=e.transport.split(' ')[0],matches=mounted.paths.filter(k=>{const i=k.indexOf(' ');return overlaps(method,e.url,{method:k.slice(0,i),path:k.slice(i+1)});});
     const sites=mounted.runtimeSites?.filter(s=>s.transport===e.transport);
-    return matches.length===1&&matches[0]===e.transport&&sites?.length===1&&sites[0].at===e.registration&&sites[0].stack?.length&&rows.some(r=>r.live&&r.at===e.registration&&r.key===e.transport);
-  });
+    return matches.length===1&&matches[0]===e.transport&&sites?.length===1&&sites[0].at===e.registration&&sites[0].stack?.length&&rows.find(r=>r.live&&r.at===e.registration&&r.key===e.transport);
+  }
+  if(evidence?.[0]==='unresolved-event'&&evidence[1]?.ownership?.length){const proof=evidence[1];return [evidence[0],{...proof,ownership:proof.ownership.map(edge=>{
+    if(edge.kind!=='possible-request'||!edge.exactSourceAttachment)return edge;
+    const r=attachment({...edge.candidates[0],url:edge.urlPattern});if(!r)return edge;
+    return {...edge,confirmedAttachment:r.at,verifiedHandlerDispatch:r.ids?.length===1&&r.declared?.length===1&&r.ids[0]===r.declared[0]?r.ids[0]:null};
+  })}];}
+  if(evidence?.[0]!=='ui-native-request')return evidence??['unresolved-event'];
+  const proof=evidence[1],requests=proof.effects.filter(e=>e.kind==='request');
+  const confirmed=requests.length&&requests.every(attachment);
   return confirmed?evidence:['unresolved-event',{reason:'native attachment not uniquely confirmed by normal mount',partial:proof.effects,via:proof.via}];
 }
 
 // Source evidence about an explicit event handler, not proof that a DOM click has no
 // default action, or that an endpoint is reachable/authorized for this actor.
-export function createUiEventAnalyzer({source,routes}) {
+export function createUiEventAnalyzer({source,routes,clientFiles}) {
   const checkers = new Map(), files = new Map();
   function checker(sf) {
     if (!checkers.has(sf)) {
@@ -47,7 +54,7 @@ export function createUiEventAnalyzer({source,routes}) {
     return checkers.get(sf);
   }
   function decl(n) {
-    const ds=checker(n.getSourceFile()).getSymbolAtLocation(n)?.declarations;
+    const c=checker(n.getSourceFile()),ds=(ts.isShorthandPropertyAssignment(n.parent)&&n.parent.name===n?c.getShorthandAssignmentValueSymbol(n.parent):c.getSymbolAtLocation(n))?.declarations;
     return ds?.length===1 ? ds[0] : undefined;
   }
   const identifiers=new WeakMap(),stable=new WeakMap(),objects=new WeakMap();
@@ -71,6 +78,63 @@ export function createUiEventAnalyzer({source,routes}) {
     const base=spec.startsWith('@/')?'client/src/'+spec.slice(2):spec.startsWith('.')?path.posix.join(path.posix.dirname(d.getSourceFile().fileName),spec):null;
     return {spec,name,sf:base?.startsWith('client/src/')?load(base):null};
   }
+  function library(n){if(ts.isIdentifier(n))return imported(decl(n));if(ts.isPropertyAccessExpression(n)&&ts.isIdentifier(n.expression)){const d=decl(n.expression);if(d&&ts.isNamespaceImport(d)&&!d.parent.isTypeOnly)return {spec:d.parent.parent.moduleSpecifier.text,name:n.name.text};}return null;}
+  function isHook(n,spec,name){if(!n||!ts.isCallExpression(n))return false;const imp=library(n.expression);return imp?.spec===spec&&imp.name===name;}
+  function statePair(d){if(!d||!ts.isBindingElement(d)||!ts.isArrayBindingPattern(d.parent)||d.parent.elements[1]!==d||d.initializer||!ts.isVariableDeclaration(d.parent.parent)||!constant(d.parent.parent)||!isHook(d.parent.parent.initializer,'react','useState'))return null;const first=d.parent.elements[0];return ts.isBindingElement(first)&&ts.isIdentifier(first.name)?first:null;}
+  function ancestor(n,pred){for(let p=n.parent;p;p=p.parent)if(pred(p))return p;return null;}
+  const readCache=new WeakMap();
+  function stateReads(state){if(readCache.has(state))return readCache.get(state);const seen=new Set(),edges=[];
+    function scan(d,depth){if(seen.has(d)||depth>5)return;seen.add(d);for(const use of uses(d)){
+      let site=use,kind='other consumer',detail='';for(let p=use.parent;p&&!ts.isFunctionLike(p);p=p.parent){
+        if(ts.isJsxAttribute(p)){site=p;kind='rendered prop';detail=`${p.parent.parent.tagName.getText()}.${p.name.getText()}`;break;}
+        if(ts.isCallExpression(p)){site=p;kind='call argument or receiver';detail=p.expression.getText().slice(0,90);break;}
+        if(ts.isVariableDeclaration(p)&&constant(p)&&ts.isIdentifier(p.name)&&p.initializer===use){scan(p,depth+1);kind='alias';site=p;detail=p.name.text;break;}
+        if(ts.isJsxExpression(p)&&!ts.isJsxAttribute(p.parent)){site=p;kind='rendered expression';break;}
+      }
+      edges.push({kind,detail,at:at(site)});
+    }}scan(state,0);readCache.set(state,edges);return edges;
+  }
+  function component(tag){if(!ts.isIdentifier(tag))return null;let d=decl(tag);const imp=imported(d);if(imp?.sf){const decls=imp.sf.statements.flatMap(s=>ts.isVariableStatement(s)?[...s.declarationList.declarations]:[s]).filter(v=>v.name?.text===imp.name);if(decls.length!==1)return null;d=decls[0];const exported=(ts.isVariableDeclaration(d)?d.parent.parent:d).modifiers?.some(m=>m.kind===ts.SyntaxKind.ExportKeyword)||imp.sf.statements.some(s=>ts.isExportDeclaration(s)&&!s.moduleSpecifier&&s.exportClause?.elements?.some(e=>!e.propertyName&&e.name.text===imp.name));if(!exported)return null;}
+    if(!d)return null;if(ts.isFunctionDeclaration(d))return d;if(!constant(d))return null;const v=unwrap(d.initializer);return callable(v)?v:isHook(v,'react','forwardRef')&&callable(v.arguments[0])?v.arguments[0]:null;
+  }
+  // Open-world index for review only. JSX use is resolved against the actual
+  // imported binding. Dynamic/re-exported consumers are not assumed absent.
+  let importers;const instances=new WeakMap();
+  function renderedAt(fn){if(instances.has(fn))return instances.get(fn);const result=[];instances.set(fn,result);
+    const vd=ts.isFunctionDeclaration(fn)?fn:ts.isVariableDeclaration(fn.parent)?fn.parent:null;if(!vd?.name||!ts.isIdentifier(vd.name))return result;
+    const sf=vd.getSourceFile(),s=ts.isVariableDeclaration(vd)?vd.parent.parent:vd;
+    const names=new Set();if(s.modifiers?.some(m=>m.kind===ts.SyntaxKind.ExportKeyword))names.add(s.modifiers.some(m=>m.kind===ts.SyntaxKind.DefaultKeyword)?'default':vd.name.text);
+    for(const a of sf.statements){if(ts.isExportDeclaration(a)&&!a.moduleSpecifier)for(const e of a.exportClause?.elements??[])if((e.propertyName??e.name).text===vd.name.text)names.add(e.name.text);if(ts.isExportAssignment(a)&&ts.isIdentifier(a.expression)&&decl(a.expression)===vd)names.add('default');}
+    const collect=d=>{for(const n of uses(d))if((ts.isJsxOpeningElement(n.parent)||ts.isJsxSelfClosingElement(n.parent))&&n.parent.tagName===n)result.push(n.parent);};collect(vd);if(!names.size)return result;
+    if(!importers){importers=new Map();const root=fileURLToPath(new URL('../../',import.meta.url));const files=clientFiles??ts.sys.readDirectory(path.join(root,'client/src'),['.tsx','.jsx'],['**/tests/**','**/__tests__/**','**/__mocks__/**'],['**/*']).map(f=>path.relative(root,f).replaceAll('\\','/'));
+      for(const file of files){if(/\.(test|spec|d)\.[jt]sx?$/.test(file))continue;let mod;try{mod=source(file);}catch(e){if(e.code!=='ENOENT')throw e;}if(!mod||mod.parseDiagnostics.length)continue;
+        for(const i of mod.statements){if(!ts.isImportDeclaration(i)||!i.importClause||i.importClause.isTypeOnly)continue;const spec=i.moduleSpecifier.text,base=spec.startsWith('@/')?'client/src/'+spec.slice(2):spec.startsWith('.')?path.posix.join(path.posix.dirname(file),spec):null;if(!base)continue;
+          let set=importers.get(base);if(!set)importers.set(base,set=[]);if(i.importClause.name)set.push({name:'default',binding:i.importClause});for(const e of i.importClause.namedBindings?.elements??[])if(!e.isTypeOnly)set.push({name:(e.propertyName??e.name).text,binding:e});
+        }
+      }
+    }
+    const base=sf.fileName.replace(/\.[jt]sx?$/,'');for(const key of new Set([base,base.replace(/\/index$/,'')]))if(load(key)===sf)for(const i of importers.get(key)??[])if(names.has(i.name))collect(i.binding);return result;
+  }
+  // Prove forwarding for a concrete instance. Rest-spreads are safe only when
+  // owned by this parameter, unmodified, and not overridden on the element.
+  function forwarded(open,key,depth=0){if(depth>4||!depth&&open.attributes.properties.some(ts.isJsxSpreadAttribute))return null;
+    if(/^[a-z]+$/.test(open.tagName.getText()))return {tag:open.tagName.getText(),via:[]};
+    const fn=component(open.tagName),param=fn?.parameters[0];if(!param||param.initializer||!ts.isObjectBindingPattern(param.name))return null;
+    const named=param.name.elements.find(d=>(d.propertyName??d.name).text===key),rest=param.name.elements.find(d=>d.dotDotDotToken);
+    const body=fn.body,ret=body&&ts.isBlock(body)?body.statements.at(-1):body,expr=unwrap(ret&&ts.isReturnStatement(ret)?ret.expression:ret);
+    if(!expr||(!ts.isJsxSelfClosingElement(expr)&&!ts.isJsxElement(expr)))return null;
+    const target=expr.openingElement??expr,properties=target.attributes.properties;
+    if(rest&&uses(rest).some(n=>!ts.isJsxSpreadAttribute(n.parent)))return null;
+    const relevant=properties.filter(a=>ts.isJsxSpreadAttribute(a)||a.name.text===key);
+    if(relevant.some(a=>ts.isJsxSpreadAttribute(a)&&(!rest||!ts.isIdentifier(a.expression)||decl(a.expression)!==rest)))return null;
+    if(named){if(named.initializer||relevant.filter(a=>ts.isJsxAttribute(a)).length!==1)return null;const e=relevant.find(a=>ts.isJsxAttribute(a)).initializer?.expression;if(!e||!ts.isIdentifier(e)||decl(e)!==named||uses(named).some(n=>n!==e))return null;}
+    else if(!rest||relevant.length!==1||!ts.isJsxSpreadAttribute(relevant[0]))return null;
+    let tag=target.tagName.getText();if(!/^[a-z]+$/.test(tag)){
+      const def=ts.isIdentifier(target.tagName)&&decl(target.tagName),init=def&&constant(def)&&def.initializer;
+      if(init&&ts.isConditionalExpression(init)&&ts.isIdentifier(init.condition)){const flag=decl(init.condition),name=flag&&(flag.propertyName??flag.name)?.text;if(flag?.parent!==param.name||!name||open.attributes.properties.some(a=>ts.isJsxSpreadAttribute(a)||a.name?.text===name)||flag.initializer?.kind!==ts.SyntaxKind.FalseKeyword||!ts.isStringLiteral(init.whenFalse))return null;tag=init.whenFalse.text;}
+      else {const next=forwarded(target,key,depth+1);return next&&{tag:next.tag,via:[at(fn),...next.via]};}
+    }return /^[a-z]+$/.test(tag)?{tag,via:[at(fn),at(target)]}:null;
+  }
   let wrapperOK;
   function wrapper(sf) {
     if(sf?.fileName!==auditedClient) return false;
@@ -87,7 +151,9 @@ export function createUiEventAnalyzer({source,routes}) {
     return {route:r,overlaps:candidates.filter(x=>x!==r).map(x=>x.at)};
   }
   return attr=>{
-    const traces=[],effects=[],sf=attr.getSourceFile(); let budget=180;
+    const traces=[],effects=[],ownership=[],sf=attr.getSourceFile(); let budget=220;
+    const ownerKeys=new Set();const owner=(kind,n,data={})=>{const key=[kind,n.getSourceFile().fileName,n.pos,data.method,data.urlPattern].join('#');if(!ownerKeys.has(key)){ownerKeys.add(key);ownership.push({kind,at:at(n),column:n.getSourceFile().getLineAndCharacterOfPosition(n.getStart()).character+1,...data});}};
+    const receiver=forwarded(attr.parent.parent,attr.name.getText());if(receiver?.via.length)owner('forwarded-control',attr,receiver);
     const fail=(n,reason)=>{throw {unresolved:true,reason,site:at(n??attr)};};
     const step=n=>{if(--budget<=0)fail(n,'trace bound');if(!n)fail(attr,'missing expression');};
     function value(p) {
@@ -109,28 +175,49 @@ export function createUiEventAnalyzer({source,routes}) {
       const {node:n,env}=value(p);
       if(ts.isStringLiteralLike(n)||ts.isNumericLiteral(n))return n.text;
       if(ts.isTemplateExpression(n))return n.templateSpans.reduce((s,v)=>s+string(pointer(v.expression,env))+v.literal.text,n.head.text);
+      if(ts.isBinaryExpression(n)&&n.operatorToken.kind===ts.SyntaxKind.PlusToken&&ts.isStringLiteralLike(n.left))return n.left.text+string(pointer(n.right,env));
       fail(n,'non-literal destination or selector');
     }
     function bind(fn,args,env) {
       if(!fn.body||fn.asteriskToken||fn.parameters.some(p=>!ts.isIdentifier(p.name)||p.initializer||p.dotDotDotToken))fail(fn,'unbounded parameters');
       const next=new Map(env);fn.parameters.forEach((p,i)=>{if(args[i])next.set(p,args[i]);});traces.push(at(fn));return next;
     }
-    function plugin(n) {return ts.isIdentifier(n)?imported(decl(n)):null;}
+    function plugin(n) {return library(n);}
+    function stateTarget(p){if(!p?.node||!ts.isIdentifier(p.node))return;const v=value(p),d=ts.isIdentifier(v.node)&&decl(v.node),s=statePair(d);if(s){owner('react-state-target',d,{value:s.name.text,consumers:stateReads(s)});return d;}}
+    function propOwners(n,env,args){
+      const root=ts.isPropertyAccessExpression(n)?n.expression:n,d=ts.isIdentifier(root)&&decl(root);
+      const p=d&&ts.isBindingElement(d)&&ts.isParameter(d.parent.parent)?d.parent.parent:d&&ts.isParameter(d)?d:null;
+      if(!p||p.initializer||!callable(p.parent)||p!==p.parent.parameters[0])return false;
+      const key=d===p?(ts.isPropertyAccessExpression(n)?n.name.text:null):(d.propertyName??d.name).text;if(!key)return false;
+      owner('component-callback-prop',d,{prop:key,component:at(p.parent)});
+      const f=p.parent,vd=ts.isFunctionDeclaration(f)?f:ts.isVariableDeclaration(f.parent)&&constant(f.parent)?f.parent:null;
+      if(!vd?.name||!ts.isIdentifier(vd.name)||!ts.isExternalModule(vd.getSourceFile())||vd.getSourceFile().statements.some(s=>ts.isExportDeclaration(s)&&s.exportClause?.elements?.some(e=>(e.propertyName??e.name).text===vd.name.text)||ts.isExportAssignment(s))||vd.modifiers?.some(m=>m.kind===ts.SyntaxKind.ExportKeyword)||vd.parent?.parent?.modifiers?.some(m=>m.kind===ts.SyntaxKind.ExportKeyword)||d.initializer)return false;
+      const sites=uses(vd);if(!sites.length||sites.length>30||sites.some(v=>!(ts.isJsxOpeningElement(v.parent)||ts.isJsxSelfClosingElement(v.parent)||ts.isJsxClosingElement(v.parent))||v.parent.tagName!==v))return false;
+      const instances=sites.filter(v=>!ts.isJsxClosingElement(v.parent));if(!instances.length)return false;
+      for(const site of instances){const attrs=site.parent.attributes.properties;if(attrs.some(ts.isJsxSpreadAttribute))return false;const matches=attrs.filter(a=>a.name.text===key);if(matches.length!==1||!matches[0].initializer?.expression)return false;traces.push(at(matches[0]));invoke(pointer(matches[0].initializer.expression,env),args);}return true;
+    }
     // A setter alone proves nothing: re-render can run effects, mount a child
     // or start a query. Certify only a closed component rendering inert DOM.
     function displayState(d,args){
-      if(!d||!ts.isBindingElement(d)||!ts.isArrayBindingPattern(d.parent)||d!==d.parent.elements[1]||args.length!==1||!literal(value(args[0]).node))return false;
+      if(!statePair(d)||args.length!==1)return false;
+      const incoming=args[0].node,field=receiver&&ts.isPropertyAccessExpression(incoming)&&['checked','value'].includes(incoming.name.text)&&ts.isPropertyAccessExpression(incoming.expression)&&['target','currentTarget'].includes(incoming.expression.name.text)&&ts.isIdentifier(incoming.expression.expression)&&decl(incoming.expression.expression)?.parent===unwrap(attr.initializer?.expression);
+      if(!field&&!literal(value(args[0]).node))return false;
       const vd=d.parent.parent, init=vd.initializer, statement=vd.parent.parent, block=statement.parent;
       if(!constant(vd)||!init||!ts.isCallExpression(init)||plugin(init.expression)?.spec!=='react'||plugin(init.expression)?.name!=='useState'||init.arguments.length!==1||!literal(init.arguments[0]))return false;
-      if(!ts.isBlock(block)||!callable(block.parent)||block.parent.parameters.some(p=>p.initializer||!ts.isIdentifier(p.name))||block.statements.length!==2||block.statements[0]!==statement||statement.declarationList.declarations.length!==1)return false;
-      const ret=block.statements[1], state=d.parent.elements[0];if(!ts.isReturnStatement(ret)||!ret.expression||!ts.isBindingElement(state))return false;
+      if(!ts.isBlock(block)||!callable(block.parent)||block.parent.parameters.some(p=>p.initializer||!ts.isIdentifier(p.name)))return false;
+      const ret=block.statements.at(-1), state=d.parent.elements[0],states=new Set();if(!ret||!ts.isReturnStatement(ret)||!ret.expression||!ts.isBindingElement(state))return false;
+      for(const s of block.statements.slice(0,-1)){if(!ts.isVariableStatement(s))return false;for(const v of s.declarationList.declarations){if(!constant(v))return false;if(ts.isIdentifier(v.name)&&callable(v.initializer))continue;if(!ts.isArrayBindingPattern(v.name)||v.name.elements.length!==2||!statePair(v.name.elements[1])||v.name.elements.some(b=>b.initializer||b.dotDotDotToken)||v.initializer.arguments.length!==1||!literal(v.initializer.arguments[0]))return false;states.add(v.name.elements[0]);}}
       function inert(n){
         n=unwrap(n);if(ts.isJsxText(n)||literal(n))return true;
         if(ts.isJsxExpression(n))return !n.expression||inert(n.expression);
-        if(ts.isIdentifier(n))return decl(n)===state;
+        if(ts.isIdentifier(n))return states.has(decl(n));
+        if(ts.isJsxFragment(n))return n.children.every(inert);
+        if(ts.isConditionalExpression(n))return inert(n.condition)&&inert(n.whenTrue)&&inert(n.whenFalse);
+        if(ts.isBinaryExpression(n)&&[ts.SyntaxKind.AmpersandAmpersandToken,ts.SyntaxKind.EqualsEqualsEqualsToken,ts.SyntaxKind.BarBarToken].includes(n.operatorToken.kind))return inert(n.left)&&inert(n.right);
+        if(ts.isPrefixUnaryExpression(n)&&n.operator===ts.SyntaxKind.ExclamationToken)return inert(n.operand);
         if(!ts.isJsxElement(n)&&!ts.isJsxSelfClosingElement(n))return false;
-        const open=n.openingElement??n;if(!['div','span','button','p','label','strong'].includes(open.tagName.getText()))return false;
-        return open.attributes.properties.every(a=>a===attr||ts.isJsxAttribute(a)&&['className','title','aria-expanded','aria-label','type'].includes(a.name.text)&&a.initializer&&inert(a.initializer))&&(!n.children||n.children.every(inert));
+        const open=n.openingElement??n;if(!['div','span','button','p','label','strong','dialog','input','select','textarea','option','section','fieldset'].includes(open.tagName.getText()))return false;
+        return open.attributes.properties.every(a=>a===attr||ts.isJsxAttribute(a)&&(['className','title','aria-expanded','aria-label','type','open','hidden','value','checked','disabled'].includes(a.name.text)&&a.initializer&&inert(a.initializer)||['onClick','onChange','onInput','onKeyDown'].includes(a.name.text)&&callable(a.initializer?.expression)))&&(!n.children||n.children.every(inert));
       }
       return inert(ret.expression);
     }
@@ -149,7 +236,15 @@ export function createUiEventAnalyzer({source,routes}) {
       const {node:n,env}=value(p);step(n);
       if(ts.isCallExpression(n)){
         const imp=plugin(n.expression);if(imp?.spec==='react'&&imp.name==='useCallback'&&n.arguments.length===2)return invoke(pointer(n.arguments[0],env),args);
+        if(ts.isPropertyAccessExpression(n.expression)&&n.expression.name.text==='handleSubmit'&&ts.isIdentifier(n.expression.expression)){
+          const f=decl(n.expression.expression);if(f&&constant(f)&&isHook(f.initializer,'react-hook-form','useForm')){
+            owner('form-submit',n,{form:at(f)});if(n.arguments.length>=1&&n.arguments.length<=2){for(const callback of n.arguments)invoke(pointer(callback,env),[]);
+              if(!f.initializer.arguments.length&&uses(f).every(v=>{const access=v.parent,call=access.parent;if(!ts.isPropertyAccessExpression(access)||access.expression!==v||!ts.isCallExpression(call)||call.expression!==access)return false;return call===n||access.name.text==='register'&&call.arguments.length===1&&ts.isStringLiteralLike(call.arguments[0]);})){effects.push({kind:'event-control',at:at(n),method:'bounded form validation and submit'});return;}
+            }fail(n,'form validation, subscriptions or submit result not closed');
+          }
+        }
       }
+      if(!callable(n)){stateTarget(pointer(n,env));if(propOwners(n,env,args))return;}
       if(!callable(n))fail(n,'unbound callback');
       const ctx=bind(n,args,env);
       run(n.body,ctx);
@@ -158,7 +253,7 @@ export function createUiEventAnalyzer({source,routes}) {
       const query=method==='refetch', opts=hook(receiver,query?'useQuery':'useMutation'),o=opts.node;
       if(!o||!ts.isObjectLiteralExpression(o)||o.properties.some(p=>!ts.isPropertyAssignment(p)||ts.isComputedPropertyName(p.name)))fail(site,'opaque hook options');
       const field=query?'queryFn':'mutationFn', fns=o.properties.filter(p=>p.name.text===field);if(fns.length!==1)fail(site,'no unique explicit '+field);
-      const start=effects.length;traces.push(at(o));invoke(pointer(fns[0].initializer,opts.env),query?[]:args.slice(0,1));
+      owner(query?'query-callback':'mutation-callback',site,{callback:at(fns[0])});const start=effects.length;traces.push(at(o));invoke(pointer(fns[0].initializer,opts.env),query?[]:args.slice(0,1));
       if(!effects.slice(start).some(e=>e.kind==='request'))fail(site,'hook triggered with no proven native request');
       if(args.length>(query?0:1))fail(site,'additional call options');
       for(const prop of o.properties){if(prop===fns[0])continue;
@@ -169,20 +264,35 @@ export function createUiEventAnalyzer({source,routes}) {
     }
     function run(n,env) {
       n=unwrap(n);step(n);
-      if(ts.isBlock(n)){for(const s of n.statements){run(s,env);if(ts.isReturnStatement(s))break;}return;}
-      if(ts.isReturnStatement(n)||ts.isExpressionStatement(n)||ts.isAwaitExpression(n)||ts.isVoidExpression(n)){if(n.expression)run(n.expression,env);return;}
+      if(ts.isBlock(n)){let conditionalExit=false;for(const s of n.statements){const count=effects.length,exit=run(s,env);if(conditionalExit)for(const effect of effects.slice(count))effect.conditional=true;if(exit==='stop')return 'stop';if(exit==='may-stop')conditionalExit=true;}return conditionalExit?'may-stop':undefined;}
+      if(ts.isIfStatement(n)||ts.isConditionalExpression(n)){const condition=n.condition??n.expression;run(condition,env);const yes=n.thenStatement??n.whenTrue,no=n.elseStatement??n.whenFalse;
+        if(condition.kind===ts.SyntaxKind.TrueKeyword)return run(yes,env);if(condition.kind===ts.SyntaxKind.FalseKeyword)return no?run(no,env):undefined;
+        const start=effects.length,a=run(yes,env),b=no&&run(no,env);for(const effect of effects.slice(start))effect.conditional=true;return a==='stop'&&b==='stop'?'stop':a||b?'may-stop':undefined;}
+      if(ts.isBinaryExpression(n)&&[ts.SyntaxKind.EqualsEqualsEqualsToken,ts.SyntaxKind.ExclamationEqualsEqualsToken].includes(n.operatorToken.kind)){run(n.left,env);run(n.right,env);return;}
+      if(ts.isPrefixUnaryExpression(n)&&n.operator===ts.SyntaxKind.ExclamationToken){run(n.operand,env);return;}
+      if(ts.isReturnStatement(n)){if(n.expression)run(n.expression,env);return 'stop';}
+      if(ts.isExpressionStatement(n)||ts.isAwaitExpression(n)||ts.isVoidExpression(n)){if(n.expression)run(n.expression,env);return;}
       if(ts.isVariableStatement(n)){for(const d of n.declarationList.declarations){if(!constant(d)||!ts.isIdentifier(d.name)||!d.initializer)fail(d,'mutable or destructured local');run(d.initializer,env);}return;}
       if(literal(n)||ts.isIdentifier(n)||callable(n))return;
       if(ts.isTemplateExpression(n)){string(pointer(n,env));return;}
+      const browserLocation=x=>ts.isPropertyAccessExpression(x)&&x.name.text==='location'&&ts.isIdentifier(x.expression)&&x.expression.text==='window'&&!decl(x.expression)&&ts.isExternalModule(sf);
+      const documentNavigation=(expr,site)=>{run(expr,env);const url=string(pointer(expr,env));if(!/^\/(?!\/|api(?:[/?#]|$))[\w/-]*(?:[?#][\w=&%.-]*)?$/.test(url))fail(site,'not a literal internal page navigation');effects.push({kind:'navigation',at:at(site),url});};
+      if(ts.isBinaryExpression(n)&&n.operatorToken.kind===ts.SyntaxKind.EqualsToken&&ts.isPropertyAccessExpression(n.left)&&n.left.name.text==='href'&&browserLocation(n.left.expression))return documentNavigation(n.right,n);
+      if(ts.isCallExpression(n)&&ts.isPropertyAccessExpression(n.expression)&&['assign','replace'].includes(n.expression.name.text)&&browserLocation(n.expression.expression)&&n.arguments.length===1)return documentNavigation(n.arguments[0],n);
       if(ts.isObjectLiteralExpression(n)){for(const p of n.properties){if(ts.isShorthandPropertyAssignment(p))continue;if(!ts.isPropertyAssignment(p)||ts.isComputedPropertyName(p.name))fail(p,'opaque request options');run(p.initializer,env);}return;}
-      if(!ts.isCallExpression(n)||n.questionDotToken)fail(n,'unbounded handler expression');
+      if(ts.isPropertyAccessExpression(n)&&['value','checked','key'].includes(n.name.text)&&receiver){const obj=n.expression,ev=n.name.text==='key'?obj:ts.isPropertyAccessExpression(obj)&&['target','currentTarget'].includes(obj.name.text)?obj.expression:null;
+        if(ev&&ts.isIdentifier(ev)&&decl(ev)?.parent===unwrap(attr.initializer?.expression)&&!env.has(decl(ev)))return;}
+      if(!ts.isCallExpression(n))fail(n,'unbounded handler expression');
       const fn=n.expression,args=n.arguments.map(a=>pointer(a,env));
+      stateTarget(pointer(fn,env));
+      fieldOwner(fn);
+      if(n.questionDotToken){if(ts.isIdentifier(fn)||ts.isPropertyAccessExpression(fn)){const d=ts.isIdentifier(fn)?decl(fn):ts.isIdentifier(fn.expression)&&decl(fn.expression);if(d&&(ts.isBindingElement(d)||ts.isParameter(d)))owner('optional-callback',d,{callee:fn.getText()});}fail(n,'optional callback or receiver');}
       for(const a of n.arguments)run(a,env);
       if(ts.isPropertyAccessExpression(fn)){
         const name=fn.name.text;
         if(['mutate','mutateAsync','refetch'].includes(name))return queryAction(pointer(fn.expression,env),name,args,n);
         const d=ts.isIdentifier(fn.expression)&&decl(fn.expression);
-        if(d&&ts.isParameter(d)&&!env.has(d)&&d.parent===unwrap(attr.initializer?.expression)&&/^[a-z]+$/.test(attr.parent.parent.tagName.getText())&&['stopPropagation','preventDefault'].includes(name)&&!args.length){effects.push({kind:'event-control',at:at(n),method:name});return;}
+        if(d&&ts.isParameter(d)&&!env.has(d)&&d.parent===unwrap(attr.initializer?.expression)&&receiver&&['stopPropagation','preventDefault'].includes(name)&&!args.length){effects.push({kind:'event-control',at:at(n),method:name});return;}
       }
       const target=value(pointer(fn,env)), imp=plugin(target.node);
       if(ts.isCallExpression(target.node)&&!target.node.arguments.length&&args.length===1){const nav=plugin(target.node.expression);if(nav?.spec==='react-router-dom'&&nav.name==='useNavigate'){const url=string(args[0]);if(!/^\/(?!\/|api(?:\/|$))[\w/-]*$/.test(url))fail(n,'unknown navigation target');effects.push({kind:'navigation',url,at:at(target.node)});return;}}
@@ -193,6 +303,8 @@ export function createUiEventAnalyzer({source,routes}) {
         else {if(!args.length||args.length>2)fail(n,'unknown fetch arguments');url=string(args[0]);if(args[1]){const o=args[1];if(!ts.isObjectLiteralExpression(o.node)||o.node.properties.some(p=>!ts.isPropertyAssignment(p)||ts.isComputedPropertyName(p.name)||p.name.text==='__proto__'))fail(n,'unknown fetch options');const m=o.node.properties.filter(p=>p.name.text==='method');if(m.length>1)fail(n,'ambiguous method');if(m.length)method=string(pointer(m[0].initializer,o.env));}}
         const match=endpoint(method,url);if(!match)fail(n,'missing or ambiguous server attachment');
         const {route:r,overlaps}=match,record={kind:'request',site:at(n),url,transport:`${method} ${r.path}`,registration:r.at,handler:r.handlerEvidence.at};effects.push(record);
+        const payload=imp?.name==='apiRequest'?args[2]?.node:args[1]?.node.properties?.find(p=>p.name?.text==='body')?.initializer;
+        if(payload)record.payload={at:at(payload),shape:ts.isObjectLiteralExpression(payload)?'object':'expression',...(ts.isObjectLiteralExpression(payload)?{fields:payload.properties.map(p=>p.name?.text??'<spread>')}:{}),outcome:'not witnessed'};
         if(overlaps.length){record.possibleOverlaps=overlaps;fail(n,'opaque route overlaps source attachment');}
         if(!r.inlineEventTarget||r.method!==method)fail(n,'handler implementation or method not bound at registration');
         for(const selector of r.handlerEvidence.discriminators??[]){
@@ -211,10 +323,72 @@ export function createUiEventAnalyzer({source,routes}) {
       }
       invoke(target,args);
     }
+    function fieldOwner(fn){if(!ts.isPropertyAccessExpression(fn)||!['onChange','onBlur'].includes(fn.name.text)||!ts.isIdentifier(fn.expression))return;
+      const field=decl(fn.expression),param=field&&ts.isBindingElement(field)&&field.parent.parent;if(!param||!ts.isParameter(param)||(field.propertyName??field.name).text!=='field'||!callable(param.parent))return;
+      const jsx=param.parent.parent,render=ts.isJsxExpression(jsx)&&jsx.parent;if(!render||!ts.isJsxAttribute(render)||render.name.text!=='render')return;
+      const open=render.parent.parent;if(open.attributes.properties.some(ts.isJsxSpreadAttribute))return;const direct=library(open.tagName);let controller=direct?.spec==='react-hook-form'&&direct.name==='Controller'?open:null;
+      if(!controller){const comp=component(open.tagName),p=comp?.parameters[0],rest=p&&ts.isObjectBindingPattern(p.name)&&p.name.elements.length===1&&p.name.elements[0];if(!rest?.dotDotDotToken||!comp.body)return;
+        const children=[];function walk(n){if(ts.isJsxSelfClosingElement(n)){const imp=library(n.tagName);if(imp?.spec==='react-hook-form'&&imp.name==='Controller'&&n.attributes.properties.length===1){const spread=n.attributes.properties[0];if(ts.isJsxSpreadAttribute(spread)&&ts.isIdentifier(spread.expression)&&decl(spread.expression)===rest)children.push(n);}}ts.forEachChild(n,walk);}walk(comp.body);if(children.length!==1)return;controller=children[0];}
+      const attrs=open.attributes.properties,control=attrs.find(a=>a.name.text==='control')?.initializer?.expression,fieldName=attrs.find(a=>a.name.text==='name')?.initializer,form=control&&ts.isPropertyAccessExpression(control)&&control.name.text==='control'&&ts.isIdentifier(control.expression)&&decl(control.expression);
+      if(form&&constant(form)&&isHook(form.initializer,'react-hook-form','useForm'))owner('controlled-form-field',fn,{controller:at(controller),form:at(form),field:fieldName&&ts.isStringLiteralLike(fieldName)?fieldName.text:null,consumers:uses(form).filter(v=>ts.isPropertyAccessExpression(v.parent)&&['handleSubmit','watch','subscribe'].includes(v.parent.name.text)).map(v=>({kind:v.parent.name.text,at:at(v)}))});
+    }
+    // A second, bounded MAY traversal preserves source edges hidden behind an
+    // unsupported guard/lifecycle callback. It cannot change the strict class.
+    // In particular a dynamic URL is a pattern, not a native attachment.
+    function review(){
+      budget=900;let steps=450;const seen=new Set(),empty=new Map();
+      function attempt(f){try{return f();}catch(e){if(!e.unresolved)throw e;}}
+      function propertyValue(p){if(!p?.node||--steps<0)return;const v=attempt(()=>value(p));if(!v)return;
+        if(!ts.isPropertyAccessExpression(v.node))return v;const obj=propertyValue(pointer(v.node.expression,v.env));if(!obj||!ts.isObjectLiteralExpression(obj.node)||obj.node.properties.some(s=>!ts.isPropertyAssignment(s)||ts.isComputedPropertyName(s.name)))return;
+        const matches=obj.node.properties.filter(s=>s.name.text===v.node.name.text);return matches.length===1?pointer(matches[0].initializer,obj.env):null;}
+      function pattern(p){if(!p?.node)return;const known=attempt(()=>string(p));if(known!==undefined)return known;
+        const v=attempt(()=>value(p));if(!v)return;const n=v.node;if(ts.isTemplateExpression(n))return n.head.text+n.templateSpans.map(s=>(attempt(()=>string(pointer(s.expression,v.env)))??'{dynamic}')+s.literal.text).join('');
+        if(ts.isCallExpression(n)){const i=plugin(n.expression);if(i?.sf?.fileName==='client/src/lib/apiConfig.ts'&&['apiUrl','resolveCanonicalApiRequestUrl'].includes(i.name)&&wrapper(load('client/src/lib/queryClient')))return pattern(pointer(n.arguments[0],v.env));}
+      }
+      function callback(p,args,trail){if(--steps<0||!p?.node)return;const v=attempt(()=>value(p));if(!v)return;const f=v.node;
+        if(ts.isCallExpression(f)){if(isHook(f,'react','useCallback'))return callback(pointer(f.arguments[0],v.env),args,trail);
+          if(ts.isPropertyAccessExpression(f.expression)&&f.expression.name.text==='handleSubmit'&&ts.isIdentifier(f.expression.expression)){const d=decl(f.expression.expression);if(d&&constant(d)&&isHook(d.initializer,'react-hook-form','useForm')){owner('form-submit',f,{form:at(d)});for(const a of f.arguments)callback(pointer(a,v.env),[],trail.concat(at(f)));}}return;}
+        if(trail.length>10)return;
+        if(!callable(f)){if(ts.isIdentifier(f))attempt(()=>stateTarget(v));const root=ts.isPropertyAccessExpression(f)?f.expression:f,d=ts.isIdentifier(root)&&decl(root),param=d&&ts.isBindingElement(d)&&ts.isParameter(d.parent.parent)?d.parent.parent:d&&ts.isParameter(d)?d:null;
+          if(!param||!callable(param.parent)||param.parent.parameters[0]!==param||seen.has(param.parent))return;
+          const key=d===param?(ts.isPropertyAccessExpression(f)?f.name.text:null):(d.propertyName??d.name).text;if(!key)return;const sites=renderedAt(param.parent),opts=[];
+          for(const open of sites.slice(0,40)){const ps=open.attributes.properties,attrs=ps.filter(a=>ts.isJsxAttribute(a)&&a.name.text===key);if(attrs.length===1&&!ps.some(ts.isJsxSpreadAttribute)&&attrs[0].initializer?.expression)opts.push(attrs[0]);}
+          if(opts.length){owner('rendered-callback-owner',d,{prop:key,sites:opts.map(at),knownInstances:sites.length,closedWorld:false});seen.add(param.parent);for(const prop of opts)callback(pointer(prop.initializer.expression,new Map()),args,trail.concat(at(prop)));seen.delete(param.parent);}return;}
+        if(!f.body||seen.has(f))return;seen.add(f);const ctx=new Map(v.env);f.parameters.forEach((param,i)=>{if(args[i]&&ts.isIdentifier(param.name)&&!param.initializer&&!param.dotDotDotToken)ctx.set(param,args[i]);});visit(f.body,ctx,trail.concat(at(f)));seen.delete(f);
+      }
+      function visit(n,env,trail){if(!n||--steps<0||budget<=0||callable(n)||ts.isClassLike(n))return;
+        if(ts.isBlock(n)){for(const s of n.statements){visit(s,env,trail);if(ts.isReturnStatement(s)||ts.isThrowStatement(s))break;}return;}
+        if(ts.isIfStatement(n)||ts.isConditionalExpression(n)){const cond=n.expression??n.condition;visit(cond,env,trail);if(cond.kind!==ts.SyntaxKind.FalseKeyword)visit(n.thenStatement??n.whenTrue,env,trail);if(cond.kind!==ts.SyntaxKind.TrueKeyword)visit(n.elseStatement??n.whenFalse,env,trail);return;}
+        if(!ts.isCallExpression(n)){ts.forEachChild(n,c=>visit(c,env,trail));return;}
+        const args=n.arguments.map(a=>pointer(a,env));fieldOwner(n.expression);for(const a of n.arguments)visit(a,env,trail);
+        const t=attempt(()=>value(pointer(n.expression,env)));if(!t)return;const f=t.node,imp=plugin(f);
+        const native=ts.isIdentifier(f)&&f.text==='fetch'&&!decl(f)&&ts.isExternalModule(f.getSourceFile());
+        if(native||wrapper(imp?.sf)&&['apiRequest','apiFetch','apiFetchBlob'].includes(imp.name)){
+          const api=imp?.name==='apiRequest',o=args[1]?.node,props=o&&ts.isObjectLiteralExpression(o)&&o.properties.every(p=>ts.isPropertyAssignment(p)&&!ts.isComputedPropertyName(p.name)&&p.name.text!=='__proto__')?[...o.properties]:null;
+          const methods=props?.filter(p=>p.name.text==='method'),method=api?(args.length>3?undefined:pattern(args[0])):!o?'GET':methods?.length===0?'GET':methods?.length===1?pattern(pointer(methods[0].initializer,env)):undefined;
+          const url=pattern(args[api?1:0]),payload=api?args[2]?.node:props?.find(p=>p.name.text==='body')?.initializer;
+          const match=method&&url&&!url.includes('{dynamic}')&&endpoint(method,url);
+          const candidates=match?[{transport:method+' '+match.route.path,registration:match.route.at,handler:match.route.handlerEvidence.at}]:[];
+          if(method&&url?.startsWith('/api/')&&url.includes('{dynamic}')){const parts=url.split('?')[0].split('/');for(const r of routes){if(r.method!==method||!r.inlineEventTarget)continue;const ps=r.path.split('/');if(ps.length===parts.length&&ps.every((s,i)=>s===parts[i]||/^:\w+$/.test(s))&&candidates.length<8)candidates.push({transport:r.method+' '+r.path,registration:r.at,handler:r.handlerEvidence?.at});}}
+          owner('possible-request',n,{method:method??null,urlPattern:url??null,body:payload?at(payload):null,candidates,exactSourceAttachment:!!(match&&match.route.inlineEventTarget&&match.route.method===method&&!match.overlaps.length),via:trail,outcome:'not witnessed'});return;
+        }
+        const d=ts.isIdentifier(f)&&decl(f),bind=d&&ts.isBindingElement(d)&&ts.isObjectBindingPattern(d.parent)&&constant(d.parent.parent)&&d.parent.parent.initializer;
+        const method=ts.isPropertyAccessExpression(f)?f.name.text:bind?(d.propertyName??d.name).text:null;
+        const router=isHook(f,'react-router-dom','useNavigate')||d&&ts.isBindingElement(d)&&ts.isArrayBindingPattern(d.parent)&&d.parent.elements[1]===d&&constant(d.parent.parent)&&isHook(d.parent.parent.initializer,'wouter','useLocation');
+        if(router){let dest=args[0]&&propertyValue(args[0]);if(dest&&ts.isCallExpression(dest.node)){const b=propertyValue(pointer(dest.node.expression,dest.env));if(b&&callable(b.node)&&b.node.body&&!ts.isBlock(b.node.body))dest=pointer(b.node.body,b.env);}
+          owner('router-navigation',n,{destination:dest?pattern(dest)??null:null,via:trail});return;}
+        if(['refetch','mutate','mutateAsync'].includes(method)){const q=method==='refetch',obj=attempt(()=>hook(pointer(bind||f.expression,t.env),q?'useQuery':'useMutation'));
+          if(obj?.node&&ts.isObjectLiteralExpression(obj.node)&&obj.node.properties.every(p=>ts.isPropertyAssignment(p)&&!ts.isComputedPropertyName(p.name))){const props=obj.node.properties.filter(p=>p.name.text===(q?'queryFn':'mutationFn'));if(props.length===1){owner(q?'query-callback':'mutation-callback',n,{callback:at(props[0])});callback(pointer(props[0].initializer,obj.env),args,trail.concat(at(n)));}}return;
+        }
+        if(ts.isPropertyAccessExpression(f)&&f.name.text==='focus'&&ts.isPropertyAccessExpression(f.expression)&&f.expression.name.text==='current'&&ts.isIdentifier(f.expression.expression)){const ref=decl(f.expression.expression);if(ref&&constant(ref)&&isHook(ref.initializer,'react','useRef')){const targets=uses(ref).filter(v=>ts.isJsxExpression(v.parent)&&ts.isJsxAttribute(v.parent.parent)&&v.parent.parent.name.text==='ref').map(v=>({tag:v.parent.parent.parent.parent.tagName.getText(),at:at(v)}));owner('focus-ref',n,{ref:at(ref),targets});}}
+        if(f.expression&&ts.isCallExpression(f.expression))visit(f.expression,env,trail);callback(t,args,trail);
+      }
+      callback(pointer(attr.initializer?.expression,empty),[],[]);
+    }
     try {
       if(sf.parseDiagnostics.length)fail(attr,'client parse diagnostics');
       invoke(pointer(attr.initializer?.expression,new Map()),[]);
-      return [effects.some(e=>e.kind==='request')?'ui-native-request':effects.some(e=>e.kind==='navigation')?'ui-navigation':effects.some(e=>e.kind==='display-state')?'ui-display-state':effects.length?'ui-event-control':'ui-callback-no-effect',{effects,via:[...new Set(traces)]}];
-    }catch(e){if(!e.unresolved)throw e;return ['unresolved-event',{reason:e.reason,at:e.site,partial:effects,via:[...new Set(traces)]}];}
+      return [effects.some(e=>e.kind==='request')?'ui-native-request':effects.some(e=>e.kind==='navigation')?'ui-navigation':effects.some(e=>e.kind==='display-state')?'ui-display-state':effects.length?'ui-event-control':'ui-callback-no-effect',{effects,via:[...new Set(traces)],ownership}];
+    }catch(e){if(!e.unresolved)throw e;const via=[...new Set(traces)];if(!sf.parseDiagnostics.length)review();return ['unresolved-event',{reason:e.reason,at:e.site,partial:effects,via,ownership}];}
   };
 }
