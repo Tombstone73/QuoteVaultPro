@@ -1,11 +1,12 @@
-import { and, desc, eq, isNull, or } from 'drizzle-orm';
+import { and, desc, eq, isNull, or, notExists } from 'drizzle-orm';
 import { z } from 'zod';
-import { auditLogs, quoteAttachmentPages, quoteAttachments, quoteLineItems, quotes } from '@shared/schema';
+import { assets, assetLinks, auditLogs, quoteAttachmentPages, quoteAttachments, quoteLineItems, quotes } from '@shared/schema';
 import { EPS_PREVIEW_UNSUPPORTED, isEpsArtwork, isVectorArtwork } from '@shared/artworkPreview';
 import { isPortalFileCategory, normalizePortalFileCategory } from '@shared/portalFileVisibility';
 import { defaultNewProductionArtworkAllocation } from '@shared/artworkAllocation';
 import { db } from '../db';
 import { createHash } from 'node:crypto';
+import { quoteDownloadAccess, quoteFileAccess } from '@shared/quoteFileAccess';
 import { getEffectiveWorkflowState, isQuoteLocked } from '@shared/quoteWorkflow';
 import { assertArtworkHeaderNotExecutable } from '../services/artworkUploadValidation';
 import { afterOperationalCommit } from '../services/operationalDependencyEvents';
@@ -56,9 +57,16 @@ export async function linkCanonicalQuoteArtwork(tx: StaffOperationTransaction, t
 export const quoteArtworkUrl = (quoteId: string, lineId: string | null | undefined, fileId: string) => `/api/quotes/${encodeURIComponent(quoteId)}/${lineId ? `line-items/${encodeURIComponent(lineId)}/files` : 'attachments'}/${encodeURIComponent(fileId)}/download/proxy`;
 
 const lineInput = z.object({ quoteId: id, lineItemId: id }).strict();
+export async function quoteArchiveManifest(actor: StaffOperationActor, quoteId: string) {
+  const quote=await quoteArtworkScope({quoteId,organizationId:actor.organizationId});
+  const rows=await db.select({id:quoteAttachments.id,fileRecordId:quoteAttachments.fileRecordId,fileUrl:quoteAttachments.fileUrl,fileName:quoteAttachments.fileName,line:quoteAttachments.quoteLineItemId}).from(quoteAttachments)
+    .where(and(eq(quoteAttachments.quoteId,quoteId),eq(quoteAttachments.organizationId,actor.organizationId))).orderBy(quoteAttachments.createdAt,quoteAttachments.id);
+  const files=rows.flatMap(r=>quoteFileAccess(r).kind==='canonical' && r.fileRecordId ? [{id:r.id,fileRecordId:r.fileRecordId,filename:r.line?`line-item-${r.line}-${r.fileName}`:r.fileName}] : []);
+  return {files,excluded:rows.length-files.length,downloadName:`Quote-${quote.quoteNumber ?? quoteId}-attachments.zip`};
+}
 export const quoteArtworkArchive = defineStaffRead({ id: 'documents.quoteArtworkArchive', description: 'Open the authenticated ZIP of attachments for one quote.', input: lineInput.pick({ quoteId: true }),
   transports: [{ method: 'GET', path: '/api/quotes/:quoteId/attachments.zip' }], available: () => true,
-  async authorize(actor, i) { await quoteArtworkScope({ ...i, organizationId: actor.organizationId }); }, read: (_actor, i) => ({ authenticatedUrl: `/api/quotes/${encodeURIComponent(i.quoteId)}/attachments.zip` }) });
+  authorize:()=>{}, async read(actor,i) {const manifest=await quoteArchiveManifest(actor,i.quoteId);return {fileCount:manifest.files.length,excluded:manifest.excluded,authenticatedUrl:manifest.files.length?`/api/quotes/${encodeURIComponent(i.quoteId)}/attachments.zip`:null};} });
 
 export async function temporaryLineFiles(actor: StaffOperationActor, lineItemId: string, fileId?: string) {
   return db.select().from(quoteAttachments).where(and(eq(quoteAttachments.organizationId, actor.organizationId), eq(quoteAttachments.uploadedByUserId, actor.userId),
@@ -77,11 +85,12 @@ export const quoteFileLinks = defineStaffRead({ id: 'documents.quoteFileLinks', 
     { method: 'GET', path: '/api/quotes/:quoteId/line-items/:lineItemId/files/:fileId/download' }, { method: 'GET', path: '/api/quotes/:quoteId/line-items/:lineItemId/files/:fileId/download/proxy' },
     { method: 'GET', path: '/api/quotes/:quoteId/line-items/:lineItemId/files/:fileId/assets' }],
   async read(actor, i) { const { row } = await scopedArtwork({ ...i, organizationId: actor.organizationId });
-    return { attachmentId: row.id, fileName: row.fileName, mimeType: row.mimeType, thumbStatus: row.thumbStatus, authenticatedUrl: quoteArtworkUrl(i.quoteId, i.lineItemId, row.id),
-      ...(i.lineItemId && { assetsUrl: `/api/quotes/${encodeURIComponent(i.quoteId)}/line-items/${encodeURIComponent(i.lineItemId)}/files/${encodeURIComponent(row.id)}/assets` }) }; },
+    return { attachmentId: row.id, fileName: row.fileName, mimeType: row.mimeType, thumbStatus: row.thumbStatus, ...quoteDownloadAccess(row, quoteArtworkUrl(i.quoteId, i.lineItemId, row.id)),
+      ...(i.lineItemId && row.fileRecordId && { assetsUrl: `/api/quotes/${encodeURIComponent(i.quoteId)}/line-items/${encodeURIComponent(i.lineItemId)}/files/${encodeURIComponent(row.id)}/assets` }) }; },
 });
 async function thumbnailTarget(actor: StaffOperationActor, i: z.infer<typeof thumbnailInput>, tx?: StaffOperationTransaction) {
   const { row, predicate } = await scopedArtwork({ ...i, organizationId: actor.organizationId }, tx);
+  if (quoteFileAccess(row).kind !== 'canonical') throw new StaffOperationError(400,'Thumbnail generation requires a canonical original');
   const module = await import('../services/thumbnailGenerator');
   if (!module.isThumbnailGenerationEnabled() || !await module.ensureSharp()) throw new StaffOperationError(503, 'Thumbnail generation temporarily unavailable');
   const name = row.originalFilename || row.fileName;
@@ -89,7 +98,7 @@ async function thumbnailTarget(actor: StaffOperationActor, i: z.infer<typeof thu
   if (row.mimeType === 'application/pdf' && !vector) throw new StaffOperationError(501, 'PDF thumbnails are disabled');
   if (!module.isSupportedImageType(row.mimeType, name) && !(vector && !row.thumbError?.startsWith('preview_unsupported'))) throw new StaffOperationError(400, 'Unsupported file type for thumbnail generation');
   const original = row.fileRecordId ? await (await import('../services/storage/CanonicalFileReadResolver')).canonicalFileReadResolver.resolveOriginal(row.fileRecordId) : null;
-  const key = original?.objectKey ?? original?.localPathRef ?? row.fileUrl;
+  const key = original?.objectKey ?? original?.localPathRef;
   const provider = original?.providerType === 'local_filesystem' ? 'local' : original?.providerType ?? row.storageProvider;
   if (!key || !provider || /^https?:\/\//i.test(key)) throw new StaffOperationError(400, 'Attachment missing required storage information');
   return { row, name, predicate, key, provider, module };
@@ -147,7 +156,11 @@ export function removeQuoteArtwork(line: boolean, cleanup: (t: Target, row: Artw
     async execute(actor, i, tx) { const target = { ...i, organizationId: actor.organizationId }; const { row, predicate } = await scopedArtwork(target, tx, true);
       const pages = (await import('../db')).hasQuoteAttachmentPagesTable() === true ? await tx.select({ thumbFileRecordId: quoteAttachmentPages.thumbFileRecordId, thumbKey: quoteAttachmentPages.thumbKey, previewFileRecordId: quoteAttachmentPages.previewFileRecordId, previewKey: quoteAttachmentPages.previewKey }).from(quoteAttachmentPages).where(and(eq(quoteAttachmentPages.organizationId, actor.organizationId), eq(quoteAttachmentPages.attachmentId, row.id))) : [];
       await tx.delete(quoteAttachments).where(predicate);
-      afterOperationalCommit(async () => { await cleanup(target, row, pages); });
+      if ('lineItemId' in i && typeof i.lineItemId === 'string' && quoteFileAccess(row).kind === 'external_link_only') {
+        await tx.delete(assetLinks).where(and(eq(assetLinks.organizationId,actor.organizationId),eq(assetLinks.parentType,'quote_line_item'),eq(assetLinks.parentId,i.lineItemId),eq(assetLinks.assetId,row.id)));
+        await tx.delete(assets).where(and(eq(assets.organizationId,actor.organizationId),eq(assets.id,row.id),isNull(assets.fileRecordId),isNull(assets.fileKey),notExists(tx.select({id:assetLinks.id}).from(assetLinks).where(eq(assetLinks.assetId,assets.id)))));
+      }
+      if (quoteFileAccess(row).kind !== 'external_link_only') afterOperationalCommit(async () => { await cleanup(target, row, pages); });
       return { attachmentId: row.id, removed: true }; },
   });
 }
@@ -163,9 +176,9 @@ export const lineArtwork = defineStaffRead({ id: 'documents.quoteLineArtwork', d
   input: lineInput, transports: [{ method: 'GET', path: '/api/quotes/:quoteId/line-items/:lineItemId/files' }], available: () => true, authorize: () => {},
   async read(actor, i) { const { files, linkedAssets } = await listLineArtwork({ ...i, organizationId: actor.organizationId });
     return { files: files.map(f => ({ attachmentId: f.id, fileName: f.fileName, mimeType: f.mimeType, role: f.productionRole, quantity: f.productionQuantity,
-      groupId: f.productionGroupId, thumbStatus: f.thumbStatus, authenticatedUrl: quoteArtworkUrl(i.quoteId, i.lineItemId, f.id),
-      assetsUrl: `/api/quotes/${encodeURIComponent(i.quoteId)}/line-items/${encodeURIComponent(i.lineItemId)}/files/${encodeURIComponent(f.id)}/assets` })),
-      assets: linkedAssets.map(f => ({ assetId: f.id, fileName: f.fileName, role: f.role, authenticatedUrl: `/api/assets/${encodeURIComponent(f.id)}/download` })) }; },
+      groupId: f.productionGroupId, thumbStatus: f.thumbStatus, ...quoteDownloadAccess(f, quoteArtworkUrl(i.quoteId, i.lineItemId, f.id)),
+      assetsUrl: f.fileRecordId ? `/api/quotes/${encodeURIComponent(i.quoteId)}/line-items/${encodeURIComponent(i.lineItemId)}/files/${encodeURIComponent(f.id)}/assets` : null })),
+      assets: linkedAssets.map(f => ({ assetId: f.id, fileName: f.fileName, role: f.role, ...quoteDownloadAccess({fileRecordId:f.fileRecordId,fileUrl:files.find(row=>row.id===f.id)?.fileUrl ?? f.fileKey}, `/api/assets/${encodeURIComponent(f.id)}/download`) })) }; },
 });
 
 const allocationInput = lineInput.extend({ attachmentId: id, role: z.enum(['artwork', 'reference']), productionQuantity: z.number().int().positive().nullable(), productionGroupId: z.string().trim().min(1).max(200).nullable() });
@@ -187,7 +200,7 @@ export const allocateArtwork = defineStaffProtected({ id: 'documents.allocateQuo
   transports: [{ method: 'PATCH', path: '/api/quotes/:quoteId/line-items/:lineItemId/attachments/:attachmentId/artwork-allocation' }], available: () => true, authorize: () => {}, effects: ['Update the line artwork allocation'],
   async preview(actor, i, tx) { const { row } = await allocationRow(actor, i, tx); const details = { ...i, fileName: row.fileName, previousRole: row.productionRole, previousQuantity: row.productionQuantity, previousGroup: row.productionGroupId, fileRecordId: row.fileRecordId, checksum: row.checksum };
     return { summary: `Set allocation for ${row.fileName}`, revision: JSON.stringify([row.updatedAt, details]), details }; },
-  async execute(actor, i, tx) { const row = await allocateQuoteArtwork(tx, actor, i); return { attachmentId: row.id, authenticatedUrl: quoteArtworkUrl(i.quoteId, i.lineItemId, row.id) }; },
+  async execute(actor, i, tx) { const row = await allocateQuoteArtwork(tx, actor, i); return { attachmentId: row.id, ...quoteDownloadAccess(row,quoteArtworkUrl(i.quoteId, i.lineItemId, row.id)) }; },
 });
 
 async function reviewedOriginal(actor: StaffOperationActor, sourceId: string, tx?: StaffOperationTransaction) {

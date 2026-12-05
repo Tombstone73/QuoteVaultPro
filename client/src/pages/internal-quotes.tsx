@@ -1,3 +1,4 @@
+import { quoteFileAccess } from '@shared/quoteFileAccess';
 import { useState, useMemo, useEffect, Fragment, useRef } from "react";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
@@ -615,6 +616,9 @@ export default function InternalQuotes() {
     try {
       const fileName = attachment.originalFilename || attachment.fileName || 'download';
       const quoteId = attachment.quoteId || fallbackQuoteId;
+      const access = quoteFileAccess(attachment);
+      if (access.referenceUrl) { window.open(access.referenceUrl, '_blank', 'noopener,noreferrer'); return; }
+      if (attachment.fileUrl && access.kind === 'unavailable') throw new Error('Attachment unavailable');
       
       if (!quoteId || !attachment.id) {
         // Fallback: use originalUrl if available
@@ -633,7 +637,8 @@ export default function InternalQuotes() {
       }
       
       // Use proxy endpoint for proper download (with intent parameter for future variants)
-      const proxyUrl = `/api/quotes/${quoteId}/attachments/${attachment.id}/download/proxy?intent=original`;
+      const parent = attachment.quoteLineItemId ? `line-items/${encodeURIComponent(attachment.quoteLineItemId)}/files` : 'attachments';
+      const proxyUrl = `/api/quotes/${encodeURIComponent(quoteId)}/${parent}/${encodeURIComponent(attachment.id)}/download/proxy?intent=original`;
       
       const anchor = document.createElement("a");
       anchor.href = proxyUrl;
@@ -1643,6 +1648,9 @@ export default function InternalQuotes() {
         orderAttachments={modalAttachmentBuckets.quoteLevel}
         lineItemAttachments={modalAttachmentBuckets.lineItemLevel}
         onViewAttachment={(a) => {
+          const access = quoteFileAccess(a);
+          if (access.referenceUrl) { window.open(access.referenceUrl, '_blank', 'noopener,noreferrer'); return; }
+          if (access.kind === 'unavailable') return;
           const index = viewerAttachments.findIndex((att) => att.id === a.id);
           setViewerInitialIndex(Math.max(0, index));
           setAttachmentViewerOpen(true);
@@ -1651,7 +1659,7 @@ export default function InternalQuotes() {
         onDownload={(a) => {
           void handleDownloadAttachment(a);
         }}
-        onDownloadAll={viewerAttachments.length > 0 ? handleDownloadAllZip : undefined}
+        onDownloadAll={viewerAttachments.some(a => quoteFileAccess(a).kind === 'canonical') ? handleDownloadAllZip : undefined}
         onDeleteAttachment={undefined}
         canDelete={false}
         orderId={viewerAttachments[0]?.quoteId || null}

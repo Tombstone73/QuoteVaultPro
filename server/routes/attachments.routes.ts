@@ -1,4 +1,5 @@
-import { quoteReferenceLink, recordNativeQuoteLink } from '../operations/quoteReferenceLink';
+import { enrichQuoteAttachment, quoteOriginalAccess } from '../services/quoteAttachmentAccess';
+import { linkStoredQuoteOriginal, quoteReferenceLink, recordNativeQuoteLink } from '../operations/quoteReferenceLink';
 /**
  * Attachment Routes Module
  * 
@@ -20,7 +21,7 @@ import { selectUploadSource } from '../operations/uploadSource';
 import { assetTicket, assetTransfer, decodeSelection, selectedOriginals, transferDigest, validTransferDigest, type ArchiveManifest, type AssetManifest } from '../operations/staffFileTransfers';
 import { legacyOriginalLocation } from '../services/storage/legacyOriginalLocation';
 import { sendScopedFileArchive } from '../services/storage/scopedFileArchive';
-import { quoteFileLinks, quoteArtworkScope, quoteArtworkArchive, scopedArtwork, quoteVisibility, applyQuoteVisibility, removeQuoteArtwork, allocateArtwork, allocateQuoteArtwork, attachQuoteArtwork, linkCanonicalQuoteArtwork } from '../operations/quoteArtwork';
+import { quoteArchiveManifest, quoteFileLinks, quoteArtworkScope, quoteArtworkArchive, scopedArtwork, quoteVisibility, applyQuoteVisibility, removeQuoteArtwork, allocateArtwork, allocateQuoteArtwork, attachQuoteArtwork, linkCanonicalQuoteArtwork } from '../operations/quoteArtwork';
 import { withOperationalEventScope } from "../services/operationalDependencyEvents";
 import path from "path";
 import { Readable } from "stream";
@@ -269,6 +270,7 @@ export async function registerAttachmentRoutes(
   staffOperationsFor(app).register(quoteDocuments);
   staffOperationsFor(app).register(attachQuoteArtwork);
   staffOperationsFor(app).register(quoteReferenceLink);
+  staffOperationsFor(app).register(linkStoredQuoteOriginal);
   staffOperationsFor(app).register(allocateArtwork);
   staffOperationsFor(app).register(quoteVisibility);
   staffOperationsFor(app).register(quoteArtworkArchive);
@@ -1298,7 +1300,7 @@ export async function registerAttachmentRoutes(
 
       const logOnce = createRequestLogOnce();
       // Enrich each attachment with signed URLs
-      const enrichedFiles = await Promise.all(files.map((f) => enrichAttachmentWithUrls(f, { logOnce })));
+      const enrichedFiles = await Promise.all(files.map((f) => enrichQuoteAttachment(f, { logOnce })));
 
       res.json({ success: true, data: enrichedFiles });
     } catch (error) {
@@ -1316,8 +1318,8 @@ export async function registerAttachmentRoutes(
     try {
       if (Object.hasOwn(req.body ?? {}, 'fileUrl') && req.body.fileUrl != null) {
         const actor = staffActorFromRequest(req);
-        const row = await db.transaction(tx => recordNativeQuoteLink(staffOperationsFor(app), actor, { quoteId: req.params.id }, req.body, tx));
-        return res.json({ success: true, data: await enrichAttachmentWithUrls(row) });
+        const row = await withOperationalEventScope(() => db.transaction(tx => recordNativeQuoteLink(staffOperationsFor(app), actor, { quoteId: req.params.id }, req.body, tx)));
+        return res.json({ success: true, data: await enrichQuoteAttachment(row) });
       }
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
@@ -1719,7 +1721,7 @@ export async function registerAttachmentRoutes(
       const files = await listQuoteAttachments(organizationId, quoteId, includeLineItems === 'true');
 
       const logOnce = createRequestLogOnce();
-      const enrichedFiles = await Promise.all(files.map((f) => enrichAttachmentWithUrls(f, { logOnce })));
+      const enrichedFiles = await Promise.all(files.map((f) => enrichQuoteAttachment(f, { logOnce })));
       return res.json({ success: true, data: enrichedFiles });
     } catch (error) {
       console.error("[QuoteAttachments:GET] Error:", error);
@@ -1814,8 +1816,8 @@ export async function registerAttachmentRoutes(
     try {
       if (Object.hasOwn(req.body ?? {}, 'fileUrl') && req.body.fileUrl != null) {
         const actor = staffActorFromRequest(req);
-        const row = await db.transaction(tx => recordNativeQuoteLink(staffOperationsFor(app), actor, { quoteId: req.params.quoteId }, req.body, tx));
-        return res.json({ success: true, data: await enrichAttachmentWithUrls(row) });
+        const row = await withOperationalEventScope(() => db.transaction(tx => recordNativeQuoteLink(staffOperationsFor(app), actor, { quoteId: req.params.quoteId }, req.body, tx)));
+        return res.json({ success: true, data: await enrichQuoteAttachment(row) });
       }
       const { quoteId } = req.params;
       const organizationId = getRequestOrganizationId(req);
@@ -2006,11 +2008,12 @@ export async function registerAttachmentRoutes(
         const { row: attachment } = await scopedArtwork({ organizationId, quoteId, attachmentId });
 
         // Use resolver to get target file (currently returns original regardless of intent)
-        const resolved = await resolveAttachmentDownloadTarget(attachment, downloadIntent);
-        if (!resolved.objectPath) {
+        const resolved = await quoteOriginalAccess(attachment);
+        if (!resolved.downloadUrl) {
           return res.status(404).json({ error: "File unavailable", availabilityStatus: resolved.availabilityStatus });
         }
-        return res.redirect(`/objects/${resolved.objectPath}?download=1&filename=${encodeURIComponent(resolved.displayFilename)}`);
+        res.setHeader('Referrer-Policy','no-referrer');
+        return res.redirect(resolved.downloadUrl);
       } catch (error: any) {
         console.error("[QuoteAttachments:DOWNLOAD:PROXY] Error:", error);
         if (error instanceof StaffOperationError) return res.status(error.status).json({ error: error.message });
@@ -2046,136 +2049,9 @@ export async function registerAttachmentRoutes(
       if (!organizationId) return res.status(500).json({ message: 'Missing organization context' });
 
       // Verify quote access
-      const quoteRow = await quoteArtworkScope({ organizationId, quoteId });
-
-      // Collect all quote-level attachments
-      const attachmentRows = await db
-        .select({
-          id: quoteAttachments.id,
-          fileRecordId: quoteAttachments.fileRecordId,
-          fileName: quoteAttachments.fileName,
-          originalFilename: quoteAttachments.originalFilename,
-        })
-        .from(quoteAttachments)
-        .where(
-          and(
-            eq(quoteAttachments.quoteId, quoteId),
-            isNull(quoteAttachments.quoteLineItemId),
-            eq(quoteAttachments.organizationId, organizationId)
-          )
-        )
-        .orderBy(quoteAttachments.createdAt);
-
-      // Collect line-item attachment rows
-      const lineItemAttachmentRows = await db
-        .select({
-          id: quoteAttachments.id,
-          fileRecordId: quoteAttachments.fileRecordId,
-          fileName: quoteAttachments.fileName,
-          originalFilename: quoteAttachments.originalFilename,
-          quoteLineItemId: quoteAttachments.quoteLineItemId,
-        })
-        .from(quoteAttachments)
-        .where(
-          and(
-            eq(quoteAttachments.quoteId, quoteId),
-            isNotNull(quoteAttachments.quoteLineItemId),
-            eq(quoteAttachments.organizationId, organizationId)
-          )
-        )
-        .orderBy(quoteAttachments.createdAt);
-
-      // Build file list with paths
-      const files: Array<{ filename: string; objectPath: string }> = [];
-
-      for (const att of attachmentRows) {
-        const resolved = await resolveAttachmentDownloadTarget(att, "original");
-        if (resolved.objectPath) files.push({ filename: resolved.displayFilename, objectPath: resolved.objectPath });
-      }
-
-      for (const att of lineItemAttachmentRows) {
-        const resolved = await resolveAttachmentDownloadTarget(att, "original");
-        const filenameWithLabel = `line-item-${att.quoteLineItemId}/${resolved.displayFilename}`;
-        if (resolved.objectPath) files.push({ filename: filenameWithLabel, objectPath: resolved.objectPath });
-      }
-
-      if (files.length === 0) {
-        return res.status(404).json({ error: 'No attachments found for this quote' });
-      }
-
-      // Stream zip using archiver
-      const archiver = (await import('archiver')).default;
-      const { Readable } = await import('stream');
-      const { promises: fsPromises } = await import('fs');
-      const path = await import('path');
-
-      const archive = archiver('zip', { zlib: { level: 9 } });
-
-      const zipFilename = `Quote-${quoteRow.quoteNumber || quoteId}-attachments.zip`;
-      res.setHeader('Content-Type', 'application/zip');
-      res.setHeader('Content-Disposition', `attachment; filename="${zipFilename}"`);
-
-      archive.on('error', (err: Error) => {
-        console.error('[QuoteAttachmentsZip] Archiver error:', err);
-        if (!res.headersSent) {
-          res.status(500).json({ error: 'Failed to create zip archive' });
-        }
-      });
-
-      archive.pipe(res);
-
-      // Helper to get file stream (mirrors /objects endpoint logic)
-      const resolveLocalStoragePath = (key: string): string => {
-        const root = process.env.FILE_STORAGE_ROOT || './data/uploads';
-        return path.join(root, key);
-      };
-
-      for (const file of files) {
-        try {
-          const keyToTry = file.objectPath;
-          let streamAdded = false;
-
-          // 1) Try Supabase
-          if (isSupabaseConfigured()) {
-            try {
-              const supabaseService = new SupabaseStorageService();
-              const signedUrl = await supabaseService.getSignedDownloadUrl(keyToTry, 3600);
-              const upstream = await fetch(signedUrl);
-              if (upstream.ok) {
-                const body: any = (upstream as any).body;
-                if (body && typeof Readable.fromWeb === 'function') {
-                  const nodeStream = Readable.fromWeb(body);
-                  const safeFilename = file.filename.replace(/[<>:"/\\|?*]/g, '_');
-                  archive.append(nodeStream, { name: safeFilename });
-                  streamAdded = true;
-                }
-              }
-            } catch (supabaseError) {
-              // fall through to local
-            }
-          }
-
-          // 2) Try local filesystem
-          if (!streamAdded) {
-            const localPath = resolveLocalStoragePath(keyToTry);
-            await fsPromises.access(localPath, fsPromises.constants.R_OK);
-            const fs = await import('fs');
-            const nodeStream = fs.createReadStream(localPath);
-            const safeFilename = file.filename.replace(/[<>:"/\\|?*]/g, '_');
-            archive.append(nodeStream, { name: safeFilename });
-            streamAdded = true;
-          }
-
-          if (!streamAdded) {
-            console.warn(`[QuoteAttachmentsZip] Could not resolve file: ${file.filename} (${keyToTry})`);
-          }
-        } catch (err) {
-          console.error(`[QuoteAttachmentsZip] Failed to add ${file.filename}:`, err);
-          // Continue with other files
-        }
-      }
-
-      await archive.finalize();
+      const actor = staffActorFromRequest(req);
+      const manifest = await quoteArchiveManifest(actor,quoteId);
+      return sendScopedFileArchive({ organizationId,...manifest,res });
     } catch (error) {
       console.error('[QuoteAttachmentsZip:GET] Error:', error);
       if (error instanceof StaffOperationError && !res.headersSent) return res.status(error.status).json({ error: error.message });

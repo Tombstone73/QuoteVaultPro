@@ -1,27 +1,27 @@
 import { afterAll, beforeAll, expect, jest, test } from '@jest/globals';
 import { createRequire } from 'node:module';
 import express from 'express';
-import { PgDialect } from 'drizzle-orm/pg-core';
-import { getTableName } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/pg-proxy';
+import { getTableName, getTableColumns } from 'drizzle-orm';
+import { quotes,quoteLineItems,quoteAttachments,assets,assetLinks,storageProviderConfigs,storagePlacements,fileRecords } from '@shared/schema';
 import { StaffOperationRegistry, staffOperationsFor } from '../operations';
 
 // Run Drizzle's actual WHERE predicates against a private memory database. No
 // sockets, provider credentials, uploads, filesystem fixtures or migrations.
 const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite');
 const memory = new DatabaseSync(':memory:');
-const dialect = new PgDialect();
+const fixture = drizzle(async (sql,params) => {
+  const args:unknown[]=[];
+  const statement=memory.prepare(sql.replace(/ for (share|update).*$/i,'').replace(/\$(\d+)/g,(_,n)=>{args.push(params[Number(n)-1]);return '?';}));
+  statement.setReturnArrays(true); return {rows:statement.all(...args)};
+});
+let serial=0;
 const tx: any = {
   transaction: (work: (t: any) => Promise<any>) => work(tx),
-  select: () => ({ from: (table: any) => ({ where: (condition: any) => ({ limit: () => {
-    const { sql, params } = dialect.sqlToQuery(condition);
-    const rows = memory.prepare(`select * from "${getTableName(table)}" where ${sql.replace(/\$\d+/g, '?')} limit 1`).all(...params);
-    return Object.assign(Promise.resolve(rows), { for: () => Promise.resolve(rows) });
-  } }) }) }),
-  insert: (table: any) => ({ values: (row: any) => ({ returning: () => {
-    expect(getTableName(table)).toBe('quote_attachments');
-    memory.prepare('insert into saved(data) values(?)').run(JSON.stringify(row));
-    return [{ ...row, id: 'new-link' }];
-  } }) }),
+  select:fixture.select.bind(fixture), delete:fixture.delete.bind(fixture),
+  insert: (table:any)=>({values:(data:any)=>{const row={...data,id:data.id??`new-${++serial}`};const columns=Object.keys(row).filter(k=>row[k]!==undefined);
+    memory.prepare(`insert into ${getTableName(table)} (${columns.map(k=>table[k].name).join(',')}) values (${columns.map(()=>'?').join(',')})`).run(...columns.map(k=>row[k]));
+    if(table===quoteAttachments)memory.prepare('insert into saved(data) values(?)').run(JSON.stringify(data));return {returning:()=>[row]};}}),
 };
 jest.unstable_mockModule('../db', () => ({ db: tx, pool: {}, hasQuoteAttachmentPagesTable: () => false, hasPageCountStatusColumn: () => false }));
 const registry = new StaffOperationRegistry();
@@ -30,9 +30,10 @@ const actor = { organizationId: 'org', userId: 'user', organizationRole: 'employ
 const target = { quoteId: 'q', lineItemId: 'line' };
 const body = { fileUrl: 'https://print.example.invalid/proof.pdf', fileName: 'proof.pdf', mimeType: 'application/pdf', fileSize: 10 };
 beforeAll(async () => {
-  memory.exec(`create table quotes(id text, organization_id text, status text); insert into quotes values('q','org','draft'),('foreign','other','draft'),('locked','org','active');
-    create table quote_line_items(id text,quote_id text); insert into quote_line_items values('line','q'),('elsewhere','foreign'); create table saved(data text);`);
-  operation = await import('../operations/quoteReferenceLink'); registry.register(operation.quoteReferenceLink);
+  for(const table of [quotes,quoteLineItems,quoteAttachments,assets,assetLinks,storageProviderConfigs,storagePlacements,fileRecords])memory.exec(`create table ${getTableName(table)} (${Object.values(getTableColumns(table)).map(c=>`"${c.name}" ${c.name==='id'?'text primary key':''}`).join(',')})`);
+  memory.exec(`insert into quotes(id,organization_id,status) values('q','org','draft'),('foreign','other','draft'),('locked','org','active');
+    insert into quote_line_items(id,quote_id) values('line','q'),('elsewhere','foreign'); create table saved(data text);`);
+  operation = await import('../operations/quoteReferenceLink'); registry.register(operation.quoteReferenceLink); registry.register(operation.linkStoredQuoteOriginal);
 });
 afterAll(() => memory.close());
 const count = () => memory.prepare('select count(*) as n from saved').get().n;
@@ -45,10 +46,19 @@ test('native and reviewed paths store identical link metadata, rollback without 
     expect(snapshot.preview.details).toMatchObject({ sourceKind: 'external_link_only', bytesVerified: false, ...input });
     expect((await registry.preview(operation.quoteReferenceLink.id, actor, { ...input, fileUrl: body.fileUrl + '?v=2' }, tx)).revision).not.toBe(snapshot.revision);
     expect(count()).toBe(0);
+    await registry.authorizeReceipt(operation.quoteReferenceLink.id,actor,snapshot,tx);
+    await expect(registry.authorizeReceipt(operation.quoteReferenceLink.id,{...actor,organizationId:'other'},snapshot,tx)).rejects.toMatchObject({status:404});
     await operation.recordNativeQuoteLink(registry, actor, target, body, tx);
     await registry.execute(operation.quoteReferenceLink.id, actor, input, tx);
     const [a,b] = memory.prepare('select data from saved').all();
     expect(a).toEqual(b); expect(JSON.parse(a.data)).toMatchObject({ ...body, fileRecordId: null, checksum: null, storageProvider: null, productionQuantity: 1 });
+    const pairs=memory.prepare('select a.id, l.role, a.file_key, a.file_record_id from assets a join asset_links l on a.id=l.asset_id join quote_attachments q on q.id=a.id').all();
+    expect(pairs).toHaveLength(2);expect(pairs[0].id).not.toEqual(pairs[1].id);expect(pairs[0]).toMatchObject({role:'primary',file_key:null,file_record_id:null});
+    const {removeQuoteArtwork}=await import('../operations/quoteArtwork');
+    const remove=removeQuoteArtwork(true,async()=>{}); registry.register(remove);
+    await registry.execute(remove.id,actor,{...target,attachmentId:pairs[0].id},tx);
+    expect(memory.prepare('select id from assets').all()).toEqual([{id:pairs[1].id}]);
+    expect(memory.prepare('select asset_id from asset_links').all()).toEqual([{asset_id:pairs[1].id}]);
     expect(network).not.toHaveBeenCalled();
   } finally { memory.exec('rollback'); network.mockRestore(); }
   expect(count()).toBe(0);
@@ -96,6 +106,35 @@ test('all three mounted POST adapters dispatch the same operation; ordinary gate
     expect(JSON.stringify(result)).toContain('external_link_only');
     expect(dispatch).toHaveBeenCalledTimes(3);
     expect(count()).toBe(3);
+    memory.prepare('insert into quote_attachments(id,organization_id,quote_id,file_url,file_name) values(?,?,?,?,?)').run('existing','org','q',body.fileUrl,'old.pdf');
+    const route=(path:string)=>(app as any)._router.stack.find((l:any)=>l.route?.path===path&&l.route.methods.get).route.stack.at(-1).handle;
+    const req={organizationId:'org',orgRole:'employee',user:{id:'user'},params:{quoteId:'q',attachmentId:'existing'},query:{},get:()=>undefined};
+    const res={json:jest.fn(),status:jest.fn().mockReturnThis(),redirect:jest.fn(),setHeader:jest.fn()};
+    await route('/api/quotes/:quoteId/attachments/:attachmentId/download/proxy')(req,res);
+    expect(res.redirect).toHaveBeenCalledWith(body.fileUrl);
+    await route('/api/quotes/:quoteId/attachments')(req,res);
+    expect(res.json).toHaveBeenCalledWith(expect.objectContaining({data:expect.arrayContaining([expect.objectContaining({id:'existing',sourceKind:'external_link_only',downloadUrl:body.fileUrl})])}));
+    const documents=await ops.read('documents.quoteAttachments',actor,{quoteId:'q'});
+    expect(documents).toContainEqual(expect.objectContaining({attachmentId:'existing',referenceUrl:body.fileUrl,authenticatedUrl:null}));
+    await route('/api/quotes/:quoteId/attachments.zip')(req,res);
+    expect(res.status).toHaveBeenCalledWith(404);
+    expect(await ops.read('documents.quoteArtworkArchive',actor,{quoteId:'q'})).toMatchObject({authenticatedUrl:null,excluded:4});
     expect(fetch).not.toHaveBeenCalled();
   } finally { memory.exec('rollback'); fetch.mockRestore(); dispatch.mockRestore(); }
+});
+
+test('staff legacy /objects input reuses exactly one owned record; no canonical bytes created, no mismatch or ambiguous binding',async()=>{
+  memory.exec('begin');
+  try {
+    memory.exec(`insert into file_records(id,organization_id,lifecycle_state,original_filename,mime_type,size_bytes) values('original','org','stored_hot','proof.pdf','application/pdf',10);
+      insert into storage_provider_configs(id,organization_id,status) values('provider','org','validated');
+      insert into storage_placements(id,file_record_id,provider_config_id,placement_role,placement_state,object_key) values('p','original','provider','canonical','active','stored/proof.pdf');`);
+    const request={...body,fileUrl:'/objects/stored/proof.pdf'};
+    const row=await operation.recordNativeQuoteLink(registry,actor,{quoteId:'q'},request,tx);
+    expect(row).toMatchObject({fileRecordId:'original',fileName:'proof.pdf',sizeBytes:10});
+    await expect(operation.recordNativeQuoteLink(registry,actor,{quoteId:'q'},{...request,fileSize:11},tx)).rejects.toMatchObject({status:409});
+    memory.exec("insert into storage_placements(id,file_record_id,provider_config_id,placement_role,placement_state,object_key) values('dup','original','provider','canonical','active','stored/proof.pdf')");
+    await expect(operation.recordNativeQuoteLink(registry,actor,{quoteId:'q'},request,tx)).rejects.toMatchObject({status:400});
+    expect(count()).toBe(1); expect(memory.prepare('select count(*) n from file_records').get().n).toBe(1);
+  } finally {memory.exec('rollback');}
 });

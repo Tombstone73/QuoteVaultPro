@@ -1,3 +1,4 @@
+import { enrichQuoteAttachment, quoteOriginalAccess } from '../services/quoteAttachmentAccess';
 import { recordNativeQuoteLink } from '../operations/quoteReferenceLink';
 import { isEpsArtwork } from '@shared/artworkPreview';
 /**
@@ -93,11 +94,16 @@ export function registerQuoteLineItemFileRoutes(
 
       // Enrich each attachment with signed URLs
       const logOnce = createRequestLogOnce();
-      const enrichedFiles = await Promise.all(files.map((f) => enrichAttachmentWithUrls(f, { logOnce })));
+      const enrichedFiles = await Promise.all(files.map((f) => enrichQuoteAttachment(f, { logOnce })));
 
       // PHASE 2: Include linked assets with enriched URLs
       const { enrichAssetsWithRoles } = await import('../services/assets/enrichAssetWithUrls');
-      const enrichedAssets = await enrichAssetsWithRoles(linkedAssets);
+      const enrichedAssets = await Promise.all(linkedAssets.map(async asset => {
+        if (asset.fileRecordId) return (await enrichAssetsWithRoles([asset]))[0];
+        const reference = files.find(row => row.id === asset.id) ?? files.find(row => !row.fileRecordId && row.fileUrl === asset.fileKey);
+        const access = await enrichQuoteAttachment({ ...asset, fileUrl:reference?.fileUrl ?? null });
+        return { ...access, fileKey:null };
+      }));
 
       console.log(`[LineItemFiles:GET] Found ${files.length} files + ${linkedAssets.length} assets for line item ${lineItemId}`);
       res.json({ success: true, data: enrichedFiles, assets: enrichedAssets });
@@ -122,7 +128,7 @@ export function registerQuoteLineItemFileRoutes(
 
       // Enrich each attachment with signed URLs
       const logOnce = createRequestLogOnce();
-      const enrichedFiles = await Promise.all(files.map((f) => enrichAttachmentWithUrls(f, { logOnce })));
+      const enrichedFiles = await Promise.all(files.map((f) => enrichQuoteAttachment(f, { logOnce })));
 
       console.log(`[LineItemFiles:GET:Temp] Found ${files.length} files for temp line item ${lineItemId}`);
       res.json({ success: true, data: enrichedFiles });
@@ -137,8 +143,8 @@ export function registerQuoteLineItemFileRoutes(
     try {
       if (Object.hasOwn(req.body ?? {}, 'fileUrl') && req.body.fileUrl != null) {
         const actor = staffActorFromRequest(req);
-        const row = await db.transaction(tx => recordNativeQuoteLink(staffOperationsFor(app), actor, { quoteId: req.params.quoteId, lineItemId: req.params.lineItemId }, req.body, tx));
-        return res.json({ success: true, data: await enrichAttachmentWithUrls(row) });
+        const row = await withOperationalEventScope(() => db.transaction(tx => recordNativeQuoteLink(staffOperationsFor(app), actor, { quoteId: req.params.quoteId, lineItemId: req.params.lineItemId }, req.body, tx)));
+        return res.json({ success: true, data: await enrichQuoteAttachment(row) });
       }
       const { quoteId, lineItemId } = req.params;
       const organizationId = getRequestOrganizationId(req);
@@ -416,7 +422,7 @@ export function registerQuoteLineItemFileRoutes(
 
       const { row: attachment } = await scopedArtwork({ organizationId, quoteId, lineItemId, attachmentId: fileId });
 
-      const resolved = await resolveOriginalFileAccess(attachment, { logOnce: createRequestLogOnce() });
+      const resolved = await quoteOriginalAccess(attachment);
       if (!resolved.downloadUrl) {
         return res.status(404).json({ success: false, error: "File unavailable", availabilityStatus: resolved.availabilityStatus });
       }
@@ -443,7 +449,7 @@ export function registerQuoteLineItemFileRoutes(
 
       const { row: attachment } = await scopedArtwork({ organizationId, quoteId, lineItemId, attachmentId: fileId });
 
-      const resolved = await resolveOriginalFileAccess(attachment, { logOnce: createRequestLogOnce() });
+      const resolved = await quoteOriginalAccess(attachment);
       if (!resolved.downloadUrl) {
         return res.status(404).json({ error: "File unavailable", availabilityStatus: resolved.availabilityStatus });
       }

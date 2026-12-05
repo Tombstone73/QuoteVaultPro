@@ -3,7 +3,7 @@ import { StaffOperationRegistry } from '../operations';
 
 const selects = jest.fn<(...args: any[]) => any>();
 jest.unstable_mockModule('../db', () => ({ db: { select: selects } }));
-jest.unstable_mockModule('../services/proofingService', () => ({ createLineItemProofVersion: jest.fn(), prepareManualProofFile: jest.fn(),
+jest.unstable_mockModule('../services/proofingService', () => ({ cancelProofVersion: jest.fn(), resolveLineItemProofingTruth: jest.fn(), createLineItemProofVersion: jest.fn(), prepareManualProofFile: jest.fn(),
   getProofVersionFile: jest.fn(), listProofingQueue: jest.fn(), markProofVersionSent: jest.fn(), recordProofResponse: jest.fn(), resendProofVersion: jest.fn() }));
 jest.unstable_mockModule('../services/proofEmailDelivery', () => ({ claimProofEmailDelivery: jest.fn(), deliverQueuedStaffProof: jest.fn() }));
 const { reviewQuoteUpload, promoteQuoteUpload, quoteDocuments } = await import('../operations/quoteUploads');
@@ -47,7 +47,7 @@ test('upload review prepares a snapshot without mutating; approval and draft can
 });
 
 test('quote documents expose only stable authenticated handles, never stored URLs or bytes', async () => {
-  selects.mockReturnValueOnce(rows([{ id: 'quote' }])).mockReturnValueOnce(rows([{ id: 'upload', fileName: 'proof.pdf',
+  selects.mockReturnValueOnce(rows([{ id: 'quote' }])).mockReturnValueOnce(rows([{ id: 'upload', fileRecordId:'owned-original', fileName: 'proof.pdf',
     fileUrl: 'private-storage-key', thumbnailUrl: 'signed-secret', bytes: 'base64-secret', customerUploadReviewStatus: 'pending_review' }]));
   const result = await registry.read(quoteDocuments.id, staff, { quoteId: 'quote' });
   expect(result).toMatchObject([{ attachmentId: 'upload', authenticatedUrl: '/api/quotes/quote/attachments/upload/download/proxy', status: 'pending_review' }]);

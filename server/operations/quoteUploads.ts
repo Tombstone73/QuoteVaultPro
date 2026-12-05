@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { quoteAttachments as a, quotes } from '@shared/schema';
 import { db } from '../db';
 import { quoteArtworkUrl } from './quoteArtwork';
+import { quoteDownloadAccess } from '@shared/quoteFileAccess';
 import { promoteCustomerUpload, reviewCustomerUpload } from '../services/customerUploadReview.service';
 import { defineStaffProtected, defineStaffRead, StaffOperationError, type StaffOperationActor, type StaffOperationTransaction } from './index';
 
@@ -22,7 +23,7 @@ export const quoteDocuments = defineStaffRead({ id: 'documents.quoteAttachments'
     const files = await listQuoteAttachments(actor.organizationId, quoteId, includeLineItems);
     return files.map(f => ({ attachmentId: f.id, quoteLineItemId: f.quoteLineItemId, fileName: f.fileName, mimeType: f.mimeType,
       category: f.portalFileCategory, status: f.customerUploadReviewStatus, promotion: f.customerUploadPromotionType,
-      authenticatedUrl: quoteArtworkUrl(quoteId, f.quoteLineItemId, f.id) }));
+      ...quoteDownloadAccess(f, quoteArtworkUrl(quoteId, f.quoteLineItemId, f.id)) }));
   },
 });
 
