@@ -103,13 +103,15 @@ export async function calculateAuthoritativeOrderTax(input: {
 export async function calculateEditableOrderFinancialSnapshot(executor: any, input: {
   organizationId: string;
   orderId: string;
+  proposedLineTotal?: { lineItemId:string; totalPrice:string };
 }) {
   const [order] = await executor.select().from(orders).where(and(
     eq(orders.id, input.orderId),
     eq(orders.organizationId, input.organizationId),
   )).limit(1);
   if (!order) return null;
-  const lines = await executor.select().from(orderLineItems).where(scopedOrderLine(input.orderId, input.organizationId));
+  const storedLines = await executor.select().from(orderLineItems).where(scopedOrderLine(input.orderId, input.organizationId));
+  const lines = input.proposedLineTotal ? storedLines.map((line:typeof orderLineItems.$inferSelect) => line.id===input.proposedLineTotal!.lineItemId ? {...line,totalPrice:input.proposedLineTotal!.totalPrice}:line) : storedLines;
   const { billableLines, totals } = await calculateTaxForLines(executor, {
     organizationId: input.organizationId,
     customerId: order.customerId,

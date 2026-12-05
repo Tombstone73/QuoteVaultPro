@@ -7,8 +7,10 @@ import { Pool } from "pg";
 
 assert.ok(process.env.STAFF_ORDER_RETRY_FIXTURE && process.send, "Start from the disposable parent suite");
 const url = new URL(process.env.TEST_DATABASE_URL);
-const root = realpathSync("node_modules/.cache/inbound-pg-validation/data").replaceAll("\\", "/");
-const marker = JSON.parse(readFileSync("node_modules/.cache/inbound-pg-validation/owner.json", "utf8"));
+const fixtureDir = process.env.PH_PG_FIXTURE_DIRECTORY ?? 'inbound-pg-validation';
+assert.ok(['inbound-pg-validation','order-pg-validation'].includes(fixtureDir));
+const root = realpathSync(`node_modules/.cache/${fixtureDir}/data`).replaceAll("\\", "/");
+const marker = JSON.parse(readFileSync(`node_modules/.cache/${fixtureDir}/owner.json`, "utf8"));
 assert.equal(url.hostname, "127.0.0.1");
 assert.equal(url.pathname, "/printershero_inbound_test");
 assert.deepEqual(marker, { directory: root, port: Number(url.port), database: url.pathname.slice(1) });

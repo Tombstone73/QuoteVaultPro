@@ -173,6 +173,38 @@ test('configured order saved review -> GO -> replay and native staff entry use t
     expect(await db.select().from(schema.lineItemFiles).where(eq(schema.lineItemFiles.orderId,order.id))).toHaveLength(1);
     expect(await db.select().from(schema.invoices).where(eq(schema.invoices.orderId,order.id))).toHaveLength(1);
   }
+  const editable=[(await byLabel(input.header.label))[0],(await byLabel(staffInput.header.label))[0]];
+  const proposal={sourceNodeId:'finishing',kind:'inlineSku',title:'Grommet',qty:2,unitPriceCents:50,amountCents:100,invoiceVisibility:'rollup',effectIndex:0};
+  for(const [index,order] of Array.from(editable.entries())){
+    const [line]=await db.select().from(schema.orderLineItems).where(eq(schema.orderLineItems.orderId,order.id));
+    await db.update(schema.orderLineItems).set({pbv2SnapshotJson:{...(line.pbv2SnapshotJson as object),childItems:[proposal]}}).where(eq(schema.orderLineItems.id,line.id));
+    const price={priceOverrideMode:'override_total_after_margin',priceOverrideValueCents:1100};
+    if(index===0){
+      for(const [op,args] of [['orders.acceptLineComponents',{}],['orders.keepLineSnapshot',{}],['orders.correctLinePricing',price]] as const){
+        const review=await dispatchNativeGoFixture(app,gateway,who,op,{lineItemId:line.id,...args});
+        await review.go().expect(200);await review.go().expect(200);
+      }
+    }else{
+      await request(app).post(`/api/order-line-items/${line.id}/pbv2/components/accept`).send({}).expect(200);
+      await request(app).post(`/api/order-line-items/${line.id}/pbv2/keep-existing`).send({}).expect(200);
+      await request(app).patch(`/api/order-line-items/${line.id}/commercial-pricing`).send(price).expect(200);
+    }
+    const components=await db.select().from(schema.orderLineItemComponents).where(eq(schema.orderLineItemComponents.orderLineItemId,line.id));
+    expect(components).toHaveLength(1);expect(components[0]).toMatchObject({title:'Grommet',amountCents:100,status:'ACCEPTED'});
+    const [revised]=await db.select().from(schema.orderLineItems).where(eq(schema.orderLineItems.id,line.id));
+    expect(revised.totalPrice).toBe('11.00');
+    const correction={reason:'Count verified against completed work',matchesActualCompletedWork:true,data:{quantity:3}};
+    await db.update(schema.orderLineItems).set({workflowState:'in_production'}).where(eq(schema.orderLineItems.id,line.id));
+    if(index===0){const review=await dispatchNativeGoFixture(app,gateway,who,'orders.setTerminalLineStatus',{orderId:order.id,lineItemId:line.id,status:'complete'});
+      expect((await db.select().from(schema.orderLineItems).where(eq(schema.orderLineItems.id,line.id)))[0].workflowState).toBe('in_production');await review.go().expect(200);await review.go().expect(200);
+    }else{await request(app).patch(`/api/orders/${order.id}/line-items/${line.id}/status`).send({status:'complete'}).expect(200);}
+    if(index===0){const review=await dispatchNativeGoFixture(app,gateway,who,'orders.correctCompletedLineMeasurements',{...correction,lineItemId:line.id});
+      expect((await db.select().from(schema.orderLineItems).where(eq(schema.orderLineItems.id,line.id)))[0].quantity).toBe(2);
+      await review.go().expect(200);await review.go().expect(200);
+    }else{await request(app).post(`/api/order-line-items/${line.id}/record-correction`).send(correction).expect(200);}
+    const [corrected]=await db.select().from(schema.orderLineItems).where(eq(schema.orderLineItems.id,line.id));expect(corrected).toMatchObject({quantity:3,workflowState:'completed'});
+    for(const action of ['line_item.commercial_pricing_corrected','line_item.pbv2.keep_existing'])expect(await db.select().from(schema.orderAuditLog).where(and(eq(schema.orderAuditLog.orderId,order.id),eq(schema.orderAuditLog.actionType,action)))).toHaveLength(1);
+  }
   const [cancelTarget]=await byLabel(staffInput.header.label);
   const cancel=await dispatchNativeGoFixture(app,gateway,who,'orders.cancel',{orderId:cancelTarget.id,reason:'test_order'});
   const cancelResponse=await cancel.go();expect({code:cancelResponse.body.error?.code,status:cancelResponse.status}).toEqual({code:undefined,status:200});
@@ -244,7 +276,7 @@ test("rejecting the commercial transaction after its writes rolls back Order, li
   const begin = db.transaction.bind(db);
   let insertedIds: string[] = [];
   const spy = jest.spyOn(db, "transaction").mockImplementationOnce(async run => begin(async tx => {
-    const order = await run(tx) as { id: string; lineItems: { id: string }[] };
+    const {order} = await run(tx) as {order:{ id: string; lineItems: { id: string }[] }};
     const [invoice] = await tx.select().from(schema.invoices).where(eq(schema.invoices.orderId, order.id));
     insertedIds = [order.id, ...order.lineItems.map(line => line.id), invoice.id];
     throw new Error("fixture rejection before commercial commit");
@@ -262,24 +294,31 @@ test("rejecting the commercial transaction after its writes rolls back Order, li
   expect(await db.select().from(schema.invoices).where(eq(schema.invoices.id, insertedIds[3]))).toHaveLength(0);
 });
 
-// Characterization of the existing split commit, pending a separate recovery repair.
-test("an awaited route audit failure is observable after the commercial commit", async () => {
-  const spy = jest.spyOn(storage, "createAuditLog").mockRejectedValueOnce(new Error("fixture route audit rejection"));
+function rejectAuditInsert(step:string) {
+  const begin=db.transaction.bind(db);
+  return jest.spyOn(db,'transaction').mockImplementationOnce(run=>begin(async tx=>{
+    const insert=tx.insert.bind(tx);
+    jest.spyOn(tx,'insert').mockImplementation(((table:typeof schema.auditLogs)=>{
+      const statement=insert(table);
+      if(table===schema.auditLogs){const values=statement.values.bind(statement);statement.values=((v:typeof schema.auditLogs.$inferInsert)=>{
+        if(step==='proof override audit'?v.actionType==='PROOF_APPROVAL_MANUAL_OVERRIDE':v.actionType==='CREATE'&&(step==='route audit'?!!v.newValues:!v.newValues)) throw new Error('fixture transactional audit rejection');
+        return values(v);
+      }) as typeof statement.values;}
+      return statement;
+    }) as typeof tx.insert);
+    return run(tx);
+  }));
+}
+test("route audit failure rolls the unkeyed commercial submission back", async () => {
+  const spy = rejectAuditInsert('route audit');
   const input = fixture("M4 post-commit failure");
   try {
     const response = await post(input).expect(500);
-    expect(response.body).toMatchObject({ code: "ORDER_CREATE_FAILED", error: "fixture route audit rejection" });
+    expect(response.body).toMatchObject({ code: "ORDER_CREATE_FAILED", error: "fixture transactional audit rejection" });
   } finally {
     spy.mockRestore();
   }
-  const [order] = await byLabel(input.label);
-  expect(order.total).toBe("28.00");
-  const lines = await db.select().from(schema.orderLineItems).where(eq(schema.orderLineItems.orderId, order.id));
-  expect(lines).toHaveLength(2);
-  const [invoice] = await db.select().from(schema.invoices).where(eq(schema.invoices.orderId, order.id));
-  expect(invoice).toMatchObject({ status: "billed", issuedAt: expect.anything(), totalCents: 2800 });
-  const audits = await db.select().from(schema.auditLogs).where(eq(schema.auditLogs.entityId, order.id));
-  expect(audits.filter(audit => audit.actionType === "CREATE")).toHaveLength(1);
+  expect(await byLabel(input.label)).toHaveLength(0);
 });
 
 async function expectOneCommercialResult(label: string, expectedId: string, expectedActor = actor) {
@@ -312,39 +351,23 @@ test.each(["canonical audit", "route audit", "proof override audit"])("keyed cre
     await db.update(schema.products).set({ requiresProofApproval: true }).where(eq(schema.products.id, product));
     input.lineItems = input.lineItems.map(line => ({ ...line, requiresProofApproval: false }));
   }
-  let rejections = 0;
-  const realInsert = db.insert.bind(db);
-  const failure = new Error("synthetic post-commit audit rejection");
-  const routeAudit = jest.spyOn(storage, "createAuditLog");
-  if (step === "route audit") routeAudit.mockImplementationOnce(async () => { rejections++; throw failure; });
-  const databaseAudit = jest.spyOn(db, "insert").mockImplementation(((table: typeof schema.auditLogs) => {
-    const statement = realInsert(table);
-    if (table !== schema.auditLogs || step === "route audit") return statement;
-    const values = statement.values.bind(statement);
-    const target = step === "canonical audit" ? "CREATE" : "PROOF_APPROVAL_MANUAL_OVERRIDE";
-    statement.values = ((value: typeof schema.auditLogs.$inferInsert) => {
-      if (value.actionType === target) { rejections++; throw failure; }
-      return values(value);
-    }) as typeof statement.values;
-    return statement;
-  }) as typeof db.insert);
+  const injection=rejectAuditInsert(step);
   try {
+    const rejected=await keyed(input,key).expect(500);
+    expect(rejected.body.error).toBe('fixture transactional audit rejection');
+    expect(await byLabel(input.label)).toHaveLength(0);
     const first = await keyed(input, key).expect(200);
     const id = first.body.data.order.id;
-    expect(first.body).toMatchObject({ success: true, id, data: { followUpWarning: expect.any(String) } });
+    expect(first.body).toMatchObject({ success: true, id });
     const before = await expectOneCommercialResult(input.label, id);
-    expect(before.receipt.followUpVerified).toBe(false);
-    const auditCount = databaseAudit.mock.calls.length;
-    const routeAuditCount = routeAudit.mock.calls.length;
+    expect(before.receipt.followUpVerified).toBe(true);
+    const auditRows=await db.select().from(schema.auditLogs).where(eq(schema.auditLogs.entityId,id));
     const second = await keyed(input, key).expect(200);
-    expect(second.body).toMatchObject({ id, data: { recovered: true, followUpWarning: expect.any(String) } });
+    expect(second.body).toMatchObject({ id, data: { recovered: true } });
     expect(await expectOneCommercialResult(input.label, id)).toEqual(before);
-    expect(rejections).toBe(1);
-    expect(databaseAudit).toHaveBeenCalledTimes(auditCount);
-    expect(routeAudit).toHaveBeenCalledTimes(routeAuditCount);
+    expect(await db.select().from(schema.auditLogs).where(eq(schema.auditLogs.entityId,id))).toEqual(auditRows);
   } finally {
-    databaseAudit.mockRestore();
-    routeAudit.mockRestore();
+    injection.mockRestore();
     if (step === "proof override audit") {
       await db.update(schema.organizations).set({ settings: { preferences: { proofing: { policy: "manual_requested_only" } } } } as Partial<typeof schema.organizations.$inferInsert>).where(eq(schema.organizations.id, org));
       await db.update(schema.products).set({ requiresProofApproval: false }).where(eq(schema.products.id, product));
@@ -394,10 +417,10 @@ test("a lost commit acknowledgment is recovered from the receipt before any foll
     expect(response.body.data).toMatchObject({ recovered: true, followUpWarning: expect.any(String) });
     const id = response.body.id;
     expect((await expectOneCommercialResult(input.label, id)).receipt.followUpVerified).toBe(false);
-    expect(await db.select().from(schema.auditLogs).where(eq(schema.auditLogs.entityId, id))).toHaveLength(0);
+    const audits=await db.select().from(schema.auditLogs).where(eq(schema.auditLogs.entityId,id));expect(audits).toHaveLength(2);
     expect((await keyed(input, key).expect(200)).body.id).toBe(id);
     await expectOneCommercialResult(input.label, id);
-    expect(await db.select().from(schema.auditLogs).where(eq(schema.auditLogs.entityId, id))).toHaveLength(0);
+    expect(await db.select().from(schema.auditLogs).where(eq(schema.auditLogs.entityId, id))).toEqual(audits);
   } finally {
     transaction.mockRestore();
   }
