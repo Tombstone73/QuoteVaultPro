@@ -12,6 +12,8 @@ import { isQuoteLocked } from '@shared/quoteWorkflow';
 import { quoteListOperation, quoteListQuery, adminQuotes, adminQuoteCsv, quoteCsv, quotePdf, projectQuoteRow, internalQuoteRole, quoteTarget } from "../operations/quotes";
 import { quoteDecision, quoteWorkflowRead } from "../operations/quoteWorkflow";
 import { quoteDraftOperations } from "../operations/quoteDrafts";
+import { copyQuoteOperation, deleteQuoteOperation, getListNote, setListNote, transitionQuote, lifecycleQuote, inboundQuoteEvidence } from '../operations/quoteLifecycle';
+import { withOperationalEventScope } from '../services/operationalDependencyEvents';
 import { quoteConfiguration, quoteEditorState } from '../operations/quoteChoices';
 /**
  * quotes.routes.ts
@@ -69,7 +71,7 @@ import { buildProofApprovalManualOverrideAuditEvent } from "@shared/proofApprova
 import { eq, desc, and, inArray, ne, sql } from "drizzle-orm";
 import { storage } from "../storage";
 import { persistQuoteLineOrder } from "../storage/quoteLineOrder.repo";
-import { inboundOrdersRepository } from "../storage/inboundOrders.repo";
+import { inboundOrdersRepository, InboundOrdersRepository } from "../storage/inboundOrders.repo";
 import { getRequestOrganizationId } from "../tenantContext";
 import { calculateQuoteOrderTotals, getOrganizationTaxSettings, type LineItemInput } from "../quoteOrderPricing";
 import {
@@ -276,14 +278,15 @@ async function recalculateQuoteBundleParent(parentLineItemId: string, executor: 
   return updated ?? null;
 }
 
-async function repriceQuotePbv2LineItems(organizationId: string, quoteId: string) {
-  const lineRows = await db
+async function prepareQuoteLineRepricing(organizationId: string, quoteId: string, executor:Pick<typeof db,'select'>) {
+  const lineRows = await executor
     .select()
     .from(quoteLineItems)
-    .where(eq(quoteLineItems.quoteId, quoteId));
+    .where(eq(quoteLineItems.quoteId, quoteId)).orderBy(quoteLineItems.id);
 
   const { priceLineItem } = await import("../services/pricing/PricingService");
 
+  const patches=[];
   for (const line of lineRows) {
     if (line.status === "canceled") continue;
     if (!line.productId) continue;
@@ -328,13 +331,10 @@ async function repriceQuotePbv2LineItems(organizationId: string, quoteId: string
       baseCalculatedTotalCents: pricingResult.lineTotalCents,
     });
 
-    await db
-      .update(quoteLineItems)
-      .set({
+    patches.push({id:line.id,changes:{
         pbv2TreeVersionId: pricingResult.pbv2TreeVersionId,
         pbv2SnapshotJson: pricingResult.pbv2SnapshotJson,
         selectedOptions: pricingResult.pbv2SnapshotJson.selectedOptions || [],
-        pricedAt: new Date(),
         specsJson: effectivePatch.specsJson,
         linePrice: effectivePatch.linePrice.toFixed(2),
         priceBreakdown: {
@@ -344,9 +344,9 @@ async function repriceQuotePbv2LineItems(organizationId: string, quoteId: string
         formulaLinePrice: effectivePatch.formulaLinePrice?.toFixed(2) ?? null,
         priceOverride: null,
         overridePriceCents: effectivePatch.overridePriceCents,
-      })
-      .where(eq(quoteLineItems.id, line.id));
+      }});
   }
+  return patches;
 }
 
 async function syncInboundCompletionForQuote(args: {
@@ -1608,14 +1608,11 @@ export function registerQuoteRoutes(
     }
   });
 
-  app.patch("/api/quotes/:id", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-      const userId = getUserId(req.user);
-      const userRole = normalizeRole(req.actorOrgRole ?? req.orgRole);
-      const isInternalUser = ['owner', 'admin', 'manager', 'employee'].includes(userRole);
-      const { id } = req.params;
+  const legacyHeader=quoteEditorHeaderSchema.extend({customerName:text,subtotal:numeric,taxRate:numeric,taxAmount:numeric,marginPercentage:numeric,discountAmount:numeric,totalPrice:numeric,shippingCents:numeric,status:z.enum(['draft','pending','active','canceled','pending_approval']).optional(),shippingMode:text,validUntil:text,carrier:text,carrierAccountNumber:text,listLabel:text,expectedRevision:z.number().int().positive().optional(),deadlineJson:deadlineDoc}).strict();
+  async function planHeader(a:ReturnType<typeof quoteRequestActor>,id:string,body:z.output<typeof legacyHeader>,tx?:StaffOperationTransaction){
+      const {organizationId,userId}=a;
+      if(tx&&body.status!==undefined)await new InboundOrdersRepository(tx as unknown as typeof db).lockQuoteLinkage(organizationId);
+      const existing=await lifecycleQuote(a,id,tx);
       const {
         customerName,
         subtotal,
@@ -1652,7 +1649,7 @@ export function registerQuoteRoutes(
         expectedRevision,
         tags: rawTags,
         listLabel,
-      } = req.body;
+      } = body;
 
       // Sanitize tags: trim and remove empty strings
       const tags = Array.isArray(rawTags) ? rawTags.map((s: any) => String(s).trim()).filter(Boolean) : rawTags;
@@ -1687,20 +1684,16 @@ export function registerQuoteRoutes(
       });
 
       // Internal users can update any quote, customers only their own
-      const existing = await storage.getQuoteById(organizationId, id, isInternalUser ? undefined : userId);
-      if (!existing) {
-        return res.status(404).json({ message: "Quote not found" });
-      }
 
       const isVisibilityOnlyUpdate =
-        Object.keys(req.body || {}).every((key) => key === "visibleInCustomerPortal" || key === "expectedRevision") &&
+        Object.keys(body).every((key) => key === "visibleInCustomerPortal" || key === "expectedRevision") &&
         visibleInCustomerPortal !== undefined;
 
-      if (!isVisibilityOnlyUpdate && !assertQuoteEditable(res, existing)) return;
+      if(!isVisibilityOnlyUpdate&&isQuoteLocked(getQuoteWorkflowState(existing)))throw new StaffOperationError(409,'Quote is locked');
 
       // If status is being changed, validate the transition
       if (status !== undefined && status !== existing.status) {
-        if (!assertValidTransition(res, existing, status)) return;
+        const from=getQuoteWorkflowState(existing),to=DB_TO_WORKFLOW[status];if(!isValidTransition(from,to))throw new StaffOperationError(403,getTransitionBlockReason(from,to)??'Invalid transition');
       }
 
       // Determine if this is a partial metadata update (shipping, notes, labels, dates)
@@ -1727,12 +1720,12 @@ export function registerQuoteRoutes(
       }
 
       // Check existing line items to ensure the quote has at least one
-      const existingLineItems = await db
+      const existingLineItems = await (tx??db)
         .select()
-        .from(quoteLineItems as any)
-        .where(eq((quoteLineItems as any).quoteId, id));
+        .from(quoteLineItems)
+        .where(eq(quoteLineItems.quoteId,id)).orderBy(quoteLineItems.id);
       if (!existingLineItems || existingLineItems.length === 0) {
-        return res.status(400).json({ message: "At least one line item is required to save a quote." });
+        throw new StaffOperationError(400,'At least one line item is required to save a quote.');
       }
 
       console.log(`[PATCH /api/quotes/${id}] Existing customerName:`, existing.customerName);
@@ -1806,23 +1799,27 @@ export function registerQuoteRoutes(
 
       // Add snapshot data if customer/shipping changed
       Object.assign(updateData, snapshotData);
-      Object.assign(updateData, explicitQuoteShipTo(req.body ?? {}));
+      Object.assign(updateData, explicitQuoteShipTo(body));
 
       if (process.env.NODE_ENV === 'development') {
         console.log(`[PATCH /api/quotes/${id}] updateData keys:`, Object.keys(updateData));
         console.log(`[PATCH /api/quotes/${id}] label value:`, updateData.label);
       }
 
-      if (!userId) return res.status(401).json({ message: 'Authentication required.' });
-      if (expectedRevision !== undefined && (!Number.isSafeInteger(expectedRevision) || expectedRevision < 1)) {
-        return res.status(400).json({ code: "QUOTE_REVISION_INVALID", message: "A positive integer Quote revision is required." });
-      }
+      if(expectedRevision!==undefined&&expectedRevision!==existing.revision)throw new CanonicalQuoteOperationError('QUOTE_STALE','The quote changed after this proposal was prepared.');
+      const refresh=subtotal!==undefined||taxRate!==undefined||taxAmount!==undefined||totalPrice!==undefined||discountAmount!==undefined||shippingCents!==undefined||!isPartialUpdate;
+      const patches=refresh?await prepareQuoteLineRepricing(organizationId,id,tx??db):[];
+      const final={...existing,...updateData};const totals=refresh?calculateQuoteAggregateTotals({lineItems:existingLineItems.map(l=>({...l,...patches.find(p=>p.id===l.id)?.changes})),discountAmount:final.discountAmount,taxRate:final.taxRate,shippingCents:final.shippingCents}):null;
+      const [previousNote]=normalizedListLabel!==undefined?await (tx??db).select().from(quoteListNotes).where(and(eq(quoteListNotes.organizationId,organizationId),eq(quoteListNotes.quoteId,id))):[];
+      const details={quoteId:id,revision:existing.revision,changes:updateData,totals,repriced:patches.map(p=>({id:p.id,linePrice:p.changes.linePrice,tree:p.changes.pbv2TreeVersionId})),listNote:normalizedListLabel===undefined?null:{previous:previousNote??null,next:normalizedListLabel},inbound:status!==undefined&&status!==existing.status?await inboundQuoteEvidence(a,id,tx):[]};
+      return {details,async apply(db:StaffOperationTransaction){
       let updatedQuote = await canonicalQuoteOperations.updateEditableHeader({
         organizationId,
         actorUserId: userId,
         quoteId: id,
         changes: updateData,
         expectedRevision: expectedRevision ?? existing.revision,
+        transaction:db,
       });
 
       if (
@@ -1833,7 +1830,7 @@ export function registerQuoteRoutes(
           await db.insert(auditLogs).values({
             organizationId,
             userId: userId ?? null,
-            userName: getAuditUserName(req.user),
+             userName:a.email,
             actionType: "UPDATE",
             entityType: "quote",
             entityId: id,
@@ -1845,7 +1842,7 @@ export function registerQuoteRoutes(
             newValues: { visibleInCustomerPortal: Boolean(updatedQuote.visibleInCustomerPortal) },
           });
         } catch (auditError) {
-          console.error("[QuoteVisibility] Failed to audit portal visibility change:", auditError);
+          throw auditError;
         }
       }
 
@@ -1859,8 +1856,8 @@ export function registerQuoteRoutes(
         !isPartialUpdate;
 
       if (shouldRefreshAggregateTotals) {
-        await repriceQuotePbv2LineItems(organizationId, id);
-        const refreshedTotals = await refreshQuoteAggregateTotals(organizationId, id);
+        for(const p of patches)await db.update(quoteLineItems).set({...p.changes,pricedAt:new Date()}).where(and(eq(quoteLineItems.quoteId,id),eq(quoteLineItems.id,p.id)));
+        const refreshedTotals = await refreshQuoteAggregateTotals(organizationId, id,db);
         if (refreshedTotals) {
           updatedQuote = {
             ...updatedQuote,
@@ -1870,7 +1867,7 @@ export function registerQuoteRoutes(
       }
 
       if (status !== undefined && status !== existing.status) {
-        await syncInboundCompletionForQuote({
+        if(updatedQuote.status!=='draft')await new InboundOrdersRepository(db as any).markLinkedQuoteCompleted({
           organizationId,
           quoteId: id,
           actorUserId: userId ?? null,
@@ -1908,8 +1905,7 @@ export function registerQuoteRoutes(
             });
           }
         } catch (listNoteError) {
-          console.error(`[PATCH /api/quotes/${id}] Failed to upsert quote_list_notes:`, listNoteError);
-          // Don't fail the whole request if list note update fails
+          throw listNoteError;
         }
       } else if (process.env.NODE_ENV === 'development') {
         console.log(`[PATCH /api/quotes/${id}] No listLabel/tags to upsert (undefined)`);
@@ -1919,10 +1915,17 @@ export function registerQuoteRoutes(
 
       // Repricing and snapshot work may advance the database-owned revision
       // again after the canonical header write. Return the authoritative row.
-      const persistedQuote = await storage.getQuoteById(organizationId, id, isInternalUser ? undefined : userId);
-      if (!persistedQuote) return res.status(404).json({ message: "Quote not found after update" });
-      res.json(persistedQuote);
+      const persistedQuote=await new QuotesRepository(db).getQuoteById(organizationId,id,internalQuoteRole(a.organizationRole)?undefined:userId);
+      if(!persistedQuote)throw new StaffOperationError(404,'Quote not found after update');
+      return projectQuoteRow(persistedQuote);
+      }};
+  }
+  const pinnedHeader=new WeakMap<StaffOperationTransaction,Awaited<ReturnType<typeof planHeader>>>();
+  const patchHeader=defineStaffProtected({id:'quotes.header_update',version:'1',description:'Save legacy quote header fields, pricing, shipping, status or visibility.',effects:['Update the quote and audit header and portal visibility changes','Reprice eligible lines and refresh totals when required','Replace supplied list flags and complete applicable inbound records'],input:quoteTarget.extend({changes:legacyHeader}),available:()=>true,authorize:async(a,i,tx)=>{await lifecycleQuote(a,i.quoteId,tx&&i.changes.status===undefined?tx:undefined);},transports:[{method:'PATCH',path:'/api/quotes/:id'}],async preview(a,i,tx){const p=await planHeader(a,i.quoteId,i.changes,tx);if(tx)pinnedHeader.set(tx,p);return {revision:String(p.details.revision),summary:'Update quote header',details:projectQuoteRow(p.details)};},async execute(a,i,tx){const p=pinnedHeader.get(tx)??await planHeader(a,i.quoteId,i.changes,tx);pinnedHeader.delete(tx);return p.apply(tx);}});operations.register(patchHeader);
+  app.patch('/api/quotes/:id',isAuthenticated,tenantContext,async(req:any,res)=>{
+    try{return res.json(await withOperationalEventScope(()=>lineTransport(patchHeader,req,{quoteId:req.params.id,changes:legacyHeader.strip().parse(req.body)}),{origin:'staff'}));
     } catch (error) {
+      if(error instanceof StaffOperationError)return res.status(error.status).json({message:error.message});
       if (error instanceof CanonicalQuoteOperationError) {
         return res.status(error.code === "QUOTE_NOT_FOUND" ? 404 : 409).json({ success: false, code: error.code, message: error.message });
       }
@@ -1940,219 +1943,26 @@ export function registerQuoteRoutes(
     }
   });
 
-  app.delete("/api/quotes/:id", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-      const userId = getUserId(req.user);
-      const userRole = normalizeRole(req.actorOrgRole ?? req.orgRole);
-      const isInternalUser = ['owner', 'admin', 'manager', 'employee'].includes(userRole);
-      const { id } = req.params;
-
-      // Internal users can delete any quote, customers only their own
-      const existing = await storage.getQuoteById(organizationId, id, isInternalUser ? undefined : userId);
-      if (!existing) {
-        return res.status(404).json({ message: "Quote not found" });
-      }
-
-      if (!assertQuoteEditable(res, existing)) return;
-
-      await storage.deleteQuote(organizationId, id);
-      res.json({ success: true });
-    } catch (error) {
-      console.error("Error deleting quote:", error);
-      res.status(500).json({ message: "Failed to delete quote" });
-    }
-  });
+  const duplicate=copyQuoteOperation(false),revise=copyQuoteOperation(true);
+  for(const op of [duplicate,revise,deleteQuoteOperation,getListNote,setListNote,transitionQuote])operations.register(op);
+  const lifecycleRoute=(op:typeof duplicate|typeof deleteQuoteOperation|typeof getListNote|typeof setListNote|typeof transitionQuote)=>async(req:any,res:import('express').Response)=>{
+    try {const input={...(req.method==='POST'&&op!==revise||req.method==='PUT'?req.body:{}),quoteId:req.params.id};
+      if(op===getListNote){const a=quoteRequestActor(req);return res.json(a.organizationRole?await operations.read(op.id,a,input):await getListNote.read(a,input));}
+      return res.json(await withOperationalEventScope(()=>lineTransport(op,req,input),{origin:'staff'}));
+    }catch(e:any){return res.status(e instanceof z.ZodError?400:e.status??e.statusCode??500).json({message:e.message});}
+  };
+  app.delete("/api/quotes/:id", isAuthenticated, tenantContext, lifecycleRoute(deleteQuoteOperation));
 
   // Quote List Notes (list-only annotations - always editable, not affected by quote lock)
-  app.get("/api/quotes/:id/list-note", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-      const { id: quoteId } = req.params;
+  app.get("/api/quotes/:id/list-note", isAuthenticated, tenantContext, lifecycleRoute(getListNote));
 
-      const [note] = await db
-        .select()
-        .from(quoteListNotes)
-        .where(
-          and(
-            eq(quoteListNotes.organizationId, organizationId),
-            eq(quoteListNotes.quoteId, quoteId)
-          )
-        )
-        .limit(1);
-
-      res.json({ listLabel: note?.listLabel || null });
-    } catch (error) {
-      console.error("Error fetching list note:", error);
-      res.status(500).json({ message: "Failed to fetch list note" });
-    }
-  });
-
-  app.put("/api/quotes/:id/list-note", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-      const userId = getUserId(req.user);
-      const { id: quoteId } = req.params;
-      const { listLabel } = req.body;
-
-      // Verify quote exists and belongs to org
-      const quote = await storage.getQuoteById(organizationId, quoteId);
-      if (!quote) {
-        return res.status(404).json({ message: "Quote not found" });
-      }
-
-      // Upsert list note (always allowed, not affected by quote lock)
-      const [updated] = await db
-        .insert(quoteListNotes)
-        .values({
-          organizationId,
-          quoteId,
-          listLabel: listLabel || null,
-          updatedByUserId: userId,
-          updatedAt: new Date(),
-        })
-        .onConflictDoUpdate({
-          target: [quoteListNotes.organizationId, quoteListNotes.quoteId],
-          set: {
-            listLabel: listLabel || null,
-            updatedByUserId: userId,
-            updatedAt: new Date(),
-          },
-        })
-        .returning();
-
-      res.json({ success: true, listLabel: updated.listLabel });
-    } catch (error) {
-      console.error("Error updating list note:", error);
-      res.status(500).json({ message: "Failed to update list note" });
-    }
-  });
+  app.put("/api/quotes/:id/list-note", isAuthenticated, tenantContext, lifecycleRoute(setListNote));
 
   // ────────────────────────────────────────────────────────────────────────────
   // Quote Workflow / Transitions / Revisioning
   // ────────────────────────────────────────────────────────────────────────────
 
-  app.post("/api/quotes/:id/transition", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-      const userId = getUserId(req.user);
-      if (!userId) return res.status(401).json({ message: "User not authenticated" });
-
-      const userRole = normalizeRole(req.actorOrgRole ?? req.orgRole);
-      const isInternalUser = ['owner', 'admin', 'manager', 'employee'].includes(userRole);
-
-      const { id: quoteId } = req.params;
-
-      // Validate request body
-      const validationResult = transitionRequestSchema.safeParse(req.body);
-      if (!validationResult.success) {
-        return res.status(400).json({
-          error: "Invalid transition request",
-          details: validationResult.error.errors
-        });
-      }
-
-      const { toState, reason, overrideExpired } = validationResult.data;
-
-      // Get organization preferences
-      const preferences = await getOrgPreferences(organizationId);
-      const requireApproval = preferences?.quotes?.requireApproval || false;
-
-      // Permission gate: Only internal users can approve quotes
-      if (toState === 'approved' && !isInternalUser) {
-        return res.status(403).json({
-          error: 'You do not have permission to approve quotes.'
-        });
-      }
-
-      // Get existing quote
-      const quote = await storage.getQuoteById(organizationId, quoteId);
-      if (!quote) {
-        return res.status(404).json({ message: "Quote not found" });
-      }
-
-      // Get current workflow state
-      const currentState = getQuoteWorkflowState(quote);
-
-      // Enforce requireApproval preference: Block draft → sent if approval is required
-      if (requireApproval && currentState === 'draft' && toState === 'sent') {
-        return res.status(403).json({
-          error: 'Quote approval is required before sending. Ask an authorized user to approve, or use Approve & Send.'
-        });
-      }
-
-      // Validate transition
-      if (!isValidTransition(currentState, toState)) {
-        const reason = getTransitionBlockReason(currentState, toState);
-        return res.status(403).json({ error: reason });
-      }
-
-      // Convert workflow state to DB enum
-      let newDbStatus: QuoteStatusDB;
-      try {
-        newDbStatus = workflowStateToDb(toState);
-      } catch (error) {
-        return res.status(400).json({
-          error: `Cannot transition to derived state "${toState}"`
-        });
-      }
-
-      // Special handling for expiration override
-      if (currentState === 'expired' && !overrideExpired) {
-        return res.status(403).json({
-          error: "This quote has expired. Set overrideExpired=true to proceed."
-        });
-      }
-
-      // Update quote status
-      const updatedQuote = await storage.updateQuote(organizationId, quoteId, {
-        status: newDbStatus as any
-      });
-      await syncInboundCompletionForQuote({
-        organizationId,
-        quoteId,
-        actorUserId: userId,
-        quoteStatus: updatedQuote.status,
-        completionSource: "quote_status",
-      });
-
-      // Create timeline event
-      try {
-        await db.insert(auditLogs).values({
-          organizationId,
-          userId,
-          userName: `${req.user.firstName || ''} ${req.user.lastName || ''}`.trim() || req.user.email,
-          actionType: 'UPDATE',
-          entityType: 'quote',
-          entityId: quoteId,
-          entityName: quote.quoteNumber?.toString() || quoteId,
-          description: `Changed status from ${DB_TO_WORKFLOW[quote.status as QuoteStatusDB]} to ${toState}${reason ? ': ' + reason : ''}`,
-          oldValues: { status: quote.status },
-          newValues: { status: newDbStatus },
-        });
-      } catch (timelineError) {
-        console.error('[TRANSITION] Failed to create timeline event:', timelineError);
-        // Continue - don't fail the transition if timeline creation fails
-      }
-
-      res.json({
-        success: true,
-        data: {
-          quote: updatedQuote,
-          previousState: currentState,
-          newState: toState,
-          newDbStatus: newDbStatus,
-        }
-      });
-    } catch (error) {
-      console.error("Error transitioning quote status:", error);
-      res.status(500).json({ message: "Failed to transition quote status" });
-    }
-  });
+  app.post("/api/quotes/:id/transition", isAuthenticated, tenantContext, lifecycleRoute(transitionQuote));
 
   app.get("/api/quotes/:id/workflow", isAuthenticated, tenantContext, async (req: any, res) => {
     try {
@@ -2185,78 +1995,9 @@ export function registerQuoteRoutes(
   app.post('/api/quotes/:id/approve', isAuthenticated, tenantContext, decisionRoute('approve'));
   app.post('/api/quotes/:id/reject', isAuthenticated, tenantContext, decisionRoute('reject'));
 
-  app.post("/api/quotes/:id/duplicate", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
+  app.post("/api/quotes/:id/duplicate", isAuthenticated, tenantContext, lifecycleRoute(duplicate));
 
-      const userId = getUserId(req.user);
-      if (!userId) return res.status(401).json({ message: "Not authenticated" });
-
-      const userRole = normalizeRole(req.actorOrgRole ?? req.orgRole);
-      const isInternalUser = ['owner', 'admin', 'manager', 'employee'].includes(userRole);
-      const sourceQuoteId = req.params.id;
-      const mode = req.body?.mode;
-
-      if (mode !== 'quote_only' && mode !== 'quote_with_artwork') {
-        return res.status(400).json({ message: 'Invalid duplicate mode. Expected quote_only or quote_with_artwork.' });
-      }
-
-      const userName = `${req.user?.firstName || ''} ${req.user?.lastName || ''}`.trim() || req.user?.email || 'Unknown';
-
-      const result = await db.transaction(async (tx) => cloneQuoteToDraft({
-        tx,
-        organizationId,
-        userId,
-        userName,
-        sourceQuoteId,
-        isInternalUser,
-        operation: 'duplicate',
-        includeArtwork: mode === 'quote_with_artwork',
-      }));
-
-      return res.json(result);
-    } catch (error: any) {
-      const status = error?.statusCode || 500;
-      const message = error?.message || 'Failed to duplicate quote';
-      console.error('[Quote:Duplicate] Error:', error);
-      return res.status(status).json({ message });
-    }
-  });
-
-  app.post("/api/quotes/:id/revise", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-
-      const userId = getUserId(req.user);
-      if (!userId) return res.status(401).json({ message: "Not authenticated" });
-
-      const userRole = normalizeRole(req.actorOrgRole ?? req.orgRole);
-      const isInternalUser = ['owner', 'admin', 'manager', 'employee'].includes(userRole);
-      const sourceQuoteId = req.params.id;
-
-      const userName = `${req.user?.firstName || ''} ${req.user?.lastName || ''}`.trim() || req.user?.email || 'Unknown';
-
-      const result = await db.transaction(async (tx) => cloneQuoteToDraft({
-        tx,
-        organizationId,
-        userId,
-        userName,
-        sourceQuoteId,
-        isInternalUser,
-        operation: 'revise',
-        includeArtwork: true,
-      }));
-
-      return res.json(result);
-    } catch (error: any) {
-      const status = error?.statusCode || 500;
-      const message = error?.message || 'Failed to revise quote';
-      console.error('[Quote:Revise] Error:', error);
-      return res.status(status).json({ message });
-    }
-  });
+  app.post("/api/quotes/:id/revise", isAuthenticated, tenantContext, lifecycleRoute(revise));
 
   // ────────────────────────────────────────────────────────────────────────────
   // Quote Line Item CRUD
@@ -2559,18 +2300,8 @@ export function registerQuoteRoutes(
   // Create a TEMPORARY line item not yet tied to a saved quote
   // Used by the quote editor when working on a new quote or when
   // we want a lineItemId immediately for artwork uploads.
-  app.post("/api/line-items/temp", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-      const userId = getUserId(req.user);
-      if (!userId) {
-        return res.status(401).json({ message: "Unauthorized" });
-      }
-
-      const createScope = prepareLineCreateRequest({ organizationId, actorUserId: userId, documentType: "quote_draft", documentId: userId }, req.header("Idempotency-Key"), req.body);
-      const replay = await readLineCreateResult(createScope);
-      if (replay) return res.json({ success: true, data: enrichLineItemWithEffectivePricing(replay as any) });
+  const tempInput=addFields.pick({productId:true,productName:true,variantId:true,variantName:true,productType:true,width:true,height:true,quantity:true,specsJson:true,optionSelectionsJson:true,displayOrder:true,description:true}).extend({quantity:numeric});
+  async function priceTemporary(organizationId:string,input:z.output<typeof tempInput>){
       const {
         productId,
         productName,
@@ -2584,19 +2315,19 @@ export function registerQuoteRoutes(
         optionSelectionsJson,
         displayOrder,
         description,
-      } = req.body;
+      } = input;
 
       if (!productId || typeof productId !== "string") {
-        return res.status(400).json({ message: "productId is required for temporary line items" });
+        throw new StaffOperationError(400,'productId is required for temporary line items');
       }
 
       const productForMeasurement = await storage.getProductById(organizationId, productId);
-      if (!productForMeasurement) return res.status(404).json({ message: "Product not found" });
+      if (!productForMeasurement) throw new StaffOperationError(404,'Product not found');
       const { widthIn: widthNum, heightIn: heightNum } = dimensionsForProductPricing(productForMeasurement, width, height);
       const quantityNum = quantity != null ? Number(quantity) : 1;
 
       if (!Number.isFinite(widthNum) || widthNum <= 0 || !Number.isFinite(heightNum) || heightNum <= 0) {
-        return res.status(400).json({ message: "Invalid dimensions for pricing" });
+        throw new StaffOperationError(400,'Invalid dimensions for pricing');
       }
 
       // Server-authoritative PBV2 pricing - call PricingService directly
@@ -2608,7 +2339,7 @@ export function registerQuoteRoutes(
         quantity: quantityNum,
         widthIn: widthNum,
         heightIn: heightNum,
-        pbv2ExplicitSelections: optionSelectionsJson?.selected || {},
+        pbv2ExplicitSelections: (optionSelectionsJson as any)?.selected || {},
         pbv2TreeVersionIdOverride: undefined, // Always use active tree
       });
 
@@ -2646,14 +2377,19 @@ export function registerQuoteRoutes(
         displayOrder: typeof displayOrder === "number" ? displayOrder : 0,
       };
 
-      const result = await runLineCreateRequest(createScope, (tx) => new QuotesRepository(tx).createTemporaryLineItem(
-        organizationId,
-        userId,
-        validatedLineItem
-      ));
-
-      res.json({ success: true, data: enrichLineItemWithEffectivePricing(result.line as any) });
+      return validatedLineItem;
+  }
+  const pinnedTemp=new WeakMap<StaffOperationTransaction,Awaited<ReturnType<typeof priceTemporary>>>();
+  const tempLine=defineStaffProtected({id:'quotes.temporary_line',version:'1',input:tempInput,description:'Create a priced temporary quote line owned by the current user for draft artwork.',effects:['Create one temporary line; no quote is created or finalized'],transports:[{method:'POST',path:'/api/line-items/temp'}],available:()=>true,authorize:()=>{},
+    async preview(a,i,tx){const priced=await priceTemporary(a.organizationId,i);if(tx)pinnedTemp.set(tx,priced);const {pricedAt,pbv2SnapshotJson,...details}=priced;return {revision:createHash('sha256').update(buildOrderCreationFingerprint(details)).digest('hex'),summary:`Add temporary ${priced.productName} line`,details:projectQuoteRow(details)};},
+    async execute(a,i,tx){const priced=pinnedTemp.get(tx)??await priceTemporary(a.organizationId,i);pinnedTemp.delete(tx);return projectQuoteRow(await new QuotesRepository(tx).createTemporaryLineItem(a.organizationId,a.userId,priced as any));},
+  });operations.register(tempLine);
+  app.post('/api/line-items/temp',isAuthenticated,tenantContext,async(req:any,res)=>{
+    try{const a=quoteRequestActor(req),input=tempInput.strip().parse(req.body);const scope=prepareLineCreateRequest({organizationId:a.organizationId,actorUserId:a.userId,documentType:'quote_draft',documentId:a.userId},req.header('Idempotency-Key'),req.body);
+      const result=await runLineCreateRequest(scope,async tx=>(a.organizationRole?await operations.execute(tempLine.id,a,input,tx):await tempLine.execute(a,input,tx)) as {id:string});
+      res.json({success:true,data:projectQuoteRow(enrichLineItemWithEffectivePricing(result.line as any))});
     } catch (error) {
+      if(error instanceof StaffOperationError || error instanceof z.ZodError)return res.status(error instanceof StaffOperationError?error.status:400).json({message:error.message});
       if ((error as any)?.statusCode) return res.status((error as any).statusCode).json({ message: (error as any).message, code: (error as any).code });
       console.error("Error creating temporary line item:", error);
       if ((error as any)?.code === "PRODUCT_PRICE_NOT_CONFIGURED") {

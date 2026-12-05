@@ -57,8 +57,8 @@ class CanonicalQuoteOperations {
     return input.transaction ? create(input.transaction) : db.transaction(create);
   }
 
-  async updateEditableHeader(input: { organizationId: string; actorUserId: string; quoteId: string; changes: UpdateQuotePayload; expectedRevision?: number; requireDraft?: boolean; auditDescription?: string }) {
-    return db.transaction(async (tx) => {
+  async updateEditableHeader(input: { organizationId: string; actorUserId: string; quoteId: string; changes: UpdateQuotePayload; expectedRevision?: number; requireDraft?: boolean; auditDescription?: string; transaction?:QuoteTransaction }) {
+    const update=async (tx:QuoteTransaction) => {
       // The row lock serializes both header and child-table writers. Check the
       // integer revision under that lock; timestamps lose PostgreSQL precision in JS.
       const [existing] = await tx.select().from(quotes).where(and(eq(quotes.id, input.quoteId), eq(quotes.organizationId, input.organizationId))).for("update").limit(1);
@@ -74,7 +74,8 @@ class CanonicalQuoteOperations {
       const quote = await new QuotesRepository(tx).updateQuote(input.organizationId, input.quoteId, { ...input.changes, ...(identity ? { customerId: identity.customerId, contactId: identity.contactId } : {}) });
       await tx.insert(auditLogs).values({ organizationId: input.organizationId, userId: input.actorUserId, actionType: "UPDATE", entityType: "quote", entityId: quote.id, entityName: quote.displayNumber || quote.quoteNumber?.toString() || quote.id, description: input.auditDescription ?? `Updated quote ${quote.displayNumber || quote.quoteNumber}.` });
       return quote;
-    });
+    };
+    return input.transaction?update(input.transaction):db.transaction(update);
   }
 }
 

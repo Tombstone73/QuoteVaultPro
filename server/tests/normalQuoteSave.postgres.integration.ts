@@ -7,7 +7,6 @@ import { saveNativeGoFixture } from './helpers/nativeGoFixture';
 import { readNativeReview } from '../services/assistant/execution/nativeOperationReview';
 import { runNativeReview } from '../services/assistant/execution/nativeOperationExecution';
 import { deliverQueuedQuoteEmail } from '../services/quotes/quoteEmailQueue';
-import { registerOrderRoutes } from '../routes/orders.routes';
 import type { PgSelectBase } from "drizzle-orm/pg-core";
 import express from "express";
 import request from "supertest";
@@ -194,10 +193,9 @@ describe("Quote customer snapshot contracts", () => {
     };
   }
 
-  test('original forms, conversion and delivery use mounted gateway review and transactional GO', async () => {
+  async function lifecycleFixture(){
     const f=await fixture(), {customer}=await identity(f.organization.id);
     const pass=(req:any,_res:any,next:any)=>{req.organizationId=f.organization.id;req.orgRole='admin';req.user={id:f.user.id,claims:{sub:f.user.id}};next();};
-    await registerOrderRoutes(f.app,{isAuthenticated:pass,tenantContext:pass,isAdmin:pass,isAdminOrOwner:pass});
     const actor={organizationId:f.organization.id,userId:f.user.id,organizationRole:'admin',permissions:['assistant.internal_staff']};
     await db.insert(userOrganizations).values({organizationId:actor.organizationId,userId:actor.userId,role:'admin'});
     await db.insert(organizationAiSettings).values({orgId:actor.organizationId,mode:'printershero_managed',isEnabled:true,assistantEnabled:true});
@@ -213,6 +211,64 @@ describe("Quote customer snapshot contracts", () => {
       expect(confirmed.plan.preview).toMatchObject({title:op,summary:review.snapshot.preview.summary,nativeReview:{operation:op,input:review.snapshot.input,details:review.snapshot.preview.details},sideEffects:review.snapshot.effects,affectedRecords:[]});
       return async()=>{try{return await runNativeReview(ops,actor,conversationId,turn.turnId,review,context,{planId:confirmed.plan.id,expectedVersion:confirmed.plan.version,token:confirmed.token});}catch(error){throw Error(`${op}: ${String(error)}`);}};
     }
+    return {f,customer,ops,actor,prepare,pass};
+  }
+
+  test('remaining quote lifecycle: native HTTP and persisted GO bind revision, list flags, copy state and rollback',async()=>{
+    const {f,customer,ops,actor,prepare}=await lifecycleFixture();
+    const form=staffPayload(f,customer.id);
+    const native=(await request(f.app).post('/api/quotes').send(form).expect(200)).body.data;
+    const chat=(await request(f.app).post('/api/quotes').send(form).expect(200)).body.data;
+    const denied={...actor,organizationRole:'member',userId:randomUUID()};
+    for(const op of ['quotes.delete','quotes.duplicate','quotes.header_update'])await expect(ops.preview(op,denied,{quoteId:chat.id,...(op==='quotes.duplicate'?{mode:'quote_only'}:op==='quotes.header_update'?{changes:{label:'no'}}:{})})).rejects.toMatchObject({status:404});
+    await expect(ops.preview('quotes.set_list_note',denied,{quoteId:chat.id,listLabel:'tenant annotation'})).resolves.toBeDefined();
+    await expect(ops.preview('quotes.revise',actor,{quoteId:chat.id})).rejects.toMatchObject({status:409});
+    const header={label:'Reviewed header',tags:['new','flag']}; const input={quoteId:chat.id,changes:header};
+    const rollback=async(op:string,i:Record<string,unknown>)=>expect(db.transaction(async tx=>{await ops.execute(op,actor,i,tx);throw Error('rollback proof');})).rejects.toThrow('rollback proof');
+    await rollback('quotes.header_update',input);
+    expect((await stored(chat.id)).quote.label).not.toBe(header.label);
+    const stale=await prepare('quotes.header_update',input);
+    await request(f.app).put(`/api/quotes/${chat.id}/list-note`).send({listLabel:'concurrent'}).expect(200);
+    await expect(stale()).rejects.toThrow(/stale|changed/i);
+    const save=await prepare('quotes.header_update',input);
+    await request(f.app).patch(`/api/quotes/${native.id}`).send(header).expect(200);await save();
+    expect((await stored(chat.id)).quote.label).toBe((await stored(native.id)).quote.label);
+    const put=await prepare('quotes.set_list_note',{quoteId:chat.id,listLabel:'Parity'});await put();
+    const note=await request(f.app).put(`/api/quotes/${native.id}/list-note`).send({listLabel:'Parity'}).expect(200);
+    expect(await ops.read('quotes.list_note',actor,{quoteId:chat.id})).toEqual({listLabel:note.body.listLabel});
+    const temporary={productId:f.product.id,quantity:1,width:1,height:1,description:'Temp comparison'};
+    const tmp=await prepare('quotes.temporary_line',temporary);
+    const tmpHttp=await request(f.app).post('/api/line-items/temp').set('Idempotency-Key',`${Date.now()}:${randomUUID()}`).send(temporary).expect(200);
+    await tmp();await tmp();const temporaryRows=await db.select().from(quoteLineItems).where(and(eq(quoteLineItems.createdByUserId,actor.userId),eq(quoteLineItems.isTemporary,true)));
+    expect(temporaryRows).toHaveLength(2);expect(temporaryRows.map(l=>Number(l.linePrice))).toEqual([Number(tmpHttp.body.data.linePrice),Number(tmpHttp.body.data.linePrice)]);
+    await db.delete(quoteLineItems).where(and(eq(quoteLineItems.createdByUserId,actor.userId),eq(quoteLineItems.isTemporary,true)));
+    const copies=async()=>db.select().from(quotes).where(and(eq(quotes.organizationId,actor.organizationId),eq(quotes.customerId,customer.id)));
+    for(const action of ['duplicate','revise']){
+      if(action==='revise'){
+        const tr={toState:'sent'};const go=await prepare('quotes.transition',{quoteId:chat.id,...tr});await rollback('quotes.transition',{quoteId:chat.id,...tr});await go();
+        await request(f.app).post(`/api/quotes/${native.id}/transition`).send(tr).expect(200);
+        await expect(ops.preview('quotes.transition',denied,{quoteId:chat.id,toState:'approved'})).rejects.toMatchObject({status:403});
+        for(const id of [native.id,chat.id])await request(f.app).post(`/api/quotes/${id}/transition`).send({toState:'approved'}).expect(200);
+      }
+      const args=action==='duplicate'?{mode:'quote_with_artwork'}:{};const start=await copies();
+      const go=await prepare(`quotes.${action}`,{quoteId:chat.id,...args});await rollback(`quotes.${action}`,{quoteId:chat.id,...args});expect(await copies()).toHaveLength(start.length);
+      const copy=await request(f.app).post(`/api/quotes/${native.id}/${action}`).send(args).expect(200);await go();await go();
+      const newRows=(await copies()).filter(q=>!start.some(s=>s.id===q.id));expect(newRows).toHaveLength(2);
+      const newChat=newRows.find(q=>q.id!==copy.body.id)!;
+      if(action==='duplicate'){
+        const staleDelete=await prepare('quotes.delete',{quoteId:newChat.id});
+        await db.execute(sql`insert into quote_internal_notes(organization_id,quote_id,note_text) values (${actor.organizationId},${newChat.id},'Concurrent annotation')`);
+        await expect(staleDelete()).rejects.toThrow(/stale|changed/i);
+      }
+      const del=await prepare('quotes.delete',{quoteId:newChat.id});await rollback('quotes.delete',{quoteId:newChat.id});
+      await del();await del();await request(f.app).delete(`/api/quotes/${copy.body.id}`).expect(200);expect(await copies()).toHaveLength(start.length);
+    }
+  });
+
+  test('original forms, conversion and delivery use mounted gateway review and transactional GO', async () => {
+    const {f,customer,ops,actor,prepare,pass}=await lifecycleFixture();
+    const {registerOrderRoutes}=await import('../routes/orders.routes');
+    await registerOrderRoutes(f.app,{isAuthenticated:pass,tenantContext:pass,isAdmin:pass,isAdminOrOwner:pass});
     const {status:_ignored, ...form}=staffPayload(f,customer.id);
     const create=await prepare('quotes.create_form',form);
     const http=await request(f.app).post('/api/quotes').send(form).expect(200);
