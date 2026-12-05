@@ -2,7 +2,8 @@ import type { Express } from 'express';
 import { and, eq, sql } from 'drizzle-orm';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import { inboundOrderEvents as events,userOrganizations,users } from '@shared/schema';
+import { inboundOrderEvents as events,userOrganizations,users,organizations } from '@shared/schema';
+import { isQuarantinedArchive } from './inboundArchiveResolution';
 import { normalizeOrganizationRole } from '@shared/organizationRoleAuthority';
 import { runStaffParse,scanStaffPdf } from './inboundProviderSteps';
 import type { InboundOrderService } from './InboundOrderService';
@@ -28,8 +29,15 @@ export function mountInboundStagedWork(app:Express,ingestion:InboundEmailIngesti
       const s=await repo.readEvidenceState(a.organizationId,i.inboundRecordId);
       const fileId=i.fileId??i.archiveFileId;if(fileId&&!s.files.some(f=>f.id===fileId))throw new StaffOperationError(404,'Attachment not found on this submission');
       if(i.expectedEvidenceFingerprint&&i.expectedEvidenceFingerprint!==s.fingerprint)throw new StaffOperationError(409,'Reviewed evidence has changed');
-      const details={recordId:s.record.id,reference:s.record.externalReference,sourceMessageId:s.record.sourceMessageId,fingerprint:s.fingerprint,files:s.files.map(f=>({id:f.id,filename:f.sourceFilename,status:f.status})),request:i};
-      return {summary,details,revision:hash([details,s.record.updatedAt])};
+      const selected=s.files.find(f=>f.id===fileId),converted=Boolean(s.record.createdOrderId||s.record.createdQuoteId);
+      if(name==='reprocess_email'&&(converted||s.record.sourceType!=='email'))throw new StaffOperationError(409,'Only unconverted email submissions may be reprocessed');
+      if(name==='parse'&&converted)throw new StaffOperationError(409,'Converted records cannot be parsed');
+      if(name==='import_archive'&&(converted||!selected?.fileRecordId||!isQuarantinedArchive(selected)))throw new StaffOperationError(409,'Review the stored quarantined archive first');
+      if(name==='scan_pdf'&&(!selected?.fileRecordId||selected.status==='rejected'||selected.metadataJson?.attachmentState==='blocked_file_type'||(selected.sizeBytes??0)>25*1024*1024))throw new StaffOperationError(409,'File is not eligible for page size analysis');
+      const changesTrust=(name==='trust_email'||name==='trust_file')&&String(i.action).startsWith('trust_');
+      const rules=changesTrust?await Promise.all([repo.listEmailTrustRules(a.organizationId),repo.listEmailIgnoreRules(a.organizationId)]):null;
+      const details={recordId:s.record.id,fingerprint:s.fingerprint,files:s.files.map(f=>({id:f.id,filename:f.sourceFilename,status:f.status})),request:i};
+      return {summary,details,revision:hash([details,s.record.updatedAt,s.record.sourceMessageId,rules?.map(rs=>rs.map(r=>[r.id,r.ruleType,r.ruleValue,r.enabled]).sort((a,b)=>String(a[0]).localeCompare(String(b[0]))))])};
     };
     const eventType='staff_submission.'+name;
     const finish=async(a:StaffOperationActor,i:z.output<S>,submissionId:string,reviewedRevision:string)=>{
@@ -38,8 +46,9 @@ export function mountInboundStagedWork(app:Express,ingestion:InboundEmailIngesti
       const claim=await db.update(events).set({metadataJson:sql`${events.metadataJson} || '{"state":"claimed"}'::jsonb`}).where(and(scope,sql`${events.metadataJson}->>'state'='queued'`)).returning({id:events.id});
       if(!claim.length)return;
       try{
-        const [member]=await db.select({role:userOrganizations.role,accountType:users.accountType}).from(userOrganizations).innerJoin(users,eq(users.id,userOrganizations.userId)).where(and(eq(userOrganizations.organizationId,a.organizationId),eq(userOrganizations.userId,a.userId)));
-        if(!member||member.accountType!=='INTERNAL_USER'||!normalizeOrganizationRole(member.role)||(await inspect(a,i)).revision!==reviewedRevision){await set('stale');return;}
+        const [member]=await db.select({role:userOrganizations.role,accountType:users.accountType}).from(userOrganizations).innerJoin(users,eq(users.id,userOrganizations.userId)).innerJoin(organizations,eq(organizations.id,userOrganizations.organizationId)).where(and(eq(userOrganizations.organizationId,a.organizationId),eq(userOrganizations.userId,a.userId),eq(organizations.deleteState,'active'),eq(organizations.isArchived,false)));
+        if(!member||member.accountType!=='INTERNAL_USER'||!normalizeOrganizationRole(member.role)){await set('stale');return;}
+        try{if((await inspect(a,i)).revision!==reviewedRevision){await set('stale');return;}}catch{await set('stale');return;}
         const outcome=await invoke(a,i);await set(outcome&&typeof outcome==='object'&&'status' in outcome&&typeof outcome.status==='number'&&outcome.status>=400?'failed':'succeeded');
       }catch{await set('uncertain');}
     };

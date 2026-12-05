@@ -1104,10 +1104,7 @@ export function registerInboundOrderRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
 
-      const pricingReviewJson = await service.priceReviewLine({
-        organizationId,
-        lineItem: req.body?.lineItem ?? null,
-      });
+      const pricingReviewJson = await operations.read('inbound.line_pricing',staffActorFromRequest(req),req.body??{});
 
       res.json({ success: true, data: { pricingReviewJson } });
     } catch (error) {
@@ -1118,6 +1115,7 @@ export function registerInboundOrderRoutes(
         return res.status(error.statusCode).json({ message: error.message });
       }
 
+      if(error instanceof StaffOperationError)return res.status(error.status).json({message:error.message});
       console.error("Error pricing inbound review line:", error);
       res.status(500).json({ message: "Failed to calculate inbound review line pricing" });
     }

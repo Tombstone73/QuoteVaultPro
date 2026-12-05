@@ -1322,7 +1322,11 @@ export class InboundOrderService {
       : new CustomerIntelligenceService(repository as any),
   ) {}
 
-  async updateAttachmentClassification(args: InboundAttachmentClassificationUpdateInput): Promise<{
+  async updateAttachmentClassification(args: InboundAttachmentClassificationUpdateInput) {
+    return this.repository.classificationTransaction(repo=>new InboundOrderService(repo).classifyFile(args));
+  }
+
+  private async classifyFile(args: InboundAttachmentClassificationUpdateInput): Promise<{
     file: InboundOrderFile;
     rule: Awaited<ReturnType<typeof inboundOrdersRepository.createAttachmentClassificationRule>> | null;
     warning: string | null;
@@ -1331,6 +1335,8 @@ export class InboundOrderService {
     if (!record) throw new InboundOrderTransitionError("Inbound order record not found.", 404);
     const file = await this.repository.getFile(args.organizationId, args.inboundRecordId, args.fileId);
     if (!file) throw new InboundOrderTransitionError("Inbound attachment not found.", 404);
+
+    if(args.classification==='ARTWORK'&&isUnsafeForArtworkClassification(file))throw new InboundOrderTransitionError('Unsafe or quarantined attachments cannot be classified as usable artwork. Resolve the attachment safety state first.',409);
 
     const reason = `Staff manually classified as ${args.classification}.`;
     const previousMetadata = (file.metadataJson ?? {}) as Record<string, unknown>;
@@ -1360,18 +1366,21 @@ export class InboundOrderService {
       } else if (!args.rule?.matchType || !matchValue) {
         warning = "Classification updated, but the rule matcher was incomplete.";
       } else {
+        const {senderDomain,matchType}=args.rule;
         try {
-          rule = await this.repository.createAttachmentClassificationRule({
+          rule = await this.repository.classificationTransaction(async repo=>{
+          if(!await repo.getCustomer(args.organizationId,customerId))throw new InboundOrderTransitionError('Customer not available for this organization.',404);
+          const learned = await repo.createAttachmentClassificationRule({
             organizationId: args.organizationId,
             customerId,
-            senderDomain: args.rule.senderDomain ?? null,
-            matchType: args.rule.matchType,
+            senderDomain: senderDomain ?? null,
+            matchType,
             matchValue,
             classification: inboundAttachmentClassificationToRuleClassification(args.classification),
             createdByUserId: args.actorUserId,
             enabled: true,
           });
-          await this.repository.createEvent({
+          await repo.createEvent({
             organizationId: args.organizationId,
             inboundRecordId: record.id,
             actorUserId: args.actorUserId,
@@ -1382,18 +1391,18 @@ export class InboundOrderService {
             message: `Created customer attachment classification rule for ${file.sourceFilename || "attachment"}.`,
             metadataJson: {
               fileId: file.id,
-              ruleId: rule.id,
+              ruleId: learned.id,
               customerId,
-              senderDomain: args.rule.senderDomain ?? null,
-              matchType: args.rule.matchType,
+              senderDomain: senderDomain ?? null,
+              matchType,
               matchValue,
               classification: args.classification,
             },
           });
-        } catch (error) {
-          warning = error instanceof Error
-            ? `Classification updated, but the learning rule was not saved: ${error.message}`
-            : "Classification updated, but the learning rule was not saved.";
+          return learned;
+          });
+        } catch {
+          warning = "Classification updated, but the learning rule was not saved.";
         }
       }
     }
@@ -1536,7 +1545,7 @@ export class InboundOrderService {
           continue;
         }
         const result = args.classification === "reset_to_ai"
-          ? await this.resetAttachmentClassification({ ...args, fileId })
+          ? await this.repository.classificationTransaction(repo=>new InboundOrderService(repo).resetAttachmentClassification({ ...args, fileId }))
           : await this.updateAttachmentClassification({
             ...args,
             fileId,
@@ -1550,7 +1559,7 @@ export class InboundOrderService {
           : null);
         if (warning) warnings.push({ fileId, message: warning });
       } catch (error) {
-        errors.push({ fileId, message: error instanceof Error ? error.message : "Attachment classification failed." });
+        errors.push({ fileId, message: error instanceof InboundOrderTransitionError ? error.message : "Attachment classification failed." });
       }
     }
 

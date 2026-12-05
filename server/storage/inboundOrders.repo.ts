@@ -351,6 +351,10 @@ export type ResolveInboundDecisionFlagInput = {
 export class InboundOrdersRepository {
   constructor(private readonly dbInstance = db) {}
 
+  classificationTransaction<T>(run:(repo:InboundOrdersRepository)=>Promise<T>):Promise<T> {
+    return this.dbInstance.transaction(tx=>run(new InboundOrdersRepository(tx as unknown as typeof db)));
+  }
+
   private badgeTransaction<T>(work: (tx: Parameters<Parameters<typeof db.transaction>[0]>[0]) => Promise<T>, origin: OperationalEventOrigin = 'staff'): Promise<T> {
     const run = () => (this.dbInstance.transaction as any)(work) as Promise<T>;
     // A borrowed executor is owned by its caller; never publish before that caller commits.

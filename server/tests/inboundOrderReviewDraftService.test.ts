@@ -1,5 +1,15 @@
 import { beforeEach, describe, expect, jest, test } from "@jest/globals";
 
+// The inbound service owns the payload and transaction; canonical SQL persistence
+// is exercised by inboundEmail.postgres.integration.ts, not this in-memory fixture.
+const transactionWriters = new WeakMap<object,(org:string,payload:unknown)=>Promise<unknown>>();
+const mockCommercialWrite = jest.fn(async (input:{organizationId:string;actorUserId:string;payload:unknown},tx:object)=>{
+  const persist=transactionWriters.get(tx);
+  if(!persist)throw Error('Commercial writer was not bound to the inbound transaction');
+  return persist(input.organizationId,input.payload);
+});
+jest.unstable_mockModule('../services/orders/canonicalOrderOperations',()=>({canonicalOrderOperations:{createCommercialOrder:mockCommercialWrite}}));
+
 jest.unstable_mockModule("../services/pricing/PricingService", () => ({
   priceLineItem: jest.fn(),
 }));
@@ -276,6 +286,10 @@ function makeRepository(record = inboundRecord(), latestAttempt = parseAttempt()
   let eventCounter = 0;
   const repo = {
     getRecord: jest.fn(async () => currentRecord),
+    lockForEvidenceHandling: jest.fn(async (org:string,id:string)=>{
+      if(org!==currentRecord.organizationId||id!==currentRecord.id)throw Error('Fixture evidence scope mismatch');
+      return currentRecord;
+    }),
     getEvidenceState: jest.fn(async () => ({ record: currentRecord, files: [], fingerprint: "unit-evidence" })),
     getSource: jest.fn(async () => null),
     listLineItems: jest.fn(async () => []),
@@ -453,8 +467,10 @@ function makeOrderRepository(overrides: Record<string, any> = {}) {
     }],
     ...overrides.order,
   };
-  return {
-    createOrder: jest.fn(async () => createdOrder),
+  const createOrder=jest.fn(async (_organizationId:string,_payload:unknown)=>createdOrder);
+  const repository = {
+    withExecutor:(tx:object)=>{transactionWriters.set(tx,createOrder);return repository;},
+    createOrder,
     listAllOrderAttachments: jest.fn(async () => []),
     createOrderAttachment: jest.fn(async (attachment: any) => ({
       id: `order_attachment_${attachment.fileRecordId}`,
@@ -472,6 +488,7 @@ function makeOrderRepository(overrides: Record<string, any> = {}) {
     createOrderAuditLog: jest.fn(async (log: any) => ({ id: "audit_1", createdAt: new Date("2026-06-09T12:30:00.000Z"), ...log })),
     createdOrder,
   };
+  return repository;
 }
 
 function requiredPbv2Tree() {
@@ -641,6 +658,7 @@ describe("InboundOrderService editable review draft", () => {
     const safeFile = inboundFile({ id: "file_safe", fileRecordId: null, role: "reference", status: "available", metadataJson: {} });
     const quarantinedFile = inboundFile({ id: "file_quarantined", role: "reference", status: "quarantined", metadataJson: { attachmentState: "scan_pending" } });
     const repo = {
+      classificationTransaction:async(run:(r:unknown)=>Promise<unknown>)=>run(repo),
       getRecord: jest.fn(async () => inboundRecord()),
       getFile: jest.fn(async (_organizationId: string, _inboundRecordId: string, fileId: string) => (
         fileId === safeFile.id ? safeFile : fileId === quarantinedFile.id ? quarantinedFile : null
@@ -3509,7 +3527,7 @@ describe("InboundOrderService editable review draft", () => {
     const transactionalOrderRepo = makeOrderRepository({ order: { id: "order_tx" } });
     const tx = { transaction: jest.fn(async (callback: any) => callback(tx)) };
     (repo as any).transaction = jest.fn(async (callback: any) => callback(tx, repo));
-    (baseOrderRepo as any).withExecutor = jest.fn(() => transactionalOrderRepo);
+    baseOrderRepo.withExecutor = jest.fn((executor:object) => transactionalOrderRepo.withExecutor(executor));
     const service = new InboundOrderService(repo as any, baseOrderRepo as any, mockPriceLineItem);
 
     await prepareReadyDraft(service, {
@@ -3527,7 +3545,8 @@ describe("InboundOrderService editable review draft", () => {
 
     expect(result.orderId).toBe("order_tx");
     expect((repo as any).transaction).toHaveBeenCalledTimes(1);
-    expect((baseOrderRepo as any).withExecutor).toHaveBeenCalledWith(tx);
+    expect((baseOrderRepo as any).withExecutor).toHaveBeenCalledWith(tx,true);
+    expect(mockCommercialWrite).toHaveBeenCalledWith(expect.objectContaining({organizationId:'org_1',actorUserId:'user_1'}),tx);
     expect(baseOrderRepo.createOrder).not.toHaveBeenCalled();
     expect(transactionalOrderRepo.createOrder).toHaveBeenCalledWith("org_1", expect.objectContaining({
       status: "new",
@@ -3545,7 +3564,6 @@ describe("InboundOrderService editable review draft", () => {
     });
     (repo.listFiles as jest.Mock).mockResolvedValue([artwork]);
     (repo as any).transaction = jest.fn(async (callback: any) => callback({}, repo));
-    (orderRepo as any).withExecutor = jest.fn(() => orderRepo);
     (orderRepo.createOrderAttachment as jest.Mock).mockRejectedValue(new Error("Attachment materialization failed"));
     const service = new InboundOrderService(repo as any, orderRepo as any, mockPriceLineItem);
     await prepareReadyDraft(service, {
@@ -3589,7 +3607,6 @@ describe("InboundOrderService editable review draft", () => {
     const { repo, getRecord } = makeRepository();
     const orderRepo = makeOrderRepository();
     (repo as any).transaction = jest.fn(async (callback: any) => callback({}, repo));
-    (orderRepo as any).withExecutor = jest.fn(() => orderRepo);
     (repo.markInboundOrderConvertedToOrder as jest.Mock).mockResolvedValueOnce(null);
     const service = new InboundOrderService(repo as any, orderRepo as any, mockPriceLineItem);
     await prepareReadyDraft(service, {
