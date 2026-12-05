@@ -64,6 +64,31 @@ export function mountPortalPreviewReads(ops: StaffOperationRegistry) {
       return result;
     } });
   const empty = z.object({}).strict();
+  list('statement_pdf', ['statement/pdf'], req => portal.portalArtifactHandle(req, 'statement'));
+  detail('invoice_pdf', 'invoices/:id/pdf', (req,id) => portal.portalArtifactHandle(req,'invoice',id));
+  detail('proof_file', 'proofs/:id/file', (req,id) => portal.portalArtifactHandle(req,'proof',id));
+  for (const kind of ['invoice','order','quote'] as const) {
+    register({id:`portal.preview.${kind}_file`, description:`Select a visible ${kind} file for the signed-in preview browser. Does not download its contents.`,
+      input:z.object({id,fileId:id}).strict(), transports:[get(`${kind}s/:id/files/:fileId`)], available, authorize,
+      read:async (actor,{id,fileId}) => {
+        const handle = await portal.portalArtifactHandle(await requestFor(actor), kind, id, fileId);
+        if (!handle) throw new StaffOperationError(404,'Not found');
+        return handle;
+      } });
+  }
+  register({id:'portal.diagnostics.customer_quotes', description:'Inspect quote linkage for the active preview customer (nonproduction staff only).',
+    input:empty, transports:[get('debug/customer-quotes')],
+    available:async actor => {
+      if (!available(actor) || process.env.NODE_ENV === 'production') return false;
+      try { return portal.portalQuoteDebugStatus(await requestFor(actor)) === 200; } catch { return false; }
+    }, authorize,
+    read:async actor => {
+      const req = await requestFor(actor);
+      const status = portal.portalQuoteDebugStatus(req);
+      if (status !== 200) throw new StaffOperationError(status,'Not available');
+      const {organizationId,customerId} = portal.getPortalScope(req);
+      return portal.getPortalCustomerQuoteDebug(organizationId,customerId);
+    } });
   const start = { browserOnly: true, href: '/customers', instruction: 'Open the customer in this signed-in browser and select Preview Customer Portal.' };
   ops.register(defineStaffRead({ id: 'portal.preview.start_handoff', description: 'Open the staff browser control to start a preview. Does not start or change a session.',
     input: empty, transports: [get('preview/handoff/start')], available: a => a.permissions.includes('assistant.internal_staff'), authorize,

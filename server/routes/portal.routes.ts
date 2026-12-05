@@ -17,6 +17,7 @@ import {
   createPortalGroupedStripePaymentIntent,
   declinePortalQuote,
   getPortalCustomerQuoteDebug,
+  portalQuoteDebugStatus,
   getPortalCustomerStatementPdf,
   getPortalInvoiceFileDownload,
   getPortalInvoicePdf,
@@ -360,16 +361,12 @@ export function registerPortalRoutes(
     }];
 
   function requireNonProductionStaff(req: Request, res: Response, next: () => void) {
-    if (process.env.NODE_ENV === "production") {
+    const status = portalQuoteDebugStatus(req);
+    if (status === 404) {
       return res.status(404).json({ success: false, message: "Not found" });
     }
 
-    const user = (req as any).user;
-    const role = String(user?.role || "").toLowerCase();
-    if (user?.accountType === "PORTAL_CUSTOMER" || role === "customer") {
-      return res.status(403).json({ success: false, message: "Forbidden" });
-    }
-    if (!["owner", "admin", "manager", "employee"].includes(role)) {
+    if (status === 403) {
       return res.status(403).json({ success: false, message: "Forbidden" });
     }
     return next();

@@ -2537,10 +2537,17 @@ export async function confirmPortalGroupedStripePayment(req: Request): Promise<P
   await requirePortalAction(req, "payment");
   return confirmGroupedStripePayment(portalGroupedPaymentAccess(req));
 }
-export async function getPortalInvoicePdf(req: Request, invoiceId: string): Promise<PortalInvoicePdfResult | null> {
+async function visiblePortalInvoicePdf(req: Request, invoiceId: string) {
   const scope = getPortalScope(req);
   const invoice = await getPortalInvoiceForPayment(scope, invoiceId);
   if (!invoice || !isInvoiceCustomerVisible(invoice)) return null;
+  return { scope, invoice };
+}
+
+export async function getPortalInvoicePdf(req: Request, invoiceId: string): Promise<PortalInvoicePdfResult | null> {
+  const selected = await visiblePortalInvoicePdf(req, invoiceId);
+  if (!selected) return null;
+  const {scope, invoice} = selected;
 
   const orderContext = await getInvoiceOrderContext({
     organizationId: scope.organizationId,
@@ -3031,7 +3038,7 @@ export async function getPortalInvoiceFileDownload(req: Request, invoiceId: stri
   return { filename: pdf.filename, mimeType: "application/pdf", bytes: pdf.bytes };
 }
 
-export async function getPortalOrderFileDownload(req: Request, orderId: string, fileId: string): Promise<PortalFileDownloadResult | null> {
+async function selectPortalOrderFile(req: Request, orderId: string, fileId: string) {
   const scope = getPortalScope(req);
   if (fileId.startsWith("lia_")) {
     const artwork = await loadPortalCanonicalOrderArtwork(scope, orderId);
@@ -3039,30 +3046,67 @@ export async function getPortalOrderFileDownload(req: Request, orderId: string, 
     const relationshipId = fileId.slice(4);
     const matching = artwork.find((row) => row.relationshipId === relationshipId);
     if (!matching) return null;
-    const file = await readArtworkFileForOrganization({
-      organizationId: scope.organizationId,
-      fileRecordId: matching.fileRecordId,
-      variant: "original",
-    });
-    if (!file) return null;
-    return { filename: sanitizeDownloadFilename(file.filename, `artwork-${relationshipId}`), mimeType: file.mimeType, bytes: file.buffer };
+    return {kind: 'artwork' as const, relationshipId, organizationId:scope.organizationId, fileRecordId: matching.fileRecordId};
   }
   const normalizedFileId = fileId.startsWith("oa_") ? fileId.slice(3) : fileId;
   const attachments = await loadVisibleOrderAttachments(scope, orderId);
   if (!attachments) return null;
   const attachment = attachments.find((row) => row.id === normalizedFileId);
   if (!attachment) return null;
-  return portalAttachmentDownload(attachment);
+  return {kind: 'attachment' as const, attachment};
 }
 
-export async function getPortalQuoteFileDownload(req: Request, quoteId: string, fileId: string): Promise<PortalFileDownloadResult | null> {
+export async function getPortalOrderFileDownload(req: Request, orderId: string, fileId: string): Promise<PortalFileDownloadResult | null> {
+  const target = await selectPortalOrderFile(req, orderId, fileId);
+  if (!target) return null;
+  if (target.kind === 'attachment') return portalAttachmentDownload(target.attachment);
+  const file = await readArtworkFileForOrganization({organizationId:target.organizationId, fileRecordId:target.fileRecordId, variant:'original'});
+  return file ? {filename:sanitizeDownloadFilename(file.filename, `artwork-${target.relationshipId}`), mimeType:file.mimeType, bytes:file.buffer} : null;
+}
+
+async function selectPortalQuoteFile(req: Request, quoteId: string, fileId: string) {
   const scope = getPortalScope(req);
   const normalizedFileId = fileId.startsWith("qa_") ? fileId.slice(3) : fileId;
   const attachments = await loadVisibleQuoteAttachments(scope, quoteId);
   if (!attachments) return null;
-  const attachment = attachments.find((row) => row.id === normalizedFileId);
-  if (!attachment) return null;
-  return portalAttachmentDownload(attachment);
+  return attachments.find((row) => row.id === normalizedFileId) ?? null;
+}
+
+export async function getPortalQuoteFileDownload(req: Request, quoteId: string, fileId: string): Promise<PortalFileDownloadResult | null> {
+  const attachment = await selectPortalQuoteFile(req,quoteId,fileId);
+  return attachment ? portalAttachmentDownload(attachment) : null;
+}
+
+// Non-bearer references only. The browser reauthorizes the GET before rendering,
+// resolving storage, redirecting, or transferring bytes. A handle is not proof of delivery.
+export async function portalArtifactHandle(req: Request, kind: 'statement'|'invoice'|'order'|'proof'|'quote', id?: string, fileId?: string) {
+  const {customerId} = getPortalScope(req);
+  const part = (value: string | undefined) => encodeURIComponent(value ?? '');
+  let path: string;
+  switch (kind) {
+    case 'statement':
+      await getPortalCustomerStatement(req);
+      path = 'statement/pdf'; break;
+    case 'invoice':
+      if (!id || (fileId !== undefined && fileId !== 'pdf') || !await visiblePortalInvoicePdf(req,id)) return null;
+      path = `invoices/${part(id)}/${fileId ? 'files/pdf' : 'pdf'}`; break;
+    case 'order': {
+      const selected = id && fileId ? await selectPortalOrderFile(req,id,fileId) : null;
+      if (!selected || (selected.kind === 'attachment' && !(selected.attachment.fileRecordId || selected.attachment.fileUrl))) return null;
+      path = `orders/${part(id)}/files/${part(fileId)}`; break;
+    }
+    case 'quote': {
+      const attachment = id && fileId ? await selectPortalQuoteFile(req,id,fileId) : null;
+      if (!(attachment?.fileRecordId || attachment?.fileUrl)) return null;
+      path = `quotes/${part(id)}/files/${part(fileId)}`; break;
+    }
+    case 'proof': {
+      const attachment = id ? await selectPortalProofFile(req,id) : null;
+      if (!(attachment?.fileRecordId || attachment?.fileUrl)) return null;
+      path = `proofs/${part(id)}/file`; break;
+    }
+  }
+  return {browserOnly:true, customerId, href:`/api/portal/${path}`};
 }
 
 function proofArtifactReady(row: PortalProofRow): boolean {
@@ -3290,11 +3334,11 @@ export async function getPortalProof(req: Request, proofId: string): Promise<Por
   return mapPortalProofRow(row, history, packageLineItems);
 }
 
-export async function getPortalProofFileDownload(req: Request, proofId: string): Promise<PortalFileDownloadResult | null> {
+async function selectPortalProofFile(req: Request, proofId: string) {
   const scope = getPortalScope(req);
   const [row] = await loadPortalProofRows(scope, proofId);
   if (!row) return null;
-  return portalAttachmentDownload({
+  return {
     id: row.proofFileId,
     fileRecordId: row.proofFileRecordId,
     fileName: row.proofFileName,
@@ -3304,7 +3348,12 @@ export async function getPortalProofFileDownload(req: Request, proofId: string):
     fileSize: row.proofSizeBytes,
     sizeBytes: row.proofSizeBytes,
     createdAt: row.createdAt,
-  });
+  };
+}
+
+export async function getPortalProofFileDownload(req: Request, proofId: string): Promise<PortalFileDownloadResult | null> {
+  const attachment = await selectPortalProofFile(req,proofId);
+  return attachment ? portalAttachmentDownload(attachment) : null;
 }
 
 function proofActionDecision(action: PortalProofAction): "approved" | "rejected" | "revision_requested" {
@@ -4391,6 +4440,12 @@ export async function listPortalQuotes(req: Request): Promise<QuotePortalListDto
     dtoCount: dtoRows.length,
   });
   return dtoRows;
+}
+
+export function portalQuoteDebugStatus(req: Request): 200 | 403 | 404 {
+  if (process.env.NODE_ENV === 'production') return 404;
+  const user = req.user as {role?:string; accountType?:string} | undefined;
+  return user?.accountType !== 'PORTAL_CUSTOMER' && ['owner','admin','manager','employee'].includes(String(user?.role ?? '').toLowerCase()) ? 200 : 403;
 }
 
 export async function getPortalCustomerQuoteDebug(organizationId: string, customerId: string): Promise<PortalQuoteDebugDto> {

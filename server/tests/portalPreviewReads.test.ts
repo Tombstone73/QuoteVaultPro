@@ -60,7 +60,43 @@ test('role alone cannot discover, inspect or dispatch a projection; a preview ex
   const catalog = await ops.discover({...actor,previewReads});
   expect(catalog.length).toBeGreaterThan(15);
   expect(catalog.every(op => op.kind === 'read')).toBe(true);
-  for (const name of ['start','end','payment_intent','payment_configuration','order_file','cart','approve_quote','update_profile']) expect(ops.kindOf(`portal.preview.${name}`)).toBeUndefined();
+  for (const name of ['start','end','payment_intent','cart','approve_quote','update_profile']) expect(ops.kindOf(`portal.preview.${name}`)).toBeUndefined();
+});
+
+test('preview selects authenticated artifact handles; file delivery and the customer cart remain separate', async () => {
+  const {ops,previewReads,dispatch,stored,preview} = await fixture();
+  const bound = {...actor,previewReads};
+  const catalog = (await ops.discover(bound)).map(op => op.id);
+  for (const name of ['statement_pdf','invoice_pdf','invoice_file','order_file','quote_file','proof_file']) {
+    expect(catalog).toContain(`portal.preview.${name}`);
+    await expect(ops.inspect(`portal.preview.${name}`,actor)).rejects.toMatchObject({status:404});
+  }
+  const {getPortalStorefrontCart} = await import('../services/portalStorefrontCheckout.service');
+  await expect(getPortalStorefrontCart(await previewReads.resolve(actor))).rejects.toThrow('Active customer portal access is required');
+  expect(await dispatch('portal.preview.invoice_file',{id:'inv',fileId:'other'})).toMatchObject({status:'rejected'});
+  expect(await dispatch('portal.preview.proof_file',{id:'foreign'})).toMatchObject({status:'rejected'});
+  expect(predicates.at(-1)).toEqual(expect.arrayContaining(['tenant','customer','foreign']));
+  const rows = jest.spyOn(query,'orderBy').mockReturnValue([{proofFileId:'attachment',proofFileUrl:'private/proof.pdf'}] as never);
+  try {
+    const {data,receipt} = await ops.readWithReceipt('portal.preview.proof_file',bound,{id:'proof'});
+    expect(data).toEqual({browserOnly:true,customerId:'customer',href:'/api/portal/proofs/proof/file'});
+    stored.staffPortalPreview = {...preview,customerId:'other'};
+    await expect(ops.verifyReadReceipt('portal.preview.proof_file',bound,receipt)).rejects.toMatchObject({status:403});
+  } finally { rows.mockRestore(); }
+});
+
+test('debug linkage uses the preview customer, original staff role and native nonproduction gate', async () => {
+  const {ops,previewReads,req} = await fixture();
+  const bound = {...actor,previewReads}, op = 'portal.diagnostics.customer_quotes';
+  expect(await ops.inspect(op,bound)).toMatchObject({id:op});
+  await expect(ops.read(op,bound,{customerId:'foreign'})).rejects.toMatchObject({status:400});
+  const env = process.env.NODE_ENV;
+  try {
+    process.env.NODE_ENV = 'production';
+    await expect(ops.inspect(op,bound)).rejects.toMatchObject({status:404});
+  } finally { process.env.NODE_ENV = env; }
+  Object.assign(req.user!,{role:'unsupported'});
+  await expect(ops.inspect(op,bound)).rejects.toMatchObject({status:404});
 });
 
 test('history replay re-runs the read in the same preview only; another session, restart, target switch, expiry or changed projection is denied', async () => {
