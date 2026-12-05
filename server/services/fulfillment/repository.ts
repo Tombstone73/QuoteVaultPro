@@ -3586,7 +3586,10 @@ export class FulfillmentDashboardRepo {
     for (const [lineItemId, resolution] of Array.from(artworkResolutions.entries())) {
       for (const artwork of resolveProductionArtworkReferences(resolution)) {
         const projected = projectedArtworkById.get(artwork.id);
-        if (projected) pushArtwork(artworkByLineItemId, lineItemId, projected, artworkSeen);
+        if (projected) {
+          const canonical = resolution.artwork.find((record: {relationshipId:string;supersedesArtworkId:string|null}) => record.relationshipId === (artwork.relationshipId ?? artwork.id));
+          pushArtwork(artworkByLineItemId, lineItemId, {...projected, supersedesArtworkId: canonical?.supersedesArtworkId ?? null}, artworkSeen);
+        }
       }
     }
 

@@ -15,7 +15,9 @@ import { eq, desc } from "drizzle-orm";
 import { db } from "../db";
 import { invoices } from "@shared/schema";
 import { storage } from "../storage";
-import { getRequestOrganizationId } from "../tenantContext";
+import { z } from 'zod';
+import { defineStaffRead, staffActorFromRequest, StaffOperationError, staffOperationsFor } from '../operations';
+import { registerInvestigationReads } from '../services/investigation/staffInvestigation';
 import { documentNumberMatchesSearch, resolveDocumentDisplayNumber } from "@shared/documentNumbering";
 
 export function registerSearchRoutes(
@@ -27,31 +29,18 @@ export function registerSearchRoutes(
 ): void {
   const { isAuthenticated, tenantContext } = middleware;
 
-  app.get("/api/search", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      console.log("[GLOBAL SEARCH API] Request received. OrgId:", organizationId);
-
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-
-      const query = req.query.q as string;
-      console.log("[GLOBAL SEARCH API] Query param 'q':", query);
-
+  const operations = staffOperationsFor(app);
+  operations.register(defineStaffRead({ id: 'search.global', description: 'Search the native header across customers, contacts, orders, quotes, invoices and order job numbers. Up to five links per group; a link is not detail access or membership in the ordinary list.',
+    input: z.object({query:z.string().max(160)}).strict(), transports:[{method:'GET',path:'/api/search'}], available:()=>true, authorize:()=>{},
+    async read({organizationId}, {query}) {
       if (!query || query.length < 2) {
-        console.log("[GLOBAL SEARCH API] Query too short or empty, returning empty results");
-        return res.json({ customers: [], contacts: [], orders: [], quotes: [], invoices: [], jobs: [] });
+        return { customers: [], contacts: [], orders: [], quotes: [], invoices: [], jobs: [] };
       }
 
       const lowerQuery = query.toLowerCase();
-      console.log("[GLOBAL SEARCH API] Searching with lowercase query:", lowerQuery);
 
       // Search customers
-      console.log("[GLOBAL SEARCH API] Calling storage.getAllCustomers...");
       const customersResults = await storage.getAllCustomers(organizationId, { search: query });
-      console.log("[GLOBAL SEARCH API] Raw customers results count:", customersResults?.length || 0);
-      if (customersResults && customersResults.length > 0) {
-        console.log("[GLOBAL SEARCH API] First customer:", customersResults[0]);
-      }
       const customers = customersResults.slice(0, 5).map((customer: any) => ({
         id: customer.id,
         title: customer.companyName,
@@ -169,7 +158,7 @@ export function registerSearchRoutes(
           url: `/production/${order.id}`,
         }));
 
-      const response = {
+      return {
         customers,
         contacts,
         orders: matchingOrders,
@@ -178,18 +167,14 @@ export function registerSearchRoutes(
         jobs: jobsFromOrders,
       };
 
-      console.log("[GLOBAL SEARCH API] Sending response:", {
-        customersCount: customers.length,
-        contactsCount: contacts.length,
-        ordersCount: matchingOrders.length,
-        quotesCount: matchingQuotes.length,
-        invoicesCount: matchingInvoices.length,
-        jobsCount: jobsFromOrders.length,
-      });
-      console.log("[GLOBAL SEARCH API] First customer in response:", customers[0]);
-
-      res.json(response);
+    },
+  }));
+  registerInvestigationReads(operations);
+  app.get("/api/search", isAuthenticated, tenantContext, async (req: any, res) => {
+    try {
+      res.json(await operations.read('search.global', staffActorFromRequest(req), {query:req.query.q ?? ''}));
     } catch (error) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({message:error.message});
       console.error("[GLOBAL SEARCH API] Error performing search:", error);
       res.status(500).json({ message: "Search failed" });
     }

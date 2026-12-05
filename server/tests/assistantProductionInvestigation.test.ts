@@ -62,7 +62,14 @@ function queueRepository() {
 describe("existing production investigation discovery and qualification", () => {
   test.each(["jobs", "production_job", "has_production_job"])("general discovery %s exposes the existing relationship read", async query => {
     adapters = createAssistantInvestigationToolAdapters(new InvestigationService(investigationRepository()));
-    const result = await createCleanCapabilityGateway({ vision: false }).execute({ toolName: "application.discover", arguments: { query }, context: { ...context, conversationId: "test_conversation", goal: "Discover production reads" } });
+    const request={toolName:'application.discover',arguments:{query},context:{...context,actor:{...context.actor,organizationRole:'member'},conversationId:'test_conversation',goal:'Discover production reads'}};
+    const unmounted=await createCleanCapabilityGateway({vision:false}).execute(request);
+    expect((unmounted.result!.data as any).operations).not.toContainEqual(expect.objectContaining({name:'investigation.related'}));
+    const {StaffOperationRegistry}=await import('../operations');
+    const {detail}=await import('../services/fulfillment/staffOperations');
+    const {registerInvestigationReads}=await import('../services/investigation/staffInvestigation');
+    const staffOperations=new StaffOperationRegistry();staffOperations.register(detail);registerInvestigationReads(staffOperations);
+    const result = await createCleanCapabilityGateway({ vision: false,staffOperations }).execute(request);
     expect((result.result!.data as any).operations).toContainEqual(expect.objectContaining({ name: "investigation.related" }));
   });
 

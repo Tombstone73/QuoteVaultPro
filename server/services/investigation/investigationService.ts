@@ -173,11 +173,16 @@ async function getCanonicalFulfillmentDetail(organizationId: string, orderId: st
 
 /** Locate a handoff only to find its Order owner; all activity contents and
  * totals still come from the canonical fulfillment workspace read. */
-async function getCanonicalPickupActivity(organizationId: string, handoffId: string): Promise<{ detail: FulfillmentDetailDto; activity: PickupActivityProjection } | null> {
+export async function pickupActivityOwner(organizationId: string, handoffId: string) {
   const [handoff] = await db.select({ orderId: pickupHandoffs.orderId }).from(pickupHandoffs)
     .where(and(eq(pickupHandoffs.organizationId, organizationId), eq(pickupHandoffs.id, handoffId))).limit(1);
-  if (!handoff) return null;
-  const detail = await getCanonicalFulfillmentDetail(organizationId, handoff.orderId);
+  return handoff?.orderId ?? null;
+}
+
+async function getCanonicalPickupActivity(organizationId: string, handoffId: string): Promise<{ detail: FulfillmentDetailDto; activity: PickupActivityProjection } | null> {
+  const orderId = await pickupActivityOwner(organizationId,handoffId);
+  if (!orderId) return null;
+  const detail = await getCanonicalFulfillmentDetail(organizationId, orderId);
   if (!detail) return null;
   const activity = detail.pickupHandoffs.map((entry) => projectPickupActivity(entry, detail.events)).find((entry) => entry.handoffId === handoffId);
   return activity ? { detail, activity } : null;
