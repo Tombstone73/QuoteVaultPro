@@ -8,6 +8,7 @@ import { takeStaffLinkDelivery } from '../operations/staffLinkDelivery';
 import { ReportSharingService } from "../services/assistant/reportSharingService";
 import { releasedRowAnalysis } from '../services/reporting/releasedRowOperation';
 import { reportDefinitionSchema } from '@shared/aiReportingContracts';
+import { customerHistoryReport } from '../services/reporting/customerHistory';
 
 function isOrganizationReportManager(req: Request): boolean {
   const role = String(req.orgRole ?? "").toLowerCase();
@@ -38,12 +39,19 @@ export function registerAiReportsRoutes(
   const saved = savedReportOperations(repository);
   for (const op of Object.values(saved)) operations.register(op);
   operations.register(releasedRowAnalysis);
+  const history = customerHistoryReport();
+  operations.register(history);
   const operationError = (error: unknown, res: Response, code: string, message: string) => {
     if (error instanceof ReportAccessError) return res.status(error.status).json({ success: false, code: error.code, message: error.message });
     if (error instanceof StaffOperationError) return res.status(error.status).json({ success: false, code: error.status === 400 ? 'REPORT_INVALID' : 'REPORT_ACCESS_DENIED', message: error.message });
     console.error('[AiReports]', code, error); return res.status(500).json({ success: false, code, message });
   };
   const guarded: RequestHandler[] = [middleware.isAuthenticated, middleware.tenantContext];
+  internal.post('/reports/customer-history', ...guarded, async (req, res) => {
+    try { const data = await operations.read(history.id, staffActorFromRequest(req), req.body);
+      return res.set('Cache-Control', 'private, no-store').json({success: true, data});
+    } catch (error) { return operationError(error, res, 'CUSTOMER_HISTORY_FAILED', 'Unable to load customer history.'); }
+  });
   const requireManager: RequestHandler = (req, res, next) => isOrganizationReportManager(req)
     ? next()
     : res.status(403).json({ success: false, code: "REPORT_PERMISSION_REQUIRED", message: "Organization Owner or Admin access is required for reports." });

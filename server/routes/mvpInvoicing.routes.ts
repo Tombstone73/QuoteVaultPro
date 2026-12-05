@@ -21,6 +21,9 @@ import { auditLogs, companySettings, customerContactLinks, customerContacts, cus
 import { stripeDiagnosticHandler, stripeDiagnosticLimiter } from "../services/stripePaymentDiagnostics";
 import { createInvoiceEmailLog, createInvoiceFromOrder, getInvoiceSendStatus, getInvoiceSendStatuses, getInvoiceWithRelations, listInvoicesPageForOrganization, refreshInvoiceStatus, voidManualPaymentCanonical } from "../invoicesService";
 import { invoiceListQueryValues, invoiceListQueryIds, invoiceListQueryBoolean, invoiceListColumnFilters } from "../invoiceListFilters";
+import { READY_TO_FINALIZE_JOB_STATUSES, READY_TO_FINALIZE_SEND_STATUS } from '@shared/invoiceReadyToFinalize';
+import { analyticsDateWindow } from '../services/reporting/calendarWindow';
+import { getOrganizationTimezone } from '../services/orderDueDateService';
 import { buildInvoiceEmailSentAudit } from "../lib/invoiceEmailAudit";
 import { getInvoiceListReminderInfo, getInvoiceReminderPreviewForOrg, getInvoiceReminderSettingsForOrg, upsertInvoiceReminderSettingsForOrg } from "../invoiceReminderService";
 import { runInvoiceReminderJob, sendManualInvoiceReminder } from "../invoiceReminderJob";
@@ -2148,21 +2151,26 @@ export async function registerMvpInvoicingRoutes(
   // ------------------------------------------------------------
   const text = z.string().optional();
   const values = z.union([z.string(), z.array(z.string())]).optional();
-  const listQuery = z.object({ status: values, customerId: text, customerIds: values, orderId: text, search: text,
+  const listQuery = z.object({ status: values, customerId: text, customerIds: values, invoiceIds: z.array(z.string().min(1).max(128)).max(200).optional(), orderId: text, search: text,
+    preset: z.literal('ready_to_finalize').optional(), postedFrom: z.string().date().optional(), postedThrough: z.string().date().optional(),
     sortBy: text, sortDir: text, includePaidHistorical: text, includeCanceled: text, includeSummary: text, pageSize: text, limit: text,
     page: text, offset: text, accountingApproval: values, customer: text, contact: text, jobName: text, purchaseOrderNumber: text,
     columnOrderNumber: text, invoiceNumber: text, issueDateFrom: text, issueDateTo: text, dueDateFrom: text, dueDateTo: text,
     sendStatus: values, lastSent: text, totalMin: text, totalMax: text, paidMin: text, paidMax: text, balanceMin: text,
     balanceMax: text, jobStatus: values, excludeCustomerId: text, excludeCustomerIds: values }).strict();
-  operations.register(defineStaffRead({ id: 'invoices.list', description: 'List organization invoices with staff filters, payment and delivery state, and optional dashboard totals.',
+  operations.register(defineStaffRead({ id: 'invoices.list', description: 'Invoice list with date, status, customer and selection filters. totalsByCurrency covers every filtered invoice before pagination, not balance or tenant-wide dashboard metrics.',
     transports: [{ method: 'GET', path: '/api/invoices' }], input: listQuery, available: () => true, authorize: () => {},
-    async read({ organizationId }, query) {
+    async read({ organizationId, permissions }, query) {
       const statusValues = invoiceListQueryValues(query.status, ['draft', 'finalized', 'sent', 'unpaid', 'partially_paid', 'credit', 'paid', 'paid_historical', 'overdue', 'billed', 'void'], 'status');
       const { customerId, orderId, search, sortBy, sortDir } = query;
       const customerIds = invoiceListQueryIds(query.customerIds);
       const includePaidHistorical = invoiceListQueryBoolean(query.includePaidHistorical, 'includePaidHistorical');
       const includeCanceled = invoiceListQueryBoolean(query.includeCanceled, 'includeCanceled');
-      const columnFilters = invoiceListColumnFilters(query);
+      const columnFilters = invoiceListColumnFilters(query.preset === 'ready_to_finalize'
+        ? {...query, jobStatus: READY_TO_FINALIZE_JOB_STATUSES.join(','), sendStatus: READY_TO_FINALIZE_SEND_STATUS} : query);
+      if (query.postedFrom && query.postedThrough && query.postedFrom > query.postedThrough) throw new StaffOperationError(400, 'Posted dates are out of order.');
+      const date = query.postedFrom || query.postedThrough;
+      const postedWindow = date ? analyticsDateWindow(query.postedFrom || date, query.postedThrough || date, await getOrganizationTimezone(organizationId)) : undefined;
       const includeSummary = query.includeSummary === '1';
       const requestedPageSize = Number.parseInt(query.pageSize ?? query.limit ?? "50", 10);
       const limit = Math.min(Math.max(Number.isFinite(requestedPageSize) ? requestedPageSize : 50, 1), 200);
@@ -2178,6 +2186,9 @@ export async function registerMvpInvoicingRoutes(
         statuses: statusValues && statusValues.length > 1 ? statusValues : undefined,
         customerId,
         customerIds,
+        invoiceIds: query.invoiceIds,
+        issuedAtStart: query.postedFrom ? postedWindow?.start : undefined,
+        issuedAtEndExclusive: query.postedThrough ? postedWindow?.endExclusive : undefined,
         orderId,
         search,
         sortBy,
@@ -2286,6 +2297,7 @@ export async function registerMvpInvoicingRoutes(
           totalCount: invoicePage.totalCount,
           totalPages: invoicePage.totalPages,
         },
+        ...(permissions.includes('finance.read') ? { totalsByCurrency: invoicePage.totalsByCurrency } : {}),
         // Dashboard facts are tenant-wide by design. They intentionally do
         // not fluctuate with the current search/filter/page result.
         ...(summary ? { summary } : {}),

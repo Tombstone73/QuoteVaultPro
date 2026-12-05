@@ -3,7 +3,7 @@ import { beforeAll, afterAll, expect, test } from '@jest/globals';
 import express from 'express';
 import request from 'supertest';
 import { db, pool } from '../db';
-import { customers, invoices, organizations, users, aiReports, organizationAiSettings, userOrganizations } from '@shared/schema';
+import { customers, customerContacts, invoiceLineItems, invoices, orders, products, organizations, users, aiReports, organizationAiSettings, userOrganizations } from '@shared/schema';
 import { resolveOrganizationRoleAuthority } from '@shared/organizationRoleAuthority';
 import { eq } from 'drizzle-orm';
 import { registerAccountsReceivableReportRoutes } from '../routes/accountsReceivableReport.routes';
@@ -45,6 +45,38 @@ beforeAll(async () => {
   await db.insert(aiReports).values([reportId, reviewedReportId].map(id => ({ id, organizationId: org, ownerUserId: actorId, title: 'Monthly', definitionJson: definition, dataSnapshotAt: new Date() })));
 });
 afterAll(async () => { await pool.end(); });
+
+test('customer report resolves scoped contacts, excludes drafts and other currencies, and totals all matches before limiting', async () => {
+  const query = {customer: 'Reporting Contact', from: '2025-02-01', to: '2025-02-28', view: 'posted_sales', limit: 1};
+  const manager = {...actor, organizationRole: 'admin', permissions: [...resolveOrganizationRoleAuthority('admin').grants]};
+  const run = (args = query) => operations.read('reports.customer_history', manager, args);
+  await request(app).post('/api/reports/customer-history').send(query).expect(404);
+  await expect(run({...query, customer: 'Missing'})).resolves.toEqual({confidence: 'none', alternatives: []});
+  await db.insert(customerContacts).values({organizationId: org, customerId: customer, firstName: 'Reporting', lastName: 'Contact'});
+  const pid = randomUUID();
+  await db.insert(products).values({id: pid, organizationId: org, name: 'Test product', description: 'Report fixture'});
+  for (const [i, currency, status, amount] of [[0,'USD','billed',10],[1,'USD','billed',3],[2,'USD','draft',99],[3,'CAD','billed',88]] as const) {
+    const [inv] = await db.insert(invoices).values({organizationId: org, customerId: customer, createdByUserId: actorId, invoiceNumber: 2010+i, status, currency, issueDate: new Date('2025-02-20T12:00:00Z'), total: String(amount), subtotal: String(amount), totalCents: amount*100, subtotalCents: amount*100, tax:'0'}).returning();
+    await db.insert(invoiceLineItems).values({invoiceId: inv.id, productId: pid, description: `Label ${i}`, quantity: 1, totalPrice: String(amount), unitPrice: String(amount)});
+  }
+  expect(await run()).toMatchObject({confidence:'exact', customer:{id:customer}, matchingCount:2, partial:true, totalPostedRevenueCents:1300, rows:[{label:'Label 0', revenueCents:1000}]});
+  const invoiceApp = express();
+  const { registerMvpInvoicingRoutes } = await import('../routes/mvpInvoicing.routes');
+  await registerMvpInvoicingRoutes(invoiceApp, guards);
+  const list = staffOperationsFor(invoiceApp);
+  const filters = {customerId: customer, status:'billed', postedFrom: query.from, postedThrough: query.to, pageSize:'1'};
+  const filtered = await list.read('invoices.list', manager, filters) as {pagination:{totalCount:number}; data:{id:string}[]; totalsByCurrency:unknown[]};
+  expect(filtered.pagination.totalCount).toBe(3);
+  expect(filtered.data).toHaveLength(1);
+  expect(filtered.totalsByCurrency).toEqual(expect.arrayContaining([{currency:'USD',count:2,totalCents:1300},{currency:'CAD',count:1,totalCents:8800}]));
+  expect(await list.read('invoices.list',manager,{...filters,invoiceIds:[filtered.data[0].id]})).toMatchObject({pagination:{totalCount:1}});
+  expect(await list.read('invoices.list',manager,{...filters,invoiceIds:[]})).toMatchObject({totalsByCurrency:[],data:[]});
+  expect((await request(invoiceApp).get('/api/invoices').query(filters).expect(200)).body).not.toHaveProperty('totalsByCurrency');
+  await db.insert(orders).values([10,3].map((value,i) => ({organizationId:org, customerId:customer, createdByUserId:actorId, orderNumber:`201${i}`, createdAt:'2025-02-15T12:00:00Z', subtotal:String(value), tax:'0', total:String(value)})));
+  expect(await run({...query, view:'uninvoiced_orders'})).toMatchObject({matchingCount:2, partial:true, totalUninvoicedOrderValueCents:1300});
+  await db.insert(customerContacts).values({organizationId: org, customerId: omitted, firstName:'Reporting', lastName:'Contact'});
+  expect(await run()).toEqual({confidence:'ambiguous', alternatives:expect.arrayContaining([{id:customer,displayName:'Included'},{id:omitted,displayName:'Excluded'}])});
+});
 
 test('staff screen and operation return identical filtered page and totals; download contains all and only matching rows', async () => {
   const filters = { customerId: customer, overdue: 'true', sendStatus: 'never_sent', sortBy: 'invoiceNumber', sortDir: 'desc' };

@@ -97,6 +97,7 @@ export interface InvoiceDashboardSummary {
 }
 
 export interface InvoiceListResponse {
+  totalsByCurrency?: {currency: string; count: number; totalCents: number}[];
   items: InvoiceListItem[];
   pagination: InvoiceListPagination;
   summary: InvoiceDashboardSummary;
@@ -294,6 +295,7 @@ export function useInvoicesPage(filters: {
         items: (data.data || []) as InvoiceListItem[],
         pagination: data.pagination as InvoiceListPagination,
         summary: data.summary as InvoiceDashboardSummary,
+        totalsByCurrency: data.totalsByCurrency,
       };
     },
   });

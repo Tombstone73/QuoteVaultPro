@@ -12,11 +12,12 @@ import {
 import {
   AssistantAnalyticsReportingRepository,
   type AssistantAnalyticsCustomerRecord,
-  type AssistantAnalyticsDateWindow,
   type AnalyticsGrouping,
   type AnalyticsRankingMetric,
 } from "../../storage/assistantAnalyticsReporting.repo";
 import type { AssistantToolAdapter, AssistantToolAdapters, AssistantTrustedToolContext } from "./toolRegistry";
+import { analyticsDateWindow } from '../reporting/calendarWindow';
+export { analyticsDateWindow, analyticsLocalMidnightToUtc } from '../reporting/calendarWindow';
 
 type ResolveInput = z.infer<typeof analyticsResolveCustomerInputSchema>;
 type CustomerProductSalesInput = z.infer<typeof analyticsCustomerProductSalesInputSchema>;
@@ -39,43 +40,6 @@ function validTimezone(value: string | null | undefined): string {
   } catch {
     return FALLBACK_TIMEZONE;
   }
-}
-
-function zonedParts(date: Date, timezone: string) {
-  const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone: timezone,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hourCycle: "h23",
-  }).formatToParts(date);
-  const part = (name: string) => Number(parts.find((item) => item.type === name)?.value ?? 0);
-  return { year: part("year"), month: part("month"), day: part("day"), hour: part("hour"), minute: part("minute"), second: part("second") };
-}
-
-/** Convert a tenant-calendar midnight to UTC without relying on the server
- * process timezone. The second offset pass handles DST transitions. */
-export function analyticsLocalMidnightToUtc(year: number, month: number, day: number, timezone: string): Date {
-  const candidate = Date.UTC(year, month - 1, day);
-  const initial = zonedParts(new Date(candidate), timezone);
-  const observed = Date.UTC(initial.year, initial.month - 1, initial.day, initial.hour, initial.minute, initial.second);
-  const adjusted = candidate - (observed - candidate);
-  const final = zonedParts(new Date(adjusted), timezone);
-  const finalObserved = Date.UTC(final.year, final.month - 1, final.day, final.hour, final.minute, final.second);
-  return new Date(adjusted - (finalObserved - candidate));
-}
-
-export function analyticsDateWindow(start: string, end: string, timezone: string): AssistantAnalyticsDateWindow {
-  const [startYear, startMonth, startDay] = start.split("-").map(Number);
-  const [endYear, endMonth, endDay] = end.split("-").map(Number);
-  const dayAfterEnd = new Date(Date.UTC(endYear, endMonth - 1, endDay + 1));
-  return {
-    start: analyticsLocalMidnightToUtc(startYear, startMonth, startDay, timezone),
-    endExclusive: analyticsLocalMidnightToUtc(dayAfterEnd.getUTCFullYear(), dayAfterEnd.getUTCMonth() + 1, dayAfterEnd.getUTCDate(), timezone),
-  };
 }
 
 function iso(value: Date | string | null): string | null {
@@ -219,7 +183,7 @@ export function createAssistantAnalyticsReportingToolAdapters(
       customer: resolvedCustomerData(customer),
       dateRange: input.dateRange,
       totalOrderValueCents: orders.reduce((total, order) => total + order.orderTotalCents, 0),
-      orders: orders.map((order) => ({
+      orders: orders.map(({ matchingOrders, matchingOrderValueCents, ...order }) => ({
         ...order,
         orderDate: iso(order.orderDate),
         sourceLink: { label: order.orderNumber, href: `/orders/${order.orderId}` },
