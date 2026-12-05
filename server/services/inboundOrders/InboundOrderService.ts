@@ -4066,10 +4066,8 @@ export class InboundOrderService {
           payload,
           actorUserId: args.actorUserId,
         });
-        const order = await orderRepository.createOrder(args.organizationId, {
-          ...orderInput,
-          invoiceAuditSource: "inbound_order",
-        });
+        const commercialPayload={...orderInput,invoiceAuditSource:'inbound_order' as const};
+        const order = await (await import('../orders/canonicalOrderOperations')).canonicalOrderOperations.createCommercialOrder({organizationId:args.organizationId,actorUserId:args.actorUserId,payload:commercialPayload},tx);
         if (!order?.id || !order.orderNumber || order.organizationId !== args.organizationId) {
           throw new InboundOrderTransitionError("Draft order creation did not return a valid tenant-scoped order.", 500);
         }

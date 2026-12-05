@@ -576,6 +576,11 @@ export interface InboundEmailProviderAdapter {
   ): Promise<InboundEmailAttachmentContent>;
 }
 
+export function stageStaffMailboxDiscovery(imports:InboundEmailImportRepository,mailbox:InboundEmailMailbox,actorUserId:string,requestedLimit:number) {
+  const limit=Math.max(1,Math.min(100,Math.round(numberFromUnknown(mailbox.settingsJson?.maxMessages,requestedLimit))));
+  return imports.beginDiscovery(mailbox,actorUserId,inboundGmailDiscoveryOptions(mailbox,limit,new Date()));
+}
+
 export function inboundGmailDiscoveryOptions(mailbox: InboundEmailMailbox, limit: number, freezeAt?: Date): NonNullable<InboundImportJob['discoveryJson']> {
   const settings = (mailbox.settingsJson ?? {}) as any;
   const days = Math.max(1, Math.min(365, Math.round(numberFromUnknown(settings.lookbackDays, 14))));
@@ -1769,7 +1774,7 @@ export class InboundEmailIngestionService {
       try {
         const adapter = this.adapterByProvider[mailbox.provider];
         if (!adapter) throw new Error(`Unsupported inbound email provider: ${mailbox.provider}`);
-        await this.imports.beginDiscovery(mailbox, args.actorUserId, inboundGmailDiscoveryOptions(mailbox, mailboxLimit, new Date()));
+        await stageStaffMailboxDiscovery(this.imports,mailbox,args.actorUserId,requestedLimit);
         const discovery = await this.imports.claim({organizationId:args.organizationId,mailboxId:mailbox.id,workKind:'discovery'});
         if (discovery && !await this.resumeImport(discovery)) { result.failed++;summary.failed++; }
         // Keep diagnostics request/mailbox scoped across concurrent tenants.

@@ -858,6 +858,16 @@ test('source evidence changing during sender backfill rejects the automatic upda
   } finally { lookup.mockRestore(); }
 });
 
+test('inbound Quote HTTP uses canonical numbering and preserves reviewed price, source and idempotent linkage',async()=>{
+  const {input,service}=await editablePersistenceFixture();
+  const saved=await service.saveReviewDraft({...identity(),actorUserId:user,draft:{...input,reviewedArtworkJson:{...input.reviewedArtworkJson,status:'to_follow',notes:'Customer artwork pending.'}}});
+  const app=bulkApp(),create=()=>request(app).post(`/api/inbound-orders/${id}/create-quote-draft`).send({expectedSnapshotId:saved.snapshotId});
+  const first=await create();expect(first.body).toMatchObject({success:true,data:{quote:{id:expect.any(String)}}});const [quote]=await db.select().from(schema.quotes).where(eq(schema.quotes.organizationId,org));
+  expect(first.body.data.quote.id).toBe(quote.id);expect(quote.jobNumber).toBeGreaterThan(0);const [line]=await db.select().from(schema.quoteLineItems).where(eq(schema.quoteLineItems.quoteId,quote.id));
+  expect(line.specsJson).toMatchObject({inboundRecordId:id,inboundReviewSnapshotId:saved.snapshotId});expect(Number(line.linePrice)).toBe(165);
+  expect((await create()).status).toBe(200);expect(await db.select().from(schema.quotes).where(eq(schema.quotes.organizationId,org))).toHaveLength(1);
+});
+
 test('explicit missing-artwork decision survives Save Draft, creates one held Prepress Order, and stays completed with failed Gmail acknowledgement', async () => {
   const [mailbox] = await db.insert(schema.inboundEmailMailboxes).values({ organizationId: org, provider: 'gmail', name: 'Synthetic paused mailbox', emailAddress: 'qa@example.invalid', enabled: false, settingsJson: { gmailAcknowledgementEnabled: true }, authJson: {} }).returning();
   await db.update(schema.inboundOrderRecords).set({ sourceMessageId: 'synthetic-message', rawPayloadJson: { provider: 'gmail', mailbox: { id: mailbox.id, emailAddress: mailbox.emailAddress }, messageId: 'synthetic-message', subject: 'Synthetic request', bodyText: 'Artwork will follow' } }).where(eq(schema.inboundOrderRecords.id, id));

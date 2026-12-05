@@ -72,6 +72,7 @@ import { inboundEmailProcessingJobs } from "@shared/schema";
 import { eligibleForAutomaticInboundDraft, type InboundEmailProcessingClaim } from "@shared/inboundEmailProcessing";
 import { defaultNewProductionArtworkAllocation } from "@shared/artworkAllocation";
 import { buildInboundQuoteCreatedAuditLogValues } from "../services/inboundOrders/inboundQuoteProvenance";
+import { canonicalQuoteOperations } from '../services/quotes/canonicalQuoteOperations';
 import {
   allocateJobNumber,
   isDocumentNumberUniqueViolation,
@@ -3091,50 +3092,11 @@ export class InboundOrdersRepository {
         return null;
       }
 
-      const jobNumber = await allocateJobNumber(organizationId, tx);
-      const quoteNumber = jobNumber;
-      const displayNumber = String(jobNumber);
-      const numberCore = jobNumber;
       const now = new Date();
-      const subtotalCents = input.lineItems.reduce(
-        (sum, lineItem) => sum + Math.max(0, Math.round(lineItem.pricing.lineTotalCents)),
-        0,
-      );
-      const subtotal = (subtotalCents / 100).toFixed(2);
 
       // Keep quote.source aligned with normal staff-created quotes so internal quote lists and permissions include it.
       // Inbound provenance stays on the tenant-scoped inbound relationship,
       // line item specs, and the inbound review event metadata.
-      const [quote] = await tx
-        .insert(quotes)
-        .values({
-          organizationId,
-          userId: input.actorUserId,
-          quoteNumber,
-          jobNumber,
-          displayNumber,
-          numberCore,
-          status: "draft",
-          source: "internal",
-          label: input.label,
-          deadlineJson: input.header?.deadlineJson ?? null,
-          requestedDueDate: input.header?.requestedDueDate ?? null,
-          shippingMethod: input.header?.shippingMethod ?? null,
-          customerId: input.customerId ?? null,
-          contactId: input.contactId ?? null,
-          customerName: input.customerName ?? null,
-          billToName: input.contactName ?? input.customerName ?? null,
-          billToCompany: input.customerName ?? null,
-          billToPhone: input.contactPhone ?? null,
-          billToEmail: input.contactEmail ?? null,
-          subtotal,
-          taxAmount: "0",
-          taxableSubtotal: subtotal,
-          marginPercentage: "0",
-          discountAmount: "0",
-          totalPrice: subtotal,
-        })
-        .returning();
 
       const lineItemRows = input.lineItems.map((lineItem, index) => {
         const hasPriceOverride = lineItem.pricing.priceOverrideMode !== null
@@ -3166,15 +3128,14 @@ export class InboundOrdersRepository {
             }
           : null;
         return ({
-        quoteId: quote.id,
         status: "active" as const,
         productId: lineItem.productId,
         productName: lineItem.productName,
         variantId: lineItem.variantId ?? null,
         variantName: null,
         productType: lineItem.productType || "wide_roll",
-        width: lineItem.width.toString(),
-        height: lineItem.height.toString(),
+        width: lineItem.width,
+        height: lineItem.height,
         quantity: lineItem.quantity,
         specsJson: {
           inboundRecordId: input.inboundRecordId,
@@ -3186,10 +3147,12 @@ export class InboundOrdersRepository {
         },
         pbv2TreeVersionId: lineItem.pricing.pbv2TreeVersionId,
         pbv2SnapshotJson: lineItem.pricing.pbv2SnapshotJson,
-        optionSelectionsJson: lineItem.pricing.optionSelectionsJson,
+        // The canonical writer persists the PBV2 keyed object as JSONB; its legacy
+        // public insert type still describes the array form of the same column.
+        optionSelectionsJson: lineItem.pricing.optionSelectionsJson as unknown as import('@shared/schema').InsertQuoteLineItem['optionSelectionsJson'],
         selectedOptions: lineItem.pricing.selectedOptions,
         pricedAt: now,
-        linePrice: (lineItem.pricing.lineTotalCents / 100).toFixed(2),
+        linePrice: lineItem.pricing.lineTotalCents / 100,
         formulaLinePrice: (lineItem.pricing.calculatedLineTotalCents / 100).toFixed(2),
         priceOverride,
         overridePriceCents: hasPriceOverride ? lineItem.pricing.lineTotalCents : null,
@@ -3224,9 +3187,20 @@ export class InboundOrdersRepository {
         });
       });
 
-      const createdLineItems = lineItemRows.length
-        ? await tx.insert(quoteLineItems).values(lineItemRows).returning()
-        : [];
+      const quote=await canonicalQuoteOperations.createDraft({organizationId,actorUserId:input.actorUserId,transaction:tx,
+        auditDescription:'Created draft quote from reviewed inbound evidence.',payload:{userId:input.actorUserId,source:'internal',label:input.label,
+          deadlineJson:input.header?.deadlineJson??null,requestedDueDate:input.header?.requestedDueDate??null,shippingMethod:input.header?.shippingMethod??null,
+          customerId:input.customerId??null,contactId:input.contactId??null,customerName:input.customerName??undefined,billToName:input.contactName??input.customerName??null,
+          billToCompany:input.customerName??null,billToEmail:input.contactEmail??null,billToPhone:input.contactPhone??null,lineItems:lineItemRows}});
+      const createdLineItems=[...quote.lineItems].sort((a,b)=>(a.displayOrder??0)-(b.displayOrder??0));
+      // Retain staff-reviewed production notes and the original-vs-override evidence;
+      // numbering, totals, proof and design policy belong to the canonical writer.
+      for(const [index,line] of createdLineItems.entries()){
+        const source=lineItemRows[index];
+        await tx.update(quoteLineItems).set({productionNotes:source.productionNotes,formulaLinePrice:source.formulaLinePrice,
+          priceOverride:source.priceOverride,overrideAt:source.overrideAt,overrideByUserId:source.overrideByUserId,createdByUserId:input.actorUserId})
+          .where(and(eq(quoteLineItems.quoteId,quote.id),eq(quoteLineItems.id,line.id)));
+      }
 
       // Reviewed inbound artwork is stored as a file record. Materialize every
       // requested file as a quote line-item attachment so the normal

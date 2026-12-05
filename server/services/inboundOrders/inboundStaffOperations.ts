@@ -7,7 +7,7 @@ import { inboundEmailMailboxSettingsSchema, inboundEmailMailboxViewSchema } from
 import { hasAdminOrOwnerOperationalRole } from '@shared/roleAccess';
 import { db } from '../../db';
 import { defineStaffRead, defineStaffProtected, staffOperationsFor, StaffOperationError, type StaffOperationActor, type StaffOperationTransaction } from '../../operations';
-import type { InboundEmailImportRepository } from '../../storage/inboundEmailImport.repo';
+import { InboundEmailImportRepository } from '../../storage/inboundEmailImport.repo';
 import { isInboundImportRecoveryEnabled } from '../../storage/inboundEmailImport.repo';
 import type { inboundOrderService } from './InboundOrderService';
 import type { inboundOrderParsingService } from './InboundOrderParsingService';
@@ -27,6 +27,7 @@ import { registerInboundRuleOperations } from './inboundRuleStaffOperations';
 import { inboundArchiveResolutionService } from './InboundArchiveResolutionService';
 import { resolveInboundDownload } from './inboundDownload';
 import type { InboundEmailIngestionService } from '../inboundEmailIngestionService';
+import { stageStaffMailboxDiscovery,inboundGmailDiscoveryOptions } from '../inboundEmailIngestionService';
 import { archiveEvidenceIdentity, isQuarantinedArchive } from './inboundArchiveResolution';
 import { readCurrentDocumentOriginal } from '../purchasing/currentDocumentOriginal';
 import { inboundGmailAcknowledgements as ackJobs, type InboundOrderParseAttempt, inboundOrderWarnings, inboundOrderDecisionFlags } from '@shared/schema';
@@ -77,6 +78,15 @@ async function importReview(org: string, id: string, tx?: StaffOperationTransact
 export function registerInboundStaffOperations(app:Express, deps:{service:typeof inboundOrderService; parsing:typeof inboundOrderParsingService;
   imports:InboundEmailImportRepository; ingestion:InboundEmailIngestionService; acknowledgements:InboundGmailAcknowledgementRepository; repository:InboundOrdersRepository; processing:InboundEmailProcessingRepository;settings:typeof inboundEmailIntakeSettingsService; mailboxes:typeof inboundEmailMailboxSettingsService}) {
   const registry=staffOperationsFor(app);
+  const pullInput=z.object({limit:z.coerce.number().int().min(1).max(100).default(50)}).strict();
+  const pullMailboxes=async(org:string,tx?:StaffOperationTransaction)=>{
+    const guard=await deps.settings.getPullGuard(org);if(!guard.allowed)throw new StaffOperationError(409,guard.message);
+    const query=(tx??db).select().from(inboundEmailMailboxes).where(and(eq(inboundEmailMailboxes.organizationId,org),eq(inboundEmailMailboxes.enabled,true))).orderBy(inboundEmailMailboxes.id);
+    const rows=tx?await query.for('update'):await query;if(!rows.length)throw new StaffOperationError(409,'No enabled inbound mailbox is configured for this organization.');return rows;
+  };
+  registry.register(defineStaffProtected({id:'inbound.pull_latest',version:'1',available:()=>true,authorize:()=>{},description:'Stage bounded Gmail discovery for enabled organization inboxes.',transports:[{method:'POST',path:prefix+'/email/pull-latest'}],input:pullInput,effects:['Freeze discovery windows and stage durable mailbox imports; enabled recovery workers fetch provider data later'],
+    preview:async(a,i,tx)=>{const mailboxes=(await pullMailboxes(a.organizationId,tx)).map(m=>({id:m.id,address:m.emailAddress,options:inboundGmailDiscoveryOptions(m,Math.max(1,Math.min(100,Number(m.settingsJson?.maxMessages??i.limit))))}));const details={mailboxes};return {summary:'Pull latest inbound mail',details,revision:revision(details)};},
+    execute:async(a,i,tx)=>{const repo=new InboundEmailImportRepository(tx as unknown as typeof db),mailboxes=await pullMailboxes(a.organizationId,tx);for(const m of mailboxes)await stageStaffMailboxDiscovery(repo,m,a.userId,i.limit);return {staged:true,mailboxIds:mailboxes.map(m=>m.id)};}}));
   registerInboundRuleOperations(app,tx=>tx?onTransaction(tx):deps.service);
   // The inbox routes require internal tenant membership, not mailbox-administration or AI grants.
   const policy={available:()=>true, authorize:()=>{},authorizeReceipt:async(a:StaffOperationActor,i:Record<string,unknown>,tx?:StaffOperationTransaction)=>{

@@ -41,7 +41,7 @@ test('staff HTTP and gateway return identical tenant import data and deny the sa
 test('business operations mount once per app; provider callbacks, binary download and pulls are not dispatchable',async()=>{
   const {registry,imports}=mount(), paths=registry.coverage().flatMap(c=>c.transports.map(t=>t.path));
   expect(paths).toContain('/api/inbound-orders/email-imports/:jobId/retry');
-  expect(paths.join(' ')).not.toMatch(/gmail\/callback|gmail\/start|pull-latest/);
+  expect(paths.join(' ')).not.toMatch(/gmail\/callback|gmail\/start/);
   expect(staffOperationsFor(express()).coverage()).toEqual([]);
   await expect(registry.read('inbound.retry_import',actor,{jobId:'job'})).rejects.toMatchObject({status:400});
   await expect(registry.execute('inbound.retry_import',actor,{jobId:'job'},undefined as any)).rejects.toThrow('transaction');
@@ -78,10 +78,7 @@ test('account for every mounted inbound transport without treating OAuth, transf
   const covered=registry.coverage().flatMap(c=>c.transports.map(t=>`${t.method} ${t.path.slice(base.length)}`));
   const oauth=['GET /email/mailboxes/gmail/start','GET /email/mailboxes/gmail/callback'];
   const transfer:string[]=[];
-  const providerBacked=['POST /email/pull-latest','POST /:id/trust-action','POST /:id/email-reprocess',
-    'POST /:id/files/:fileId/trust-action','POST /:id/archives/:archiveFileId/import','POST /:id/files/:fileId/pdf-size-scan','POST /:id/parse'];
-  const businessGaps=['PUT /:id/review-draft',
-    'POST /:id/create-order','POST /:id/review-draft/mark-ready','POST /:id/review-draft/refresh-from-latest-parse','POST /bulk-action','POST /combine','POST /:id/attach-to-order',
-    'POST /:id/review-snapshot','POST /:id/line-items/:lineItemId/match-product','POST /:id/create-quote-draft','POST /:id/convert-to-order'];
+  const providerBacked:string[]=[];
+  const businessGaps:string[]=[];
   expect([...covered,...oauth,...transfer,...providerBacked,...businessGaps].sort()).toEqual(routes.sort());
 });
