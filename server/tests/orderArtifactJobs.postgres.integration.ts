@@ -13,7 +13,7 @@ import { safeTestDatabaseUrl } from './helpers/safeTestDatabase';
 const local=safeTestDatabaseUrl({ TEST_DATABASE_URL:process.env.TEST_DATABASE_URL });
 if(!local || local!==process.env.DATABASE_URL || new URL(local).hostname!=='127.0.0.1') throw Error('Disposable loopback database required');
 
-test('real job link, selected GO, replay, stale rollback and tenant-safe reads',async()=>{
+async function artifactFixture(){
   const organizationId=randomUUID(),userId=randomUUID();
   await db.insert(s.organizations).values({id:organizationId,slug:organizationId,name:'Order artifact test'});
   await db.insert(s.users).values({id:userId,role:'admin'});
@@ -32,6 +32,11 @@ test('real job link, selected GO, replay, stale rollback and tenant-safe reads',
   (await import('../routes/orderLineItemFiles.routes')).registerOrderLineItemFileRoutes(app,gates);
   (await import('../routes/assistantExecution.routes')).registerAssistantExecutionRoutes(app,gates);
   const registry=staffOperationsFor(app),gateway=createCleanCapabilityGateway({staffOperations:registry,vision:false});
+  return {organizationId,userId,order,line,job,file,actor,app,registry,gateway};
+}
+
+test('real job link, selected GO, replay, stale rollback and tenant-safe reads',async()=>{
+  const {organizationId,userId,order,line,job,file,actor,app,registry,gateway}=await artifactFixture();
   const args={jobId:job.id,attachmentId:file.id,role:'artwork'};
   await expect(registry.preview('documents.attachJobFile',{...actor,organizationId:randomUUID()},args)).rejects.toMatchObject({status:404});
   const stale=await dispatchNativeGoFixture(app,gateway,actor,'documents.attachJobFile',args);
@@ -85,3 +90,40 @@ test('real job link, selected GO, replay, stale rollback and tenant-safe reads',
     const removeLast=await dispatchNativeGoFixture(app,gateway,actor,'documents.removeOrderFile',{orderId,attachmentId:second.id});expect(physical).not.toHaveBeenCalled();await removeLast.go().expect(200);await removeLast.go().expect(200);expect(physical).toHaveBeenCalledTimes(1);
   } finally { physical.mockRestore(); }
 },240000);
+
+test('order and line asset DELETE and confirmed GO unlink every selected role, never the original',async()=>{
+  const {organizationId,order,line,actor,app,registry,gateway}=await artifactFixture();
+  const [file]=await db.insert(s.fileRecords).values({organizationId,originalFilename:'fixture.pdf',mimeType:'application/pdf',sizeBytes:8,lifecycleState:'stored_hot'}).returning();
+  const [asset]=await db.insert(s.assets).values({organizationId,fileRecordId:file.id,fileName:'fixture.pdf'}).returning();
+  const [variant]=await db.insert(s.assetVariants).values({organizationId,assetId:asset.id,kind:'thumb',key:'fixture-only',status:'ready'}).returning();
+  const base={organizationId,assetId:asset.id}, input={orderId:order.id,assetId:asset.id};
+  const sibling=await db.insert(s.orderLineItems).values({orderId:order.id,productId:line.productId,description:'Other',quantity:1,unitPrice:'1',totalPrice:'1'} as any).returning();
+  const [untouched]=await db.insert(s.assetLinks).values({...base,parentType:'order_line_item',parentId:sibling[0].id,role:'primary'}).returning();
+  const readLinks=()=>db.select().from(s.assetLinks).where(eq(s.assetLinks.assetId,asset.id)).orderBy(s.assetLinks.id);
+  const targets=[
+    {op:'documents.unlinkOrderAsset',type:'order',parent:order.id,args:input,path:`/api/orders/${order.id}/assets/${asset.id}`},
+    {op:'documents.unlinkOrderLineAsset',type:'order_line_item',parent:line.id,args:{...input,lineItemId:line.id},path:`/api/orders/${order.id}/line-items/${line.id}/assets/${asset.id}`},
+  ] as const;
+  for(const t of targets) await db.insert(s.assetLinks).values((['proof','reference'] as const).map(role=>({...base,parentType:t.type,parentId:t.parent,role})));
+  for(const t of targets){
+    const before=await readLinks(),selected=before.filter(l=>l.parentId===t.parent),others=before.filter(l=>l.parentId!==t.parent);
+    expect(selected).toHaveLength(2);
+    await expect(registry.preview(t.op,{...actor,organizationId:randomUUID()},t.args)).rejects.toMatchObject({status:404});
+    await expect(db.transaction(async tx=>{await registry.execute(t.op,actor,t.args,tx);throw Error('rollback unlink');})).rejects.toThrow('rollback unlink');
+    expect(await readLinks()).toEqual(before);
+    await request(app).delete(t.path).expect(200,{success:true});expect(await readLinks()).toEqual(others);
+    await request(app).delete(t.path).expect(404);await db.insert(s.assetLinks).values(selected);
+    const stale=await dispatchNativeGoFixture(app,gateway,actor,t.op,t.args);
+    await db.update(s.assetLinks).set({role:'other'}).where(eq(s.assetLinks.id,selected[0].id));
+    const changed=await readLinks();expect((await stale.go()).status).not.toBe(200);expect(await readLinks()).toEqual(changed);
+    const fresh=await dispatchNativeGoFixture(app,gateway,actor,t.op,t.args);await fresh.go().expect(200);await fresh.go().expect(200);
+    expect(await readLinks()).toEqual(others);
+  }
+  // Even unlinking the last consumer cannot turn into a purge.
+  expect(await readLinks()).toEqual([untouched]);
+  await request(app).delete(`/api/orders/${order.id}/line-items/${untouched.parentId}/assets/${asset.id}`).expect(200);
+  expect(await readLinks()).toHaveLength(0);
+  expect(await db.select().from(s.assets).where(eq(s.assets.id,asset.id))).toEqual([asset]);
+  expect(await db.select().from(s.assetVariants).where(eq(s.assetVariants.id,variant.id))).toEqual([variant]);
+  expect(await db.select().from(s.fileRecords).where(eq(s.fileRecords.id,file.id))).toEqual([file]);
+},120000);

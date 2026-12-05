@@ -100,6 +100,7 @@ import { fingerprint as artifactFingerprint } from '../operations/readEvidence';
 import { updateOrderArtifact, updateOrderVisibility } from '../operations/orderArtifactMetadata';
 import { attachOriginal, linkOrderOriginal } from '../operations/orderAttachmentOriginal';
 import { removeOrderArtifact } from '../operations/orderArtifactRemoval';
+import { unlinkOrderAsset, unlinkOrderLineAsset } from '../operations/orderAssetUnlink';
 import { artworkSummary, orderArchive, attachJobFile, detachJobFile, jobFileList } from '../operations/orderArtifactJobs';
 import { registerCurrentOrderStatus, orderDetail, orderDeadline, orderCancellationEligibility, orderDesignBilling, orderListNote, setOrderListNote, projectStaffOrder, orderListInput, orderListContract, orderDiagnostic, reorderOrderLines, orderUpsPayer, voidOrderComponent, editOrderMetadata } from '../operations/orders';
 import { getInitialWorkflowState, transitionLineItemWorkflowState } from "../services/lineItemWorkflowService";
@@ -1325,6 +1326,8 @@ export async function registerOrderRoutes(
     const removeAttachment = removeOrderArtifact(true), removeFile = removeOrderArtifact(false);
     staffOps.register(removeAttachment);
     staffOps.register(removeFile);
+    staffOps.register(unlinkOrderAsset);
+    staffOps.register(unlinkOrderLineAsset);
     staffOps.register(jobFileList);
     staffOps.register(attachJobFile);
     staffOps.register(detachJobFile);
@@ -7235,30 +7238,10 @@ export async function registerOrderRoutes(
             if (!organizationId) return res.status(500).json({ message: 'Missing organization context' });
 
             const { orderId, assetId } = req.params;
-
-            const [order] = await db
-                .select({ id: orders.id })
-                .from(orders)
-                .where(and(eq(orders.id, orderId), eq(orders.organizationId, organizationId)))
-                .limit(1);
-
-            if (!order) return res.status(404).json({ error: 'Order not found' });
-
-            const deleted = await db
-                .delete(assetLinks)
-                .where(
-                    and(
-                        eq(assetLinks.organizationId, organizationId),
-                        eq(assetLinks.parentType, 'order'),
-                        eq(assetLinks.parentId, orderId),
-                        eq(assetLinks.assetId, assetId)
-                    )
-                )
-                .returning();
-
-            if (!deleted.length) return res.status(404).json({ error: 'Asset link not found' });
-            return res.json({ success: true });
+            const actor = staffActorFromRequest(req);
+            return res.json(await db.transaction(tx => staffOps.execute(unlinkOrderAsset.id, actor, { orderId, assetId }, tx)));
         } catch (error) {
+            if (error instanceof StaffOperationError) return res.status(error.status).json({error:error.message});
             console.error('[OrderAssets:DELETE] Error:', error);
             return res.status(500).json({ error: 'Failed to unlink asset' });
         }
@@ -7271,38 +7254,10 @@ export async function registerOrderRoutes(
             if (!organizationId) return res.status(500).json({ message: 'Missing organization context' });
 
             const { orderId, lineItemId, assetId } = req.params;
-
-            const [order] = await db
-                .select({ id: orders.id })
-                .from(orders)
-                .where(and(eq(orders.id, orderId), eq(orders.organizationId, organizationId)))
-                .limit(1);
-
-            if (!order) return res.status(404).json({ error: 'Order not found' });
-
-            const [li] = await db
-                .select({ id: orderLineItems.id })
-                .from(orderLineItems)
-                .where(and(eq(orderLineItems.id, lineItemId), eq(orderLineItems.orderId, orderId)))
-                .limit(1);
-
-            if (!li) return res.status(404).json({ error: 'Line item not found' });
-
-            const deleted = await db
-                .delete(assetLinks)
-                .where(
-                    and(
-                        eq(assetLinks.organizationId, organizationId),
-                        eq(assetLinks.parentType, 'order_line_item'),
-                        eq(assetLinks.parentId, lineItemId),
-                        eq(assetLinks.assetId, assetId)
-                    )
-                )
-                .returning();
-
-            if (!deleted.length) return res.status(404).json({ error: 'Asset link not found' });
-            return res.json({ success: true });
+            const actor = staffActorFromRequest(req);
+            return res.json(await db.transaction(tx => staffOps.execute(unlinkOrderLineAsset.id, actor, { orderId, lineItemId, assetId }, tx)));
         } catch (error) {
+            if (error instanceof StaffOperationError) return res.status(error.status).json({error:error.message});
             console.error('[OrderLineItemAssets:DELETE] Error:', error);
             return res.status(500).json({ error: 'Failed to unlink asset' });
         }
