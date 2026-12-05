@@ -383,6 +383,7 @@ export function registerProductionRunRoutes(app: Express, deps: { isAuthenticate
       const data = await write(req, input.action, { runId: req.params.runId, reason: input.reason });
       return res.json({ success: true, data });
     } catch (error) {
+      if (error instanceof z.ZodError) return handleProductionRunError(res,error,'PRODUCTION_RUN_INVALID','Invalid transition.');
       if (error instanceof ProductionRunError) return res.status(error.statusCode).json({ success: false, code: error.code, message: error.message });
       if (error instanceof StaffOperationError) return res.status(error.status).json({ success: false, message: error.message });
       return res.status(500).json({ success: false, code: "PRODUCTION_RUN_TRANSITION_FAILED", message: "Unable to transition production run." });
