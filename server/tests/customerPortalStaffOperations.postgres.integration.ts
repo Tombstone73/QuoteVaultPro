@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import express from 'express';
 import request from 'supertest';
 import { and, eq, sql } from 'drizzle-orm';
 import { expect, test } from '@jest/globals';
-import { auditLogs, customers, customerPortalAccess, organizationAiSettings, organizations, users, userOrganizations } from '@shared/schema';
+import { auditLogs, customers, customerContacts, customerContactLinks, customerPortalAccess, organizationAiSettings, organizations, users, userOrganizations } from '@shared/schema';
+import { deliverNextPortalMail } from '../services/portalMailWorker';
 import { db } from '../db';
 import { staffOperationsFor } from '../operations';
 import { registerCustomerPortalAccessAdminRoutes } from '../routes/customerPortalAccess.routes';
@@ -46,4 +48,61 @@ test('portal admin operations deny employee and foreign targets; only fresh huma
   await fresh.go().expect(200); await fresh.go();
   expect(await logs()).toHaveLength(1);
   await request(app).get(`/api/customers/${local.id}/portal-access`).expect(200).expect(res => expect(res.body.data[0].accessRole).toBe('BILLING'));
+
+  if (!(await db.execute(sql`select to_regclass('portal_mail_requests') as present`)).rows[0].present) {
+    await db.execute(sql.raw(readFileSync('server/db/migrations_v2/0275_portal_mail_submissions.sql','utf8')));
+  }
+  const [contact] = await db.insert(customerContacts).values({ organizationId:org,customerId:local.id,firstName:'Synthetic',lastName:'Contact',email:'fixture@example.invalid' }).returning();
+  await db.insert(customerContactLinks).values({ organizationId:org,customerId:local.id,contactId:contact.id });
+  const selection={customerId:local.id,contactId:contact.id};
+  const invite=await dispatchNativeGoFixture(app,gateway,actor,'portal.invite_contact',selection);
+  const submissions=()=>db.execute(sql`select id,state,target from portal_mail_submissions where organization_id=${org}`);
+  expect((await submissions()).rows).toHaveLength(0);
+  const receipt=await invite.go().expect(200); expect([200,409]).toContain((await invite.go()).status);
+  expect((await submissions()).rows).toHaveLength(1);
+  let sends=0;
+  expect(await deliverNextPortalMail(async (organizationId,mail)=>{ expect(organizationId).toBe(org); expect(mail.to).toBe(contact.email); await mail.beforeProviderSubmission(); sends++; },org)).toBe(true);
+  expect((await submissions()).rows[0].state).toBe('sent');
+  expect(sends).toBe(1);
+  expect(JSON.stringify([invite.plan,receipt.body,(await submissions()).rows])).not.toMatch(/portalSetupUrl|accept-invite\?|tokenHash/);
+  const [issued]=await db.select().from(customerPortalAccess).where(eq(customerPortalAccess.contactId,contact.id));
+  const resendPath=`/api/customer-portal-access/${issued.id}/resend-invite`, key=randomUUID();
+  await request(app).post(resendPath).set('Idempotency-Key',key).expect(202);
+  await request(app).post(resendPath).set('Idempotency-Key',key).expect(202);
+  await deliverNextPortalMail(async (_org,mail)=>{ await mail.beforeProviderSubmission(); sends++; throw Error('simulated lost acknowledgement'); },org);
+  expect((await submissions()).rows.map(r=>r.state).sort()).toEqual(['sent','uncertain']);
+  await request(app).post(resendPath).set('Idempotency-Key',randomUUID()).expect(409);
+  expect(await deliverNextPortalMail(async()=>{ throw Error('must not resend'); },org)).toBe(false);
+  expect(sends).toBe(2);
+
+  const portalUser=randomUUID(); await db.insert(users).values({id:portalUser,accountType:'PORTAL_CUSTOMER',role:'customer'});
+  await db.update(customerPortalAccess).set({status:'ACTIVE',userId:portalUser}).where(eq(customerPortalAccess.id,access.id));
+  const reset=await dispatchNativeGoFixture(app,gateway,actor,'portal.reset_password',{accessId:access.id});
+  await reset.go().expect(200);
+  let resetSent=false;
+  await deliverNextPortalMail(async (_org,mail)=>{ await mail.beforeProviderSubmission(); resetSent=mail.html.includes('reset-password?token='); },org);
+  expect(resetSent).toBe(true);
+
+  const [second]=await db.insert(customerContacts).values({ organizationId:org,customerId:local.id,firstName:'Batch',lastName:'Contact',email:'batch@example.invalid' }).returning();
+  await db.insert(customerContactLinks).values({organizationId:org,customerId:local.id,contactId:second.id});
+  const bulk=await dispatchNativeGoFixture(app,gateway,actor,'portal.onboarding_mail',{action:'invite_selected_contacts',contactIds:[second.id],roles:[{contactId:second.id,role:'VIEWER'}]});
+  await bulk.go().expect(200);
+  await db.update(customerContacts).set({email:'changed@example.invalid'}).where(eq(customerContacts.id,second.id));
+  let invoked=false; await deliverNextPortalMail(async()=>{ invoked=true; },org);
+  expect(invoked).toBe(false); expect((await submissions()).rows.map(r=>r.state)).toContain('stale');
+
+  await expect(ops.preview('portal.onboarding_mail',actor,{action:'invite_all_eligible_contacts',customerIds:[local.id,foreign.id]})).rejects.toMatchObject({status:404});
+  const all=await dispatchNativeGoFixture(app,gateway,actor,'portal.onboarding_mail',{action:'invite_all_eligible_contacts',customerIds:[local.id],roles:[{contactId:second.id,role:'VIEWER'}]});
+  await all.go().expect(200);
+  await deliverNextPortalMail(async (_org,mail)=>{ await mail.beforeProviderSubmission(); },org);
+  const [batchAccess]=await db.select().from(customerPortalAccess).where(eq(customerPortalAccess.contactId,second.id));
+  expect(batchAccess.accessRole).toBe('VIEWER');
+  await db.execute(sql`update customer_portal_invite_tokens set expires_at=now()-interval '1 day' where access_id=${batchAccess.id} and organization_id=${org}`);
+  const expired=await dispatchNativeGoFixture(app,gateway,actor,'portal.onboarding_mail',{action:'resend_expired_invitations',contactIds:[second.id]});
+  await expired.go().expect(200);
+  await db.execute(sql`update user_organizations set is_active=false where user_id=${user} and organization_id=${org}`);
+  let revoked=false; await deliverNextPortalMail(async()=>{revoked=true;},org);
+  expect(revoked).toBe(false);
+  const history=await ops.read('portal.batches',actor,{}) as {needsReconciliation:boolean}[];
+  expect(history.some(b=>b.needsReconciliation)).toBe(true);
 });

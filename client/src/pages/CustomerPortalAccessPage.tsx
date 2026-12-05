@@ -144,6 +144,10 @@ export default function CustomerPortalAccessPage() {
 
   const rows = query.data?.data.rows ?? [];
   const summary = query.data?.data.summary;
+  const batches = useQuery<{data:Array<{id:string;action:string;status:string;pending:number;sent:number;failed:number;needsReconciliation:boolean}>}>({
+    queryKey:['/api/customer-portal-onboarding/batches'],
+    queryFn:async()=> (await apiRequest('GET','/api/customer-portal-onboarding/batches')).json(),
+  });
 
   const selectedRows = useMemo(() => rows.filter((row) => selectedCompanies.has(row.customerId)), [rows, selectedCompanies]);
   const selectedContactRows = useMemo(() => {
@@ -181,7 +185,7 @@ export default function CustomerPortalAccessPage() {
       const data = result?.data;
       toast({
         title: "Portal onboarding updated",
-        description: data?.counts
+          description: data?.submissionId ? 'Portal emails submitted. See batch history for delivery status.' : data?.counts
           ? `Sent ${data.counts.sent}, skipped ${data.counts.skipped}, failed ${data.counts.failed}.`
           : `Enabled ${data?.enabled ?? 0} companies.`,
       });
@@ -240,6 +244,7 @@ export default function CustomerPortalAccessPage() {
     if (!reviewAction) return;
     actionMutation.mutate({
       action: reviewAction,
+      ...(reviewAction === 'suspend_portal_users' ? {} : {requestKey:crypto.randomUUID()}),
       customerIds: Array.from(selectedCompanies),
       contactIds: Array.from(selectedContacts),
       accessIds: reviewTargets.map(({ contact }) => contact.accessId).filter(Boolean),
@@ -402,6 +407,12 @@ export default function CustomerPortalAccessPage() {
             </TableBody>
           </Table>
         </DataCard>
+        <section aria-label="Recent portal batches" className="space-y-2">
+          <h2 className="font-semibold">Recent portal batches</h2>
+          <Button variant="outline" size="sm" onClick={() => batches.refetch()}>Refresh status</Button>
+          {batches.isError && <p>Batch history unavailable.</p>}
+          {batches.data?.data.map(b => <p key={b.id} className="text-sm">{b.action.replaceAll('_',' ')}: {b.status.replaceAll('_',' ')}. Pending {b.pending}, sent {b.sent}, failed {b.failed}.{b.needsReconciliation && ' Delivery is uncertain. Reconcile before taking further action; no automatic resend.'}</p>)}
+        </section>
       </ContentLayout>
 
       <Dialog open={reviewAction !== null} onOpenChange={(open) => !open && setReviewAction(null)}>

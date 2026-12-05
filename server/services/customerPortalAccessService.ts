@@ -141,6 +141,7 @@ async function writePortalAudit(input: {
 }
 
 async function createInviteToken(input: {
+  tx?: StaffOperationTransaction;
   accessId: string;
   organizationId: string;
   actorUserId?: string | null;
@@ -148,7 +149,8 @@ async function createInviteToken(input: {
   const rawToken = makeInviteToken();
   const expiresAt = getPortalInviteExpiry();
 
-  await db
+  const store = input.tx ?? db;
+  await store
     .update(customerPortalInviteTokens)
     .set({ revokedAt: new Date() })
     .where(
@@ -159,7 +161,7 @@ async function createInviteToken(input: {
       ),
     );
 
-  const [token] = await db
+  const [token] = await store
     .insert(customerPortalInviteTokens)
     .values({
       accessId: input.accessId,
@@ -277,21 +279,9 @@ export async function changeCustomerPortalRole(input: { organizationId: string; 
   return input.tx ? change(input.tx) : db.transaction(change);
 }
 
-export async function createCustomerPortalAccess(input: {
-  organizationId: string;
-  customerId: string;
-  contactId: string;
-  actorUserId?: string | null;
-  accessRole?: "COMPANY_ADMIN" | "BUYER" | "BILLING" | "VIEWER";
-  sendEmail?: boolean;
-  emailPurpose?: "staff_invite" | "self_service";
-  returnTo?: string;
-  req?: Request;
-}) {
-  if (input.accessRole !== undefined && !isPortalRole(input.accessRole)) {
-    throw Object.assign(new Error("Select a valid portal role."), { status: 400, code: "INVALID_PORTAL_ROLE" });
-  }
-  const [contact] = await db
+export async function loadPortalInviteContact(input: { organizationId: string; customerId: string; contactId: string; tx?: StaffOperationTransaction }) {
+  const store = input.tx ?? db;
+  const [contact] = await store
     .select({
       id: customerContacts.id,
       customerId: customerContacts.customerId,
@@ -333,9 +323,27 @@ export async function createCustomerPortalAccess(input: {
     });
   }
 
+  return { ...contact, email: contact.email };
+}
+
+export async function createCustomerPortalAccess(input: {
+  tx?: StaffOperationTransaction;
+  organizationId: string;
+  customerId: string;
+  contactId: string;
+  actorUserId?: string | null;
+  accessRole?: PortalRole;
+  sendEmail?: boolean;
+  emailPurpose?: "staff_invite" | "self_service";
+  returnTo?: string;
+  req?: Request;
+}) {
+  if (input.accessRole !== undefined && !isPortalRole(input.accessRole)) throw Object.assign(new Error('Select a valid portal role.'), { status: 400, code: 'INVALID_PORTAL_ROLE' });
+  const store = input.tx ?? db;
+  const contact = await loadPortalInviteContact(input);
   const displayName = [contact.firstName, contact.lastName].filter(Boolean).join(" ").trim() || contact.customerName;
   const now = new Date();
-  let access = (await db
+  let access = (await store
     .select()
     .from(customerPortalAccess)
     .where(
@@ -358,7 +366,7 @@ export async function createCustomerPortalAccess(input: {
     if (access.status !== "PENDING_INVITE") {
       assertCustomerPortalTransition(access.status as CustomerPortalAccessStatus, "PENDING_INVITE");
     }
-    [access] = await db
+    [access] = await store
       .update(customerPortalAccess)
       .set({
         status: "PENDING_INVITE",
@@ -372,7 +380,7 @@ export async function createCustomerPortalAccess(input: {
       .where(eq(customerPortalAccess.id, access.id))
       .returning();
   } else {
-    [access] = await db
+    [access] = await store
       .insert(customerPortalAccess)
       .values({
         organizationId: input.organizationId,
@@ -390,6 +398,7 @@ export async function createCustomerPortalAccess(input: {
   }
 
   const { rawToken } = await createInviteToken({
+    tx: input.tx,
     accessId: access.id,
     organizationId: input.organizationId,
     actorUserId: input.actorUserId,
@@ -412,6 +421,7 @@ export async function createCustomerPortalAccess(input: {
     organizationId: input.organizationId,
     actorUserId: input.actorUserId,
     actionType: "PORTAL_ACCESS_CREATED",
+    tx: input.tx,
     description: `Portal access created for ${access.email}`,
     accessId: access.id,
     customerId: input.customerId,
@@ -996,6 +1006,42 @@ export async function resetCustomerPortalPassword(input: {
     actorUserId: input.actorUserId,
     req: input.req,
   });
+}
+
+/** Private mail envelope: consume in the claimed worker only, never persist or serialize it. */
+export async function prepareStaffPortalMail(input: {
+  organizationId: string; actorUserId: string; customerId: string; contactId: string | null; accessId: string | null;
+  kind: 'invite' | 'resend' | 'reset'; role: PortalRole; email: string; tx: StaffOperationTransaction;
+}) {
+  const { tx } = input;
+  let url: string;
+  let access: typeof customerPortalAccess.$inferSelect;
+  if (input.kind === 'invite') {
+    if (!input.contactId) throw new Error('Contact required');
+    const result = await createCustomerPortalAccess({ organizationId: input.organizationId, customerId: input.customerId, contactId: input.contactId, actorUserId: input.actorUserId, accessRole: input.role, sendEmail: false, tx });
+    if (!('portalSetupUrl' in result) || typeof result.portalSetupUrl !== 'string') throw new Error('Setup unavailable');
+    access = result; url = result.portalSetupUrl;
+  } else {
+    if (!input.accessId) throw new Error('Access required');
+    access = await getAccessForAdmin(input.organizationId, input.accessId, tx);
+    if (input.kind === 'reset') {
+      if (!access.userId || !['ACTIVE','SUSPENDED'].includes(access.status)) throw new Error('Reset unavailable');
+      const raw = makeInviteToken();
+      await tx.insert(passwordResetTokens).values({ userId: access.userId, tokenHash: sha256Hex(raw), expiresAt: new Date(Date.now() + 3600000) });
+      url = getResetUrl(raw);
+    } else {
+      if (access.status !== 'PENDING_INVITE') throw new Error('Invitation unavailable');
+      const { rawToken } = await createInviteToken({ accessId: access.id, organizationId: input.organizationId, actorUserId: input.actorUserId, tx });
+      await tx.update(customerPortalAccess).set({ updatedAt: new Date(), inviteSentAt: new Date(), updatedByUserId: input.actorUserId }).where(and(eq(customerPortalAccess.organizationId, input.organizationId), eq(customerPortalAccess.id, access.id)));
+      url = getPortalInviteUrl(rawToken);
+    }
+  }
+  if (access.customerId !== input.customerId || normalizePortalEmail(access.email) !== input.email || access.accessRole !== input.role) throw new Error('Reviewed destination changed');
+  const reset = input.kind === 'reset';
+  return { accessId: access.id, userId: access.userId, status: access.status, tokenHash: sha256Hex(new URL(url).searchParams.get('token')!), mail: {
+    to: input.email, subject: reset ? 'Reset your PrintersHero customer portal password' : 'Your PrintersHero customer portal invite',
+    html: `<p>${reset ? 'An administrator started a password reset for your customer portal account.' : 'You have been invited to access your PrintersHero customer portal.'}</p><p><a href="${url.replace(/&/g, '&amp;').replace(/"/g, '&quot;')}">${reset ? 'Reset your password' : 'Accept your invite and set your password'}</a></p><p>This link expires in ${reset ? 'one hour' : 'seven days'}.</p>`
+  } };
 }
 
 export async function previewCustomerPortalInvite(rawToken: string) {

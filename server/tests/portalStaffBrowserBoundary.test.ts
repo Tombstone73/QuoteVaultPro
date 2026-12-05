@@ -30,7 +30,7 @@ test('employee preview remains session-bound and does not imply portal managemen
 
 test('no customer, payment, session or bearer-artifact operation in the owner catalog', async () => {
   const ops = staffOperationsFor(app), owner = { organizationId: 'org', userId: 'staff', organizationRole: 'owner', permissions: [] };
-  expect((await ops.discover(owner)).map(op => op.id).sort()).toEqual(['portal.access','portal.activate','portal.batches','portal.cancel-invite','portal.change_role','portal.companies','portal.disable','portal.enable_companies','portal.suspend','portal.suspend_users'].sort());
+  expect((await ops.discover(owner)).map(op => op.id).sort()).toEqual(['portal.access','portal.activate','portal.batches','portal.cancel-invite','portal.change_role','portal.companies','portal.disable','portal.enable_companies','portal.suspend','portal.suspend_users','portal.invite_contact','portal.resend_invite','portal.reset_password','portal.onboarding_mail'].sort());
   for (const input of [{ accessId: 'x', token: 'secret' }, { accessId: 'x', organizationId: 'foreign' }, { accessId: 'x', portalSetupUrl: '/private' }]) {
     await expect(ops.preview('portal.suspend', owner, input)).rejects.toMatchObject({ status: 400 });
   }

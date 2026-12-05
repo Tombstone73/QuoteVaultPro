@@ -1,5 +1,6 @@
 import type { Express, Request, RequestHandler } from "express";
 import { registerCustomerPortalOperations } from '../operations/customerPortal';
+import { registerPortalMailOperations } from '../services/portalMailSubmissions';
 import { staffOperationsFor, staffActorFromRequest } from '../operations';
 import { z } from "zod";
 import { and, eq } from "drizzle-orm";
@@ -19,14 +20,11 @@ import {
   normalizePortalEmail,
   previewCustomerPortalInvite,
   requestCustomerPortalAccess,
-  resendCustomerPortalInvite,
-  resetCustomerPortalPassword,
 } from "../services/customerPortalAccessService";
 import { sanitizePortalReturnTarget } from "../../shared/portalReturnTarget";
 import {
   type PortalOnboardingCompanyRow,
   portalOnboardingRowsToCsv,
-  runPortalOnboardingAction,
 } from "../services/customerPortalOnboardingService";
 
 type AdminRouteDeps = {
@@ -43,11 +41,12 @@ const portalOnboardingActionSchema = z.object({
     "resend_expired_invitations",
     "suspend_portal_users",
   ]),
-  customerIds: z.array(z.string()).optional(),
-  contactIds: z.array(z.string()).optional(),
-  accessIds: z.array(z.string()).optional(),
+  customerIds: z.array(z.string().min(1).max(128)).max(500).optional(),
+  contactIds: z.array(z.string().min(1).max(128)).max(500).optional(),
+  accessIds: z.array(z.string().min(1).max(128)).max(500).optional(),
+  requestKey: z.string().uuid().optional(),
   accessRoles: z.record(z.enum(["COMPANY_ADMIN", "BUYER", "BILLING", "VIEWER"])).optional(),
-});
+}).strict();
 
 const GENERIC_PORTAL_ACCESS_RESPONSE = {
   success: true,
@@ -173,9 +172,15 @@ export function registerCustomerPortalAccessAdminRoutes(app: Express, deps: Admi
   const adminGuards = [deps.isAuthenticated, deps.tenantContext, deps.requireOrgOwnerAdmin];
   const operations = staffOperationsFor(app);
   registerCustomerPortalOperations(operations);
+  registerPortalMailOperations(operations);
   const execute = (req: Request, operation: string, input: unknown) => {
     const actor = staffActorFromRequest(req);
     return db.transaction(tx => operations.execute(operation, actor, input, tx));
+  };
+  const submitMail = (req: Request, operation: string, input: Record<string, unknown>) => {
+    const requestKey = req.get('Idempotency-Key') ?? req.body?.requestKey;
+    if (!z.string().uuid().safeParse(requestKey).success) throw Object.assign(new Error('A portal submission key is required.'), {status:400});
+    return execute(req, operation, { ...input, requestKey });
   };
 
   app.get("/api/customer-portal-onboarding/companies", ...adminGuards, async (req, res) => {
@@ -225,13 +230,9 @@ export function registerCustomerPortalAccessAdminRoutes(app: Express, deps: Admi
         const { action, contactIds, accessIds } = parsed.data;
         return res.json({ success: true, data: await execute(req, 'portal.suspend_users', { action, contactIds, accessIds }) });
       }
-      const result = await runPortalOnboardingAction({
-        organizationId: req.organizationId!,
-        actorUserId: getActorUserId(req),
-        actionInput: parsed.data,
-        req,
-      });
-      return res.json({ success: true, data: result });
+      const { action, customerIds, contactIds, accessRoles } = parsed.data;
+      const result = await submitMail(req, 'portal.onboarding_mail', { action, customerIds:action==='invite_all_eligible_contacts'?customerIds:undefined, contactIds:action==='invite_all_eligible_contacts'?undefined:contactIds, roles:Object.entries(accessRoles ?? {}).filter(([id])=>action==='invite_all_eligible_contacts' || contactIds?.includes(id)).map(([contactId,role])=>({contactId,role})) });
+      return res.status(202).json({ success: true, data: result });
     } catch (err) {
       return sendRouteError(res, err);
     }
@@ -257,14 +258,8 @@ export function registerCustomerPortalAccessAdminRoutes(app: Express, deps: Admi
 
   app.post("/api/customers/:customerId/contacts/:contactId/portal-access", ...adminGuards, async (req, res) => {
     try {
-      const access = await createCustomerPortalAccess({
-        organizationId: req.organizationId!,
-        customerId: req.params.customerId,
-        contactId: req.params.contactId,
-        actorUserId: getActorUserId(req),
-        req,
-      });
-      return res.status(201).json({ success: true, data: access });
+      const data = await submitMail(req, 'portal.invite_contact', { ...req.body, ...req.params });
+      return res.status(202).json({ success: true, data });
     } catch (err) {
       return sendRouteError(res, err);
     }
@@ -346,13 +341,8 @@ export function registerCustomerPortalAccessAdminRoutes(app: Express, deps: Admi
 
   app.post("/api/customer-portal-access/:accessId/resend-invite", ...adminGuards, async (req, res) => {
     try {
-      const access = await resendCustomerPortalInvite({
-        organizationId: req.organizationId!,
-        accessId: req.params.accessId,
-        actorUserId: getActorUserId(req),
-        req,
-      });
-      return res.json({ success: true, data: access });
+      const data = await submitMail(req, 'portal.resend_invite', { ...req.body, ...req.params });
+      return res.status(202).json({ success: true, data });
     } catch (err) {
       return sendRouteError(res, err);
     }
@@ -396,13 +386,8 @@ export function registerCustomerPortalAccessAdminRoutes(app: Express, deps: Admi
 
   app.post("/api/customer-portal-access/:accessId/reset-password", ...adminGuards, async (req, res) => {
     try {
-      const result = await resetCustomerPortalPassword({
-        organizationId: req.organizationId!,
-        accessId: req.params.accessId,
-        actorUserId: getActorUserId(req),
-        req,
-      });
-      return res.json(result);
+      const data = await submitMail(req, 'portal.reset_password', { ...req.body, ...req.params });
+      return res.status(202).json({ success: true, data });
     } catch (err) {
       return sendRouteError(res, err);
     }

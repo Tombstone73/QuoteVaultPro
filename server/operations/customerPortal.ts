@@ -39,7 +39,7 @@ export function registerCustomerPortalOperations(ops: StaffOperationRegistry) {
     authorize: () => {}, read: (a, args) => listPortalOnboardingCompanies(a.organizationId, args) }));
   ops.register(defineStaffRead({ id: 'portal.batches', description: 'List portal onboarding batch outcomes.', available,
     transports: [{ method: 'GET', path: '/api/customer-portal-onboarding/batches' }], input: z.object({ limit: z.number().int().min(1).max(50).optional() }).strict(), authorize: () => {},
-    read: async (a, { limit }) => (await listPortalOnboardingBatches(a.organizationId, limit)).map(({ id, action, status, total, pending, sent, failed, skipped, accepted, startedAt, completedAt, createdAt }) => ({ id, action, status, total, pending, sent, failed, skipped, accepted, startedAt, completedAt, createdAt })) }));
+    read: async (a, { limit }) => (await listPortalOnboardingBatches(a.organizationId, limit)).map(({ id, action, status, total, pending, sent, failed, skipped, accepted, startedAt, completedAt, createdAt, errorMessage }) => ({ id, action, status, total, pending, sent, failed, skipped, accepted, startedAt, completedAt, createdAt, needsReconciliation:errorMessage==='PORTAL_MAIL_RECONCILIATION_REQUIRED' })) }));
   ops.register(defineStaffRead({ id: 'portal.access', description: 'List portal access for a customer.', available,
     transports: [{ method: 'GET', path: '/api/customers/:customerId/portal-access' }], input: z.object({ customerId: id }).strict(), authorize: () => {},
     read: async (a, args) => (await listCustomerPortalAccess(a.organizationId, args.customerId)).map(accessView) }));

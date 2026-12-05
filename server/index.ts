@@ -227,6 +227,28 @@ process.on('uncaughtException', (error) => {
 
       // ===== BACKGROUND WORKERS INITIALIZATION =====
       // All workers gated by workerGates.ts for dev/preview cost control
+      if (isWorkerEnabled('PORTAL_MAIL', true)) {
+        let running = false;
+        setInterval(async () => {
+          if (running) return;
+          running = true;
+          try {
+            const { deliverNextPortalMail } = await import('./services/portalMailWorker');
+            for (let i = 0; i < 20 && await deliverNextPortalMail(); i++) { /* bounded queue drain */ }
+          } catch { console.warn('[PortalMail] Worker deferred; claimed deliveries will not be retried.'); }
+          finally { running = false; }
+        }, 15000).unref();
+      }
+      if (isWorkerEnabled('ORDER_CREATE_EFFECTS', true)) {
+        let recovering = false;
+        setInterval(async () => {
+          if (recovering) return;
+          recovering = true;
+          try { await app.locals.recoverPendingOrderCreateEffects?.(); }
+          catch { console.warn('[DirectOrderCreate] Pending effect recovery deferred.'); }
+          finally { recovering = false; }
+        }, 60000).unref();
+      }
       
       // Thumbnail Worker
       const thumbnailsEnabled = isWorkerEnabled('THUMBNAILS', true);

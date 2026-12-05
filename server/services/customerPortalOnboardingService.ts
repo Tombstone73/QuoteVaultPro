@@ -15,8 +15,6 @@ import {
   type CustomerPortalAccessStatus,
 } from "@shared/schema";
 import {
-  createCustomerPortalAccess,
-  resendCustomerPortalInvite,
   suspendCustomerPortalAccess,
 } from "./customerPortalAccessService";
 
@@ -535,12 +533,10 @@ export async function runPortalOnboardingAction(input: {
   actorMeta?: { ipAddress?: string | null; userAgent?: string | null };
   organizationId: string;
   actorUserId: string;
-  actionInput: PortalOnboardingActionInput;
+  actionInput: PortalOnboardingActionInput & { action: 'suspend_portal_users' };
   req?: Request;
 }) {
-  if (input.actionInput.action === "enable_companies") {
-    return { action: "enable_companies", ...(await enablePortalForCompanies({ organizationId: input.organizationId, customerIds: input.actionInput.customerIds ?? [], actorUserId: input.actorUserId, req: input.req })) };
-  }
+  if (input.actionInput.action !== 'suspend_portal_users') throw new Error('Portal mail requires a durable submission.');
 
   const store = input.tx ?? db;
   const targets = await candidateTargets(input.organizationId, input.actionInput, input.tx);
@@ -573,31 +569,12 @@ export async function runPortalOnboardingAction(input: {
     try {
       const target = targets.find((candidate) => candidate.contactId === item.contactId);
       if (!target) throw Object.assign(new Error("Portal onboarding target disappeared."), { code: "TARGET_NOT_FOUND" });
-      if (!target.eligible && input.actionInput.action !== "suspend_portal_users") {
-        completedItems.push({ id: item.id, status: "skipped", failureCode: "CONTACT_NOT_ELIGIBLE", failureMessage: target.eligibilityReasons.join(", ") || "Contact is not eligible." });
+      if (!target.accessId || target.contactPortalState !== 'active') {
+        completedItems.push({ id:item.id, status:'skipped', failureCode:'PORTAL_USER_NOT_ACTIVE', failureMessage:'Only active portal users can be suspended.' });
         continue;
       }
-      if (input.actionInput.action === "suspend_portal_users") {
-        if (!target.accessId || target.contactPortalState !== "active") {
-          completedItems.push({ id: item.id, status: "skipped", failureCode: "PORTAL_USER_NOT_ACTIVE", failureMessage: "Only active portal users can be suspended." });
-          continue;
-        }
-        const access = await suspendCustomerPortalAccess({ organizationId: input.organizationId, accessId: target.accessId, actorUserId: input.actorUserId, req: input.req, tx: input.tx, actorMeta: input.actorMeta });
-        completedItems.push({ id: item.id, status: "sent", accessId: access.id });
-        continue;
-      }
-      if (target.contactPortalState === "active") {
-        completedItems.push({ id: item.id, status: "accepted", accessId: target.accessId });
-        continue;
-      }
-      if (target.contactPortalState === "invited") {
-        completedItems.push({ id: item.id, status: "skipped", accessId: target.accessId, failureCode: "ACTIVE_INVITE_EXISTS", failureMessage: "An active invitation already exists." });
-        continue;
-      }
-      const access = target.contactPortalState === "invitation_expired" && target.accessId
-        ? await resendCustomerPortalInvite({ organizationId: input.organizationId, accessId: target.accessId, actorUserId: input.actorUserId, req: input.req })
-        : await createCustomerPortalAccess({ organizationId: input.organizationId, customerId: target.customerId, contactId: target.contactId, actorUserId: input.actorUserId, accessRole: input.actionInput.accessRoles?.[target.contactId], req: input.req });
-      completedItems.push({ id: item.id, status: "sent", accessId: access.id, accessRole: access.accessRole });
+      const access = await suspendCustomerPortalAccess({ organizationId: input.organizationId, accessId:target.accessId, actorUserId:input.actorUserId, req:input.req, tx:input.tx, actorMeta:input.actorMeta });
+      completedItems.push({ id:item.id, status:'sent', accessId:access.id });
     } catch (error: any) {
       completedItems.push({ id: item.id, status: "failed", failureCode: error?.code ?? "PORTAL_ONBOARDING_ITEM_FAILED", failureMessage: error?.message ?? "Portal onboarding item failed." });
     }

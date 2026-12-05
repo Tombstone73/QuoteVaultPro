@@ -1311,11 +1311,11 @@ function PortalAccessPanel({ customer, layoutMode, children }: ContactsPanelProp
   const unlinkedRecords = records.filter(record => !contacts.some(contact => contact.id === record.contactId));
 
   const portalMutation = useMutation({
-    mutationFn: async ({ path, label }: { path: string; label: string }) => {
+    mutationFn: async ({ path, label, requestKey }: { path: string; label: string; requestKey: string }) => {
       const response = await fetch(path, {
         method: "POST",
         credentials: "include",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", 'Idempotency-Key': requestKey },
       });
       if (!response.ok) {
         const payload = await response.json().catch(() => null);
@@ -1326,14 +1326,14 @@ function PortalAccessPanel({ customer, layoutMode, children }: ContactsPanelProp
     onSuccess: (_data, variables) => {
       queryClient.invalidateQueries({ queryKey });
       queryClient.invalidateQueries({ queryKey: [`/api/customers/${customer.id}`] });
-      toast({ title: "Portal access updated", description: variables.label });
+      toast({ title: "Portal access updated", description: _data?.data?.submissionId ? 'Portal email submitted. See onboarding batches for delivery status.' : variables.label });
     },
     onError: (error: Error) => {
       toast({ title: "Portal access error", description: error.message, variant: "destructive" });
     },
   });
 
-  const runAction = (path: string, label: string) => portalMutation.mutate({ path, label });
+  const runAction = (path: string, label: string) => portalMutation.mutate({ path, label, requestKey:crypto.randomUUID() });
 
   const loginAsCustomer = async (accessId: string) => {
     const portalWindow = window.open("about:blank", "_blank");
