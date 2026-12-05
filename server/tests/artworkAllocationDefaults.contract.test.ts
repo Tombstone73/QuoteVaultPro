@@ -23,7 +23,7 @@ describe("production artwork allocation defaults", () => {
   test("new quote and order production artwork relationships default to one when no explicit allocation is supplied", () => {
     expect(quoteLineFilesRoute).toContain('productionQuantity: defaultNewProductionArtworkAllocation("artwork")');
     expect(quoteLineFilesRoute).toContain('productionRole: "artwork"');
-    expect(orderLineFilesRoute).toContain('productionQuantity: materializedRole === "artwork" ? defaultNewProductionArtworkAllocation("artwork") : null');
+    expect(orderLineFilesRoute).toContain('defaultNewProductionArtworkAllocation(i.role)');
     expect(orderLineFilesRoute).toContain('productionQuantity: defaultNewProductionArtworkAllocation("artwork")');
     expect(ordersRoute).toContain('args.orderLineItemId && (args.role === "artwork" || args.role === "output")');
     expect(ordersRoute).toContain('resolvedLineItemId && (role === "artwork" || role === "output")');

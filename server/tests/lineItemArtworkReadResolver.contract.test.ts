@@ -35,22 +35,18 @@ describe("line-item artwork read migration", () => {
     expect(panel).toContain("if (file.fileRecordId) return null");
   });
 
-  test("Order artwork downloads use the same authenticated canonical object reader as Quotes and preserve legacy reads", () => {
+  test("Order artwork downloads use the scoped metadata contract and only redirect to authenticated canonical content", () => {
     const orderFiles = source("../routes/orderLineItemFiles.routes.ts");
     expect(orderFiles).toContain('/api/orders/:orderId/line-items/:lineItemId/files/:fileId/download/proxy');
     expect(orderFiles).toContain("lineItemArtworkReadResolver.resolveForLineItem");
     expect(orderFiles).not.toContain("readArtworkFileForOrganization");
-    expect(orderFiles).toContain('stage = "resolve_canonical_download_handle"');
-    expect(orderFiles).toContain('stage = "redirect_canonical_object"');
-    expect(orderFiles).toContain('logFailure("CANONICAL_OBJECT_REDIRECT"');
-    expect(orderFiles).toContain("FILE_RELATIONSHIP_NOT_FOUND");
-    expect(orderFiles).toContain("CANONICAL_DOWNLOAD_HANDLE_FAILED");
+    expect(orderFiles).toContain("registry.read('orderArtwork.source'");
+    expect(orderFiles).toContain('return res.redirect(source.authenticatedUrl)');
     expect(orderFiles).toContain("requestId,");
     expect(orderFiles).toContain("attachOrderArtworkDownloadDiagnostics");
     expect(orderFiles).toContain("authCookiePresent");
     expect(orderFiles).toContain("storageFetchAttempted");
-    expect(orderFiles).toContain("resolveOriginalFileAccess(downloadSource");
-    expect(orderFiles).toContain("createRequestLogOnce()");
+    expect(orderFiles).not.toContain("resolveOriginalFileAccess");
     expect(orderFiles).toContain("assetLinks.parentType, \"order_line_item\"");
   });
 

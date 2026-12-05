@@ -40,6 +40,8 @@ export type StorageReferenceCounts = {
 
 export type StorageReferenceExclusions = {
   assetIds?: string[];
+  /** Exact derivative rows being retired together, never every derivative on a file. */
+  derivativeIds?: string[];
 };
 
 function compactUnique(values: Array<string | null | undefined>): string[] {
@@ -145,7 +147,7 @@ async function countAssets(organizationId: string, fileRecordId: string | null, 
   );
 }
 
-async function countFileDerivatives(organizationId: string, fileRecordId: string | null, sourcePlacementId: string | null, storageKeys: string[]): Promise<number> {
+async function countFileDerivatives(organizationId: string, fileRecordId: string | null, sourcePlacementId: string | null, storageKeys: string[], exclusions?: StorageReferenceExclusions): Promise<number> {
   const match = oneOf([
     fileRecordId ? eq(fileDerivatives.fileRecordId, fileRecordId) : undefined,
     sourcePlacementId ? eq(fileDerivatives.sourcePlacementId, sourcePlacementId) : undefined,
@@ -161,6 +163,7 @@ async function countFileDerivatives(organizationId: string, fileRecordId: string
         eq(fileRecords.organizationId, organizationId),
         match,
         ne(fileDerivatives.state, "deleted"),
+        exclusions?.derivativeIds?.length ? notInArray(fileDerivatives.id, exclusions.derivativeIds) : undefined,
       ),
     );
   return Number(count);
@@ -266,7 +269,7 @@ export async function countLiveStorageReferences(args: {
       countAssistantImages(args.organizationId, fileRecordId),
       countQuoteAttachments(args.organizationId, fileRecordId, storageKeys),
       countAssets(args.organizationId, fileRecordId, storageKeys, args.exclusions),
-      countFileDerivatives(args.organizationId, fileRecordId, sourcePlacementId, storageKeys),
+      countFileDerivatives(args.organizationId, fileRecordId, sourcePlacementId, storageKeys, args.exclusions),
       countQuoteAttachmentPages(args.organizationId, fileRecordId, storageKeys),
       countInboundOrderFiles(args.organizationId, fileRecordId),
       countProofSources(args.organizationId, fileRecordId, storageKeys),

@@ -13,38 +13,32 @@
  */
 
 import type { Express } from "express";
+import { z } from 'zod';
+import { defineStaffRead, defineStaffProtected, staffActorFromRequest, staffOperationsFor, StaffOperationError, type StaffOperationActor, type StaffOperationTransaction } from '../operations';
+import { fingerprint } from '../operations/readEvidence';
+import { reviewRemovalCleanup } from '../services/artwork/orderArtworkRemovalCleanup';
 import { randomUUID } from "node:crypto";
-import { eq, and, desc, sql, inArray, ne } from "drizzle-orm";
+import { eq, and, inArray, ne } from "drizzle-orm";
 import { db } from "../db";
-import { withOperationalEventScope } from "../services/operationalDependencyEvents";
+import { afterOperationalCommit, withOperationalEventScope } from "../services/operationalDependencyEvents";
 import {
   orders,
   orderLineItems,
   orderAttachments,
-  quoteAttachments,
   assets,
   assetLinks,
-  assetVariants,
+  fileRecords,
+  storagePlacements,
+  orderAuditLog,
+  lineItemProofVersions,
   lineItemArtwork,
   lineItemFiles,
   productionJobs,
 } from "@shared/schema";
-import { storage } from "../storage";
 import { getRequestOrganizationId } from "../tenantContext";
-import {
-  createRequestLogOnce,
-  normalizeObjectKeyForDb,
-  resolveOriginalFileAccess,
-} from "../lib/supabaseObjectHelpers";
-import { canonicalFileReadResolver } from "../services/storage/CanonicalFileReadResolver";
-import { storageApplicationService } from "../services/storage/StorageApplicationService";
-import { createLineItemFileRecord } from "../services/lineItemFileRecordService";
-import { deleteStoredObjectKeysIfUnreferenced } from "../services/storage/storageReferenceGuard";
-import { fileDerivativeRepository } from "../storage/fileDerivative.repo";
 import { autoSyncCanonicalProofForLineItem } from "../services/proofingService";
 import {
   assignOrderLineItemArtworkSide,
-  isOrderArtworkSide,
   OrderLineItemArtworkAssignmentError,
 } from "../services/orderLineItemArtworkAssignmentService";
 import {
@@ -102,13 +96,6 @@ function attachOrderArtworkDownloadDiagnostics(req: any, res: any, next: any): v
     });
   });
   next();
-}
-
-function toLegacyStorageProvider(provider: string | null | undefined): "local" | "s3" | "gcs" | "supabase" | null {
-  if (provider === "local" || provider === "s3" || provider === "gcs" || provider === "supabase") {
-    return provider;
-  }
-  return null;
 }
 
 async function clearRemovedArtworkSideIntent(args: {
@@ -170,6 +157,27 @@ export function registerOrderLineItemFileRoutes(
   },
 ): void {
   const { isAuthenticated, tenantContext } = middleware;
+  const registry = staffOperationsFor(app);
+  const id = z.string().regex(/^[\w-]{1,200}$/);
+  const target = z.object({ orderId: id, lineItemId: id }).strict();
+  const base = '/api/orders/:orderId/line-items/:lineItemId/files';
+  const policy = { available: (actor: StaffOperationActor) => actor.permissions.includes('assistant.internal_staff'), authorize: () => {} };
+  const authorizeReceipt = async(actor:StaffOperationActor,i:z.infer<typeof target>,tx?:StaffOperationTransaction)=>{
+    const [line]=await (tx??db).select({id:orderLineItems.id}).from(orderLineItems).innerJoin(orders,and(eq(orderLineItems.orderId,orders.id),eq(orders.organizationId,actor.organizationId))).where(and(eq(orderLineItems.id,i.lineItemId),eq(orders.id,i.orderId))).limit(1);
+    if(!line)throw new StaffOperationError(404,'Order line unavailable');
+  };
+  const reads = ['list', 'archive'] as const;
+  for (const view of reads) registry.register(defineStaffRead({ ...policy, id: `orderArtwork.${view}`, input: target,
+    description: view === 'list' ? 'List canonical artwork and scoped reference files for an order line.' : 'Inspect the authenticated order line archive manifest without fetching files.',
+    transports: [{ method: 'GET', path: view === 'list' ? base : `${base}/download-all` }],
+    read: (actor,input)=>readFiles(view,actor,input),
+    evidence:{version:1,requireReceipt:true,capture(result,raw){const i=target.parse(raw);return {view:0,rows:[{ref:i.orderId,fingerprint:fingerprint(result)},{ref:i.lineItemId,fingerprint:fingerprint(i)}]};},async reauthorize(actor,p){const [o,l]=p.rows;if(p.view!==0||p.rows.length!==2)return false;const i={orderId:o.ref,lineItemId:l.ref};return l.fingerprint===fingerprint(i)&&o.fingerprint===fingerprint(await readFiles(view,actor,i));}},
+  }));
+  async function readFiles(view:typeof reads[number],actor:StaffOperationActor,input:z.infer<typeof target>) {
+    const list=await loadFiles(actor.organizationId,input);
+    if(view==='list')return list;
+    return {downloadName:list.downloadName,files:[...list.data,...list.assets].map(file=>({fileRecordId:file.fileRecordId,filename:file.displayFilename||file.fileName,id:file.id,source:file.source})),authenticatedUrl:`/api/orders/${input.orderId}/line-items/${input.lineItemId}/files/download-all`};
+  }
 
   // ===== ORDER LINE ITEM FILE ROUTES =====
 
@@ -179,30 +187,10 @@ export function registerOrderLineItemFileRoutes(
     if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
     const { orderId, lineItemId } = req.params;
     try {
-      const [line] = await db.select({ id: orderLineItems.id, sortOrder: orderLineItems.sortOrder, orderNumber: orders.orderNumber }).from(orderLineItems)
-        .innerJoin(orders, and(eq(orders.id, orderLineItems.orderId), eq(orders.organizationId, organizationId)))
-        .where(and(eq(orderLineItems.id, lineItemId), eq(orderLineItems.orderId, orderId))).limit(1);
-      if (!line) return res.status(404).json({ error: "Order line item not found" });
-      const prefixEnabled = await isFilePrefixToolsEnabled(organizationId);
-      const namingPolicy = prefixEnabled ? await getFileUploadNamingPolicy(organizationId) : null;
-      const artworkName = (originalFilename: string) => buildOrderLineItemArtworkDisplayFilename({
-        originalFilename, orderNumber: line.orderNumber, namingPolicy,
-      });
-      const resolution = await lineItemArtworkReadResolver.resolveForLineItem({ organizationId, lineItemId, purpose: "order" });
-      const { assetRepository } = await import("../services/assets/AssetRepository");
-      const references = (await assetRepository.listAssetsForParent(organizationId, "order_line_item", lineItemId))
-        .filter((asset: any) => asset.role === "reference")
-        .sort((left: any, right: any) => String(left.id).localeCompare(String(right.id)));
-      if (references.some((asset: any) => !asset.fileRecordId)) {
-        return res.status(409).json({ error: "A reference file has no canonical storage record; archive unavailable" });
-      }
-      const files = [
-        ...resolution.artwork.filter((artwork) => artwork.orderId === orderId)
-          .map((artwork) => ({ fileRecordId: artwork.fileRecordId, filename: artworkName(artwork.file.originalFilename || "artwork") })),
-        ...references.map((asset: any) => ({ fileRecordId: String(asset.fileRecordId), filename: String(asset.fileName || "reference") })),
-      ];
-      await sendScopedFileArchive({ organizationId, files, downloadName: `${line.orderNumber}-line-${line.sortOrder + 1}-artwork.zip`, res });
+      const manifest = await registry.read('orderArtwork.archive', staffActorFromRequest(req), {orderId,lineItemId}) as {downloadName:string; files:{fileRecordId:string;filename:string}[]};
+      await sendScopedFileArchive({ organizationId, files: manifest.files, downloadName: manifest.downloadName, res });
     } catch (error) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({error:error.message});
       console.error("[OrderLineItemFiles] Archive failed", error);
       if (!res.headersSent) res.status(500).json({ error: "Unable to download line item files" });
     }
@@ -232,10 +220,16 @@ export function registerOrderLineItemFileRoutes(
 
   // Get files for an order line item (mirroring quote line item pattern)
   app.get("/api/orders/:orderId/line-items/:lineItemId/files", isAuthenticated, tenantContext, async (req: any, res) => {
+    if (!middleware.assertInternalUser(req, res)) return;
     try {
-      const { orderId, lineItemId } = req.params;
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
+      return res.json(await registry.read('orderArtwork.list', staffActorFromRequest(req), req.params));
+    } catch (error) {
+      return res.status(error instanceof StaffOperationError ? error.status : 500).json({error:'Unable to list order line files'});
+    }
+  });
+
+  async function loadFiles(organizationId: string, {orderId,lineItemId}:z.infer<typeof target>) {
+      const leaf = (s:string|null) => s && /^[^:/\\?#\x00-\x1f]{1,255}$/.test(s) ? s : 'Artwork';
 
       console.log(`[OrderLineItemFiles:GET] orderId=${orderId}, lineItemId=${lineItemId}, orgId=${organizationId}`);
 
@@ -246,7 +240,7 @@ export function registerOrderLineItemFileRoutes(
 
       if (!order) {
         console.log(`[OrderLineItemFiles:GET] Order not found or doesn't belong to organization`);
-        return res.status(404).json({ error: "Order not found" });
+        throw new StaffOperationError(404, 'Order not found');
       }
       const prefixEnabled = await isFilePrefixToolsEnabled(organizationId);
       const namingPolicy = prefixEnabled ? await getFileUploadNamingPolicy(organizationId) : null;
@@ -261,7 +255,7 @@ export function registerOrderLineItemFileRoutes(
 
       if (!lineItem) {
         console.log(`[OrderLineItemFiles:GET] Line item not found or doesn't belong to order`);
-        return res.status(404).json({ error: "Line item not found" });
+        throw new StaffOperationError(404, 'Line item not found');
       }
 
       // Ordinary artwork is canonical-only. Assets remain here only for
@@ -288,13 +282,16 @@ export function registerOrderLineItemFileRoutes(
           .filter((row) => !!row.fileRecordId)
           .map((row) => [row.fileRecordId!, row]),
       );
-      const canonicalArtwork = resolution.artwork.map((artwork) => ({
+       const canonicalArtwork = resolution.artwork.filter(a => a.orderId === orderId && a.lineItemId === lineItemId).map((artwork) => ({
+        relationshipId: artwork.relationshipId,
+        origin: artwork.origin,
+        artworkRole: artwork.role,
         id: compatibilityByFileRecordId.get(artwork.fileRecordId)?.id ?? artwork.relationshipId,
         fileRecordId: artwork.fileRecordId,
-        fileName: artwork.file.originalFilename ?? "Artwork",
-        originalFilename: artwork.file.originalFilename,
+        fileName: leaf(artwork.file.originalFilename),
+        originalFilename: leaf(artwork.file.originalFilename),
         ...(namingPolicy ? { displayFilename: buildOrderLineItemArtworkDisplayFilename({
-          originalFilename: artwork.file.originalFilename ?? "Artwork",
+          originalFilename: leaf(artwork.file.originalFilename),
           orderNumber: order.orderNumber,
           namingPolicy,
         }) } : {}),
@@ -314,635 +311,130 @@ export function registerOrderLineItemFileRoutes(
         productionGroupId: artwork.allocationGroupId,
         source: "canonical" as const,
       }));
-      const { assetRepository } = await import('../services/assets/AssetRepository');
-      const { enrichAssetsWithRoles } = await import('../services/assets/enrichAssetWithUrls');
-      const linkedAssets = await assetRepository.listAssetsForParent(organizationId, 'order_line_item', lineItemId);
-      const enrichedAssets = await enrichAssetsWithRoles(linkedAssets.filter((asset: any) => asset.role === "reference" && !canonicalArtwork.some((artwork) => artwork.fileRecordId === asset.fileRecordId)));
-
-      console.log(`[OrderLineItemFiles:GET] Found ${canonicalArtwork.length} canonical artwork relationship(s) + ${enrichedAssets.length} reference asset(s) for line item ${lineItemId}`);
-      res.json({ success: true, data: canonicalArtwork, assets: enrichedAssets });
-    } catch (error) {
-      console.error("[OrderLineItemFiles:GET] Error:", error);
-      res.status(500).json({ error: "Failed to fetch line item files" });
-    }
-  });
-
-  // Canonical artwork download.  The UI action handle can be either the
-  // compatibility attachment ID or the canonical artwork relationship ID;
-  // neither requires a persisted public/signed URL.
-  app.get("/api/orders/:orderId/line-items/:lineItemId/files/:fileId/download/proxy", attachOrderArtworkDownloadDiagnostics, isAuthenticated, tenantContext, async (req: any, res) => {
-    const diagnostics = req.orderArtworkDownloadDiagnostics;
-    const requestId = diagnostics.requestId;
-    const request = {
-      requestId,
-      orderId: String(req.params.orderId ?? ""),
-      lineItemId: String(req.params.lineItemId ?? ""),
-      requestedFileId: String(req.params.fileId ?? ""),
-    };
-    let stage = "validate_order_line_item";
-    diagnostics.stage = stage;
-    let relationshipType: "line_item_artwork" | "order_attachment" | "reference_asset" | null = null;
-    let canonicalFileRecordId: string | null = null;
-    const logFailure = (code: string, details: Record<string, unknown> = {}) => {
-      console.warn("[OrderLineItemFiles:DOWNLOAD:PROXY]", {
-        code,
-        stage,
-        ...request,
-        relationshipType,
-        canonicalFileRecordId,
-        ...details,
+      const references = await db.select({id:assets.id,linkId:assetLinks.id,fileRecordId:fileRecords.id,name:fileRecords.originalFilename,mimeType:fileRecords.mimeType,sizeBytes:fileRecords.sizeBytes})
+        .from(assetLinks).innerJoin(assets,and(eq(assets.id,assetLinks.assetId),eq(assets.organizationId,organizationId)))
+        .leftJoin(fileRecords,and(eq(fileRecords.id,assets.fileRecordId),eq(fileRecords.organizationId,organizationId)))
+        .where(and(eq(assetLinks.organizationId,organizationId),eq(assetLinks.parentType,'order_line_item'),eq(assetLinks.parentId,lineItemId),eq(assetLinks.role,'reference'))).orderBy(assetLinks.id);
+      const refs = references.flatMap(r => {
+        if (!r.fileRecordId) throw new StaffOperationError(409,'Reference has no scoped canonical record');
+        if (canonicalArtwork.some(a=>a.fileRecordId===r.fileRecordId)) return [];
+        const fileUrl = `/api/artwork/file-records/${encodeURIComponent(r.fileRecordId)}/content`;
+        return [{id:r.id,linkId:r.linkId,fileRecordId:r.fileRecordId,mimeType:r.mimeType,sizeBytes:r.sizeBytes,fileName:leaf(r.name),displayFilename:leaf(r.name),role:'reference',source:'asset_link',fileUrl,downloadUrl:`${fileUrl}?download=1`}];
       });
-    };
+      return {success:true,orderId,lineItemId,data:canonicalArtwork,assets:refs,downloadName:`${leaf(String(order.orderNumber))}-line-${lineItem.sortOrder+1}-artwork.zip`};
+  }
 
-    try {
-      const { orderId, lineItemId, fileId } = req.params;
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
-
-      const [lineItem] = await db.select({ id: orderLineItems.id }).from(orderLineItems)
-        .innerJoin(orders, eq(orders.id, orderLineItems.orderId))
-        .where(and(eq(orderLineItems.id, lineItemId), eq(orderLineItems.orderId, orderId), eq(orders.organizationId, organizationId)))
-        .limit(1);
-      if (!lineItem) return res.status(404).json({ error: "Order line item not found" });
-
-      stage = "resolve_artwork_relationship";
-      diagnostics.stage = stage;
-      const resolution = await lineItemArtworkReadResolver.resolveForLineItem({ organizationId, lineItemId, purpose: "order" });
-      let artwork = resolution.artwork.find((item) => String(item.relationshipId) === String(fileId)) ?? null;
-      if (artwork) relationshipType = "line_item_artwork";
-      let downloadSource: {
-        id?: string | null;
-        fileRecordId?: string | null;
-        fileName?: string | null;
-        originalFilename?: string | null;
-        mimeType?: string | null;
-        fileUrl?: string | null;
-        fileKey?: string | null;
-      } | null = artwork ? {
-        id: artwork.relationshipId,
-        fileRecordId: artwork.fileRecordId,
-        originalFilename: artwork.file.originalFilename,
-        mimeType: artwork.file.mimeType,
-      } : null;
-      if (!artwork) {
-        const [attachment] = await db.select().from(orderAttachments)
-          .where(and(eq(orderAttachments.id, fileId), eq(orderAttachments.orderId, orderId), eq(orderAttachments.orderLineItemId, lineItemId)))
-          .limit(1);
-        if (attachment) {
-          artwork = attachment.fileRecordId
-            ? resolution.artwork.find((item) => item.fileRecordId === attachment.fileRecordId) ?? null
-            : null;
-          relationshipType = "order_attachment";
-          downloadSource = artwork ? {
-            id: artwork.relationshipId,
-            fileRecordId: artwork.fileRecordId,
-            originalFilename: artwork.file.originalFilename,
-            mimeType: artwork.file.mimeType,
-          } : attachment;
-        }
-      }
-      if (!downloadSource) {
-        const [asset] = await db.select({
-          id: assets.id,
-          fileRecordId: assets.fileRecordId,
-          fileName: assets.fileName,
-          fileKey: assets.fileKey,
-          mimeType: assets.mimeType,
-        }).from(assets)
-          .innerJoin(assetLinks, and(
-            eq(assetLinks.assetId, assets.id),
-            eq(assetLinks.organizationId, organizationId),
-            eq(assetLinks.parentType, "order_line_item"),
-            eq(assetLinks.parentId, lineItemId),
-          ))
-          .where(and(eq(assets.id, fileId), eq(assets.organizationId, organizationId)))
-          .limit(1);
-        if (asset) relationshipType = "reference_asset";
-        downloadSource = asset ?? null;
-      }
-      if (!downloadSource) {
-        logFailure("FILE_RELATIONSHIP_NOT_FOUND");
-        return res.status(404).json({ error: "Artwork file not found" });
-      }
-
-      canonicalFileRecordId = downloadSource.fileRecordId ? String(downloadSource.fileRecordId) : null;
-      // Quotes already use resolveOriginalFileAccess to enter the authenticated
-      // /objects canonical reader. Keep Orders on that proven boundary too.
-      // The client performs one credential-aware fetch; Fetch follows this
-      // same-origin redirect and receives the final attachment bytes without
-      // navigating the operator to an API response.
-      if (canonicalFileRecordId) {
-        stage = "resolve_canonical_download_handle";
-        diagnostics.stage = stage;
-        const resolved = await resolveOriginalFileAccess(downloadSource, { logOnce: createRequestLogOnce() });
-        diagnostics.canonicalFileResolved = resolved.availabilityStatus === "available";
-        if (!resolved.downloadUrl) {
-          logFailure("CANONICAL_FILE_NOT_FOUND", { availabilityStatus: resolved.availabilityStatus });
-          return res.status(404).json({ error: "Artwork file is unavailable" });
-        }
-        stage = "redirect_canonical_object";
-        diagnostics.stage = stage;
-        logFailure("CANONICAL_OBJECT_REDIRECT", { availabilityStatus: resolved.availabilityStatus });
-        return res.redirect(resolved.downloadUrl);
-      }
-
-      // Legacy attachments have no canonical file record and retain their
-      // existing key-based compatibility path.
-      stage = "resolve_legacy_attachment";
-      diagnostics.stage = stage;
-      const resolved = await resolveOriginalFileAccess(downloadSource, { logOnce: createRequestLogOnce() });
-      if (!resolved.downloadUrl) {
-        logFailure("DOWNLOAD_URL_RESOLUTION_FAILED", { availabilityStatus: resolved.availabilityStatus });
-        return res.status(404).json({ error: "Artwork file is unavailable", availabilityStatus: resolved.availabilityStatus });
-      }
-      return res.redirect(resolved.downloadUrl);
-    } catch (error: any) {
-      const errorMessage = String(error?.message ?? "");
-      const errorCode = error?.code === "ENOENT" || error?.status === 404 || /not found|does not exist|object.*missing/i.test(errorMessage)
-        ? "STORAGE_OBJECT_NOT_FOUND"
-        : error?.status === 403 || /access denied|forbidden|not authorized/i.test(errorMessage)
-          ? "FILE_ACCESS_DENIED"
-          : stage === "resolve_canonical_download_handle"
-            ? "CANONICAL_DOWNLOAD_HANDLE_FAILED"
-          : "DOWNLOAD_URL_RESOLUTION_FAILED";
-      logFailure(errorCode, { errorName: error?.name ?? "Error", errorMessage: errorMessage || "Unknown failure" });
-      if (errorCode === "STORAGE_OBJECT_NOT_FOUND") {
-        return res.status(404).json({ error: "Artwork file is unavailable" });
-      }
-      if (errorCode === "FILE_ACCESS_DENIED") {
-        return res.status(403).json({ error: "Artwork file access denied" });
-      }
-      return res.status(500).json({
-        error: "Unable to prepare artwork download",
-        code: errorCode,
-        requestId,
-      });
-    }
+  const fileTarget = target.extend({fileId:id});
+  async function sourceMetadata(actor:StaffOperationActor,i:z.infer<typeof fileTarget>){
+    const list=await loadFiles(actor.organizationId,i);
+    const files=[...list.data,...list.assets].filter(f=>f.id===i.fileId || ('relationshipId' in f && f.relationshipId===i.fileId));
+    if(files.length!==1)throw new StaffOperationError(404,'Artwork file not found');
+    const f=files[0];return {orderId:i.orderId,lineItemId:i.lineItemId,fileId:i.fileId,fileRecordId:f.fileRecordId,fileName:f.fileName,source:f.source,relationshipId:'relationshipId' in f?f.relationshipId:f.linkId,authenticatedUrl:`/api/artwork/file-records/${encodeURIComponent(f.fileRecordId)}/content?download=1`};
+  }
+  registry.register(defineStaffRead({...policy,id:'orderArtwork.source',input:fileTarget,description:'Inspect source metadata and its authenticated content link without reading bytes.',transports:[{method:'GET',path:`${base}/:fileId/download/proxy`}],read:sourceMetadata,
+    evidence:{version:1,requireReceipt:true,capture(result,raw){const i=fileTarget.parse(raw);return {view:0,rows:[i.orderId,i.lineItemId,i.fileId].map(ref=>({ref,fingerprint:fingerprint(result)}))};},async reauthorize(a,p){if(p.view!==0||p.rows.length!==3)return false;const [o,l,f]=p.rows;const digest=fingerprint(await sourceMetadata(a,{orderId:o.ref,lineItemId:l.ref,fileId:f.ref}));return p.rows.every(r=>r.fingerprint===digest);}}}));
+  app.get('/api/orders/:orderId/line-items/:lineItemId/files/:fileId/download/proxy',attachOrderArtworkDownloadDiagnostics,isAuthenticated,tenantContext,async(req:any,res)=>{
+    if(!middleware.assertInternalUser(req,res))return;
+    try{const source=await registry.read('orderArtwork.source',staffActorFromRequest(req),req.params) as Awaited<ReturnType<typeof sourceMetadata>>;
+      Object.assign(req.orderArtworkDownloadDiagnostics,{stage:'redirect_canonical_content',canonicalFileResolved:true});return res.redirect(source.authenticatedUrl);
+    }catch(error){return res.status(error instanceof StaffOperationError?error.status:500).json({error:'Artwork file is unavailable'});}
   });
-
-  // Upload file to an order line item (asset pipeline, multipart upload)
-  app.post("/api/orders/:orderId/line-items/:lineItemId/files", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const { orderId, lineItemId } = req.params;
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-
-      console.log(`[OrderLineItemFiles:POST] orderId=${orderId}, lineItemId=${lineItemId}, orgId=${organizationId}`);
-
-      // Validate the order belongs to the organization
-      const [order] = await db.select({ id: orders.id }).from(orders)
-        .where(and(eq(orders.id, orderId), eq(orders.organizationId, organizationId)))
-        .limit(1);
-
-      if (!order) {
-        return res.status(404).json({ error: "Order not found" });
-      }
-
-      // Validate the line item exists and belongs to this order
-      const [lineItem] = await db.select({ id: orderLineItems.id }).from(orderLineItems)
-        .where(and(eq(orderLineItems.id, lineItemId), eq(orderLineItems.orderId, orderId)))
-        .limit(1);
-
-      if (!lineItem) {
-        return res.status(404).json({ error: "Line item not found" });
-      }
-
-      const contentType = String(req.headers['content-type'] || '');
-      if (!contentType.includes('application/json')) {
-        console.log(`[OrderLineItemFiles:POST] mode=unsupported contentType=${contentType}`);
-        return res.status(415).json({
-          success: false,
-          error: 'Unsupported content type',
-          message: 'This endpoint only supports application/json',
-        });
-      }
-
-      console.log('[OrderLineItemFiles:POST] mode=json');
-
-      const normalizeRole = (raw: any): string => {
-        const val = String(raw || '').toLowerCase();
-        return ['primary', 'attachment', 'proof', 'reference', 'other'].includes(val) ? val : 'primary';
-      };
-
-      const guessFileNameFromKey = (key: string): string => {
-        const last = key.split('/').filter(Boolean).pop();
-        return last || 'upload';
-      };
-
-      const normalizeStorageKeyFromAny = (raw: any): string | null => {
-        if (typeof raw !== 'string') return null;
-        const trimmed = raw.trim();
-        if (!trimmed) return null;
-
-        // Accept either raw object key (uploads/...) or /objects/{key}
-        const keyFromObjectsPrefix = trimmed.startsWith('/objects/')
-          ? trimmed.replace(/^\/objects\//, '')
-          : trimmed;
-
-        // Assets expect storage keys (uploads/...), not http(s) URLs.
-        if (keyFromObjectsPrefix.startsWith('http://') || keyFromObjectsPrefix.startsWith('https://')) return null;
-
-        return normalizeObjectKeyForDb(keyFromObjectsPrefix);
-      };
-
-      type AttachCandidate =
-        | {
-            kind: 'existing-file-record';
-            dedupeKey: string;
-            fileKey: string;
-            fileRecordId: string;
-            fileName?: string;
-            mimeType?: string;
-            sizeBytes?: number;
-            role?: string;
-          }
-        | {
-            kind: 'existing-key';
-            dedupeKey: string;
-            fileKey: string;
-            fileRecordId?: null;
-            fileName?: string;
-            mimeType?: string;
-            sizeBytes?: number;
-            role?: string;
-          }
-        | {
-            kind: 'upload-session';
-            dedupeKey: string;
-            uploadId: string;
-            fileName?: string;
-            mimeType?: string;
-            sizeBytes?: number;
-            role?: string;
-          };
-
-      const body = req.body ?? {};
-      const requestedTarget =
-        (typeof body.requestedStorageTarget === 'string' ? body.requestedStorageTarget : null) ||
-        (typeof body.storageTarget === 'string' ? body.storageTarget : null);
-      const candidates: AttachCandidate[] = [];
-
-      // 1) Preferred (current UI): fileName + fileUrl + optional metadata
-      const singleKey = normalizeStorageKeyFromAny(body.fileUrl ?? body.fileKey ?? body.path ?? body.objectId);
-      if (singleKey) {
-        const singleFileRecordId = typeof body.fileRecordId === 'string' ? body.fileRecordId : null;
-        candidates.push({
-          kind: singleFileRecordId ? 'existing-file-record' : 'existing-key',
-          dedupeKey: singleFileRecordId ? `file-record:${singleFileRecordId}` : `key:${singleKey}`,
-          fileKey: singleKey,
-          fileRecordId: singleFileRecordId,
-          fileName: typeof body.fileName === 'string' ? body.fileName : undefined,
-          mimeType: typeof body.mimeType === 'string' ? body.mimeType : undefined,
-          sizeBytes: body.fileSize != null ? Number(body.fileSize) : (body.sizeBytes != null ? Number(body.sizeBytes) : undefined),
-          role: normalizeRole(body.role),
-        });
-      }
-
-      // 2) Array form: files: [{ fileName, fileUrl/path/objectId, ... }]
-      if (Array.isArray(body.files)) {
-        for (const f of body.files) {
-          const k = normalizeStorageKeyFromAny(f?.fileUrl ?? f?.fileKey ?? f?.path ?? f?.objectId);
-          if (!k) continue;
-          const candidateFileRecordId = typeof f?.fileRecordId === 'string' ? f.fileRecordId : null;
-          candidates.push({
-            kind: candidateFileRecordId ? 'existing-file-record' : 'existing-key',
-            dedupeKey: candidateFileRecordId ? `file-record:${candidateFileRecordId}` : `key:${k}`,
-            fileKey: k,
-            fileRecordId: candidateFileRecordId,
-            fileName: typeof f?.fileName === 'string' ? f.fileName : (typeof f?.originalFilename === 'string' ? f.originalFilename : undefined),
-            mimeType: typeof f?.mimeType === 'string' ? f.mimeType : undefined,
-            sizeBytes: f?.fileSize != null ? Number(f.fileSize) : (f?.sizeBytes != null ? Number(f.sizeBytes) : undefined),
-            role: normalizeRole(f?.role ?? body.role),
-          });
-        }
-      }
-
-      // 3) Key list forms: objectIds/objectKeys/paths/keys (string[])
-      const keyLists: any[] = [body.objectIds, body.objectKeys, body.paths, body.keys];
-      for (const list of keyLists) {
-        if (!Array.isArray(list)) continue;
-        for (const rawKey of list) {
-          const k = normalizeStorageKeyFromAny(rawKey);
-          if (!k) continue;
-          candidates.push({
-            kind: 'existing-key',
-            dedupeKey: `key:${k}`,
-            fileKey: k,
-            role: normalizeRole(body.role),
-          });
-        }
-      }
-
-      // 4) Chunked upload ids (if provided): uploadId/uploadIds
-      const uploadIds: string[] = [];
-      if (typeof body.uploadId === 'string' && body.uploadId.trim()) uploadIds.push(body.uploadId.trim());
-      if (Array.isArray(body.uploadIds)) {
-        for (const id of body.uploadIds) {
-          if (typeof id === 'string' && id.trim()) uploadIds.push(id.trim());
-        }
-      }
-      if (uploadIds.length > 0) {
-        for (const uploadId of uploadIds) {
-          candidates.push({
-            kind: 'upload-session',
-            dedupeKey: `upload:${uploadId}`,
-            uploadId,
-            role: normalizeRole(body.role),
-          });
-        }
-      }
-
-      // De-dupe by fileKey
-      const uniqueCandidates = Array.from(
-        new Map(candidates.map((c) => [c.dedupeKey, c])).values()
-      );
-
-      if (uniqueCandidates.length === 0) {
-        return res.status(400).json({
-          success: false,
-          error: 'Missing file identifiers',
-          message: 'Provide fileUrl/path/objectId, files[], objectIds[], or uploadId/uploadIds.',
-        });
-      }
-
-      const { assetRepository } = await import('../services/assets/AssetRepository');
-      const { triggerAssetPreviewGeneration } = await import('../workers/assetPreviewWorker');
-      const { enrichAssetWithUrls } = await import('../services/assets/enrichAssetWithUrls');
-
-      const userId = getUserId(req.user);
-      const userName = `${req.user?.firstName || ''} ${req.user?.lastName || ''}`.trim() || req.user?.email || null;
-
-      console.log(`[OrderLineItemFiles:POST] Attaching ${uniqueCandidates.length} object(s) to order_line_item ${lineItemId}`);
-
-      const createdAssets: any[] = [];
-      for (const c of uniqueCandidates) {
-        const normalizedAssetRole = normalizeRole(c.role);
-        const createsOrdinaryArtwork = normalizedAssetRole !== "reference" && normalizedAssetRole !== "proof";
-        const finalized: Awaited<ReturnType<typeof storageApplicationService.finalizeUpload<any>>> | null = c.kind === 'upload-session'
-          ? await storageApplicationService.finalizeUpload({
-              organizationId,
-              createdByUserId: userId ?? null,
-              requestedTarget,
-              resource: {
-                organizationId,
-                resourceType: 'order',
-                resourceId: orderId,
-                lineItemId,
-              },
-              source: {
-                kind: 'upload-session',
-                uploadId: c.uploadId,
-                expectedPurpose: 'order-attachment',
-                expectedParentId: orderId,
-              },
-              persistLink: async (tx, stored) => {
-                const [created] = await tx.insert(assets).values({
-                  organizationId,
-                  fileRecordId: stored.fileRecord.id,
-                  fileKey: null,
-                  fileName: stored.storedObject.originalFilename,
-                  mimeType: stored.storedObject.mimeType,
-                  sizeBytes: stored.storedObject.sizeBytes,
-                }).returning();
-                if (!created) throw new Error('Failed to create order line item asset');
-                if (createsOrdinaryArtwork) {
-                  await canonicalArtworkWriteService.attachSourceArtwork({
-                    tx,
-                    organizationId,
-                    orderId,
-                    lineItemId,
-                    fileRecordId: stored.fileRecord.id,
-                    side: "na",
-                    actorUserId: userId ?? null,
-                    origin: "staff_upload",
-                  });
-                }
-                return created;
-              },
-            })
-          : c.kind === 'existing-key'
-            ? await storageApplicationService.finalizeUpload({
-                organizationId,
-              createdByUserId: userId ?? null,
-                requestedTarget,
-                resource: {
-                  organizationId,
-                  resourceType: 'order',
-                  resourceId: orderId,
-                  lineItemId,
-                },
-                source: {
-                  kind: 'existing-key',
-                  fileUrl: c.fileKey,
-                  originalFilename: c.fileName || guessFileNameFromKey(c.fileKey),
-                  mimeType: c.mimeType || null,
-                  fileSize: c.sizeBytes || null,
-                },
-                persistLink: async (tx, stored) => {
-                  const [created] = await tx.insert(assets).values({
-                    organizationId,
-                    fileRecordId: stored.fileRecord.id,
-                    fileKey: null,
-                    fileName: stored.storedObject.originalFilename,
-                    mimeType: stored.storedObject.mimeType,
-                    sizeBytes: stored.storedObject.sizeBytes,
-                  }).returning();
-                if (!created) throw new Error('Failed to create order line item asset');
-                if (createsOrdinaryArtwork) {
-                  await canonicalArtworkWriteService.attachSourceArtwork({
-                    tx,
-                    organizationId,
-                    orderId,
-                    lineItemId,
-                    fileRecordId: stored.fileRecord.id,
-                    side: "na",
-                    actorUserId: userId ?? null,
-                    origin: "staff_upload",
-                  });
-                }
-                return created;
-                },
-              })
-            : null;
-
-          const candidateFileRecordId = c.kind === 'existing-file-record' ? c.fileRecordId : null;
-          const candidateFileKey = c.kind === 'upload-session' ? null : c.fileKey;
-          const candidateFileName = c.kind === 'upload-session'
-            ? (c.fileName || 'upload')
-            : (c.fileName || guessFileNameFromKey(c.fileKey));
-
-          if (createsOrdinaryArtwork && c.kind === "existing-file-record") {
-            await withOperationalEventScope(() => db.transaction((tx) => canonicalArtworkWriteService.attachSourceArtwork({
-              tx,
-              organizationId,
-              orderId,
-              lineItemId,
-              fileRecordId: c.fileRecordId,
-              side: "na",
-              actorUserId: userId ?? null,
-              origin: "staff_upload",
-            })));
-          }
-          const asset: any = finalized?.linkedRecord ?? await assetRepository.createAsset(organizationId, {
-            fileRecordId: candidateFileRecordId,
-            fileKey: c.kind === 'existing-file-record' ? null : candidateFileKey,
-            fileName: candidateFileName,
-            mimeType: c.mimeType,
-            sizeBytes: c.sizeBytes,
-          } as any);
-
-        await assetRepository.linkAsset(organizationId, asset.id, 'order_line_item', lineItemId, normalizedAssetRole as any);
-
-        const resolvedOriginal = asset.fileRecordId
-          ? await canonicalFileReadResolver.resolveOriginal(String(asset.fileRecordId))
-          : null;
-        const storagePath = resolvedOriginal?.objectKey ?? resolvedOriginal?.localPathRef ?? candidateFileKey;
-
-        if (userId && storagePath) {
-          await createLineItemFileRecord({
-            organizationId,
-            orderId,
-            lineItemId,
-            role: 'original',
-            storagePath,
-            storageKey: storagePath,
-            storageBucket: null,
-            originalFilename: asset.fileName || candidateFileName,
-            mimeType: asset.mimeType || c.mimeType || null,
-            sizeBytes: asset.sizeBytes ?? c.sizeBytes ?? null,
-            fileRecordId: asset.fileRecordId ?? candidateFileRecordId,
-            uploadedByUserId: userId,
-          });
-        }
-
-        const materializedRole = normalizedAssetRole === 'reference'
-          ? 'reference'
-          : normalizedAssetRole === 'proof'
-            ? 'proof'
-            : 'artwork';
-        const materializedFileRecordId = asset.fileRecordId ?? candidateFileRecordId ?? null;
-        const materializedFileUrl = materializedFileRecordId ? null : candidateFileKey;
-        if (materializedFileRecordId || materializedFileUrl) {
-          const existingAttachmentConditions = [
-            eq(orderAttachments.orderId, orderId),
-            eq(orderAttachments.orderLineItemId, lineItemId),
-            materializedFileRecordId
-              ? eq(orderAttachments.fileRecordId, materializedFileRecordId)
-              : eq(orderAttachments.fileUrl, materializedFileUrl as string),
-          ];
-          const [existingAttachment] = await db
-            .select()
-            .from(orderAttachments)
-            .where(and(...existingAttachmentConditions))
-            .limit(1);
-
-          if (!existingAttachment) {
-            await db.insert(orderAttachments).values({
-              orderId,
-              orderLineItemId: lineItemId,
-              fileRecordId: materializedFileRecordId,
-              uploadedByUserId: userId ?? null,
-              uploadedByName: userName,
-              fileName: asset.fileName || candidateFileName,
-              fileUrl: materializedFileUrl,
-              fileSize: asset.sizeBytes ?? c.sizeBytes ?? null,
-              sizeBytes: asset.sizeBytes ?? c.sizeBytes ?? null,
-              mimeType: asset.mimeType ?? c.mimeType ?? null,
-              role: materializedRole,
-              side: "na",
-              isPrimary: false,
-              storageProvider: null,
-              productionQuantity: materializedRole === "artwork" ? defaultNewProductionArtworkAllocation("artwork") : null,
-              productionGroupId: null,
-            });
-          }
-        }
-
-        triggerAssetPreviewGeneration(asset, 'order-line-item-file');
-        createdAssets.push({ ...(await enrichAssetWithUrls(asset)), role: normalizedAssetRole });
-
-        try {
-          await storage.createOrderAuditLog({
-            orderId,
-            userId,
-            userName,
-            actionType: 'file_attached',
-            fromStatus: null,
-            toStatus: null,
-            note: null,
-            metadata: {
-              structuredEvent: {
-                eventType: 'file.attached',
-                entityType: 'line_item',
-                entityId: String(lineItemId),
-                displayLabel: `Line item ${lineItemId}`,
-                fieldKey: 'file',
-                fromValue: null,
-                toValue: asset.fileName,
-                actorUserId: userId ?? null,
-                createdAt: new Date().toISOString(),
-                metadata: {
-                  orderId,
-                  lineItemId,
-                  assetId: asset.id,
-                  fileName: asset.fileName,
-                  fileSizeBytes: asset.sizeBytes ?? c.sizeBytes ?? null,
-                  mimeType: asset.mimeType ?? c.mimeType ?? null,
-                  storageProvider: requestedTarget ?? null,
-                  fileKey: resolvedOriginal?.objectKey ?? resolvedOriginal?.localPathRef ?? asset.fileKey ?? null,
-                  role: normalizedAssetRole,
-                },
-              },
-            },
-          });
-        } catch (err) {
-          console.warn('[OrderLineItemFiles:POST] audit log failed', err);
-        }
-      }
-      if (userId) {
-        try {
-          await withOperationalEventScope(() => db.transaction((tx) =>
-            autoSyncCanonicalProofForLineItem(tx, {
-              organizationId,
-              lineItemId,
-              actorUserId: userId,
-              reason: "artwork_saved",
-            }),
-          ));
-        } catch (proofSyncError) {
-          console.error("[OrderLineItemFiles:POST] Auto proof sync failed (non-fatal)", proofSyncError);
-        }
-      }
-
-      return res.json({
-        success: true,
-        data: [],
-        assets: createdAssets,
-        message: 'File attached',
-      });
-    } catch (error: any) {
-      if (error?.code === 'INVALID_ARTWORK_CONTENT') return res.status(400).json({ error: 'Invalid EPS artwork content' });
-      console.error("[OrderLineItemFiles:POST] Error:", error);
-      res.status(500).json({ error: "Failed to upload line item file" });
+  const sideInput = fileTarget.extend({side:z.enum(['front','back','both'])});
+  const allocationInput = fileTarget.extend({role:z.enum(['reference','artwork']),productionQuantity:z.number().int().positive().nullable().default(null),productionGroupId:z.string().regex(/^[\w:-]{1,128}$/).nullable().default(null)}).refine(i => i.role !== 'reference' || (!i.productionQuantity && !i.productionGroupId));
+  async function reviewFile(actor:StaffOperationActor,i:z.infer<typeof target>&{fileId?:string},tx?:StaffOperationTransaction) {
+    const r=tx??db, org=actor.organizationId;
+    if(tx) await lockWorkflowLines(tx,org,[i.lineItemId]);
+    const [line]=await r.select({quantity:orderLineItems.quantity,specs:orderLineItems.specsJson,updated:orderLineItems.updatedAt,state:orderLineItems.workflowState,status:orders.status,closedAt:orders.closedAt}).from(orderLineItems).innerJoin(orders,and(eq(orders.id,orderLineItems.orderId),eq(orders.organizationId,org))).where(and(eq(orderLineItems.id,i.lineItemId),eq(orders.id,i.orderId))).limit(1);
+    if(!line) throw new StaffOperationError(404,'Order line unavailable');
+    if(line.closedAt||['closed','canceled','cancelled'].includes(line.status)) throw new StaffOperationError(409,'Order closed');
+    const artwork=await r.select({id:lineItemArtwork.id,file:fileRecords.id,role:lineItemArtwork.role,side:lineItemArtwork.side,quantity:lineItemArtwork.allocationQuantity,group:lineItemArtwork.allocationGroupId}).from(lineItemArtwork).innerJoin(fileRecords,and(eq(fileRecords.organizationId,org),eq(fileRecords.id,lineItemArtwork.fileRecordId))).where(and(eq(lineItemArtwork.organizationId,org),eq(lineItemArtwork.orderId,i.orderId),eq(lineItemArtwork.lineItemId,i.lineItemId),eq(lineItemArtwork.status,'current'))).orderBy(lineItemArtwork.id);
+    const attachments=await r.select().from(orderAttachments).where(and(eq(orderAttachments.orderId,i.orderId),eq(orderAttachments.orderLineItemId,i.lineItemId))).orderBy(orderAttachments.id);
+    const links=await r.select({id:assets.id,file:fileRecords.id,linkId:assetLinks.id,role:assetLinks.role}).from(assetLinks).innerJoin(assets,and(eq(assetLinks.assetId,assets.id),eq(assets.organizationId,org))).innerJoin(fileRecords,and(eq(fileRecords.id,assets.fileRecordId),eq(fileRecords.organizationId,org))).where(and(eq(assetLinks.organizationId,org),eq(assetLinks.parentType,'order_line_item'),eq(assetLinks.parentId,i.lineItemId))).orderBy(assetLinks.id);
+    const workflow=await r.select().from(lineItemFiles).where(and(eq(lineItemFiles.organizationId,org),eq(lineItemFiles.orderId,i.orderId),eq(lineItemFiles.lineItemId,i.lineItemId),eq(lineItemFiles.status,'active'))).orderBy(lineItemFiles.id);
+    const jobs=await r.select({id:productionJobs.id,status:productionJobs.status}).from(productionJobs).where(and(eq(productionJobs.organizationId,org),eq(productionJobs.orderId,i.orderId),eq(productionJobs.lineItemId,i.lineItemId))).orderBy(productionJobs.id);
+    const candidates=i.fileId?[...artwork.filter(a=>a.id===i.fileId).map(a=>a.file),...attachments.filter(a=>a.id===i.fileId).map(a=>a.fileRecordId),...links.filter(l=>l.id===i.fileId).map(l=>l.file)]:[];
+    if(candidates.length>1)throw new StaffOperationError(409,'Ambiguous artwork handle');
+    const match=candidates[0];
+    if(i.fileId && (!match || !(artwork.some(a=>a.file===match)||links.some(l=>l.file===match)))) throw new StaffOperationError(404,'Scoped canonical artwork unavailable');
+    if(match && (attachments.filter(a=>a.fileRecordId===match).length>1 || artwork.filter(a=>a.file===match).length>1)) throw new StaffOperationError(409,'Ambiguous artwork relationship');
+    const proofs=await r.select({id:lineItemProofVersions.id,file:lineItemProofVersions.proofFileId,status:lineItemProofVersions.status,updated:lineItemProofVersions.updatedAt}).from(lineItemProofVersions).where(and(eq(lineItemProofVersions.organizationId,org),eq(lineItemProofVersions.orderId,i.orderId),eq(lineItemProofVersions.lineItemId,i.lineItemId))).orderBy(lineItemProofVersions.id);
+    const a=attachments.find(a=>a.fileRecordId===match),rel=artwork.find(a=>a.file===match);
+    const source=match?await r.select({id:fileRecords.id,state:fileRecords.lifecycleState,checksum:fileRecords.checksum,size:fileRecords.sizeBytes,updated:fileRecords.updatedAt}).from(fileRecords).where(and(eq(fileRecords.organizationId,org),eq(fileRecords.id,match))).limit(1):[];
+    if(match && (!source.length || !['stored_hot','stored_warm','stored_cold'].includes(source[0].state)))throw new StaffOperationError(409,'Original unavailable');
+    if(jobs.some(j=>['in_progress','paused'].includes(j.status))) throw new StaffOperationError(409,'Return active production work before editing artwork');
+    const selectedLinks=links.filter(l=>l.file===match);
+    return {summary:'Update reviewed order line artwork',details:{...i,fileRecordId:match,attachmentId:a?.id??null,relationshipId:rel?.id??null,artworkRole:rel?.role??null,assetIds:Array.from(new Set(selectedLinks.map(l=>l.id))),mirrorIds:a?workflow.filter(w=>w.fileRecordId===match&&w.sourceOrderAttachmentId===a.id&&['original','reference'].includes(w.role)).map(w=>w.id):[],linkIds:selectedLinks.map(l=>l.linkId),proofSelected:proofs.some(p=>p.file===a?.id),finalSelected:workflow.some(w=>w.role==='final'&&(w.fileRecordId===match||w.sourceOrderAttachmentId===a?.id))},revision:fingerprint([line,artwork,attachments,links,workflow,jobs,proofs,source])};
+  }
+  const authorizeFile = async (a:StaffOperationActor,i:z.infer<typeof fileTarget>,tx?:StaffOperationTransaction)=>{await reviewFile(a,i,tx);};
+  const editRoute = (operation:string) => async(req:any,res:any) => {
+    if(!middleware.assertInternalUser(req,res)) return;
+    try {const a=staffActorFromRequest(req);return res.json(await withOperationalEventScope(()=>db.transaction(tx=>registry.execute(operation,a,{...req.body,...req.params},tx))));}
+    catch(e:any){return res.status(e instanceof StaffOperationError ? e.status : e.statusCode??500).json({error:'Artwork edit unavailable',code:e instanceof OrderLineItemArtworkAssignmentError?e.code:undefined});}
+  };
+  registry.register(defineStaffProtected({...policy,id:'orderArtwork.side',version:'1',input:sideInput,transports:[{method:'PATCH',path:`${base}/:fileId/artwork-side`}],description:'Assign a side to a scoped artwork file.',effects:['Update artwork sides, line specifications and proof state'],authorize:authorizeFile,preview:reviewFile,execute:assignSide}));
+  app.patch('/api/orders/:orderId/line-items/:lineItemId/files/:fileId/artwork-side',isAuthenticated,tenantContext,editRoute('orderArtwork.side'));
+  const attachInput=target.extend({sourceId:id,source:z.enum(['order_attachment','current_document']),role:z.enum(['artwork','reference']).default('artwork')});
+  async function attachmentSource(actor:StaffOperationActor,i:z.infer<typeof attachInput>,tx?:StaffOperationTransaction){
+    const state=await reviewFile(actor,{orderId:i.orderId,lineItemId:i.lineItemId},tx),r=tx??db,org=actor.organizationId;
+    let fileId:string|null;
+    if(i.source==='current_document') {
+      const {currentDocumentMetadata}=await import('../services/purchasing/currentDocumentOriginal');
+      fileId=(await currentDocumentMetadata(actor,i.sourceId,tx)).file.id;
+    } else {
+      if(actor.sourceContext?.activeAttachmentIds.length)throw new StaffOperationError(409,'Select the current document');
+      const q=r.select({file:orderAttachments.fileRecordId}).from(orderAttachments).where(and(eq(orderAttachments.orderId,i.orderId),eq(orderAttachments.id,i.sourceId))).limit(1);
+      const [source]=await(tx?q.for('share'):q);fileId=source?.file??null;
     }
-  });
+    if(!fileId)throw new StaffOperationError(404,'Canonical source unavailable');
+    const q=r.select({file:fileRecords,placement:storagePlacements}).from(fileRecords).innerJoin(storagePlacements,and(eq(storagePlacements.fileRecordId,fileRecords.id),eq(storagePlacements.placementRole,'canonical'),eq(storagePlacements.placementState,'active'))).where(and(eq(fileRecords.id,fileId),eq(fileRecords.organizationId,org),inArray(fileRecords.lifecycleState,['stored_hot','stored_warm','stored_cold']))).limit(2);
+    const rows=await(tx?q.for('share'):q);
+    if(rows.length!==1||!(rows[0].placement.objectKey||rows[0].placement.localPathRef))throw new StaffOperationError(409,'Canonical source placement unavailable');
+    const {file,placement}=rows[0];
+    if(!/^[^:/\\?#\x00-\x1f]{1,255}$/.test(file.originalFilename))throw new StaffOperationError(409,'Invalid canonical filename');
+    const [existing]=await r.select({id:orderAttachments.id}).from(orderAttachments).where(and(eq(orderAttachments.orderId,i.orderId),eq(orderAttachments.orderLineItemId,i.lineItemId),eq(orderAttachments.fileRecordId,file.id))).limit(1);
+    if(existing)throw new StaffOperationError(409,'File already attached');
+    const details={...i,fileRecordId:file.id,filename:file.originalFilename,sizeBytes:file.sizeBytes,mimeType:file.mimeType};
+    return {file,placement,review:{summary:`Attach ${file.originalFilename} as ${i.role}`,details,revision:fingerprint([state.revision,file,placement,i])}};
+  }
+  registry.register(defineStaffProtected({...policy,id:'orderArtwork.attach',version:'1',input:attachInput,transports:[{method:'POST',path:base}],description:'Attach a scoped order original or current document to this order line.',effects:['Link the canonical source, create attachment and workflow provenance, sync proof state and schedule preview after commit'],preview:async(a,i,tx)=>(await attachmentSource(a,i,tx)).review,
+    async execute(actor,i,tx){const {file,placement}=await attachmentSource(actor,i,tx),org=actor.organizationId;
+      const [attachment]=await tx.insert(orderAttachments).values({orderId:i.orderId,orderLineItemId:i.lineItemId,fileRecordId:file.id,fileName:file.originalFilename,fileUrl:null,mimeType:file.mimeType,sizeBytes:file.sizeBytes,fileSize:file.sizeBytes,role:i.role,side:'na',uploadedByUserId:actor.userId,productionQuantity:defaultNewProductionArtworkAllocation(i.role)}).returning({id:orderAttachments.id});
+      if(i.role==='artwork')await canonicalArtworkWriteService.attachSourceArtwork({tx,organizationId:org,orderId:i.orderId,lineItemId:i.lineItemId,fileRecordId:file.id,actorUserId:actor.userId,origin:'staff_upload'});
+      const [asset]=await tx.insert(assets).values({organizationId:org,fileRecordId:file.id,fileName:file.originalFilename,mimeType:file.mimeType,sizeBytes:file.sizeBytes}).returning();
+      await tx.insert(assetLinks).values({organizationId:org,parentType:'order_line_item',parentId:i.lineItemId,assetId:asset.id,role:i.role==='reference'?'reference':'primary'});
+      await tx.insert(lineItemFiles).values({organizationId:org,orderId:i.orderId,lineItemId:i.lineItemId,role:i.role==='reference'?'reference':'original',status:'active',fileRecordId:file.id,sourceOrderAttachmentId:attachment.id,createdByUserId:actor.userId,storagePath:placement.objectKey||placement.localPathRef!,storageKey:placement.objectKey,storageBucket:placement.bucket,originalFilename:file.originalFilename,mimeType:file.mimeType,sizeBytes:file.sizeBytes});
+      await tx.insert(orderAuditLog).values({orderId:i.orderId,orderLineItemId:i.lineItemId,userId:actor.userId,actionType:'file_attached',metadata:{source:i.source,sourceId:i.sourceId,fileRecordId:file.id,attachmentId:attachment.id}});
+      await autoSyncCanonicalProofForLineItem(tx,{organizationId:org,lineItemId:i.lineItemId,actorUserId:actor.userId,reason:'artwork_saved'});
+      afterOperationalCommit(async()=>{const {triggerAssetPreviewGeneration}=await import('../workers/assetPreviewWorker');triggerAssetPreviewGeneration(asset,'order-line-item-file');});
+      return {success:true,attachmentId:attachment.id,fileRecordId:file.id};}
+  }));
+  app.post('/api/orders/:orderId/line-items/:lineItemId/files',isAuthenticated,tenantContext,editRoute('orderArtwork.attach'));
 
-  app.patch("/api/orders/:orderId/line-items/:lineItemId/files/:fileId/artwork-side", isAuthenticated, tenantContext, async (req: any, res) => {
-    const { orderId, lineItemId, fileId } = req.params;
-    const organizationId = getRequestOrganizationId(req);
-    if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
-    if (!isOrderArtworkSide(req.body?.side)) {
-      return res.status(400).json({ error: "Side must be front, back, or both", code: "INVALID_ARTWORK_SIDE" });
-    }
-
-    try {
-      const updated = await withOperationalEventScope(() => db.transaction(async (tx) => {
+  async function removal(a:StaffOperationActor,i:z.infer<typeof fileTarget>,tx?:StaffOperationTransaction){const review=await reviewFile(a,i,tx);const d=review.details;
+    if(!d.fileRecordId||d.finalSelected||d.proofSelected||(d.artworkRole&&d.artworkRole!=='customer_source'))throw new StaffOperationError(409,'Selected workflow artwork cannot be removed');
+    const cleanup=await reviewRemovalCleanup(a.organizationId,d.fileRecordId,d.linkIds,tx);
+    return {cleanup,review:{summary:'Remove the order line artwork and synchronize its proof. After commit, delete the original and previews only if no live references remain.',details:{...d,cleanupAssetIds:cleanup.assetIds,derivativeIds:cleanup.derivativeIds,variantIds:cleanup.variantIds},revision:fingerprint([review.revision,cleanup.revision])}};}
+  registry.register(defineStaffProtected({...policy,authorizeReceipt,id:'orderArtwork.remove',version:'2',input:fileTarget,transports:[{method:'DELETE',path:`${base}/:fileId`}],description:'Remove the reviewed artwork relationship and conditionally clean up its stored files.',effects:['Unlink the attachment and asset links, retire the customer source and exact workflow mirrors, clear side intent and synchronize proof state','After commit, recheck storage references. Preserve shared files; retire derivative and orphan asset metadata only after confirmed deletion.'],preview:async(a,i,tx)=>(await removal(a,i,tx)).review,
+    async execute(actor,i,tx){const {review:{details:d},cleanup}=await removal(actor,i,tx),org=actor.organizationId;
+      if(d.attachmentId){await tx.update(lineItemFiles).set({status:'retired'}).where(and(eq(lineItemFiles.organizationId,org),eq(lineItemFiles.orderId,i.orderId),eq(lineItemFiles.lineItemId,i.lineItemId),eq(lineItemFiles.fileRecordId,d.fileRecordId!),eq(lineItemFiles.sourceOrderAttachmentId,d.attachmentId),eq(lineItemFiles.status,'active'),inArray(lineItemFiles.role,['original','reference'])));
+        await tx.delete(orderAttachments).where(and(eq(orderAttachments.id,d.attachmentId),eq(orderAttachments.orderId,i.orderId),eq(orderAttachments.orderLineItemId,i.lineItemId)));}
+      if(d.linkIds.length)await tx.delete(assetLinks).where(and(eq(assetLinks.organizationId,org),eq(assetLinks.parentType,'order_line_item'),eq(assetLinks.parentId,i.lineItemId),inArray(assetLinks.id,d.linkIds)));
+      await retireCurrentCustomerSourceArtworkForFileRecord({tx,organizationId:org,orderId:i.orderId,lineItemId:i.lineItemId,fileRecordId:d.fileRecordId,actorUserId:actor.userId});
+      await clearRemovedArtworkSideIntent({...i,fileIds:[i.fileId,d.relationshipId,d.fileRecordId,d.attachmentId]},tx);
+      await autoSyncCanonicalProofForLineItem(tx,{organizationId:org,lineItemId:i.lineItemId,actorUserId:actor.userId,reason:'artwork_deleted'});
+      await tx.insert(orderAuditLog).values({orderId:i.orderId,orderLineItemId:i.lineItemId,userId:actor.userId,actionType:'file_removed',metadata:d});
+      afterOperationalCommit(cleanup.afterCommit);
+      return {success:true,fileRecordId:d.fileRecordId};}
+  }));
+  app.delete('/api/orders/:orderId/line-items/:lineItemId/files/:fileId',isAuthenticated,tenantContext,editRoute('orderArtwork.remove'));
+  async function assignSide(actor:StaffOperationActor,{orderId,lineItemId,fileId,side}:z.infer<typeof sideInput>,tx:StaffOperationTransaction) {
+      const organizationId=actor.organizationId;
         const assigned = await assignOrderLineItemArtworkSide({
         organizationId,
         orderId,
         lineItemId,
         fileId,
-        side: req.body.side,
+        side,
         store: {
           findOrder: async (scopedOrganizationId, scopedOrderId) => {
             const [row] = await tx
@@ -988,8 +480,8 @@ export function registerOrderLineItemFileRoutes(
                 orderId: scopedOrderId,
                 orderLineItemId: scopedLineItemId,
                 fileRecordId: canonicalArtwork.fileRecordId,
-                uploadedByUserId: getUserId(req.user) ?? null,
-                uploadedByName: `${req.user.firstName || ""} ${req.user.lastName || ""}`.trim() || req.user.email,
+                uploadedByUserId: actor.userId,
+                uploadedByName: actor.email,
                 fileName: "Artwork",
                 fileUrl: null,
                 fileSize: null,
@@ -1099,8 +591,8 @@ export function registerOrderLineItemFileRoutes(
                 orderId: scopedOrderId,
                 orderLineItemId: scopedLineItemId,
                 fileRecordId: assetRow.fileRecordId,
-                uploadedByUserId: getUserId(req.user) ?? null,
-                uploadedByName: `${req.user.firstName || ""} ${req.user.lastName || ""}`.trim() || req.user.email,
+                uploadedByUserId: actor.userId,
+                uploadedByName: actor.email,
                 fileName: assetRow.fileName,
                 fileUrl: assetRow.fileKey,
                 fileSize: assetRow.sizeBytes,
@@ -1160,9 +652,9 @@ export function registerOrderLineItemFileRoutes(
             ))
             .limit(1);
           if (canonicalArtwork) {
-            const conflictingSides: Array<"front" | "back" | "both"> = req.body.side === "both"
+            const conflictingSides: Array<"front" | "back" | "both"> = side === "both"
               ? ["front", "back", "both"]
-              : [req.body.side, "both"];
+              : [side, "both"];
             await tx.update(lineItemArtwork)
               .set({ side: "unknown" })
               .where(and(
@@ -1174,7 +666,7 @@ export function registerOrderLineItemFileRoutes(
                 inArray(lineItemArtwork.side, conflictingSides),
               ));
             await tx.update(lineItemArtwork)
-              .set({ side: req.body.side })
+              .set({ side })
               .where(and(eq(lineItemArtwork.id, canonicalArtwork.id), eq(lineItemArtwork.organizationId, organizationId)));
           }
         }
@@ -1186,68 +678,32 @@ export function registerOrderLineItemFileRoutes(
                 specsJson: lineItem.specsJson,
                 fileId: assigned.id,
                 fileRecordId: assigned.fileRecordId,
-                side: req.body.side,
+                side,
               }),
               updatedAt: new Date(),
             })
             .where(and(eq(orderLineItems.id, lineItemId), eq(orderLineItems.orderId, orderId)));
         }
-        return assigned;
-      }));
-
-      const userId = getUserId(req.user);
-      try {
-        await storage.createOrderAuditLog({
+        const userId=actor.userId;
+        await tx.insert(orderAuditLog).values({
           orderId,
           orderLineItemId: lineItemId,
           userId,
-          userName: `${req.user.firstName || ""} ${req.user.lastName || ""}`.trim() || req.user.email,
+          userName: actor.email,
           actionType: "file_updated",
           fromStatus: null,
           toStatus: null,
-          note: `Artwork assigned to ${req.body.side}`,
-          metadata: { fileId, lineItemId, side: req.body.side } as any,
+          note: `Artwork assigned to ${side}`,
+          metadata: { fileId, lineItemId, side },
         });
-      } catch (auditError) {
-        console.warn("[OrderLineItemFiles:ARTWORK_SIDE] Audit log failed after assignment", auditError);
-      }
-
-      if (userId) {
-        try {
-          await withOperationalEventScope(() => db.transaction((tx) => autoSyncCanonicalProofForLineItem(tx, {
+          await autoSyncCanonicalProofForLineItem(tx, {
             organizationId,
             lineItemId,
             actorUserId: userId,
             reason: "artwork_saved",
-          })));
-        } catch (proofSyncError) {
-          console.warn("[OrderLineItemFiles:ARTWORK_SIDE] Proof sync failed after assignment", proofSyncError);
-        }
-      }
-
-      return res.json({ success: true, data: updated });
-    } catch (error: any) {
-      if (error instanceof OrderLineItemArtworkAssignmentError) {
-        return res.status(error.statusCode).json({ error: error.message, code: error.code });
-      }
-      const enumValueRejected = error?.code === "22P02" && /file_side/i.test(String(error?.message || ""));
-      console.error("[OrderLineItemFiles:ARTWORK_SIDE] Failed", {
-        orderId,
-        lineItemId,
-        fileId,
-        side: req.body?.side,
-        code: error?.code ?? null,
-        message: error?.message ?? String(error),
-      });
-      if (enumValueRejected) {
-        return res.status(409).json({
-          error: "Artwork side support is not available until the current database migration is applied",
-          code: "ARTWORK_SIDE_SCHEMA_NOT_READY",
-        });
-      }
-      return res.status(500).json({ error: "Failed to assign artwork side", code: "ARTWORK_SIDE_UPDATE_FAILED" });
-    }
-  });
+          });
+        return {success:true,data:{id:assigned.id,fileRecordId:assigned.fileRecordId,side}};
+  }
 
   // An Artwork Set is one finished output. Its quantity is deliberately
   // repeated on each member file for legacy projections, while the shared
@@ -1302,26 +758,10 @@ export function registerOrderLineItemFileRoutes(
   // Customer artwork remains a separate relationship, but a promoted final
   // file records its source attachment. Keep that canonical production row in
   // sync whenever the mapping is unambiguous.
-  app.patch("/api/orders/:orderId/line-items/:lineItemId/files/:fileId/artwork-allocation", isAuthenticated, tenantContext, async (req: any, res) => {
-    if (!middleware.assertInternalUser(req, res)) return;
-    const { orderId, lineItemId, fileId } = req.params;
-    const organizationId = getRequestOrganizationId(req);
-    if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
-    const role = req.body?.role === "reference" ? "reference" : req.body?.role === "artwork" ? "artwork" : null;
-    const rawQuantity = req.body?.productionQuantity;
-    const productionQuantity = rawQuantity == null || rawQuantity === "" ? null : Number(rawQuantity);
-    const productionGroupId = typeof req.body?.productionGroupId === "string" && req.body.productionGroupId.trim()
-      ? req.body.productionGroupId.trim()
-      : null;
-    if (!role || (role === "artwork" && productionQuantity !== null && (!Number.isInteger(productionQuantity) || productionQuantity <= 0))) {
-      return res.status(400).json({ error: "Production artwork quantity must be a positive whole number, or blank while the draft is incomplete.", code: "INVALID_ARTWORK_ALLOCATION" });
-    }
-    if (role === "reference" && (productionQuantity !== null || productionGroupId !== null)) {
-      return res.status(400).json({ error: "Reference-only files cannot have a production allocation.", code: "REFERENCE_HAS_ALLOCATION" });
-    }
-
-    try {
-      const result = await withOperationalEventScope(() => db.transaction(async (tx) => {
+  registry.register(defineStaffProtected({...policy,id:'orderArtwork.allocation',version:'1',input:allocationInput,transports:[{method:'PATCH',path:`${base}/:fileId/artwork-allocation`}],description:'Change the role and production allocation for reviewed order line artwork.',effects:['Update role, quantity, group and mapped production files'],authorize:authorizeFile,preview:reviewFile,execute:allocate}));
+  app.patch('/api/orders/:orderId/line-items/:lineItemId/files/:fileId/artwork-allocation',isAuthenticated,tenantContext,editRoute('orderArtwork.allocation'));
+  async function allocate(actor:StaffOperationActor,{orderId,lineItemId,fileId,role,productionQuantity,productionGroupId}:z.infer<typeof allocationInput>,tx:StaffOperationTransaction) {
+        const organizationId=actor.organizationId;
         const [lineItem] = await tx.select({ id: orderLineItems.id, quantity: orderLineItems.quantity })
           .from(orderLineItems)
           .innerJoin(orders, eq(orders.id, orderLineItems.orderId))
@@ -1347,7 +787,7 @@ export function registerOrderLineItemFileRoutes(
           if (canonicalArtwork) {
             [attachment] = await tx.insert(orderAttachments).values({
               orderId, orderLineItemId: lineItemId, fileRecordId: canonicalArtwork.fileRecordId,
-              uploadedByUserId: getUserId(req.user) ?? null, uploadedByName: null,
+              uploadedByUserId: actor.userId, uploadedByName: actor.email,
               fileName: "Artwork", fileUrl: null, fileSize: null, sizeBytes: null,
               mimeType: null, role: "artwork", side: "na", isPrimary: false,
               productionQuantity: defaultNewProductionArtworkAllocation("artwork"), productionGroupId: null,
@@ -1367,7 +807,7 @@ export function registerOrderLineItemFileRoutes(
           }
           if (!attachment) [attachment] = await tx.insert(orderAttachments).values({
             orderId, orderLineItemId: lineItemId, fileRecordId: asset.fileRecordId ?? null,
-            uploadedByUserId: getUserId(req.user) ?? null, uploadedByName: null,
+            uploadedByUserId: actor.userId, uploadedByName: actor.email,
             fileName: asset.fileName, fileUrl: asset.fileKey ?? null, fileSize: asset.sizeBytes ?? null, sizeBytes: asset.sizeBytes ?? null,
             mimeType: asset.mimeType ?? null, role: "reference", side: "na", isPrimary: false,
             productionQuantity: null, productionGroupId: null,
@@ -1394,7 +834,7 @@ export function registerOrderLineItemFileRoutes(
           )).limit(1);
           if (!currentArtwork) await canonicalArtworkWriteService.attachSourceArtwork({
             tx, organizationId, orderId, lineItemId, fileRecordId: attachment.fileRecordId,
-            side: attachment.side, actorUserId: getUserId(req.user) ?? null, origin: "staff_upload",
+            side: attachment.side, actorUserId: actor.userId, origin: "staff_upload",
           });
         }
         const [updated] = await tx.update(orderAttachments).set({
@@ -1459,8 +899,8 @@ export function registerOrderLineItemFileRoutes(
                 eq(lineItemFiles.status, "active"),
               ))
           : [];
-        return {
-          updated,
+        const result = {
+          updated: {id:updated.id,fileRecordId:updated.fileRecordId,productionQuantity:updated.productionQuantity,productionGroupId:updated.productionGroupId,role},
           status: buildArtworkAllocationStatus({
             lineQuantity: lineItem.quantity,
             members: canonicalMembers.length > 0 ? canonicalMembers : members,
@@ -1470,412 +910,12 @@ export function registerOrderLineItemFileRoutes(
             finalFileIds: mappedFinals.map((file) => file.id),
           },
         };
-      }));
-      await storage.createOrderAuditLog({
-        orderId, orderLineItemId: lineItemId, userId: getUserId(req.user), userName: `${req.user.firstName || ""} ${req.user.lastName || ""}`.trim() || req.user.email,
+      await tx.insert(orderAuditLog).values({
+        orderId, orderLineItemId: lineItemId, userId: actor.userId, userName: actor.email,
         actionType: "artwork_allocation_updated", fromStatus: null, toStatus: null,
         note: role === "reference" ? "Artwork marked reference-only" : `Production allocation set to ${productionQuantity ?? "unallocated"}`,
         metadata: { attachmentId: result.updated.id, productionQuantity: result.updated.productionQuantity, productionGroupId: result.updated.productionGroupId, role, canonicalFinalFileIds: result.canonicalFinalArtwork.finalFileIds },
       });
-      return res.json({ success: true, data: result.updated, allocation: result.status, canonicalFinalArtwork: result.canonicalFinalArtwork });
-    } catch (error: any) {
-      if (error?.statusCode === 404 || error?.statusCode === 409) return res.status(error.statusCode).json({ error: error.message });
-      console.error("[OrderLineItemFiles:ARTWORK_ALLOCATION] Failed", { orderId, lineItemId, fileId, message: error?.message });
-      return res.status(500).json({ error: "Failed to update artwork allocation", code: "ARTWORK_ALLOCATION_UPDATE_FAILED" });
-    }
-  });
-
-  // Delete (unlink) a line item file (asset) from an order line item
-  app.delete("/api/orders/:orderId/line-items/:lineItemId/files/:fileId", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const { orderId, lineItemId, fileId } = req.params;
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-
-      const [order] = await db.select({ id: orders.id }).from(orders)
-        .where(and(eq(orders.id, orderId), eq(orders.organizationId, organizationId)))
-        .limit(1);
-
-      if (!order) return res.status(404).json({ error: 'Order not found' });
-
-      const [li] = await db.select({ id: orderLineItems.id }).from(orderLineItems)
-        .where(and(eq(orderLineItems.id, lineItemId), eq(orderLineItems.orderId, orderId)))
-        .limit(1);
-
-      if (!li) return res.status(404).json({ error: 'Line item not found' });
-
-      const actorUserId = getUserId(req.user);
-
-      // First try: DB-backed order attachments (some legacy/alternate UIs store these here)
-      const deletedAttachment = await withOperationalEventScope(() => db.transaction(async (tx) => {
-        // Do this before deleting the attachment: the foreign key deliberately
-        // nulls sourceOrderAttachmentId on delete, which would otherwise erase
-        // the only safe identity for the original-file mirror.
-        await tx.update(lineItemFiles)
-          .set({ status: "retired" })
-          .where(and(
-            eq(lineItemFiles.organizationId, organizationId),
-            eq(lineItemFiles.orderId, orderId),
-            eq(lineItemFiles.lineItemId, lineItemId),
-            eq(lineItemFiles.role, "original"),
-            eq(lineItemFiles.status, "active"),
-            eq(lineItemFiles.sourceOrderAttachmentId, fileId),
-          ));
-        const removed = await tx.delete(orderAttachments)
-          .where(and(
-            eq(orderAttachments.id, fileId),
-            eq(orderAttachments.orderId, orderId),
-            eq(orderAttachments.orderLineItemId, lineItemId)
-          ))
-          .returning({
-            id: orderAttachments.id,
-            fileRecordId: orderAttachments.fileRecordId,
-            storageProvider: orderAttachments.storageProvider,
-            fileUrl: orderAttachments.fileUrl,
-            relativePath: orderAttachments.relativePath,
-            thumbnailRelativePath: orderAttachments.thumbnailRelativePath,
-            thumbKey: orderAttachments.thumbKey,
-            previewKey: orderAttachments.previewKey,
-            side: orderAttachments.side,
-          });
-        const record = removed[0];
-        if (record) {
-          await retireCurrentCustomerSourceArtworkForFileRecord({
-            tx,
-            organizationId,
-            orderId,
-            lineItemId,
-            fileRecordId: record.fileRecordId,
-            actorUserId,
-          });
-          await clearRemovedArtworkSideIntent({
-            orderId,
-            lineItemId,
-            fileIds: [record.id, record.fileRecordId],
-            removedSide: record.side,
-          }, tx);
-          if (actorUserId) {
-            await autoSyncCanonicalProofForLineItem(tx, {
-              organizationId,
-              lineItemId,
-              actorUserId,
-              reason: "artwork_deleted",
-            });
-          }
-        }
-        return removed;
-      }));
-
-      if (deletedAttachment.length) {
-        const record = deletedAttachment[0];
-        try {
-          const resolvedOriginal = record.fileRecordId
-            ? await canonicalFileReadResolver.resolveOriginal(String(record.fileRecordId))
-            : null;
-          const storageKey = String(resolvedOriginal?.objectKey ?? resolvedOriginal?.localPathRef ?? record.relativePath ?? record.fileUrl ?? '');
-          const effectiveStorageProvider = resolvedOriginal?.localPathRef
-            ? 'local'
-            : resolvedOriginal?.objectKey
-              ? 'supabase'
-              : record.storageProvider;
-
-          if (storageKey) {
-            const [{ orderRefs = 0 } = {}] = record.fileRecordId
-              ? await db
-                  .select({ orderRefs: sql<number>`count(*)` })
-                  .from(orderAttachments)
-                  .where(eq(orderAttachments.fileRecordId, String(record.fileRecordId)))
-              : !effectiveStorageProvider
-                ? [{ orderRefs: 0 }]
-                : await db
-                    .select({ orderRefs: sql<number>`count(*)` })
-                    .from(orderAttachments)
-                    .where(
-                      and(
-                        eq(orderAttachments.fileUrl, storageKey),
-                        eq(orderAttachments.storageProvider, toLegacyStorageProvider(effectiveStorageProvider) ?? 'supabase')
-                      )
-                    );
-
-            const [{ quoteRefs = 0 } = {}] = record.fileRecordId
-              ? await db
-                  .select({ quoteRefs: sql<number>`count(*)` })
-                  .from(quoteAttachments)
-                  .where(
-                    and(
-                      eq(quoteAttachments.organizationId, organizationId),
-                      eq(quoteAttachments.fileRecordId, String(record.fileRecordId))
-                    )
-                  )
-              : !effectiveStorageProvider
-                ? [{ quoteRefs: 0 }]
-                : await db
-                    .select({ quoteRefs: sql<number>`count(*)` })
-                    .from(quoteAttachments)
-                    .where(
-                      and(
-                        eq(quoteAttachments.organizationId, organizationId),
-                        eq(quoteAttachments.fileUrl, storageKey),
-                        eq(quoteAttachments.storageProvider, toLegacyStorageProvider(effectiveStorageProvider) ?? 'supabase')
-                      )
-                    );
-
-            let hasRemainingAssetLinksForFile = false;
-            const normalizedFileKey = normalizeObjectKeyForDb(storageKey);
-
-            try {
-              const matchingAssets = record.fileRecordId
-                ? await db
-                    .select({ id: assets.id })
-                    .from(assets)
-                    .where(and(eq(assets.organizationId, organizationId), eq(assets.fileRecordId, String(record.fileRecordId))))
-                : await db
-                    .select({ id: assets.id })
-                    .from(assets)
-                    .where(and(eq(assets.organizationId, organizationId), eq(assets.fileKey, normalizedFileKey)));
-
-              if (matchingAssets.length > 0) {
-                await Promise.all(
-                  matchingAssets.map((asset) =>
-                    db
-                      .delete(assetLinks)
-                      .where(
-                        and(
-                          eq(assetLinks.organizationId, organizationId),
-                          eq(assetLinks.assetId, asset.id),
-                          eq(assetLinks.parentType, 'order_line_item'),
-                          eq(assetLinks.parentId, String(lineItemId))
-                        )
-                      )
-                  )
-                );
-
-                const linkCounts = await Promise.all(
-                  matchingAssets.map(async (asset) => {
-                    const [{ cnt = 0 } = {}] = await db
-                      .select({ cnt: sql<number>`count(*)` })
-                      .from(assetLinks)
-                      .where(and(eq(assetLinks.organizationId, organizationId), eq(assetLinks.assetId, asset.id)));
-                    return Number(cnt);
-                  })
-                );
-
-                hasRemainingAssetLinksForFile = linkCounts.some((count) => count > 0);
-
-                if (!hasRemainingAssetLinksForFile && Number(orderRefs) + Number(quoteRefs) === 0) {
-                  for (const asset of matchingAssets) {
-                    const variants = await db
-                      .select({ key: assetVariants.key })
-                      .from(assetVariants)
-                      .where(and(eq(assetVariants.organizationId, organizationId), eq(assetVariants.assetId, asset.id)));
-
-                    await deleteStoredObjectKeysIfUnreferenced({
-                      organizationId,
-                      fileRecordId: record.fileRecordId ? String(record.fileRecordId) : null,
-                      legacyStorageProvider: toLegacyStorageProvider(effectiveStorageProvider),
-                      keys: [...variants.map((variant) => variant.key || ''), normalizedFileKey],
-                      exclusions: { assetIds: [asset.id] },
-                      logContext: {
-                        route: "order-line-item-attachment-delete",
-                        orderId,
-                        lineItemId,
-                        attachmentId: record.id,
-                        assetId: asset.id,
-                      },
-                    });
-
-                    await db.delete(assets).where(and(eq(assets.organizationId, organizationId), eq(assets.id, asset.id)));
-                  }
-                }
-              }
-            } catch (assetCleanupError) {
-              console.error('[OrderLineItemFiles:DELETE] Asset cleanup failed (non-blocking):', assetCleanupError);
-            }
-
-            if (Number(orderRefs) + Number(quoteRefs) === 0 && !hasRemainingAssetLinksForFile && effectiveStorageProvider) {
-              const derivativeRows = record.fileRecordId
-                ? await fileDerivativeRepository.listByFileRecordId(String(record.fileRecordId))
-                : [];
-              const derivativeKeys = record.fileRecordId
-                ? derivativeRows.map((row) => row.objectKey ?? null)
-                : [record.thumbnailRelativePath ?? record.thumbKey ?? null, record.previewKey ?? null];
-
-              const derivativeDeletion = await deleteStoredObjectKeysIfUnreferenced({
-                organizationId,
-                fileRecordId: record.fileRecordId ? String(record.fileRecordId) : null,
-                legacyStorageProvider: effectiveStorageProvider,
-                keys: [storageKey, ...derivativeKeys],
-                logContext: {
-                  route: "order-line-item-attachment-delete",
-                  orderId,
-                  lineItemId,
-                  attachmentId: record.id,
-                },
-              });
-
-              if (record.fileRecordId && !derivativeDeletion.skipped && derivativeDeletion.failedKeys.length === 0) {
-                await fileDerivativeRepository.deleteByFileRecordId(String(record.fileRecordId));
-              } else if (record.fileRecordId && (derivativeDeletion.skipped || derivativeDeletion.failedKeys.length > 0)) {
-                console.warn('[OrderLineItemFiles:DELETE] Skipped derivative row cleanup due to storage delete failures', {
-                  fileRecordId: String(record.fileRecordId),
-                  failedKeys: derivativeDeletion.failedKeys,
-                  skipped: derivativeDeletion.skipped,
-                  reason: derivativeDeletion.reason ?? null,
-                });
-              }
-            }
-          }
-        } catch {
-          // ignore
-        }
-
-        try {
-          const userId = actorUserId;
-          const userName = `${req.user?.firstName || ''} ${req.user?.lastName || ''}`.trim() || req.user?.email || null;
-          await storage.createOrderAuditLog({
-            orderId,
-            userId,
-            userName,
-            actionType: 'file_removed',
-            fromStatus: null,
-            toStatus: null,
-            note: null,
-            metadata: {
-              structuredEvent: {
-                eventType: 'file.removed',
-                entityType: 'line_item',
-                entityId: String(lineItemId),
-                displayLabel: `Line item ${lineItemId}`,
-                fieldKey: 'file',
-                fromValue: record.fileUrl || record.relativePath || null,
-                toValue: null,
-                actorUserId: userId ?? null,
-                createdAt: new Date().toISOString(),
-                metadata: {
-                  orderId,
-                  lineItemId,
-                  attachmentId: record.id,
-                  storageProvider: record.storageProvider || null,
-                  fileKey:
-                    record.relativePath || record.fileUrl || null,
-                },
-              },
-            },
-          });
-        } catch (err) {
-          console.warn('[OrderLineItemFiles:DELETE] audit log failed', err);
-        }
-
-        return res.json({ success: true });
-      }
-
-      // Second try: asset pipeline link unlink (validate link existed first)
-      const { assetLinks: importedAssetLinks, assets: importedAssets } = await import('@shared/schema');
-      const existingLink = await db.select({ id: importedAssetLinks.id }).from(importedAssetLinks)
-        .where(and(
-          eq(importedAssetLinks.organizationId, organizationId),
-          eq(importedAssetLinks.assetId, fileId),
-          eq(importedAssetLinks.parentType, 'order_line_item'),
-          eq(importedAssetLinks.parentId, String(lineItemId))
-        ))
-        .limit(1);
-
-      if (!existingLink.length) {
-        return res.status(404).json({ error: 'File not found' });
-      }
-
-      let removedAsset: any = null;
-      try {
-        removedAsset = await db
-          .select({
-            id: importedAssets.id,
-            fileRecordId: importedAssets.fileRecordId,
-            fileName: importedAssets.fileName,
-            fileKey: importedAssets.fileKey,
-            mimeType: importedAssets.mimeType,
-            sizeBytes: importedAssets.sizeBytes,
-          })
-          .from(importedAssets)
-          .where(and(eq(importedAssets.organizationId, organizationId), eq(importedAssets.id, fileId)))
-          .limit(1)
-          .then((rows) => rows[0]);
-      } catch {
-        removedAsset = null;
-      }
-
-      await withOperationalEventScope(() => db.transaction(async (tx) => {
-        await tx.delete(assetLinks).where(and(
-          eq(assetLinks.organizationId, organizationId),
-          eq(assetLinks.assetId, fileId),
-          eq(assetLinks.parentType, 'order_line_item'),
-          eq(assetLinks.parentId, String(lineItemId)),
-        ));
-        await retireCurrentCustomerSourceArtworkForFileRecord({
-          tx,
-          organizationId,
-          orderId,
-          lineItemId,
-          fileRecordId: removedAsset?.fileRecordId,
-          actorUserId,
-        });
-        await clearRemovedArtworkSideIntent({
-          orderId,
-          lineItemId,
-          fileIds: [fileId, removedAsset?.fileRecordId],
-        }, tx);
-        if (actorUserId) {
-          await autoSyncCanonicalProofForLineItem(tx, {
-            organizationId,
-            lineItemId,
-            actorUserId,
-            reason: "artwork_deleted",
-          });
-        }
-      }));
-
-      try {
-        const userId = getUserId(req.user);
-        const userName = `${req.user?.firstName || ''} ${req.user?.lastName || ''}`.trim() || req.user?.email || null;
-        await storage.createOrderAuditLog({
-          orderId,
-          userId,
-          userName,
-          actionType: 'file_removed',
-          fromStatus: null,
-          toStatus: null,
-          note: null,
-          metadata: {
-            structuredEvent: {
-              eventType: 'file.removed',
-              entityType: 'line_item',
-              entityId: String(lineItemId),
-              displayLabel: `Line item ${lineItemId}`,
-              fieldKey: 'file',
-              fromValue: removedAsset?.fileName || fileId,
-              toValue: null,
-              actorUserId: userId ?? null,
-              createdAt: new Date().toISOString(),
-              metadata: {
-                orderId,
-                lineItemId,
-                assetId: fileId,
-                fileName: removedAsset?.fileName || null,
-                fileSizeBytes: removedAsset?.sizeBytes ?? null,
-                mimeType: removedAsset?.mimeType ?? null,
-                storageProvider: null,
-                fileKey: removedAsset?.fileKey ?? null,
-              },
-            },
-          },
-        });
-      } catch (err) {
-        console.warn('[OrderLineItemFiles:DELETE] audit log failed', err);
-      }
-
-      return res.json({ success: true });
-    } catch (error) {
-      console.error('[OrderLineItemFiles:DELETE] Error:', error);
-      return res.status(500).json({ error: 'Failed to remove line item file' });
-    }
-  });
+      return { success: true, data: result.updated, allocation: result.status, canonicalFinalArtwork: result.canonicalFinalArtwork };
+  }
 }
