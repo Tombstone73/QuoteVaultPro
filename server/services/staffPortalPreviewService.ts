@@ -24,7 +24,8 @@ export type StaffPortalPreviewSession = {
 
 export type StaffPortalPreviewCustomer = Pick<
   typeof customers.$inferSelect,
-  "id" | "organizationId" | "companyName" | "email"
+  "id" | "organizationId" | "companyName" | "email" | "productVisibilityMode" |
+  "pricingTier" | "defaultDiscountPercent" | "defaultMarkupPercent" | "defaultMarginPercent"
 >;
 
 declare module "express-session" {
@@ -135,16 +136,26 @@ export function buildStaffPortalPreviewSession(input: {
 export async function loadCustomerForStaffPortalPreview(
   organizationId: string,
   customerId: string,
+  actorUserId: string,
 ): Promise<StaffPortalPreviewCustomer | null> {
   const [customer] = await db
     .select({
       id: customers.id,
       organizationId: customers.organizationId,
       companyName: customers.companyName,
-      email: customers.email,
+        email: customers.email,
+        productVisibilityMode: customers.productVisibilityMode,
+        pricingTier: customers.pricingTier,
+        defaultDiscountPercent: customers.defaultDiscountPercent,
+        defaultMarkupPercent: customers.defaultMarkupPercent,
+        defaultMarginPercent: customers.defaultMarginPercent,
     })
     .from(customers)
-    .where(and(eq(customers.id, customerId), eq(customers.organizationId, organizationId)))
+    .innerJoin(userOrganizations, eq(userOrganizations.organizationId, customers.organizationId))
+    .innerJoin(organizations, eq(organizations.id, customers.organizationId))
+    .where(and(eq(customers.id, customerId), eq(customers.organizationId, organizationId),
+      eq(userOrganizations.userId, actorUserId), sql`user_organizations.is_active = true`,
+      eq(organizations.deleteState, 'active'), eq(organizations.isArchived, false)))
     .limit(1);
 
   return customer ?? null;
@@ -198,7 +209,7 @@ export async function startStaffPortalPreview(input: {
   customerId: string;
   returnTo?: string | null;
 }): Promise<StaffPortalPreviewSession> {
-  const customer = await loadCustomerForStaffPortalPreview(input.organizationId, input.customerId);
+  const customer = await loadCustomerForStaffPortalPreview(input.organizationId, input.customerId, input.actorUserId);
   if (!customer || !isCustomerInPreviewOrganization(customer, input.organizationId)) {
     throw Object.assign(new Error("Customer is not available in the active organization"), {
       status: 403,
@@ -274,7 +285,7 @@ export async function resolveActiveStaffPortalPreview(req: Request): Promise<{
     });
   }
 
-  const customer = await loadCustomerForStaffPortalPreview(preview.organizationId, preview.customerId);
+  const customer = await loadCustomerForStaffPortalPreview(preview.organizationId, preview.customerId, user.id);
   if (!customer) {
     await endStaffPortalPreview(req, "STAFF_PORTAL_PREVIEW_ENDED");
     throw Object.assign(new Error("Staff portal preview customer is no longer available"), {

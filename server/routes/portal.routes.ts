@@ -16,30 +16,14 @@ import {
   createPortalStripePaymentIntent,
   createPortalGroupedStripePaymentIntent,
   declinePortalQuote,
-  getPortalDashboard,
   getPortalCustomerQuoteDebug,
-  getPortalCustomerStatement,
   getPortalCustomerStatementPdf,
   getPortalInvoiceFileDownload,
   getPortalInvoicePdf,
-  getPortalInvoice,
   getPortalStripeRuntimeConfig,
-  getPortalOrder,
   getPortalOrderFileDownload,
-  getPortalProof,
   getPortalProofFileDownload,
-  getPortalProfile,
-  getPortalQuote,
   getPortalQuoteFileDownload,
-  getPortalSession,
-  listPortalInvoicePayments,
-  listPortalInvoiceFiles,
-  listPortalInvoices,
-  listPortalOrderFiles,
-  listPortalOrders,
-  listPortalProofs,
-  listPortalQuoteFiles,
-  listPortalQuotes,
   type PortalFileDownloadResult,
   rejectPortalProof,
   requestPortalProofRevision,
@@ -53,7 +37,9 @@ import { isSupabaseConfigured, SupabaseStorageService } from "../supabaseStorage
 import { resolveLocalStoragePath } from "../services/localStoragePath";
 import { isStaffPortalPreviewReadMethod } from "../services/staffPortalPreviewService";
 import { authorizeStaffPreviewPayment } from "../middleware/authorizeStaffPreviewPayment";
-import { getPortalStorefrontProduct, listPortalStorefrontProducts, PortalProductPriceError, previewPortalStorefrontPrice } from "../services/portalStorefront.service";
+import { PortalProductPriceError, previewPortalStorefrontPrice } from "../services/portalStorefront.service";
+import { mountPortalPreviewReads } from '../operations/portalPreviewReads';
+import { staffOperationsFor } from '../operations';
 import {
   addPortalStorefrontCartLine, getPortalStorefrontCart, removePortalStorefrontCartFile,
   removePortalStorefrontCartLine, reviewPortalStorefrontCart, submitPortalStorefrontCart,
@@ -359,6 +345,9 @@ export function registerPortalRoutes(
   },
 ): void {
   const { isAuthenticated, portalContext, tenantContext } = middleware;
+  const { getPortalSession, getPortalDashboard, getPortalProfile, getPortalCustomerStatement, listPortalInvoices, getPortalInvoice,
+    listPortalInvoiceFiles, listPortalInvoicePayments, listPortalOrders, getPortalOrder, listPortalOrderFiles, listPortalQuotes, getPortalQuote,
+    listPortalQuoteFiles, listPortalProofs, getPortalProof, getPortalStorefrontProduct, listPortalStorefrontProducts } = mountPortalPreviewReads(staffOperationsFor(app));
   const portalMiddlewares = [isAuthenticated, portalContext, denyStaffPreviewMutations,
     (req: Request, res: Response, next: () => void) => isStaffPortalPreviewReadMethod(req.method) ? next() : portalMutationLimiter(req, res, next)];
   // Pricing preview reads the canonical price without creating portal state.

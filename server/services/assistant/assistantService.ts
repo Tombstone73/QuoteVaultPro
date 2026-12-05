@@ -43,6 +43,7 @@ export class AssistantServiceError extends Error {
 }
 
 export interface AssistantActor {
+  previewReads?: import('../staffPreviewReadAuthority').PreviewReadAuthority;
   organizationRole?: string | null;
   userId: string;
   email: string | null;

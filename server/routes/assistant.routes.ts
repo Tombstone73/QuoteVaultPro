@@ -29,6 +29,7 @@ import { compareAssistantAuthority, emitAssistantAuthorityShadowDiagnostic, reso
 import { AssistantImageError, readAssistantImage, removeAssistantImage, uploadAssistantImage } from "../services/assistantImageAttachments";
 import { parseAssistantImageUpload } from "../services/assistantImageMultipart";
 import { attachSavedQuoteLinks } from "../services/assistant/savedQuoteConversationLinks";
+import { bindPreviewReads } from '../services/staffPreviewReadAuthority';
 
 function getUserId(user: unknown): string | null {
   const candidate = user as { id?: unknown; claims?: { sub?: unknown } } | null;
@@ -42,6 +43,7 @@ function buildActor(req: Request, userId: string): AssistantActor {
   const organizationId = typeof req.organizationId === "string" ? req.organizationId : "";
   const authority = resolveAssistantActorAuthority({ actorUserId: userId, organizationId, organizationRole: req.orgRole, authenticationSource: "authenticated_request", tenantSource: "tenant_context" });
   const actor = {
+    previewReads: bindPreviewReads(req),
     userId,
     email: typeof email === "string" ? email : null,
     ipAddress: req.ip ?? null,
@@ -300,7 +302,17 @@ export function registerAssistantRoutes(
 
   app.get(["/api/assistant/conversations/:conversationId/attachments/:imageId", "/api/assistant/conversations/:conversationId/images/:imageId"], ...guarded, async (req, res) => {
     try {
-      const image = await readAssistantImage({ ...resolveScope(req), conversationId: req.params.conversationId }, req.params.imageId);
+      const scope = { ...resolveScope(req), conversationId: req.params.conversationId };
+      if (req.query.view === 'text') {
+        if (!buildActor(req, scope.userId).permissions?.includes('assistant.internal_staff')) throw new AssistantImageError(403, 'Staff access required.');
+        const range = z.object({startCharacter:z.coerce.number().int().min(0).max(300000).optional(),charLimit:z.coerce.number().int().min(1).max(24000).optional()}).parse(req.query);
+        const {readAssistantExtractedFile} = await import('../services/assistantImageAttachments');
+        const {inspectDocumentText} = await import('../services/documents/inspectText');
+        const {attachment,extracted} = await readAssistantExtractedFile(scope, req.params.imageId);
+        if (extracted.tables.length) throw new AssistantImageError(400, 'Download this spreadsheet to view its tables.');
+        return res.set('Cache-Control','private, no-store').json({success:true,data:{fileName:attachment.fileName,mimeType:attachment.mimeType,pageCount:extracted.pageCount,...inspectDocumentText(extracted,range)}});
+      }
+      const image = await readAssistantImage(scope, req.params.imageId);
       res.setHeader("Cache-Control", "private, no-store");
       res.setHeader("X-Content-Type-Options", "nosniff");
       res.setHeader("Content-Disposition", `${image.mimeType.startsWith("image/") ? "inline" : "attachment"}; filename*=UTF-8''${encodeURIComponent(image.fileName)}`);

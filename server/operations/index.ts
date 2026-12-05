@@ -9,6 +9,7 @@ import {fingerprint,readReceiptSchema,readProjectionSchema,type ReadEvidencePoli
 
 export type StaffOperationTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
 export interface StaffOperationActor {
+  readonly previewReads?: import('../services/staffPreviewReadAuthority').PreviewReadAuthority;
   /** Ephemeral server-released data for bounded calculations. Never from HTTP or model arguments. */
   readonly releasedDataset?: import('../services/reporting/rowAnalysis').ReleasedDataset;
   readonly sourceContext?: {readonly conversationId:string;readonly activeAttachmentIds:readonly string[]};
@@ -69,7 +70,7 @@ type Read<S extends Schema> = Policy<S> & {
 };
 type Preview = { summary: string; details: Record<string, unknown> };
 type Protected<S extends Schema> = Policy<S> & {
-  humanChallenge?: Readonly<NativeHumanChallenge>;
+  humanChallenge?: Readonly<NativeHumanChallenge> | { resolve(input:z.output<S>):NativeHumanChallenge }['resolve'];
   /** Read access to the actor's receipt, NOT permission to repeat the write. Prefer current row ownership;
    * if the write deleted the row, use only server-reviewed ownership evidence and current grants. */
   authorizeReceipt?(actor: StaffOperationActor, input: z.output<S>, tx: StaffOperationTransaction | undefined, reviewedDetails: Readonly<Record<string, unknown>>): Result<void>;
@@ -82,6 +83,10 @@ export function defineStaffRead<S extends Schema>(definition: Read<S>) { return 
 export function defineStaffProtected<S extends Schema>(definition: Protected<S>) { return { ...definition, kind: 'protected' as const }; }
 type Operation = ReturnType<typeof defineStaffRead> | ReturnType<typeof defineStaffProtected>;
 export type StaffOperationPreview = { version: string; revision: string; effects: string[]; input: Record<string, unknown>; preview: Preview; humanChallenge?: NativeHumanChallenge };
+
+function resolveHumanChallenge(op: Extract<Operation,{kind:'protected'}>, input:Record<string,unknown>) {
+  return typeof op.humanChallenge === 'function' ? nativeHumanChallengeSchema.parse(op.humanChallenge(input)) : op.humanChallenge;
+}
 
 function verifyHumanChallenge(required: NativeHumanChallenge | undefined, go?: {humanChallenge?: unknown}) {
   if (!required) return;
@@ -148,7 +153,7 @@ export class StaffOperationRegistry {
     if (op.kind === 'protected' && (!op.version.trim() || !op.effects.length || op.effects.some(e => !e.trim()))) {
       throw new Error(`Protected operation ${op.id} must declare a version and effects`);
     }
-    this.operations.set(op.id, Object.freeze(op.kind === 'protected' ? { ...op, effects: Object.freeze([...op.effects]), ...(op.humanChallenge && {humanChallenge:Object.freeze(nativeHumanChallengeSchema.parse(op.humanChallenge))}) } : { ...op }));
+    this.operations.set(op.id, Object.freeze(op.kind === 'protected' ? { ...op, effects: Object.freeze([...op.effects]), ...(op.humanChallenge && typeof op.humanChallenge !== 'function' && {humanChallenge:Object.freeze(nativeHumanChallengeSchema.parse(op.humanChallenge))}) } : { ...op }));
   }
 
   /** Composition diagnostics only; not a caller-facing discovery surface. */
@@ -229,7 +234,8 @@ export class StaffOperationRegistry {
     const input = await this.authorizedInput(op, actor, raw, tx);
     const { revision, summary, details } = await op.preview(actor, input, tx);
     if (!revision?.trim() || !summary?.trim() || !details || Array.isArray(details) || typeof details !== 'object') throw new Error('Invalid protected operation preview');
-    return { version: op.version, revision, input: reviewRecord(input), preview: { summary, details: reviewRecord(details) }, effects: [...op.effects], ...(op.humanChallenge && {humanChallenge:op.humanChallenge}) };
+    const humanChallenge=resolveHumanChallenge(op,input);
+    return { version: op.version, revision, input: reviewRecord(input), preview: { summary, details: reviewRecord(details) }, effects: [...op.effects], ...(humanChallenge && {humanChallenge}) };
   }
 
   /** For authenticated native routes and the confirmed review transaction only. */
@@ -238,7 +244,7 @@ export class StaffOperationRegistry {
     const op = await this.lookup(id, actor, tx);
     if (op.kind !== 'protected') throw new StaffOperationError(400, 'Operation is not protected');
     const input = await this.authorizedInput(op, actor, raw, tx);
-    verifyHumanChallenge(op.humanChallenge,go);
+    verifyHumanChallenge(resolveHumanChallenge(op,input),go);
     return op.execute(actor,input,tx);
   }
 }
