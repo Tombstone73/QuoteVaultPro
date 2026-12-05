@@ -133,6 +133,17 @@ export async function allocateDocumentNumber(
   return buildDocumentNumberParts(organizationId, documentType, numberCore, executor);
 }
 
+/** Read-only prediction for reviewed accounting imports; allocation still verifies it inside the write transaction. */
+export async function peekInvoiceNumber(org:string,offset:number,executor:DbExecutor){
+  const get=async(name:string)=>{const [r]=await executor.select({value:globalVariables.value}).from(globalVariables).where(and(eq(globalVariables.organizationId,org),eq(globalVariables.name,name))).limit(1);return r?.value;};
+  const raw=await get(DOCUMENT_NUMBER_SEQUENCE_VARIABLES.invoice);
+  const core=(raw && /^\d+$/.test(raw)?Number(raw):DEFAULT_SEQUENCE_START)+offset;
+  let prefix=DEFAULT_DOCUMENT_NUMBER_PREFIXES.invoice;
+  const stored=await get(DOCUMENT_NUMBER_PREFIX_VARIABLES.invoice);
+  if(stored!==undefined){try{prefix=sanitizeDocumentNumberPrefix(stored);}catch{/* allocator uses the same default */}}
+  return formatDocumentNumber(prefix,core);
+}
+
 /**
  * Atomically allocates the human-facing number shared by a prospective
  * Quote, its converted Order, and its invoice(s). It intentionally does not

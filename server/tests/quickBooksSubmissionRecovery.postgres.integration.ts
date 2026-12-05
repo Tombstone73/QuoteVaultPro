@@ -11,13 +11,15 @@ import { withOperationalEventScope } from '../services/operationalDependencyEven
 if(new URL(process.env.TEST_DATABASE_URL!).pathname!=='/ph_qb_recovery_test')throw new Error('Disposable QuickBooks recovery database required');
 const lookup=jest.fn(async(_org:string,_id:string)=>({raw:'provider-secret'}));
 const importInvoices=jest.fn(async(..._args:unknown[])=>({created:1,updated:0,skipped:0,excluded:0,failed:0,importedOpenAr:1,importedHistorical:0}));
-jest.unstable_mockModule('../quickbooksService',()=>({getActiveConnection:async()=>({id:'conn',companyId:'realm',refreshToken:'provider-secret'}),fetchQBCustomerForInspection:lookup,importQBInvoicesByIds:importInvoices}));
+const digest='a'.repeat(64);
+jest.unstable_mockModule('../quickbooksService',()=>({getActiveConnection:async()=>({id:'conn',companyId:'realm',refreshToken:'provider-secret'}),fetchQBCustomerForInspection:lookup,inspectQBImport:async()=>({rows:[],digest}),importQBInvoicesByIds:importInvoices}));
 jest.unstable_mockModule('../services/quickbooksSyncQueueWorker',()=>({}));
 let registerQuickBooksControls:typeof import('../operations/quickbooks').registerQuickBooksControls;
 const registry=new StaffOperationRegistry();
 const mount=()=>registerQuickBooksControls(new StaffOperationRegistry(),async()=>'queue_only');
 let recover:()=>Promise<void>;
 beforeAll(async()=>{
+  process.env.QB_TOKEN_ENCRYPTION_KEY='offline-recovery-test';
   ({registerQuickBooksControls}=await import('../operations/quickbooks'));
   recover=registerQuickBooksControls(registry,async()=>'queue_only');
 });
@@ -34,6 +36,7 @@ const op='quickbooks.debug_customer';
 const args={customerId:'123'};
 const importArgs={invoices:[{qbId:'72',classification:'open_ar'}]};
 async function staged(a:StaffOperationActor,name=op,request:unknown=args) {
+  if(name==='quickbooks.import_invoices'){const review=await withOperationalEventScope(()=>db.transaction(tx=>registry.execute('quickbooks.inspect_import',a,request,tx))) as {jobId:string};request={...request as object,reviewJobId:review.jobId,reviewDigest:digest};}
   let jobId='';
   // Commit GO but discard its process-local after-commit hook, as on process termination.
   await expect(withOperationalEventScope(async()=>{
@@ -70,7 +73,17 @@ if(process.env.QB_RECOVERY_CHILD==='1') {
     expect(await payload(id)).toMatchObject({state:'completed',result:{found:true}});
     expect(await payload(id)).not.toHaveProperty('request');
     expect(JSON.stringify(await payload(id))).not.toContain('provider-secret');
+    const {nativeReply}=await import('../operations/quickbooks');
+    expect((await nativeReply(a,id))?.body).toMatchObject({raw:'provider-secret'});
+    await expect(nativeReply({...a,userId:randomUUID()},id)).rejects.toThrow('Submission not found');
   },90000);
+  test('old claimed imports are fenced, not retried; repeated confirmation returns the original job',async()=>{
+    const a=await actor(),id=await staged(a,'quickbooks.import_invoices',importArgs),p=await payload(id) as any;
+    await db.update(jobs).set({payloadJson:{...p,state:'claimed',claimedAt:1}}).where(eq(jobs.id,id));
+    importInvoices.mockClear();await recover();expect(await payload(id)).toMatchObject({state:'not_confirmed'});
+    const retry=await db.transaction(tx=>registry.execute('quickbooks.import_invoices',a,p.request,tx));
+    expect(retry).toMatchObject({jobId:id});expect(importInvoices).not.toHaveBeenCalled();
+  });
   test('competing recovery workers cannot reclaim an in-flight or uncertain external attempt',async()=>{
     const a=await actor(),id=await staged(a,'quickbooks.import_invoices',importArgs);importInvoices.mockClear();
     let claimed!:()=>void,release!:()=>void;
@@ -79,7 +92,7 @@ if(process.env.QB_RECOVERY_CHILD==='1') {
     const first=recover();
     try {await entered;expect(await payload(id)).toMatchObject({state:'claimed'});await Promise.all([mount()(),recover()]);}
     finally {release();await first;}
-    await recover();expect(importInvoices.mock.calls).toEqual([[a.organizationId,['72'],'auto',a.userId,{'72':'open_ar'}]]);expect(await payload(id)).toMatchObject({state:'not_confirmed'});
+    await recover();expect(importInvoices).toHaveBeenCalledTimes(1);expect(importInvoices.mock.calls[0].slice(0,5)).toEqual([a.organizationId,['72'],'auto',a.userId,{'72':'open_ar'}]);expect(await payload(id)).toMatchObject({state:'not_confirmed'});
   });
   test('concurrent claimers send once and replay only the completed receipt',async()=>{
     const a=await actor(),id=await staged(a);lookup.mockClear();

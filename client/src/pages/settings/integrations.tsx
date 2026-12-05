@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { quickBooksRequest } from '@/lib/quickBooksReceipt';
 import qbLogoUrl from '@/assets/integrations/qb-logo-01.png';
 import stripeLogoUrl from '@/assets/integrations/stripe-logo.png';
 import epsLogoUrl from '@/assets/integrations/enhanced-payment-systems-logo.png';
@@ -231,6 +232,7 @@ type QBInvoiceImportResult = {
   importedOpenAr: number;
   importedHistorical: number;
   stagedForReview?: number;
+  numberingConflicts?: number;
   errors: string[];
 };
 
@@ -340,6 +342,7 @@ export default function SettingsIntegrations() {
   const [isLoadingPreview, setIsLoadingPreview] = useState(false);
   const [selectedQBIds, setSelectedQBIds] = useState<Set<string>>(new Set());
   const [isImportingInvoices, setIsImportingInvoices] = useState(false);
+  const [importReview,setImportReview]=useState<{rows:{id:string;doc:string;total:number;tax:number;balance:number;currency:string;classification:string;warnings:string[];numbering:string;ar:string}[];confirm:()=>Promise<void>}|null>(null);
   const [showReferenceDiagnostics, setShowReferenceDiagnostics] = useState(false);
   const [expandedDebugIds, setExpandedDebugIds] = useState<Set<string>>(new Set());
   const [invoiceOverrides, setInvoiceOverrides] = useState<Record<string, 'suggested' | 'open_ar' | 'historical' | 'skip'>>({});
@@ -693,7 +696,7 @@ export default function SettingsIntegrations() {
       const params = new URLSearchParams({ scope, page: String(page), pageSize: String(pageSize) });
       if (showReferenceDiagnostics) params.set('debugReferenceFields', '1');
       const url = `/api/integrations/quickbooks/import-preview/invoices?${params.toString()}`;
-      const response = await fetch(url, { credentials: 'include' });
+      const response = await quickBooksRequest(url, { credentials: 'include' });
       const data = await response.json().catch(() => ({}));
       if (!response.ok || data?.success === false) {
         throw new Error(data?.error || 'Failed to fetch invoice preview');
@@ -717,7 +720,7 @@ export default function SettingsIntegrations() {
     setIsLoadingCustomerPreview(true);
     setCustomerPreview(null);
     try {
-      const response = await fetch('/api/integrations/quickbooks/import-preview/customers', { credentials: 'include' });
+      const response = await quickBooksRequest('/api/integrations/quickbooks/import-preview/customers', { credentials: 'include' });
       const data = await response.json().catch(() => ({}));
       if (!response.ok || data?.success === false) {
         throw new Error(data?.error || 'Failed to fetch customer preview');
@@ -769,13 +772,18 @@ export default function SettingsIntegrations() {
 
     setIsImportingInvoices(true);
     try {
-      const response = await fetch('/api/integrations/quickbooks/import/invoices', {
+      const selection={invoices:invoicesPayload,mode:bulkOverride??'suggested'};
+      const inspected=await quickBooksRequest('/api/integrations/quickbooks/import/inspection',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(selection)});
+      const inspection=await inspected.json();if(!inspected.ok||!inspection.data?.digest)throw new Error(inspection.error||'Unable to inspect selected invoices');
+      setImportReview({rows:inspection.data.rows,confirm:async()=>{
+      setIsImportingInvoices(true);
+      try {
+      const response = await quickBooksRequest('/api/integrations/quickbooks/import/invoices', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',
         body: JSON.stringify({
-          invoices: invoicesPayload,
-          mode: bulkOverride ?? 'suggested',
+          ...selection,reviewJobId:inspection.jobId,reviewDigest:inspection.data.digest,
         }),
       });
       const data = await response.json().catch(() => ({}));
@@ -789,12 +797,15 @@ export default function SettingsIntegrations() {
       if (r.stagedForReview) parts.push(`${r.stagedForReview} staged for A/R review (not customer debt)`);
       if (r.skipped > 0) parts.push(`${r.skipped} skipped`);
       if (r.excluded > 0) parts.push(`${r.excluded} excluded`);
+      if (r.numberingConflicts) parts.push(`${r.numberingConflicts} numbering conflicts`);
       if (r.failed > 0) parts.push(`${r.failed} failed`);
       toast({
         title: 'Invoice import complete',
         description: parts.length > 0 ? parts.join(' · ') : `Created: ${r.created}, Updated: ${r.updated}`,
       });
-      await handlePreviewInvoices();
+      setImportReview(null);await handlePreviewInvoices();
+      }catch(error:any){toast({title:'Import not confirmed',description:error.message,variant:'destructive'});}finally{setIsImportingInvoices(false);}
+      }});
     } catch (error: any) {
       toast({ title: 'Import failed', description: error.message, variant: 'destructive' });
     } finally {
@@ -966,6 +977,10 @@ export default function SettingsIntegrations() {
 
   return (
     <div className="container mx-auto p-6 max-w-6xl">
+      <Dialog open={!!importReview} onOpenChange={open=>{if(!open&&!isImportingInvoices)setImportReview(null);}}><DialogContent className="max-w-4xl max-h-[80vh] overflow-auto"><DialogTitle>Confirm QuickBooks invoice import</DialogTitle>
+        <p>Review source amounts and local accounting effects. No active customer debt will be created.</p>
+        {importReview?.rows.map(row=><div key={row.id} className="border-t py-2"><strong>{row.doc||row.id}</strong>: {row.currency} {row.total} total, {row.tax} tax, {row.balance} source balance. {row.classification}; numbering: {row.numbering}; A/R: {row.ar}. {row.warnings.join('; ')}</div>)}
+        <Button disabled={isImportingInvoices} onClick={()=>void importReview?.confirm()}>Confirm reviewed import</Button></DialogContent></Dialog>
       <div className="mb-6">
         <Link href="/">
           <Button variant="ghost" size="sm">

@@ -48,7 +48,7 @@ test('canonical source IDs, historical numbering, and financial snapshots remain
   expect(service).toContain('eq(invoices.qbInvoiceId, qbInvoice.Id)');
   expect(service).toContain('eq(invoices.externalAccountingId, qbInvoice.Id)');
   expect(service).toContain('resolveHistoricalQuickBooksInvoiceNumber(qbInvoice.DocNumber)');
-  expect(service).toContain('generateNextInvoiceNumber(organizationId)');
+  expect(service).toContain('generateNextInvoiceNumber(organizationId,db)');
   expect(service).toContain('qbImportBalanceDue: balance.toFixed(2)');
 });
 

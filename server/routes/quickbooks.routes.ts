@@ -27,7 +27,7 @@
 import type { Express } from "express";
 import { eq } from "drizzle-orm";
 import { organizations } from "@shared/schema";
-import { qbAdmin, registerQuickBooksControls, listJobs, jobDetail, executeNativeQuickBooks } from '../operations/quickbooks';
+import { qbAdmin, registerQuickBooksControls, listJobs, jobDetail, executeNativeQuickBooks, nativeReply } from '../operations/quickbooks';
 import { db } from "../db";
 import { getRequestOrganizationId } from "../tenantContext";
 import * as quickbooksService from "../quickbooksService";
@@ -65,7 +65,14 @@ export function registerQuickBooksRoutes(
   const admin = qbAdmin;
   app.locals.recoverQuickBooksSubmissions=registerQuickBooksControls(operations,syncPolicy);
   app.get('/api/integrations/quickbooks/jobs/:id/submission', isAuthenticated, tenantContext, async (req:any,res)=>{
-    try {res.json(await operations.read('quickbooks.submission_result',staffActorFromRequest(req),{id:req.params.id}));}
+    try {const actor=staffActorFromRequest(req),receipt=await operations.read('quickbooks.submission_result',actor,{id:req.params.id}) as {state:string};
+      res.set('Cache-Control','no-store');
+      if(req.query.view==='browser'){
+        if(receipt.state==='completed'){const reply=await nativeReply(actor,req.params.id);if(reply)return res.status(reply.status).json({...reply.body,jobId:req.params.id});}
+        if(receipt.state==='not_confirmed')return res.status(409).json({success:false,error:'Submission not confirmed. Inspect or reconcile before a new attempt.'});
+        if(receipt.state!=='completed')return res.status(202).json({success:true,data:receipt});
+      }
+      res.json(receipt);}
     catch(error){res.status(error instanceof StaffOperationError?error.status:500).json({error:'Submission unavailable'});}
   });
   const base = '/api/integrations/quickbooks';
@@ -635,7 +642,7 @@ export function registerQuickBooksRoutes(
     try {
       const receipt=await executeNativeQuickBooks(app,req,name,input);
       res.set('Cache-Control','no-store');
-      if('browser' in receipt && receipt.browser)return res.status(receipt.browser.status).json(receipt.browser.body);
+      if('browser' in receipt && receipt.browser)return res.status(receipt.browser.status).json({...receipt.browser.body,jobId:receipt.jobId});
       // Another worker may own the claim. Never fetch private details a second time.
       if(receipt.state==='completed')return res.json({success:true,data:receipt});
       if(receipt.state==='staged'||receipt.state==='claimed')return res.status(202).json({success:true,data:receipt});
@@ -673,6 +680,8 @@ export function registerQuickBooksRoutes(
    */
   app.post('/api/integrations/quickbooks/import/invoices', isAuthenticated, tenantContext, isAdminOrOwner, (req:any,res)=>
     inspection(req,res,'import_invoices',req.body));
+  app.post('/api/integrations/quickbooks/import/inspection', isAuthenticated, tenantContext, isAdminOrOwner, (req:any,res)=>
+    inspection(req,res,'inspect_import',req.body));
 
   /**
    * GET /api/integrations/quickbooks/import-preview/customers

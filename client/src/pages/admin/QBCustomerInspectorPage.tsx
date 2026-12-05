@@ -44,7 +44,7 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/hooks/useAuth";
-import { apiFetch } from "@/lib/queryClient";
+import { quickBooksRequest } from '@/lib/quickBooksReceipt';
 
 // ─── Local types (mirrors quickbooksService exported types) ──────────────────
 
@@ -384,7 +384,7 @@ export default function QBCustomerInspectorPage() {
   const { data, isLoading, error, isError } = useQuery<CustomerInspectorResponse>({
     queryKey: ["/api/integrations/quickbooks/debug/customer", pendingId],
     queryFn: async () => {
-      const res = await apiFetch(`/api/integrations/quickbooks/debug/customer/${encodeURIComponent(pendingId!)}`);
+      const res = await quickBooksRequest(`/api/integrations/quickbooks/debug/customer/${encodeURIComponent(pendingId!)}`);
       if (!res.ok) {
         let message = `HTTP ${res.status}`;
         try {
@@ -408,7 +408,7 @@ export default function QBCustomerInspectorPage() {
   } = useQuery<QBCustomerSearchResponse>({
     queryKey: ["/api/integrations/quickbooks/debug/customer-search", pendingSearch],
     queryFn: async () => {
-      const res = await apiFetch(`/api/integrations/quickbooks/debug/customer-search?q=${encodeURIComponent(pendingSearch!)}`);
+      const res = await quickBooksRequest(`/api/integrations/quickbooks/debug/customer-search?q=${encodeURIComponent(pendingSearch!)}`);
       if (!res.ok) {
         let message = `HTTP ${res.status}`;
         try {

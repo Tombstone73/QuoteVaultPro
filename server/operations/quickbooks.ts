@@ -12,6 +12,7 @@ import { defineStaffProtected, defineStaffRead, staffActorFromRequest, staffOper
 import { fingerprint } from './readEvidence';
 import { recordTarget, runRecordAction, type RecordAction } from '../services/quickbooksRecordSync';
 import * as inspect from './quickbooksInspection';
+import { encryptQuickBooksToken, decryptQuickBooksToken } from '../services/quickbooksCredentialManager';
 
 const base = '/api/integrations/quickbooks';
 const empty = z.object({}).strict();
@@ -26,7 +27,7 @@ export async function executeNativeQuickBooks(app:Express,req:Request,name:strin
   const r=await withOperationalEventScope(()=>db.transaction(tx=>ops.execute(`quickbooks.${name}`,a,input,tx)),{origin:'staff'}) as {jobId?:string;outcome?:string};
   if(!r.jobId)return {state:'completed',result:r};
   const receipt=await ops.read('quickbooks.submission_result',a,{id:r.jobId}) as {jobId:string;state:string;result?:{outcome?:string}};
-  return {...receipt,browser:receipt.state==='completed'?inspect.browserReply(r):undefined};
+  return {...receipt,browser:receipt.state==='completed'?await nativeReply(a,r.jobId):undefined};
 }
 
 function policy(developer:boolean,staff=false) {
@@ -71,11 +72,12 @@ export async function jobDetail(organizationId:string,id:string) {
 const count=z.number().int().nonnegative();
 const pass=z.object({attempted:count,succeeded:count,failed:count});
 const resultSchema=z.union([
+  z.object({review:z.object({digest:z.string().regex(/^[a-f0-9]{64}$/),rows:z.array(z.object({id:key,doc:z.string(),total:z.number(),tax:z.number(),balance:z.number(),currency:z.string(),classification:z.string(),warnings:z.array(z.string()),numbering:z.string(),ar:z.string(),source:z.string(),customer:z.string().nullable(),local:z.string().nullable()})).max(100)})}),
   z.object({outcome:z.enum(['synced','already_synced','disconnected','already_disconnected'])}),
   z.object({found:z.boolean()}),z.object({ids:z.array(key).max(50)}),z.object({triggered:z.literal(true)}),
   z.object({requested:count,synced:count,failed:count,skipped:count,rejected:count}),z.object({invoices:pass,payments:pass}),
   z.object({total:count,needsReview:count}),z.object({rows:z.array(z.object({qbInvoiceId:key,classification:z.enum(['open_ar','historical']),canImport:z.boolean()})).max(200)}),
-  z.object({created:count,updated:count,skipped:count,excluded:count,failed:count,importedOpenAr:count,importedHistorical:count}),z.object({skipped:count}),
+  z.object({created:count,updated:count,skipped:count,excluded:count,failed:count,importedOpenAr:count,importedHistorical:count,stagedForReview:count.optional(),numberingConflicts:count.optional()}),z.object({skipped:count}),
 ]);
 export async function submissionResult(a:Actor,id:string) {
   const [r]=await db.select({payload:jobs.payloadJson}).from(jobs).where(and(jobScope(a.organizationId),eq(jobs.id,id),
@@ -83,6 +85,23 @@ export async function submissionResult(a:Actor,id:string) {
   const payload=z.object({operation:z.string(),state:z.enum(['staged','claimed','completed','not_confirmed']),result:resultSchema.optional()}).safeParse(r?.payload);
   if(!payload.success || !await (recordOps.has(payload.data.operation)?tenantStaff:payload.data.operation.startsWith('debug_')?dev:qbAdmin).available(a))throw new StaffOperationError(404,'Submission not found');
   return {jobId:id,state:payload.data.state,result:payload.data.result};
+}
+
+export async function nativeReply(a:Actor,id:string){
+  const receipt=await submissionResult(a,id);
+  if(receipt.state!=='completed')return undefined;
+  const [r]=await db.select({sealed:sql<string>`${jobs.payloadJson}->>'sealed'`}).from(jobs).where(and(jobScope(a.organizationId),eq(jobs.id,id),sql`${jobs.payloadJson}->>'actor'=${a.userId}`)).limit(1);
+  if(!r?.sealed)return undefined;
+  const decoded=decryptQuickBooksToken(r.sealed);if(!decoded.wasEncrypted)throw new StaffOperationError(409,'Private receipt unavailable');
+  const {job,org,user,reply}=JSON.parse(decoded.value);if(job!==id||org!==a.organizationId||user!==a.userId)throw new StaffOperationError(404,'Receipt unavailable');return reply as NonNullable<ReturnType<typeof inspect.browserReply>>;
+}
+
+async function boundReview(a:Actor,i:z.infer<typeof inspect.confirmedImportInput>,tx?:Tx){
+  const [r]=await (tx??db).select({payload:jobs.payloadJson}).from(jobs).where(and(jobScope(a.organizationId),eq(jobs.id,i.reviewJobId),eq(jobs.status,'synced'),sql`${jobs.payloadJson}->>'actor'=${a.userId} and ${jobs.payloadJson}->>'operation'='inspect_import'`)).limit(1);
+  const p=r?.payload as {result?:{review?:qb.QBImportReview};selection?:string;connection?:string}|undefined;
+  const conn=await qb.getActiveConnection(a.organizationId,tx);
+  if(!p?.result?.review||p.result.review.digest!==i.reviewDigest||p.selection!==fingerprint(inspect.resolveInvoiceImport(i))||p.connection!==fingerprint([conn?.id,conn?.companyId]))throw new StaffOperationError(409,'Inspect this exact invoice selection before confirming.');
+  return p.result.review;
 }
 
 export function registerQuickBooksControls(registry:StaffOperationRegistry, syncPolicy:(org:string,tx?:Tx)=>Promise<string>) {
@@ -117,10 +136,11 @@ export function registerQuickBooksControls(registry:StaffOperationRegistry, sync
   // A staged job is deliberately never pending: the legacy poller interprets every pending job as a bulk push/pull.
   // Both the commit callback and the restart sweep use a committed compare-and-set before provider I/O.
   const staged = sql`${jobs.payloadJson}->>'kind'='qb_staff_v1' and ${jobs.payloadJson}->>'state'='staged'`;
-  const handlers = new Map<string,(a:Actor,request:unknown,revision:string)=>Promise<unknown>>();
-  async function deliver(organizationId:string,id:string,ticket?:object) {
+  type Complete=(tx:Tx,data:qb.QBInvoiceImportResult)=>Promise<void>;
+  const handlers = new Map<string,(a:Actor,request:unknown,revision:string,complete:Complete)=>Promise<unknown>>();
+  async function deliver(organizationId:string,id:string) {
     const scope=and(jobScope(organizationId),eq(jobs.id,id),eq(jobs.status,'processing'));
-    const [claim]=await db.update(jobs).set({payloadJson:sql`${jobs.payloadJson} || '{"state":"claimed"}'::jsonb`,updatedAt:new Date()})
+    const [claim]=await db.update(jobs).set({payloadJson:sql`${jobs.payloadJson} || jsonb_build_object('state','claimed','claimedAt',extract(epoch from clock_timestamp()))`,updatedAt:new Date()})
       .where(and(scope,staged)).returning({payload:jobs.payloadJson});
     if(!claim)return;
     const owned=and(scope,sql`${jobs.payloadJson}->>'state'='claimed'`);
@@ -130,23 +150,28 @@ export function registerQuickBooksControls(registry:StaffOperationRegistry, sync
       const handler=handlers.get(p.operation);
       if(!handler || p.request===undefined)throw new Error('Unrecoverable submission');
       const actor={organizationId,userId:p.actor,organizationRole:p.role,permissions:[]};
-      const outcome=await handler(actor,p.request,p.revision) as object;
-      const result=resultSchema.parse(outcome);
-      await db.update(jobs).set({status:'synced',updatedAt:new Date(),payloadJson:sql`${marker} || ${JSON.stringify({state:'completed',result})}::jsonb`}).where(owned);
-      const reply=inspect.browserReply(outcome);
-      if(ticket && reply)inspect.attachReply(ticket,reply);
+      const finish=async(store:Tx|typeof db,outcome:object)=>{
+        const result=resultSchema.parse(outcome),reply=inspect.browserReply(outcome);
+        const sealed=reply?encryptQuickBooksToken(JSON.stringify({job:id,org:organizationId,user:p.actor,reply})):undefined;
+        const rows=await store.update(jobs).set({status:'synced',updatedAt:new Date(),payloadJson:sql`${marker} || ${JSON.stringify({state:'completed',result,sealed})}::jsonb`}).where(owned).returning({id:jobs.id});
+        if(!rows.length)throw new Error('Submission no longer claimed');
+      };
+      const outcome=await handler(actor,p.request,p.revision,async(tx,data)=>{if(!await qbAdmin.available(actor,tx))throw new Error('Authorization changed');await boundReview(actor,inspect.confirmedImportInput.parse(p.request),tx);await finish(tx,inspect.importResult(data));}) as object;
+      if(p.operation!=='import_invoices')await finish(db,outcome);
     } catch {
       // If completion committed but its acknowledgement was lost, do not overwrite that receipt.
       await db.update(jobs).set({status:'error',updatedAt:new Date(),payloadJson:sql`${marker} || '{"state":"not_confirmed"}'::jsonb`}).where(owned);
     }
   }
-  function stage<S extends z.AnyZodObject>(name:string,path:string,input:S,description:string,resource:'customers'|'invoices',direction:'push'|'pull',run:(a:Actor,i:z.output<S>)=>Promise<Record<string,unknown>>,developer=false,method:'POST'|'GET'='POST') {
+  function stage<S extends z.AnyZodObject>(name:string,path:string,input:S,description:string,resource:'customers'|'invoices',direction:'push'|'pull',run:(a:Actor,i:z.output<S>,complete:Complete)=>Promise<Record<string,unknown>>,developer=false,method:'POST'|'GET'='POST') {
     const isRecord=recordOps.has(name);
     const access=isRecord?tenantStaff:developer?dev:qbAdmin;
     async function prepare(a:Actor,i:z.output<S>,tx?:Tx) {
       const conn=await qb.getActiveConnection(a.organizationId,tx);
-      if(name==='import_invoices')inspect.resolveInvoiceImport(inspect.invoiceImportInput.parse(i));
-      const inspection=['preview_invoices','preview_customers','import_invoices','debug_customer','debug_invoice','debug_customer_search'].includes(name);
+      if(name==='import_invoices')await boundReview(a,inspect.confirmedImportInput.parse(i),tx);
+      if(name==='inspect_import')inspect.resolveInvoiceImport(inspect.invoiceImportInput.parse(i));
+      const inspection=['inspect_import','preview_invoices','preview_customers','import_invoices','debug_customer','debug_invoice','debug_customer_search'].includes(name);
+      if(inspection && !String(process.env.QUICKBOOKS_TOKEN_ENCRYPTION_KEY||process.env.QB_TOKEN_ENCRYPTION_KEY||'').trim())throw new StaffOperationError(503,'Secure QuickBooks result storage is not configured.');
       if(!conn && !inspection && !isRecord && name!=='disconnect') throw new StaffOperationError(409,'QuickBooks not connected');
       const policy=await syncPolicy(a.organizationId,tx);
       const target=isRecord?await recordTarget(a,i.id,name as RecordAction,tx):null;
@@ -156,13 +181,13 @@ export function registerQuickBooksControls(registry:StaffOperationRegistry, sync
       const pass=name==='trigger'||name==='flush'?[workerLimit(),queue.getQuickBooksSyncStabilityWindowMs()]:null;
       return fingerprint([a.organizationId,a.userId,a.organizationRole,name,i,conn?.id,conn?.companyId,policy,selection,pass]);
     }
-    handlers.set(name,async(a,raw,revision)=>{
+    handlers.set(name,async(a,raw,revision,complete)=>{
       const reviewed=input.parse(raw);
       if(!await access.available(a) || await prepare(a,reviewed)!==revision)throw new Error('Stale submission');
-      return run(a,reviewed);
+      return run(a,reviewed,complete);
     });
     registry.register(defineStaffProtected({...access,id:'quickbooks.'+name,version:'1',input,description,transports:path.startsWith('/api/')?[{method,path}]:route(method,path),effects:[description,'GO records a tenant job before any provider request. Inspect its result separately.'],
-      preview:async(a,i,tx)=>({revision:await prepare(a,i,tx),summary:description,details:{request:i}}),execute:async(a,i,tx)=>{
+      preview:async(a,i,tx)=>({revision:await prepare(a,i,tx),summary:description,details:{request:i,...(name==='import_invoices'?{review:await boundReview(a,inspect.confirmedImportInput.parse(i),tx)}:{})}}),execute:async(a,i,tx)=>{
         const revision=await prepare(a,i,tx);
         const targetKey=isRecord?`${name==='payment_sync'?'payment':'invoice'}:${i.id}`:name==='disconnect'?'disconnect':null;
         if(targetKey){
@@ -170,10 +195,21 @@ export function registerQuickBooksControls(registry:StaffOperationRegistry, sync
           const [active]=await tx.select({id:jobs.id}).from(jobs).where(and(jobScope(a.organizationId),eq(jobs.status,'processing'),sql`${jobs.payloadJson}->>'kind'='qb_staff_v1' and ${jobs.payloadJson}->>'targetKey'=${targetKey} and ${jobs.payloadJson}->>'state' in ('staged','claimed')`)).limit(1);
           if(active)throw new StaffOperationError(409,'A QuickBooks submission for this target already exists. Inspect its status before retrying.');
         }
-        const marker={kind:'qb_staff_v1',operation:name,actor:a.userId,role:a.organizationRole,revision,request:input.parse(i),...(targetKey&&{targetKey})};
+        let binding:Record<string,unknown>={};
+        if(name==='inspect_import'){const conn=await qb.getActiveConnection(a.organizationId,tx);binding={selection:fingerprint(inspect.resolveInvoiceImport(inspect.invoiceImportInput.parse(i))),connection:fingerprint([conn?.id,conn?.companyId])};}
+        if(name==='import_invoices'){
+          await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${a.organizationId+':qb-import'},0))`);
+          const [prior]=await tx.select({id:jobs.id}).from(jobs).where(and(jobScope(a.organizationId),sql`${jobs.payloadJson}->>'reviewJobId'=${i.reviewJobId} and ${jobs.payloadJson}->>'actor'=${a.userId}`)).limit(1);
+          if(prior)return {jobId:prior.id,status:'existing'};
+          const ids=inspect.resolveInvoiceImport(inspect.confirmedImportInput.parse(i)).ids;
+          const [pending]=await tx.select({id:jobs.id}).from(jobs).where(and(jobScope(a.organizationId),eq(jobs.status,'processing'),sql`${jobs.payloadJson}->>'operation'='import_invoices' and (${jobs.payloadJson}->'ids' is null or exists(select 1 from jsonb_array_elements_text(${jobs.payloadJson}->'ids') x where x in (select jsonb_array_elements_text(${JSON.stringify(ids)}::jsonb))))`)).limit(1);
+          if(pending)throw new StaffOperationError(409,'An import for these invoices awaits reconciliation.');
+          binding={reviewJobId:i.reviewJobId,ids};
+        }
+        const marker={kind:'qb_staff_v1',operation:name,actor:a.userId,role:a.organizationRole,revision,request:input.parse(i),...binding,...(targetKey&&{targetKey})};
         const [job]=await tx.insert(jobs).values({organizationId:a.organizationId,provider:'quickbooks',resourceType:resource,direction,status:'processing',payloadJson:{...marker,state:'staged'}}).returning({id:jobs.id});
         const ticket={jobId:job.id,status:'staged'};
-        afterOperationalCommit(()=>deliver(a.organizationId,job.id,ticket));
+        afterOperationalCommit(()=>deliver(a.organizationId,job.id));
         return ticket;
       }}));
   }
@@ -187,12 +223,16 @@ export function registerQuickBooksControls(registry:StaffOperationRegistry, sync
     if(name==='trigger' && await syncPolicy(a.organizationId)!=='queue_only'){await worker.triggerJobProcessing(a.organizationId);return {triggered:true};}
     const r=await queue.runQuickBooksSyncWorkerForOrg({organizationId:a.organizationId,stabilityWindowMs:queue.getQuickBooksSyncStabilityWindowMs(),limitPerRun:workerLimit(),ignoreStabilityWindow:false,includeFailed:true,log:false});return {invoices:r.invoices,payments:r.payments};});
   stage('preview_invoices','/import-preview/invoices',inspect.previewInput,'Fetch a bounded invoice classification preview.','invoices','pull',(a,i)=>inspect.invoicePreview(a.organizationId,i),false,'GET');
-  stage('import_invoices','/import/invoices',inspect.invoiceImportInput,'Import selected invoice snapshots with reviewed classifications.','invoices','pull',(a,i)=>inspect.importInvoices(a.organizationId,a.userId,i));
+  stage('inspect_import','/import/inspection',inspect.invoiceImportInput,'Inspect source amounts, currency, warnings, numbering and A/R effects without importing.','invoices','pull',(a,i)=>inspect.inspectImport(a.organizationId,a.userId,i));
+  stage('import_invoices','/import/invoices',inspect.confirmedImportInput,'Import only if the inspected source and accounting effects are unchanged.','invoices','pull',(a,i,complete)=>inspect.importInvoices(a.organizationId,a.userId,i,complete));
   stage('preview_customers','/import-preview/customers',empty,'Fetch customer import counts without contact details.','customers','pull',a=>inspect.customerPreview(a.organizationId),false,'GET');
   stage('debug_invoice','/debug/invoice/:invoiceNumber',z.object({invoiceNumber:key,rawOnly:z.boolean().optional()}).strict(),'Inspect a QuickBooks invoice number.','invoices','pull',(a,i)=>inspect.invoiceLookup(a.organizationId,i.invoiceNumber,i.rawOnly),true,'GET');
   stage('debug_customer','/debug/customer/:customerId',z.object({customerId:key}).strict(),'Inspect a QuickBooks customer ID.','customers','pull',(a,i)=>inspect.customerLookup(a.organizationId,i.customerId),true,'GET');
   stage('debug_customer_search','/debug/customer-search',z.object({q:key}).strict(),'Search QuickBooks customers.','customers','pull',(a,i)=>inspect.customerSearch(a.organizationId,i.q),true,'GET');
   return async function recoverUnclaimedSubmissions() {
+    // Imported accounting rows and their completed receipt commit together. Fence an
+    // abandoned confirmed import: a late writer loses its final CAS and rolls back.
+    await db.update(jobs).set({status:'error',updatedAt:new Date(),payloadJson:sql`(${jobs.payloadJson} - 'request') || '{"state":"not_confirmed"}'::jsonb`}).where(and(eq(jobs.provider,'quickbooks'),eq(jobs.status,'processing'),sql`${jobs.payloadJson}->>'operation'='import_invoices' and ${jobs.payloadJson}->>'state'='claimed' and ${jobs.payloadJson} ? 'reviewJobId' and (${jobs.payloadJson}->>'claimedAt')::numeric < extract(epoch from clock_timestamp())-900`));
     const rows=await db.select({id:jobs.id,org:jobs.organizationId}).from(jobs)
       .where(and(eq(jobs.provider,'quickbooks'),eq(jobs.status,'processing'),staged)).orderBy(jobs.createdAt,jobs.id).limit(10);
     for(const row of rows)await deliver(row.org,row.id);

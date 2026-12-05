@@ -14,14 +14,15 @@ const disconnect=jest.fn(async(..._args:unknown[])=>{});
 const secret='browser-state-never-dispatched';
 const privateField='private customer memo';
 const preview=jest.fn(async(..._args:unknown[])=>({rows:[{qbInvoiceId:'7',classification:'historical',canImport:true,referenceDebug:privateField}],pageSize:25}));
-const imported=jest.fn(async(..._args:unknown[])=>({created:1,updated:0,skipped:0,excluded:0,failed:0,importedOpenAr:0,importedHistorical:1,errors:[privateField]}));
+const imported=jest.fn(async(...args:unknown[])=>{const r={created:1,updated:0,skipped:0,excluded:0,failed:0,importedOpenAr:0,importedHistorical:1,stagedForReview:0,numberingConflicts:0,errors:[privateField]};await db.transaction(tx=>(args[6] as Function)(tx,r));return r;});
+const digest='a'.repeat(64);
 const customersPreview=jest.fn(async(..._args:unknown[])=>[{contactNeedsReview:true,email:privateField}]);
 const invoiceLookup=jest.fn(async(_org:string,id:string)=>id==='missing'?null:{raw:{memo:privateField},transformed:{invoiceNumber:id}});
 const customerLookup=jest.fn(async(..._args:unknown[])=>({inspection:{name:'customer'},raw:{notes:privateField}}));
 const search=jest.fn(async(..._args:unknown[])=>[{qbCustomerId:'9',name:privateField}]);
 const start=jest.fn(async(..._args:unknown[])=>`https://example.invalid/connect?state=${secret}`);
 jest.unstable_mockModule('../quickbooksService',()=>({getActiveConnection:async()=>({id:'connection',companyId:'realm',refreshToken:secret}),
-  fetchQBInvoicePreviewPage:preview,importQBInvoicesByIds:imported,fetchQBCustomersForPreview:customersPreview,fetchQBInvoiceByNumber:invoiceLookup,fetchQBCustomerForInspection:customerLookup,searchQBCustomersForInspection:search,
+  fetchQBInvoicePreviewPage:preview,inspectQBImport:async()=>({digest,rows:[]}),importQBInvoicesByIds:imported,fetchQBCustomersForPreview:customersPreview,fetchQBInvoiceByNumber:invoiceLookup,fetchQBCustomerForInspection:customerLookup,searchQBCustomersForInspection:search,
   syncSingleInvoiceToQuickBooksForOrganization:syncInvoice,syncSinglePaymentToQuickBooksForOrganization:syncPayment,disconnectConnectionForOrganization:disconnect,getAuthorizationUrlForOrganization:start}));
 jest.unstable_mockModule('../invoicesService',()=>({getInvoiceWithRelations:async(id:string,org:string)=>({id,organizationId:org})}));
 jest.unstable_mockModule('../tenantContext',()=>({getRequestOrganizationId:(req:{organizationId:string})=>req.organizationId}));
@@ -33,6 +34,7 @@ const auth=(req:any,res:any,next:()=>void)=>{if(!req.headers['x-staff'])return r
 const next=(_req:any,_res:any,next:()=>void)=>next();
 const headers={'x-staff':'employee'};
 beforeAll(async()=>{
+  process.env.QB_TOKEN_ENCRYPTION_KEY='offline-record-test';
   app.use(express.json());
   await db.insert(organizations).values({id:org,name:'QB records fixture',slug:org});await db.insert(users).values({id:user,accountType:'INTERNAL_USER'});
   await db.insert(userOrganizations).values({organizationId:org,userId:user,role:'member',isActive:true});
@@ -46,30 +48,39 @@ test('six HTTP adapters and dispatch claim identical provider arguments; detaile
   await db.update(userOrganizations).set({role:'admin',isActive:true}).where(eq(userOrganizations.userId,user));
   await db.update(users).set({isPlatformDeveloper:true}).where(eq(users.id,user));
   const admin={...a,organizationRole:'admin'},base='/api/integrations/quickbooks/';
+  const selection={quickBooksInvoiceIds:['7','7','8'],mode:'historical',invoiceModes:{'8':'skip'}};
+  const review=await request(app).post(base+'import/inspection').set('x-staff','admin').send(selection).expect(200);
   const cases=[
     ['preview_invoices','import-preview/invoices?pageSize=25&debugReferenceFields=1',{pageSize:25,debugReferenceFields:true},preview],
     ['preview_customers','import-preview/customers',{},customersPreview],
     ['debug_invoice','debug/invoice/INV?rawOnly=1',{invoiceNumber:'INV',rawOnly:true},invoiceLookup],
     ['debug_customer','debug/customer/9',{customerId:'9'},customerLookup],
     ['debug_customer_search','debug/customer-search?q=staff',{q:'staff'},search],
-    ['import_invoices','import/invoices',{quickBooksInvoiceIds:['7','7','8'],mode:'historical',invoiceModes:{'8':'skip'}},imported],
+    ['import_invoices','import/invoices',{...selection,reviewJobId:review.body.jobId,reviewDigest:digest},imported],
   ] as const;
   for(const [name,path,input,adapter] of cases){
     adapter.mockClear();const op='quickbooks.'+name;
     await ops.preview(op,admin,input);expect(adapter).not.toHaveBeenCalled();
     const response=await (name==='import_invoices'?request(app).post(base+path).send(input):request(app).get(base+path)).set('x-staff','admin');
     expect(response.status).toBe(200);expect(JSON.stringify(response.body)).toContain(privateField);
-    if(name==='debug_invoice')expect(response.body).toEqual({success:true,invoiceNumber:'INV',data:{memo:privateField}});
+    if(name==='debug_invoice')expect(response.body).toMatchObject({success:true,invoiceNumber:'INV',data:{memo:privateField}});
     const ticket=await withOperationalEventScope(()=>db.transaction(tx=>ops.execute(op,admin,input,tx))) as {jobId:string};
     const receipt=await ops.read('quickbooks.submission_result',admin,{id:ticket.jobId});
     expect(receipt).toMatchObject({state:'completed'});expect(JSON.stringify(receipt)).not.toContain(privateField);
-    await app.locals.recoverQuickBooksSubmissions();expect(adapter.mock.calls).toHaveLength(2);expect(adapter.mock.calls[0]).toEqual(adapter.mock.calls[1]);
-    if(name==='import_invoices')expect(adapter.mock.calls[0]).toEqual([org,['7','8'],'historical',user,{'8':'skip'}]);
+    await app.locals.recoverQuickBooksSubmissions();if(name==='import_invoices'){expect(adapter.mock.calls).toHaveLength(1);expect(adapter.mock.calls[0].slice(0,6)).toEqual([org,['7','8'],'historical',user,{'8':'skip'},digest]);}else{expect(adapter.mock.calls).toHaveLength(2);expect(adapter.mock.calls[0]).toEqual(adapter.mock.calls[1]);}
+    const recovered=await request(app).get(base+`jobs/${ticket.jobId}/submission?view=browser`).set('x-staff','admin');expect(recovered.body.data).toEqual(response.body.data);
     const [saved]=await db.select().from(accountingSyncJobs).where(eq(accountingSyncJobs.id,ticket.jobId));expect(JSON.stringify(saved)).not.toContain(privateField);
   }
   const count=imported.mock.calls.length;
+  let pendingId='';
+  await expect(withOperationalEventScope(async()=>{
+    const ticket=await db.transaction(tx=>ops.execute('quickbooks.preview_customers',admin,{},tx)) as {jobId:string};pendingId=ticket.jobId;throw Error('simulate lost callback');
+  })).rejects.toThrow('simulate lost callback');
+  const poll=()=>request(app).get(base+`jobs/${pendingId}/submission?view=browser`).set('x-staff','admin');
+  expect((await poll()).status).toBe(202);customersPreview.mockClear();await app.locals.recoverQuickBooksSubmissions();
+  expect((await poll()).body.data).toEqual([{contactNeedsReview:true,email:privateField}]);await poll();expect(customersPreview).toHaveBeenCalledTimes(1);
   const skip=await request(app).post(base+'import/invoices').set('x-staff','admin').send({mode:'suggested',invoices:[{qbId:'7',classification:'skip'}]});
-  expect(skip.body.data).toMatchObject({skipped:1,created:0,errors:[]});expect(imported).toHaveBeenCalledTimes(count);
+  expect(skip.status).toBe(400);expect(imported).toHaveBeenCalledTimes(count);
   expect((await request(app).post(base+'import/invoices').set('x-staff','admin').send({quickBooksInvoiceIds:['1'],mode:'suggested'})).status).toBe(400);
   expect((await request(app).get(base+'debug/invoice/missing').set('x-staff','admin')).status).toBe(404);
   await db.update(users).set({isPlatformDeveloper:false}).where(eq(users.id,user));

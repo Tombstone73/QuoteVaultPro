@@ -11,6 +11,7 @@ export const invoiceImportInput=z.object({
   mode:z.enum(['suggested','auto','open_ar','historical']).optional(),
   invoiceModes:boundedStaffDocument(z.record(id,classification)).nullish(),
 }).strict();
+export const confirmedImportInput=invoiceImportInput.extend({reviewJobId:id,reviewDigest:z.string().regex(/^[a-f0-9]{64}$/)});
 
 export function resolveInvoiceImport(input:z.infer<typeof invoiceImportInput>){
   if(input.invoices){
@@ -21,7 +22,7 @@ export function resolveInvoiceImport(input:z.infer<typeof invoiceImportInput>){
   return {ids:Array.from(new Set(input.quickBooksInvoiceIds)),mode:input.mode,modes:input.invoiceModes??{},skipped:0};
 }
 
-// Private browser data is tied to the in-memory result object, never its serialized job ID.
+// Only the durable delivery owner can extract this private view for encrypted storage.
 type BrowserReply={status:number;body:Record<string,unknown>};
 const replies=new WeakMap<object,BrowserReply>();
 export function browserReply(key:object){return replies.get(key);}
@@ -35,11 +36,19 @@ export async function invoicePreview(org:string,i:z.infer<typeof previewInput>){
   const data=await qb.fetchQBInvoicePreviewPage({organizationId:org,scope:i.scope,page:i.page,pageSize:i.pageSize,includeReferenceDebug:i.debugReferenceFields===true});
   return result({rows:data.rows.map(({qbInvoiceId,classification,canImport})=>({qbInvoiceId,classification,canImport}))},{success:true,data});
 }
-export async function importInvoices(org:string,user:string,input:z.infer<typeof invoiceImportInput>){
+export async function inspectImport(org:string,user:string,input:z.infer<typeof invoiceImportInput>){
+  const {ids,mode,modes}=resolveInvoiceImport(input);
+  const review=await qb.inspectQBImport({organizationId:org,user,ids,mode,modes});
+  return result({review},{success:true,data:review});
+}
+export function importResult(data:qb.QBInvoiceImportResult){
+  const {created,updated,skipped,excluded,failed,importedOpenAr,importedHistorical,stagedForReview,numberingConflicts}=data;
+  return result({created,updated,skipped,excluded,failed,importedOpenAr,importedHistorical,stagedForReview,numberingConflicts},{success:true,data});
+}
+export async function importInvoices(org:string,user:string,input:z.infer<typeof confirmedImportInput>,complete:Parameters<typeof qb.importQBInvoicesByIds>[6]){
   const {ids,mode,modes,skipped:skipCount}=resolveInvoiceImport(input);
-  const data=ids.length?await qb.importQBInvoicesByIds(org,ids,mode,user,modes):{created:0,updated:0,skipped:skipCount,excluded:0,failed:0,importedOpenAr:0,importedHistorical:0,errors:[]};
-  const {created,updated,skipped,excluded,failed,importedOpenAr,importedHistorical}=data;
-  return result({created,updated,skipped,excluded,failed,importedOpenAr,importedHistorical},{success:true,data});
+  const data=await qb.importQBInvoicesByIds(org,ids,mode,user,modes,input.reviewDigest,async(tx,r)=>{if(!ids.length)r.skipped=skipCount;await complete(tx,r);});
+  return importResult(data);
 }
 export async function customerPreview(org:string){
   const data=await qb.fetchQBCustomersForPreview(org);

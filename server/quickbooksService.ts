@@ -2,6 +2,7 @@ import { withBillingOwnershipSyncGuard, assertBillingOwnershipReconciled } from 
 import OAuthClient from 'intuit-oauth';
 import crypto from 'crypto';
 import { db } from './db';
+import { fingerprint } from './operations/readEvidence';
 import type { StaffOperationTransaction } from './operations';
 import { withOperationalEventScope } from './services/operationalDependencyEvents';
 import { stageInvoiceTimestampChange, stageInvoiceTransition } from './services/invoiceOperationalDependencies';
@@ -10,7 +11,7 @@ import { getBillableBundleRoots } from './services/lineItemBundles';
 import { eq, and, asc, desc, or, isNull, isNotNull, sql } from 'drizzle-orm';
 import type { Customer } from '../shared/schema';
 import { generateNextInvoiceNumber } from './invoicesService';
-import { buildDocumentNumberParts } from './services/documentNumberingService';
+import { buildDocumentNumberParts, peekInvoiceNumber } from './services/documentNumberingService';
 import { getInvoiceQuickBooksApprovalEligibility, isInvoiceApprovedForAccounting } from './lib/invoiceAccountingApproval';
 import { resolveHistoricalArState } from '../shared/historicalArAuthority';
 import {
@@ -3630,16 +3631,10 @@ export type QBInvoiceImportResult = {
   errors: string[];
 };
 
-export async function importQBInvoicesByIds(
-  organizationId: string,
-  qbInvoiceIds: string[],
-  mode: 'auto' | 'open_ar' | 'historical',
-  createdByUserId: string,
-  perInvoiceModes: Record<string, QBInvoiceImportOverride> = {},
-): Promise<QBInvoiceImportResult> {
-  const result: QBInvoiceImportResult = { created: 0, updated: 0, skipped: 0, excluded: 0, failed: 0, importedOpenAr: 0, importedHistorical: 0, stagedForReview: 0, numberingConflicts: 0, errors: [] };
+export type QBImportReviewRow={id:string;doc:string;total:number;tax:number;balance:number;currency:string;classification:string;warnings:string[];numbering:string;ar:string;source:string;customer:string|null;local:string|null};
+export type QBImportReview={digest:string;rows:QBImportReviewRow[]};
 
-  if (qbInvoiceIds.length === 0) return result;
+async function fetchImportSources(organizationId:string,qbInvoiceIds:string[]) {
 
   // Fetch the specified invoices from QB in batches (QB query API: WHERE Id IN (...), max 1000 per request)
   const QB_BATCH_SIZE = 1000;
@@ -3660,13 +3655,40 @@ export async function importQBInvoicesByIds(
     }
   }
 
-  if (qbLogsEnabled()) {
-    console.log(`[QB Import Invoices] Requested ${qbInvoiceIds.length} IDs, QB returned ${qbInvoices.length}`, { organizationId });
-  }
+  if(qbInvoices.length!==qbInvoiceIds.length || qbInvoices.some(r=>!qbInvoiceIds.includes(String(r.Id))))throw new Error('QuickBooks inspection selection changed');
+  return qbInvoices.sort((a,b)=>String(a.Id).localeCompare(String(b.Id)));
+}
+
+type ImportSelection={organizationId:string;ids:string[];mode:'auto'|'open_ar'|'historical';user:string;modes:Record<string,QBInvoiceImportOverride>};
+type ImportTx=Parameters<Parameters<typeof db.transaction>[0]>[0];
+export async function inspectQBImport(selection:ImportSelection,readSources=fetchImportSources){
+  const sources=await readSources(selection.organizationId,selection.ids);
+  return db.transaction(async tx=>(await planImport(selection,sources,tx)).review,{isolationLevel:'repeatable read'});
+}
+export async function importQBInvoicesByIds(organizationId:string,ids:string[],mode:ImportSelection['mode'],user:string,modes:ImportSelection['modes'],digest:string,complete:(tx:ImportTx,result:QBInvoiceImportResult)=>Promise<void>,readSources=fetchImportSources){
+  const sources=await readSources(organizationId,ids);
+  return withOperationalEventScope(()=>db.transaction(async tx=>{
+    const plan=await planImport({organizationId,ids,mode,user,modes},sources,tx);
+    if(plan.review.digest!==digest)throw new Error('QuickBooks review changed; no invoices imported');
+    for(const write of plan.writes)await write();
+    await complete(tx,plan.result);
+    return plan.result;
+  },{isolationLevel:'serializable'}),{origin:'integration'});
+}
+async function planImport({organizationId,mode,user:createdByUserId,modes:perInvoiceModes}:ImportSelection,qbInvoices:any[],db:ImportTx){
+  const result: QBInvoiceImportResult = { created: 0, updated: 0, skipped: 0, excluded: 0, failed: 0, importedOpenAr: 0, importedHistorical: 0, stagedForReview: 0, numberingConflicts: 0, errors: [] };
+  const rows:QBImportReviewRow[]=[],writes:Array<()=>Promise<void>>=[];
+  const historicalNumbers=new Set<string>();
+  let allocations=0;
 
   for (const qbInvoice of qbInvoices) {
     try {
       const rowOverride = perInvoiceModes[String(qbInvoice.Id)] ?? null;
+      const row:QBImportReviewRow={id:String(qbInvoice.Id),doc:String(qbInvoice.DocNumber??''),total:Number(qbInvoice.TotalAmt??0),tax:Number(qbInvoice.TxnTaxDetail?.TotalTax??0),balance:Number(qbInvoice.Balance??0),currency:String(qbInvoice.CurrencyRef?.value??'USD'),classification:rowOverride??(mode==='auto'?classifyQBInvoice(qbInvoice):mode),warnings:[],numbering:'none',ar:'none',source:fingerprint(qbInvoice,4_000_000),customer:null,local:null};
+      rows.push(row);
+      if(!row.doc)row.warnings.push('missing_invoice_number');
+      if(qbInvoice.TotalAmt==null)row.warnings.push('missing_total');
+      if(row.currency!=='USD'||![row.total,row.tax,row.balance].every(Number.isFinite)){row.warnings.push('unsupported currency or invalid economic data');result.excluded++;continue;}
       if (rowOverride === 'skip') {
         result.skipped++;
         continue;
@@ -3679,6 +3701,7 @@ export async function importQBInvoicesByIds(
           : mode;
       const balance = Number(qbInvoice.Balance ?? 0);
       if (!Number.isFinite(balance) || balance < 0) {
+        row.warnings.push('invalid balance');
         result.skipped++;
         result.errors.push(`Invoice ${qbInvoice.DocNumber ?? qbInvoice.Id}: invalid source balance; accounting review required`);
         continue;
@@ -3733,12 +3756,14 @@ export async function importQBInvoicesByIds(
       }
 
       if (!localCustomerId) {
+        row.warnings.push('missing_customer');
         result.excluded++;
         result.errors.push(`Invoice ${qbInvoice.DocNumber ?? qbInvoice.Id}: no local customer for QB customer ${qbCustomerRefId}`);
         continue;
       }
 
       const status = isHistorical ? 'paid' : 'billed';
+      row.customer=localCustomerId;
       const issueDate = qbInvoice.TxnDate ? new Date(qbInvoice.TxnDate) : new Date();
       const dueDate = qbInvoice.DueDate ? new Date(qbInvoice.DueDate) : null;
       const lockedReason = isHistorical ? 'historical_import' : 'quickbooks_import';
@@ -3766,12 +3791,15 @@ export async function importQBInvoicesByIds(
         .limit(1);
 
       if (existing) {
+        row.local=existing.id;row.warnings.push('already_imported');
         if (existing.importSource !== 'quickbooks') {
+          row.warnings.push('native invoice identity: skip');
           result.skipped++;
           result.errors.push(`Invoice ${qbInvoice.DocNumber ?? qbInvoice.Id}: QB identity belongs to a native invoice; import skipped`);
           continue;
         }
         if (existing.historicalArState === 'historical_open_ar_reconciled') {
+          row.warnings.push('approved A/R requires reconciliation: skip');
           result.skipped++;
           result.errors.push(`Invoice ${qbInvoice.DocNumber ?? qbInvoice.Id}: approved imported A/R requires explicit re-reconciliation; import skipped`);
           continue;
@@ -3783,7 +3811,8 @@ export async function importQBInvoicesByIds(
         const newPoNumber = shouldUpdatePo ? extractedPo : existing.customerPoNumber ?? null;
         const newPoSource = shouldUpdatePo ? extractedPoSource : null;
 
-        await withOperationalEventScope(async () => {
+        row.ar=historicalArState;row.numbering='preserve existing';
+        writes.push(async () => {
         const [updated] = await db
           .update(invoices)
           .set({
@@ -3814,7 +3843,7 @@ export async function importQBInvoicesByIds(
           .where(and(eq(invoices.id, existing.id), eq(invoices.organizationId, organizationId))).returning();
         if (updated) stageInvoiceTransition({ organizationId, invoiceId: existing.id,
           previous: existing, next: updated, origin: 'integration' });
-        }, { origin: 'integration' });
+        });
 
         result.updated++;
         if (isHistorical) result.importedHistorical++; else result.stagedForReview++;
@@ -3823,6 +3852,7 @@ export async function importQBInvoicesByIds(
           ? resolveHistoricalQuickBooksInvoiceNumber(qbInvoice.DocNumber)
           : null;
         if (historicalNumber && 'error' in historicalNumber) {
+          row.warnings.push(historicalNumber.error);
           result.skipped++;
           result.errors.push(`Invoice ${qbInvoice.Id}: ${historicalNumber.error}`);
           continue;
@@ -3831,23 +3861,29 @@ export async function importQBInvoicesByIds(
           const conflicts = await findHistoricalQuickBooksInvoiceNumberConflicts({
             organizationId,
             identity: historicalNumber.value,
+            executor:db,
           });
-          if (conflicts.length > 0) {
+          if (conflicts.length > 0 || historicalNumbers.has(historicalNumber.value.displayNumber)) {
+            row.warnings.push('historical number conflict');
             result.skipped++;
             result.numberingConflicts++;
             result.errors.push(`Invoice ${historicalNumber.value.sourceDocNumber}: historical number conflict (${conflicts.map((conflict) => `${conflict.kind}:${conflict.entity}:${conflict.id}`).join(', ')})`);
             continue;
           }
+          historicalNumbers.add(historicalNumber.value.displayNumber);
         }
 
         // Historical QuickBooks invoices retain their source DocNumber and do
         // not invoke any native document or shared Job Number allocator.
-        const invoiceNumber = historicalNumber?.value.invoiceNumber ?? await generateNextInvoiceNumber(organizationId);
+        const expectedNumber=historicalNumber?.value.displayNumber??await peekInvoiceNumber(organizationId,allocations++,db);
+        row.ar=historicalArState;row.numbering=historicalNumber?expectedNumber:`allocate ${expectedNumber}`;
+        writes.push(async()=>{
+        const invoiceNumber = historicalNumber?.value.invoiceNumber ?? await generateNextInvoiceNumber(organizationId,db);
         const { displayNumber, numberCore } = historicalNumber
           ? historicalNumber.value
-          : await buildDocumentNumberParts(organizationId, 'invoice', invoiceNumber);
+          : await buildDocumentNumberParts(organizationId, 'invoice', invoiceNumber,db);
+        if(displayNumber!==expectedNumber)throw new Error('Invoice numbering changed since review');
 
-        await withOperationalEventScope(async () => {
         const [created] = await db.insert(invoices).values({
           organizationId,
           invoiceNumber,
@@ -3886,22 +3922,16 @@ export async function importQBInvoicesByIds(
         }).returning();
         if (created) stageInvoiceTransition({ organizationId, invoiceId: created.id,
           previous: null, next: created, origin: 'integration' });
-        }, { origin: 'integration' });
+        });
         result.created++;
         if (isHistorical) result.importedHistorical++; else result.stagedForReview++;
       }
     } catch (error: any) {
-      result.failed++;
-      console.error(`[QB Import Invoices] Error on invoice ${qbInvoice.DocNumber ?? qbInvoice.Id}:`, {
-        organizationId,
-        message: error.message,
-      });
-      result.errors.push(`Invoice ${qbInvoice.DocNumber ?? qbInvoice.Id}: ${error.message}`);
+      throw error;
     }
   }
 
-  console.log(`[QB Import Invoices] Done — created: ${result.created}, updated: ${result.updated}, skipped: ${result.skipped}, excluded: ${result.excluded}, failed: ${result.failed}, stagedForReview: ${result.stagedForReview}, historical: ${result.importedHistorical}, numberingConflicts: ${result.numberingConflicts}, errors: ${result.errors.length}`, { organizationId });
-  return result;
+  return {review:{rows,digest:fingerprint([organizationId,rows,result])},result,writes};
 }
 
 // ==================== Single Invoice Lookup ====================

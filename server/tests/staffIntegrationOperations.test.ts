@@ -5,6 +5,7 @@ import { staffOperationsFor } from '../operations';
 import { withOperationalEventScope } from '../services/operationalDependencyEvents';
 
 const privateValue = 'not-for-staff-intent';
+process.env.QB_TOKEN_ENCRYPTION_KEY='offline-unit-receipt-fixture';
 const enqueue = jest.fn(async (..._args: unknown[]) => undefined);
 const update = jest.fn(async (..._args: unknown[]) => ({ epsLiveApiKey: privateValue }));
 const manager = { organizationId: 'tenant-a', userId: 'staff-a', organizationRole: 'admin', permissions: [] };
