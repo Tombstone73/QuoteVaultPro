@@ -35,7 +35,7 @@ const admin = { ...staff, available: async (a: StaffOperationActor, tx?: StaffOp
 export const environment = defineStaffRead({ ...staff, id: 'ups.environment', description: 'Read the UPS environment and shop business date.',
   transports: get('/api/fulfillment/ups-environment'), input: empty, read: async a => ({ mode: upsEnvironmentMode(),
     businessDate: organizationBusinessToday(new Date(), await getOrganizationTimezone(a.organizationId)) }) });
-export const connection = defineStaffRead({ ...admin, id: 'ups.connectionStatus', description: 'Check UPS connection status. Connect or disconnect only in attended Shipping Settings.',
+export const connection = defineStaffRead({ ...admin, id: 'ups.connectionStatus', description: 'Check UPS connection status. Connect in attended Shipping Settings; local disconnect can be reviewed separately.',
   transports: get('/api/integrations/ups/status'), input: empty, read: a => upsConnectionStatus(a.organizationId),
   projectForDispatch: (_a, data) => { const { configured, connected, verified, mode } = data as Awaited<ReturnType<typeof upsConnectionStatus>>;
     return { configured, connected, verified, mode, settingsHref: '/settings/shipping' }; } });

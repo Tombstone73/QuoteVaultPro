@@ -209,8 +209,8 @@ export { purchaseHistory as getUpsLabelHistory };
 
 /** Retires only a proven sample placeholder; no UPS request, void, or carrier credit is implied. */
 export async function retireUpsSampleLabel(orgId: string, shipmentId: string, purchaseId: string,
-  actorUserId: string, input: { reason: string; evidenceReference?: string }) {
-  return db.transaction(async tx => {
+  actorUserId: string, input: { reason: string; evidenceReference?: string }, runner: Pick<typeof db,'transaction'> = db) {
+  return runner.transaction(async tx => {
     const [shipment] = await tx.select().from(shipments).where(and(eq(shipments.organizationId, orgId),
       eq(shipments.id, shipmentId))).for('update').limit(1);
     if (!shipment || shipment.status !== 'DRAFT') throw new FulfillmentHttpError(409,
@@ -634,8 +634,8 @@ export function hasCompleteUpsBoxMapping(labels: Array<{ id: string; packageId: 
 /** A completed provider purchase stays locked until every distinct label is
  * matched to one saved physical box. This operation never calls UPS. */
 export async function verifyUpsPackageLabelMapping(orgId: string, shipmentId: string, purchaseId: string,
-  actorUserId: string, assignments: Array<{ labelId: string; packageId: string }>) {
-  return db.transaction(async tx => {
+  actorUserId: string, assignments: Array<{ labelId: string; packageId: string }>, runner: Pick<typeof db,'transaction'> = db) {
+  return runner.transaction(async tx => {
     const [shipment] = await tx.select({ status: shipments.status }).from(shipments).where(and(
       eq(shipments.organizationId, orgId), eq(shipments.id, shipmentId))).for('update').limit(1);
     if (shipment?.status !== 'DRAFT') throw new FulfillmentHttpError(409,
@@ -757,8 +757,8 @@ export async function voidUpsLabel(orgId: string, purchaseId: string, actorUserI
 
 /** Operator evidence only. Does not call UPS, refund carrier cost, or reverse fulfilled quantities. */
 export async function reportExternalUpsCancellation(orgId: string, shipmentId: string, purchaseId: string,
-  actorUserId: string, input: { reason: string; reference?: string | null; confirmedTrackingNumbers?: string[] }) {
-  return db.transaction(async tx => {
+  actorUserId: string, input: { reason: string; reference?: string | null; confirmedTrackingNumbers?: string[] }, runner: Pick<typeof db,'transaction'> = db) {
+  return runner.transaction(async tx => {
     await tx.select({ id: shipments.id }).from(shipments).where(and(eq(shipments.organizationId, orgId),
       eq(shipments.id, shipmentId))).for('update').limit(1);
     const [row] = await tx.select().from(upsLabelPurchases).where(and(eq(upsLabelPurchases.organizationId, orgId),

@@ -1,4 +1,4 @@
-import { parseUpsPayerInput, saveShipmentUpsPayer } from '../services/ups/upsPayers';
+import * as evidence from '../operations/upsEvidence';
 import * as ups from '../operations/upsShipping';
 import { renderUpsLabelImage, renderUpsLabelPdf } from "../services/ups/upsLabelRendering";
 import { staffOperationsFor, staffActorFromRequest, StaffOperationError } from '../operations';
@@ -63,10 +63,9 @@ import { fulfillmentProductionOverrideSchema } from '@shared/fulfillmentProducti
 import { UpsRateRejection } from '../services/ups/upsRates';
 import archiver from 'archiver';
 import { buyUpsLabel, voidUpsLabel, getUpsLabelHistory, readUpsLabelArchive, readUpsLabelEvidence, readUpsPackageLabel,
-  retireUpsSampleLabel, UpsPurchaseRejectedError, verifyUpsPackageLabelMapping } from '../services/ups/upsLabels';
-import { reportExternalUpsCancellation } from '../services/ups/upsLabels';
-import { getUpsProfitabilityReport, recordUpsCarrierAdjustment, upsProfitabilityCsv } from '../services/ups/upsProfitability';
-import { completeUpsAuthorization, disconnectUps, startUpsAuthorization,
+  UpsPurchaseRejectedError } from '../services/ups/upsLabels';
+import { getUpsProfitabilityReport, upsProfitabilityCsv } from '../services/ups/upsProfitability';
+import { completeUpsAuthorization, startUpsAuthorization,
   validUpsAuthorizationState, type UpsPendingAuthorization } from '../services/ups/upsConnection';
 
 // Handles both Replit auth (claims.sub) and local auth (id) formats
@@ -104,6 +103,16 @@ export function registerFulfillmentRoutes(
   const operations = staffOperationsFor(app);
   staff.registerFulfillmentOperations(operations);
   for (const op of Object.values(ups)) operations.register(op);
+  for(const op of [evidence.connect,evidence.disconnect,evidence.image,evidence.evidence,evidence.zip])operations.register(op);
+  for(const form of Object.values(evidence.forms)){
+    operations.register(form.op);
+    app.post(`${form.path}/capture`,isAuthenticated,tenantContext,...(form.adminOnly?[requireOrgOwnerAdmin]:[]),async(req:any,res:any)=>{
+      try{res.set('Cache-Control','private, no-store');return res.json({success:true,data:await form.capture(staffActorFromRequest(req),req.params.shipmentId,req.params.purchaseId??'',req.body)});}catch(error){return upsFailure(res,error,'Could not capture UPS input.');}
+    });
+  }
+  async function applyForm(req:any,form:(typeof evidence.forms)[keyof typeof evidence.forms]){
+    return invoke(req,form.op,await form.capture(staffActorFromRequest(req),req.params.shipmentId,req.params.purchaseId??'',req.body));
+  }
   async function invoke(req: any, op: { id: string; kind: 'read' | 'protected' }, input: unknown) {
     try {
       const actor = staffActorFromRequest(req);
@@ -124,8 +133,12 @@ export function registerFulfillmentRoutes(
     try { return res.json({ success: true, data: await invoke(req, ups.connection, {}) }); }
     catch { return res.status(500).json({ success: false, message: 'Could not read UPS connection status.' }); }
   });
+  app.get('/api/integrations/ups/connect-handoff',isAuthenticated,tenantContext,requireOrgOwnerAdmin,async(req:any,res)=>{
+    try{return res.json({success:true,data:await invoke(req,evidence.connect,{})});}catch(error){return upsFailure(res,error,'UPS connection unavailable.');}
+  });
   app.post('/api/integrations/ups/connect', isAuthenticated, tenantContext, requireOrgOwnerAdmin, async (req: any, res) => {
     try {
+      await invoke(req,evidence.connect,{}); // Enter the same authorized handoff before creating session-bound PKCE state.
       const { accountNumber } = z.object({ accountNumber: z.string().trim().min(6).max(10) }).strict().parse(req.body);
       const actorId = getUserId(req.user);
       if (!actorId || !req.session) return res.status(401).json({ success: false, message: 'Sign in again to connect UPS.' });
@@ -158,7 +171,7 @@ export function registerFulfillmentRoutes(
     catch { return redirect('failed'); }
   });
   app.post('/api/integrations/ups/disconnect', isAuthenticated, tenantContext, requireOrgOwnerAdmin, async (req: any, res) => {
-    try { return res.json({ success: true, data: await disconnectUps(getRequestOrganizationId(req)) }); }
+    try { return res.json({ success: true, data: await invoke(req,evidence.disconnect,{}) }); }
     catch { return res.status(500).json({ success: false, message: 'Could not disconnect UPS.' }); }
   });
   const upsPackageSchema = z.object({ id: z.string().min(1), packagingType: z.enum(['02', '21']),
@@ -219,6 +232,7 @@ export function registerFulfillmentRoutes(
     ]).optional(),
   }).strict();
   const upsFailure = (res: any, error: unknown, fallback: string) => {
+    if(error instanceof StaffOperationError)return res.status(error.status).json({success:false,message:error.message});
     if (error instanceof UpsPurchaseRejectedError) return res.status(error.status).json({
       success: false, code: error.code, message: error.message, rejection: error.rejection,
     });
@@ -238,8 +252,7 @@ export function registerFulfillmentRoutes(
     const actor = getUserId(req.user);
     if (!actor) return res.status(401).json({ success: false, message: 'User not authenticated.' });
     try {
-      const input = parseUpsPayerInput(req.body);
-      return res.json({ success: true, data: await saveShipmentUpsPayer(getRequestOrganizationId(req), req.params.shipmentId, actor, input) });
+      return res.json({ success: true, data: await applyForm(req,evidence.forms.payer) });
     } catch (error) { return upsFailure(res, error, 'Could not save the shipment UPS payer.'); }
   });
   app.get('/api/fulfillment/shipments/:shipmentId/ups-labels', isAuthenticated, tenantContext, async (req: any, res) => {
@@ -256,12 +269,9 @@ export function registerFulfillmentRoutes(
   });
   app.post('/api/fulfillment/shipments/:shipmentId/ups-labels/:purchaseId/map-packages', isAuthenticated, tenantContext, async (req: any, res) => {
     try {
-      const input = z.object({ assignments: z.array(z.object({ labelId: z.string().uuid(),
-        packageId: z.string().uuid() }).strict()).min(2).max(100), operatorConfirmed: z.literal(true) }).strict().parse(req.body);
       const actorUserId = getUserId(req.user);
       if (!actorUserId) return res.status(401).json({ success: false, message: 'Authentication required.' });
-      return res.json({ success: true, data: await verifyUpsPackageLabelMapping(getRequestOrganizationId(req),
-        req.params.shipmentId, req.params.purchaseId, actorUserId, input.assignments) });
+      return res.json({ success: true, data: await applyForm(req,evidence.forms.mapping) });
     } catch (error) { return upsFailure(res, error, 'Could not verify UPS box labels.'); }
   });
   app.post('/api/fulfillment/shipments/:shipmentId/ups-labels/:purchaseId/recover', isAuthenticated, tenantContext, requireOrgOwnerAdmin, async (req: any, res) => {
@@ -270,12 +280,9 @@ export function registerFulfillmentRoutes(
   });
   app.post('/api/fulfillment/shipments/:shipmentId/ups-labels/:purchaseId/retire-sample', isAuthenticated, tenantContext, requireOrgOwnerAdmin, async (req: any, res) => {
     try {
-      const input = z.object({ reason: z.string().trim().min(10).max(500),
-        evidenceReference: z.string().trim().min(8).max(300).optional() }).strict().parse(req.body);
       const actorUserId = getUserId(req.user);
       if (!actorUserId) return res.status(401).json({ success: false, message: 'Authentication required.' });
-      return res.json({ success: true, data: await retireUpsSampleLabel(getRequestOrganizationId(req),
-        req.params.shipmentId, req.params.purchaseId, actorUserId, input) });
+      return res.json({ success: true, data: await applyForm(req,evidence.forms.retire) });
     } catch (error) { return upsFailure(res, error, 'Could not retire the sample label.'); }
   });
   app.post('/api/fulfillment/shipments/:shipmentId/ups-labels/:purchaseId/void', isAuthenticated, tenantContext, requireOrgOwnerAdmin, async (req: any, res) => {
@@ -287,26 +294,16 @@ export function registerFulfillmentRoutes(
   });
   app.post('/api/fulfillment/shipments/:shipmentId/ups-labels/:purchaseId/external-cancellation', isAuthenticated, tenantContext, requireOrgOwnerAdmin, async (req: any, res) => {
     try {
-      const input = z.object({ reason: z.string().trim().min(3).max(2000), reference: z.string().trim().max(160).optional(),
-        confirmedTrackingNumbers: z.array(z.string().trim().min(8).max(80)).max(200).optional() }).strict().parse(req.body);
       const actorUserId = getUserId(req.user);
       if (!actorUserId) return res.status(401).json({ success: false, message: 'Authentication required.' });
-      return res.json({ success: true, data: await reportExternalUpsCancellation(getRequestOrganizationId(req),
-        req.params.shipmentId, req.params.purchaseId, actorUserId, input) });
+      return res.json({ success: true, data: await applyForm(req,evidence.forms.cancellation) });
     } catch (error) { return upsFailure(res, error, 'Could not record external cancellation.'); }
   });
   app.post('/api/fulfillment/shipments/:shipmentId/ups-labels/:purchaseId/carrier-adjustments', isAuthenticated, tenantContext, requireOrgOwnerAdmin, async (req: any, res) => {
     try {
-      const input = z.object({ kind: z.enum(['CONFIRMED_CREDIT', 'CARRIER_ADJUSTMENT']),
-        amountCents: z.number().int().refine(value => value !== 0), currency: z.string().regex(/^[A-Z]{3}$/),
-        providerReference: z.string().trim().min(1).max(160), note: z.string().trim().max(2000).optional() }).strict().parse(req.body);
-      if (input.kind === 'CONFIRMED_CREDIT' && input.amountCents <= 0) return res.status(400).json({ success: false, message: 'A confirmed carrier credit must be positive.' });
       const actorUserId = getUserId(req.user);
       if (!actorUserId) return res.status(401).json({ success: false, message: 'Authentication required.' });
-      const history = await getUpsLabelHistory(getRequestOrganizationId(req), req.params.shipmentId);
-      if (!history.some(row => row.id === req.params.purchaseId)) return res.status(404).json({ success: false, message: 'UPS purchase not found.' });
-      return res.json({ success: true, data: await recordUpsCarrierAdjustment({ ...input,
-        organizationId: getRequestOrganizationId(req), purchaseId: req.params.purchaseId, actorUserId }) });
+      return res.json({ success: true, data: await applyForm(req,evidence.forms.adjustment) });
     } catch (error) { return upsFailure(res, error, 'Could not record carrier adjustment.'); }
   });
   app.get('/api/reports/ups-shipping-profitability', isAuthenticated, tenantContext, requireOrgOwnerAdmin, async (req: any, res) => {
@@ -324,8 +321,7 @@ export function registerFulfillmentRoutes(
     } catch (error) { return upsFailure(res, error, 'Could not load UPS profitability report.'); }
   });
   app.get('/api/fulfillment/shipments/:shipmentId/ups-labels/:purchaseId/packages/:packageId/image', isAuthenticated, tenantContext, async (req: any, res) => {
-    try { const label = await readUpsPackageLabel(getRequestOrganizationId(req), req.params.shipmentId,
-      req.params.purchaseId, req.params.packageId);
+    try { const {label} = await operations.read(evidence.image.id,staffActorFromRequest(req),req.params) as {label:Awaited<ReturnType<typeof readUpsPackageLabel>>};
       const pdf = req.query.format === 'pdf';
       const printable = req.query.view === 'print';
       const rendered = pdf ? { bytes: await renderUpsLabelPdf(label.bytes), mimeType: 'application/pdf' }
@@ -337,8 +333,7 @@ export function registerFulfillmentRoutes(
     catch (error) { return upsFailure(res, error, 'Could not retrieve UPS label.'); }
   });
   app.get('/api/fulfillment/shipments/:shipmentId/ups-labels/:purchaseId/labels/:labelId/image', isAuthenticated, tenantContext, async (req: any, res) => {
-    try { const label = await readUpsLabelEvidence(getRequestOrganizationId(req), req.params.shipmentId,
-      req.params.purchaseId, req.params.labelId);
+    try { const {label} = await operations.read(evidence.evidence.id,staffActorFromRequest(req),req.params) as {label:Awaited<ReturnType<typeof readUpsLabelEvidence>>};
       res.setHeader('Content-Type', label.mimeType); res.setHeader('Cache-Control', 'private, no-store');
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Content-Disposition', `inline; filename="UPS-${label.trackingNumber}.gif"`);
@@ -347,7 +342,7 @@ export function registerFulfillmentRoutes(
   });
   app.get('/api/fulfillment/shipments/:shipmentId/ups-labels/:purchaseId/all-labels.zip', isAuthenticated, tenantContext, async (req: any, res) => {
     try {
-      const labels = await readUpsLabelArchive(getRequestOrganizationId(req), req.params.shipmentId, req.params.purchaseId);
+      const {labels} = await operations.read(evidence.zip.id,staffActorFromRequest(req),req.params) as {labels:Awaited<ReturnType<typeof readUpsLabelArchive>>};
       res.setHeader('Content-Type', 'application/zip');
       res.setHeader('Content-Disposition', `attachment; filename="UPS-${req.params.purchaseId}.zip"`);
       res.setHeader('Cache-Control', 'private, no-store');

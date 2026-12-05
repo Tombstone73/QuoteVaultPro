@@ -7,7 +7,7 @@ import { db, pool } from '../db';
 import { staffOperationsFor } from '../operations';
 import { resolveOrganizationRoleAuthority } from '@shared/organizationRoleAuthority';
 import { customers, companySettings, products, orderLineItems, fulfillmentReadyQuantities, shipmentItems, fulfillmentEvents, invoices, orders, organizations, organizationAiSettings, userOrganizations, shipmentOrders, shipmentPackages, shipments,
-  upsLabelPurchases, upsPackageLabels, upsShipmentRateQuotes, users } from '@shared/schema';
+  upsAccountConnections, upsLabelPurchases, upsPackageLabels, upsShipmentRateQuotes, users } from '@shared/schema';
 
 const realConnection = await import('../services/ups/upsConnection');
 const credentials = jest.fn<() => Promise<any>>();
@@ -71,6 +71,25 @@ beforeEach(async () => {
 });
 afterAll(async () => { globalThis.fetch = originalFetch; await pool.end(); });
 
+test('captured carrier adjustment is private, tenant-bound and records evidence exactly once on GO; label reads only release authenticated links',async()=>{
+  const prepare=await mountReviews(), root=endpoint().replace(/\/void$/,''), identity={organizationId:org,userId:actor,organizationRole:'admin',permissions:[]};
+  const form={kind:'CONFIRMED_CREDIT',amountCents:225,currency:'USD',providerReference:'PRIVATE-REFERENCE',note:'PRIVATE-NOTE'};
+  const captured=(await request(app).post(`${root}/carrier-adjustments/capture`).send(form).expect(200)).body.data;
+  expect(Object.keys(captured)).toEqual(['handle']);
+  const ops=staffOperationsFor(app);await expect(ops.preview('ups.reportExternalCancellation',identity,captured)).rejects.toMatchObject({status:404});
+  const review=await prepare('ups.recordCarrierAdjustment',captured);expect(JSON.stringify(review.plan)).not.toContain('PRIVATE-');
+  const adjustments=()=>db.execute(sql`select amount_cents,provider_reference from ups_carrier_adjustments where purchase_id=${purchaseId}`);
+  expect((await adjustments()).rows).toHaveLength(0);await review.go().expect(200);await review.go().expect(200);
+  expect((await adjustments()).rows).toEqual([{amount_cents:225,provider_reference:'PRIVATE-REFERENCE'}]);expect((await purchase()).carrierCostCents).toBe(1600);
+  const [label]=await labelRows();for(const [name,input,link] of [
+    ['ups.packageLabelImage',{packageId:label.packageId},`${root}/packages/${label.packageId}/image`],
+    ['ups.labelEvidenceImage',{labelId:label.id},`${root}/labels/${label.id}/image`],
+    ['ups.labelArchive',{},`${root}/all-labels.zip`],
+  ] as const){expect((await ops.readWithReceipt(name,identity,{shipmentId,purchaseId,...input})).data).toEqual({href:link,requiresAuthentication:true});await request(app).get(link).expect(200).expect('Cache-Control','private, no-store');}
+  expect((await ops.read('ups.connectHandoff',identity,{}))).toMatchObject({requiresBrowser:true,href:'/settings/shipping'});
+  expect(fetchMock).not.toHaveBeenCalled();expect(credentials).not.toHaveBeenCalled();
+});
+
 async function mountReviews() {
   const { registerAssistantExecutionRoutes } = await import('../routes/assistantExecution.routes');
   const { dispatchNativeGoFixture } = await import('./helpers/nativeGoFixture');
@@ -82,6 +101,33 @@ async function mountReviews() {
   const identityActor = { organizationId: org, userId: actor, organizationRole: 'admin', permissions: [...resolveOrganizationRoleAuthority('admin').grants] };
   return (name: string, args: Record<string, unknown>) => dispatchNativeGoFixture(app, gateway, identityActor, name, args);
 }
+
+test('disconnect GO deletes only the local connection; replay does not touch a later connection',async()=>{
+  const prepare=await mountReviews();const row={organizationId:org,encryptedAccountNumber:'synthetic-placeholder',encryptedAccessToken:'synthetic-placeholder',encryptedRefreshToken:'synthetic-placeholder',accessExpiresAt:new Date(),mode:'test' as const};
+  await db.insert(upsAccountConnections).values(row);const plan=await prepare('ups.disconnect',{});expect(JSON.stringify(plan.plan)).not.toContain('synthetic-placeholder');await plan.go().expect(200);
+  expect(await db.select().from(upsAccountConnections).where(eq(upsAccountConnections.organizationId,org))).toHaveLength(0);
+  await db.insert(upsAccountConnections).values(row);await plan.go().expect(200);expect(await db.select().from(upsAccountConnections).where(eq(upsAccountConnections.organizationId,org))).toHaveLength(1);expect(fetchMock).not.toHaveBeenCalled();
+});
+
+test('explicit box matches, then external cancellation, preserve original labels and customer billing',async()=>{
+  const prepare=await mountReviews(),root=endpoint().replace(/\/void$/,'');
+  const labels=await labelRows();const assignments=labels.map((l,i)=>({labelId:l.id,packageId:labels[1-i].packageId}));
+  await db.update(shipments).set({status:'DRAFT'}).where(eq(shipments.id,shipmentId));await db.update(upsLabelPurchases).set({status:'MAPPING_REQUIRED'}).where(eq(upsLabelPurchases.id,purchaseId));await db.update(upsPackageLabels).set({packageId:null}).where(eq(upsPackageLabels.purchaseId,purchaseId));
+  const form=(await request(app).post(`${root}/map-packages/capture`).send({assignments,operatorConfirmed:true}).expect(200)).body.data;
+  const map=await prepare('ups.mapPackages',form);expect((await purchase()).status).toBe('MAPPING_REQUIRED');await map.go().expect(200);await map.go().expect(200);
+  expect((await labelRows()).map(l=>({labelId:l.id,packageId:l.packageId}))).toEqual(expect.arrayContaining(assignments));
+  const confirmation=(await request(app).post(`${root}/external-cancellation/capture`).send({reason:'Private evidence of external cancellation'}).expect(200)).body.data;
+  const cancel=await prepare('ups.reportExternalCancellation',confirmation);expect(JSON.stringify(cancel.plan)).not.toContain('Private evidence');await cancel.go().expect(200);await cancel.go().expect(200);expect((await purchase()).status).toBe('EXTERNAL_CANCEL_REPORTED');
+  expect((await db.select().from(orders).where(eq(orders.id,orderId)))[0].shippingCents).toBe(1700);expect(fetchMock).not.toHaveBeenCalled();
+});
+
+test('only a proven draft sample is retired; captured company payer needs no account disclosure',async()=>{
+  const prepare=await mountReviews(),root=endpoint().replace(/\/void$/,''),sample='1ZXXXXXXXXXXXXXXXX';
+  const [first,other]=await labelRows();await db.delete(upsPackageLabels).where(eq(upsPackageLabels.id,other.id));await db.update(upsPackageLabels).set({trackingNumber:sample}).where(eq(upsPackageLabels.id,first.id));
+  await db.update(shipments).set({status:'DRAFT',trackingNumber:sample,carrierShipmentId:sample}).where(eq(shipments.id,shipmentId));await db.update(upsLabelPurchases).set({environment:'test',providerShipmentId:sample}).where(eq(upsLabelPurchases.id,purchaseId));
+  const form=(await request(app).post(`${root}/retire-sample/capture`).send({reason:'Verified synthetic placeholder sample.'}).expect(200)).body.data;const retire=await prepare('ups.retireSample',form);await retire.go().expect(200);expect((await purchase()).status).toBe('SAMPLE_RETIRED');
+  const payer=(await request(app).post(`/api/fulfillment/shipments/${shipmentId}/ups-payer/capture`).send({mode:'company'}).expect(200)).body.data;const save=await prepare('ups.savePayer',payer);await save.go().expect(200);await save.go().expect(200);expect(fetchMock).not.toHaveBeenCalled();
+});
 
 // Deferred trigger fires at COMMIT, after the writer and GO receipt have returned to the transaction.
 async function failSubmissionCommit(go:()=>PromiseLike<{status:number}>) {

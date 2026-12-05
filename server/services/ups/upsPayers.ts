@@ -186,8 +186,8 @@ export async function getShipmentUpsPayerView(organizationId: string, shipmentId
   catch (error) { if (error instanceof FulfillmentHttpError && error.code === "UPS_PAYER_CONFLICT") return { mode: "conflict" }; throw error; }
 }
 
-export async function saveShipmentUpsPayer(organizationId: string, shipmentId: string, actorUserId: string, input: UpsTransportationPayerInput) {
-  return db.transaction(async tx => {
+export async function saveShipmentUpsPayer(organizationId: string, shipmentId: string, actorUserId: string, input: UpsTransportationPayerInput, runner: Pick<typeof db,'transaction'> = db) {
+  return runner.transaction(async tx => {
     const [row] = await tx.select({ status: shipments.status }).from(shipments)
       .where(and(eq(shipments.organizationId, organizationId), eq(shipments.id, shipmentId))).for("update").limit(1);
     if (!row) throw new FulfillmentHttpError(404, "Shipment not found.", "NOT_FOUND");
