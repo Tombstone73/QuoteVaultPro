@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { census } from './staff-surface.mjs';
 import {compositionSource} from './composition-source.mjs';
+import {expectedAttachmentStack} from './attachment-stack.mjs';
 import {reviewedExclusions} from './strict-owner-gap.mjs';
 import {mountedUiEvent} from './ui-event-analysis.mjs';
 
@@ -77,7 +78,7 @@ export function compare(c, mounted, exclusions=new Map()) {
     }
   }
   for (const k of live) if (!staticKeys.has(k)) errors.push(`mounted but missing from source census: ${k}`);
-  for(const row of c.routes.filter(r=>r.allocation)){const sites=(mounted.runtimeSites??[]).filter(s=>s.at===row.allocation&&s.transport===key(row));if(sites.length!==1||!sites[0].stack.length||sites[0].stack.length!==row.guards.length+1||row.expectedStack&&JSON.stringify(sites[0].stack)!==JSON.stringify(row.expectedStack))errors.push(`computed source handler differs from runtime attachment: ${key(row)} @ ${row.allocation}`);}
+  for(const row of c.routes.filter(r=>r.allocation)){const sites=(mounted.runtimeSites??[]).filter(s=>s.at===row.allocation&&s.transport===key(row));if(sites.length!==1||!sites[0].stack.length||sites[0].stack.length!==row.guards.length+1||row.expectedStack&&JSON.stringify(sites[0].stack)!==JSON.stringify(expectedAttachmentStack(row.expectedStack)))errors.push(`computed source handler differs from runtime attachment: ${key(row)} @ ${row.allocation}`);}
   for(const w of mounted.httpReadParity??[])if(!w.passed || !owners.get(w.transport)?.includes(w.id))errors.push(`HTTP vs gateway fixture failed: ${w.transport} -> ${w.id}: ${w.error??'unbound operation'}`);
   const rows = c.routes.map(r => {
     const k = key(r), declared = owners.get(k) ?? (r.aliasOf && owners.get(r.aliasOf)) ?? [];
