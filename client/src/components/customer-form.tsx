@@ -166,9 +166,18 @@ export default function CustomerForm({ open, onOpenChange, customer, initialSect
   const [pendingData, setPendingData] = useState<CustomerFormData | null>(null);
   const [artOutputFolder, setArtOutputFolder] = useState("");
   const [artOutputDirty, setArtOutputDirty] = useState(false);
+  const captureArtFolder = useMutation({gcTime:0, mutationFn: async ()=>{
+    if (!customer) throw new Error('Select a customer before preparing a folder review.');
+    const customerId = customer.id, localPath = artOutputFolder.trim();
+    const response=await fetch('/api/local-bridge/admin/destinations/capture',{method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},body:JSON.stringify({customerId,localPath,enabled:true})});
+    if(!response.ok)throw new Error('Could not prepare a private folder review.');
+    const {data}=await response.json() as {data:{handle:string}};return {handle:data.handle,customerId};
+  }});
   const canManageCommercialConfiguration = Boolean(
     isAdmin || ["owner", "admin"].includes(String(user?.role || "").trim().toLowerCase()),
   );
+  const resetFolderReview = captureArtFolder.reset;
+  useEffect(() => { resetFolderReview(); }, [open, customer?.id, artOutputFolder, resetFolderReview]);
   const artworkFolderQuery = useQuery({
     queryKey: ["/api/local-bridge/admin/destinations", customer?.id],
     enabled: !!customer?.id && open,
@@ -1074,8 +1083,13 @@ export default function CustomerForm({ open, onOpenChange, customer, initialSect
             <div className="flex items-center gap-2"><input id="blindShipping" type="checkbox" {...register("blindShipping")} /><Label htmlFor="blindShipping">Blind shipping</Label></div>
             {customer && artworkFolderQuery.isError && <p className="text-sm text-destructive">Art Output Folder could not be loaded. Other company fields can still be saved.<Button type="button" variant="link" size="sm" onClick={() => artworkFolderQuery.refetch()}>Retry folder lookup</Button></p>}
             <Label htmlFor="art-output-folder">Art Output Folder</Label>
-            <Input id="art-output-folder" value={artOutputFolder} disabled={!!customer && !artworkFolderQuery.isSuccess} onChange={(event) => { setArtOutputDirty(true); setArtOutputFolder(event.target.value); }} placeholder="\\\\server\\share\\Customer Art" />
+            <Input id="art-output-folder" value={artOutputFolder} disabled={captureArtFolder.isPending || (!!customer && !artworkFolderQuery.isSuccess)} onChange={(event) => { captureArtFolder.reset(); setArtOutputDirty(true); setArtOutputFolder(event.target.value); }} placeholder="\\\\server\\share\\Customer Art" />
             <p className="text-sm text-muted-foreground">Used by the optional local bridge agent to copy final production files to your local/network storage.</p>
+            {customer && artworkFolderQuery.isSuccess && artOutputFolder.trim() && <div>
+              <Button type="button" variant="outline" disabled={captureArtFolder.isPending} onClick={()=>captureArtFolder.mutate()}>Prepare private folder review</Button>
+              {captureArtFolder.error && <p role="alert">{captureArtFolder.error.message}</p>}
+              {captureArtFolder.data?.customerId===customer.id && <p>Use this reference in chat within 10 minutes to review the folder change. Do not paste the path: <code>{captureArtFolder.data.handle}</code></p>}
+            </div>}
           </div>
 
           {/* 6. Notes */}

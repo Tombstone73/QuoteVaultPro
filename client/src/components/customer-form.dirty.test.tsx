@@ -45,6 +45,21 @@ beforeEach(() => {
 afterEach(() => { act(() => root.unmount()); host.remove(); client.clear(); globalThis.fetch = originalFetch; jest.restoreAllMocks(); });
 const latestDirty = () => guard.mock.calls.at(-1)?.[0];
 
+test('folder review displays an opaque handle and clears it on edit', async () => {
+  const folder = '/fixture/private-folder';
+  fetchMock.mockImplementation(async url => String(url).endsWith('/capture')
+    ? response({data:{handle:'fixture-handle'}}) : response({data:{localPath:folder}}));
+  client.setQueryData(['/api/local-bridge/admin/destinations', customer.id], {localPath:folder});
+  await act(async () => root.render(<QueryClientProvider client={client}><CustomerForm open customer={customer} onOpenChange={closed}/></QueryClientProvider>));
+  const button = Array.from(host.querySelectorAll('button')).find(b => b.textContent === 'Prepare private folder review')!;
+  await act(async () => { Simulate.click(button); await new Promise(resolve => setTimeout(resolve, 10)); });
+  expect(host.querySelector('code')?.textContent).toBe('fixture-handle');
+  expect(JSON.stringify(client.getMutationCache().getAll().map(m => [m.state.variables, m.state.data]))).not.toContain(folder);
+  const field = host.querySelector<HTMLInputElement>('#art-output-folder')!;
+  await act(async () => { field.value='/fixture/another'; Simulate.change(field); });
+  expect(host.textContent).not.toContain('fixture-handle');
+});
+
 test("confirmed Customer Save clears its own dirty baseline; failed saves retain edits and guard", async () => {
   await act(async () => root.render(<QueryClientProvider client={client}><CustomerForm open customer={customer} onOpenChange={closed} /></QueryClientProvider>));
   expect(latestDirty()).toBe(false);
