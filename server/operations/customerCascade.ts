@@ -19,9 +19,9 @@ export async function customerDeleteEffects(organizationId:string,customerId:str
       join pg_attribute parentkey on parentkey.attrelid=f.confrelid and parentkey.attnum=f.confkey[1] where f.contype='f' and f.confrelid=to_regclass(${tableOid}) order by n.nspname,t.relname,k.attname`);
     for(const ref of refs.rows){
       if(ref.ns!=='public'||ref.arity!==1||ref.parent_col!=='id'||typeof ref.tbl!=='string'||typeof ref.col!=='string')throw unsupported('unmodeled foreign key');
-      const rows=await runner.execute(sql`select to_jsonb(r)->>'id' as id,to_jsonb(r)->>'organization_id' as org,
+      const rows=await runner.execute(sql`select coalesce(to_jsonb(r)->>'id',case when ${ref.tbl}::text='customer_visible_products' then to_jsonb(r)->>'product_id' end) as id,to_jsonb(r)->>'organization_id' as org,
         encode(sha256(convert_to(to_jsonb(r)::text,'UTF8')),'hex') as stamp from public.${sql.identifier(ref.tbl)} r where ${sql.identifier(ref.col)}=${id}
-        order by to_jsonb(r)->>'id' limit 101 ${tx?sql`for update`:sql``}`);
+        order by 1 ${tx?sql`for update`:sql``}`);
       if(!rows.rows.length)continue;
       if(!referencesOnly&&ref.action!=='c'&&ref.action!=='n')throw unsupported('dependent records restrict deletion');
       if(!referencesOnly&&ref.action==='n'){
@@ -30,7 +30,6 @@ export async function customerDeleteEffects(organizationId:string,customerId:str
       }
       for(const r of rows.rows){
         if(typeof r.id!=='string'||(r.org && r.org!==organizationId))throw unsupported('unscoped dependency');
-        if(effects.length>=100)throw unsupported('more than 100 related effects');
         effects.push({table:ref.tbl,id:r.id,action:ref.action==='c'?'delete':'clear',column:ref.col,previous:id,next:null});stamps.push(String(r.stamp));
         if(!referencesOnly&&ref.action==='c')await walk(ref.tbl,r.id);
       }

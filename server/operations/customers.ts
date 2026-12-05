@@ -3,7 +3,8 @@ import { and, desc, eq, inArray, ne } from 'drizzle-orm';
 import { z } from 'zod';
 import { bulkCustomerCommercialConfigurationSchema } from '@shared/customerCommercialConfiguration';
 import { CUSTOMER_CREDIT_LIMIT_FILTERS, CUSTOMER_TERMS_FILTERS } from '@shared/customerListCommercialFilters';
-import { auditLogs, customerContactLinks, customerContacts, customerNotes, customers, quotes, orders, updateCustomerSchema, updateCustomerContactSchema } from '@shared/schema';
+import { auditLogs, customerContactLinks, customerContacts, customerNotes, customers, quotes, orders, userOrganizations, updateCustomerSchema, updateCustomerContactSchema } from '@shared/schema';
+import {hasUsableInvoiceRecipientEmail} from '@shared/invoiceRecipientContact';
 import { parseCustomerListCommercialFilters } from '../routes/customerListCommercialFilters';
 import { getCustomerAccountCreditSummary } from '../services/billing/customerAccountCreditOperations';
 import { customerProductionFolderReferenceRepository } from '../storage/customerProductionFolderReference.repo';
@@ -160,13 +161,11 @@ export const customerFolder = defineStaffRead({ id: 'customers.production_folder
   },
 });
 
-export const contactFields = z.object({ firstName: text.min(1).optional(), lastName: text.min(1).optional(), email: text.email().optional(),
-  title: text.nullable().optional(), mobile: text.nullable().optional(), phone: text.nullable().optional(),street1:text.max(255).optional(),street2:text.max(255).optional(),
-  city:text.max(100).optional(),state:text.max(100).optional(),postalCode:text.max(20).optional(),country:text.max(100).optional(),internalNotes:text.max(10000).nullable().optional(),flags:z.array(text).nullable().optional() }).strict().refine(p => Object.keys(p).length > 0);
+export const contactFields = updateCustomerContactSchema.omit({organizationId:true,customerId:true}).strict();
 export const contactProfile = defineStaffProtected({ id: 'contacts.edit_profile', description: 'Edit contact identity or contact details.',
-  transports: [{ method: 'PATCH', path: '/api/customer-contacts/:id' }], input: z.object({ contactId: id, patch: contactFields }).strict(),
-  version: '1', effects: ['Update contact profile, refresh the existing company link if present, and create its audit entry.'], available: staff, authorize: scoped,
-  async preview(actor, { contactId, patch }, tx) {
+  transports: [{ method: 'PATCH', path: '/api/customer-contacts/:id' }], input: z.object({ contactId: id, patch: contactFields,relationshipCustomerId:id.optional(),isBilling:z.boolean().optional() }).strict(),
+  version: '2', effects: ['Update the contact, its selected billing or primary relationship, and the native contact audit.'], available: staff, authorize: scoped,
+  async preview(actor, { contactId, patch,relationshipCustomerId,isBilling }, tx) {
     const query = (tx ?? db).select().from(customerContacts).where(and(eq(customerContacts.organizationId, actor.organizationId), eq(customerContacts.id, contactId)));
     const [row] = await (tx ? query.for('update') : query);
     if (!row) throw new StaffOperationError(404, 'Contact not found');
@@ -176,15 +175,25 @@ export const contactProfile = defineStaffProtected({ id: 'contacts.edit_profile'
     const links = linkQuery ? await (tx ? linkQuery.for('update') : linkQuery) : [];
     if (links.length > 1) throw new StaffOperationError(409, 'Reconcile duplicate company relationships before editing this profile.');
     if (row.customerId && !(await (tx??db).select({id:customers.id}).from(customers).where(and(eq(customers.organizationId,actor.organizationId),eq(customers.id,row.customerId)))).length)throw new StaffOperationError(409,'The legacy company reference must be reconciled first.');
-    return { summary: `Edit ${row.firstName} ${row.lastName}`, revision: revision([row, links]),
-      details: { contactId, before: Object.fromEntries(Object.keys(patch).map(k => [k, row[k as keyof typeof patch]])), patch,relationship:row.customerId?{customerId:row.customerId,action:links.length?'refresh_timestamp':'create_active_non_primary',linkId:links[0]?.id??null}:null } };
+    const {isPrimary,...person}=patch;const hasPerson=Object.keys(person).length>0;
+    const aq=(tx??db).select().from(customerContactLinks).where(and(eq(customerContactLinks.organizationId,actor.organizationId),eq(customerContactLinks.contactId,contactId),eq(customerContactLinks.status,'active'))).orderBy(customerContactLinks.id);
+    const active=await(tx?aq.for('update'):aq);const candidates=active.map(l=>l.customerId);if(hasPerson&&row.customerId&&!links.length)candidates.push(row.customerId);
+    const company=relationshipCustomerId??(candidates.length===1?candidates[0]:null);
+    const changes=isPrimary!==undefined||isBilling!==undefined;
+    if(!changes&&!hasPerson)throw new StaffOperationError(400,'Provide at least one contact field to update.');
+    if(isBilling&&!hasUsableInvoiceRecipientEmail(patch.email===undefined?row.email:patch.email))throw new StaffOperationError(400,'Add a valid email address before enabling Receives Invoices.');
+    if(changes&&(!company||!candidates.includes(company)))throw new StaffOperationError(company?404:409,company?'Contact relationship not found.':'Select the customer relationship to update.');
+    const pq=company&&isPrimary?(tx??db).select().from(customerContactLinks).where(and(eq(customerContactLinks.organizationId,actor.organizationId),eq(customerContactLinks.customerId,company),eq(customerContactLinks.status,'active'))).orderBy(customerContactLinks.id):null;
+    const displaced=pq?await(tx?pq.for('update'):pq):[];
+    return { summary: `Edit ${row.firstName} ${row.lastName}`, revision: revision([row,links,active,displaced]),
+      details: { contactId,before:Object.fromEntries(Object.keys(person).map(k=>[k,row[k as keyof typeof person]])),patch:person,relationship:changes?{customerId:company,before:active.find(l=>l.customerId===company)??null,isBilling,isPrimary,clearedPrimaryIds:displaced.filter(l=>l.isPrimary&&l.contactId!==contactId).map(l=>l.id)}:null,legacyLink:hasPerson&&row.customerId?{customerId:row.customerId,action:links.length?'refresh_timestamp':'create_active_non_primary',linkId:links[0]?.id??null}:null } };
   },
-  execute: (actor, { contactId, patch }, tx) => canonicalCustomerContactOperations.updateContactInTransaction(tx, {
-    organizationId: actor.organizationId, actorUserId: actor.userId, contactId, patch }),
+  execute: (actor, { contactId, patch,relationshipCustomerId,isBilling }, tx) => canonicalCustomerContactOperations.updateContactInTransaction(tx, {
+    organizationId: actor.organizationId, actorUserId: actor.userId, contactId, patch,customerId:relationshipCustomerId,isBilling }),
 });
 
 // Only staff-editable profile fields; commercial, relationship, sync, and ledger fields are not profile edits.
-export const profileFields = updateCustomerSchema.pick({companyName:true,email:true,phone:true,website:true,notes:true,displayName:true,customerType:true,status:true,pricingTier:true,
+export const profileFields = updateCustomerSchema.pick({companyName:true,email:true,phone:true,website:true,notes:true,displayName:true,customerType:true,status:true,pricingTier:true,individualFirstName:true,individualLastName:true,sourceContactId:true,assignedTo:true,isActive:true,accountCreationSource:true,
   defaultDiscountPercent:true,defaultMarkupPercent:true,defaultMarginPercent:true,productVisibilityMode:true,isTaxExempt:true,alwaysRequireProof:true,blindShipping:true,taxRateOverride:true,taxExemptReason:true,
   taxExemptCertificateRef:true,taxId:true,billingAddress:true,shippingAddress:true}).extend({ taxRateOverride:z.number().min(0).max(0.30).nullable().optional(),companyName: text.min(1).optional(), email: text.email().nullable().optional(), phone: text.nullable().optional(),
   website: text.nullable().optional(), notes: text.nullable().optional(), billingStreet1: text.max(255).optional(), billingStreet2: text.max(255).optional(),
@@ -192,9 +201,14 @@ export const profileFields = updateCustomerSchema.pick({companyName:true,email:t
   shippingStreet1: text.max(255).optional(), shippingStreet2: text.max(255).optional(), shippingCity: text.max(255).optional(), shippingState: text.max(255).optional(),
   shippingPostalCode: text.max(64).optional(), shippingCountry: text.max(255).optional() }).strict().refine(p => Object.keys(p).length > 0);
 
-export const customerProfile = defineStaffProtected({ id: 'customers.edit_profile', version: '1', description: 'Edit selected customer identity, address, or notes fields.',
+export async function authorizeProfileReferences(actor:{organizationId:string},patch:{sourceContactId?:string|null;assignedTo?:string|null},tx?:StaffOperationTransaction){
+  const runner=tx??db;
+  if(patch.sourceContactId){const q=runner.select({id:customerContacts.id}).from(customerContacts).where(and(eq(customerContacts.id,patch.sourceContactId),eq(customerContacts.organizationId,actor.organizationId)));if(!(await(tx?q.for('share'):q)).length)throw new StaffOperationError(404,'Source contact unavailable in this organization.');}
+  if(patch.assignedTo){const q=runner.select({id:userOrganizations.userId}).from(userOrganizations).where(and(eq(userOrganizations.userId,patch.assignedTo),eq(userOrganizations.organizationId,actor.organizationId)));if(!(await(tx?q.for('share'):q)).length)throw new StaffOperationError(404,'Assignee unavailable in this organization.');}
+}
+export const customerProfile = defineStaffProtected({ id: 'customers.edit_profile', version: '2', description: 'Edit selected customer identity, address, assignment or notes fields.',
   transports: [{ method: 'PATCH', path: '/api/customers/:id' }],
-  effects: ['Update customer profile and create its audit entry.'], input: target.extend({ patch: profileFields }).strict(), available: staff, authorize: scoped,
+  effects: ['Update customer profile and create its audit entry.'], input: target.extend({ patch: profileFields }).strict(), available: staff, authorize:(a,i,tx)=>authorizeProfileReferences(a,i.patch,tx),
   async preview(actor, { customerId, patch }, tx) {
     const query = (tx ?? db).select().from(customers).where(and(eq(customers.organizationId, actor.organizationId), eq(customers.id, customerId)));
     const [row] = await (tx ? query.for('update') : query);

@@ -1,14 +1,16 @@
 import {createHash} from 'node:crypto';
 import {and, eq, inArray, sql} from 'drizzle-orm';
 import {z} from 'zod';
-import {customerContacts, customerContactLinks, customerNotes, customerCreditTransactions, customers, externalIdentityMappings, insertCustomerSchema, insertCustomerContactSchema} from '@shared/schema';
+import {customerContacts, customerContactLinks, customerNotes, customerCreditTransactions, customers, externalIdentityMappings, invoices, customerPortalCompanySettings, customerVisibleProducts, insertCustomerSchema, insertCustomerContactSchema} from '@shared/schema';
 import {CUSTOMER_PAYMENT_TERM_VALUES} from '@shared/customerCommercialConfiguration';
 import {PORTAL_ROLES} from '@shared/portalPermissions';
 import {db} from '../db';
 import {CustomersRepository} from '../storage/customers.repo';
 import {canManageCustomerCommercialConfiguration} from '../services/customerCommercialConfigurationAccess';
 import {canonicalCustomerContactOperations} from '../services/customers/canonicalCustomerContactOperations';
-import {getCustomerMergePreview,mergeDuplicateCustomers,mergeCustomers,mergeSelectableFields} from '../services/customerCanonicalIdentityService';
+import {decideCustomerMerge,getCustomerMergePreview,mergeDuplicateCustomers,mergeCustomers,mergeSelectableFields} from '../services/customerCanonicalIdentityService';
+import {retireInvoicePaymentSessions} from '../services/invoicePaymentSession.service';
+import {selectRetainedQuickBooksCustomerId} from '@shared/quickBooksCustomerIdSelection';
 import {customerDeleteEffects} from './customerCascade';
 import {defineStaffRead,defineStaffProtected,StaffOperationError,type StaffOperationActor,type StaffOperationTransaction} from './index';
 
@@ -36,8 +38,7 @@ export const createCustomer = defineStaffProtected({ id:'customers.create_profil
   execute(a,{primaryContact,...customer},tx){return canonicalCustomerContactOperations.createCustomer({organizationId:a.organizationId,actorUserId:a.userId,customer,primaryContact,portalAccessRole:primaryContact?.portalAccessRole},tx);}
 });
 
-const person = z.object({firstName:text,lastName:text,email:text.nullable().optional(),phone:text.nullable().optional(),mobile:text.nullable().optional(),title:text.nullable().optional(),isPrimary:z.boolean().optional(),
-  flags:z.array(text).nullable().optional(),street1:text.max(255).optional(),street2:text.max(255).optional(),city:text.max(100).optional(),state:text.max(100).optional(),postalCode:text.max(20).optional(),country:text.max(100).optional(),internalNotes:text.max(10000).nullable().optional()}).strict();
+const person = insertCustomerContactSchema.omit({organizationId:true,customerId:true}).strict();
 export const basicContactCreate = z.object({customerId:id.nullable().optional(),contact:person,isBilling:z.boolean().optional(),portalAccessRole:z.enum(PORTAL_ROLES).optional()}).strict();
 export const createContact = defineStaffProtected({id:'contacts.create_profile',version:'1',description:'Create a contact, optionally linked to a company.',
   transports:[{method:'POST',path:'/api/contacts'},{method:'POST',path:'/api/customers/:customerId/contacts'}],available,input:basicContactCreate,
@@ -88,20 +89,20 @@ export const legacyPrimary=defineStaffProtected({id:'contacts.set_home_primary',
     return {summary:`Set ${row.firstName} ${row.lastName} primary`,revision:revision([row,state]),details:{contactId,customerId:row.customerId,beforePrimary:row.isPrimary,affectedLinks:state?.links.filter(l=>l.contactId===contactId||(l.isPrimary&&l.status==='active'))??[]}};},
   execute:(a,i,tx)=>repository(tx).updateCustomerContactForOrganization(a.organizationId,i.contactId,{isPrimary:true}) });
 
-const ledgerFields=z.object({transactionType:z.enum(['charge','payment','adjustment']),amount:text.regex(/^-?\d{1,8}(?:\.\d{1,2})?$/),description:text,referenceNumber:text.max(100).nullable().optional()}).strict();
+const ledgerFields=z.object({transactionType:text.max(50),amount:text,description:text,referenceNumber:text.max(100).nullable().optional()}).strict();
 export const addLedger=defineStaffProtected({id:'customers.add_credit_transaction',description:'Record a legacy customer credit transaction; does not change the customer balance.',version:'1',
   transports:[{method:'POST',path:'/api/customers/:customerId/credit-transactions'}],available,authorize:scoped,input:z.object({customerId:id,transaction:ledgerFields}).strict(),effects:['Add the reviewed transaction to the customer credit history.'],
   async preview(a,i,tx){const {customer}=await companyState(a,i.customerId,tx,false);return {summary:`Record ${i.transaction.transactionType} for ${customer.companyName}`,revision:revision(customer),details:i};},
   async execute(a,i,tx){const r=await repository(tx).createCustomerCreditTransactionForOrganization(a.organizationId,i.customerId,{customerId:i.customerId,userId:a.userId,...i.transaction});if(!r)throw new StaffOperationError(404,'Customer not found');return r;} });
 
 export const editLedger=defineStaffProtected({id:'customers.edit_credit_transaction',description:'Edit the selected legacy customer credit history record.',version:'1',
-  transports:[{method:'PATCH',path:'/api/customer-credit-transactions/:id'}],available:a=>canManageCustomerCommercialConfiguration(a.organizationRole),authorize:scoped,input:z.object({transactionId:id,patch:ledgerFields.partial().strict().refine(p=>Object.keys(p).length>0)}).strict(),effects:['Edit the selected transaction; do not reassign its customer or author.'],
+  transports:[{method:'PATCH',path:'/api/customer-credit-transactions/:id'}],available:a=>canManageCustomerCommercialConfiguration(a.organizationRole),authorize:scoped,input:z.object({transactionId:id,patch:ledgerFields.partial().strict(),recordedAuthorId:id.optional()}).strict(),effects:['Edit the selected transaction and its recorded author if requested; keep its customer unchanged.'],
   async preview(a,i,tx){const q=(tx??db).select({row:customerCreditTransactions}).from(customerCreditTransactions).innerJoin(customers,eq(customerCreditTransactions.customerId,customers.id)).where(and(eq(customers.organizationId,a.organizationId),eq(customerCreditTransactions.id,i.transactionId)));
     const [r]=await(tx?q.for('update'):q);if(!r)throw new StaffOperationError(404,'Customer credit transaction not found');return {summary:'Edit customer credit transaction',revision:revision(r),details:{before:r.row,...i}};},
-  execute:(a,i,tx)=>repository(tx).updateCustomerCreditTransactionForOrganization(a.organizationId,i.transactionId,i.patch) });
+  execute:(a,i,tx)=>repository(tx).updateCustomerCreditTransactionForOrganization(a.organizationId,i.transactionId,{...i.patch,...(i.recordedAuthorId?{userId:i.recordedAuthorId}:{})}) });
 
 export const adjustBalance=defineStaffProtected({id:'customers.adjust_balance',description:'Apply a credit or debit adjustment to the legacy customer balance.',version:'1',
-  transports:[{method:'POST',path:'/api/customers/:customerId/apply-credit'}],available:a=>canManageCustomerCommercialConfiguration(a.organizationRole),authorize:scoped,input:z.object({customerId:id,amount:z.number().finite().positive().max(99999999.99).multipleOf(0.01),type:z.enum(['credit','debit']),reason:text.min(1)}).strict(),effects:['Insert adjustment history and update the customer balance.'],
+  transports:[{method:'POST',path:'/api/customers/:customerId/apply-credit'}],available:a=>canManageCustomerCommercialConfiguration(a.organizationRole),authorize:scoped,input:z.object({customerId:id,amount:z.number().finite(),type:z.enum(['credit','debit']),reason:text.min(1)}).strict(),effects:['Insert adjustment history and update the customer balance.'],
   async preview(a,i,tx){const q=(tx??db).select({current:customers.currentBalance,name:customers.companyName}).from(customers).where(and(eq(customers.organizationId,a.organizationId),eq(customers.id,i.customerId)));const [r]=await(tx?q.for('update'):q);if(!r)throw new StaffOperationError(404,'Customer not found');
     return {summary:`Adjust balance for ${r.name}`,revision:revision(r),details:{...i,before:r.current,after:r.current===null?null:(Number(r.current)+(i.type==='credit'?i.amount:-i.amount)).toFixed(2)}};},
   execute:(a,i,tx)=>repository(tx).updateCustomerBalance(a.organizationId,i.customerId,i.amount,i.type,i.reason,a.userId) });
@@ -122,40 +123,66 @@ export const editNote=defineStaffProtected({id:'customers.edit_note',description
     const [row]=await(tx?q.for('update'):q);if(!row)throw new StaffOperationError(404,'Customer note not found');return {summary:'Edit customer note',revision:revision(row),details:{noteId:i.noteId,before:row.note,patch:i.patch}};},
   async execute(a,i,tx){const record=await repository(tx).updateCustomerNoteForOrganization(a.organizationId,i.noteId,i.patch);if(!record)throw new StaffOperationError(404,'Customer note not found');return record;} });
 
-export const deleteCustomer=defineStaffProtected({id:'customers.delete',description:'Delete a customer and review all affected foreign-key relationships.',version:'2',
-  transports:[{method:'DELETE',path:'/api/customers/:id'}],available:a=>canManageCustomerCommercialConfiguration(a.organizationRole),authorize:scoped,input:z.object({customerId:id}).strict(),
+async function deletionManifest(a:StaffOperationActor,customerId:string,tx?:StaffOperationTransaction){
+  const runner=tx??db;const q=runner.select().from(customers).where(and(eq(customers.organizationId,a.organizationId),eq(customers.id,customerId)));
+  const [customer]=await(tx?q.for('update'):q);if(!customer)throw new StaffOperationError(404,'Customer not found');
+  const {effects,stamps}=await customerDeleteEffects(a.organizationId,customerId,tx);
+  return {customer:{id:customer.id,companyName:customer.companyName,status:customer.status},effects,manifest:revision({customer,effects,stamps})};
+}
+export const deleteImpact=defineStaffRead({id:'customers.delete_impact',description:'Page through the complete customer deletion manifest. A changed digest requires starting review again.',
+  transports:[{method:'GET',path:'/api/customers/:id/delete-impact'}],available:a=>canManageCustomerCommercialConfiguration(a.organizationRole),authorize:scoped,
+  input:z.object({customerId:id,page:z.number().int().positive().default(1),manifest:text.optional()}).strict(),async read(a,i){const m=await db.transaction(tx=>deletionManifest(a,i.customerId,tx));
+    if(i.manifest&&i.manifest!==m.manifest)throw new StaffOperationError(409,'Deletion manifest changed.');
+    return {customer:m.customer,manifest:m.manifest,page:i.page,total:m.effects.length,pages:Math.max(1,Math.ceil(m.effects.length/50)),effects:m.effects.slice((i.page-1)*50,i.page*50)};}});
+export const deleteCustomer=defineStaffProtected({id:'customers.delete',description:'Delete a customer after reviewing all dependent changes.',version:'3',
+  transports:[{method:'DELETE',path:'/api/customers/:id'}],available:a=>canManageCustomerCommercialConfiguration(a.organizationRole),authorize:scoped,input:z.object({customerId:id,manifest:text.optional()}).strict(),
   effects:['Permanently delete the customer and listed cascading records; clear exactly the listed foreign-key references.'],
-  async preview(a,{customerId},tx){
-    const runner=tx??db;
-    const {customer}=await companyState(a,customerId,tx,false);
-    const nq=runner.select().from(customerNotes).where(eq(customerNotes.customerId,customerId)).orderBy(customerNotes.id).limit(51);
-    const notes=await(tx?nq.for('update'):nq);
-    if(notes.length>50)throw new StaffOperationError(409,'Too many dependent notes for one review.');
-    const {effects,stamps}=await customerDeleteEffects(a.organizationId,customerId,tx);
-    return {summary:`Delete ${customer.companyName}; ${effects.length} dependent change(s)`,revision:revision({customer,notes,effects,stamps}),details:{customer,effects,deletedNotes:notes.map(n=>({id:n.id,note:n.note,isInternal:n.isInternal}))}};
+  async preview(a,{customerId,manifest},tx){
+    const m=await deletionManifest(a,customerId,tx);
+    if((manifest || m.effects.length>50)&&manifest!==m.manifest)throw new StaffOperationError(409,'Review all pages of customers.delete_impact and supply the current manifest digest.');
+    const counts=m.effects.reduce((acc,e)=>{const key=`${e.action}:${e.table}`;acc[key]=(acc[key]??0)+1;return acc;},{} as Record<string,number>);
+    return {summary:`Delete ${m.customer.companyName}; ${m.effects.length} dependent change(s)`,revision:m.manifest,details:{customer:m.customer,manifest:m.manifest,counts,effects:m.effects.length<=50?m.effects:undefined,reviewPages:Math.max(1,Math.ceil(m.effects.length/50)),reviewPath:`/api/customers/${encodeURIComponent(customerId)}/delete-impact?manifest=${m.manifest}`}};
   },
-  async execute(a,{customerId},tx){await repository(tx).deleteCustomer(a.organizationId,customerId);return {message:'Customer deleted successfully'};}
+  async execute(a,{customerId,manifest},tx){if(manifest && (await deletionManifest(a,customerId,tx)).manifest!==manifest)throw new StaffOperationError(409,'Deletion manifest changed.');await repository(tx).deleteCustomer(a.organizationId,customerId);return {message:'Customer deleted successfully'};}
 });
 
 export const mergeDuplicate = defineStaffProtected({id:'customers.merge_duplicate',description:'Merge an unlinked duplicate customer and move its reviewed notes to the survivor.',version:'1',
   transports:[{method:'POST',path:'/api/customers/:survivorId/merge-duplicate'}],available:a=>canManageCustomerCommercialConfiguration(a.organizationRole),authorize:scoped,
-  input:z.object({survivorCustomerId:id,duplicateCustomerId:id,reason:text.trim().max(500).nullable().optional()}).strict(),
+  input:z.object({survivorCustomerId:id,duplicateCustomerId:id,reviewed:z.boolean().default(true),reason:text.trim().max(500).nullable().optional()}).strict(),
   effects:['Keep the survivor; move the listed notes, archive and mark the duplicate superseded, and create the native merge audit.'],
   async preview(a,i,tx){const ids=[i.survivorCustomerId,i.duplicateCustomerId].sort();if(ids[0]===ids[1])throw new StaffOperationError(400,'Choose two different customers');
     const runner=tx??db;const q=runner.select().from(customers).where(and(eq(customers.organizationId,a.organizationId),inArray(customers.id,ids))).orderBy(customers.id);
     const rows=await(tx?q.for('update'):q);if(rows.length!==2)throw new StaffOperationError(404,'Customer not found');
-    if(rows.some(r=>r.externalAccountingId||r.mergedIntoCustomerId))throw new StaffOperationError(409,'Linked or previously merged identities require the native merge workflow.');
-    const mappings=await runner.select({id:externalIdentityMappings.id}).from(externalIdentityMappings).where(and(eq(externalIdentityMappings.organizationId,a.organizationId),eq(externalIdentityMappings.entityType,'customer'),inArray(externalIdentityMappings.entityId,ids))).limit(1);
-    if(mappings.length)throw new StaffOperationError(409,'External identity reconciliation requires the native merge workflow.');
+    if(rows.some(r=>r.mergedIntoCustomerId))throw new StaffOperationError(409,'Choose customers that have not already been merged.');
+    const survivor=rows.find(r=>r.id===i.survivorCustomerId)!, source=rows.find(r=>r.id===i.duplicateCustomerId)!;
+    const identityQuery=runner.select().from(externalIdentityMappings).where(and(eq(externalIdentityMappings.organizationId,a.organizationId),eq(externalIdentityMappings.entityType,'customer'),inArray(externalIdentityMappings.entityId,ids))).orderBy(externalIdentityMappings.id);
+    const mappings=await(tx?identityQuery.for('update'):identityQuery);
+    const decision=decideCustomerMerge({left:survivor,right:source,leftIdentities:mappings.filter(m=>m.entityId===survivor.id),rightIdentities:mappings.filter(m=>m.entityId===source.id),reviewed:i.reviewed,preferredSurvivorId:survivor.id});
+    if(decision.action==='block')throw new StaffOperationError(409,decision.message);
+    if(decision.requiresReviewedAction&&!i.reviewed)throw new StaffOperationError(409,'Explicit merge review required.');
+    const identities=mappings.map(m=>({id:m.id,source:m.sourceSystem,type:m.sourceEntityType,sourceId:m.sourceRecordId,before:m.entityId,after:m.sourceSystem==='quickbooks'&&m.sourceEntityType==='customer'&&m.sourceRecordId.trim()!==decision.quickBooksCustomerId?null:survivor.id}));
+    const iq=runner.select().from(invoices).where(and(eq(invoices.organizationId,a.organizationId),eq(invoices.customerId,source.id))).orderBy(invoices.id);
+    const billing=await(tx?iq.for('update'):iq);const invoiceChanges=[];
+    for(const invoice of billing){
+      // With internalOnly and no ownerChange this validator cannot write or contact a provider.
+      const check=(t:StaffOperationTransaction)=>retireInvoicePaymentSessions(t,{organizationId:a.organizationId,invoiceId:invoice.id,expectedVersion:invoice.invoiceVersion,internalOnly:true});
+      await(tx?check(tx):db.transaction(check));
+      const unsynced=(invoice.qbInvoiceId??invoice.externalAccountingId??'')==='';
+      invoiceChanges.push({id:invoice.id,number:invoice.invoiceNumber,from:source.id,to:survivor.id,status:invoice.status,versionBefore:invoice.invoiceVersion,versionAfter:invoice.invoiceVersion+(unsynced?1:0),
+        approval:unsynced?'clear':'preserve',approvedAt:invoice.accountingApprovedAt?.toISOString()??null,approvedBy:invoice.accountingApprovedByUserId,accountingTimestamp:unsynced?'refresh':'preserve',stageTimestampChange:true});
+    }
     const impact=await customerDeleteEffects(a.organizationId,i.duplicateCustomerId,tx,true);
-    const movedTables=new Set(['customer_notes','customer_contacts','customer_contact_links','quotes','orders','customer_credit_transactions','customer_account_credits','customer_account_credit_applications','customer_account_credit_application_batches','customer_production_folder_references','customer_portal_access','customer_portal_onboarding_batch_items','inbound_attachment_classification_rules','inbound_order_records','customer_contact_import_company_records','customer_contact_import_contact_records','customer_contact_import_relationship_records']);
+    const movedTables=new Set(['invoices','customer_notes','customer_contacts','customer_contact_links','quotes','orders','customer_credit_transactions','customer_account_credits','customer_account_credit_applications','customer_account_credit_application_batches','customer_production_folder_references','customer_portal_access','customer_portal_onboarding_batch_items','inbound_attachment_classification_rules','inbound_order_records','customer_contact_import_company_records','customer_contact_import_contact_records','customer_contact_import_relationship_records']);
     const moved=impact.effects;
-    if(moved.some(e=>!movedTables.has(e.table)))throw new StaffOperationError(409,'This merge requires additional native reconciliation.');
+    const settings=await runner.select().from(customerPortalCompanySettings).where(and(eq(customerPortalCompanySettings.organizationId,a.organizationId),inArray(customerPortalCompanySettings.customerId,ids))).orderBy(customerPortalCompanySettings.id);
+    const products=await runner.select().from(customerVisibleProducts).where(inArray(customerVisibleProducts.customerId,ids)).orderBy(customerVisibleProducts.customerId,customerVisibleProducts.productId);
+    const portal=settings.filter(s=>s.customerId===source.id).map(s=>({id:s.id,after:settings.some(r=>r.customerId===survivor.id)?source.id:survivor.id}));
+    const visibility=products.filter(s=>s.customerId===source.id).map(s=>({productId:s.productId,deleteSource:true,addToSurvivor:!products.some(p=>p.customerId===survivor.id&&p.productId===s.productId)}));
     const linkQuery=(tx??db).select().from(customerContactLinks).where(and(eq(customerContactLinks.organizationId,a.organizationId),inArray(customerContactLinks.customerId,ids))).orderBy(customerContactLinks.id);
     const links=await(tx?linkQuery.for('update'):linkQuery);const replaced=links.filter(l=>l.customerId===i.duplicateCustomerId&&links.some(s=>s.customerId===i.survivorCustomerId&&s.contactId===l.contactId&&s.status!=='removed')).map(l=>l.id);
-    const moves=moved.map(e=>({table:e.table,id:e.id,field:e.column,before:e.previous,after:i.survivorCustomerId})).filter(e=>e.table!=='customer_contact_links'||!replaced.includes(e.id));
-    return {summary:`Merge ${rows.find(r=>r.id===i.duplicateCustomerId)!.companyName} into ${rows.find(r=>r.id===i.survivorCustomerId)!.companyName}`,revision:revision([rows,impact,links]),details:{...i,moves,removedDuplicateLinks:replaced,survivorUnchanged:true,duplicateAfter:{status:'archived',isActive:false,mergedIntoCustomerId:i.survivorCustomerId,mergedByUserId:a.userId,notes:[rows.find(r=>r.id===i.duplicateCustomerId)!.notes,`Superseded by customer ${i.survivorCustomerId} during reviewed canonical customer merge${i.reason?`: ${i.reason}`:'.'}`].filter(Boolean).join('\n')}}};},
-  execute:(a,i,tx)=>mergeDuplicateCustomers({...i,reviewed:true,organizationId:a.organizationId,actorUserId:a.userId,dbClient:tx as unknown as typeof db}) });
+    const moves=moved.filter(e=>movedTables.has(e.table)).map(e=>({table:e.table,id:e.id,field:e.column,before:e.previous,after:i.survivorCustomerId})).filter(e=>e.table!=='customer_contact_links'||!replaced.includes(e.id));
+    return {summary:`Merge ${source.companyName} into ${survivor.companyName}`,revision:revision([rows,impact,links,mappings,billing,settings,products]),details:{...i,moves,removedDuplicateLinks:replaced,identities,invoiceChanges,portal,visibility,retainedAccountingId:decision.quickBooksCustomerId,retiredAccountingIds:decision.retiredQuickBooksCustomerIds,unchangedReferences:moved.filter(e=>!movedTables.has(e.table)&&!['customer_visible_products','customer_portal_company_settings'].includes(e.table)).map(e=>({table:e.table,id:e.id,column:e.column})),duplicateAfter:{status:'archived',isActive:false,mergedIntoCustomerId:i.survivorCustomerId,mergedByUserId:a.userId,notes:[source.notes,`Superseded by customer ${survivor.id} during reviewed canonical customer merge${i.reason?`: ${i.reason}`:'.'}`].filter(Boolean).join('\n')}}};},
+  execute:(a,i,tx)=>mergeDuplicateCustomers({...i,organizationId:a.organizationId,actorUserId:a.userId,dbClient:tx as unknown as typeof db}) });
 
 const choices=z.object(Object.fromEntries(mergeSelectableFields.map(k=>[k,id.optional()]))).strict();
 export const mergeSelected=defineStaffProtected({id:'customers.merge_selected',description:'Merge reviewed source customers, selecting the surviving field values.',version:'1',
@@ -169,11 +196,14 @@ export const mergeSelected=defineStaffProtected({id:'customers.merge_selected',d
     const fields:Record<string,unknown>={};for(const [k,v] of Object.entries(i.fieldChoices)){const source=p.customers.find(c=>c.id===v);if(!source)throw new StaffOperationError(400,'Invalid field source');fields[k]=source[k as keyof typeof source];}
     const linksQuery=(tx??db).select().from(customerContactLinks).where(and(eq(customerContactLinks.organizationId,a.organizationId),inArray(customerContactLinks.customerId,ids))).orderBy(customerContactLinks.createdAt,customerContactLinks.id);
     const links=await(tx?linksQuery.for('update'):linksQuery);const survivorLinks=links.filter(l=>l.customerId===i.survivorCustomerId);const removed=new Set<string>();
-    const impacts=[];for(const duplicateCustomerId of i.sourceCustomerIds){const impact=await mergeDuplicate.preview(a,{survivorCustomerId:i.survivorCustomerId,duplicateCustomerId,reason:i.reason},tx);
+    const impacts=[];for(const duplicateCustomerId of i.sourceCustomerIds){const impact=await mergeDuplicate.preview(a,{survivorCustomerId:i.survivorCustomerId,duplicateCustomerId,reviewed:true,reason:i.reason},tx);
       for(const l of links.filter(l=>l.customerId===duplicateCustomerId)){if(survivorLinks.some(s=>s.contactId===l.contactId&&s.status!=='removed'))removed.add(l.id);else survivorLinks.push(l);}
       const moves=z.array(z.object({table:text,id,field:text,before:id,after:id})).parse(impact.details.moves);
-      impacts.push({...impact.details,moves:moves.filter(m=>m.table!=='customer_contact_links'||!removed.has(m.id)),removedDuplicateLinks:links.filter(l=>l.customerId===duplicateCustomerId&&removed.has(l.id)).map(l=>l.id),revision:impact.revision});}
+      impacts.push({duplicateCustomerId,retainedAccountingId:impact.details.retainedAccountingId,retiredAccountingIds:impact.details.retiredAccountingIds,identities:impact.details.identities,invoiceChanges:impact.details.invoiceChanges,portal:impact.details.portal,visibility:impact.details.visibility,duplicateAfter:impact.details.duplicateAfter,moves:moves.filter(m=>m.table!=='customer_contact_links'||!removed.has(m.id)),removedDuplicateLinks:links.filter(l=>l.customerId===duplicateCustomerId&&removed.has(l.id)).map(l=>l.id),revision:impact.revision});}
+    const accounting=selectRetainedQuickBooksCustomerId(impacts.flatMap(s=>[s.retainedAccountingId,...(s.retiredAccountingIds as string[])]));
+    const allIdentities=impacts.flatMap(s=>s.identities as Array<{id:string,source:string,type:string,sourceId:string,before:string,after:string|null}>);
+    const finalIdentities=Array.from(new Map(allIdentities.map(m=>[m.id,{...m,after:m.source==='quickbooks'&&m.type==='customer'&&m.sourceId.trim()!==accounting.retainedQuickBooksCustomerId?null:i.survivorCustomerId}])).values());
     const active=links.filter(l=>!removed.has(l.id)&&l.status==='active');const primary=i.primaryContactId??active.find(l=>l.isPrimary)?.contactId??null;
     if(primary&&!active.some(l=>l.contactId===primary))throw new StaffOperationError(409,'Selected primary is not an active surviving relationship.');
-    return {summary:`Merge ${impacts.length} source customer(s)`,revision:revision([impacts,fields,links]),details:{...i,selectedValues:fields,sources:impacts,primaryUpdates:primary?active.map(l=>({id:l.id,contactId:l.contactId,before:l.isPrimary,after:l.contactId===primary})):[]}};},
+    return {summary:`Merge ${impacts.length} source customer(s)`,revision:revision([impacts,fields,links]),details:{...i,selectedValues:fields,accounting,finalIdentities,sources:impacts.map(s=>({customerId:s.duplicateCustomerId,moves:s.moves,invoiceChanges:s.invoiceChanges,removedDuplicateLinks:s.removedDuplicateLinks,portal:s.portal,visibility:s.visibility,archive:s.duplicateAfter})),primaryUpdates:primary?active.map(l=>({id:l.id,contactId:l.contactId,before:l.isPrimary,after:l.contactId===primary})):[]}};},
   execute:(a,i,tx)=>mergeCustomers({...i,reviewed:true,organizationId:a.organizationId,actorUserId:a.userId},tx)});

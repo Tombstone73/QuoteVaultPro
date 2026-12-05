@@ -46,7 +46,7 @@ import {
 } from "@shared/schema";
 import { storage } from "../storage";
 import { staffOperationsFor, staffActorFromRequest, StaffOperationError, defineStaffRead } from '../operations';
-import { issue,record,issueFunds,recordFunds,reverseLot,reverseAllocation } from '../operations/customerFunds';
+import { issue,record,reverseLot,reverseAllocation } from '../operations/customerFunds';
 import { createContact, basicContactCreate, linkContact, setPrimaryContact, legacyPrimary, unlinkContact, relationshipStatus, addNote, editNote, addLedger, editLedger, adjustBalance } from '../operations/customerMaintenance';
 import { customerContactsList, customerAccountCredit, contactProfile, contactFields, contactArchive, contactDetail, contactsDirectory, customerCreditHistory, customerNotesList, customerNoteDelete } from '../operations/customers';
 import { getRequestOrganizationId } from "../tenantContext";
@@ -73,7 +73,7 @@ import {
   filterQuoteBySearch,
   buildStatementSummary,
 } from "../lib/customerStatementHelpers";
-import { getCustomerAccountCreditSummary, issueCustomerCredit, recordCustomerAdvance, reverseCustomerCredit, reverseCustomerCreditApplication } from "../services/billing/customerAccountCreditOperations";
+import { withOperationalEventScope } from '../services/operationalDependencyEvents';
 
 const customerSafeInvoiceBalanceSql = sql<string>`case
   when ${importedHistoricalInvoiceSql} then case when ${approvedImportedArSql}
@@ -134,19 +134,21 @@ export function registerCustomerRelationsRoutes(
     catch (error: any) { return res.status(error?.statusCode || error?.status || 500).json({ message: error?.message || "Unable to load customer account credit.", code: error?.code }); }
   });
   app.post("/api/customers/:customerId/account-credit/advance", isAuthenticated, tenantContext, isAdmin, async (req: any, res) => {
-    try { const organizationId = getRequestOrganizationId(req); const actorUserId = getUserId(req.user); if (!organizationId || !actorUserId) return jsonError(res, 401, "Missing organization or user context"); const body = accountCreditInput.parse(req.body || {}); const receivedAt = body.receivedAt ? new Date(body.receivedAt) : new Date(); if (Number.isNaN(receivedAt.getTime())) return jsonError(res, 400, "Invalid received date"); const key = String(req.headers['idempotency-key'] || '').trim(); if (!key) return res.status(400).json({ message: "Idempotency-Key header is required", code: "IDEMPOTENCY_KEY_REQUIRED" }); return res.json(await db.transaction(tx=>recordFunds(staffActorFromRequest(req),{customerId:req.params.customerId,amountCents:body.amountCents,receivedMethod:body.receivedMethod,receivedAt:receivedAt.toISOString(),reference:body.reference,notes:body.notes},tx,`ui:${key}`))); }
+    try {const body=accountCreditInput.parse(req.body||{});const receivedAt=body.receivedAt?new Date(body.receivedAt):new Date();if(Number.isNaN(receivedAt.getTime()))return jsonError(res,400,'Invalid received date');const requestKey=String(req.headers['idempotency-key']||'').trim();if(!requestKey)return res.status(400).json({message:'Idempotency-Key header is required',code:'IDEMPOTENCY_KEY_REQUIRED'});
+      return res.json(await db.transaction(tx=>operations.execute(record.id,staffActorFromRequest(req),{customerId:req.params.customerId,amountCents:body.amountCents,receivedMethod:body.receivedMethod,receivedAt:receivedAt.toISOString(),reference:body.reference,notes:body.notes,requestKey},tx)));}
     catch (error: any) { return res.status(error?.statusCode || (error instanceof z.ZodError ? 400 : 500)).json({ message: error?.message || "Unable to record customer funds.", code: error?.code }); }
   });
   app.post("/api/customers/:customerId/account-credit/issue", isAuthenticated, tenantContext, isAdmin, async (req: any, res) => {
-    try { const organizationId = getRequestOrganizationId(req); const actorUserId = getUserId(req.user); if (!organizationId || !actorUserId) return jsonError(res, 401, "Missing organization or user context"); const body = accountCreditInput.extend({ reason: z.string().min(1).max(100) }).parse(req.body || {}); const key = String(req.headers['idempotency-key'] || '').trim(); if (!key) return res.status(400).json({ message: "Idempotency-Key header is required", code: "IDEMPOTENCY_KEY_REQUIRED" }); return res.json(await db.transaction(tx=>issueFunds(staffActorFromRequest(req),{customerId:req.params.customerId,amountCents:body.amountCents,reason:body.reason,notes:body.notes,reference:body.reference,sourceInvoiceId:body.sourceInvoiceId},tx,`ui:${key}`))); }
+    try {const body=accountCreditInput.extend({reason:z.string().min(1).max(100)}).parse(req.body||{});const requestKey=String(req.headers['idempotency-key']||'').trim();if(!requestKey)return res.status(400).json({message:'Idempotency-Key header is required',code:'IDEMPOTENCY_KEY_REQUIRED'});
+      return res.json(await db.transaction(tx=>operations.execute(issue.id,staffActorFromRequest(req),{customerId:req.params.customerId,amountCents:body.amountCents,reason:body.reason,notes:body.notes,reference:body.reference,sourceInvoiceId:body.sourceInvoiceId,requestKey},tx)));}
     catch (error: any) { return res.status(error?.statusCode || (error instanceof z.ZodError ? 400 : 500)).json({ message: error?.message || "Unable to issue customer credit.", code: error?.code }); }
   });
   app.post("/api/customers/:customerId/account-credit/:creditId/reverse", isAuthenticated, tenantContext, isAdmin, async (req: any, res) => {
-    try { const organizationId = getRequestOrganizationId(req); const actorUserId = getUserId(req.user); if (!organizationId || !actorUserId) return jsonError(res, 401, "Missing organization or user context"); const body = z.object({ reason: z.string().min(1).max(5000) }).parse(req.body || {}); return res.json(await reverseCustomerCredit({ organizationId, customerId: req.params.customerId, creditId: req.params.creditId, actorUserId, reason: body.reason })); }
+    try { const body = z.object({reason:z.string().min(1).max(5000)}).parse(req.body||{}); return res.json(await db.transaction(tx=>operations.execute(reverseLot.id,staffActorFromRequest(req),{...req.params,reason:body.reason},tx))); }
     catch (error: any) { return res.status(error?.statusCode || (error instanceof z.ZodError ? 400 : 500)).json({ message: error?.message || "Unable to reverse customer credit.", code: error?.code }); }
   });
   app.post("/api/customers/:customerId/account-credit-applications/:applicationId/reverse", isAuthenticated, tenantContext, isAdmin, async (req: any, res) => {
-    try { const organizationId = getRequestOrganizationId(req); const actorUserId = getUserId(req.user); if (!organizationId || !actorUserId) return jsonError(res, 401, "Missing organization or user context"); const body = z.object({ reason: z.string().min(1).max(5000) }).parse(req.body || {}); return res.json(await reverseCustomerCreditApplication({ organizationId, customerId: req.params.customerId, applicationId: req.params.applicationId, actorUserId, reason: body.reason })); }
+    try { const body = z.object({reason:z.string().min(1).max(5000)}).parse(req.body||{}); return res.json(await withOperationalEventScope(()=>db.transaction(tx=>operations.execute(reverseAllocation.id,staffActorFromRequest(req),{...req.params,reason:body.reason},tx)),{origin:'staff'})); }
     catch (error: any) { return res.status(error?.statusCode || (error instanceof z.ZodError ? 400 : 500)).json({ message: error?.message || "Unable to reverse credit application.", code: error?.code }); }
   });
 
@@ -218,15 +220,7 @@ export function registerCustomerRelationsRoutes(
       }
       const actorUserId = getUserId(req.user);
       if (!actorUserId) return jsonError(res, 401, "Authenticated user is required");
-      const basic = basicContactCreate.safeParse({ customerId, contact: contactFields, isBilling, portalAccessRole });
-      const contact = basic.success ? await db.transaction(tx => operations.execute(createContact.id, staffActorFromRequest(req), basic.data, tx)) : await canonicalCustomerContactOperations.createContact({
-        organizationId,
-        actorUserId,
-        customerId,
-        contact: contactFields,
-        isBilling,
-        portalAccessRole,
-      });
+      const contact = await db.transaction(tx=>operations.execute(createContact.id,staffActorFromRequest(req),{customerId,contact:contactFields,isBilling,portalAccessRole},tx));
       res.json(contact);
     } catch (error) {
       if (error instanceof z.ZodError) {
@@ -258,14 +252,7 @@ export function registerCustomerRelationsRoutes(
       }
       const actorUserId = getUserId(req.user);
       if (!actorUserId) return jsonError(res, 401, "Authenticated user is required");
-      const basic = basicContactCreate.safeParse({ customerId, contact: contactFields, portalAccessRole });
-      const contact = basic.success ? await db.transaction(tx => operations.execute(createContact.id, staffActorFromRequest(req), basic.data, tx)) : await canonicalCustomerContactOperations.createContact({
-        organizationId,
-        actorUserId,
-        customerId,
-        contact: contactFields,
-        portalAccessRole,
-      });
+      const contact = await db.transaction(tx=>operations.execute(createContact.id,staffActorFromRequest(req),{customerId,contact:contactFields,portalAccessRole},tx));
       res.json(contact);
     } catch (error) {
       if (error instanceof z.ZodError) {
@@ -394,16 +381,8 @@ export function registerCustomerRelationsRoutes(
       const { relationshipCustomerId, isBilling, ...contactPatch } = contactData;
       const actorUserId = getUserId(req.user);
       if (!actorUserId) return jsonError(res, 401, "Authenticated user is required");
-      const contact = !relationshipCustomerId && isBilling === undefined && contactFields.safeParse(contactPatch).success
-        ? await db.transaction(tx => operations.execute(contactProfile.id, staffActorFromRequest(req), { contactId: req.params.id, patch: contactPatch }, tx))
-        : await canonicalCustomerContactOperations.updateContact({
-        organizationId,
-        actorUserId,
-        contactId: req.params.id,
-        patch: contactPatch,
-        customerId: relationshipCustomerId,
-        isBilling,
-      });
+      const {organizationId:_org,customerId:_legacyCompany,...patch}=contactPatch;
+      const contact=await db.transaction(tx=>operations.execute(contactProfile.id,staffActorFromRequest(req),{contactId:req.params.id,patch,relationshipCustomerId,isBilling},tx));
       res.json(contact);
     } catch (error) {
       if (error instanceof z.ZodError) {
@@ -534,11 +513,7 @@ export function registerCustomerRelationsRoutes(
       });
       const {userId:_user,customerId,...transactionFields}=transactionData;
       const args={customerId,transaction:transactionFields};
-      const transaction = addLedger.input.safeParse(args).success ? await db.transaction(tx=>operations.execute(addLedger.id,staffActorFromRequest(req),args,tx)) : await storage.createCustomerCreditTransactionForOrganization(
-        organizationId,
-        req.params.customerId,
-        transactionData,
-      );
+      const transaction=await db.transaction(tx=>operations.execute(addLedger.id,staffActorFromRequest(req),args,tx));
       if (!transaction) return jsonError(res, 404, "Customer not found");
       res.json(transaction);
     } catch (error) {
@@ -556,12 +531,8 @@ export function registerCustomerRelationsRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return jsonError(res, 500, "Missing organization context");
       const transactionData = updateCustomerCreditTransactionSchema.parse(req.body);
-      const args={transactionId:req.params.id,patch:transactionData};
-      const transaction = editLedger.input.safeParse(args).success ? await db.transaction(tx=>operations.execute(editLedger.id,staffActorFromRequest(req),args,tx)) : await storage.updateCustomerCreditTransactionForOrganization(
-        organizationId,
-        req.params.id,
-        transactionData,
-      );
+      const {customerId:_ignored,userId:recordedAuthorId,...patch}=transactionData;
+      const transaction=await db.transaction(tx=>operations.execute(editLedger.id,staffActorFromRequest(req),{transactionId:req.params.id,patch,recordedAuthorId},tx));
       if (!transaction) return jsonError(res, 404, "Customer credit transaction not found");
       res.json(transaction);
     } catch (error) {
@@ -584,15 +555,8 @@ export function registerCustomerRelationsRoutes(
         return res.status(400).json({ message: "Amount, type, and reason are required" });
       }
 
-      const args={customerId:req.params.customerId,amount:parseFloat(amount),type,reason};
-      const customer = adjustBalance.input.safeParse(args).success ? await db.transaction(tx=>operations.execute(adjustBalance.id,staffActorFromRequest(req),args,tx)) : await storage.updateCustomerBalance(
-        organizationId,
-        req.params.customerId,
-        parseFloat(amount),
-        type,
-        reason,
-        userId!
-      );
+      const args={customerId:req.params.customerId,amount:parseFloat(amount),type:type==='credit'?'credit':'debit',reason};
+      const customer=await db.transaction(tx=>operations.execute(adjustBalance.id,staffActorFromRequest(req),args,tx));
       res.json(customer);
     } catch (error) {
       console.error("Error applying credit to customer:", error);

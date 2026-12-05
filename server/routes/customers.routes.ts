@@ -36,6 +36,7 @@ import {
   updateCustomerProductionFolderReferenceSchema,
 } from "@shared/schema";
 import { CustomerProductionFolderReferenceRepository, customerProductionFolderReferenceRepository } from "../storage/customerProductionFolderReference.repo";
+import { mergeSelectableFields } from '../services/customerCanonicalIdentityService';
 import {
   CustomerIdentityConflictError,
   getCustomerMergePreview,
@@ -46,11 +47,11 @@ import {
   CanonicalCustomerContactError,
   canonicalCustomerContactOperations,
 } from "../services/customers/canonicalCustomerContactOperations";
-import { customerList, customerDetail, customerProfile, profileFields, customerCommercial, customerFolder } from '../operations/customers';
+import { customerList, customerDetail, customerProfile, profileFields, authorizeProfileReferences, customerCommercial, customerFolder } from '../operations/customers';
 import { staffOperationsFor, staffActorFromRequest, StaffOperationError, defineStaffProtected, defineStaffRead, type StaffOperationTransaction } from '../operations';
 import { CustomersRepository } from '../storage/customers.repo';
 import { createHash } from 'node:crypto';
-import { createCustomer, basicCustomerCreate, mergePreview, mergeDuplicate, mergeSelected, deleteCustomer } from '../operations/customerMaintenance';
+import { createCustomer, basicCustomerCreate, mergePreview, mergeDuplicate, mergeSelected, deleteCustomer, deleteImpact } from '../operations/customerMaintenance';
 import { withOperationalEventScope } from '../services/operationalDependencyEvents';
 import { canManageCustomerCommercialConfiguration as canManageCustomerCommercialConfigurationAccess } from "../services/customerCommercialConfigurationAccess";
 import {
@@ -379,13 +380,19 @@ export function registerCustomerRoutes(
     }
   });
 
+  operations.register(deleteImpact);
+  app.get('/api/customers/:id/delete-impact',isAuthenticated,tenantContext,isAdmin,async(req:any,res)=>{
+    try {return res.json(await operations.read(deleteImpact.id,staffActorFromRequest(req),{customerId:req.params.id,page:Number(req.query.page??1),manifest:req.query.manifest}));}
+    catch(e){return res.status(e instanceof StaffOperationError?e.status:500).json({message:e instanceof StaffOperationError?e.message:'Unable to review customer deletion'});}
+  });
   app.delete("/api/customers/:id", isAuthenticated, tenantContext, isAdmin, async (req: any, res) => {
     try {
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-      res.json(await db.transaction(tx=>operations.execute(deleteCustomer.id,staffActorFromRequest(req),{customerId:req.params.id},tx)));
+      res.json(await db.transaction(tx=>operations.execute(deleteCustomer.id,staffActorFromRequest(req),{customerId:req.params.id,manifest:req.body?.manifest},tx)));
     } catch (error) {
       console.error("Error deleting customer:", error);
+      if(error instanceof StaffOperationError)return res.status(error.status).json({message:error.message});
       res.status(500).json({ message: "Failed to delete customer" });
     }
   });
@@ -424,7 +431,9 @@ export function registerCustomerRoutes(
       if (!actorUserId) return res.status(401).json({ success: false, error: { code: "ACTOR_REQUIRED", message: "Authenticated user is required" } });
       const input = customerMergeSchema.parse(req.body ?? {});
       const {reviewed,...args}=input;
-      const result = reviewed && mergeSelected.input.safeParse(args).success ? await withOperationalEventScope(()=>db.transaction(tx=>operations.execute(mergeSelected.id,staffActorFromRequest(req),args,tx)),{origin:'staff'}) : await mergeCustomers({ organizationId, actorUserId, ...input });
+      // Native merge ignores unselectable fields rather than accepting arbitrary DB columns.
+      args.fieldChoices=Object.fromEntries(Object.entries(args.fieldChoices).filter(([key])=>(mergeSelectableFields as readonly string[]).includes(key)));
+      const result = await withOperationalEventScope(()=>db.transaction(tx=>operations.execute(mergeSelected.id,staffActorFromRequest(req),args,tx)),{origin:'staff'});
       return res.json({ success: true, data: result });
     } catch (error) {
       if (error instanceof z.ZodError) return res.status(400).json({ success: false, error: { code: "VALIDATION_ERROR", message: fromZodError(error).message } });
@@ -451,14 +460,7 @@ export function registerCustomerRoutes(
       }
 
       const input = mergeSchema.parse(req.body || {});
-      const result = input.reviewed ? await withOperationalEventScope(()=>db.transaction(tx=>operations.execute(mergeDuplicate.id,staffActorFromRequest(req),{survivorCustomerId:req.params.survivorId,duplicateCustomerId:input.duplicateCustomerId,reason:input.reason},tx)),{origin:'staff'}) : await mergeDuplicateCustomers({
-        organizationId,
-        survivorCustomerId: String(req.params.survivorId),
-        duplicateCustomerId: input.duplicateCustomerId,
-        reviewed: input.reviewed,
-        reason: input.reason,
-        actorUserId: req.user?.id ?? null,
-      });
+      const result = await withOperationalEventScope(()=>db.transaction(tx=>operations.execute(mergeDuplicate.id,staffActorFromRequest(req),{survivorCustomerId:req.params.survivorId,...input},tx)),{origin:'staff'});
 
       return res.json({ success: true, data: result });
     } catch (error) {
@@ -635,7 +637,7 @@ export function registerCustomerRoutes(
   const formInput=z.object({customerId:z.string().min(1),profile:profileFields.optional(),paymentTerms:z.enum(['due_on_receipt','net_15','net_30','net_45','custom']).optional(),creditLimit:z.number().finite().min(0).optional(),localCompanyFolderPath:z.string().max(2048).nullable().optional()}).strict();
   const editForm=defineStaffProtected({id:'customers.edit_form',version:'1',description:'Save customer profile, folder reference and optional commercial changes together.',
     transports:[{method:'PATCH',path:'/api/customers/:id'}],available:()=>true,input:formInput,effects:['Apply selected profile and payment terms with the profile audit, save selected production reference, and record any credit-limit change with its own audit.'],
-    authorize(a,i){if(i.profile===undefined&&i.paymentTerms===undefined&&i.localCompanyFolderPath===undefined&&i.creditLimit===undefined)throw new StaffOperationError(400,'Provide a customer change.');
+    async authorize(a,i,tx){if(i.profile)await authorizeProfileReferences(a,i.profile,tx);if(i.profile===undefined&&i.paymentTerms===undefined&&i.localCompanyFolderPath===undefined&&i.creditLimit===undefined)throw new StaffOperationError(400,'Provide a customer change.');
       if((i.paymentTerms!==undefined||i.creditLimit!==undefined)&&!canManageCustomerCommercialConfiguration(a.organizationRole))throw new StaffOperationError(403,'Owner or Admin required for commercial configuration.');},
     async preview(a,i,tx){const q=(tx??db).select().from(customers).where(and(eq(customers.organizationId,a.organizationId),eq(customers.id,i.customerId)));const [row]=await(tx?q.for('update'):q);if(!row)throw new StaffOperationError(404,'Customer not found');
       const patch={...i.profile,...(i.paymentTerms===undefined?{}:{paymentTerms:i.paymentTerms})};const before=Object.fromEntries(Object.keys(patch).map(k=>[k,row[k as keyof typeof row]]));const folder=i.localCompanyFolderPath===undefined?null:await setFolder.preview(a,{customerId:i.customerId,pathOrUri:i.localCompanyFolderPath},tx);
@@ -797,16 +799,16 @@ export function registerCustomerRoutes(
   async function applyCsv(organizationId:string,csvData:string,dryRun:boolean,tx?:StaffOperationTransaction) {
     const {changes,skipped,rowErrors}=parseCustomerCsv(csvData);
     let created=0,updated=0;
-    const writer=tx?new CustomersRepository(tx as any):storage;
     for(const change of changes){
       try {
-        if ('update' in change) {if (!dryRun) await writer.updateCustomer(organizationId,change.customerId,change.update);updated++;}
-        else {if (!dryRun) await writer.createCustomerWithPrimaryContact(organizationId,{customer:change.create,primaryContact:null});created++;}
-      } catch(error:any) {if(tx)throw error;rowErrors.push({row:change.row,message:error.message||'Unknown error'});}
+        if(!dryRun){if(!tx)throw new Error('Customer CSV execution requires a transaction');await tx.transaction(async rowTx=>{const writer=new CustomersRepository(rowTx as any);
+          if('update' in change)await writer.updateCustomer(organizationId,change.customerId,change.update);else await writer.createCustomerWithPrimaryContact(organizationId,{customer:change.create,primaryContact:null});});}
+        if('update' in change)updated++;else created++;
+      } catch(error:any) {rowErrors.push({row:change.row,message:error.message||'Unknown error'});}
     }
     return {message:dryRun?'Customer import validated':'Customers imported successfully',imported:{created,updated,skipped},errors:rowErrors.sort((a,b)=>a.row-b.row)};
   }
-  const csvInput=z.object({csvData:z.string().min(1).max(24000)}).strict();
+  const csvInput=z.object({csvData:z.string().min(1)}).strict();
   const csvPolicy={input:csvInput,transports:[{method:'POST',path:'/api/customers/import'}] as const,
     available:(a:{organizationRole:string|null})=>canManageCustomerCommercialConfiguration(a.organizationRole),authorize:()=>{}};
   const csvValidate=defineStaffRead({...csvPolicy,id:'customers.validate_csv',description:'Validate a customer CSV without applying changes.', read:(a,i)=>applyCsv(a.organizationId,i.csvData,true)});
@@ -828,8 +830,7 @@ export function registerCustomerRoutes(
     try {
       const organizationId=getRequestOrganizationId(req);if(!organizationId)return res.status(500).json({message:'Missing organization context'});
       const {csvData,dryRun}=req.body??{};if(typeof csvData!=='string'||!csvData)return res.status(400).json({message:'CSV data is required'});
-      // Native imports preserve per-row success/failure and support larger files. Review execution is all-or-nothing.
-      res.json(dryRun && csvInput.safeParse({csvData}).success ? await operations.read(csvValidate.id,staffActorFromRequest(req),{csvData}) : await applyCsv(organizationId,csvData,!!dryRun));
+      res.json(dryRun ? await operations.read(csvValidate.id,staffActorFromRequest(req),{csvData}) : await db.transaction(tx=>operations.execute(csvApply.id,staffActorFromRequest(req),{csvData},tx)));
     } catch (error) {
       if(error instanceof StaffOperationError)return res.status(error.status).json({message:error.message,...('errors' in error?{errors:error.errors}:{})});
       console.error('Error importing customers:', error);
