@@ -2,6 +2,9 @@
 // registration never covers a write. Selectors are exact and scoped to their registrar.
 // Format: owner.intent [GET/POST/...:variant] /relative-path. No catch-all selectors.
 export const reviewed = [];
+reviewed.push({id:'orders.pdf',variant:'download',registrar:'server/operations/orderDocuments.ts',transport:'GET /api/orders/:id/pdf'});
+reviewed.push({id:'orders.traveler',variant:'render',registrar:'server/operations/orderDocuments.ts',transport:'GET /api/orders/:orderId/traveler'},
+  {id:'orders.packing_slip',variant:'generate',registrar:'server/operations/orderDocuments.ts',transport:'POST /api/orders/:orderId/packing-slip'});
 function group(registrar, prefix, lines) {
   for (const line of lines.trim().split('\n')) {
     const [id, variants, suffix] = line.trim().split(/\s+/);
@@ -20,12 +23,9 @@ orders.records GET:detail,PATCH:edit,DELETE:delete /orders/:id
 orders.open_count GET:count /orders/open-count
 orders.deadlines GET:context /orders/deadline-context
 orders.credit_hold POST:override /orders/:id/credit-override
-orders.pdf GET:download /orders/:id/pdf
 orders.proof_policy PATCH:update /orders/:orderId/proof-policy
 orders.proof_recipients GET:list /orders/:orderId/proof-recipients
-orders.traveler GET:render /orders/:orderId/traveler
 orders.traveler POST:print /orders/:orderId/traveler-print
-orders.packing_slip POST:generate /orders/:orderId/packing-slip
 orders.production POST:route_eligible_lines /orders/:orderId/route-eligible-line-items
 orders.production POST:complete /orders/:orderId/complete-production
 orders.lifecycle POST:transition /orders/:orderId/transition

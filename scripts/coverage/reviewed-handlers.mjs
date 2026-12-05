@@ -740,8 +740,8 @@ prepress.workflow.return_to_prepress findActiveJobForLineItem insertPrepressTime
 `);
 add('prepressFiles',`
 prepress.files.stage_original stagePrepressOriginal
-prepress.files.job_archive sendScopedFileArchive resolveLineItemProductionArtwork
-prepress.files.run_archive sendScopedFileArchive !resolveLineItemProductionArtwork
+prepress.files.job_archive sendScopedFileArchive jobArchive
+prepress.files.run_archive sendScopedFileArchive runArchive
 prepress.files.download downloadLineItemFile
 production.jobs.download_file downloadProductionFileForJob
 `);
@@ -919,8 +919,8 @@ artwork.rename.check_enabled GET isEnabled middleware.assertInternalUser !path.r
 artwork.rename.download_helper GET isEnabled middleware.assertInternalUser path.resolve
 `);
 add('system',`
-organization.system.status getRuntimeEnvironmentSummary isThumbnailGenerationEnabled
-organization.system.environment getRuntimeEnvironmentSummary !isThumbnailGenerationEnabled
+organization.system.status readSystemStatus req.get:host req.get:origin
+organization.system.environment readSystemEnvironment req.get:host req.get:origin
 `);
 add('productionJobs',`
 production.jobs.assign_printer bodySchema.safeParse appendEvent update:productionJobs !isCanceledOrder !transitionToStation
