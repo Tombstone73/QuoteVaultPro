@@ -11,6 +11,7 @@ import { afterOperationalCommit, withOperationalEventScope } from '../services/o
 import { defineStaffProtected, defineStaffRead, staffActorFromRequest, staffOperationsFor, StaffOperationError, type StaffOperationRegistry, type StaffOperationActor, type StaffOperationTransaction } from './index';
 import { fingerprint } from './readEvidence';
 import { recordTarget, runRecordAction, type RecordAction } from '../services/quickbooksRecordSync';
+import * as inspect from './quickbooksInspection';
 
 const base = '/api/integrations/quickbooks';
 const empty = z.object({}).strict();
@@ -24,7 +25,8 @@ export async function executeNativeQuickBooks(app:Express,req:Request,name:strin
   const ops=staffOperationsFor(app),a=staffActorFromRequest(req);
   const r=await withOperationalEventScope(()=>db.transaction(tx=>ops.execute(`quickbooks.${name}`,a,input,tx)),{origin:'staff'}) as {jobId?:string;outcome?:string};
   if(!r.jobId)return {state:'completed',result:r};
-  return await ops.read('quickbooks.submission_result',a,{id:r.jobId}) as {jobId:string;state:string;result?:{outcome?:string}};
+  const receipt=await ops.read('quickbooks.submission_result',a,{id:r.jobId}) as {jobId:string;state:string;result?:{outcome?:string}};
+  return {...receipt,browser:receipt.state==='completed'?inspect.browserReply(r):undefined};
 }
 
 function policy(developer:boolean,staff=false) {
@@ -116,7 +118,7 @@ export function registerQuickBooksControls(registry:StaffOperationRegistry, sync
   // Both the commit callback and the restart sweep use a committed compare-and-set before provider I/O.
   const staged = sql`${jobs.payloadJson}->>'kind'='qb_staff_v1' and ${jobs.payloadJson}->>'state'='staged'`;
   const handlers = new Map<string,(a:Actor,request:unknown,revision:string)=>Promise<unknown>>();
-  async function deliver(organizationId:string,id:string) {
+  async function deliver(organizationId:string,id:string,ticket?:object) {
     const scope=and(jobScope(organizationId),eq(jobs.id,id),eq(jobs.status,'processing'));
     const [claim]=await db.update(jobs).set({payloadJson:sql`${jobs.payloadJson} || '{"state":"claimed"}'::jsonb`,updatedAt:new Date()})
       .where(and(scope,staged)).returning({payload:jobs.payloadJson});
@@ -128,8 +130,11 @@ export function registerQuickBooksControls(registry:StaffOperationRegistry, sync
       const handler=handlers.get(p.operation);
       if(!handler || p.request===undefined)throw new Error('Unrecoverable submission');
       const actor={organizationId,userId:p.actor,organizationRole:p.role,permissions:[]};
-      const result=resultSchema.parse(await handler(actor,p.request,p.revision));
+      const outcome=await handler(actor,p.request,p.revision) as object;
+      const result=resultSchema.parse(outcome);
       await db.update(jobs).set({status:'synced',updatedAt:new Date(),payloadJson:sql`${marker} || ${JSON.stringify({state:'completed',result})}::jsonb`}).where(owned);
+      const reply=inspect.browserReply(outcome);
+      if(ticket && reply)inspect.attachReply(ticket,reply);
     } catch {
       // If completion committed but its acknowledgement was lost, do not overwrite that receipt.
       await db.update(jobs).set({status:'error',updatedAt:new Date(),payloadJson:sql`${marker} || '{"state":"not_confirmed"}'::jsonb`}).where(owned);
@@ -140,7 +145,9 @@ export function registerQuickBooksControls(registry:StaffOperationRegistry, sync
     const access=isRecord?tenantStaff:developer?dev:qbAdmin;
     async function prepare(a:Actor,i:z.output<S>,tx?:Tx) {
       const conn=await qb.getActiveConnection(a.organizationId,tx);
-      if(!conn && !isRecord && name!=='disconnect') throw new StaffOperationError(409,'QuickBooks not connected');
+      if(name==='import_invoices')inspect.resolveInvoiceImport(inspect.invoiceImportInput.parse(i));
+      const inspection=['preview_invoices','preview_customers','import_invoices','debug_customer','debug_invoice','debug_customer_search'].includes(name);
+      if(!conn && !inspection && !isRecord && name!=='disconnect') throw new StaffOperationError(409,'QuickBooks not connected');
       const policy=await syncPolicy(a.organizationId,tx);
       const target=isRecord?await recordTarget(a,i.id,name as RecordAction,tx):null;
       if(target?.payment && !conn && !target.payment.externalAccountingId && target.payment.syncStatus!=='synced')throw new StaffOperationError(409,'QuickBooks not connected');
@@ -165,8 +172,9 @@ export function registerQuickBooksControls(registry:StaffOperationRegistry, sync
         }
         const marker={kind:'qb_staff_v1',operation:name,actor:a.userId,role:a.organizationRole,revision,request:input.parse(i),...(targetKey&&{targetKey})};
         const [job]=await tx.insert(jobs).values({organizationId:a.organizationId,provider:'quickbooks',resourceType:resource,direction,status:'processing',payloadJson:{...marker,state:'staged'}}).returning({id:jobs.id});
-        afterOperationalCommit(()=>deliver(a.organizationId,job.id));
-        return {jobId:job.id,status:'staged'};
+        const ticket={jobId:job.id,status:'staged'};
+        afterOperationalCommit(()=>deliver(a.organizationId,job.id,ticket));
+        return ticket;
       }}));
   }
   stage('invoice_retry','/api/invoices/:id/retry-qb-sync',targetId,'Retry an approved invoice sync and record the outcome.','invoices','push',(a,i)=>runRecordAction(a,i.id,'invoice_retry'));
@@ -178,16 +186,12 @@ export function registerQuickBooksControls(registry:StaffOperationRegistry, sync
   for(const [name,path] of [['flush','/flush'],['trigger','/jobs/trigger']]) stage(name,path,empty,name==='trigger'?'Process pending tenant jobs according to the organization sync policy.':'Run one bounded tenant queue pass respecting the stability window.','invoices','push',async a=>{
     if(name==='trigger' && await syncPolicy(a.organizationId)!=='queue_only'){await worker.triggerJobProcessing(a.organizationId);return {triggered:true};}
     const r=await queue.runQuickBooksSyncWorkerForOrg({organizationId:a.organizationId,stabilityWindowMs:queue.getQuickBooksSyncStabilityWindowMs(),limitPerRun:workerLimit(),ignoreStabilityWindow:false,includeFailed:true,log:false});return {invoices:r.invoices,payments:r.payments};});
-  stage('preview_invoices','/import-preview/invoices',z.object({scope:z.enum(['open_ar','historical','all_unsynced']).default('open_ar'),page:z.number().int().positive().default(1),pageSize:z.union([z.literal(25),z.literal(50),z.literal(100),z.literal(200)]).default(50)}).strict(),'Fetch a bounded invoice classification preview.','invoices','pull',async(a,i)=>{
-    const r=await qb.fetchQBInvoicePreviewPage({...i,organizationId:a.organizationId,includeReferenceDebug:false});return {rows:r.rows.map(({qbInvoiceId,classification,canImport})=>({qbInvoiceId,classification,canImport}))};},false,'GET');
-  stage('import_invoices','/import/invoices',z.object({invoices:z.array(z.object({qbId:key,classification:z.enum(['open_ar','historical','skip'])}).strict()).min(1).max(100)}).strict(),'Import selected invoice snapshots with reviewed classifications.','invoices','pull',async(a,i)=>{
-    const modes=Object.fromEntries(i.invoices.map(row=>[row.qbId,row.classification]));const ids=Object.keys(modes).filter(id=>modes[id]!=='skip');
-    if(!ids.length)return {skipped:i.invoices.length};
-    const {created,updated,skipped,excluded,failed,importedOpenAr,importedHistorical}=await qb.importQBInvoicesByIds(a.organizationId,ids,'auto',a.userId,modes);return {created,updated,skipped,excluded,failed,importedOpenAr,importedHistorical};});
-  stage('preview_customers','/import-preview/customers',empty,'Fetch customer import counts without contact details.','customers','pull',async a=>{const r=await qb.fetchQBCustomersForPreview(a.organizationId);return {total:r.length,needsReview:r.filter(c=>c.contactNeedsReview).length};},false,'GET');
-  stage('debug_invoice','/debug/invoice/:invoiceNumber',z.object({invoiceNumber:key}).strict(),'Check whether a QuickBooks invoice number exists.','invoices','pull',async(a,i)=>({found:!!await qb.fetchQBInvoiceByNumber(a.organizationId,i.invoiceNumber)}),true,'GET');
-  stage('debug_customer','/debug/customer/:customerId',z.object({customerId:key}).strict(),'Check whether a QuickBooks customer ID exists.','customers','pull',async(a,i)=>({found:!!await qb.fetchQBCustomerForInspection(a.organizationId,i.customerId)}),true,'GET');
-  stage('debug_customer_search','/debug/customer-search',z.object({q:key}).strict(),'Search QuickBooks customers for matching IDs only.','customers','pull',async(a,i)=>({ids:(await qb.searchQBCustomersForInspection(a.organizationId,i.q)).slice(0,50).map(row=>row.qbCustomerId)}),true,'GET');
+  stage('preview_invoices','/import-preview/invoices',inspect.previewInput,'Fetch a bounded invoice classification preview.','invoices','pull',(a,i)=>inspect.invoicePreview(a.organizationId,i),false,'GET');
+  stage('import_invoices','/import/invoices',inspect.invoiceImportInput,'Import selected invoice snapshots with reviewed classifications.','invoices','pull',(a,i)=>inspect.importInvoices(a.organizationId,a.userId,i));
+  stage('preview_customers','/import-preview/customers',empty,'Fetch customer import counts without contact details.','customers','pull',a=>inspect.customerPreview(a.organizationId),false,'GET');
+  stage('debug_invoice','/debug/invoice/:invoiceNumber',z.object({invoiceNumber:key,rawOnly:z.boolean().optional()}).strict(),'Inspect a QuickBooks invoice number.','invoices','pull',(a,i)=>inspect.invoiceLookup(a.organizationId,i.invoiceNumber,i.rawOnly),true,'GET');
+  stage('debug_customer','/debug/customer/:customerId',z.object({customerId:key}).strict(),'Inspect a QuickBooks customer ID.','customers','pull',(a,i)=>inspect.customerLookup(a.organizationId,i.customerId),true,'GET');
+  stage('debug_customer_search','/debug/customer-search',z.object({q:key}).strict(),'Search QuickBooks customers.','customers','pull',(a,i)=>inspect.customerSearch(a.organizationId,i.q),true,'GET');
   return async function recoverUnclaimedSubmissions() {
     const rows=await db.select({id:jobs.id,org:jobs.organizationId}).from(jobs)
       .where(and(eq(jobs.provider,'quickbooks'),eq(jobs.status,'processing'),staged)).orderBy(jobs.createdAt,jobs.id).limit(10);

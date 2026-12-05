@@ -1,21 +1,27 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { expect, test } from '@jest/globals';
+import { expect, jest, test } from '@jest/globals';
+jest.unstable_mockModule('../quickbooksService',()=>({}));
 
 const read = (relativePath: string) => fs.readFileSync(path.join(process.cwd(), relativePath), 'utf8');
 
-test('invoice preview is scope-filtered and bounded before it reaches the browser', () => {
+test('invoice preview is scope-filtered and bounded before it reaches the browser', async () => {
   const service = read('server/quickbooksService.ts');
-  const routes = read('server/routes/quickbooks.routes.ts');
-
-  expect(routes).toContain("scope must be one of: open_ar, historical, all_unsynced");
-  expect(routes).toContain("pageSize must be one of: 25, 50, 100, 200");
-  expect(routes).toContain('fetchQBInvoicePreviewPage');
+  const {previewInput}=await import('../operations/quickbooksInspection');
+  expect(previewInput.safeParse({scope:'invalid'}).success).toBe(false);
+  expect(previewInput.safeParse({pageSize:201}).success).toBe(false);
   expect(service).toContain("WHERE Balance > '0'");
   expect(service).toContain("WHERE Balance <= '0'");
   expect(service).toContain('STARTPOSITION ${startPosition} MAXRESULTS ${pageSize}');
   expect(service).toContain('const rows = allRows.filter((row) => !row.alreadyImported);');
   expect(service).not.toContain('fetchQBInvoicesForPreview');
+});
+
+test('both import formats reject batches over 100',async()=>{
+  const {invoiceImportInput}=await import('../operations/quickbooksInspection');
+  const ids=Array.from({length:101},(_,i)=>String(i));
+  expect(invoiceImportInput.safeParse({quickBooksInvoiceIds:ids,mode:'auto'}).success).toBe(false);
+  expect(invoiceImportInput.safeParse({invoices:ids.map(qbId=>({qbId,classification:'open_ar'}))}).success).toBe(false);
 });
 
 test('preview selection starts empty and all selection/import actions are page-bounded', () => {
@@ -35,14 +41,6 @@ test('preview selection starts empty and all selection/import actions are page-b
   expect(page).toContain("new Set(invoicePreview.filter(r => r.canImport && !r.alreadyImported).map(r => r.qbInvoiceId))");
 });
 
-test('the import endpoint accepts no more than 100 explicit QuickBooks IDs', () => {
-  const routes = read('server/routes/quickbooks.routes.ts');
-
-  expect(routes).toContain('invoicesArray.length > 100');
-  expect(routes).toContain('rawIds.length > 100');
-  expect(routes).toContain('uniqueIds.length > 100');
-  expect(routes).toContain('importQBInvoicesByIds(organizationId, uniqueIds');
-});
 
 test('canonical source IDs, historical numbering, and financial snapshots remain on the existing importer path', () => {
   const service = read('server/quickbooksService.ts');

@@ -141,7 +141,7 @@ test('browser queue writes honor the shared transaction, validation and current 
   } finally { syncPolicy='queue_only'; }
 });
 
-test('customer preview returns native rows, but an aborted registered preview submission never fetches them', async () => {
+test('aborted customer preview and native request without a staff actor never fetch provider details', async () => {
   const app=express(), ops=await registry(app);
   await expect(withOperationalEventScope(async()=>{
     const result=await ops.execute('quickbooks.preview_customers',manager,{},store as any);
@@ -149,7 +149,6 @@ test('customer preview returns native rows, but an aborted registered preview su
     throw new Error('abort preview submission');
   })).rejects.toThrow('abort preview submission');
   expect(previewCustomers).not.toHaveBeenCalled();
-  const response=await request(app).get('/api/integrations/quickbooks/import-preview/customers').expect(200);
-  expect(response.body.data).toEqual([{qbCustomerId:'qb-1',contactNeedsReview:true}]);
-  expect(previewCustomers.mock.calls).toEqual([['tenant-a']]);
+  await request(app).get('/api/integrations/quickbooks/import-preview/customers').expect(403);
+  expect(previewCustomers).not.toHaveBeenCalled();
 });
