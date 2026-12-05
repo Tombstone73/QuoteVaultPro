@@ -2,6 +2,7 @@ import { and, eq, inArray } from "drizzle-orm";
 import { buildArtworkAllocationStatus } from "@shared/artworkAllocation";
 import { lineItemFiles, orderAttachments, orderAuditLog, orderLineItems, orders } from "@shared/schema";
 import { db } from "../db";
+import type { StaffOperationTransaction } from '../operations';
 
 type RepairResult = {
   retainedRelationshipIds: string[];
@@ -26,13 +27,13 @@ export async function repairArtworkRelationshipsForLineItem(args: {
   lineItemId: string;
   actorUserId: string;
   actorName: string;
-}): Promise<RepairResult> {
-  return db.transaction(async (tx) => {
+}, transaction?: StaffOperationTransaction, inspectOnly = false): Promise<RepairResult> {
+  const run = async (tx: StaffOperationTransaction): Promise<RepairResult> => {
     const [line] = await tx.select({ id: orderLineItems.id, quantity: orderLineItems.quantity })
       .from(orderLineItems)
       .innerJoin(orders, and(eq(orders.id, orderLineItems.orderId), eq(orders.organizationId, args.organizationId)))
       .where(and(eq(orderLineItems.id, args.lineItemId), eq(orderLineItems.orderId, args.orderId)))
-      .limit(1);
+      .limit(1).for('update');
     if (!line) throw Object.assign(new Error("Order line item not found."), { statusCode: 404 });
 
     const attachments = await tx.select({
@@ -78,7 +79,7 @@ export async function repairArtworkRelationshipsForLineItem(args: {
         unresolvedRelationshipIds.push(original.id);
       }
     }
-    if (retireIds.length > 0) {
+    if (!inspectOnly && retireIds.length > 0) {
       await tx.update(lineItemFiles).set({ status: "retired" }).where(inArray(lineItemFiles.id, retireIds));
     }
     const allocation = buildArtworkAllocationStatus({
@@ -92,7 +93,7 @@ export async function repairArtworkRelationshipsForLineItem(args: {
       ...(unresolvedRelationshipIds.length > 0 ? ["Ambiguous legacy artwork mirrors require an explicit admin selection."] : []),
       ...(allocation.valid ? [] : [allocation.issue ?? "Artwork allocation is unresolved."]),
     ];
-    await tx.insert(orderAuditLog).values({
+    if (!inspectOnly) await tx.insert(orderAuditLog).values({
       orderId: args.orderId, orderLineItemId: args.lineItemId, userId: args.actorUserId, userName: args.actorName,
       actionType: "artwork_relationship_repaired", fromStatus: null, toStatus: null,
       note: retireIds.length ? "Retired duplicate Order-artwork traceability mirrors." : "Artwork relationships inspected; no safe duplicate retirement was available.",
@@ -104,5 +105,6 @@ export async function repairArtworkRelationshipsForLineItem(args: {
       activeFinalFiles: finals.map((file) => file.id), allocationTotal: allocation.allocatedTotal,
       remainingBlockers, storageCleanup: { attempted: false, reason: "No storage object was deleted; retired relationships may remain referenced by production history." },
     };
-  });
+  };
+  return transaction ? run(transaction) : db.transaction(run);
 }

@@ -57,6 +57,7 @@ import { isFilePrefixToolsEnabled } from "../services/filePrefixTools";
 import {
   ArtworkSetOperationError,
   createArtworkSet,
+  resolveArtworkSetMembers,
   updateArtworkSetQuantity,
 } from "../services/artwork/artworkSetOperations";
 
@@ -196,22 +197,24 @@ export function registerOrderLineItemFileRoutes(
     }
   });
 
+  const repairInput = (actor: StaffOperationActor, i: z.infer<typeof target>) => ({ ...i, organizationId: actor.organizationId, actorUserId: actor.userId, actorName: actor.email || actor.userId });
+  const repair = defineStaffProtected({ id:'orderArtwork.repairRelationships', version:'1', input:target,
+    description:'Repair unambiguous duplicate original artwork relationships without deleting storage.',
+    transports:[{method:'POST',path:'/api/orders/:orderId/line-items/:lineItemId/repair-artwork-relationships'}],
+    available:a=>policy.available(a) && (a.organizationRole==='admin'||a.organizationRole==='owner'), authorize:authorizeReceipt,
+    effects:['Retire reviewed duplicate source mirrors and write an order audit entry; leave final art and bytes untouched'],
+    async preview(a,i,tx){ const result=await repairArtworkRelationshipsForLineItem(repairInput(a,i),tx,true); return {summary:`Repair ${result.retiredRelationshipIds.length} duplicate artwork relationships`,details:{...i,...result},revision:fingerprint(result)}; },
+    execute:(a,i,tx)=>repairArtworkRelationshipsForLineItem(repairInput(a,i),tx),
+  });
+  registry.register(repair);
   app.post("/api/orders/:orderId/line-items/:lineItemId/repair-artwork-relationships", isAuthenticated, tenantContext, async (req: any, res) => {
     try {
-      const organizationId = getRequestOrganizationId(req);
-      const actorUserId = getUserId(req.user);
-      const role = String(req.user?.role ?? req.user?.claims?.role ?? "").toLowerCase();
-      if (!organizationId || !actorUserId) return res.status(401).json({ error: "Authentication and organization context are required." });
-      if (role !== "owner" && role !== "admin") return res.status(403).json({ error: "Only owners and admins can repair artwork relationships." });
-      const result = await repairArtworkRelationshipsForLineItem({
-        organizationId,
-        orderId: String(req.params.orderId),
-        lineItemId: String(req.params.lineItemId),
-        actorUserId,
-        actorName: `${req.user.firstName || ""} ${req.user.lastName || ""}`.trim() || req.user.email,
-      });
+      const actor = staffActorFromRequest(req);
+      if (!repair.available(actor)) return res.status(403).json({error:'Only owners and admins can repair artwork relationships.'});
+      const result = await db.transaction(tx => registry.execute(repair.id,actor,req.params,tx));
       return res.json({ success: true, data: result });
     } catch (error: any) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({error:error.message});
       if (error?.statusCode === 404) return res.status(404).json({ error: error.message });
       console.error("[OrderLineItemFiles:REPAIR_ARTWORK_RELATIONSHIPS] Failed", error);
       return res.status(500).json({ error: "Failed to repair artwork relationships." });
@@ -708,22 +711,42 @@ export function registerOrderLineItemFileRoutes(
   // An Artwork Set is one finished output. Its quantity is deliberately
   // repeated on each member file for legacy projections, while the shared
   // allocation validator counts the set once.
+  const setTarget = target.extend({productionQuantity:z.number().int().positive()});
+  const groupTarget = setTarget.extend({productionGroupId:z.string().trim().min(1).max(200)});
+  const membersTarget = setTarget.extend({artworkIds:z.array(id).min(2).max(200)});
+  async function setPreview(a:StaffOperationActor,i:z.infer<typeof setTarget> & {artworkIds?:string[];productionGroupId?:string},tx?:StaffOperationTransaction){
+    const store=tx??db;
+    const lineQuery=store.select({id:orderLineItems.id}).from(orderLineItems).innerJoin(orders,and(eq(orders.id,orderLineItems.orderId),eq(orders.organizationId,a.organizationId))).where(and(eq(orderLineItems.orderId,i.orderId),eq(orderLineItems.id,i.lineItemId))).limit(1);
+    if(!(await(tx?lineQuery.for('update'):lineQuery)).length)throw new StaffOperationError(404,'Order line not found');
+    const q=store.select().from(lineItemArtwork).where(and(eq(lineItemArtwork.organizationId,a.organizationId),eq(lineItemArtwork.orderId,i.orderId),eq(lineItemArtwork.lineItemId,i.lineItemId),eq(lineItemArtwork.status,'current'))).orderBy(lineItemArtwork.id);
+    const rows=await(tx?q.for('update'):q);
+    const artworkIds=i.artworkIds??rows.filter(r=>r.allocationGroupId===i.productionGroupId).map(r=>r.id);
+    if(!artworkIds.length || (i.artworkIds && new Set(artworkIds).size!==artworkIds.length))throw new StaffOperationError(409,'Missing or duplicate artwork set members');
+    const members=await resolveArtworkSetMembers(store,{...i,organizationId:a.organizationId,artworkIds});
+    const canonicalIds=members.canonicalMembers.map(r=>r.id).sort();
+    const recordIds=members.canonicalMembers.map(r=>r.fileRecordId);
+    const mirrorsQuery=store.select({id:orderAttachments.id,quantity:orderAttachments.productionQuantity,group:orderAttachments.productionGroupId}).from(orderAttachments).where(and(eq(orderAttachments.orderId,i.orderId),eq(orderAttachments.orderLineItemId,i.lineItemId),inArray(orderAttachments.fileRecordId,recordIds))).orderBy(orderAttachments.id);
+    const mirrors=await(tx?mirrorsQuery.for('update'):mirrorsQuery);
+    const finalQuery=store.select({id:lineItemFiles.id,source:lineItemFiles.sourceOrderAttachmentId,quantity:lineItemFiles.productionQuantity,group:lineItemFiles.productionGroupId}).from(lineItemFiles).where(and(eq(lineItemFiles.organizationId,a.organizationId),eq(lineItemFiles.orderId,i.orderId),eq(lineItemFiles.lineItemId,i.lineItemId),eq(lineItemFiles.role,'final'),eq(lineItemFiles.status,'active'))).orderBy(lineItemFiles.id);
+    const finals=await(tx?finalQuery.for('update'):finalQuery);
+    const compatibilityIds=new Set(members.compatibilityRows.map((r:{id:string})=>r.id));
+    const details={...i,artworkIds,canonicalIds,mirrorIds:mirrors.map(r=>r.id),finalIds:finals.filter(r=>r.source&&compatibilityIds.has(r.source)).map(r=>r.id),previous:rows.filter(r=>canonicalIds.includes(r.id)).map(r=>({id:r.id,quantity:r.allocationQuantity,group:r.allocationGroupId}))};
+    return {summary:`Set ${artworkIds.length} artwork members to ${i.productionQuantity} finished pieces`,details,revision:fingerprint([details,rows,members.lineItem,mirrors,finals])};
+  }
+  const createSet=defineStaffProtected({...policy,id:'orderArtwork.createSet',version:'1',input:membersTarget,authorize:authorizeReceipt,description:'Group selected production artwork as one finished output.',transports:[{method:'POST',path:'/api/orders/:orderId/line-items/:lineItemId/artwork-sets'}],effects:['Assign reviewed production artwork, its attachment mirrors and mapped finals to one set'],preview:setPreview,execute:(a,i,tx)=>createArtworkSet({...i,organizationId:a.organizationId,userId:a.userId,userName:a.email},tx)});
+  const updateSet=defineStaffProtected({...policy,id:'orderArtwork.updateSetQuantity',version:'1',input:groupTarget,authorize:authorizeReceipt,description:'Change the finished-piece quantity of a selected artwork set.',transports:[{method:'PATCH',path:'/api/orders/:orderId/line-items/:lineItemId/artwork-sets/:productionGroupId'}],effects:['Update allocation of all reviewed members and mapped final artwork'],preview:setPreview,execute:(a,i,tx)=>updateArtworkSetQuantity({...i,organizationId:a.organizationId,userId:a.userId,userName:a.email},tx)});
+  registry.register(createSet);
+  registry.register(updateSet);
   app.post("/api/orders/:orderId/line-items/:lineItemId/artwork-sets", isAuthenticated, tenantContext, async (req: any, res) => {
     const organizationId = getRequestOrganizationId(req);
     if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
     const artworkIds = Array.isArray(req.body?.artworkIds) ? req.body.artworkIds.map(String) : [];
     try {
-      const result = await createArtworkSet({
-        organizationId,
-        orderId: req.params.orderId,
-        lineItemId: req.params.lineItemId,
-        artworkIds,
-        productionQuantity: req.body?.productionQuantity,
-        userId: getUserId(req.user) ?? null,
-        userName: `${req.user?.firstName || ""} ${req.user?.lastName || ""}`.trim() || req.user?.email || null,
-      });
+      const actor=staffActorFromRequest(req);
+      const result=await db.transaction(tx=>registry.execute(createSet.id,actor,{...req.params,artworkIds,productionQuantity:Number(req.body?.productionQuantity)},tx)) as Awaited<ReturnType<typeof createArtworkSet>>;
       return res.status(201).json({ success: true, data: result, allocation: result.allocation });
     } catch (error: any) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({error:error.message});
       if (error instanceof ArtworkSetOperationError) {
         return res.status(error.statusCode).json({ error: error.message, code: error.code });
       }
@@ -736,17 +759,11 @@ export function registerOrderLineItemFileRoutes(
     const organizationId = getRequestOrganizationId(req);
     if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
     try {
-      const result = await updateArtworkSetQuantity({
-        organizationId,
-        orderId: req.params.orderId,
-        lineItemId: req.params.lineItemId,
-        productionGroupId: String(req.params.productionGroupId ?? ""),
-        productionQuantity: req.body?.productionQuantity,
-        userId: getUserId(req.user) ?? null,
-        userName: `${req.user?.firstName || ""} ${req.user?.lastName || ""}`.trim() || req.user?.email || null,
-      });
+      const actor=staffActorFromRequest(req);
+      const result=await db.transaction(tx=>registry.execute(updateSet.id,actor,{...req.params,productionQuantity:Number(req.body?.productionQuantity)},tx)) as Awaited<ReturnType<typeof updateArtworkSetQuantity>>;
       return res.json({ success: true, data: result, allocation: result.allocation });
     } catch (error: any) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({error:error.message});
       if (error instanceof ArtworkSetOperationError) {
         return res.status(error.statusCode).json({ error: error.message, code: error.code });
       }

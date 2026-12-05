@@ -1,0 +1,87 @@
+import { randomUUID } from 'node:crypto';
+import express from 'express';
+import request from 'supertest';
+import { expect, jest, test } from '@jest/globals';
+import { eq } from 'drizzle-orm';
+import * as s from '@shared/schema';
+import { db } from '../db';
+import { staffOperationsFor } from '../operations';
+import { createCleanCapabilityGateway } from '../services/assistant/cleanCapabilityGateway';
+import { dispatchNativeGoFixture } from './helpers/nativeGoFixture';
+import { safeTestDatabaseUrl } from './helpers/safeTestDatabase';
+
+const local=safeTestDatabaseUrl({ TEST_DATABASE_URL:process.env.TEST_DATABASE_URL });
+if(!local || local!==process.env.DATABASE_URL || new URL(local).hostname!=='127.0.0.1') throw Error('Disposable loopback database required');
+
+test('real job link, selected GO, replay, stale rollback and tenant-safe reads',async()=>{
+  const organizationId=randomUUID(),userId=randomUUID();
+  await db.insert(s.organizations).values({id:organizationId,slug:organizationId,name:'Order artifact test'});
+  await db.insert(s.users).values({id:userId,role:'admin'});
+  await db.insert(s.userOrganizations).values({organizationId,userId,role:'admin'});
+  await db.insert(s.organizationAiSettings).values({orgId:organizationId,mode:'printershero_managed',isEnabled:true,assistantEnabled:true});
+  const [customer]=await db.insert(s.customers).values({organizationId,companyName:'Synthetic'}).returning();
+  const [product]=await db.insert(s.products).values({organizationId,name:'Sample',description:'Sample'}).returning();
+  const [order]=await db.insert(s.orders).values({organizationId,customerId:customer.id,createdByUserId:userId,orderNumber:randomUUID(),status:'in_production',state:'open'} as any).returning();
+  const [line]=await db.insert(s.orderLineItems).values({orderId:order.id,productId:product.id,description:'Line',quantity:2,unitPrice:'1',totalPrice:'2',workflowState:'in_prepress',status:'new'} as any).returning();
+  const [job]=await db.insert(s.jobs).values({organizationId,orderId:order.id,orderLineItemId:line.id,productType:'print',statusKey:'queued'}).returning();
+  const [file]=await db.insert(s.orderAttachments).values({orderId:order.id,fileName:'sample.pdf',fileUrl:'PRIVATE_FILE_KEY',role:'artwork'}).returning();
+  const actor={organizationId,userId,organizationRole:'admin',permissions:['assistant.internal_staff']};
+  const identity:express.RequestHandler=(req,_res,next)=>{Object.assign(req,{user:{id:userId,role:'admin'},organizationId,orgRole:'admin'});next();};
+  const app=express();app.use(express.json());const gates={tenantContext:identity,isAuthenticated:identity,isAdmin:identity,isAdminOrOwner:identity,assertInternalUser:()=>true};
+  await (await import('../routes/orders.routes')).registerOrderRoutes(app,gates);
+  (await import('../routes/orderLineItemFiles.routes')).registerOrderLineItemFileRoutes(app,gates);
+  (await import('../routes/assistantExecution.routes')).registerAssistantExecutionRoutes(app,gates);
+  const registry=staffOperationsFor(app),gateway=createCleanCapabilityGateway({staffOperations:registry,vision:false});
+  const args={jobId:job.id,attachmentId:file.id,role:'artwork'};
+  await expect(registry.preview('documents.attachJobFile',{...actor,organizationId:randomUUID()},args)).rejects.toMatchObject({status:404});
+  const stale=await dispatchNativeGoFixture(app,gateway,actor,'documents.attachJobFile',args);
+  await db.update(s.orderAttachments).set({fileName:'renamed.pdf'}).where(eq(s.orderAttachments.id,file.id));
+  expect((await stale.go()).status).not.toBe(200);
+  expect(await db.select().from(s.jobFiles).where(eq(s.jobFiles.jobId,job.id))).toHaveLength(0);
+  const go=await dispatchNativeGoFixture(app,gateway,actor,'documents.attachJobFile',args);await go.go().expect(200);await go.go().expect(200);
+  const receipt=await registry.readWithReceipt('documents.jobFiles',actor,{jobId:job.id});expect(receipt.receipt).toBeTruthy();expect(JSON.stringify(receipt)).not.toContain('PRIVATE_FILE_KEY');
+  const native=await request(app).get(`/api/jobs/${job.id}/files`).expect(200);expect(native.body.data).toHaveLength(1);
+  await request(app).delete(`/api/jobs/${randomUUID()}/files/${native.body.data[0].id}`).expect(404);
+  const detach=await dispatchNativeGoFixture(app,gateway,actor,'documents.detachJobFile',{jobId:job.id,linkId:native.body.data[0].id});await detach.go().expect(200);await detach.go().expect(200);
+  await expect(registry.verifyReadReceipt('documents.jobFiles',actor,receipt.receipt)).rejects.toThrow();
+  expect(await db.select().from(s.orderAttachments).where(eq(s.orderAttachments.id,file.id))).toHaveLength(1);
+
+  const orderId=order.id, attachmentId=file.id;
+  await db.update(s.orderAttachments).set({portalFileCategory:'customer_upload',customerUploadReviewStatus:'pending_review',role:'reference',side:'na',isPrimary:false}).where(eq(s.orderAttachments.id,file.id));
+  const upload={orderId,attachmentId}, assign={...upload,targetOrderId:orderId,targetLineItemId:line.id};
+  for (const [action,input] of [
+    ['Review',{...upload,status:'accepted'}],['Promotion',{...upload,promotion:'artwork',confirmPromotion:true}],
+    ['Assignment',{...assign,assignmentType:'reference_for_line_item',confirmAssignment:true}],
+    ['ArtworkSelection',{...assign,artworkSelectionType:'artwork_side_intake',confirmArtworkSelection:true}],
+    ['ArtworkSideDesignation',{...assign,side:'front',confirmArtworkSideDesignation:true}],
+    ['PrimaryArtworkCandidate',{...assign,side:'front',confirmPrimaryArtworkCandidate:true}],
+  ] as const){
+    const confirmed=await dispatchNativeGoFixture(app,gateway,actor,`documents.orderUpload${action}`,input);await confirmed.go().expect(200);
+  }
+  const [candidate]=await db.select().from(s.orderAttachments).where(eq(s.orderAttachments.id,file.id));expect(candidate.customerUploadPrimaryCandidateSide).toBe('front');expect(candidate.isPrimary).toBe(false);
+  const scope={orderId,lineItemId:line.id};
+  await expect(registry.preview('orderArtwork.repairRelationships',{...actor,organizationRole:'employee'},scope)).rejects.toMatchObject({status:404});
+  const repair=await dispatchNativeGoFixture(app,gateway,actor,'orderArtwork.repairRelationships',scope);await repair.go().expect(200);
+  const art=await Promise.all(['one.pdf','two.pdf'].map(async name=>{
+    const [record]=await db.insert(s.fileRecords).values({organizationId,originalFilename:name,mimeType:'application/pdf',sizeBytes:20,lifecycleState:'stored_hot'}).returning();
+    const [row]=await db.insert(s.lineItemArtwork).values({organizationId,orderId,lineItemId:line.id,fileRecordId:record.id,role:'customer_source',status:'current',side:'not_applicable',origin:'staff_upload',createdByUserId:userId}).returning();return row.id;
+  }));
+  const set=await dispatchNativeGoFixture(app,gateway,actor,'orderArtwork.createSet',{...scope,artworkIds:art,productionQuantity:2});await set.go().expect(200);
+  const [member]=await db.select().from(s.lineItemArtwork).where(eq(s.lineItemArtwork.id,art[0]));expect(member.allocationGroupId).toBeTruthy();
+  const qty=await dispatchNativeGoFixture(app,gateway,actor,'orderArtwork.updateSetQuantity',{...scope,productionGroupId:member.allocationGroupId,productionQuantity:1});await qty.go().expect(200);
+  const [last]=await db.select().from(s.lineItemArtwork).where(eq(s.lineItemArtwork.id,art[1]));expect(last.allocationQuantity).toBe(1);
+
+  const [provider]=await db.insert(s.storageProviderConfigs).values({organizationId,providerType:'local_filesystem',role:'canonical',status:'validated',displayName:'Isolated fixture',configJson:{}}).returning();
+  const [original]=await db.insert(s.fileRecords).values({organizationId,originalFilename:'guarded.pdf',mimeType:'application/pdf',sizeBytes:20,lifecycleState:'stored_hot'}).returning();
+  await db.insert(s.storagePlacements).values({fileRecordId:original.id,providerConfigId:provider.id,localPathRef:'synthetic-original',placementRole:'canonical',placementState:'active'});
+  const [first,second]=await db.insert(s.orderAttachments).values(['first','second'].map(name=>({orderId,fileName:name+'.pdf',fileRecordId:original.id}))).returning();
+  const physical=jest.spyOn((await import('../services/storage/StorageRegistry')).storageRegistry.getAdapter('local_filesystem'),'deleteObject').mockResolvedValue(true);
+  try {
+    const target={orderId,attachmentId:first.id};
+    const visibility=await dispatchNativeGoFixture(app,gateway,actor,'documents.orderAttachmentVisibility',{...target,customerVisible:true,portalDisplayName:'Customer reference'});await visibility.go().expect(200);
+    const meta=await dispatchNativeGoFixture(app,gateway,actor,'documents.updateOrderFile',{...target,description:'Reviewed file'});await meta.go().expect(200);
+    expect((await db.select().from(s.orderAttachments).where(eq(s.orderAttachments.id,first.id)))[0]).toMatchObject({customerVisible:true,description:'Reviewed file'});
+    const remove=await dispatchNativeGoFixture(app,gateway,actor,'documents.removeOrderAttachment',target);await remove.go().expect(200);await remove.go().expect(200);expect(physical).not.toHaveBeenCalled();
+    const removeLast=await dispatchNativeGoFixture(app,gateway,actor,'documents.removeOrderFile',{orderId,attachmentId:second.id});expect(physical).not.toHaveBeenCalled();await removeLast.go().expect(200);await removeLast.go().expect(200);expect(physical).toHaveBeenCalledTimes(1);
+  } finally { physical.mockRestore(); }
+},240000);

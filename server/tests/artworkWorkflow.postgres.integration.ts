@@ -178,10 +178,70 @@ test('completed Production history and Fulfillment resolve the same selected fin
   const history = await request(app).get('/api/production/jobs/recently-completed?station=roll');
   expect({ status: history.status, message: history.body.message }).toMatchObject({ status: 200 });
   expect(history.body.data.find((row: any) => row.id === owner.id).artwork.map((ref: any) => ref.fileRecordId)).toEqual([final.fileRecordId]);
+  const {staffOperationsFor}=await import('../operations');
+  const {createCleanCapabilityGateway}=await import('../services/assistant/cleanCapabilityGateway');
+  const gateway=createCleanCapabilityGateway({vision:false,staffOperations:staffOperationsFor(app)});
+  const dispatch=(args:Record<string,unknown>,organizationId=org)=>gateway.execute({toolName:'application.dispatch',arguments:{operation:'production.jobs.completedHistory',arguments:args},context:{scope:{userId:user,organizationId},actor:{userId:user,organizationRole:'admin'},permissions:['assistant.internal_staff']} as any});
+  const normal=await dispatch({station:'roll',customerId:customer});
+  expect(normal.result?.data).toMatchObject({matchingWithinBoard:1,jobs:[{id:owner.id,orderId:f.order.id,status:'done',sourceLink:{href:`/production/jobs/${owner.id}`},orderLink:{href:`/orders/${f.order.id}`}}]});
+  expect(JSON.stringify(normal.result)).not.toContain(final.fileRecordId!);
+  expect((await dispatch({station:'flatbed'})).result?.data).toMatchObject({jobs:[]});
+  expect((await dispatch({customerId:randomUUID()})).result?.data).toMatchObject({jobs:[]});
+  expect((await dispatch({},randomUUID())).result?.data).toMatchObject({jobs:[]});
   const { FulfillmentDashboardRepo } = await import('../services/fulfillment/repository');
   const fulfillment = await new FulfillmentDashboardRepo(db).getFulfillmentDetail(org, f.order.id);
   expect(fulfillment?.lineItems.find(line => line.id === f.line.id)?.artwork.map(ref => ref.fileRecordId)).toEqual([final.fileRecordId]);
   expect(await db.select().from(schema.lineItemArtwork).where(eq(schema.lineItemArtwork.lineItemId, f.line.id))).toEqual(before);
+  await db.update(schema.productionJobs).set({restoredAt:new Date()}).where(eq(schema.productionJobs.id,owner.id));
+  expect((await dispatch({})).result?.data).toMatchObject({jobs:[]});
+  expect((await dispatch({includeHistory:true})).result?.data).toMatchObject({jobs:[{id:owner.id}]});
+  // Completion time, not update time or the order due date, selects the rolling history window.
+  await db.update(schema.productionJobs).set({completedAt:new Date(Date.now()-8*86400000)}).where(eq(schema.productionJobs.id,owner.id));
+  for(const range of ['24h','7d','30d']) {
+    const native=await request(app).get('/api/production/jobs/recently-completed').query({range,includeHistory:true}).expect(200);
+    expect(native.body.data.map((row:{id:string})=>row.id)).toEqual(range==='30d'?[owner.id]:[]);
+    const result=await dispatch({range,includeHistory:true});
+    expect(result.result?.data).toMatchObject({range,matchingWithinBoard:native.body.data.length,jobs:native.body.data.map(({id}:{id:string})=>({id}))});
+  }
+  expect((await dispatch({range:'last_calendar_week'})).status).toBe('rejected');
+});
+
+test('bounded staff views use the same tenant, customer, due bucket and line state as the native screens', async()=>{
+  const {registerCustomerRoutes}=await import('../routes/customers.routes');
+  const {registerOrderRoutes}=await import('../routes/orders.routes');
+  const auth=(req:any,_res:any,next:any)=>{Object.assign(req,{organizationId:org,orgRole:'employee',user:{id:user}});next();};
+  const gates={isAuthenticated:auth,tenantContext:auth,isAdmin:auth,isAdminOrOwner:auth};
+  registerCustomerRoutes(app,gates);await registerOrderRoutes(app,gates);
+  const {staffOperationsFor}=await import('../operations');const {createCleanCapabilityGateway}=await import('../services/assistant/cleanCapabilityGateway');
+  const gateway=createCleanCapabilityGateway({vision:false,staffOperations:staffOperationsFor(app)});
+  const call=async(op:string,args:Record<string,unknown>,organizationId=org)=>gateway.execute({toolName:'application.dispatch',arguments:{operation:op,arguments:args},context:{scope:{userId:user,organizationId},actor:{userId:user,organizationRole:'employee'},permissions:['assistant.internal_staff']} as any});
+  const f=await fixture(),j=await job(f);
+  await db.update(schema.orders).set({dueDate:new Date(Date.now()-86400000*3)}).where(eq(schema.orders.id,f.order.id));
+  const cases:[string,string,Record<string,unknown>][]=[['customers.list','/api/customers',{view:'summary',search:'Synthetic artwork buyer'}],['orders.list','/api/orders',{view:'summary',customerId:customer,due:'overdue'}],['orders.detail',`/api/orders/${f.order.id}`,{orderId:f.order.id,view:'readiness'}],['production.jobs.queue','/api/production/jobs',{format:'summary',station:'roll',orderId:f.order.id}]];
+  for(const [op,path,args] of cases){
+    const wire=await request(app).get(path).query(args).expect(200),result=await call(op,args);
+    expect({op,status:result.status,warning:result.warning}).toMatchObject({status:'succeeded'});
+    expect(JSON.parse(JSON.stringify(result.result?.data))).toEqual(wire.body);
+    expect(result.result?.provenance?.sourceLinks[0].href).toBe(op==='customers.list'?`/customers/${customer}`:op==='production.jobs.queue'?`/production/jobs/${j.id}`:`/orders/${f.order.id}`);
+    const other=await call(op,args,randomUUID());
+    if(op==='orders.detail')expect(other.status).toBe('rejected');
+    else {expect(other.status).toBe('succeeded');expect(JSON.stringify(other.result)).not.toContain(f.order.id);expect(JSON.stringify(other.result)).not.toContain(customer);}
+  }
+  expect((await call('orders.list',{view:'summary',customerId:customer,due:'tomorrow'})).result?.data).toMatchObject({items:[]});
+  const profile=await request(app).get(`/api/customers/${customer}?view=summary`).expect(200);
+  const selected=await call('customers.detail',{customerId:customer,view:'summary'});
+  expect(selected.result?.data).toEqual(profile.body);
+  expect(selected.result?.data).toMatchObject({id:customer,contactCount:0,contacts:[]});
+  expect(selected.result?.data).not.toHaveProperty('creditExposure');
+  expect((await call('customers.detail',{customerId:customer,view:'summary'},randomUUID())).status).toBe('rejected');
+  expect((await call('production.jobs.queue',{format:'summary',orderId:f.order.id,station:'flatbed'})).result?.data).toMatchObject({jobs:[]});
+  await db.update(schema.orderLineItems).set({quantity:5,standaloneProductionCompletedQuantity:2}).where(eq(schema.orderLineItems.id,f.line.id));
+  const nativeQueue=await request(app).get('/api/production/jobs').query({station:'roll',orderId:f.order.id}).expect(200);
+  expect(nativeQueue.body.data[0]).toMatchObject({id:j.id,qty:5,standaloneProductionCompletedQuantity:2});
+  expect((await call('production.jobs.queue',{format:'summary',station:'roll',orderId:f.order.id})).result?.data).toMatchObject({jobs:[{id:j.id,qty:5,standaloneProductionCompletedQuantity:2}]});
+  expect((await call('orders.detail',{orderId:f.order.id,view:'readiness'})).result?.data).toMatchObject({summary:{inProgressCount:1,actionNeededCount:0}});
+  await db.update(schema.orderLineItems).set({workflowState:'needs_design'}).where(eq(schema.orderLineItems.id,f.line.id));
+  expect((await call('orders.detail',{orderId:f.order.id,view:'readiness'})).result?.data).toMatchObject({summary:{actionNeededCount:1},actionLines:[{lineItemId:f.line.id,state:'needs_design'}]});
 });
 
 test('final replacement selects the active version and retains historical physical bytes', async () => {
