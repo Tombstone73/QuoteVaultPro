@@ -6,6 +6,11 @@ import { and, eq } from "drizzle-orm";
 import { db } from "../db";
 import { accountingSyncJobs, auditLogs, companySettings, customers, inventoryAdjustments, materialProductLinks, materials, orders, organizations, payments, products, purchaseOrderLineItems, purchaseOrderPayments, purchaseOrderRevisions, purchaseOrders, users, vendors } from "@shared/schema";
 import { registerProcurementRoutes } from "../routes/procurement.routes";
+import { registerAssistantExecutionRoutes } from '../routes/assistantExecution.routes';
+import { staffOperationsFor } from '../operations';
+import { createCleanCapabilityGateway } from '../services/assistant/cleanCapabilityGateway';
+import { dispatchNativeGoFixture } from './helpers/nativeGoFixture';
+import { userOrganizations, organizationAiSettings, purchaseOrderVendorDocuments } from '@shared/schema';
 import { registerOrderRoutes } from "../routes/orders.routes";
 import { safeTestDatabaseUrl } from "./helpers/safeTestDatabase";
 import type { emailService } from "../emailService";
@@ -40,7 +45,7 @@ function app(tenant = org, canWrite = true, identity: "staff" | "anonymous" | "p
       next();
     },
     tenantContext: identity === "portal" ? tenantContext : (req: express.Request, _res: express.Response, next: express.NextFunction) => {
-      Object.assign(req, { organizationId: tenant });
+      Object.assign(req, { organizationId: tenant, orgRole: canWrite ? 'admin' : 'member' });
       next();
     },
     isAdminOrOwner: (_req: express.Request, res: express.Response, next: express.NextFunction) => {
@@ -68,6 +73,55 @@ beforeAll(async () => {
 });
 
 const endpoint = "/api/purchase-orders";
+test('mounted draft preview is inert and canonical GO saves exactly one tracking PO', async () => {
+  const api = express(); api.use(express.json());
+  const identity:express.RequestHandler = (req,_res,next) => {Object.assign(req,{user:{id:actor,accountType:'INTERNAL_USER',role:'admin'},organizationId:org,orgRole:'owner'}); next();};
+  const middleware = {isAuthenticated:identity,tenantContext:identity,isAdminOrOwner:identity};
+  registerProcurementRoutes(api,middleware); registerAssistantExecutionRoutes(api,middleware);
+  await db.insert(userOrganizations).values({organizationId:org,userId:actor,role:'owner'});
+  await db.insert(organizationAiSettings).values({orgId:org,mode:'printershero_managed',isEnabled:true,assistantEnabled:true});
+  const staff = {organizationId:org,userId:actor,organizationRole:'owner',permissions:['assistant.internal_staff']};
+  const registry = staffOperationsFor(api);
+  const gateway = createCleanCapabilityGateway({vision:false,staffOperations:registry});
+  const notes = randomUUID();
+  const args = {body:{...draft(),notes}};
+  const rows = () => db.select().from(purchaseOrders).where(and(eq(purchaseOrders.organizationId,org),eq(purchaseOrders.notes,notes)));
+  await expect(registry.preview('purchase_orders.create',{...staff,organizationRole:'member'},args)).rejects.toThrow();
+  const preview = await registry.preview('purchase_orders.create',staff,args);
+  expect(preview.effects).toEqual(['purchase_order.create']);
+  const prepared = await dispatchNativeGoFixture(api,gateway,staff,'purchase_orders.create',args);
+  expect(await rows()).toHaveLength(0);
+  const go = await prepared.go(); expect({status:go.status,error:go.body.error}).toEqual({status:200,error:undefined});
+  await prepared.go().expect(200);
+  const saved = await rows(); expect(saved).toHaveLength(1);
+  const po = (await app().get(endpoint+'/'+saved[0].id)).body.data;
+  expect(po).toMatchObject({status:'draft',lineItems:[{quantityReceived:'0.00'},{quantityReceived:'0.00'}],revisions:[]});
+  expect((await app().get(endpoint+'/'+po.id+'/payments')).body.data.entries).toEqual([]);
+
+  const [material] = await db.insert(materials).values({organizationId:org,name:'Reviewed purchase pack',sku:randomUUID(),type:'sheet',inventoryUnit:'each',costPerUnit:'3',vendorCostUnit:'pack',inventoryUnitsPerPurchaseUnit:'10',stockQuantity:'2'}).returning();
+  const receiving = await create(draft([{...line('Ten pack','1','20'),materialId:material.id}]));
+  const issued = await issue(receiving);
+  const receiptArgs = {purchaseOrderId:receiving.id,body:{expectedVersion:issued.version,items:[{lineItemId:receiving.lineItems[0].id,quantityToReceive:'1'}]}};
+  const receiptPreview = await registry.preview('purchase_orders.receive',staff,receiptArgs);
+  expect(receiptPreview.preview.details).toMatchObject({statusAfter:'received',affectedStock:[{id:material.id,inventoryCost:material.costPerUnit}],receipt:[{inventoryUnitsAdded:10,stockAfter:12}]});
+  const pendingReceipt = await dispatchNativeGoFixture(api,gateway,staff,'purchase_orders.receive',receiptArgs);
+  await db.update(materials).set({costPerUnit:'7'}).where(eq(materials.id,material.id));
+  await pendingReceipt.go().expect(409);
+  expect((await db.select().from(materials).where(eq(materials.id,material.id)))[0].stockQuantity).toEqual(material.stockQuantity);
+  expect(await db.select().from(inventoryAdjustments).where(eq(inventoryAdjustments.materialId,material.id))).toHaveLength(0);
+});
+
+test('native vendor document creates a tracking draft with original provenance, not an inventory receipt or payment', async () => {
+  await db.insert(userOrganizations).values({organizationId:org,userId:actor,role:'owner'}).onConflictDoNothing();
+  const original = Buffer.from('Synthetic supplier invoice '+randomUUID());
+  const review = {vendorId,invoiceRef:randomUUID(),documentType:'final',separateDraftConfirmed:true,target:{kind:'draft',data:draft()}};
+  const result = await app().post(endpoint+'/vendor-documents').field('review',JSON.stringify(review)).attach('file',original,{filename:'invoice.txt',contentType:'text/plain'});
+  expect(result.status).toBe(200); const {purchaseOrderId,documentId} = result.body.data;
+  const [document] = await db.select().from(purchaseOrderVendorDocuments).where(eq(purchaseOrderVendorDocuments.id,documentId));
+  expect(document).toMatchObject({originalBytes:original,invoiceRef:review.invoiceRef,purchaseOrderId,createdByUserId:actor});
+  expect((await app().get(endpoint+'/'+purchaseOrderId)).body.data).toMatchObject({status:'draft',lineItems:[{quantityReceived:'0.00'},{quantityReceived:'0.00'}]});
+  expect((await app().get(endpoint+'/'+purchaseOrderId+'/payments')).body.data.entries).toEqual([]);
+});
 const line = (description: string, quantityOrdered: string, unitCost: string) => ({ description, quantityOrdered, unitCost });
 const frames = line("36x36x60 Real Estate Frames", "60", "31.50");
 const freight = line("Delivery", "1", "30");
@@ -710,7 +764,7 @@ test("variant identity and receipt economics remain isolated across sibling Mate
   await registerOrderRoutes(familyApi, {
     isAuthenticated: pass, isAdmin: pass, isAdminOrOwner: pass,
     tenantContext: (req: express.Request, _res: express.Response, next: express.NextFunction) => {
-      Object.assign(req, { organizationId: req.get("x-fixture-tenant") ?? org });
+      Object.assign(req, { organizationId: req.get("x-fixture-tenant") ?? org, user:{id:actor},orgRole:'admin' });
       next();
     },
   });
@@ -772,7 +826,7 @@ test("existing Material metadata saves despite unrelated legacy roll configurati
   await registerOrderRoutes(api, {
     isAuthenticated: pass, isAdmin: writeAccess, isAdminOrOwner: writeAccess,
     tenantContext: (req: express.Request, _res: express.Response, next: express.NextFunction) => {
-      Object.assign(req, { organizationId: req.get("x-fixture-tenant") ?? org });
+      Object.assign(req, { organizationId: req.get("x-fixture-tenant") ?? org, user:{id:actor},orgRole:'admin' });
       next();
     },
   });

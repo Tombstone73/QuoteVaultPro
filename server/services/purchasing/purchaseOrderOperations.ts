@@ -1,0 +1,152 @@
+import type { Express } from 'express';
+import { createHash } from 'node:crypto';
+import { and, eq, inArray } from 'drizzle-orm';
+import { z } from 'zod';
+import { insertPurchaseOrderSchema, insertPurchaseOrderLineItemSchema, updatePurchaseOrderSchema, materials, orders, purchaseOrders, purchaseOrderLineItems, purchaseOrderPayments, vendors } from '@shared/schema';
+import { actualPurchaseCostSchema, purchaseQuantity, purchaseOtherChargeSchema, purchaseAllocationSchema, receivablePurchaseOrderStatuses } from '@shared/purchaseOrderWorkflow';
+import { canRecordPurchaseOrderPayment, recordPurchaseOrderPaymentSchema, voidPurchaseOrderPaymentSchema } from '@shared/purchaseOrderPayments';
+import { hasAdminOrOwnerOperationalRole } from '@shared/roleAccess';
+import { formatNormalizedMaterialCost } from '@shared/materialVendorCost';
+import { db } from '../../db';
+import { AccountingRepository } from '../../storage/accounting.repo';
+import { InventoryRepository } from '../../storage/inventory.repo';
+import { defineStaffRead, defineStaffProtected, staffOperationsFor, type StaffOperationActor, type StaffOperationTransaction, type StaffOperationTransport } from '../../operations';
+import { listVendorDocuments } from './vendorDocumentService';
+
+const id = z.string().min(1);
+const version = z.number().int().nonnegative();
+const versionBody = z.object({expectedVersion: version}).strict();
+// The immutable wire input is JSON. Native schemas convert dates and decimal numbers
+// after validation; never put transformed Date instances in a persisted review.
+const decimal = z.union([z.string(),z.number().finite()]);
+const date = z.union([z.string().date(),z.string().datetime({offset:true})]);
+const createWire = insertPurchaseOrderSchema.extend({issueDate:date,expectedDate:date.nullish(),shippingTotal:decimal.optional(),taxTotal:decimal.optional(),
+  lineItems:z.array(insertPurchaseOrderLineItemSchema.extend({quantityOrdered:decimal,unitCost:decimal,manualLandedAmount:decimal.optional()}).strict()).min(1).max(500),
+  otherCharges:z.array(purchaseOtherChargeSchema.extend({id:z.string().uuid().optional(),amount:decimal}).strict()).max(50).optional(),landedCostAllocation:purchaseAllocationSchema.strict().optional()}).strict();
+const editWire = createWire.partial().extend({expectedVersion:version,revisionReason:updatePurchaseOrderSchema.shape.revisionReason,status:updatePurchaseOrderSchema.shape.status});
+const paymentWire = recordPurchaseOrderPaymentSchema.innerType().extend({amount:decimal,method:z.string(),reference:z.string().nullish(),notes:z.string().nullish()}).strict();
+const costWire = actualPurchaseCostSchema.innerType().innerType().extend({quantity:decimal.optional(),unitCost:decimal.optional(),total:decimal.optional()}).strict();
+const receiptBody = versionBody.extend({items: z.array(z.object({lineItemId: id, quantityToReceive: decimal.refine(v=>purchaseQuantity.safeParse(v).success),
+  receivedDate: z.string().datetime({offset: true}).optional()}).strict()).min(1).max(500)});
+const ackBody = z.object({revision: version, reference: z.string().trim().min(1).max(1000)}).strict();
+const target = z.object({purchaseOrderId: id}).strict();
+const mount = (method:StaffOperationTransport['method'],...suffixes:string[]) => suffixes.map(s=>({method,path:'/api/purchase-orders'+s}));
+const mounts = {create:mount('POST','','/workflow'), edit:mount('PATCH','/:id','/:id/workflow'), delete:mount('DELETE','/:id'),
+  issue:mount('POST','/:id/issue','/:id/send'), receive:mount('POST','/:id/receive','/:id/receipts'), record_payment:mount('POST','/:id/payments'),
+  void_payment:mount('POST','/:id/payments/:paymentId/void'),actual_cost:mount('POST','/:id/actual-costs'),archive:mount('POST','/:id/archive-current'),acknowledge:mount('POST','/:id/acknowledge')};
+type Tx = StaffOperationTransaction;
+type Actor = StaffOperationActor;
+const logActor = (a: Actor & {userName?:string}) => ({userId: a.userId, userName: a.userName ?? a.email, ipAddress: a.ipAddress ?? undefined, userAgent: a.userAgent ?? undefined});
+function fail(message: string, statusCode = 409): never { throw Object.assign(new Error(message), {statusCode}); }
+
+// Bind only dependencies of this agreement, not a tenant-wide timestamp. Number allocation,
+// PDF capture, stock movement, payment recording and audit writes belong to execute only.
+async function state(actor: Actor, input: {purchaseOrderId?: string; paymentId?: string; body?: unknown}, action: string, tx?: Tx) {
+  const q = tx ?? db;
+  const org = actor.organizationId;
+  const body = input.body as Partial<z.output<typeof updatePurchaseOrderSchema>> | undefined;
+  const [po] = input.purchaseOrderId ? await q.select().from(purchaseOrders).where(and(eq(purchaseOrders.organizationId, org), eq(purchaseOrders.id,input.purchaseOrderId))) : [];
+  if (input.purchaseOrderId && !po) fail('Purchase order not found.',404);
+  if (po && body?.expectedVersion !== undefined && po.version !== body.expectedVersion) fail('The purchase order changed. Reload before retrying.');
+  if (po && action === 'issue' && po.status !== 'draft') fail('Only draft purchase orders can be issued.');
+  if (po && action === 'delete' && po.status !== 'draft') fail('Only draft purchase orders can be deleted.',400);
+  if (po && action === 'receive' && !receivablePurchaseOrderStatuses.includes(po.status)) fail('Only issued purchase orders can receive items.');
+  if (po && action === 'record_payment' && !canRecordPurchaseOrderPayment(po.status)) fail('Record payments on an issued purchase order.');
+  const vendorId = body?.vendorId ?? po?.vendorId;
+  const [vendor] = vendorId ? await q.select({id: vendors.id,name: vendors.name,terms: vendors.paymentTerms}).from(vendors).where(and(eq(vendors.organizationId,org),eq(vendors.id,vendorId))) : [];
+  if (body?.vendorId && !vendor) fail('Select a vendor from this organization.',400);
+  const [order] = body?.relatedOrderId ? await q.select({id: orders.id,number: orders.orderNumber}).from(orders).where(and(eq(orders.organizationId,org),eq(orders.id,body.relatedOrderId))) : [];
+  if (body?.relatedOrderId && !order) throw Object.assign(new Error('Related Job / Order was not found for this organization.'),{statusCode:400,code:'RELATED_ORDER_NOT_FOUND'});
+  const materialIds = Array.from(new Set(body?.lineItems?.flatMap(line => line.materialId ? [line.materialId] : []) ?? []));
+  const stock = materialIds.length ? await q.select({id: materials.id, unit: materials.vendorCostUnit, conversion: materials.inventoryUnitsPerPurchaseUnit, minimum: materials.minimumPurchaseQuantity}).from(materials).where(and(eq(materials.organizationId,org),inArray(materials.id,materialIds))).orderBy(materials.id) : [];
+  if (materialIds.length !== stock.length) fail('A selected material was not found in this organization.',400);
+  const payments = po && ['record_payment','void_payment'].includes(action) ? await q.select({id: purchaseOrderPayments.id, amount: purchaseOrderPayments.amount, voidedAt: purchaseOrderPayments.voidedAt}).from(purchaseOrderPayments).where(and(eq(purchaseOrderPayments.organizationId,org),eq(purchaseOrderPayments.purchaseOrderId,po.id))).orderBy(purchaseOrderPayments.id) : [];
+  if (input.paymentId && !payments.some(p => p.id === input.paymentId)) fail('Payment not found.',404);
+  const lines = po && ['receive','issue','edit','delete','actual_cost','archive'].includes(action) ? await q.select({id:purchaseOrderLineItems.id,
+    description:purchaseOrderLineItems.description,materialId:purchaseOrderLineItems.materialId,quantityOrdered:purchaseOrderLineItems.quantityOrdered,
+    quantityReceived:purchaseOrderLineItems.quantityReceived,unitCost:purchaseOrderLineItems.unitCost,conversion:purchaseOrderLineItems.inventoryUnitsPerPurchaseUnit})
+    .from(purchaseOrderLineItems).where(eq(purchaseOrderLineItems.purchaseOrderId,po.id)).orderBy(purchaseOrderLineItems.position,purchaseOrderLineItems.id) : [];
+  const items = action === 'receive' ? receiptBody.parse(input.body).items : [];
+  const requestedIds = new Set(items.map(item=>item.lineItemId));
+  const affectedIds = Array.from(new Set(lines.flatMap(line=>requestedIds.has(line.id) && line.materialId ? [line.materialId] : [])));
+  const affectedStock = affectedIds.length ? await q.select({id:materials.id,name:materials.name,stockQuantity:materials.stockQuantity,inventoryUnit:materials.inventoryUnit,
+    vendorCost:materials.vendorCostPerUnit,inventoryCost:materials.costPerUnit,vendorLastPriceCents:materials.vendorLastPriceCents,
+    lastPriceUpdatedAt:materials.vendorLastPriceUpdatedAt}).from(materials).where(and(eq(materials.organizationId,org),inArray(materials.id,affectedIds))).orderBy(materials.id) : [];
+  if (affectedIds.length!==affectedStock.length) fail('A receipt material is no longer available.');
+  const quantities = new Map(affectedStock.map(row=>[row.id,Number(row.stockQuantity)]));
+  const received = new Map(lines.map(row=>[row.id,Number(row.quantityReceived)]));
+  const seen = new Set<string>();
+  const receipt = items.map(item=>{
+    const line = lines.find(l=>l.id===item.lineItemId);
+    if (!line || seen.has(line.id)) fail('Receipt contains a duplicate or unknown line.',400);
+    seen.add(line.id);
+    const quantity = Number(item.quantityToReceive);
+    if (Math.round(quantity*100)+Math.round(Number(line.quantityReceived)*100)>Math.round(Number(line.quantityOrdered)*100)) fail('Cannot receive more than ordered for '+line.description+'.',400);
+    received.set(line.id,quantity+Number(line.quantityReceived));
+    const delta = line.materialId ? quantity*Number(line.conversion) : 0;
+    if (line.materialId) quantities.set(line.materialId,(quantities.get(line.materialId) ?? 0)+delta);
+    return {line:line.description, materialId:line.materialId, inventoryUnitsAdded:delta, stockAfter:line.materialId ? quantities.get(line.materialId) : null,
+      purchaseUnitCost:line.unitCost, inventoryUnitCostAfter:line.materialId ? formatNormalizedMaterialCost(Number(line.unitCost)/Number(line.conversion)) : null};
+  });
+  const statusAfter = items.length ? (lines.every(l=>Math.round(received.get(l.id)!*100)>=Math.round(Number(l.quantityOrdered)*100))?'received':'partially_received') : null;
+  return {purchaseOrder: po && {id: po.id,number: po.poNumber,status: po.status,version: po.version,total: po.grandTotal}, vendor,order,materials:stock,payments,lines,receipt,affectedStock,statusAfter};
+}
+
+export function registerPurchaseOrderOperations(app: Express) {
+  const registry = staffOperationsFor(app);
+  const repo = new AccountingRepository();
+  function read<S extends z.ZodType<Record<string,unknown>,z.ZodTypeDef,any>>(id:string, path:string,description:string,input:S,
+    run:(actor:Actor,input:z.output<S>)=>Promise<unknown>, adminOnly=false) {
+    registry.register(defineStaffRead({id,description,input,transports:[{method:'GET',path}],
+      available:a=>!adminOnly || hasAdminOrOwnerOperationalRole(a.organizationRole),
+      authorize:()=>{}, // Each native read scopes its query to the actor's organization.
+      read:run}));
+  }
+  read('vendors.list','/api/vendors','List vendors with staff search and pagination.',z.object({search:z.string().optional(),isActive:z.boolean().optional(),page:z.number().optional(),pageSize:z.number().optional()}).strict(),(a,i)=>repo.getVendors(a.organizationId,i));
+  read('vendors.detail','/api/vendors/:id','Read a vendor in this organization.',z.object({vendorId:id}).strict(),(a,i)=>repo.getVendorById(a.organizationId,i.vendorId));
+  read('purchase_orders.list','/api/purchase-orders','List purchase orders with staff filters.',z.object({vendorId:id.optional(),status:z.string().optional(),search:z.string().optional(),startDate:z.string().optional(),endDate:z.string().optional()}).strict(),(a,i)=>repo.getPurchaseOrders(a.organizationId,i));
+  read('purchase_orders.related_orders','/api/purchase-orders/related-orders/search','Find eligible related jobs and orders.',z.object({query:z.string().optional(),limit:z.number().optional(),recent:z.boolean().optional()}).strict(),(a,i)=>repo.searchPurchaseOrderRelatedOrders(a.organizationId,i));
+  read('purchase_orders.detail','/api/purchase-orders/:id','Read a purchase order, its lines, revisions and timeline.',target,(a,i)=>repo.getPurchaseOrderWithLines(a.organizationId,i.purchaseOrderId));
+  read('purchase_orders.payments','/api/purchase-orders/:id/payments','Read recorded payment history and balance.',target,(a,i)=>repo.getPurchaseOrderPayments(a.organizationId,i.purchaseOrderId));
+  read('purchase_orders.vendor_documents','/api/purchase-orders/:id/vendor-documents','List linked supplier documents and their references without original file bytes.',target,(a,i)=>listVendorDocuments(a.organizationId,i.purchaseOrderId),true);
+  function operation<S extends z.ZodType<Record<string,unknown>,z.ZodTypeDef,any>>(action: keyof typeof mounts, description: string, effects: string[], input: S,
+    execute: (repo: AccountingRepository, actor: Actor, data: z.output<S>, tx: Tx) => Promise<unknown>) {
+    registry.register(defineStaffProtected({id: 'purchase_orders.' + action, version: '1', transports:mounts[action],description, effects, input,
+      available: actor => hasAdminOrOwnerOperationalRole(actor.organizationRole),
+      authorize: async (actor, data, tx) => { await state(actor, data, action, tx); },
+      preview: async (actor, data, tx) => {
+        const snapshot = await state(actor,data,action,tx);
+        const details = JSON.parse(JSON.stringify({ ...snapshot, changes: data }));
+        return {summary: description, details, revision: createHash('sha256').update(JSON.stringify(snapshot)).digest('hex')};
+      },
+      execute: (actor,data,tx) => execute(new AccountingRepository(tx),actor,data,tx),
+    }));
+  }
+  operation('create','Create a draft purchase order for tracking. Do not issue it, receive inventory, or record payment.', ['purchase_order.create'],z.object({body: createWire.refine(v=>insertPurchaseOrderSchema.safeParse(v).success,'Invalid purchase order data.')}).strict(),
+    (r,a,{body}) => r.createPurchaseOrder(a.organizationId,{...insertPurchaseOrderSchema.parse(body),createdByUserId:a.userId},logActor(a)));
+  operation('edit','Edit the saved purchase order; archive a new revision when required.', ['purchase_order.edit','agreement.revise_if_issued'],target.extend({body:editWire.refine(v=>updatePurchaseOrderSchema.safeParse(v).success,'Invalid purchase order update.')}),
+    (r,a,i) => r.updatePurchaseOrder(a.organizationId,i.purchaseOrderId,updatePurchaseOrderSchema.parse(i.body),logActor(a)));
+  operation('issue','Issue the saved agreement and archive its PDF. Do not send email.', ['agreement.issue','revision.archive'],target.extend({body:versionBody}),
+    (r,a,i) => r.sendPurchaseOrder(a.organizationId,i.purchaseOrderId,i.body.expectedVersion,logActor(a)));
+  operation('receive','Record listed receipts and update stock and vendor costs for material lines.', ['receipt.record','inventory.adjust','material.update_cost'],target.extend({body:receiptBody}),
+    (r,a,i,tx) => r.receivePurchaseOrderLines(a.organizationId,i.purchaseOrderId,i.body.items.map(v=>({...v,quantityToReceive:purchaseQuantity.parse(v.quantityToReceive),receivedDate:v.receivedDate ? new Date(v.receivedDate) : undefined})),logActor(a),i.body.expectedVersion,new InventoryRepository(tx)));
+  operation('record_payment','Record a vendor payment in PO history; do not transfer money or receive items.', ['vendor_payment.record'],target.extend({body:paymentWire.refine(v=>recordPurchaseOrderPaymentSchema.safeParse(v).success,'Invalid vendor payment.')}),
+    (r,a,i) => r.recordPurchaseOrderPayment(a.organizationId,i.purchaseOrderId,recordPurchaseOrderPaymentSchema.parse(i.body),logActor(a)));
+  operation('void_payment','Void the specified PO payment entry; do not reverse a bank transfer.', ['vendor_payment.void'],target.extend({paymentId:id,body:voidPurchaseOrderPaymentSchema}),
+    (r,a,i) => r.voidPurchaseOrderPayment(a.organizationId,i.purchaseOrderId,i.paymentId,i.body.reason,logActor(a)));
+  operation('actual_cost','Record the actual acquisition cost; do not receive items or record payment.', ['purchase_order.actual_cost'],target.extend({body:costWire.refine(v=>actualPurchaseCostSchema.safeParse(v).success,'Invalid acquisition cost.')}),
+    (r,a,i) => r.recordPurchaseOrderActualCost(a.organizationId,i.purchaseOrderId,actualPurchaseCostSchema.parse(i.body),logActor(a)));
+  operation('archive','Archive the current saved agreement as a PDF revision.', ['revision.archive'],target.extend({body:versionBody}),
+    (r,a,i) => r.archiveCurrentPurchaseOrder(a.organizationId,i.purchaseOrderId,i.body.expectedVersion,logActor(a)));
+  operation('delete','Delete the draft purchase order.', ['purchase_order.delete'],target,
+    async (r,a,i) => { await r.deletePurchaseOrder(a.organizationId,i.purchaseOrderId,logActor(a)); return {deleted:true}; });
+  operation('acknowledge','Record a vendor acknowledgment against the selected revision.', ['agreement.acknowledge'],target.extend({body:ackBody}),
+    async (r,a,i) => {
+      const {revision,reference} = i.body;
+      const saved = await r.getPurchaseOrderRevision(a.organizationId,i.purchaseOrderId,revision);
+      if (saved.revision.source === 'legacy_capture' && saved.po.revision !== revision) fail('Select a verified issued revision or the current saved agreement.',400);
+      await r.recordPurchaseOrderActivity(saved.po,logActor(a),'ACKNOWLEDGE','Recorded vendor acknowledgment for revision ' + revision,{revision,reference});
+      return {acknowledged:true};
+    });
+  return registry;
+}

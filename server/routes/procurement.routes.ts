@@ -25,14 +25,15 @@
 import type { Express, Request, Response } from "express";
 import { createHash } from "node:crypto";
 import { documentEmailRecipientInputSchema, parseDocumentEmailRecipients } from "@shared/documentEmailRecipients";
-import { actualPurchaseCostSchema, purchaseQuantity } from "@shared/purchaseOrderWorkflow";
-import { recordPurchaseOrderPaymentSchema, voidPurchaseOrderPaymentSchema } from "@shared/purchaseOrderPayments";
+import { registerPurchaseOrderOperations } from '../services/purchasing/purchaseOrderOperations';
+import { staffActorFromRequest, StaffOperationError } from '../operations';
+import { db } from '../db';
 import { buildOrderCreationFingerprint } from "./helpers/orderCreationIdempotency.helpers";
 import { getInvoiceEmailDeliveryFailureKind } from "../services/invoiceEmailDeliveryFailure";
 import { purchaseOrderPdfFilename } from "../lib/purchaseOrderPdf";
 import { vendorCheckSchema } from "@shared/vendorCheck";
 import { generateVendorCheckPdf, VendorCheckLayoutError } from "../lib/vendorCheckPdf";
-import { applyVendorDocument, listVendorDocuments, readVendorDocumentOriginal } from '../services/purchasing/vendorDocumentService';
+import { applyVendorDocument, readVendorDocumentOriginal } from '../services/purchasing/vendorDocumentService';
 import { parseVendorDocumentUpload } from '../services/purchasing/vendorDocumentUpload';
 import { emailService } from "../emailService";
 import { z } from "zod";
@@ -41,8 +42,6 @@ import { getRequestOrganizationId } from "../tenantContext";
 import {
   insertVendorSchema,
   updateVendorSchema,
-  insertPurchaseOrderSchema,
-  updatePurchaseOrderSchema,
 } from "@shared/schema";
 
 function getUserId(user: any): string | undefined {
@@ -64,6 +63,7 @@ function purchaseOrderActor(req: Request) {
 }
 
 function purchaseOrderFailure(res: Response, error: unknown) {
+  if (error instanceof StaffOperationError) return res.status(error.status).json({success:false,error:error.message});
   if (error instanceof z.ZodError) {
     const issue = error.issues[0];
     return res.status(400).json({ success: false, error: [issue?.path.join('.'), issue?.message].filter(Boolean).join(': ') });
@@ -84,6 +84,11 @@ export function registerProcurementRoutes(
   sendEmail = emailService.sendEmail.bind(emailService),
 ): void {
   const { isAuthenticated, tenantContext, isAdminOrOwner } = middleware;
+  const operations = registerPurchaseOrderOperations(app);
+  const save = (action: string, req: Request, input: unknown) => {
+    const actor = {...staffActorFromRequest(req), ...purchaseOrderActor(req)};
+    return db.transaction(tx => operations.execute(action, actor, input, tx));
+  };
 
   // =============================
   // Vendor Routes
@@ -93,7 +98,7 @@ export function registerProcurementRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ error: 'Missing organization context' });
       const { search, isActive, page, pageSize } = req.query;
-      const vendors = await storage.getVendors(organizationId, {
+      const vendors = await operations.read('vendors.list',staffActorFromRequest(req),{
         search: typeof search === 'string' ? search : undefined,
         isActive: typeof isActive === 'string' ? isActive === 'true' : undefined,
         page: page ? Number(page) : undefined,
@@ -110,7 +115,7 @@ export function registerProcurementRoutes(
     try {
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ error: 'Missing organization context' });
-      const vendor = await storage.getVendorById(organizationId, req.params.id);
+      const vendor = await operations.read('vendors.detail',staffActorFromRequest(req),{vendorId:req.params.id});
       if (!vendor) return res.status(404).json({ error: 'Vendor not found' });
       res.json({ success: true, data: vendor });
     } catch (error) {
@@ -221,7 +226,7 @@ export function registerProcurementRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ error: 'Missing organization context' });
       const { vendorId, status, search, startDate, endDate } = req.query;
-      const pos = await storage.getPurchaseOrders(organizationId, {
+      const pos = await operations.read('purchase_orders.list',staffActorFromRequest(req),{
         vendorId: typeof vendorId === 'string' ? vendorId : undefined,
         status: typeof status === 'string' ? status : undefined,
         search: typeof search === 'string' ? search : undefined,
@@ -242,7 +247,7 @@ export function registerProcurementRoutes(
       const query = typeof req.query.q === 'string' ? req.query.q : "";
       const limit = req.query.limit ? Number(req.query.limit) : 10;
       const recent = req.query.recent === 'true';
-      const results = await storage.searchPurchaseOrderRelatedOrders(organizationId, { query, limit, recent });
+      const results = await operations.read('purchase_orders.related_orders',staffActorFromRequest(req),{query,limit,recent});
       res.json({ success: true, data: results });
     } catch (error) {
       console.error('[PO RELATED ORDER SEARCH] Error:', error);
@@ -254,7 +259,7 @@ export function registerProcurementRoutes(
     try {
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ error: 'Missing organization context' });
-      const po = await storage.getPurchaseOrderWithLines(organizationId, req.params.id);
+      const po = await operations.read('purchase_orders.detail',staffActorFromRequest(req),{purchaseOrderId:req.params.id});
       if (!po) return res.status(404).json({ error: 'Purchase order not found' });
       res.json({ success: true, data: po });
     } catch (error) {
@@ -267,10 +272,7 @@ export function registerProcurementRoutes(
   // send versioned edits to an older backend that replaces every PO line.
   app.post(['/api/purchase-orders', '/api/purchase-orders/workflow'], isAuthenticated, tenantContext, isAdminOrOwner, async (req, res) => {
     try {
-      const organizationId = getRequestOrganizationId(req)!;
-      const actor = purchaseOrderActor(req);
-      const data = insertPurchaseOrderSchema.parse(req.body);
-      const created = await storage.createPurchaseOrder(organizationId, { ...data, createdByUserId: actor.userId }, actor);
+      const created = await save('purchase_orders.create',req,{body:req.body});
       res.json({ success: true, data: created });
     } catch (error) {
       purchaseOrderFailure(res, error);
@@ -288,7 +290,7 @@ export function registerProcurementRoutes(
 
   app.get('/api/purchase-orders/:id/vendor-documents', isAuthenticated, tenantContext, isAdminOrOwner, async (req, res) => {
     try {
-      res.json({success: true, data: await listVendorDocuments(getRequestOrganizationId(req)!, req.params.id)});
+      res.json({success: true, data: await operations.read('purchase_orders.vendor_documents',staffActorFromRequest(req),{purchaseOrderId:req.params.id})});
     } catch (error) { purchaseOrderFailure(res, error); }
   });
 
@@ -302,8 +304,7 @@ export function registerProcurementRoutes(
 
   app.patch(['/api/purchase-orders/:id', '/api/purchase-orders/:id/workflow'], isAuthenticated, tenantContext, isAdminOrOwner, async (req, res) => {
     try {
-      const data = updatePurchaseOrderSchema.parse(req.body);
-      const updated = await storage.updatePurchaseOrder(getRequestOrganizationId(req)!, req.params.id, data, purchaseOrderActor(req));
+      const updated = await save('purchase_orders.edit',req,{purchaseOrderId:req.params.id, body:req.body});
       res.json({ success: true, data: updated });
     } catch (error) {
       purchaseOrderFailure(res, error);
@@ -312,7 +313,7 @@ export function registerProcurementRoutes(
 
   app.delete('/api/purchase-orders/:id', isAuthenticated, tenantContext, isAdminOrOwner, async (req, res) => {
     try {
-      await storage.deletePurchaseOrder(getRequestOrganizationId(req)!, req.params.id, purchaseOrderActor(req));
+      await save('purchase_orders.delete',req,{purchaseOrderId:req.params.id});
       res.json({ success: true });
     } catch (error) {
       purchaseOrderFailure(res, error);
@@ -322,8 +323,7 @@ export function registerProcurementRoutes(
   // The established /send action issues the agreement. Vendor email is a separate action.
   app.post(['/api/purchase-orders/:id/send', '/api/purchase-orders/:id/issue'], isAuthenticated, tenantContext, isAdminOrOwner, async (req, res) => {
     try {
-      const { expectedVersion } = z.object({ expectedVersion: z.number().int().nonnegative() }).parse(req.body);
-      const updated = await storage.sendPurchaseOrder(getRequestOrganizationId(req)!, req.params.id, expectedVersion, purchaseOrderActor(req));
+      const updated = await save('purchase_orders.issue',req,{purchaseOrderId:req.params.id, body:req.body});
       res.json({ success: true, data: updated });
     } catch (error) {
       purchaseOrderFailure(res, error);
@@ -332,12 +332,7 @@ export function registerProcurementRoutes(
 
   app.post(['/api/purchase-orders/:id/receive', '/api/purchase-orders/:id/receipts'], isAuthenticated, tenantContext, isAdminOrOwner, async (req, res) => {
     try {
-      const { expectedVersion, items } = z.object({ expectedVersion: z.number().int().nonnegative(), items: z.array(z.object({
-        lineItemId: z.string().min(1),
-        quantityToReceive: purchaseQuantity,
-        receivedDate: z.string().datetime({ offset: true }).transform(date => new Date(date)).optional(),
-      })).min(1).max(500) }).parse(req.body);
-      const updated = await storage.receivePurchaseOrderLines(getRequestOrganizationId(req)!, req.params.id, items, purchaseOrderActor(req), expectedVersion);
+      const updated = await save('purchase_orders.receive',req,{purchaseOrderId:req.params.id, body:req.body});
       res.json({ success: true, data: updated });
     } catch (error) {
       purchaseOrderFailure(res, error);
@@ -347,7 +342,7 @@ export function registerProcurementRoutes(
   app.get('/api/purchase-orders/:id/payments', isAuthenticated, tenantContext, async (req, res) => {
     res.set('Cache-Control', 'private, no-store');
     try {
-      const data = await storage.getPurchaseOrderPayments(getRequestOrganizationId(req)!, req.params.id);
+      const data = await operations.read('purchase_orders.payments',staffActorFromRequest(req),{purchaseOrderId:req.params.id});
       res.json({ success: true, data });
     } catch (error) {
       purchaseOrderFailure(res, error);
@@ -356,8 +351,7 @@ export function registerProcurementRoutes(
 
   app.post('/api/purchase-orders/:id/payments', isAuthenticated, tenantContext, isAdminOrOwner, async (req, res) => {
     try {
-      const input = recordPurchaseOrderPaymentSchema.parse(req.body);
-      const data = await storage.recordPurchaseOrderPayment(getRequestOrganizationId(req)!, req.params.id, input, purchaseOrderActor(req));
+      const data = await save('purchase_orders.record_payment',req,{purchaseOrderId:req.params.id, body:req.body});
       res.json({ success: true, data });
     } catch (error) {
       purchaseOrderFailure(res, error);
@@ -366,8 +360,7 @@ export function registerProcurementRoutes(
 
   app.post('/api/purchase-orders/:id/payments/:paymentId/void', isAuthenticated, tenantContext, isAdminOrOwner, async (req, res) => {
     try {
-      const { reason } = voidPurchaseOrderPaymentSchema.parse(req.body);
-      const data = await storage.voidPurchaseOrderPayment(getRequestOrganizationId(req)!, req.params.id, req.params.paymentId, reason, purchaseOrderActor(req));
+      const data = await save('purchase_orders.void_payment',req,{purchaseOrderId:req.params.id,paymentId:req.params.paymentId,body:req.body});
       res.json({ success: true, data });
     } catch (error) {
       purchaseOrderFailure(res, error);
@@ -376,8 +369,7 @@ export function registerProcurementRoutes(
 
   app.post('/api/purchase-orders/:id/actual-costs', isAuthenticated, tenantContext, isAdminOrOwner, async (req, res) => {
     try {
-      const data = actualPurchaseCostSchema.parse(req.body);
-      const updated = await storage.recordPurchaseOrderActualCost(getRequestOrganizationId(req)!, req.params.id, data, purchaseOrderActor(req));
+      const updated = await save('purchase_orders.actual_cost',req,{purchaseOrderId:req.params.id, body:req.body});
       res.json({ success: true, data: updated });
     } catch (error) {
       purchaseOrderFailure(res, error);
@@ -386,8 +378,7 @@ export function registerProcurementRoutes(
 
   app.post('/api/purchase-orders/:id/archive-current', isAuthenticated, tenantContext, isAdminOrOwner, async (req, res) => {
     try {
-      const { expectedVersion } = z.object({ expectedVersion: z.number().int().nonnegative() }).parse(req.body);
-      const updated = await storage.archiveCurrentPurchaseOrder(getRequestOrganizationId(req), req.params.id, expectedVersion, purchaseOrderActor(req));
+      const updated = await save('purchase_orders.archive',req,{purchaseOrderId:req.params.id, body:req.body});
       res.json({ success: true, data: updated });
     } catch (error) {
       purchaseOrderFailure(res, error);
@@ -396,14 +387,7 @@ export function registerProcurementRoutes(
 
   app.post('/api/purchase-orders/:id/acknowledge', isAuthenticated, tenantContext, isAdminOrOwner, async (req, res) => {
     try {
-      const { revision, reference } = z.object({
-        revision: z.number().int().nonnegative(), reference: z.string().trim().min(1).max(1000),
-      }).parse(req.body);
-      const saved = await storage.getPurchaseOrderRevision(getRequestOrganizationId(req)!, req.params.id, revision);
-      if (saved.revision.source === 'legacy_capture' && saved.po.revision !== revision) {
-        return res.status(400).json({ error: 'Select a verified issued revision or the current saved agreement.' });
-      }
-      await storage.recordPurchaseOrderActivity(saved.po, purchaseOrderActor(req), 'ACKNOWLEDGE', 'Recorded vendor acknowledgment for revision ' + revision, { revision, reference });
+      await save('purchase_orders.acknowledge',req,{purchaseOrderId:req.params.id, body:req.body});
       res.json({ success: true });
     } catch (error) {
       purchaseOrderFailure(res, error);

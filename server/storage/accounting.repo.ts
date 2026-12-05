@@ -68,7 +68,7 @@ type PurchaseOrderRelatedOrderSummary = {
 };
 
 export class AccountingRepository {
-    constructor(private readonly dbInstance = db) { }
+    constructor(private readonly dbInstance: PurchaseOrderExecutor = db) { }
 
     // Vendor Operations
     async getVendors(organizationId: string, filters?: { search?: string; isActive?: boolean; page?: number; pageSize?: number }): Promise<Vendor[]> {
@@ -580,7 +580,8 @@ export class AccountingRepository {
                     await tx.delete(purchaseOrderLineItems).where(and(eq(purchaseOrderLineItems.id, line.id), eq(purchaseOrderLineItems.purchaseOrderId, id)));
                     await this.auditPurchaseOrder(tx, po, actor, 'LINE_REMOVE', 'Removed ' + line.description, line);
                 }
-                for (const [position, item] of lineItems.entries()) {
+                for (let position = 0; position < lineItems.length; position++) {
+                    const item = lineItems[position];
                     const prior = existing.find(line => line.id === item.id);
                     const values = await this.prepareLine(tx, organizationId, item, position, prior);
                     if (prior) {

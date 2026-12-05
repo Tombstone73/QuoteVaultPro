@@ -39,10 +39,10 @@ function draft(vendorId = vendorA, materialId = stockA) {
 function native(organizationId = org, userId = actor) {
   const api = express(); api.use(express.json());
   const authenticate: express.RequestHandler = (req, _res, next) => { Object.assign(req, { user: { id: userId, accountType: "STAFF" } }); next(); };
-  const tenant: express.RequestHandler = (req, _res, next) => { Object.assign(req, { organizationId }); next(); };
+  const tenant: express.RequestHandler = (req, _res, next) => { Object.assign(req, { organizationId, orgRole:userId === actor ? 'owner' : 'member' }); next(); };
   const owner: express.RequestHandler = async (_req, res, next) => {
     const [membership] = await db.select().from(schema.userOrganizations).where(and(eq(schema.userOrganizations.organizationId, organizationId), eq(schema.userOrganizations.userId, userId)));
-    if (membership && ["admin", "owner"].includes(membership.role)) next(); else res.sendStatus(403);
+    if (membership && ["admin", "owner"].includes(membership.role)) { Object.assign(_req,{orgRole:membership.role}); next(); } else res.sendStatus(403);
   };
   registerProcurementRoutes(api, { isAuthenticated: authenticate, tenantContext: tenant, isAdminOrOwner: owner });
   return request(api);
