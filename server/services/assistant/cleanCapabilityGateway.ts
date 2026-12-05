@@ -2,10 +2,9 @@ import { z } from 'zod';
 import { AssistantOrchestrationService, type AssistantToolExecutionAudit } from './orchestration';
 import { createStage2AssistantToolAdapters } from './assistantToolAdapters';
 import { assistantToolRegistry, isAuthorizedForAssistantTool } from './toolRegistry';
-import { createOperatorCapabilityBindings, nonPortableOperations, type OperatorCapabilityBinding } from './operatorCapabilityBindings';
+import { createOperatorCapabilityBindings, type OperatorCapabilityBinding } from './operatorCapabilityBindings';
 import type { AssistantOperatorToolExecutor, AssistantOperatorTrustedContext } from './operatorRuntime';
 import { readInputJsonSchema } from './readToolDescriptor';
-import { canonicalCapabilityRegistry } from './canonicalCapabilityRegistry';
 import { StaffOperationError, type StaffOperationRegistry } from '../../operations';
 import { makeNativeOperationCard } from './execution/nativeOperationReview';
 
@@ -70,16 +69,8 @@ export function createCleanCapabilityGateway(options: {
         const terms = query.toLowerCase().split(/[\s./_-]+/).filter(Boolean);
         const native = staff ? (await staff.discover(actor)).map(op => ({name: op.id, kind: op.kind === 'protected' ? 'preparation' : 'read', description: op.description})) : [];
         const matches = [...native, ...Array.from(operations.values()).filter(op => !nativeIds.has(op.name) && op.permitted(context))].filter(op => terms.every(t => `${op.name} ${op.description}`.toLowerCase().includes(t)));
-        const exclusions = [
-          ...nonPortableOperations.filter(b => b.grants.every(p => context.permissions.includes(p))).map(({ name, reason }) => ({ name, reason })),
-        ];
-        const represented = new Set([...Array.from(operations.keys()), ...exclusions.map(e => e.name)]);
-        // UI and execution commands are inventory, never implied callable adapters.
-        const adapterGaps = canonicalCapabilityRegistry.filter(c => c.source === 'ui_compatibility' && c.sourceId && !represented.has(c.sourceId) && c.aiEligibility !== 'hard_denied' && c.parityStatus !== 'deliberately_ai_ineligible' && c.requiredGrant && context.permissions.includes(c.requiredGrant))
-          .map(c => ({ name: c.sourceId!, reason: 'No structured preparation binding for this staff operation.' }));
-        const gaps = [...exclusions, ...adapterGaps].filter(e => terms.every(t => `${e.name} ${e.reason}`.toLowerCase().includes(t)));
         const total = matches.length;
-        return success({ operations: matches.slice(offset, offset + limit).map(({ name, description, kind }) => ({ name, description, kind })), total, nextOffset: offset + limit < Math.max(total, gaps.length) ? offset + limit : null, unavailable: gaps.slice(offset, offset + limit) });
+        return success({ operations: matches.slice(offset, offset + limit).map(({ name, description, kind }) => ({ name, description, kind })), total, nextOffset: offset + limit < total ? offset + limit : null });
       }
       if (toolName !== 'application.inspect' && toolName !== 'application.dispatch') return rejected;
       if (staff && typeof args.operation === 'string' && nativeIds.has(args.operation)) {

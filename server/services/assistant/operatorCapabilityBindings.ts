@@ -42,17 +42,3 @@ export function createOperatorCapabilityBindings(options: { vision: boolean }): 
     prep(createProductCloneApplicationTool(), 'product', requires('assistant.products.clone_to_inactive_draft')),
   ];
 }
-
-/** Report gaps without importing or constructing any retired handler. */
-export const nonPortableOperations = [
-  { name: 'orders.prepare_from_attachment', grants: ['assistant.orders.create'], reason: 'No structured document correction and review binding.' },
-  { name: 'production.intake_line_items', grants: ['assistant.production.intake_line_items'], reason: 'No structured production intake review binding.' },
-  { name: 'fulfillment.adjust_physical_readiness', grants: ['assistant.fulfillment.add_note'], reason: 'No structured line and readiness review binding.' },
-  { name: 'production.complete_job', grants: ['assistant.production.update_job_status'], reason: 'No structured production completion review binding.' },
-  { name: 'products.begin_draft', grants: ['assistant.products.create_inactive_draft'], reason: 'The Product Builder owns an active proposal session and its continuation decisions.' },
-  { name: 'products.apply_operations', grants: ['assistant.products.update_inactive_draft'], reason: 'Draft edits require the authoritative active Product Builder proposal.' },
-  { name: 'products.preview_draft_pricing', grants: ['assistant.products.update_inactive_draft'], reason: 'Preview requires the current Product Builder draft revision and proposal ID.' },
-  { name: 'fulfillment.prepare_pickup', grants: ['assistant.fulfillment.record_pickup'], reason: 'The pickup preview requires a legacy pending action with verified order, line, workspace and quantity.' },
-  { name: 'purchasing.prepare_vendor_document', grants: ['assistant.purchasing.attach_vendor_document'], reason: 'Requires the reviewed original identity, verified source checkpoints and versioned purchasing decisions.' },
-  { name: 'quotes.plan_internal_notes', grants: ['assistant.quotes.add_internal_note'], reason: 'This composite issues a separate confirmation token during planning rather than a turn-bound proposal for GO.' },
-] as const;

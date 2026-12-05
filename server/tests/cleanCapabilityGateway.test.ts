@@ -36,8 +36,8 @@ test('exclusions are not dispatch addresses; old attachments are not active evid
   const ctx = { ...context, permissions: [...context.permissions, 'assistant.production.update_job_status'], activeAttachmentIds: ['new-document'] };
   const call = (door: string, args: Record<string, unknown>) => gateway.execute({ toolName: door, arguments: args, context: ctx });
   const operation = 'production.complete_job';
-  const found = (await call('application.discover', { query: operation })).result?.data as { operations: unknown[]; unavailable: unknown[] };
-  expect(found.unavailable).toContainEqual({ name: operation, reason: expect.any(String) });
+  const found = (await call('application.discover', { query: operation })).result?.data as { operations: unknown[] };
+  expect(found).not.toHaveProperty('unavailable');
   expect(found.operations).not.toContainEqual(expect.objectContaining({ name: operation }));
   expect((await call('application.dispatch', { operation, arguments: {} })).status).toBe('rejected');
   expect(await call('application.dispatch', { operation: 'attachments.inspect', arguments: { attachmentId: 'replaced-document' } })).toMatchObject({ status: 'rejected', warning: expect.stringContaining('active attachment') });
