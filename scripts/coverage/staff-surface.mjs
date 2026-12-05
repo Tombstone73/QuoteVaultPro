@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import ts from 'typescript';
 import {nativeProxyTracer} from './native-proxy.mjs';
+import {adapterDecision} from './adapter-decisions.mjs';
 
 const walk = (node, visit) => { visit(node); ts.forEachChild(node, child => walk(child, visit)); };
 const text = n => n?.getText().replace(/\s+/g, ' ') ?? '';
@@ -213,6 +214,7 @@ export function census(root, overrides = new Map(), { semantic = false } = {}) {
                 if (/^(?:[\w$]+\.)*[\w$]+$/.test(fn) && !/^(res\.|console\.|Array\.|Object\.|Number\.|String$|Boolean$|Number$|Date\.|getRequestOrganizationId$|getUserId$|assertInternalUser$)/.test(fn) && !/\.(parse|map|filter|trim|toLowerCase|json|status)$/.test(fn)) calls.add(fn);
               });
               row.handlerEvidence = { at:loc(boundHandler ?? handler), reference:ts.isIdentifier(handler) || ts.isCallExpression(handler) ? text(handler).slice(0,100) : 'inline', calls:[...calls].sort(), literalCalls:[...literalCalls].sort(), discriminators };
+              row.adapterDecision=adapterDecision(file,`${row.method} ${row.path}`,handler.getText());
             }
             routes.push(row);
           }

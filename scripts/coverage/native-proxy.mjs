@@ -14,6 +14,7 @@ export function nativeProxyTracer(scope,receiver,imports) {
   const outer=new Map(),reject=tag('unsupported');
   for(const [name,[mod,exp]] of imports)outer.set(name,{type:'import',mod,exp});
   outer.set(receiver,tag('app'));
+  for(const s of sf.statements)if(ts.isFunctionDeclaration(s)&&s.name)outer.set(s.name.text,{type:'closure',n:s,env:outer});
   for(const p of scope.parameters??[])if(ts.isIdentifier(p.name)&&p.name.text!==receiver)outer.set(p.name.text,reject);
   for(const s of sf.statements)if(ts.isVariableStatement(s)&&s.declarationList.flags&ts.NodeFlags.Const)for(const d of s.declarationList.declarations)if(ts.isIdentifier(d.name)&&d.initializer)outer.set(d.name.text,{type:'thunk',n:d.initializer,env:new Map(outer)});
   const roots=scope.body?.statements??scope.statements??[];
@@ -63,7 +64,12 @@ export function nativeProxyTracer(scope,receiver,imports) {
           if(ts.isShorthandPropertyAssignment(p))return expr(p.name,env,path);
           if(ts.isPropertyAssignment(p)&&!ts.isComputedPropertyName(p.name))return expr(p.initializer,env,path);
           if(ts.isSpreadAssignment(p))return expr(p.expression,env,path);fail();});
-        if(values.some(v=>!['data','literal','result','schema'].includes(v.type)))fail(); return values.find(v=>v.type==='result')??data;
+        if(values.some(v=>!['data','literal','result','schema'].includes(v.type)))fail();
+        const result=values.find(v=>v.type==='result');if(result)return result;
+        if(ts.isObjectLiteralExpression(n)&&!n.properties.some(ts.isSpreadAssignment)){
+          const literals={};n.properties.forEach((p,i)=>{const key=p.name.text,v=values[i];if(v.type==='literal')literals[key]=v.value;for(const [suffix,value] of Object.entries(v.literals??{}))literals[key+'.'+suffix]=value;});
+          if(Object.keys(literals).length)return {type:'data',literals};
+        }return data;
       }
       if(ts.isBinaryExpression(n)){
         const l=expr(n.left,env,path),r=expr(n.right,env,path);
@@ -78,11 +84,11 @@ export function nativeProxyTracer(scope,receiver,imports) {
       const f=n.expression;
       if(ts.isPropertyAccessExpression(f)){
         const target=expr(f.expression,env,path),method=f.name.text,args=n.arguments.map(a=>expr(a,env,path));
-        if(isImport(target,'server/db','db')&&method==='transaction'&&(args.length===1||args.length===2&&args[1]===data)){const tx=tag('tx');tx.active=true;const out=call(args[0],[tx],[...path,'transaction @ '+pos(n)]);tx.active=false;return out;}
+        if(isImport(target,'server/db','db')&&method==='transaction'&&(args.length===1||args.length===2&&args[1].type==='data')){const tx=tag('tx');tx.active=true;const out=call(args[0],[tx],[...path,'transaction @ '+pos(n)]);tx.active=false;return out;}
         if(target.type==='registry'&&['read','execute'].includes(method)){
           const [id,a,input,tx]=args;if(id?.type!=='literal'||typeof id.value!=='string'||a!==actor||!input||!['data','literal'].includes(input.type)||
             (method==='execute'?(args.length!==4||!tx?.active):args.length!==3))fail();
-          dispatches++;return {type:'result',id:id.value,kind:method==='read'?'read':'protected',via:[...path,`${method} @ ${pos(n)}`]};
+          dispatches++;return {type:'result',id:id.value,kind:method==='read'?'read':'protected',literals:input.literals,via:[...path,`${method} @ ${pos(n)}`]};
         }
         if(target===res&&['json','send'].includes(method)&&args.length===1){if(args[0].type==='result'&&!args[0].awaited)fail();return {...args[0],sent:true};}
         // Validate only pure Zod construction chains, never arbitrary .parse methods.
@@ -108,6 +114,13 @@ export function nativeProxyTracer(scope,receiver,imports) {
       // reassignment, and arbitrary calls even when hidden in a response payload.
       const response=[...env].filter(([,v])=>v===res).map(([k])=>k);
       const errorName=clause.variableDeclaration?.name.getText();
+      // This shared formatter only selects error fields, logs, and sends a failure.
+      // Match its entire executable body; a direct fallback in it invalidates proof.
+      const only=clause.block.statements.length===1&&clause.block.statements[0];
+      if(only&&ts.isReturnStatement(only)&&only.expression&&ts.isCallExpression(only.expression)){
+        const site=only.expression,helper=env.get(site.expression.getText());
+        if(helper?.type==='closure'&&helper.n.parameters.map(p=>p.name.getText()).join(',')==='res,err'&&site.arguments.length===2&&response.includes(site.arguments[0].getText())&&site.arguments[1].getText()===errorName&&helper.n.body.getText().replace(/\s+/g,'')==='{conststatus=(errasany)?.status||500;constcode=(errasany)?.code;constmessage=(errasany)?.message||"Requestfailed.";if(status>=500){console.error("[CustomerPortalAccessRoutes]",err);}returnres.status(status).json({success:false,code,message});}')return;
+      }
       visit(clause.block,n=>{
         if(fn(n)||ts.isNewExpression(n)||ts.isAwaitExpression(n)||ts.isVariableDeclaration(n)||ts.isElementAccessExpression(n)||ts.isThrowStatement(n)||ts.isBinaryExpression(n)&&n.operatorToken.kind===ts.SyntaxKind.EqualsToken)fail();
         if(ts.isCallExpression(n)){
@@ -142,7 +155,7 @@ export function nativeProxyTracer(scope,receiver,imports) {
       // Outer bindings belong to the registrar only. Do not capture names from a
       // different enclosing block/loop/factory when identifying a mounted handler.
       for(let p=handler.parent;p&&p!==scope;p=p.parent)if(fn(p)||ts.isBlock(p)&&p!==scope.body)return [];
-      const h=expr(handler,outer,[]),out=call(h,[req,res,reject],[]);return out.type==='result'&&out.sent&&dispatches===1?[{id:out.id,kind:out.kind,via:out.via}]:[];
+      const h=expr(handler,outer,[]),out=call(h,[req,res,reject],[]);return out.type==='result'&&out.sent&&dispatches===1?[{id:out.id,kind:out.kind,literals:out.literals,via:out.via}]:[];
     }catch{return [];}
   };
 }

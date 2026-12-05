@@ -44,6 +44,8 @@ test('registered variant writers lose all proxy credit when only their native ha
   const valid=checks(source);
   assert.equal(valid.length,3);
   assert.ok(valid.every(r=>r.ids.includes('products.edit_variant')&&r.proof.some(p=>p.via.some(v=>v.includes('writeProduct')))));
+  const wrongBranch=checks(source.replace("change:{kind:'update',variantId:req.params.id,fields}","change:{kind:'delete',variantId:req.params.id,fields}"));
+  assert.deepEqual(wrongBranch.filter(r=>r.ids.length===0).map(r=>r.key),['PATCH /api/products/:productId/variants/:id']);
   const mutated=source.replace(/writeProduct\(req,'products\.edit_variant',\{[^\n;]*?kind:'(create|update|delete)'[^\n;]*?\}\)/g,(_s,kind)=>`storage.${kind}ProductVariant(req.body)`);
   const bypass=checks(mutated);
   assert.equal(bypass.length,3);

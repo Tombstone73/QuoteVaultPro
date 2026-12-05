@@ -47,7 +47,7 @@ export function compare(c, mounted) {
   for (const k of live) if (!staticKeys.has(k)) errors.push(`mounted but missing from source census: ${k}`);
   const rows = c.routes.map(r => {
     const k = key(r), declared = owners.get(k) ?? (r.aliasOf && owners.get(r.aliasOf)) ?? [];
-    const proof = (r.proxy ?? []).filter(p=>declared.includes(p.id) && p.kind===kinds.get(p.id) && live.has(k) && mounted.paths.filter(path=>path===k).length===1 && !r.at.includes('/platform.ts:'));
+    const proof = (r.proxy ?? []).filter(p=>declared.includes(p.id) && p.kind===kinds.get(p.id) && live.has(k) && mounted.paths.filter(path=>path===k).length===1 && !r.at.includes('/platform.ts:') && (p.id!=='products.edit_variant'||p.literals?.['change.kind']==={POST:'create',PATCH:'update',DELETE:'delete'}[r.method] && !!p.literals?.['change.kind']));
     const ids = [...new Set(proof.map(p=>p.id))];
     let [category, why] = classify(r);
     if (r.at.includes('/platform.ts:') && declared.length) errors.push(`tenant registry declares platform transport without separate platform-authority proof: ${k}`);
@@ -100,22 +100,27 @@ async function main() {
     mounted = {contracts:[], paths:[], unresolved:['NORMAL MOUNT FAILED: contract coverage unavailable']};
   }
   const {rows, errors, integrityErrors} = compare(c,mounted), ui=linkUi(c.ui,rows);
-  const {semanticInventory}=await import('./semantic-inventory.mjs');
+  const {semanticInventory,checkSemantic}=await import('./semantic-inventory.mjs');
   const inventory=semanticInventory(c), semantics=semanticDispatchCoverage(inventory,rows);
+  const {inventoryDigest,evidence:intentReport}=checkSemantic(inventory,null,'write');
+  semantics.summary.inventoryDigest=inventoryDigest;
+  semantics.summary.unverifiedByOwner={};
+  for(const r of semantics.records)if(r.status!=='all native sites verified')semantics.summary.unverifiedByOwner[r.owner]=(semantics.summary.unverifiedByOwner[r.owner]??0)+1;
   integrityErrors.push(...inventory.errors);errors.push(...inventory.errors);
   const counts = values => Object.fromEntries([...new Set(values)].sort().map(v => [v,values.filter(x=>x===v).length]));
   const mountOK = !mounted.unresolved.includes('NORMAL MOUNT FAILED: contract coverage unavailable');
   const summary = {occurrences:rows.length, distinctTransports:new Set(rows.map(r=>r.key)).size, liveTransports:mountOK ? new Set(mounted.paths).size : null, declaredContracts:mountOK ? mounted.contracts.length : null, verifiedProxyTransports:mountOK ? new Set(rows.filter(r=>r.ids.length).map(r=>r.key)).size : null, distinctStaffCandidateTransports:new Set(rows.filter(r=>['unknown','business-candidate','verified-proxy'].includes(r.category)).map(r=>r.key)).size, routeClasses:counts(rows.map(r=>r.category)), uiSites:counts(c.ui.map(r=>r[0])), uiClasses:counts(ui.map(r=>r[0])), routeCheckFailures:errors.length};
+  summary.inventoryDigest=inventoryDigest;
   console.log(JSON.stringify(summary,null,2));
   console.log(JSON.stringify(mountOK?semantics.summary:{semanticDispatchCoverage:null}));
   const semanticReport=[JSON.stringify(mountOK?semantics.summary:{semanticDispatchCoverage:null}),...semantics.records.map(r=>JSON.stringify(r))].join('\n')+'\n';
   const semanticDest=new URL('./semantic-dispatch.evidence.jsonl',import.meta.url);
-  if(process.argv.includes('--write-evidence')&&mountOK&&!integrityErrors.length)fs.writeFileSync(semanticDest,semanticReport);
-  else if(!fs.existsSync(semanticDest)||fs.readFileSync(semanticDest,'utf8').replaceAll('\r\n','\n')!==semanticReport){console.error('Semantic dispatch evidence drift');process.exitCode=1;}
   const report = [JSON.stringify(summary), ...rows.map(r => JSON.stringify(['route',r.key,r.category,r.at,r.why,r.guards,mountOK ? r.live : null,r.ids,r.declared,r.proof])), ...mounted.contracts.map(op=>JSON.stringify(['contract',op])), ...c.middleware.map(r=>JSON.stringify(['middleware',...r])), ...ui.map(r=>JSON.stringify(['ui',...r])), ...errors.map(e=>JSON.stringify(['gap',e]))].join('\n')+'\n';
   const dest = new URL('./staff-surface.evidence.jsonl',import.meta.url);
-  if (process.argv.includes('--write-evidence') && mountOK) fs.writeFileSync(dest,report);
-  else if (!fs.existsSync(dest) || fs.readFileSync(dest,'utf8').replaceAll('\r\n','\n') !== report) { console.error('Staff surface evidence drift; regenerate and review.'); process.exitCode=1; }
+  for(const [file,content] of [[new URL('./native-intents.evidence.jsonl',import.meta.url),intentReport],[semanticDest,semanticReport],[dest,report]]){
+    if(process.argv.includes('--write-evidence')&&mountOK&&!integrityErrors.length){const tmp=new URL(file.href+'.'+process.pid+'.tmp');fs.writeFileSync(tmp,content);fs.renameSync(tmp,file);}
+    else if(!fs.existsSync(file)||fs.readFileSync(file,'utf8').replaceAll('\r\n','\n')!==content){console.error('Evidence drift: '+file.pathname);process.exitCode=1;}
+  }
   const blocking = process.argv.includes('--check-drift') ? integrityErrors : errors;
   if (blocking.length) {console.error(blocking.slice(0,8).join('\n')); process.exitCode=1;}
   if (!process.argv.includes('--check-drift') && ui.some(r=>r[0].startsWith('unresolved-'))) {

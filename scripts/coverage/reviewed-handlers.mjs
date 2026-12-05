@@ -967,6 +967,29 @@ crm.portal_access.resend_invitation submitMail:portal.resend_invite
 crm.portal_access.reset_password submitMail:portal.reset_password
 `);
 add('customerRelations',`crm.contacts.edit operations.execute(contactProfile.id)`);
+add('productionBulletReconciliation',`
+production.reconciliation.audit auditInput.safeParse operations.read(audit.id)
+production.reconciliation.apply nativeApply.safeParse operations.execute(apply.id)
+`);
+add('bugReports.ts',`support.bugs.screenshot_file scopedLocalScreenshot fs.access`);
+add('quotes',`
+quotes.draft.inspect operations.read(quoteDetail.id) quoteDetail.read
+quotes.lines.add prepareLineCreateRequest operations.execute(addLine.id)
+quotes.lines.reorder lineTransport(reorderLine)
+quotes.admin.list operations.read(adminQuotes.id) !csvRows.push
+quotes.admin.export operations.read(adminQuoteCsv.id) csvRows.push
+`);
+add('productionAlerts',`
+production.alert_presets.archive handle:production.alert_presets.archive
+production.alerts.acknowledge handle:production.alerts.acknowledge
+production.alerts.resolve handle:production.alerts.resolve
+`);
+add('users',`
+organization.staff.list handle(directory.id)
+organization.staff.admin_directory handle(adminDirectory.id)
+organization.staff.edit_role handle(changeMemberRole.id)
+organization.staff.remove_membership handle(removeMembership.id)
+`);
 export function reviewedHandler(file,row) {
   if(file.endsWith('/platform.ts') && !row.guards.some(g=>g==='requirePlatformAdminOr404'||g==='requirePlatformOperatorOr404'))return {ambiguous:[]};
   if(file.endsWith('/portal.routes.ts') && !((row.method==='GET' && row.guards.includes('denyStaffPreviewMutations'))||row.guards.includes('authorizeStaffPreviewPayment')||row.guards.includes('...portalPricingPreviewMiddlewares')))return {ambiguous:[]};

@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import {createHash} from 'node:crypto';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 import {census} from './staff-surface.mjs';
 import {classify} from './check-staff-surface.mjs';
@@ -26,7 +27,8 @@ export function semanticInventory(source, definitions = reviewed) {
   for (const row of source.routes) {
     const file=row.at.split(':')[0], transport=`${row.method} ${row.path}`, normalized=normalize(transport);
     distinctTransportKeys.add(transport);
-    const selector=keyOf(file,row.aliasOf ?? transport), rule=reviewedHandler(file,row), definition=selectors.get(selector)?.[0] ?? rule.definition;
+    const decision=row.adapterDecision;
+    const selector=keyOf(file,row.aliasOf ?? transport), rule=reviewedHandler(file,row), definition=decision?{witness:decision.must}:selectors.get(selector)?.[0] ?? rule.definition;
     const unique=sourceKeys.get(normalized).length===1;
     const ui=unique ? (requests.get(normalized) ?? []).map(({at,owner})=>({at,caller:owner})) : [];
     if (!definition) {
@@ -68,12 +70,12 @@ export function semanticInventory(source, definitions = reviewed) {
     if(row.refusal) {errors.push('mapped native intent only returns a refusal: '+selector);continue;}
     // Duplicates/shadowed routes cannot be uniquely tied to a UI request by method/path.
     const discriminator=row.handlerEvidence.discriminators?.[0];
-    for (const action of discriminator?.values ?? [null]) {
-      const variant=action===null ? definition.variant : `${definition.variant}.${action}`;
-      const semanticId=`${definition.id}.${variant}`;
-      const entry=operations.get(semanticId) ?? {semanticId, owner:definition.id.split('.')[0], family:definition.id, variant, native:[]};
+    const ids=decision?.ids??(discriminator?.values??[null]).map(a=>`${definition.id}.${definition.variant}${a===null?'':'.'+a}`);
+    for (const semanticId of ids) {
+      const family=decision?semanticId.slice(0,semanticId.lastIndexOf('.')):definition.id,variant=semanticId.slice(family.length+1);
+      const entry=operations.get(semanticId) ?? {semanticId, owner:semanticId.split('.')[0], family, variant, native:[]};
       const actorScope=file.endsWith('/platform.ts')?classify(row)[1]:file.endsWith('/portal.routes.ts')?(row.guards.includes('authorizeStaffPreviewPayment')?'customer context or authorized staff preview payment; requirePortalAction(payment)': 'customer context or active staff preview scoped to selected customer; not tenant-wide access'):undefined;
-      entry.native.push({transport,at:row.at,handler:row.handlerEvidence,witness:definition.witness,guards:row.guards,actorScope,aliasOf:row.aliasOf,ui,uiStatus:!unique?'ambiguous route':ui.length?(discriminator?'request to transport; body selector not proven':'direct request'):'no statically resolved direct request'});
+      entry.native.push({transport,at:row.at,handler:row.handlerEvidence,witness:definition.witness,reviewDecision:decision?.reason,guards:row.guards,actorScope:decision&&file.endsWith('/portal.routes.ts')?'nonproduction staff diagnostic':actorScope,aliasOf:row.aliasOf,ui,uiStatus:!unique?'ambiguous route':ui.length?(discriminator||ids.length>1?'request to transport; body selector not proven':'direct request'):'no statically resolved direct request'});
       operations.set(semanticId,entry);
     }
     mappedTransportKeys.add(transport);
@@ -82,6 +84,7 @@ export function semanticInventory(source, definitions = reviewed) {
   for (const entry of operations.values()) {
     const primary=entry.native.filter(r=>!r.aliasOf);
     if (primary.length<2) continue;
+    if(primary.every(r=>r.reviewDecision))continue; // each adapter independently matched its reviewed target, authorization and effect
     const first=primary[0];
     const sameHandler=primary.every(r=>r.handler.reference===first.handler.reference && r.at.split(':')[0]===first.at.split(':')[0]);
     if (first.handler.reference==='inline' || !sameHandler) errors.push('semantic alias without same named native handler: '+entry.semanticId);
@@ -97,12 +100,14 @@ export function semanticInventory(source, definitions = reviewed) {
 }
 
 export function checkSemantic(result, prior, mode) {
-  const lines=[result.summary,...result.ownerReview,...result.operations,...result.remainder.map(row=>({unmapped:row}))];
+  const body=[...result.ownerReview,...result.operations,...result.remainder.map(row=>({unmapped:row}))];
+  const inventoryDigest=createHash('sha256').update(JSON.stringify([result.summary,...body])).digest('hex');
+  const lines=[{...result.summary,inventoryDigest},...body];
   const evidence=lines.map(row=>JSON.stringify(row)).join('\n')+'\n';
   const errors=[...result.errors];
   if (mode!=='write' && prior?.replaceAll('\r\n','\n')!==evidence) errors.push('semantic evidence drift; review the diff after --write-evidence');
   if (mode==='strict' && result.remainder.some(r=>r.disposition==='unresolved' || /^(conditional |classified, semantic equivalence pending:)/.test(r.disposition))) errors.push('native actions still need semantic review');
-  return {evidence,errors};
+  return {evidence,errors,inventoryDigest};
 }
 
 if (process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href) {
@@ -111,7 +116,7 @@ if (process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href) {
   const result=semanticInventory(source);
   const mode=process.argv.includes('--write-evidence')?'write':process.argv.includes('--check-drift')?'baseline':'strict';
   const {evidence,errors}=checkSemantic(result,fs.existsSync(dest)?fs.readFileSync(dest,'utf8'):null,mode);
-  if (mode==='write' && !errors.length) fs.writeFileSync(dest,evidence);
+  if (mode==='write') errors.push('Use node scripts/coverage/check-staff-surface.mjs --write-evidence --check-drift to regenerate the matched ledgers together');
   console.log(JSON.stringify(result.summary,null,2));
   if (errors.length) {console.error(errors.join('\n'));process.exitCode=1;}
 }
