@@ -2,7 +2,7 @@ import type { Express } from 'express';
 import { createHash } from 'node:crypto';
 import { and, eq, inArray } from 'drizzle-orm';
 import { z } from 'zod';
-import { insertPurchaseOrderSchema, insertPurchaseOrderLineItemSchema, updatePurchaseOrderSchema, materials, orders, purchaseOrders, purchaseOrderLineItems, purchaseOrderPayments, vendors } from '@shared/schema';
+import { insertPurchaseOrderSchema, insertPurchaseOrderLineItemSchema, updatePurchaseOrderSchema, materials, orders, purchaseOrders, purchaseOrderLineItems, purchaseOrderPayments, purchaseOrderVendorDocuments, purchaseOrderRevisions, vendors } from '@shared/schema';
 import { actualPurchaseCostSchema, purchaseQuantity, purchaseOtherChargeSchema, purchaseAllocationSchema, receivablePurchaseOrderStatuses } from '@shared/purchaseOrderWorkflow';
 import { canRecordPurchaseOrderPayment, recordPurchaseOrderPaymentSchema, voidPurchaseOrderPaymentSchema } from '@shared/purchaseOrderPayments';
 import { hasAdminOrOwnerOperationalRole } from '@shared/roleAccess';
@@ -20,9 +20,10 @@ const versionBody = z.object({expectedVersion: version}).strict();
 // after validation; never put transformed Date instances in a persisted review.
 const decimal = z.union([z.string(),z.number().finite()]);
 const date = z.union([z.string().date(),z.string().datetime({offset:true})]);
-const createWire = insertPurchaseOrderSchema.extend({issueDate:date,expectedDate:date.nullish(),shippingTotal:decimal.optional(),taxTotal:decimal.optional(),
+export const purchaseDraftWire = insertPurchaseOrderSchema.extend({issueDate:date,expectedDate:date.nullish(),shippingTotal:decimal.optional(),taxTotal:decimal.optional(),
   lineItems:z.array(insertPurchaseOrderLineItemSchema.extend({quantityOrdered:decimal,unitCost:decimal,manualLandedAmount:decimal.optional()}).strict()).min(1).max(500),
   otherCharges:z.array(purchaseOtherChargeSchema.extend({id:z.string().uuid().optional(),amount:decimal}).strict()).max(50).optional(),landedCostAllocation:purchaseAllocationSchema.strict().optional()}).strict();
+const createWire = purchaseDraftWire;
 const editWire = createWire.partial().extend({expectedVersion:version,revisionReason:updatePurchaseOrderSchema.shape.revisionReason,status:updatePurchaseOrderSchema.shape.status});
 const paymentWire = recordPurchaseOrderPaymentSchema.innerType().extend({amount:decimal,method:z.string(),reference:z.string().nullish(),notes:z.string().nullish()}).strict();
 const costWire = actualPurchaseCostSchema.innerType().innerType().extend({quantity:decimal.optional(),unitCost:decimal.optional(),total:decimal.optional()}).strict();
@@ -109,6 +110,24 @@ export function registerPurchaseOrderOperations(app: Express) {
   read('purchase_orders.detail','/api/purchase-orders/:id','Read a purchase order, its lines, revisions and timeline.',target,(a,i)=>repo.getPurchaseOrderWithLines(a.organizationId,i.purchaseOrderId));
   read('purchase_orders.payments','/api/purchase-orders/:id/payments','Read recorded payment history and balance.',target,(a,i)=>repo.getPurchaseOrderPayments(a.organizationId,i.purchaseOrderId));
   read('purchase_orders.vendor_documents','/api/purchase-orders/:id/vendor-documents','List linked supplier documents and their references without original file bytes.',target,(a,i)=>listVendorDocuments(a.organizationId,i.purchaseOrderId),true);
+  const poPath=(id:string)=>'/api/purchase-orders/'+encodeURIComponent(id);
+  read('purchase_orders.document_original','/api/purchase-orders/:id/vendor-documents/:documentId/original','Get the authenticated staff download link to the original supplier document.',target.extend({documentId:id}),async(a,i)=>{
+    const d=purchaseOrderVendorDocuments;
+    const [row]=await db.select({filename:d.fileName}).from(d).where(and(eq(d.organizationId,a.organizationId),eq(d.purchaseOrderId,i.purchaseOrderId),eq(d.id,i.documentId)));
+    if (!row) fail('Document not found.',404);
+    return {...row,href:poPath(i.purchaseOrderId)+'/vendor-documents/'+encodeURIComponent(i.documentId)+'/original'};
+  },true);
+  read('purchase_orders.pdf','/api/purchase-orders/:id/pdf','Get an authenticated PDF link to the current purchase order.',target,async(a,i)=>{
+    const [row]=await db.select({id:purchaseOrders.id}).from(purchaseOrders).where(and(eq(purchaseOrders.organizationId,a.organizationId),eq(purchaseOrders.id,i.purchaseOrderId)));
+    if (!row) fail('Purchase order not found.',404);
+    return {href:poPath(row.id)+'/pdf?download=1',contentType:'application/pdf'};
+  });
+  read('purchase_orders.revision_pdf','/api/purchase-orders/:id/revisions/:revision/pdf','Get an authenticated PDF link to the archived revision.',target.extend({revision:version}),async(a,i)=>{
+    const r=purchaseOrderRevisions;
+    const [row]=await db.select({revision:r.revision}).from(r).innerJoin(purchaseOrders,eq(r.purchaseOrderId,purchaseOrders.id)).where(and(eq(purchaseOrders.organizationId,a.organizationId),eq(r.purchaseOrderId,i.purchaseOrderId),eq(r.revision,i.revision)));
+    if (!row) fail('Purchase order revision not found.',404);
+    return {href:poPath(i.purchaseOrderId)+'/revisions/'+row.revision+'/pdf',contentType:'application/pdf'};
+  });
   function operation<S extends z.ZodType<Record<string,unknown>,z.ZodTypeDef,any>>(action: keyof typeof mounts, description: string, effects: string[], input: S,
     execute: (repo: AccountingRepository, actor: Actor, data: z.output<S>, tx: Tx) => Promise<unknown>) {
     registry.register(defineStaffProtected({id: 'purchase_orders.' + action, version: '1', transports:mounts[action],description, effects, input,

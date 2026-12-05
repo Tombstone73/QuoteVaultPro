@@ -24,7 +24,7 @@ export type VendorDocumentInput = Pick<Identity, 'organizationId'|'vendorId'|'in
   documentType?: 'estimate'|'order_confirmation'|'final'; documentDate?: string|null;
   reviewedMaterials?: z.infer<typeof reviewedPurchaseMaterialSchema>[];
   separateDraftConfirmed?: boolean;
-  userId: string; original: {attachmentId: string; sha256: string; fileName: string; mimeType: string; bytes: Buffer}; target: VendorDocumentTarget;
+  userId: string; original: {attachmentId: string; fileRecordId?:string; sha256: string; fileName: string; mimeType: string; bytes: Buffer}; target: VendorDocumentTarget;
 };
 
 function conflict(message: string) {
@@ -49,9 +49,9 @@ async function lookup(executor: Tx | typeof db, i: Identity, invoiceKey: string|
   return {status: 'duplicate', documentId: row.documentId, purchaseOrderId: row.purchaseOrderId, poNumber: row.poNumber};
 }
 
-export function readVendorDocumentIdentity(input: Identity) {
+export function readVendorDocumentIdentity(input: Identity, executor: Tx | typeof db = db) {
   const i = identitySchema.parse(input);
-  return lookup(db, i, normalizedInvoiceKey(i.invoiceRef));
+  return lookup(executor, i, normalizedInvoiceKey(i.invoiceRef));
 }
 
 export function listVendorDocuments(organizationId: string, purchaseOrderId: string) {
@@ -67,7 +67,7 @@ export async function readVendorDocumentOriginal(organizationId: string, purchas
 
 // Internal native operation. The caller must authenticate the actor and supply
 // an authorized original, not a model-supplied locator, preview or OCR text.
-export async function applyVendorDocument(input: VendorDocumentInput, precondition?: (tx: VendorDocumentTransaction) => Promise<void>): Promise<Link & {outcome: 'duplicate'|'created'|'associated'}> {
+export async function applyVendorDocument(input: VendorDocumentInput, precondition?: (tx: VendorDocumentTransaction) => Promise<void>, transaction?:Tx): Promise<Link & {outcome: 'duplicate'|'created'|'associated'}> {
   const {target, original} = input;
   const i = identitySchema.parse({...input, attachmentId: original.attachmentId, sha256: original.sha256});
   const userId = id.parse(input.userId);
@@ -87,7 +87,7 @@ export async function applyVendorDocument(input: VendorDocumentInput, preconditi
   if (draft?.expectedTaxProvisional && documentType !== 'order_confirmation') throw conflict('Provisional expected tax requires a supplier order confirmation.');
   const existing = target.kind === 'existing' ? z.object({purchaseOrderId: id, expectedVersion: z.number().int().nonnegative()}).parse(target) : null;
   if (!existing && !draft) throw conflict('An explicit purchasing target is required.');
-  return db.transaction(async tx => {
+  const save = async (tx:Tx):Promise<Link & {outcome:'duplicate'|'created'|'associated'}> => {
     // Re-check and hold the current staff identity and native tenant role until
     // commit, including duplicate returns. A past review is not authority.
     const [actor] = await tx.select({orgRole: userOrganizations.role, role: users.role, accountType: users.accountType})
@@ -143,6 +143,9 @@ export async function applyVendorDocument(input: VendorDocumentInput, preconditi
     }
     const [record] = await tx.insert(docs).values({...i, invoiceKey, purchaseOrderId: po.id, createdByUserId: userId,
       documentType, documentDate, fileName, mimeType, originalBytes: bytes}).returning({documentId: docs.id});
+    await new AccountingRepository(tx).recordPurchaseOrderActivity({organizationId:i.organizationId,id:po.id,poNumber:po.poNumber},{userId},'DOCUMENT_ATTACHED','Attached original vendor document',{
+      documentId:record.documentId,attachmentId:original.attachmentId,fileRecordId:original.fileRecordId??null,fileName,mimeType,sha256:original.sha256});
     return {outcome: existing ? 'associated' : 'created', purchaseOrderId: po.id, poNumber: po.poNumber, documentId: record.documentId};
-  });
+  };
+  return transaction ? save(transaction) : db.transaction(save);
 }

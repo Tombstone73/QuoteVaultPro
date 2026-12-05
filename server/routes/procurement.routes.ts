@@ -23,37 +23,27 @@
  */
 
 import type { Express, Request, Response } from "express";
-import { createHash } from "node:crypto";
-import { documentEmailRecipientInputSchema, parseDocumentEmailRecipients } from "@shared/documentEmailRecipients";
+import { registerPurchaseOrderEmail, deliverQueuedPurchaseOrderEmail } from '../services/purchasing/purchaseOrderEmailDelivery';
 import { registerPurchaseOrderOperations } from '../services/purchasing/purchaseOrderOperations';
 import { staffActorFromRequest, StaffOperationError } from '../operations';
 import { db } from '../db';
-import { buildOrderCreationFingerprint } from "./helpers/orderCreationIdempotency.helpers";
-import { getInvoiceEmailDeliveryFailureKind } from "../services/invoiceEmailDeliveryFailure";
 import { purchaseOrderPdfFilename } from "../lib/purchaseOrderPdf";
 import { vendorCheckSchema } from "@shared/vendorCheck";
 import { generateVendorCheckPdf, VendorCheckLayoutError } from "../lib/vendorCheckPdf";
-import { applyVendorDocument, readVendorDocumentOriginal } from '../services/purchasing/vendorDocumentService';
+import { readVendorDocumentOriginal } from '../services/purchasing/vendorDocumentService';
+import { stageProcurementOriginal } from '../services/purchasing/vendorDocumentStage';
+import { readCurrentDocumentOriginal } from '../services/purchasing/currentDocumentOriginal';
+import { registerVendorDocumentOperation } from '../services/purchasing/vendorDocumentOperation';
 import { parseVendorDocumentUpload } from '../services/purchasing/vendorDocumentUpload';
 import { emailService } from "../emailService";
 import { z } from "zod";
 import { storage } from "../storage";
 import { getRequestOrganizationId } from "../tenantContext";
-import {
-  insertVendorSchema,
-  updateVendorSchema,
-} from "@shared/schema";
+import { registerVendorOperations } from '../services/purchasing/vendorOperations';
 
 function getUserId(user: any): string | undefined {
   return user?.claims?.sub || user?.id;
 }
-
-const purchaseOrderEmailSchema = z.object({
-  revision: z.number().int().nonnegative(),
-  recipients: documentEmailRecipientInputSchema,
-  subject: z.string().trim().min(1).max(250).refine(value => !/[\r\n]/.test(value), "Subject must be one line."),
-  message: z.string().trim().max(10000),
-});
 
 function purchaseOrderActor(req: Request) {
   const user = req.user as { id?: string; email?: string; firstName?: string; lastName?: string } | undefined;
@@ -85,6 +75,9 @@ export function registerProcurementRoutes(
 ): void {
   const { isAuthenticated, tenantContext, isAdminOrOwner } = middleware;
   const operations = registerPurchaseOrderOperations(app);
+  registerVendorOperations(operations);
+  registerPurchaseOrderEmail(operations);
+  registerVendorDocumentOperation(operations,readCurrentDocumentOriginal);
   const save = (action: string, req: Request, input: unknown) => {
     const actor = {...staffActorFromRequest(req), ...purchaseOrderActor(req)};
     return db.transaction(tx => operations.execute(action, actor, input, tx));
@@ -128,30 +121,14 @@ export function registerProcurementRoutes(
     try {
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ error: 'Missing organization context' });
-      const parsed = insertVendorSchema.parse(req.body);
-      const { organizationId: _orgId, ...vendorData } =
-        parsed as typeof parsed & { organizationId?: string };
-      const created = await storage.createVendor(organizationId, vendorData);
-      const userId = getUserId(req.user);
-      const userName = `${req.user.firstName || ''} ${req.user.lastName || ''}`.trim() || req.user.email;
-      await storage.createAuditLog(organizationId, {
-        userId,
-        userName,
-        actionType: 'CREATE',
-        entityType: 'vendor',
-        entityId: created.id,
-        entityName: created.name,
-        description: `Created vendor ${created.name}`,
-        newValues: created,
-        ipAddress: req.ip,
-        userAgent: req.get('user-agent'),
-      });
+      const created = await save('vendors.create',req,{body:req.body});
       res.json({ success: true, data: created });
     } catch (error: any) {
       if (error.name === 'ZodError') {
         return res.status(400).json({ error: 'Invalid vendor data', details: error.errors });
       }
       console.error('[VENDOR CREATE] Error:', error);
+      if (error instanceof StaffOperationError || error.statusCode) return purchaseOrderFailure(res,error);
       res.status(500).json({ error: 'Failed to create vendor' });
     }
   });
@@ -160,31 +137,14 @@ export function registerProcurementRoutes(
     try {
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ error: 'Missing organization context' });
-      const updates = updateVendorSchema.partial ? updateVendorSchema.partial().parse(req.body) : updateVendorSchema.parse(req.body);
-      const existing = await storage.getVendorById(organizationId, req.params.id);
-      if (!existing) return res.status(404).json({ error: 'Vendor not found' });
-      const updated = await storage.updateVendor(organizationId, req.params.id, updates);
-      const userId = getUserId(req.user);
-      const userName = `${req.user.firstName || ''} ${req.user.lastName || ''}`.trim() || req.user.email;
-      await storage.createAuditLog(organizationId, {
-        userId,
-        userName,
-        actionType: 'UPDATE',
-        entityType: 'vendor',
-        entityId: updated.id,
-        entityName: updated.name,
-        description: `Updated vendor ${updated.name}`,
-        oldValues: existing,
-        newValues: updated,
-        ipAddress: req.ip,
-        userAgent: req.get('user-agent'),
-      });
+      const updated = await save('vendors.edit',req,{vendorId:req.params.id,body:req.body});
       res.json({ success: true, data: updated });
     } catch (error: any) {
       if (error.name === 'ZodError') {
         return res.status(400).json({ error: 'Invalid vendor update data', details: error.errors });
       }
       console.error('[VENDOR UPDATE] Error:', error);
+      if (error instanceof StaffOperationError || error.statusCode) return purchaseOrderFailure(res,error);
       res.status(500).json({ error: 'Failed to update vendor' });
     }
   });
@@ -193,27 +153,11 @@ export function registerProcurementRoutes(
     try {
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ error: 'Missing organization context' });
-      const existing = await storage.getVendorById(organizationId, req.params.id);
-      if (!existing) return res.status(404).json({ error: 'Vendor not found' });
-      await storage.deleteVendor(organizationId, req.params.id);
-      const userId = getUserId(req.user);
-      const userName = `${req.user.firstName || ''} ${req.user.lastName || ''}`.trim() || req.user.email;
-      await storage.createAuditLog(organizationId, {
-        userId,
-        userName,
-        actionType: 'DELETE',
-        entityType: 'vendor',
-        entityId: existing.id,
-        entityName: existing.name,
-        description: `Deleted (or deactivated) vendor ${existing.name}`,
-        oldValues: existing,
-        newValues: null,
-        ipAddress: req.ip,
-        userAgent: req.get('user-agent'),
-      });
+      await save('vendors.delete',req,{vendorId:req.params.id});
       res.json({ success: true });
     } catch (error) {
       console.error('[VENDOR DELETE] Error:', error);
+      if (error instanceof StaffOperationError || (error as any)?.statusCode) return purchaseOrderFailure(res,error);
       res.status(500).json({ error: 'Failed to delete vendor' });
     }
   });
@@ -279,12 +223,24 @@ export function registerProcurementRoutes(
     }
   });
 
+  app.post('/api/purchase-orders/vendor-documents/stage',isAuthenticated,tenantContext,isAdminOrOwner,async(req,res)=>{
+    try {
+      const actor=staffActorFromRequest(req);
+      const {original}=await parseVendorDocumentUpload(req,true);
+      res.set('Cache-Control','private, no-store').json({success:true,data:await stageProcurementOriginal(actor,original)});
+    } catch(error) {purchaseOrderFailure(res,error);}
+  });
   app.post('/api/purchase-orders/vendor-documents', isAuthenticated, tenantContext, isAdminOrOwner, async (req, res) => {
     try {
-      const organizationId = getRequestOrganizationId(req)!;
-      const {userId} = purchaseOrderActor(req);
-      const upload = await parseVendorDocumentUpload(req);
-      res.json({success: true, data: await applyVendorDocument({...upload, organizationId, userId})});
+      const actor=staffActorFromRequest(req);
+      const upload=req.is('multipart/form-data') ? await parseVendorDocumentUpload(req) : null;
+      const data=await db.transaction(async tx=>{
+        if (!upload) return operations.execute('purchase_orders.apply_vendor_document',actor,req.body,tx);
+        const {original,...review}=upload;
+        const {sourceId}=await stageProcurementOriginal(actor,original,tx);
+        return operations.execute('purchase_orders.apply_vendor_document',actor,{sourceId,...JSON.parse(JSON.stringify(review))},tx);
+      });
+      res.json({success:true,data});
     } catch (error) { purchaseOrderFailure(res, error); }
   });
 
@@ -296,6 +252,7 @@ export function registerProcurementRoutes(
 
   app.get('/api/purchase-orders/:id/vendor-documents/:documentId/original', isAuthenticated, tenantContext, isAdminOrOwner, async (req, res) => {
     try {
+      await operations.read('purchase_orders.document_original',staffActorFromRequest(req),{purchaseOrderId:req.params.id,documentId:req.params.documentId});
       const row = await readVendorDocumentOriginal(getRequestOrganizationId(req)!, req.params.id, req.params.documentId);
       if (!row) { res.sendStatus(404); return; }
       res.set({'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff'}).attachment(row.fileName).type('application/octet-stream').send(row.originalBytes);
@@ -413,6 +370,7 @@ export function registerProcurementRoutes(
 
   app.get('/api/purchase-orders/:id/pdf', isAuthenticated, tenantContext, async (req, res) => {
     try {
+      await operations.read('purchase_orders.pdf',staffActorFromRequest(req),{purchaseOrderId:req.params.id});
       const saved = await storage.getCurrentPurchaseOrderPdf(getRequestOrganizationId(req), req.params.id);
       const disposition = req.query.download === '1' ? 'attachment' : 'inline';
       res.set({
@@ -428,6 +386,7 @@ export function registerProcurementRoutes(
   app.get('/api/purchase-orders/:id/revisions/:revision/pdf', isAuthenticated, tenantContext, async (req, res) => {
     try {
       const revision = z.string().regex(/^\d+$/).transform(Number).pipe(z.number().int().safe()).parse(req.params.revision);
+      await operations.read('purchase_orders.revision_pdf',staffActorFromRequest(req),{purchaseOrderId:req.params.id,revision});
       const saved = await storage.getPurchaseOrderRevision(getRequestOrganizationId(req)!, req.params.id, revision);
       res.set({
         'Content-Type': 'application/pdf',
@@ -441,39 +400,10 @@ export function registerProcurementRoutes(
 
   app.post('/api/purchase-orders/:id/email', isAuthenticated, tenantContext, isAdminOrOwner, async (req, res) => {
     try {
-      const organizationId = getRequestOrganizationId(req)!;
-      const actor = purchaseOrderActor(req);
-      const key = z.string().uuid().parse(req.get('Idempotency-Key'));
-      const draft = purchaseOrderEmailSchema.parse(req.body);
-      const { recipients, errors, limitError } = parseDocumentEmailRecipients(draft.recipients);
-      const recipientError = Object.values(errors)[0] ?? limitError;
-      if (recipientError || !recipients.to.length) return res.status(400).json({ error: recipientError || 'Enter at least one To address.' });
-      const fingerprint = createHash('sha256').update(buildOrderCreationFingerprint({ ...draft, recipients })).digest('hex');
-      const request = { key, fingerprint, revision: draft.revision, recipients };
-      const saved = await storage.getPurchaseOrderRevision(organizationId, req.params.id, draft.revision);
-      if (!saved.revision.snapshot.vendor) return res.status(400).json({ error: 'Assign a vendor and save the agreement before sending.' });
-      const claim = await storage.claimPurchaseOrderEmail(organizationId, req.params.id, actor, request);
-      if (claim.providerMessageId) return res.json({ success: true, data: { providerMessageId: claim.providerMessageId } });
-
-      let providerMessageId: string;
-      try {
-        const html = draft.message.replace(/[&<>]/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[char] ?? char);
-        providerMessageId = await sendEmail(organizationId, {
-          ...recipients, subject: draft.subject, text: draft.message, html: '<div style="white-space:pre-wrap">' + html + '</div>',
-          attachments: [{ filename: purchaseOrderPdfFilename(saved.po.poNumber, draft.revision), content: saved.revision.pdfBytes, contentType: 'application/pdf' }],
-        });
-      } catch (error) {
-        const uncertain = getInvoiceEmailDeliveryFailureKind(error) === 'needs_review';
-        await storage.recordPurchaseOrderActivity(claim.po, actor, uncertain ? 'EMAIL_UNCONFIRMED' : 'EMAIL_FAILED',
-          uncertain ? 'Gmail acceptance could not be confirmed' : 'Gmail email failed', request);
-        return res.status(uncertain ? 409 : 422).json({
-          error: uncertain ? 'Gmail acceptance could not be confirmed. Check Gmail Sent before retrying.' :
-            'Gmail did not accept the email. Check the Gmail connection and try again.',
-          retryable: !uncertain,
-        });
-      }
-      await storage.recordPurchaseOrderActivity(claim.po, actor, 'EMAIL_ACCEPTED', 'Gmail accepted revision ' + draft.revision, { ...request, providerMessageId });
-      res.json({ success: true, data: { providerMessageId } });
+      const queued=await save('purchase_orders.email',req,{purchaseOrderId:req.params.id,requestKey:req.get('Idempotency-Key'),body:req.body}) as {jobId?:string;providerMessageId?:string};
+      const result=queued.jobId ? await deliverQueuedPurchaseOrderEmail(queued.jobId,sendEmail) : queued;
+      if(!result) return res.status(409).json({error:'Already claimed for delivery. Check the timeline.'});
+      res.json({success:true,data:result});
     } catch (error) {
       purchaseOrderFailure(res, error);
     }

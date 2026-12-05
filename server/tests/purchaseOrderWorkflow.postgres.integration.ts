@@ -1,5 +1,12 @@
 import { beforeAll, expect, jest, test } from "@jest/globals";
 import { randomUUID } from "node:crypto";
+import { createHash } from 'node:crypto';
+import { mkdtemp,writeFile,rm } from 'node:fs/promises';
+import path from 'node:path';
+import {tmpdir} from 'node:os';
+import { DrizzleAssistantRepository } from '../storage/assistant.repo';
+import { assistantContextEnvelopeSchema } from '@shared/assistantContracts';
+import { storageProviderConfigs,fileRecords,storagePlacements,aiMessageAttachments } from '@shared/schema';
 import express from "express";
 import request from "supertest";
 import { and, eq } from "drizzle-orm";
@@ -10,7 +17,8 @@ import { registerAssistantExecutionRoutes } from '../routes/assistantExecution.r
 import { staffOperationsFor } from '../operations';
 import { createCleanCapabilityGateway } from '../services/assistant/cleanCapabilityGateway';
 import { dispatchNativeGoFixture } from './helpers/nativeGoFixture';
-import { userOrganizations, organizationAiSettings, purchaseOrderVendorDocuments } from '@shared/schema';
+import { userOrganizations, organizationAiSettings, purchaseOrderVendorDocuments, purchaseOrderEmailQueue } from '@shared/schema';
+import { deliverQueuedPurchaseOrderEmail } from '../services/purchasing/purchaseOrderEmailDelivery';
 import { registerOrderRoutes } from "../routes/orders.routes";
 import { safeTestDatabaseUrl } from "./helpers/safeTestDatabase";
 import type { emailService } from "../emailService";
@@ -109,6 +117,83 @@ test('mounted draft preview is inert and canonical GO saves exactly one tracking
   await pendingReceipt.go().expect(409);
   expect((await db.select().from(materials).where(eq(materials.id,material.id)))[0].stockQuantity).toEqual(material.stockQuantity);
   expect(await db.select().from(inventoryAdjustments).where(eq(inventoryAdjustments.materialId,material.id))).toHaveLength(0);
+
+  const upload=(bytes:Buffer)=>request(api).post(endpoint+'/vendor-documents/stage').attach('file',bytes,{filename:'vendor-original.txt',contentType:'text/plain'}).expect(200);
+  const bytes=Buffer.from('Synthetic vendor invoice '+randomUUID());
+  const old=(await upload(bytes)).body.data;
+  const review = {sourceId:old.sourceId, vendorId,invoiceRef:randomUUID(),separateDraftConfirmed:true,documentType:'final',target:{kind:'draft',data:draft()}};
+  const obsolete=await dispatchNativeGoFixture(api,gateway,staff,'purchase_orders.apply_vendor_document',review);
+  const current=(await upload(bytes)).body.data;
+  await obsolete.go().expect(409);
+  const evidence=()=>db.select().from(purchaseOrderVendorDocuments).where(eq(purchaseOrderVendorDocuments.invoiceRef,review.invoiceRef));
+  expect(await evidence()).toHaveLength(0);
+  const argsWithOriginal={...review,sourceId:current.sourceId};
+  await expect(registry.preview('purchase_orders.apply_vendor_document',{...staff,userId:randomUUID()},argsWithOriginal)).rejects.toThrow();
+  const ready=await dispatchNativeGoFixture(api,gateway,staff,'purchase_orders.apply_vendor_document',argsWithOriginal);
+  await ready.go().expect(200); await ready.go().expect(200);
+  const docs=await evidence(); expect(docs).toHaveLength(1);
+  expect(docs[0]).toMatchObject({originalBytes:bytes,sha256:current.sha256,attachmentId:current.sourceId,mimeType:'text/plain'});
+  const linked=await registry.read('purchase_orders.document_original',staff,{purchaseOrderId:docs[0].purchaseOrderId,documentId:docs[0].id}) as {href:string};
+  expect((await request(api).get(linked.href).expect(200)).body).toEqual(bytes);
+  expect((await request(api).get(endpoint+'/'+docs[0].purchaseOrderId).expect(200)).body.data).toMatchObject({status:'draft',lineItems:[{quantityReceived:'0.00'},{quantityReceived:'0.00'}]});
+  expect((await request(api).get(endpoint+'/'+docs[0].purchaseOrderId+'/payments')).body.data.entries).toEqual([]);
+  const duplicate=await request(api).post(endpoint+'/vendor-documents').send(argsWithOriginal).expect(200);
+  expect(duplicate.body.data).toMatchObject({purchaseOrderId:docs[0].purchaseOrderId,outcome:'duplicate'});
+
+  const vendorName='Reviewed vendor '+randomUUID();
+  const vendorCreate=await dispatchNativeGoFixture(api,gateway,staff,'vendors.create',{body:{name:vendorName}});
+  await vendorCreate.go().expect(200);await vendorCreate.go().expect(200);
+  const [supplier]=await db.select().from(vendors).where(and(eq(vendors.organizationId,org),eq(vendors.name,vendorName)));
+  expect(supplier).toBeDefined();
+  await request(api).patch('/api/vendors/'+supplier.id).send({phone:'1234567890'}).expect(200);
+  await request(api).delete('/api/vendors/'+supplier.id).expect(200);
+  await request(api).get('/api/vendors/'+supplier.id).expect(404);
+
+  const emailArgs={purchaseOrderId:receiving.id,requestKey:randomUUID(),body:{revision:issued.revision,subject:'Exact revision',message:'Please confirm.',recipients:{to:'vendor@example.invalid',bcc:'buyer@example.invalid'}}};
+  const mail=await dispatchNativeGoFixture(api,gateway,staff,'purchase_orders.email',emailArgs);
+  const jobs=()=>db.select().from(purchaseOrderEmailQueue).where(eq(purchaseOrderEmailQueue.requestKey,emailArgs.requestKey));
+  expect(await jobs()).toHaveLength(0);
+  sendEmail.mockClear();await mail.go().expect(200);await mail.go().expect(200);
+  expect(sendEmail).not.toHaveBeenCalled();const queued=await jobs();expect(queued).toHaveLength(1);expect(queued[0].status).toBe('queued');
+  await Promise.all([deliverQueuedPurchaseOrderEmail(queued[0].id,sendEmail),deliverQueuedPurchaseOrderEmail(queued[0].id,sendEmail)]);
+  expect(sendEmail).toHaveBeenCalledTimes(1);expect((await jobs())[0].status).toBe('sent');
+});
+
+test('selected chat original survives generic dispatch, persisted turn and GO with no provider or print service',async()=>{
+  const api=express();api.use(express.json());
+  const identity:express.RequestHandler=(req,_res,next)=>{Object.assign(req,{user:{id:actor,accountType:'INTERNAL_USER',role:'admin'},organizationId:org,orgRole:'owner'});next();};
+  const middleware={isAuthenticated:identity,tenantContext:identity,isAdminOrOwner:identity};
+  registerProcurementRoutes(api,middleware);registerAssistantExecutionRoutes(api,middleware);
+  await db.insert(userOrganizations).values({organizationId:org,userId:actor,role:'owner'}).onConflictDoNothing();
+  await db.insert(organizationAiSettings).values({orgId:org,mode:'printershero_managed',isEnabled:true,assistantEnabled:true}).onConflictDoNothing();
+  const gateway=createCleanCapabilityGateway({vision:false,staffOperations:staffOperationsFor(api)}),repo=new DrizzleAssistantRepository();
+  const scope={userId:actor,organizationId:org}, conversationId=(await repo.createConversation(scope)).id,sourceId=randomUUID(),fileRecordId=randomUUID(),providerId=randomUUID();
+  const bytes=Buffer.from('Exact chat source '+randomUUID()),sha256=createHash('sha256').update(bytes).digest('hex');
+  const prior=process.env.FILE_STORAGE_ROOT,root=await mkdtemp(path.join(tmpdir(),'ph-purchase-chat-'));process.env.FILE_STORAGE_ROOT=root;
+  try {
+    await writeFile(path.join(root,'original.txt'),bytes);
+    await db.insert(storageProviderConfigs).values({id:providerId,organizationId:org,providerType:'local_filesystem',role:'canonical',displayName:'Isolated chat fixture',status:'validated',configJson:{}});
+    await db.insert(fileRecords).values({id:fileRecordId,organizationId:org,originalFilename:'original.txt',mimeType:'text/plain',sizeBytes:bytes.length,checksum:sha256,lifecycleState:'stored_hot',createdByUserId:actor});
+    await db.insert(storagePlacements).values({fileRecordId,providerConfigId:providerId,localPathRef:'original.txt',sizeBytes:bytes.length});
+    await db.insert(aiMessageAttachments).values({id:sourceId,orgId:org,conversationId,uploadedByUserId:actor,fileRecordId,originalFilename:'original.txt',mimeType:'text/plain',sizeBytes:bytes.length});
+    const context=assistantContextEnvelopeSchema.parse({contextVersion:'v1',route:'/',pageTitle:'Purchasing',capturedAt:new Date().toISOString(),unsavedChanges:false});
+    const staff={...scope,organizationRole:'owner',email:null,permissions:['assistant.internal_staff'],ipAddress:null,userAgent:null},correlationId=randomUUID();
+    const trusted={scope,context,actor:staff,correlationId,conversationId,permissions:staff.permissions,goal:'Use the attached original to create a tracking draft',activeAttachmentIds:[sourceId]};
+    const invoiceRef=randomUUID(),op={operation:'purchase_orders.apply_vendor_document',arguments:{sourceId,vendorId,invoiceRef,separateDraftConfirmed:true,documentType:'final',target:{kind:'draft',data:draft()}}};
+    const result=await gateway.execute({toolName:'application.dispatch',arguments:op,context:trusted});
+    expect(result.status).toBe('succeeded');
+    const turn=await repo.createFoundationTurn({...scope,actor:staff,conversationId,context,message:trusted.goal,response:'Review ready.',correlationId,attachmentIds:[sourceId],structuredCards:result.presentation!.cards});
+    const prepared=await request(api).post(`/api/assistant/conversations/${conversationId}/plans`).send({turnId:turn!.turnId,context}).expect(201);
+    const {plan,confirmationToken}=prepared.body.data;
+    const go=()=>request(api).post(`/api/assistant/plans/${plan.id}/confirmations`).send({expectedPlanVersion:plan.planVersion,confirmationToken,context});
+    const docs=()=>db.select().from(purchaseOrderVendorDocuments).where(eq(purchaseOrderVendorDocuments.invoiceRef,invoiceRef));
+    await writeFile(path.join(root,'original.txt'),Buffer.alloc(bytes.length,65));await go().expect(409);expect(await docs()).toHaveLength(0);
+    await writeFile(path.join(root,'original.txt'),bytes);await go().expect(200);await go().expect(200);
+    const saved=await docs();expect(saved).toHaveLength(1);expect(saved[0]).toMatchObject({attachmentId:sourceId,sha256,originalBytes:bytes});
+    const [audit]=await db.select().from(auditLogs).where(and(eq(auditLogs.entityId,saved[0].purchaseOrderId),eq(auditLogs.actionType,'DOCUMENT_ATTACHED')));
+    expect(audit.newValues).toMatchObject({fileRecordId,attachmentId:sourceId,sha256,documentId:saved[0].id});
+    expect((await request(api).get(`${endpoint}/${saved[0].purchaseOrderId}/vendor-documents/${saved[0].id}/original`).expect(200)).body).toEqual(bytes);
+  }finally{if(prior===undefined)delete process.env.FILE_STORAGE_ROOT;else process.env.FILE_STORAGE_ROOT=prior;await rm(root,{recursive:true,force:true});}
 });
 
 test('native vendor document creates a tracking draft with original provenance, not an inventory receipt or payment', async () => {
