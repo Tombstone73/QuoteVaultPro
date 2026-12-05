@@ -31,6 +31,7 @@ import { eq } from "drizzle-orm";
 import { db } from "../db";
 import { organizations, auditLogs } from "@shared/schema";
 import { readListSettings, saveListSettings } from '../operations/listPreferences';
+import { organizationPreferenceOperations, captureOrgPreferences, nativePreferenceResult, withNativePreferenceForm } from '../operations/organizationPreferences';
 import {
   getRequestOrganizationId,
   getUserOrganizations,
@@ -54,8 +55,7 @@ import { readTax, updateTax, updatePrefixTools, updateEmailIntake } from '../ope
 import { currentOrg, orgMemberships, readCurrentOrg } from '../operations/organizationDiscovery';
 import { hasOwnerOnlyAdminToolsRole } from "@shared/roleAccess";
 import { resolveInvoiceSendAutomationPreferences } from "@shared/invoiceSendAutomation";
-import { recordOperationalDependency, withOperationalEventScope } from "../services/operationalDependencyEvents";
-import { getPickupRetentionDaysFromSettings } from "../services/fulfillment/repository";
+import { withOperationalEventScope } from "../services/operationalDependencyEvents";
 
 
 function getUserId(user: any): string | undefined {
@@ -190,33 +190,7 @@ export function registerOrganizationRoutes(
     }
   });
 
-  // Get organization preferences (from settings.preferences)
-  app.get('/api/organization/preferences', isAuthenticated, tenantContext, requireOrgOwnerAdmin, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) {
-        return res.status(403).json({ message: "No organization context" });
-      }
-
-      // Only allow owners/admins to read preferences
-      const userRole = String(req.actorOrgRole ?? req.orgRole ?? '').toLowerCase();
-      if (!['owner', 'admin'].includes(userRole)) {
-        return res.status(403).json({ message: "Only owners and admins can view preferences" });
-      }
-
-      const [org] = await db
-        .select({
-          settings: organizations.settings,
-          prepressDefaultEnabled: organizations.prepressDefaultEnabled,
-        })
-        .from(organizations)
-        .where(eq(organizations.id, organizationId))
-        .limit(1);
-
-      if (!org) {
-        return res.status(404).json({ message: "Organization not found" });
-      }
-
+  const preferenceOps = organizationPreferenceOperations((org, organizationId) => {
       // Extract preferences from settings.preferences, default to empty object
       const rawPreferences = (org.settings as any)?.preferences;
       const preferences = rawPreferences && typeof rawPreferences === "object" ? rawPreferences : {};
@@ -249,7 +223,7 @@ export function registerOrganizationRoutes(
         ? (preferences as any).basic
         : {};
 
-      res.json({
+      return {
         ...(preferences as any),
         basic: {
           ...rawBasic,
@@ -271,8 +245,15 @@ export function registerOrganizationRoutes(
         quickBooks,
         inboundEmail,
         emailTemplates,
-      });
+      };
+  });
+  organizationOps.register(preferenceOps.read);
+  organizationOps.register(preferenceOps.update);
+  app.get('/api/organization/preferences', isAuthenticated, tenantContext, requireOrgOwnerAdmin, async (req: any, res) => {
+    try {
+      res.json(await organizationOps.read(preferenceOps.read.id,staffActorFromRequest(req),{}));
     } catch (error) {
+      if(error instanceof StaffOperationError) return res.status(error.status).json({message:error.message});
       console.error("Error fetching organization preferences:", error);
       res.status(500).json({ message: "Failed to fetch preferences" });
     }
@@ -281,82 +262,12 @@ export function registerOrganizationRoutes(
   // Update organization preferences (merge into settings.preferences)
   app.put('/api/organization/preferences', isAuthenticated, tenantContext, requireOrgOwnerAdmin, async (req: any, res) => {
     try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) {
-        return res.status(403).json({ message: "No organization context" });
-      }
-
-      // Only allow owners/admins to update preferences
-      const userRole = String(req.actorOrgRole ?? req.orgRole ?? '').toLowerCase();
-      if (!['owner', 'admin'].includes(userRole)) {
-        return res.status(403).json({ message: "Only owners and admins can update preferences" });
-      }
-
-      const newPreferences = req.body;
-
-      // Extract emailTemplates if present (will be stored at settings.emailTemplates)
-      // This setting has a narrow PATCH boundary; general preference saves may
-      // carry its read value but must not alter it or erase it.
-      const { emailTemplates, prepressDefaultEnabled, enableFilePrefixTools: _filePrefixTools, ...otherPreferences } = newPreferences;
-
-      // Get current settings
-      const [org] = await db
-        .select({
-          settings: organizations.settings,
-          prepressDefaultEnabled: organizations.prepressDefaultEnabled,
-        })
-        .from(organizations)
-        .where(eq(organizations.id, organizationId))
-        .limit(1);
-
-      if (!org) {
-        return res.status(404).json({ message: "Organization not found" });
-      }
-
-      // Merge new preferences into existing settings
-      const currentSettings = (org.settings || {}) as any;
-      const currentPreferences = (currentSettings.preferences && typeof currentSettings.preferences === "object")
-        ? currentSettings.preferences
-        : {};
-      const nextPreferences = Object.keys(otherPreferences).length > 0
-        ? {
-            ...otherPreferences,
-            ...(Object.prototype.hasOwnProperty.call(currentPreferences, "enableFilePrefixTools")
-              ? { enableFilePrefixTools: currentPreferences.enableFilePrefixTools }
-              : {}),
-          }
-        : currentPreferences;
-      const updatedSettings = {
-        ...currentSettings,
-        preferences: nextPreferences,
-        ...(emailTemplates && { emailTemplates }),
-      };
-
-      // Update organization settings
-      await withOperationalEventScope(async () => {
-      await db
-        .update(organizations)
-        .set({
-          settings: updatedSettings as any,
-          ...(typeof prepressDefaultEnabled === "boolean" ? { prepressDefaultEnabled } : {}),
-          updatedAt: new Date(),
-        })
-        .where(eq(organizations.id, organizationId));
-      if (getPickupRetentionDaysFromSettings(org.settings) !== getPickupRetentionDaysFromSettings(updatedSettings)) {
-        recordOperationalDependency({ organizationId, dependencies: ['fulfillment.queue'], origin: 'staff' });
-      }
-      });
-
-      res.json({
-        success: true,
-        preferences: nextPreferences,
-        emailTemplates,
-        prepressDefaultEnabled:
-          typeof prepressDefaultEnabled === "boolean"
-            ? prepressDefaultEnabled
-            : org.prepressDefaultEnabled,
-      });
+      const actor=staffActorFromRequest(req);
+      if(req.get('X-Native-Input-Mode')==='capture') return res.set('Cache-Control','no-store').json({success:true,operation:preferenceOps.update.id,data:captureOrgPreferences(actor,req.body)});
+      const result=await withNativePreferenceForm(actor,req.body,input=>withOperationalEventScope(()=>db.transaction(tx=>organizationOps.execute(preferenceOps.update.id,actor,input,tx))));
+      res.json(nativePreferenceResult(result as object));
     } catch (error) {
+      if(error instanceof StaffOperationError) return res.status(error.status).json({message:error.message});
       console.error("Error updating organization preferences:", error);
       res.status(500).json({ message: "Failed to update preferences" });
     }
