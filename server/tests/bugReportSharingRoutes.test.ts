@@ -3,6 +3,9 @@ import express from "express";
 import request from "supertest";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { inflateRawSync } from "node:zlib";
+import {createHash,randomUUID} from 'node:crypto';
+import {mkdir,writeFile,rm} from 'node:fs/promises';
+import path from 'node:path';
 import {staffOperationsFor} from '../operations';
 
 const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0]);
@@ -75,8 +78,8 @@ describe("bug report sharing routes", () => {
   it('mounts only tenant-admin report business contracts, with status and note fields restricted',async()=>{
     const ops=staffOperationsFor(appFor('org_1','admin'));
     const actor={userId:'user_1',organizationId:'org_1',organizationRole:'admin',permissions:[]};
-    expect((await ops.discover(actor)).map(op=>op.id)).toEqual(['bugReports.addNote','bugReports.detail','bugReports.list','bugReports.notes','bugReports.package','bugReports.screenshotFile','bugReports.screenshots','bugReports.setStatus','bugReports.shareText']);
-    expect(await ops.discover({...actor,organizationRole:'manager'})).toEqual([]);
+    expect((await ops.discover(actor)).map(op=>op.id)).toEqual(['bugReports.addNote','bugReports.create','bugReports.detail','bugReports.list','bugReports.notes','bugReports.package','bugReports.screenshotFile','bugReports.screenshots','bugReports.setStatus','bugReports.shareText','bugReports.stageScreenshot']);
+    expect((await ops.discover({...actor,organizationRole:'manager'})).map(op=>op.id)).toEqual(['bugReports.create','bugReports.stageScreenshot']);
     expect((await ops.inspect('bugReports.setStatus',actor)).choices.status).toEqual(['open','in_review','resolved','closed']);
     for(const input of [{id:'a',status:'bogus'},{id:'a',status:'open',orgId:'foreign'},{id:'a',status:'open',severity:'critical'}]) await expect(ops.preview('bugReports.setStatus',actor,input)).rejects.toMatchObject({status:400});
     await expect(ops.preview('bugReports.addNote',actor,{id:'a',note:'x'.repeat(2001)})).rejects.toMatchObject({status:400});
@@ -131,6 +134,15 @@ describe("bug report sharing routes", () => {
     expect(getCurrentReviewForBugReport).toHaveBeenCalledWith("org_1", "bug_1");
     expect(report.status).toBe("open");
     expect(response.headers["cache-control"]).toBe("private, no-store");
+  });
+
+  it('serves scoped legacy bytes only, without reading or changing business rows',async()=>{
+    const folder=createHash('sha256').update('org_1').digest('hex')+'-'+randomUUID(),dir=path.resolve('uploads','bug-screenshots',folder),url=`/api/bug-reports/screenshot/file/${folder}/fixture.png`;
+    await mkdir(dir,{recursive:true});try {
+      await writeFile(path.join(dir,'fixture.png'),png);
+      await request(appFor('org_1','member')).get(url).expect(403);await request(appFor('org_2','admin')).get(url).expect(404);
+      const response=await request(appFor('org_1','admin')).get(url).expect(200);expect(response.body).toEqual(png);expect(response.headers['cache-control']).toBe('private, no-store');expect(select).not.toHaveBeenCalled();
+    } finally {await rm(dir,{recursive:true,force:true});}
   });
 
   it('gateway returns non-secret file routes; only an authorized browser fetch reads storage',async()=>{

@@ -3,6 +3,7 @@ import type { SQL } from "drizzle-orm";
 import {
   assets,
   aiMessageAttachments,
+  auditLogs,
   fileDerivatives,
   fileRecords,
   inboundOrderFiles,
@@ -27,6 +28,7 @@ export type StorageReferenceCounts = {
   orderAttachments: number;
   portalCartFiles: number;
   assistantImages: number;
+  reportOriginals: number;
   quoteAttachments: number;
   assets: number;
   fileDerivatives: number;
@@ -255,6 +257,7 @@ export async function countLiveStorageReferences(args: {
       orderAttachmentCount,
       portalCartFileCount,
       assistantImageCount,
+      reportOriginalCount,
       quoteAttachmentCount,
       assetCount,
       derivativeCount,
@@ -267,6 +270,7 @@ export async function countLiveStorageReferences(args: {
       countOrderAttachments(args.organizationId, fileRecordId, storageKeys),
       countPortalCartFiles(args.organizationId, fileRecordId),
       countAssistantImages(args.organizationId, fileRecordId),
+      fileRecordId ? countRows(db.select({count:sql<number>`count(*)`}).from(auditLogs),and(eq(auditLogs.organizationId,args.organizationId),sql`${auditLogs.newValues}->>'fileRecordId' = ${fileRecordId}`,sql`(${auditLogs.entityType} = 'bug_report_original' OR (${auditLogs.entityType} = 'bug_report_screenshot_stage' AND ${auditLogs.createdAt} > now() - interval '1 hour'))`)) : 0,
       countQuoteAttachments(args.organizationId, fileRecordId, storageKeys),
       countAssets(args.organizationId, fileRecordId, storageKeys, args.exclusions),
       countFileDerivatives(args.organizationId, fileRecordId, sourcePlacementId, storageKeys, args.exclusions),
@@ -281,6 +285,7 @@ export async function countLiveStorageReferences(args: {
       orderAttachmentCount +
       portalCartFileCount +
       assistantImageCount +
+      reportOriginalCount +
       quoteAttachmentCount +
       assetCount +
       derivativeCount +
@@ -294,6 +299,7 @@ export async function countLiveStorageReferences(args: {
       orderAttachments: orderAttachmentCount,
       portalCartFiles: portalCartFileCount,
       assistantImages: assistantImageCount,
+      reportOriginals: reportOriginalCount,
       quoteAttachments: quoteAttachmentCount,
       assets: assetCount,
       fileDerivatives: derivativeCount,
@@ -317,6 +323,7 @@ export async function countLiveStorageReferences(args: {
       orderAttachments: 0,
       portalCartFiles: 0,
       assistantImages: 0,
+      reportOriginals: 0,
       quoteAttachments: 0,
       assets: 0,
       fileDerivatives: 0,

@@ -19,12 +19,13 @@ import { Router, type Request, type Response, type RequestHandler } from "expres
 import BusBoy from "busboy";
 import path from "path";
 import { promises as fs } from "fs";
-import { createHash, randomUUID } from "crypto";
+import { createHash } from "crypto";
 import {supportFileDelivery} from '../services/bugReports/supportFileDelivery';
+import {browserOriginalActor,browserReportActor,createReport,stageScreenshot,validateScreenshot,readReportOriginal} from '../operations/bugReportIntake';
 import archiver from "archiver";
 import { z } from "zod";
 import { db } from "../db";
-import { bugReports, bugReportNotes, auditLogs, organizations, productPlanningWorkItems, type BugReportScreenshotAttachment } from "@shared/schema";
+import { bugReports, bugReportNotes, auditLogs, productPlanningWorkItems, type BugReportScreenshotAttachment } from "@shared/schema";
 import { eq, and, desc, asc, or, sql } from "drizzle-orm";
 import { getRequestOrganizationId } from "../tenantContext";
 import { isSupabaseConfigured } from "../supabaseStorage";
@@ -160,113 +161,6 @@ function attachmentFromLegacyPath(pathOrUrl: string, displayOrder: number): BugR
   };
 }
 
-function normalizeScreenshotAttachments(input: {
-  screenshotUrl?: string | null;
-  screenshotUrls?: string[];
-  screenshotAttachments?: BugReportScreenshotAttachment[];
-}): { attachments: BugReportScreenshotAttachment[]; paths: string[]; legacyUrl: string | null; errors: string[] } {
-  const rawAttachments = input.screenshotAttachments?.length
-    ? input.screenshotAttachments
-    : input.screenshotUrls?.length
-      ? input.screenshotUrls.map(attachmentFromLegacyPath)
-      : input.screenshotUrl
-        ? [attachmentFromLegacyPath(input.screenshotUrl, 0)]
-        : [];
-
-  const errors: string[] = [];
-  if (rawAttachments.length > MAX_SCREENSHOTS) {
-    errors.push(`You can attach up to ${MAX_SCREENSHOTS} screenshots per bug report.`);
-  }
-
-  const sorted = rawAttachments
-    .slice(0, MAX_SCREENSHOTS)
-    .sort((a, b) => a.displayOrder - b.displayOrder)
-    .map((attachment, index) => ({
-      filename: sanitizeFilename(attachment.filename, `screenshot-${index + 1}${extensionForMime(attachment.mimeType)}`),
-      mimeType: attachment.mimeType,
-      size: attachment.size,
-      storagePath: attachment.storagePath,
-      displayOrder: index,
-    }));
-
-  for (const attachment of sorted) {
-    const hasKnownImageMime = ALLOWED_MIME_TYPES.has(attachment.mimeType);
-    const hasLegacyImagePath = attachment.mimeType === "image/*" && isLikelyImagePath(attachment.storagePath);
-    const hasImageType = hasKnownImageMime || hasLegacyImagePath;
-    if (!hasImageType) {
-      errors.push(`${attachment.filename}: Only image attachments are allowed.`);
-    }
-    if (attachment.size > MAX_SCREENSHOT_BYTES) {
-      errors.push(`${attachment.filename}: Each screenshot must be 10 MB or smaller.`);
-    }
-  }
-
-  const totalBytes = sorted.reduce((sum, attachment) => sum + attachment.size, 0);
-  if (totalBytes > MAX_TOTAL_SCREENSHOT_BYTES) {
-    errors.push(`Screenshot attachments total ${formatMb(totalBytes)}. The total limit is 25 MB.`);
-  }
-
-  const paths = sorted.map((attachment) => attachment.storagePath);
-  return {
-    attachments: sorted,
-    paths,
-    legacyUrl: input.screenshotUrl ?? paths[0] ?? null,
-    errors,
-  };
-}
-
-// ─── Screenshot storage ───────────────────────────────────────────────────────
-
-/**
- * Store screenshot and return STORAGE PATH (not URL).
- * Paths will be converted to signed URLs at view time.
- * 
- * @returns Storage path like "bug-reports/{bugReportId}/{timestamp}-{random}.png"
- */
-async function storeScreenshot(
-  bugReportId: string,
-  fileBuffer: Buffer,
-  mimeType: string,
-  originalExt: string,
-  req: Request
-): Promise<string> {
-  const orgId = getRequestOrganizationId(req);
-  const timestamp = Date.now();
-  const random = randomUUID().split('-')[0]; // First segment for brevity
-  const filename = `${timestamp}-${random}${originalExt}`;
-  const storagePath = `org_${orgId}/bug-screenshots/${bugReportId}/${filename}`;
-
-  if (isSupabaseConfigured()) {
-    const { SupabaseStorageService } = await import("../supabaseStorage");
-    const svc = new SupabaseStorageService(BUG_REPORT_SCREENSHOT_BUCKET);
-    
-    console.log('[BugReports] Uploading screenshot:', {
-      bucket: BUG_REPORT_SCREENSHOT_BUCKET,
-      path: storagePath,
-      size: fileBuffer.length,
-      mimeType
-    });
-    
-    try {
-      await svc.uploadFile(storagePath, fileBuffer, mimeType);
-      console.log('[BugReports] Upload successful:', storagePath);
-      return storagePath; // Return PATH, not URL
-    } catch (err) {
-      console.error('[BugReports] Supabase upload failed:', err);
-      throw err;
-    }
-  }
-
-  // Local-dev fallback: write to disk, return local path
-  const folder = `${localScreenshotPrefix(orgId)}${bugReportId}`;
-  const uploadDir = path.resolve(process.cwd(), "uploads", "bug-screenshots", folder);
-  await fs.mkdir(uploadDir, { recursive: true });
-  await fs.writeFile(path.join(uploadDir, filename), fileBuffer);
-  
-  // Return path format (will be converted to URL at view time)
-  return `local:bug-screenshots/${folder}/${filename}`;
-}
-
 function localScreenshotPrefix(orgId:string){return createHash('sha256').update(orgId).digest('hex')+'-';}
 function scopedLocalScreenshot(storagePath:string,orgId:string){return storagePath.startsWith(`local:bug-screenshots/${localScreenshotPrefix(orgId)}`)?safeLocalScreenshotPath(storagePath):null;}
 
@@ -282,6 +176,8 @@ export function registerBugReportRoutes(
   const { isAuthenticated, tenantContext } = middleware;
   const router = Router();
   const operations = staffOperationsFor(app);
+  operations.register(stageScreenshot);
+  operations.register(createReport);
   const policy = { available: (a: StaffOperationActor) => mayReadBugReports(a.organizationRole ?? undefined), authorize: () => {} };
   const byId = z.object({ id: z.string().min(1) }).strict();
   const transport = (method: 'GET'|'POST'|'PATCH', suffix: string) => [{ method, path: '/api/bug-reports' + suffix }];
@@ -600,10 +496,16 @@ export function registerBugReportRoutes(
 
           try {
             const buffer = Buffer.concat(chunks);
-            const ext = path.extname(filename || "") || extensionForMime(mimeType);
-            // Use temp ID for pre-create uploads (will be organized by bug report ID later)
-            const tempId = `temp-${randomUUID()}`;
-            const storagePath = await storeScreenshot(tempId, buffer, mimeType, ext, req);
+            const digest=validateScreenshot(buffer,mimeType);
+            const actor=staffActorFromRequest(req);
+            const ext=extensionForMime(mimeType);
+            const originalFilename=sanitizeFilename(filename,`screenshot-${displayOrder+1}${ext}`);
+            const {storageApplicationService}=await import('../services/storage/StorageApplicationService');
+            const stored=await storageApplicationService.finalizeUpload({organizationId:actor.organizationId,createdByUserId:actor.userId,
+              resource:{organizationId:actor.organizationId,resourceType:'organization',resourceId:actor.organizationId},source:{kind:'buffer',buffer,originalFilename,mimeType},
+              persistLink:async(tx,{fileRecord})=>operations.execute('bugReports.stageScreenshot',browserOriginalActor(actor,{fileRecordId:fileRecord.id,filename:fileRecord.originalFilename,mimeType,size:buffer.length,sha256:digest,conversationId:null,attachmentId:null}),{sourceId:fileRecord.id},tx) as Promise<{sourceId:string}>});
+            // Browser keeps using its existing upload DTO, but this field is now an opaque receipt.
+            const storagePath=stored.linkedRecord.sourceId;
             uploadedAttachments.push({
               filename: sanitizeFilename(filename, `screenshot-${displayOrder + 1}${ext}`),
               mimeType,
@@ -683,92 +585,16 @@ export function registerBugReportRoutes(
 
     const { type, title, description, severity, url, screenWidth, screenHeight, screenshotUrl, screenshotUrls, screenshotAttachments, metadata } = parse.data;
 
-    const orgId = getRequestOrganizationId(req);
-    const userId = getUserId(req.user) ?? null;
-    const email = getUserEmail(req.user);
-    const userAgent = (req.get("user-agent") ?? "").slice(0, 1024);
-
-    const normalizedScreenshots = normalizeScreenshotAttachments({ screenshotUrl, screenshotUrls, screenshotAttachments });
-    if (normalizedScreenshots.errors.length > 0) {
-      return res.status(400).json({
-        success: false,
-        message: "Screenshot attachment validation failed.",
-        errors: { screenshots: normalizedScreenshots.errors },
-      });
-    }
-
     try {
-      const [org] = await db
-        .select({ id: organizations.id, name: organizations.name, slug: organizations.slug })
-        .from(organizations)
-        .where(eq(organizations.id, orgId))
-        .limit(1);
-
-      const authUser = req.user as any;
-      const userName = [authUser?.firstName, authUser?.lastName].filter(Boolean).join(" ").trim();
-      const finalMetadata = {
-        ...((metadata as Record<string, unknown>) ?? {}),
-        autoContextServer: {
-          capturedAt: new Date().toISOString(),
-          currentPageUrl: url,
-          browserUserAgent: userAgent,
-          user: {
-            id: userId,
-            name: userName || email || null,
-            email: email || null,
-          },
-          organization: {
-            id: org?.id ?? orgId,
-            name: org?.name ?? null,
-            slug: org?.slug ?? null,
-          },
-        },
-      };
-
-      const [created] = await db
-        .insert(bugReports)
-        .values({
-          orgId,
-          createdByUserId: userId,
-          createdByEmail: email,
-          type,
-          title,
-          description,
-          severity,
-          url,
-          userAgent,
-          screenWidth: screenWidth ?? null,
-          screenHeight: screenHeight ?? null,
-          screenshotUrl: normalizedScreenshots.legacyUrl,
-          screenshotUrls: normalizedScreenshots.paths,
-          screenshotAttachments: normalizedScreenshots.attachments,
-          status: "open",
-          metadata: finalMetadata,
-        })
-        .returning({ id: bugReports.id, referenceNumber: bugReports.referenceNumber });
-
-      // Org-scoped audit log
-      try {
-        await db.insert(auditLogs).values({
-          organizationId: orgId,
-          userId: userId ?? undefined,
-          userName: email,
-          actionType: "CREATE",
-          entityType: "bug_report",
-          entityId: created.id,
-          entityName: title,
-          description: `Feedback submitted: ${created.referenceNumber} [${type}] [${severity}] ${title}`,
-          ipAddress: req.ip ?? null,
-          userAgent,
-          newValues: { type, referenceNumber: created.referenceNumber },
-        });
-      } catch (auditErr) {
-        console.error("[BugReports] Audit log failed:", auditErr);
-      }
+      const user=req.user as any;
+      const actor=browserReportActor({...staffActorFromRequest(req),email:getUserEmail(user)},{url,screenWidth,screenHeight,metadata,name:[user?.firstName,user?.lastName].filter(Boolean).join(' ')});
+      const sourceIds=screenshotAttachments?.length?screenshotAttachments.slice().sort((a,b)=>a.displayOrder-b.displayOrder).map(a=>a.storagePath):screenshotUrls?.length?screenshotUrls:screenshotUrl?[screenshotUrl]:[];
+      const created=await db.transaction(tx=>operations.execute('bugReports.create',actor,{type,title,description,severity,sourceIds},tx)) as {id:string;referenceNumber:string};
 
       return res.status(201).json({ success: true, data: { id: created.id, referenceNumber: created.referenceNumber }, message: "Bug report created." });
     } catch (err) {
       console.error("[BugReports] Create failed:", err);
+      if(err instanceof StaffOperationError)return res.status(err.status).json({success:false,message:err.message});
       return res.status(500).json({ success: false, message: "Failed to create bug report." });
     }
   });
@@ -823,7 +649,9 @@ export function registerBugReportRoutes(
         const attachment = shared.attachments[index];
         try {
           let bytes: Buffer;
-          if (attachment.storagePath.startsWith("local:")) {
+          if(attachment.storagePath.startsWith('report-original:')) {
+            bytes=await readReportOriginal(shared.orgId,req.params.id,attachment.storagePath);
+          } else if (attachment.storagePath.startsWith("local:")) {
             const localPath = scopedLocalScreenshot(attachment.storagePath,shared.orgId);
             if (!localPath) throw new Error("Invalid local screenshot path");
             bytes = await fs.readFile(localPath);
@@ -895,7 +723,7 @@ export function registerBugReportRoutes(
   }
   function visibleScreenshots(row:Pick<typeof bugReports.$inferSelect,'screenshotAttachments'|'screenshotUrls'|'screenshotUrl'>,orgId:string){
     const list=row.screenshotAttachments?.length?row.screenshotAttachments:(row.screenshotUrls?.length?row.screenshotUrls:row.screenshotUrl?[row.screenshotUrl]:[]).map(attachmentFromLegacyPath);
-    return list.slice().sort((a,b)=>a.displayOrder-b.displayOrder).filter(a=>scopedLocalScreenshot(a.storagePath,orgId)||safeScreenshotObjectPath(a.storagePath,orgId,BUG_REPORT_SCREENSHOT_BUCKET,process.env.SUPABASE_URL));
+    return list.slice().sort((a,b)=>a.displayOrder-b.displayOrder).filter(a=>a.storagePath.startsWith('report-original:')||scopedLocalScreenshot(a.storagePath,orgId)||safeScreenshotObjectPath(a.storagePath,orgId,BUG_REPORT_SCREENSHOT_BUCKET,process.env.SUPABASE_URL));
   }
   function screenshotDescriptor(id:string,a:BugReportScreenshotAttachment,index:number){
     const url='/api/bug-reports/'+encodeURIComponent(id)+'/screenshots/'+index;
@@ -914,8 +742,9 @@ export function registerBugReportRoutes(
   router.get('/:id/screenshots/:index',isAuthenticated,tenantContext,requireOrgAdmin,async(req,res)=>{
     try{const {storagePath,orgId}=image.take(await operations.read(screen.id,staffActorFromRequest(req),{id:req.params.id,index:Number(req.params.index)}));
       const local=scopedLocalScreenshot(storagePath,orgId),object=safeScreenshotObjectPath(storagePath,orgId,BUG_REPORT_SCREENSHOT_BUCKET,process.env.SUPABASE_URL);
-      if(!local&&(!object||!isSupabaseConfigured()))return res.sendStatus(404);
-      const bytes=local?await fs.readFile(local):await new (await import('../supabaseStorage')).SupabaseStorageService(BUG_REPORT_SCREENSHOT_BUCKET).downloadFile(object!);
+      const canonical=storagePath.startsWith('report-original:');
+      if(!canonical&&!local&&(!object||!isSupabaseConfigured()))return res.sendStatus(404);
+      const bytes=canonical?await readReportOriginal(orgId,req.params.id,storagePath):local?await fs.readFile(local):await new (await import('../supabaseStorage')).SupabaseStorageService(BUG_REPORT_SCREENSHOT_BUCKET).downloadFile(object!);
       const ext=imageExtension(bytes);if(!ext||bytes.length>MAX_SCREENSHOT_BYTES)return res.sendStatus(404);
       return res.set({'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff'}).type(ext).send(bytes);
     }catch(err){return res.status(err instanceof StaffOperationError?err.status:404).json({success:false,message:'Screenshot unavailable.'});}

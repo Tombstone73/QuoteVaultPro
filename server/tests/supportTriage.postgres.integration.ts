@@ -9,6 +9,13 @@ import {staffOperationsFor} from '../operations';
 import {withOperationalEventScope} from '../services/operationalDependencyEvents';
 import {safeTestDatabaseUrl} from './helpers/safeTestDatabase';
 import {dispatchNativeGoFixture} from './helpers/nativeGoFixture';
+import {createHash} from 'node:crypto';
+import {mkdtemp,writeFile,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import path from 'node:path';
+import {aiMessageAttachments,fileRecords,storagePlacements,storageProviderConfigs,auditLogs} from '@shared/schema';
+import {DrizzleAssistantRepository} from '../storage/assistant.repo';
+import {assistantContextEnvelopeSchema} from '@shared/assistantContracts';
 
 const url=safeTestDatabaseUrl({TEST_DATABASE_URL:process.env.TEST_DATABASE_URL});
 if(!url||url!==process.env.DATABASE_URL||new URL(url).hostname!=='127.0.0.1')throw Error('Disposable loopback PostgreSQL required');
@@ -20,6 +27,46 @@ const {registerAiReviewRoutes}=await import('../routes/aiReviews.routes');
 const {registerAiTriageBriefRoutes}=await import('../routes/aiTriageBriefs.routes');
 const {registerAssistantExecutionRoutes}=await import('../routes/assistantExecution.routes');
 const {createCleanCapabilityGateway}=await import('../services/assistant/cleanCapabilityGateway');
+
+test('multipart and selected original enter the same stage; native and GO create report-bound verified screenshots',async()=>{
+  const scope={organizationId:randomUUID(),userId:randomUUID()},org=scope.organizationId,user=scope.userId;
+  await db.insert(organizations).values({id:org,name:'Intake',slug:org});await db.insert(users).values({id:user,role:'admin'});await db.insert(userOrganizations).values({organizationId:org,userId:user,role:'admin'});
+  await db.insert(organizationAiSettings).values({orgId:org,mode:'printershero_managed',isEnabled:true,assistantEnabled:true});
+  const app=express();app.use(express.json());let portal=false;
+  const auth:express.RequestHandler=(req,res,next)=>{Object.assign(req,{organizationId:org,orgRole:'admin',user:{id:user,role:portal?'customer':'admin'}});next();};
+  const {registerBugReportRoutes}=await import('../routes/bugReports');registerBugReportRoutes(app,{isAuthenticated:auth,tenantContext:auth});registerAssistantExecutionRoutes(app,{isAuthenticated:auth,tenantContext:auth});
+  const png=Buffer.from([137,80,78,71,13,10,26,10,1]),filename='fixture.png',mimeType='image/png',fileId=randomUUID(),provider=randomUUID();
+  const checksum=createHash('sha256').update(png).digest('hex');const [file]=await db.insert(fileRecords).values({id:fileId,organizationId:org,createdByUserId:user,originalFilename:filename,mimeType,sizeBytes:png.length,lifecycleState:'stored_hot',checksum}).returning();
+  await db.insert(storageProviderConfigs).values({id:provider,organizationId:org,providerType:'local_filesystem',role:'canonical',displayName:'Fixture',status:'validated',configJson:{}});await db.insert(storagePlacements).values({fileRecordId:fileId,providerConfigId:provider,localPathRef:filename,sizeBytes:png.length});
+  const prior=process.env.FILE_STORAGE_ROOT,root=await mkdtemp(path.join(tmpdir(),'ph-support-intake-'));process.env.FILE_STORAGE_ROOT=root;await writeFile(path.join(root,filename),png);
+  const storage=(await import('../services/storage/StorageApplicationService')).storageApplicationService;
+  const upload=jest.spyOn(storage,'finalizeUpload').mockImplementation(async input=>{expect(input.source).toMatchObject({kind:'buffer',buffer:png});return {linkedRecord:await db.transaction(tx=>input.persistLink(tx,{fileRecord:file} as any))} as any;});
+  try{
+    const base={title:'Fixture report',description:'Fixture content',severity:'high',type:'bug'};
+    const native=await request(app).post('/api/bug-reports/screenshot').attach('screenshots',png,{filename,contentType:mimeType}).expect(200);
+    const stage=native.body.screenshotUrls[0];expect(stage).not.toBe(fileId);
+    const registry=staffOperationsFor(app),actor={...scope,organizationRole:'admin',permissions:['assistant.internal_staff']};
+    for(const denied of [{...actor,userId:randomUUID()},{...actor,organizationId:randomUUID()}])await expect(registry.preview('bugReports.create',denied,{...base,sourceIds:[stage]})).rejects.toMatchObject({status:409});
+    await expect(registry.preview('bugReports.create',actor,{...base,url:'https://example.invalid'})).rejects.toMatchObject({status:400});
+    const report=await request(app).post('/api/bug-reports').send({...base,url:'/staff',screenshotUrls:[stage]}).expect(201);
+    expect((await request(app).get(`/api/bug-reports/${report.body.data.id}/screenshots/0`).expect(200)).body).toEqual(png);
+    await request(app).post('/api/bug-reports').send({...base,url:'/staff',screenshotUrls:['https://example.invalid/file.png']}).expect(400);
+    portal=true;await request(app).post('/api/bug-reports').send({...base,url:'/staff'}).expect(403);portal=false;
+    const repo=new DrizzleAssistantRepository(),gateway=createCleanCapabilityGateway({vision:false,staffOperations:staffOperationsFor(app)}),staff={...scope,organizationRole:'admin',email:null,permissions:['assistant.internal_staff'],ipAddress:null,userAgent:null};
+    for(const operation of ['bugReports.stageScreenshot','bugReports.create']){
+      const conversationId=(await repo.createConversation(scope)).id,sourceId=randomUUID(),correlationId=randomUUID();await db.insert(aiMessageAttachments).values({id:sourceId,orgId:org,conversationId,uploadedByUserId:user,fileRecordId:fileId,originalFilename:filename,mimeType,sizeBytes:png.length});
+      const args=operation==='bugReports.create'?{...base,sourceIds:[sourceId]}:{sourceId};const context=assistantContextEnvelopeSchema.parse({contextVersion:'v1',route:'/',pageTitle:'Staff',capturedAt:new Date().toISOString(),unsavedChanges:false});
+      const review=await gateway.execute({toolName:'application.dispatch',arguments:{operation,arguments:args},context:{scope,actor:staff,context,correlationId,conversationId,activeAttachmentIds:[sourceId],permissions:staff.permissions,goal:operation}});expect(review.status).toBe('succeeded');
+      const turn=await repo.createFoundationTurn({...scope,actor:staff,conversationId,context,correlationId,message:operation,response:'Prepared',attachmentIds:[sourceId],structuredCards:review.presentation!.cards});
+      const prepared=await request(app).post(`/api/assistant/conversations/${conversationId}/plans`).send({turnId:turn!.turnId,context}).expect(201);const {plan,confirmationToken}=prepared.body.data;
+      const go=()=>request(app).post(`/api/assistant/plans/${plan.id}/confirmations`).send({expectedPlanVersion:plan.planVersion,confirmationToken,context});
+      await writeFile(path.join(root,filename),Buffer.from([...png.slice(0,-1),2]));await go().expect(409);await writeFile(path.join(root,filename),png);await go().expect(200);await go().expect(200);
+    }
+    const reports=await db.select().from(bugReports).where(eq(bugReports.orgId,org));expect(reports).toHaveLength(2);const events=await db.select().from(auditLogs).where(eq(auditLogs.organizationId,org));expect(events.filter(e=>e.entityType==='bug_report_original')).toHaveLength(2);expect(events.filter(e=>e.entityType==='bug_report_screenshot_stage')).toHaveLength(2);
+    await db.update(auditLogs).set({createdAt:new Date(0)}).where(eq(auditLogs.id,stage));await expect(registry.preview('bugReports.create',actor,{...base,sourceIds:[stage]})).rejects.toMatchObject({status:409});
+    expect((await request(app).get(`/api/bug-reports/${report.body.data.id}/screenshots/0`).expect(200)).body).toEqual(png);
+  }finally{upload.mockRestore();if(prior===undefined)delete process.env.FILE_STORAGE_ROOT;else process.env.FILE_STORAGE_ROOT=prior;await rm(root,{recursive:true,force:true});}
+});
 
 test('staff and gateway use durable pending rows; rollback/replay never wake the native worker twice',async()=>{
   const organizationId=randomUUID(),userId=randomUUID();
