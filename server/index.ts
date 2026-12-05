@@ -102,12 +102,15 @@ app.use(express.urlencoded({ extended: false }));
 
 app.use((req, res, next) => {
   const start = Date.now();
-  const path = req.path;
+  // Public report paths carry bearer tokens; confirmation/share responses may
+  // deliver a one-time token. Neither belongs in request/response logs.
+  const path = req.path.replace(/^(\/api\/shared\/reports)\/[^/]+.*$/i, '$1/[redacted]');
+  const sensitive = /\/\[redacted\]$/.test(path) || /^\/api\/ai-reports\/[^/]+\/shares\/?$/i.test(path) || /^\/api\/assistant\/plans\/[^/]+\/confirmations?\/?$/i.test(path);
   let capturedJsonResponse: Record<string, any> | undefined = undefined;
 
   const originalResJson = res.json;
   res.json = function (bodyJson, ...args) {
-    capturedJsonResponse = bodyJson;
+    if (!sensitive) capturedJsonResponse = bodyJson;
     return originalResJson.apply(res, [bodyJson, ...args]);
   };
 
