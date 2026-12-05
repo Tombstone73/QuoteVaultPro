@@ -9,7 +9,7 @@ import {
 import { ORDER_CUSTOMER_TRANSFER_STALE, type OrderCustomerTransferPreview, type OrderCustomerTransferResult } from "@shared/orderCustomerTransfer";
 import { BILLING_OWNERSHIP_REVIEW_MESSAGE } from "@shared/billingOwnershipReview";
 import { db } from "../../db";
-import { withOperationalEventScope } from '../operationalDependencyEvents';
+import { afterOperationalCommit, withOperationalEventScope } from '../operationalDependencyEvents';
 import { stageInvoiceTransition } from '../invoiceOperationalDependencies';
 import { lockInvoiceOrderCreation } from "../../invoicesService";
 import { accountingApprovalRevocationPatch } from "../../lib/invoiceAccountingApproval";
@@ -232,16 +232,16 @@ async function loadTransfer(tx: Tx, input: Target, lock: boolean) {
   return { preview, order, customer, orderScope, activeInvoices, invoiceIds, transferableQuotes, deliveryJobs, copyJobs, sentLogs };
 }
 
-export async function previewOrderCustomerTransfer(input: Target) {
+export async function previewOrderCustomerTransfer(input: Target, executor?: Tx) {
   requireBillingOwnershipReviewer(input.actorOrgRole);
-  return db.transaction(async tx => (await loadTransfer(tx, input, false)).preview);
+  return executor ? (await loadTransfer(executor, input, true)).preview : db.transaction(async tx => (await loadTransfer(tx, input, false)).preview);
 }
 
-export async function transferOrderCustomer(input: Confirmation): Promise<OrderCustomerTransferResult> {
+export async function transferOrderCustomer(input: Confirmation, executor?: Tx): Promise<OrderCustomerTransferResult> {
   requireBillingOwnershipReviewer(input.actorOrgRole);
   if (!input.confirmed || !input.reason.trim()) throw new BillingOwnershipReviewError("Confirm the transfer and provide a reason.", 400);
   const { orderId, organizationId, actorUserId, requestId } = input;
-  const { result, campaignIds } = await withOperationalEventScope(() => db.transaction(async tx => {
+  const persist = async (tx: Tx) => {
     // The Order row serializes concurrent transfers and the audit-backed request key.
     const [locked] = await tx.select({ id: orders.id }).from(orders).where(and(
       eq(orders.organizationId, organizationId), eq(orders.id, orderId))).for("update");
@@ -344,8 +344,10 @@ export async function transferOrderCustomer(input: Confirmation): Promise<OrderC
         customer: preview.newCustomer, orderNumber: preview.orderNumber, result,
         records: { quoteIds: transferredQuoteIds, invoiceIds, followUps, revokedGuestLinks, revokedProofLinks, canceledJobs, canceledCopies } },
     });
-    return { result, campaignIds: [...new Set(canceledJobs.map(job => job.campaignId))] };
-  }), { origin: 'staff' });
-  await Promise.allSettled(campaignIds.map(updateCampaignCompletion));
+    return { result, campaignIds: Array.from(new Set(canceledJobs.map(job => job.campaignId))) };
+  };
+  const { result,campaignIds } = executor ? await persist(executor) : await withOperationalEventScope(() => db.transaction(persist), { origin: 'staff' });
+  const finish = async () => { await Promise.allSettled(campaignIds.map(updateCampaignCompletion)); };
+  if (executor) afterOperationalCommit(finish); else await finish();
   return result;
 }

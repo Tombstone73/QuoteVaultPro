@@ -9,7 +9,7 @@ import { db } from '../db';
 import { getRequestOrganizationId } from '../tenantContext';
 import { canonicalOrderOperations, CanonicalOrderOperationError } from '../services/orders/canonicalOrderOperations';
 import { invoiceOwnershipReview, resolveInvoiceOwnershipReview, BillingOwnershipReviewError, getBillingOwnershipReview, requireBillingOwnershipReviewer } from '../services/billingOwnershipReview.service';
-import { staffActorFromRequest, staffOperationsFor, StaffOperationError, defineStaffProtected,type StaffOperationActor } from '../operations';
+import { staffActorFromRequest, staffOperationsFor, StaffOperationError, defineStaffRead, defineStaffProtected,type StaffOperationActor } from '../operations';
 import { withOperationalEventScope } from '../services/operationalDependencyEvents';
 import { orderCustomerTransferConfirmation, orderCustomerTransferTarget } from '@shared/orderCustomerTransfer';
 
@@ -30,14 +30,30 @@ export function registerBillingOwnershipRoutes(app: Express, middleware: { isAut
   };
   const failure = (res: any, error: any) => res.status(error instanceof z.ZodError ? 400 : error instanceof StaffOperationError ? error.status : error.statusCode || 409).json({ message: error.message, code: error.code });
 
+  const orderTarget=z.object({orderId:z.string().min(1)}).strict();
+  const targetInput=orderCustomerTransferTarget.extend(orderTarget.shape);
+  const actorScope=(actor:StaffOperationActor)=>({organizationId:actor.organizationId,actorUserId:actor.userId,actorOrgRole:actor.organizationRole??''});
+  const reviewer={available:(actor:StaffOperationActor)=>hasAdminOrOwnerOperationalRole(actor.organizationRole),authorize:(actor:StaffOperationActor)=>requireBillingOwnershipReviewer(actor.organizationRole)};
+  const requirement=defineStaffRead({id:'orders.customerTransferRequirement',description:'Check whether a Customer change needs a reviewed Order transfer before editing the order.',input:targetInput,available:()=>true,authorize:()=>{},transports:[{method:'POST',path:'/api/orders/:id/customer-transfer/requirement'}],
+    read:(actor,input)=>canonicalOrderOperations.checkCustomerChange({...actorScope(actor),...input})});
+  const previewTransfer=defineStaffRead({...reviewer,id:'orders.previewCustomerTransfer',description:'Inspect blockers, affected invoices and the current review digest for the Order customer transfer.',input:targetInput,transports:[{method:'POST',path:'/api/orders/:id/customer-transfer/preview'}],
+    read:(actor,input)=>canonicalOrderOperations.previewCustomerTransfer({...actorScope(actor),...input})});
+  const applyTransfer=defineStaffProtected({...reviewer,id:'orders.transferCustomer',version:'1',description:'Confirm the exact Order customer transfer using its original review digest, reason and request UUID.',input:orderCustomerTransferConfirmation.extend(orderTarget.shape),transports:[{method:'POST',path:'/api/orders/:id/customer-transfer'}],choices:()=>({choiceReads:[requirement.id,previewTransfer.id]}),effects:['Transfer the Order, eligible quotes and current invoices while preserving commercial history','Retire old access and unsent deliveries, update pending follow-ups, and record the transfer receipt'],
+    authorizeReceipt:async(actor,{orderId},tx)=>{const [row]=await(tx??db).select({id:orders.id}).from(orders).where(and(eq(orders.organizationId,actor.organizationId),eq(orders.id,orderId))).limit(1);if(!row)throw new StaffOperationError(404,'Order not found');},
+    async preview(actor,input,tx){const preview=await canonicalOrderOperations.previewCustomerTransfer({...actorScope(actor),...input},tx);if(preview.review!==input.review)throw new StaffOperationError(409,'The Order or an associated record changed. Review the transfer again.');if(preview.blockers.length)throw new StaffOperationError(409,preview.blockers.map(b=>b.message).join(' '));return {summary:`Transfer Order ${preview.orderNumber} to ${preview.newCustomer.name}`,details:{...preview,orderId:input.orderId,reason:input.reason,requestId:input.requestId},revision:preview.review};},
+    execute:(actor,input,tx)=>canonicalOrderOperations.transferCustomer({...actorScope(actor),...input},tx)});
+  const orderReview=defineStaffRead({id:'orders.billingOwnershipReview',description:'Read the first unresolved ownership review among this order’s non-void invoices.',input:orderTarget,available:()=>true,authorize:()=>{},transports:[{method:'GET',path:'/api/orders/:id/billing-ownership-review'}],
+    async read({organizationId},{orderId}){const linked=await db.select({id:invoices.id}).from(invoices).where(and(eq(invoices.organizationId,organizationId),eq(invoices.orderId,orderId),ne(invoices.status,'void')));const holds=await Promise.all(linked.map(i=>getBillingOwnershipReview(organizationId,i.id)));return {hold:holds.find(Boolean)??null};}});
+  for(const op of [requirement,previewTransfer,applyTransfer,orderReview])operations.register(op);
+
   app.post('/api/orders/:id/customer-transfer/requirement', ...auth, async (req: any, res) => {
     try {
       const actor = context(req);
       const target = orderCustomerTransferTarget.parse(req.body);
-      const data = await canonicalOrderOperations.checkCustomerChange({ ...actor, ...target, orderId: req.params.id });
+      const data = await operations.read(requirement.id,staffActorFromRequest(req),{...target,orderId:req.params.id});
       return res.json({ success: true, data });
     } catch (error) {
-      if (error instanceof CanonicalOrderOperationError || error instanceof z.ZodError || (error as { statusCode?: number })?.statusCode === 401) return failure(res, error);
+      if (error instanceof StaffOperationError || error instanceof CanonicalOrderOperationError || error instanceof z.ZodError || (error as { statusCode?: number })?.statusCode === 401) return failure(res, error);
       console.error('[Order customer transfer] Requirement check failed', (error as { code?: string })?.code);
       return res.status(500).json({ message: 'Could not check whether this Customer change requires review. Try saving again.' });
     }
@@ -47,7 +63,8 @@ export function registerBillingOwnershipRoutes(app: Express, middleware: { isAut
     try {
       const actor = context(req);
       const target = orderCustomerTransferTarget.parse(req.body);
-      const preview = await canonicalOrderOperations.previewCustomerTransfer({ ...actor, ...target, orderId: req.params.id });
+      requireBillingOwnershipReviewer(actor.actorOrgRole);
+      const preview = await operations.read(previewTransfer.id,staffActorFromRequest(req),{...target,orderId:req.params.id});
       return res.json({ success: true, data: preview });
     } catch (error) {
       if (error instanceof BillingOwnershipReviewError || error instanceof z.ZodError || (error as { statusCode?: number })?.statusCode === 401) return failure(res, error);
@@ -59,7 +76,8 @@ export function registerBillingOwnershipRoutes(app: Express, middleware: { isAut
     try {
       const actor = context(req);
       const confirmation = orderCustomerTransferConfirmation.parse(req.body);
-      const result = await canonicalOrderOperations.transferCustomer({ ...actor, ...confirmation, orderId: req.params.id });
+      requireBillingOwnershipReviewer(actor.actorOrgRole);
+      const result=await withOperationalEventScope(()=>db.transaction(tx=>operations.execute(applyTransfer.id,staffActorFromRequest(req),{...confirmation,orderId:req.params.id},tx)),{origin:'staff'});
       return res.json({ success: true, data: result });
     } catch (error) {
       if (error instanceof BillingOwnershipReviewError || error instanceof z.ZodError || (error as { statusCode?: number })?.statusCode === 401) return failure(res, error);
@@ -93,12 +111,7 @@ export function registerBillingOwnershipRoutes(app: Express, middleware: { isAut
   });
     app.get('/api/orders/:id/billing-ownership-review', ...auth, async (req: any, res) => {
       try {
-        const actor = context(req);
-        const linked = await db.select({ id: invoices.id }).from(invoices).where(and(eq(invoices.organizationId, actor.organizationId),
-          eq(invoices.orderId, req.params.id), ne(invoices.status, 'void')));
-        const holds = await Promise.all(linked.map(invoice => getBillingOwnershipReview(actor.organizationId, invoice.id)));
-        const hold = holds.find(Boolean) ?? null;
-        return res.json({ hold });
+        context(req);return res.json(await operations.read(orderReview.id,staffActorFromRequest(req),{orderId:req.params.id}));
       } catch (error) { return failure(res, error); }
     });
   app.post('/api/invoices/:id/billing-ownership-review/resolve', ...auth, async (req: any, res) => {
