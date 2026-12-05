@@ -348,7 +348,7 @@ test('the reversed UPS shipment stays historical while two external boxes ship a
     const notification = `/api/orders/${f.order.id}/send-shipping-email`;
     expect((await request(app()).post(notification).send({ shipmentId: f.shipmentId })).status).toBe(409);
     expect(email).not.toHaveBeenCalled();
-    expect((await request(app()).post(notification).send({ shipmentId: id })).status).toBe(200);
+    expect((await request(app()).post(notification).send({ shipmentId: id })).status).toBe(202);
     expect(email).toHaveBeenCalledTimes(1);
     const content = email.mock.calls[0][1].html;
     for (const number of numbers) expect(content).toContain(number);

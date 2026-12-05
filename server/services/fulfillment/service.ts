@@ -1571,51 +1571,8 @@ export class FulfillmentService {
     return response;
   }
 
-  async markPickupPickedUp(orgId: string, ticketId: string, actorUserId?: string | null) {
-    if (ticketId || !ticketId) throw new FulfillmentHttpError(409, 'Use the quantity-aware pickup handoff action; whole-order pickup is no longer permitted.', 'PICKUP_QUANTITY_REQUIRED');
-    const [ticketWithOrder] = await db
-      .select({
-        orderId: pickupTickets.orderId,
-        orderState: orders.state,
-        orderStatus: orders.status,
-        orderCanceledAt: orders.canceledAt,
-        shippingMethod: orders.shippingMethod,
-      })
-      .from(pickupTickets)
-      .innerJoin(orders, eq(orders.id, pickupTickets.orderId))
-      .where(and(eq(pickupTickets.id, ticketId), eq(pickupTickets.organizationId, orgId), eq(orders.organizationId, orgId)))
-      .limit(1);
-
-    if (!ticketWithOrder) throw new FulfillmentHttpError(404, 'Pickup ticket not found', 'NOT_FOUND');
-    if (ticketWithOrder.shippingMethod !== 'pickup') throw new FulfillmentHttpError(409, 'This Order is currently Ship. Pickup cannot be marked picked up.', 'FULFILLMENT_METHOD_MISMATCH');
-    const shippedForOrder = await this.dbInstance.select({ id: shipments.id }).from(shipmentOrders)
-      .innerJoin(shipments, eq(shipments.id, shipmentOrders.shipmentId))
-      .where(and(eq(shipmentOrders.organizationId, orgId), eq(shipmentOrders.orderId, ticketWithOrder.orderId), eq(shipments.organizationId, orgId), eq(shipments.status, 'SHIPPED'))).limit(1);
-    if (shippedForOrder.length) throw new FulfillmentHttpError(409, 'A shipped fulfillment record must be reversed before pickup can be marked picked up.', 'FULFILLMENT_METHOD_TERMINAL');
-    if (isCanceledOrder({
-      state: ticketWithOrder.orderState,
-      status: ticketWithOrder.orderStatus,
-      canceledAt: ticketWithOrder.orderCanceledAt,
-    })) {
-      throw new FulfillmentHttpError(409, 'Cancelled orders cannot advance pickup fulfillment', 'ORDER_CANCELLED');
-    }
-
-    const result = await this.pickupRepo.markPickedUp(orgId, ticketId, actorUserId);
-
-    if (!result.ok) {
-      if (result.code === 'NOT_FOUND') throw new FulfillmentHttpError(404, result.message, result.code);
-      throw new FulfillmentHttpError(400, result.message, result.code);
-    }
-
-    const billingAutomation = await this.ensureTerminalBilling({
-      organizationId: orgId,
-      orderId: ticketWithOrder.orderId,
-      trigger: 'picked_up_or_shipped',
-      sourceEvent: 'PICKUP_PICKED_UP',
-      actorUserId,
-    });
-
-    return { ...(result.ticket as any), billingAutomation };
+  async markPickupPickedUp(_orgId: string, _ticketId: string, _actorUserId?: string | null): Promise<never> {
+    throw new FulfillmentHttpError(409, 'Use the quantity-aware pickup handoff action; whole-order pickup is no longer permitted.', 'PICKUP_QUANTITY_REQUIRED');
   }
 
   async recordPickupHandoff(orgId: string, ticketId: string, payload: {

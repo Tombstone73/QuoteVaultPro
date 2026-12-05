@@ -91,7 +91,7 @@ import Papa from "papaparse";
 import { calculateQuoteOrderTotals, getOrganizationTaxSettings, type LineItemInput } from "../quoteOrderPricing";
 import { SupabaseStorageService, isSupabaseConfigured } from "../supabaseStorage";
 import { ensureCustomerForUser } from "../db/syncUsersToCustomers";
-import { updateOrderFulfillmentStatus } from "../fulfillmentService";
+import { registerManualFulfillmentStatus } from '../services/fulfillment/orderStaffActions';
 import { portalContext, tenantContext, getPortalCustomer } from "../tenantContext";
 import { recomputeOrderBillingStatus } from "../services/orderBillingService";
 import { staffOperationsFor, staffActorFromRequest, StaffOperationError } from '../operations';
@@ -6819,52 +6819,7 @@ export async function registerOrderRoutes(
         }
     });
 
-    app.patch('/api/orders/:id/fulfillment-status', isAuthenticated, tenantContext, async (req: any, res) => {
-        try {
-            const organizationId = getRequestOrganizationId(req);
-            if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-
-            if (!['owner', 'admin', 'manager'].includes(String(req.actorOrgRole ?? req.orgRole ?? '').toLowerCase())) {
-                return res.status(403).json({ error: 'Manager, Admin, or Owner role required' });
-            }
-
-            const [order] = await db
-                .select({
-                    id: orders.id,
-                    state: orders.state,
-                })
-                .from(orders)
-                .where(and(eq(orders.id, req.params.id), eq(orders.organizationId, organizationId)))
-                .limit(1);
-
-            if (!order) {
-                return res.status(404).json({ error: 'Order not found' });
-            }
-
-            if (order.state === 'production_complete') {
-                return res.status(409).json({
-                    error: 'Manual fulfillment status overrides are disabled for fulfillment-managed orders. Use shipment or pickup actions.',
-                    code: 'FULFILLMENT_ARTIFACT_SYNC_REQUIRED',
-                });
-            }
-
-            const { status } = req.body;
-            if (!['pending', 'packed', 'shipped', 'delivered'].includes(status)) {
-                return res.status(400).json({ error: 'Invalid fulfillment status' });
-            }
-            if (['shipped', 'delivered'].includes(status)) {
-                return res.status(409).json({
-                    error: 'Terminal fulfillment status must be recorded through shipment or pickup actions.',
-                    code: 'FULFILLMENT_TERMINAL_ACTION_REQUIRED',
-                });
-            }
-            await updateOrderFulfillmentStatus(organizationId, req.params.id, status);
-            res.json({ success: true, message: 'Fulfillment status updated successfully' });
-        } catch (error) {
-            console.error('Error updating fulfillment status:', error);
-            res.status(500).json({ error: 'Failed to update fulfillment status' });
-        }
-    });
+    registerManualFulfillmentStatus(app,isAuthenticated,tenantContext);
 
     // Customer portal: My Quotes (customer_quick_quote only)
     app.get('/api/portal/my-quotes', isAuthenticated, portalContext, async (req: any, res) => {

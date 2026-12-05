@@ -40,7 +40,7 @@ import { and, eq } from "drizzle-orm";
 import { orders } from "@shared/schema";
 import { db } from "../db";
 import { getRequestOrganizationId } from "../tenantContext";
-import { updateOrderFulfillmentStatus, sendShipmentEmail } from "../fulfillmentService";
+import { registerManualFulfillmentStatus, shipmentEmail } from '../services/fulfillment/orderStaffActions';
 import {
   createShipmentSchema as createFulfillmentShipmentSchema,
   fulfillmentChecklistItemSchema,
@@ -102,6 +102,8 @@ export function registerFulfillmentRoutes(
   registerBulkFulfillmentRoutes(app, { isAuthenticated, tenantContext });
   const operations = staffOperationsFor(app);
   staff.registerFulfillmentOperations(operations);
+  registerManualFulfillmentStatus(app,isAuthenticated,tenantContext);
+  operations.register(shipmentEmail);
   for (const op of Object.values(ups)) operations.register(op);
   for(const op of [evidence.connect,evidence.disconnect,evidence.image,evidence.evidence,evidence.zip])operations.register(op);
   for(const form of Object.values(evidence.forms)){
@@ -976,56 +978,6 @@ export function registerFulfillmentRoutes(
     });
   });
 
-  // Manually update order fulfillment status (override auto-status - manager+ only)
-  app.patch('/api/orders/:id/fulfillment-status', isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-
-      if (!['owner', 'admin', 'manager'].includes(String(req.actorOrgRole ?? req.orgRole ?? '').toLowerCase())) {
-        return res.status(403).json({ error: 'Manager, Admin, or Owner role required' });
-      }
-
-      const [order] = await db
-        .select({
-          id: orders.id,
-          state: orders.state,
-        })
-        .from(orders)
-        .where(and(eq(orders.id, req.params.id), eq(orders.organizationId, organizationId)))
-        .limit(1);
-
-      if (!order) {
-        return res.status(404).json({ error: 'Order not found' });
-      }
-
-      if (order.state === 'production_complete') {
-        return res.status(409).json({
-          error: 'Manual fulfillment status overrides are disabled for fulfillment-managed orders. Use shipment or pickup actions.',
-          code: 'FULFILLMENT_ARTIFACT_SYNC_REQUIRED',
-        });
-      }
-
-      const { status } = req.body;
-
-      if (!['pending', 'packed', 'shipped', 'delivered'].includes(status)) {
-        return res.status(400).json({ error: 'Invalid fulfillment status' });
-      }
-      if (['shipped', 'delivered'].includes(status)) {
-        return res.status(409).json({
-          error: 'Terminal fulfillment status must be recorded through shipment or pickup actions.',
-          code: 'FULFILLMENT_TERMINAL_ACTION_REQUIRED',
-        });
-      }
-
-      await updateOrderFulfillmentStatus(organizationId, req.params.id, status);
-
-      res.json({ success: true, message: 'Fulfillment status updated successfully' });
-    } catch (error) {
-      console.error('Error updating fulfillment status:', error);
-      res.status(500).json({ error: 'Failed to update fulfillment status' });
-    }
-  });
-
   // Send shipment notification email
   app.post('/api/orders/:id/send-shipping-email', isAuthenticated, tenantContext, async (req: any, res) => {
     try {
@@ -1041,8 +993,8 @@ export function registerFulfillmentRoutes(
         return res.status(400).json({ error: 'shipmentId is required' });
       }
 
-      await sendShipmentEmail(organizationId, orderId, shipmentId.toString(), subject, customMessage);
-      res.json({ success: true, message: 'Shipment email sent successfully' });
+      const data=await invoke(req,shipmentEmail,{orderId,shipmentId,subject,customMessage,requestKey:req.get('Idempotency-Key')??undefined});
+      res.status(202).json({success:true,data,message:'Shipment email request recorded'});
     } catch (error) {
       if (error instanceof FulfillmentHttpError) return res.status(error.status).json({ success: false, error: error.message, code: error.code });
       console.error('Error sending shipment email:', error);

@@ -1,7 +1,6 @@
 import { db } from './db';
 import { orders, orderLineItems, shipmentItems, shipmentOrders, customers } from '../shared/schema';
 import { and, eq, sum, sql } from 'drizzle-orm';
-import { emailService } from './emailService';
 import { FulfillmentHttpError } from './services/fulfillment/types';
 import { loadShipmentTrackingSources } from './services/shipmentTrackingService';
 import { recordOperationalDependency, withOperationalEventScope } from './services/operationalDependencyEvents';
@@ -112,43 +111,44 @@ export async function generatePackingSlipHTML(orderId: string): Promise<string> 
   return html;
 }
 
-export async function sendShipmentEmail(
+export async function prepareShipmentEmail(
   organizationId: string,
   orderId: string,
   shipmentId: string,
   subject?: string,
-  customMessage?: string
-): Promise<void> {
-  const [order] = await db.select().from(orders).where(and(
+  customMessage?: string,
+  connection: Pick<typeof db,'select'|'selectDistinct'> = db,
+) {
+  const [order] = await connection.select().from(orders).where(and(
     eq(orders.id, orderId),
     eq(orders.organizationId, organizationId),
   ));
-  if (!order) throw new Error('Order not found');
+  if (!order) throw new FulfillmentHttpError(404,'Order not found','NOT_FOUND');
 
   const [customer] = order.customerId
-    ? await db.select().from(customers).where(and(
+    ? await connection.select().from(customers).where(and(
       eq(customers.id, order.customerId),
       eq(customers.organizationId, organizationId),
     ))
     : [];
   const recipientEmail = customer?.email ?? order.billToEmail;
-  if (!recipientEmail) throw new Error('Order has no customer or contact email address');
+  if (!recipientEmail) throw new FulfillmentHttpError(409,'Order has no customer or contact email address','RECIPIENT_REQUIRED');
 
-  const [shipmentOrder] = await db.select({ orderId: shipmentOrders.orderId }).from(shipmentOrders).where(and(
+  const [shipmentOrder] = await connection.select({ orderId: shipmentOrders.orderId }).from(shipmentOrders).where(and(
     eq(shipmentOrders.organizationId, organizationId),
     eq(shipmentOrders.shipmentId, shipmentId),
     eq(shipmentOrders.orderId, orderId),
   )).limit(1);
   if (!shipmentOrder) throw new FulfillmentHttpError(404, 'Shipment does not belong to this Order.', 'NOT_FOUND');
 
-  const [shipment] = await loadShipmentTrackingSources(organizationId, [shipmentId]);
+  const [shipment] = await loadShipmentTrackingSources(organizationId, [shipmentId],connection);
   if (shipment?.status !== 'SHIPPED') throw new FulfillmentHttpError(409, 'Choose a current shipped shipment for the notification.', 'INVALID_STATE');
   const allocationScope = and(eq(shipmentItems.organizationId, organizationId), eq(shipmentItems.shipmentId, shipmentId), eq(shipmentItems.orderId, orderId));
   const [lineItems, assignedPackages] = await Promise.all([
-    db.select({ description: orderLineItems.description, quantity: sum(shipmentItems.quantity) }).from(shipmentItems)
+    connection.select({ description: orderLineItems.description, quantity: sum(shipmentItems.quantity) }).from(shipmentItems)
       .innerJoin(orderLineItems, and(eq(orderLineItems.id, shipmentItems.orderLineItemId), eq(orderLineItems.orderId, orderId)))
-      .where(allocationScope).groupBy(orderLineItems.id, orderLineItems.description),
-    db.selectDistinct({ id: shipmentItems.packageId }).from(shipmentItems).where(allocationScope),
+      .where(allocationScope).groupBy(orderLineItems.id, orderLineItems.description).orderBy(orderLineItems.id),
+    connection.selectDistinct({ id: shipmentItems.packageId }).from(shipmentItems).where(allocationScope),
   ]);
   const packageIds = new Set(assignedPackages.map(pkg => pkg.id));
   const tracking = shipment.trackingPackages.filter(pkg => shipment.scope !== 'MULTI_ORDER' || !pkg.packageId || packageIds.has(pkg.packageId));
@@ -220,16 +220,16 @@ export async function sendShipmentEmail(
 </html>
   `.trim();
 
-  await emailService.sendEmail(organizationId, {
+  return {
     to: recipientEmail,
     subject: subject?.trim() || `Your Order ${orderDisplayNumber} Has Shipped!`,
     html,
-  });
+  };
 }
 
-export async function updateOrderFulfillmentStatus(organizationId: string, orderId: string, status: 'pending' | 'packed' | 'shipped' | 'delivered'): Promise<void> {
+export async function updateOrderFulfillmentStatus(organizationId: string, orderId: string, status: 'pending' | 'packed', connection: Pick<typeof db,'update'>): Promise<void> {
   await withOperationalEventScope(async () => {
-    const [updated] = await db.update(orders).set({ fulfillmentStatus: status, updatedAt: new Date().toISOString() }).where(and(
+    const [updated] = await connection.update(orders).set({ fulfillmentStatus: status, updatedAt: new Date().toISOString() }).where(and(
       eq(orders.id, orderId),
       eq(orders.organizationId, organizationId),
       sql`${orders.fulfillmentStatus} is distinct from ${status}`,

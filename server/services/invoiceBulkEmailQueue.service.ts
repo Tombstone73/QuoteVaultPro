@@ -1024,6 +1024,8 @@ export async function runBulkInvoiceEmailQueueWorker(): Promise<{ processed: num
     await deliverQueuedPurchaseOrderEmail().catch(()=>console.warn('[PurchaseOrderEmail] Check the delivery timeline.'));
     const { deliverQueuedStaffProof } = await import('./proofEmailDelivery');
     await deliverQueuedStaffProof().catch(() => console.warn('[ProofEmail] Check the proof delivery timeline.'));
+    const { deliverQueuedShippingEmail }=await import('./fulfillment/orderStaffActions');
+    await deliverQueuedShippingEmail().catch(()=>console.warn('[ShippingEmail] Check shipment delivery audit.'));
     const {deliverQueuedQuoteEmail}=await import('./quotes/quoteEmailQueue');
     await deliverQueuedQuoteEmail().catch(()=>console.warn('[QuoteEmail] Check the delivery queue.'));
     const {deliverOrganizationEmail}=await import('./organizationEmailQueue');

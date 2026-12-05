@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { beforeAll, expect, test } from '@jest/globals';
+import { beforeAll, expect, test, jest } from '@jest/globals';
 import express from 'express';
 import request from 'supertest';
 import { and, eq, sql } from 'drizzle-orm';
@@ -14,6 +14,10 @@ import { registerAssistantExecutionRoutes } from '../routes/assistantExecution.r
 import { createCleanCapabilityGateway } from '../services/assistant/cleanCapabilityGateway';
 import { dispatchNativeGoFixture } from './helpers/nativeGoFixture';
 import { safeTestDatabaseUrl } from './helpers/safeTestDatabase';
+import { emailService } from '../emailService';
+import { deliverQueuedShippingEmail } from '../services/fulfillment/orderStaffActions';
+import { auditLogs } from '@shared/schema';
+import { registerOrderRoutes } from '../routes/orders.routes';
 
 const url = safeTestDatabaseUrl({ TEST_DATABASE_URL: process.env.TEST_DATABASE_URL });
 if (!url || url !== process.env.DATABASE_URL || !['127.0.0.1', 'localhost', '[::1]'].includes(new URL(url).hostname)) throw Error('Dedicated loopback PostgreSQL required');
@@ -199,4 +203,35 @@ test('changing method and copying a saved customer address require fresh reviews
   const input={shipmentId:draft.id,customerId:customer.id,expectedCustomerUpdatedAt:target.body.data.updatedAt,expectedShipmentUpdatedAt:draft.updatedAt.toISOString()};
   const copy=await review('fulfillment.copy_customer_shipping_address',input);await copy.go().expect(200);await copy.go().expect(200);
   const after=await request(app).get(path).expect(200);expect(after.body.data.address.shippingStreet1).toBe('2 Local Street');
+});
+
+test('production mount order keeps one PATCH: pending and packed reachable, terminal shortcuts rejected',async()=>{
+  const both=express();both.use(express.json());await registerOrderRoutes(both,{...guards,isAdmin:identity,isAdminOrOwner:identity});registerFulfillmentRoutes(both,guards);
+  const stack=(both as any)._router.stack;
+  expect(stack.filter((l:any)=>l.route?.path==='/api/orders/:id/fulfillment-status'&&l.route?.methods.patch)).toHaveLength(1);
+  const [order]=await db.insert(orders).values({organizationId:org,createdByUserId:user,orderNumber:'FUL-STATUS'}).returning();const path=`/api/orders/${order.id}/fulfillment-status`;
+  await request(both).patch(path).send({status:'packed'}).expect(200);
+  const reset=await review('fulfillment.set_nonterminal_status',{orderId:order.id,status:'pending'});await reset.go().expect(200);
+  for(const status of ['shipped','delivered'])expect((await request(both).patch(path).send({status}).expect(409)).body.code).toBe('FULFILLMENT_TERMINAL_ACTION_REQUIRED');
+  await db.update(orders).set({state:'production_complete'}).where(eq(orders.id,order.id));
+  expect((await request(both).patch(path).send({status:'packed'}).expect(409)).body.code).toBe('FULFILLMENT_ARTIFACT_SYNC_REQUIRED');
+  expect((await request(both).post(`/api/fulfillment/pickup/${randomUUID()}/picked-up`).expect(409)).body.code).toBe('PICKUP_QUANTITY_REQUIRED');
+});
+
+test('shipping email freezes reviewed body, rejects stale recipient, survives replay and ambiguous provider failure',async()=>{
+  const send=jest.spyOn(emailService,'sendEmail').mockResolvedValue('fake-provider-accepted');
+  try{
+    const [order]=await db.insert(orders).values({organizationId:org,createdByUserId:user,orderNumber:'FUL-EMAIL',billToEmail:'first@example.invalid'}).returning();
+    const [shipment]=await db.insert(shipments).values({organizationId:org,orderId:order.id,primaryOrderId:order.id,status:'SHIPPED'}).returning();
+    await db.insert(shipmentOrders).values({organizationId:org,shipmentId:shipment.id,orderId:order.id});
+    const input={orderId:order.id,shipmentId:shipment.id,requestKey:randomUUID(),customMessage:'Shipping <note>'},op='fulfillment.send_shipping_email';
+    const stale=await review(op,input);await db.update(orders).set({billToEmail:'second@example.invalid'}).where(eq(orders.id,order.id));await stale.go().expect(409);expect(send).not.toHaveBeenCalled();
+    const fresh=await review(op,input);await fresh.go().expect(200);await fresh.go().expect(200);
+    const post=(msg:string,key=input.requestKey)=>request(app).post(`/api/orders/${order.id}/send-shipping-email`).set('Idempotency-Key',key).send({shipmentId:shipment.id,customMessage:msg});
+    const duplicate=await post(input.customMessage).expect(202);const deliveryId=duplicate.body.data.deliveryId;expect(duplicate.body.data).toMatchObject({status:'accepted',replayed:true});await deliverQueuedShippingEmail(deliveryId);
+    expect(send).toHaveBeenCalledTimes(1);expect(send.mock.calls[0][1]).toMatchObject({to:'second@example.invalid',html:expect.stringContaining('Shipping &lt;note&gt;')});
+    await post('different',input.requestKey).expect(409);
+    send.mockRejectedValueOnce(new Error('ambiguous provider timeout'));const key=randomUUID();const failed=await post('second approved send',key).expect(202);await deliverQueuedShippingEmail(failed.body.data.deliveryId);await post('second approved send',key).expect(202);expect(send).toHaveBeenCalledTimes(2);
+    const [row]=await db.select().from(auditLogs).where(eq(auditLogs.id,failed.body.data.deliveryId));expect(row.newValues).toMatchObject({status:'unknown'});
+  }finally{send.mockRestore();}
 });

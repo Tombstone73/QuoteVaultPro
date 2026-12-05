@@ -34,7 +34,7 @@ const select = jest.fn(() => {
 jest.unstable_mockModule('../db', () => ({ db: { select, transaction: (work: (tx: unknown) => Promise<unknown>) => work({ select }) }, pool: {},
   hasQuoteAttachmentPagesTable: () => false, hasPageCountStatusColumn: () => false, probeDatabaseSchema: async () => undefined }));
 jest.unstable_mockModule('../storage', () => ({ storage: {} }));
-jest.unstable_mockModule('../fulfillmentService', () => ({ updateOrderFulfillmentStatus: jest.fn(), sendShipmentEmail: jest.fn() }));
+jest.unstable_mockModule('../fulfillmentService', () => ({ updateOrderFulfillmentStatus: jest.fn(), prepareShipmentEmail: jest.fn() }));
 jest.unstable_mockModule('../tenantContext', () => ({ DEFAULT_ORGANIZATION_ID: 'synthetic-unused-default',
   getRequestOrganizationId: (req: { organizationId: string }) => req.organizationId }));
 let service: FulfillmentService;
