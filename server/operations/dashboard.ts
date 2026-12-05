@@ -1,0 +1,60 @@
+import { z } from 'zod';
+import { canReadWorkValue } from '@shared/workValueAccess';
+import { defineStaffRead } from './index';
+import type { ReadEvidencePolicy } from './readEvidence';
+import { getDashboardSummary, getLowInventoryDashboardItems } from '../services/dashboardSummaryService';
+import { getWorkValuePage } from '../services/workValueService';
+import { computeOperationalSummary } from '../services/operationalSummary';
+
+const staff = { available: () => true, authorize: () => {} };
+const empty = z.object({}).strict();
+
+// A historic aggregate remains readable only at its original field-visibility
+// tier. The registry binds the receipt to the tenant and user separately.
+const kpiEvidence: ReadEvidencePolicy = {
+  version: 1,
+  capture(result) {
+    const data = z.object({activeProductionValue:z.unknown(),criticalAlerts:z.object({overdueInvoices:z.number().nullable()})}).parse(result);
+    return {view:data.activeProductionValue != null || data.criticalAlerts.overdueInvoices !== null ? 1 : 0,rows:[]};
+  },
+  async reauthorize(actor, receipt) {
+    return receipt.rows.length === 0 && receipt.view === Number(canReadWorkValue(actor.organizationRole));
+  },
+};
+
+export const dashboardSummary = defineStaffRead({
+  ...staff, id: 'reports.dashboard.summary', description: 'Read dashboard KPI cards with role-appropriate financial metrics.',
+  transports: [{ method: 'GET', path: '/api/dashboard/summary' }], input: empty,
+  evidence: kpiEvidence,
+  read: actor => getDashboardSummary(actor.organizationId, new Date(), { canReadFinance: canReadWorkValue(actor.organizationRole) }),
+});
+
+export const lowInventory = defineStaffRead({
+  ...staff, id: 'reports.dashboard.low_inventory', description: 'List low inventory dashboard items ordered by stock deficit.',
+  transports: [{ method: 'GET', path: '/api/dashboard/low-inventory' }], input: z.object({ limit: z.number().default(25) }).strict(),
+  read: async (actor, { limit }) => ({ items: await getLowInventoryDashboardItems(actor.organizationId, limit) }),
+});
+
+const day = z.string().regex(/^\d{4}-\d{2}-\d{2}$/).refine(value => {
+  const date = new Date(`${value}T00:00:00Z`);
+  return Number.isFinite(date.valueOf()) && date.toISOString().slice(0, 10) === value;
+});
+export const workValue = defineStaffRead({
+  ...staff, id: 'reports.dashboard.work_value', description: 'Read the filtered, paginated Work Value finance page.',
+  available: actor => canReadWorkValue(actor.organizationRole),
+  transports: [{ method: 'GET', path: '/api/dashboard/work-value' }],
+  input: z.object({
+    status: z.enum(['active_production', 'new', 'in_production', 'complete_not_sent']).default('active_production'),
+    duePreset: z.enum(['all', 'today', 'tomorrow', 'this_week', 'overdue', 'custom']).default('all'),
+    dateFrom: day.optional(), dateTo: day.optional(), customerId: z.string().trim().optional(),
+    search: z.string().trim().max(200).optional(), page: z.number().int().min(1).max(100000).default(1),
+  }).strict().refine(({ dateFrom, dateTo }) => !dateFrom || !dateTo || dateFrom <= dateTo),
+  read: (actor, filters) => getWorkValuePage(actor.organizationId, filters),
+});
+
+export const operationalSummary = defineStaffRead({
+  ...staff, id: 'reports.operations.summary', description: 'Read sidebar badge counts derived from operational workflow state.',
+  transports: [{ method: 'GET', path: '/api/operational-summary' }], input: empty,
+  evidence: {version:1,capture:()=>({view:0,rows:[]}),reauthorize:async (_actor,r)=>r.view===0&&r.rows.length===0},
+  read: actor => computeOperationalSummary(actor.organizationId),
+});

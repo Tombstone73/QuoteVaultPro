@@ -3,7 +3,7 @@ import { organizationStorageProfiles, type InsertOrganizationStorageProfile, typ
 import { eq } from "drizzle-orm";
 
 export class OrganizationStorageProfileRepository {
-  constructor(private readonly dbInstance = db) {}
+  constructor(private readonly dbInstance: Pick<typeof db, 'select' | 'update' | 'insert'> = db) {}
 
   async getByOrganizationId(organizationId: string): Promise<OrganizationStorageProfile | null> {
     const [profile] = await this.dbInstance

@@ -13,16 +13,11 @@ describe("Work Value server contracts", () => {
     expect(work).toContain("invoicePage.totalValueCents");
     expect(invoices).toContain("if (sendStatus === 'never_sent') return sql`${effectiveLastSentAt} is null`");
     expect(invoices).toContain("if (sendStatus === 'sent') return sql`${effectiveLastSentAt} is not null");
-    expect(invoices).toContain("coalesce(sum(${invoices.totalCents}), 0)::bigint");
+    expect(invoices).toContain("coalesce(sum(${matchingInvoiceValues.totalCents}), 0)::bigint");
   });
 
-  test("the API denies finance-read failures before tenant data reads", () => {
-    const routes = source("server/routes/system.routes.ts");
+  test("the dashboard does not fetch financial aggregates for redacted summaries", () => {
     const dashboard = source("server/services/dashboardSummaryService.ts");
-    expect(routes).toContain("app.get('/api/dashboard/work-value', isAuthenticated, tenantContext");
-    expect(routes).toContain("if (!canReadFinance(req)) return res.status(403)");
-    expect(routes).toContain("getWorkValuePage(organizationId");
-    expect(routes).toContain("canReadFinance: canReadFinance(req)");
     expect(dashboard).toContain("if (canReadFinance) try {");
     expect(dashboard).toContain("const accountsReceivableReport = canReadFinance ?");
   });

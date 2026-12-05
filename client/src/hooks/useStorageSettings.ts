@@ -236,6 +236,8 @@ export function useStorageSettings() {
     draftValidation,
     clearDraftValidation: () => setDraftValidation(null),
     validateRequest: validateMutation.mutateAsync,
+    captureDraft: async (payload: StorageSettingsValidateRequest) => unwrapEnvelope<{handle:string}>(
+      await apiRequest('PUT', storageSettingsKey, payload, { headers: { 'X-Native-Input-Mode': 'capture' } })),
     isValidating: validateMutation.isPending,
     saveRequest: saveMutation.mutateAsync,
     isSaving: saveMutation.isPending,

@@ -12,7 +12,8 @@
 
 import type { Express } from "express";
 import { getRequestOrganizationId } from "../tenantContext";
-import { computeOperationalSummary } from "../services/operationalSummary";
+import { operationalSummary } from '../operations/dashboard';
+import { staffActorFromRequest, StaffOperationError, staffOperationsFor } from '../operations';
 import { operationalCountCoordinator, type BadgeMessage } from "../services/operationalCountCoordinator";
 import { db } from "../db";
 import { organizations } from "../../shared/schema";
@@ -28,6 +29,8 @@ export function registerOperationalSummaryRoutes(
   { isAuthenticated, tenantContext }: RouteMiddleware,
 ) {
   const connectionsByUser = new Map<string, number>();
+  const operations = staffOperationsFor(app);
+  operations.register(operationalSummary);
   app.get("/api/operational-summary/events", isAuthenticated, tenantContext, async (req: any, res) => {
     let connectionKey: string | undefined;
     let closed = false;
@@ -111,14 +114,10 @@ export function registerOperationalSummaryRoutes(
    */
   app.get("/api/operational-summary", isAuthenticated, tenantContext, async (req: any, res) => {
     try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) {
-        return res.status(500).json({ error: "Missing organization context" });
-      }
-
-      const summary = await computeOperationalSummary(organizationId);
+      const summary = await operations.read('reports.operations.summary', staffActorFromRequest(req), {});
       return res.json({ success: true, data: summary });
     } catch (error: any) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ error: error.message });
       console.error("[OperationalSummary] Error computing operational summary:", error);
       return res.status(500).json({ error: error?.message || "Failed to compute operational summary" });
     }

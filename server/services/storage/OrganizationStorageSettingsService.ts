@@ -22,8 +22,8 @@ import {
   type StorageSettingsSaveInput,
 } from "@shared/storageSettings";
 import { db } from "../../db";
-import { organizationStorageProfileRepository } from "../../storage/organizationStorageProfile.repo";
-import { storageProviderConfigRepository } from "../../storage/storageProviderConfig.repo";
+import { organizationStorageProfileRepository, OrganizationStorageProfileRepository } from "../../storage/organizationStorageProfile.repo";
+import { storageProviderConfigRepository, StorageProviderConfigRepository } from "../../storage/storageProviderConfig.repo";
 import { isSupabaseConfigured, SupabaseStorageService } from "../../supabaseStorage";
 import { getEffectiveMaxCloudUploadBytes } from "../storageTarget";
 
@@ -240,7 +240,14 @@ function deriveProviderViewStatus(args: {
 }
 
 export class OrganizationStorageSettingsService {
+  private readonly profiles: OrganizationStorageProfileRepository;
+  private readonly providers: StorageProviderConfigRepository;
+  constructor(private readonly executor?: Pick<typeof db, 'select' | 'update' | 'insert'>) {
+    this.profiles = executor ? new OrganizationStorageProfileRepository(executor) : organizationStorageProfileRepository;
+    this.providers = executor ? new StorageProviderConfigRepository(executor) : storageProviderConfigRepository;
+  }
   async getSettings(organizationId: string): Promise<OrganizationStorageSettingsView> {
+    const organizationStorageProfileRepository = this.profiles, storageProviderConfigRepository = this.providers;
     const profile = await organizationStorageProfileRepository.getByOrganizationId(organizationId);
     const canonicalRows = await storageProviderConfigRepository.listByOrganizationAndRole(organizationId, "canonical");
     const orchestrationRow = canonicalRows.find((row) => row.providerType === "titan_managed") ?? null;
@@ -296,8 +303,9 @@ export class OrganizationStorageSettingsService {
   }
 
   async activateProvider(organizationId: string, providerConfigId: string): Promise<OrganizationStorageSettingsView> {
+    const organizationStorageProfileRepository = this.profiles, storageProviderConfigRepository = this.providers;
     const provider = await storageProviderConfigRepository.getByIdForOrganization(organizationId, providerConfigId);
-    if (!provider || provider.providerType === "titan_managed") {
+    if (!provider || provider.role !== 'canonical' || provider.providerType === "titan_managed") {
       throw new Error("Provider configuration not found.");
     }
 
@@ -374,6 +382,7 @@ export class OrganizationStorageSettingsService {
   }
 
   private async saveOrchestrationSettings(organizationId: string, input: StorageSettingsSaveInput): Promise<void> {
+    const organizationStorageProfileRepository = this.profiles, storageProviderConfigRepository = this.providers;
     const validation = this.validateOrchestrationDraft(input);
     const existingCanonical = await this.findOrchestrationConfig(organizationId, "canonical");
     const existingIntake = await this.findOrchestrationConfig(organizationId, "intake");
@@ -459,13 +468,15 @@ export class OrganizationStorageSettingsService {
   ): Promise<StorageProviderValidationSummary> {
     const parsed = storageProviderDraftSaveSchema.parse(input);
     const existing = parsed.providerConfigId
-      ? await storageProviderConfigRepository.getByIdForOrganization(organizationId, parsed.providerConfigId)
+      ? await this.providers.getByIdForOrganization(organizationId, parsed.providerConfigId)
       : null;
+    if (parsed.providerConfigId && (!existing || existing.role !== 'canonical' || existing.providerType !== parsed.providerType)) throw new Error('Provider configuration not found.');
     const draft = this.buildDraftProviderRecord(organizationId, parsed, existing);
     return this.validateSavedProvider(draft);
   }
 
   private async saveProviderDraft(organizationId: string, input: StorageProviderDraftSaveInput): Promise<void> {
+    const storageProviderConfigRepository = this.providers;
     const parsed = storageProviderDraftSaveSchema.parse(input);
     const existingCanonical = parsed.providerConfigId
       ? await storageProviderConfigRepository.getByIdForOrganization(organizationId, parsed.providerConfigId)
@@ -777,7 +788,7 @@ export class OrganizationStorageSettingsService {
       return existing;
     }
 
-    return storageProviderConfigRepository.create({
+    return this.providers.create({
       organizationId,
       providerType: canonicalProvider.providerType,
       role: "intake",
@@ -794,7 +805,7 @@ export class OrganizationStorageSettingsService {
     providerGroupKey: string,
     role: StorageProviderConfig["role"],
   ): Promise<StorageProviderConfig | null> {
-    const rows = await storageProviderConfigRepository.listByOrganizationAndRole(organizationId, role);
+    const rows = await this.providers.listByOrganizationAndRole(organizationId, role);
     return rows.find((row) => getProviderGroupKey(row) === providerGroupKey) ?? null;
   }
 
@@ -802,17 +813,17 @@ export class OrganizationStorageSettingsService {
     organizationId: string,
     role: StorageProviderConfig["role"],
   ): Promise<StorageProviderConfig | null> {
-    const rows = await storageProviderConfigRepository.listByOrganizationAndRole(organizationId, role);
+    const rows = await this.providers.listByOrganizationAndRole(organizationId, role);
     return rows.find((row) => row.providerType === "titan_managed") ?? null;
   }
 
   private async getProductionDestinationSummary(organizationId: string): Promise<ProductionDestinationSummary> {
-    const [{ totalCustomers = 0 } = {}] = await db
+    const [{ totalCustomers = 0 } = {}] = await (this.executor ?? db)
       .select({ totalCustomers: sql<number>`count(*)` })
       .from(customers)
       .where(eq(customers.organizationId, organizationId));
 
-    const [{ setCount = 0, invalidCount = 0, disabledCount = 0 } = {}] = await db
+    const [{ setCount = 0, invalidCount = 0, disabledCount = 0 } = {}] = await (this.executor ?? db)
       .select({
         setCount: sql<number>`count(*) filter (where ${customerProductionFolderReferences.status} in ('configured', 'validated'))`,
         invalidCount: sql<number>`count(*) filter (where ${customerProductionFolderReferences.status} = 'invalid')`,

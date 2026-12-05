@@ -3,7 +3,7 @@ import { storageProviderConfigs, type InsertStorageProviderConfig, type StorageP
 import { and, eq } from "drizzle-orm";
 
 export class StorageProviderConfigRepository {
-  constructor(private readonly dbInstance = db) {}
+  constructor(private readonly dbInstance: Pick<typeof db, 'select' | 'update' | 'insert'> = db) {}
 
   async getById(id: string, executor: any = this.dbInstance): Promise<StorageProviderConfig | null> {
     const [row] = await executor
