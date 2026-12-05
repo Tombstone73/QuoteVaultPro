@@ -69,6 +69,11 @@ test('authenticated runtime badge needs no tenant; staff discovery and dispatch 
       const result = await call('application.dispatch', args);
       expect(result.status).toBe('succeeded');
       expect(result.result?.data).toEqual(name === 'status' ? normal.body : normal.body.data);
+      const actor = { userId:'reader', organizationId:'shop', organizationRole:'employee', permissions:['assistant.internal_staff'] };
+      const {receipt} = await registry.readWithReceipt(operation,actor,{});
+      expect(receipt).not.toBeNull();
+      await expect(registry.verifyReadReceipt(operation,actor,receipt)).resolves.toBeUndefined();
+      await expect(registry.verifyReadReceipt(operation,{...actor,organizationId:'revoked'},receipt)).rejects.toThrow();
       for (const key of ['requestHost', 'requestOrigin', 'env', 'credentials']) {
         expect((await call('application.dispatch', { operation, arguments: { [key]: 'override' } })).status).toBe('rejected');
       }

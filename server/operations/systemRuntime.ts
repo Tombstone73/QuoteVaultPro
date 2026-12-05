@@ -15,7 +15,7 @@ export async function readSystemStatus(browser?: BrowserRuntimeContext) {
   return { thumbnailsEnabled: isThumbnailGenerationEnabled(), environment: readSystemEnvironment(browser) };
 }
 
-const policy = { input: z.object({}).strict(), available: () => true, authorize: () => {} };
+const policy = { input: z.object({}).strict(), pureReadFields: {}, available: () => true, authorize: () => {} };
 
 export const systemStatus = defineStaffRead({
   ...policy, id: 'organization.system.status',
