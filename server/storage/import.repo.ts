@@ -8,7 +8,7 @@ import {
 import { and, desc, eq, inArray } from "drizzle-orm";
 
 export class ImportRepository {
-  constructor(private readonly dbInstance = db) {}
+  constructor(private readonly dbInstance: typeof db | Parameters<Parameters<typeof db.transaction>[0]>[0] = db) {}
 
   async createJob(args: {
     organizationId: string;
