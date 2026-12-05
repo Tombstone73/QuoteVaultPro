@@ -30,7 +30,7 @@ test('recorded inbox views preserve tenant and trust without provider access or 
 test('staff HTTP and gateway return identical tenant import data and deny the same spoofed input and nonstaff identity',async()=>{
   const run=async(role:string,input:Record<string,unknown>)=>{
     const {app,registry,imports}=mount(role),gateway=createCleanCapabilityGateway({vision:false,staffOperations:registry});
-    const context={scope:{organizationId:'org',userId:'staff'},actor:{organizationRole:role},conversationId:'c',permissions:['assistant.internal_staff']} as any;
+    const context={scope:{organizationId:'org',userId:'staff'},actor:{userId:'staff',organizationRole:role},conversationId:'c',permissions:['assistant.internal_staff']} as any;
     const http=await request(app).get('/api/inbound-orders/email-imports').query(input);
     const ai=await gateway.execute({toolName:'application.dispatch',arguments:{operation:'inbound.imports',arguments:input},context});
     expect(imports.list).not.toHaveBeenCalled();return {http,ai,imports};
@@ -41,7 +41,8 @@ test('staff HTTP and gateway return identical tenant import data and deny the sa
 test('business operations mount once per app; provider callbacks, binary download and pulls are not dispatchable',async()=>{
   const {registry,imports}=mount(), paths=registry.coverage().flatMap(c=>c.transports.map(t=>t.path));
   expect(paths).toContain('/api/inbound-orders/email-imports/:jobId/retry');
-  expect(paths.join(' ')).not.toMatch(/gmail\/callback|gmail\/start/);
+  expect(paths.join(' ')).not.toMatch(/gmail\/callback/);
+  expect(paths).toContain('/api/inbound-orders/email/mailboxes/gmail/start');
   expect(staffOperationsFor(express()).coverage()).toEqual([]);
   await expect(registry.read('inbound.retry_import',actor,{jobId:'job'})).rejects.toMatchObject({status:400});
   await expect(registry.execute('inbound.retry_import',actor,{jobId:'job'},undefined as any)).rejects.toThrow('transaction');
@@ -76,7 +77,7 @@ test('account for every mounted inbound transport without treating OAuth, transf
   const {app,registry}=mount(),base='/api/inbound-orders';
   const routes=(app as any)._router.stack.flatMap((layer:any)=>layer.route?Object.keys(layer.route.methods).map(m=>`${m.toUpperCase()} ${layer.route.path.slice(base.length)}`):[]) as string[];
   const covered=registry.coverage().flatMap(c=>c.transports.map(t=>`${t.method} ${t.path.slice(base.length)}`));
-  const oauth=['GET /email/mailboxes/gmail/start','GET /email/mailboxes/gmail/callback'];
+  const oauth=['GET /email/mailboxes/gmail/callback'];
   const transfer:string[]=[];
   const providerBacked:string[]=[];
   const businessGaps:string[]=[];

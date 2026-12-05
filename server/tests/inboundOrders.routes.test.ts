@@ -922,44 +922,11 @@ describe("inbound order routes", () => {
     expect(response.body.data.mailboxes).toEqual([]);
   });
 
-  test("starts inbound Gmail OAuth without using the outbound Gmail connection", async () => {
-    const restoreEnv = (key: string, value: string | undefined) => {
-      if (value === undefined) {
-        delete process.env[key];
-      } else {
-        process.env[key] = value;
-      }
-    };
-    const originalSessionSecret = process.env.SESSION_SECRET;
-    const originalClientId = process.env.GOOGLE_CLIENT_ID;
-    const originalClientSecret = process.env.GOOGLE_CLIENT_SECRET;
-    const originalAppUrl = process.env.APP_URL;
-    const originalInboundRedirect = process.env.GOOGLE_INBOUND_OAUTH_REDIRECT_URI;
-    process.env.SESSION_SECRET = "test_session_secret";
-    process.env.GOOGLE_CLIENT_ID = "client_123";
-    process.env.GOOGLE_CLIENT_SECRET = "client_secret";
-    process.env.APP_URL = "https://dev.printershero.com";
-    delete process.env.GOOGLE_INBOUND_OAUTH_REDIRECT_URI;
-
-    try {
-      const response = await request(buildApp(service))
-        .get("/api/inbound-orders/email/mailboxes/gmail/start?reconnectMailboxId=mailbox_1");
-
-      expect(response.status).toBe(200);
-      expect(response.body.success).toBe(true);
-      const url = String(response.body.data.url);
-      expect(url).toContain("accounts.google.com");
-      expect(decodeURIComponent(url)).toContain("https://www.googleapis.com/auth/gmail.modify");
-      expect(decodeURIComponent(url)).toContain("/api/inbound-orders/email/mailboxes/gmail/callback");
-      expect(decodeURIComponent(url)).toContain("inbound_gmail");
-      expect(url).not.toContain("/api/email/google/callback");
-    } finally {
-      restoreEnv("SESSION_SECRET", originalSessionSecret);
-      restoreEnv("GOOGLE_CLIENT_ID", originalClientId);
-      restoreEnv("GOOGLE_CLIENT_SECRET", originalClientSecret);
-      restoreEnv("APP_URL", originalAppUrl);
-      restoreEnv("GOOGLE_INBOUND_OAUTH_REDIRECT_URI", originalInboundRedirect);
-    }
+  test("non-staff cannot start a personal Gmail consent round-trip", async () => {
+    const response=await request(buildApp(service,{internal:false}))
+      .get('/api/inbound-orders/email/mailboxes/gmail/start?reconnectMailboxId=mailbox_1').set('X-PH-Gmail-Consent','start');
+    expect(response.status).toBe(403);
+    expect(response.body.data?.url).toBeUndefined();
   });
 
   test("lists no configured inbound email mailboxes", async () => {
@@ -1364,7 +1331,7 @@ describe("inbound order routes", () => {
       const {staffOperationsFor}=await import('../operations');
       const {createCleanCapabilityGateway}=await import('../services/assistant/cleanCapabilityGateway');
       const gateway=createCleanCapabilityGateway({vision:false,staffOperations:staffOperationsFor(app)});
-      const dispatch=()=>gateway.execute({toolName:'application.dispatch',arguments:{operation:'inbound.download',arguments:{inboundRecordId:'inbound_1',fileId:'zip_file_1'}},context:{scope:{organizationId:'org_1',userId:'user_1'},actor:{organizationRole:'admin'},permissions:['assistant.internal_staff'],conversationId:'c'} as any});
+      const dispatch=()=>gateway.execute({toolName:'application.dispatch',arguments:{operation:'inbound.download',arguments:{inboundRecordId:'inbound_1',fileId:'zip_file_1'}},context:{scope:{organizationId:'org_1',userId:'user_1'},actor:{userId:'user_1',organizationRole:'admin'},permissions:['assistant.internal_staff'],conversationId:'c'} as any});
       const link=(await dispatch()).result?.data as {href:string};
       expect(link.href).toBe('/api/inbound-orders/inbound_1/files/zip_file_1/download');
       expect(JSON.stringify(link)).not.toMatch(/storage\.example|file_record_zip|provider_1/);expect(fetchSpy).not.toHaveBeenCalled();

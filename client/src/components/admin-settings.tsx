@@ -404,7 +404,7 @@ function GmailConnectionCard() {
   const handleConnect = async () => {
     setIsConnecting(true);
     try {
-      const res = await apiRequest("GET", "/api/email/google/start");
+      const res = await apiRequest("GET", "/api/email/google/start", undefined, {headers:{'X-PH-Gmail-Consent':'start'}});
       const { url } = await res.json();
       window.location.href = url;
     } catch (err: any) {

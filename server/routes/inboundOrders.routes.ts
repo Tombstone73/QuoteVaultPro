@@ -7,7 +7,8 @@ import { InboundParseFailure } from '../services/inboundOrders/inboundParseDeadl
  * and quote draft conversion. Order conversion, production, and automation stay out of scope here.
  */
 
-import crypto from "crypto";
+import { inboundGmailSetup, type GmailSetup } from '../operations/gmailSetup';
+import { startGmailBrowserState, consumeGmailBrowserState } from '../services/gmailBrowserState';
 import { staffActorFromRequest, StaffOperationError, staffOperationsFor } from '../operations';
 import { db } from '../db';
 import { withOperationalEventScope } from '../services/operationalDependencyEvents';
@@ -266,78 +267,6 @@ const inboundEmailReprocessActionSchema = z.object({
   action: z.enum(["reprocess_email", "backfill_attachments", "rerun_trust_attachment_download"]),
 });
 
-const inboundGmailStartQuerySchema = z.object({
-  reconnectMailboxId: z.string().trim().min(1).optional(),
-});
-
-type InboundGmailOAuthState = {
-  organizationId: string;
-  reconnectMailboxId?: string | null;
-  actorUserId?: string | null;
-};
-
-function base64UrlEncode(value: string): string {
-  return Buffer.from(value, "utf8").toString("base64url");
-}
-
-function base64UrlDecode(value: string): string {
-  return Buffer.from(value, "base64url").toString("utf8");
-}
-
-function buildInboundGmailOAuthState(payload: InboundGmailOAuthState): string {
-  const secret = String(process.env.SESSION_SECRET || "").trim();
-  if (!secret) throw new Error("SESSION_SECRET is not configured");
-  const ts = Date.now();
-  const encodedPayload = base64UrlEncode(JSON.stringify(payload));
-  const signature = crypto
-    .createHmac("sha256", secret)
-    .update(`${encodedPayload}:${ts}`)
-    .digest("hex")
-    .slice(0, 32);
-  return `inbound_gmail:${encodedPayload}:${ts}:${signature}`;
-}
-
-function parseInboundGmailOAuthState(state: string | undefined | null): InboundGmailOAuthState | null {
-  if (!state || typeof state !== "string") return null;
-  const parts = state.split(":");
-  if (parts.length !== 4) return null;
-  const [prefix, encodedPayload, tsRaw, signature] = parts;
-  if (prefix !== "inbound_gmail" || !encodedPayload) return null;
-
-  const ts = Number(tsRaw);
-  if (!Number.isFinite(ts) || ts <= 0) return null;
-  const ageMs = Date.now() - ts;
-  if (ageMs < 0 || ageMs > 30 * 60 * 1000) {
-    console.warn("[Inbound Gmail OAuth] State token expired", { ageSeconds: Math.round(ageMs / 1000) });
-    return null;
-  }
-
-  const secret = String(process.env.SESSION_SECRET || "").trim();
-  if (!secret) return null;
-
-  const expected = crypto
-    .createHmac("sha256", secret)
-    .update(`${encodedPayload}:${ts}`)
-    .digest("hex")
-    .slice(0, 32);
-  if (!/^[a-f0-9]{32}$/.test(signature) || !crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(signature))) {
-    console.warn("[Inbound Gmail OAuth] State token signature mismatch");
-    return null;
-  }
-
-  try {
-    const parsed = JSON.parse(base64UrlDecode(encodedPayload));
-    if (!parsed?.organizationId || typeof parsed.organizationId !== "string") return null;
-    return {
-      organizationId: parsed.organizationId,
-      reconnectMailboxId: typeof parsed.reconnectMailboxId === "string" ? parsed.reconnectMailboxId : null,
-      actorUserId: typeof parsed.actorUserId === "string" ? parsed.actorUserId : null,
-    };
-  } catch {
-    return null;
-  }
-}
-
 function assertOwnerOrAdmin(req: any, res: any): boolean {
   if (!hasAdminOrOwnerOperationalRole(String(req.actorOrgRole ?? req.orgRole ?? ""))) {
     res.status(403).json({ success: false, message: "Only owners and admins can manage inbound mailboxes" });
@@ -395,6 +324,7 @@ export function registerInboundOrderRoutes(
   const acknowledgements = middleware.inboundGmailAcknowledgementRepository ?? inboundGmailAcknowledgementRepository;
   registerInboundStaffOperations(app, {service, parsing:parsingService, imports:importRepository,ingestion:emailIngestionService, acknowledgements, repository:eventRepository,processing:processingRepository,settings:emailSettingsService, mailboxes:emailMailboxSettingsService});
   const operations = staffOperationsFor(app);
+  operations.register(inboundGmailSetup);
   const reviewWorkflows=mountInboundReviewWorkflows(app,service);
   const staged=mountInboundStagedWork(app,emailIngestionService,service,parsingService,eventRepository);
   const historyInput = (query: Record<string, unknown>) => ({ ...query,
@@ -763,11 +693,14 @@ export function registerInboundOrderRoutes(
   });
 
   app.get("/api/inbound-orders/email/mailboxes/gmail/start", isAuthenticated, tenantContext, async (req: any, res) => {
-    res.set("Cache-Control", "no-store");
+    res.set({'Cache-Control':'no-store','Referrer-Policy':'no-referrer'});
     try {
       if (!assertInternalUser(req, res)) return;
       if (!assertOwnerOrAdmin(req, res)) return;
 
+      const actor=staffActorFromRequest(req);
+      const setup=await operations.read(inboundGmailSetup.id,actor,req.query) as GmailSetup;
+      if(req.get('X-PH-Gmail-Consent')!=='start') return res.json({success:true,data:setup});
       const clientId = process.env.GOOGLE_CLIENT_ID;
       const clientSecret = process.env.GOOGLE_CLIENT_SECRET;
       if (!clientId || !clientSecret) {
@@ -777,16 +710,8 @@ export function registerInboundOrderRoutes(
         });
       }
 
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ success: false, message: "Missing organization context" });
-
-      const query = inboundGmailStartQuerySchema.parse(req.query ?? {});
       const redirectUri = getInboundGmailRedirectUri(req);
-      const state = buildInboundGmailOAuthState({
-        organizationId,
-        reconnectMailboxId: query.reconnectMailboxId ?? null,
-        actorUserId: getUserId(req.user) ?? null,
-      });
+      const state = await startGmailBrowserState(req.sessionID,actor,setup);
 
       const oauth2Client = new google.auth.OAuth2(clientId, clientSecret, redirectUri);
       const url = oauth2Client.generateAuthUrl({
@@ -807,6 +732,7 @@ export function registerInboundOrderRoutes(
       }
 
       console.warn("[Inbound Gmail OAuth] start_failed");
+      if(error instanceof StaffOperationError) return res.status(error.status).json({success:false,message:error.message});
       res.status(503).json({ success: false, message: "Inbound Gmail connection could not start. Check this environment's callback URL and OAuth configuration." });
     }
   });
@@ -827,7 +753,7 @@ export function registerInboundOrderRoutes(
     if (!query.success) return failed("invalid_callback");
     const { code, state, error: oauthError } = query.data;
 
-    const parsed = parseInboundGmailOAuthState(state);
+    const parsed = await consumeGmailBrowserState('inbound',req,state).catch(()=>null);
     if (!parsed) {
       return failed("invalid_state");
     }

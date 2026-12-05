@@ -20,6 +20,8 @@
  */
 
 import crypto from "crypto";
+import { outboundGmailSetup, type GmailSetup } from '../operations/gmailSetup';
+import { startGmailBrowserState, consumeGmailBrowserState } from '../services/gmailBrowserState';
 import { staffActorFromRequest, staffOperationsFor, StaffOperationError } from '../operations';
 import { deliverQueuedQuoteEmail, quoteSend, stageQuoteEmail } from '../services/quotes/quoteEmailQueue';
 import type { Express } from "express";
@@ -33,50 +35,6 @@ import { normalizeRole } from "@shared/roleAccess";
 import {
   QuoteEmailRecipientError,
 } from "../lib/quoteEmailRecipientFallback";
-
-// ---------------------------------------------------------------------------
-// OAuth state helpers — same pattern as quickbooksService.ts
-// State format: "gmail:{orgId}:{timestamp}:{hmac32}"
-// ---------------------------------------------------------------------------
-
-function buildGmailOAuthState(organizationId: string): string {
-  const secret = String(process.env.SESSION_SECRET || '').trim();
-  if (!secret) throw new Error('SESSION_SECRET is not configured');
-  const ts = Date.now();
-  const data = `${organizationId}:${ts}`;
-  const sig = crypto.createHmac('sha256', secret).update(data).digest('hex').slice(0, 32);
-  return `gmail:${organizationId}:${ts}:${sig}`;
-}
-
-function parseGmailOAuthState(state: string | undefined | null): { organizationId: string } | null {
-  if (!state || typeof state !== 'string') return null;
-  const parts = state.split(':');
-  if (parts.length !== 4) return null;
-  const [prefix, organizationId, tsRaw, sig] = parts;
-  if (prefix !== 'gmail' || !organizationId) return null;
-
-  const ts = Number(tsRaw);
-  if (!Number.isFinite(ts) || ts <= 0) return null;
-
-  // 30-minute window for the OAuth round-trip
-  const ageMs = Date.now() - ts;
-  if (ageMs < 0 || ageMs > 30 * 60 * 1000) {
-    console.warn('[Gmail OAuth] State token expired', { ageSeconds: Math.round(ageMs / 1000) });
-    return null;
-  }
-
-  const secret = String(process.env.SESSION_SECRET || '').trim();
-  if (!secret) return null;
-
-  const data = `${organizationId}:${ts}`;
-  const expected = crypto.createHmac('sha256', secret).update(data).digest('hex').slice(0, 32);
-  if (expected !== sig) {
-    console.warn('[Gmail OAuth] State token signature mismatch');
-    return null;
-  }
-
-  return { organizationId };
-}
 
 function getGmailRedirectUri(req: any): string {
   if (process.env.GOOGLE_OAUTH_REDIRECT_URI) return process.env.GOOGLE_OAUTH_REDIRECT_URI;
@@ -105,6 +63,7 @@ export function registerEmailRoutes(
   const staffOps = staffOperationsFor(app);
   staffOps.register(quoteSend);
   staffOps.register(connectionStatus);
+  staffOps.register(outboundGmailSetup);
   staffOps.register(disconnectEmail);
   staffOps.register(updateFromName);
   staffOps.register(testEmail);
@@ -171,11 +130,15 @@ export function registerEmailRoutes(
 
   /**
    * GET /api/email/google/start
-   * Generates a signed state token, builds the Google OAuth consent URL,
-   * and returns it as JSON so the frontend can redirect the user.
+   * Read the authorized setup handoff. The explicit browser Connect action
+   * additionally creates a one-time state and receives the Google consent URL.
    */
   app.get("/api/email/google/start", isAuthenticated, tenantContext, isAdmin, async (req: any, res) => {
+    res.set({'Cache-Control':'no-store','Referrer-Policy':'no-referrer'});
     try {
+      const actor=staffActorFromRequest(req);
+      const setup=await staffOps.read(outboundGmailSetup.id,actor,req.query) as GmailSetup;
+      if(req.get('X-PH-Gmail-Consent')!=='start') return res.json({success:true,data:setup});
       const clientId = process.env.GOOGLE_CLIENT_ID;
       const clientSecret = process.env.GOOGLE_CLIENT_SECRET;
       if (!clientId || !clientSecret) {
@@ -184,11 +147,8 @@ export function registerEmailRoutes(
         });
       }
 
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-
-      const state = buildGmailOAuthState(organizationId);
       const redirectUri = getGmailRedirectUri(req);
+      const state = await startGmailBrowserState(req.sessionID,actor,setup);
 
       const oauth2Client = new google.auth.OAuth2(clientId, clientSecret, redirectUri);
       const authUrl = oauth2Client.generateAuthUrl({
@@ -202,11 +162,9 @@ export function registerEmailRoutes(
         state,
       });
 
-      console.log(`[Gmail OAuth] /start → generated consent URL for org ${organizationId}`);
       res.json({ url: authUrl });
     } catch (error) {
-      console.error('[Gmail OAuth] /start error:', error);
-      res.status(500).json({ message: error instanceof Error ? error.message : 'Failed to start Gmail OAuth flow' });
+      res.status(error instanceof StaffOperationError?error.status:500).json({ message:'Failed to start Gmail OAuth flow' });
     }
   });
 
@@ -216,29 +174,23 @@ export function registerEmailRoutes(
    * retrieves the connected Gmail address, and stores the connection.
    *
    * No isAuthenticated middleware — the request comes from a Google redirect.
-   * Security is enforced via the signed state token (contains orgId + HMAC).
+   * The single-use state binds the authenticated browser session and current organization administrator.
    *
    * On success: redirects to /settings/email?connected=true
    * On failure: redirects to /settings/email?error=<reason>
    */
   app.get("/api/email/google/callback", async (req: any, res) => {
+    res.set({'Cache-Control':'no-store','Referrer-Policy':'no-referrer'});
     const { code, state, error: oauthError } = req.query as Record<string, string>;
-
-    // --- User cancelled or Google returned an error ---
-    if (oauthError) {
-      console.warn('[Gmail OAuth] /callback — Google returned error:', oauthError);
-      return res.redirect(getSettingsRedirectUrl(req, `error=${encodeURIComponent(oauthError === 'access_denied' ? 'cancelled' : oauthError)}`));
-    }
-
-    // --- Validate state token ---
-    const parsed = parseGmailOAuthState(state);
+    const parsed = await consumeGmailBrowserState('outbound',req,state).catch(()=>null);
     if (!parsed) {
       console.warn('[Gmail OAuth] /callback — invalid or expired state token');
       return res.redirect(getSettingsRedirectUrl(req, 'error=invalid_state'));
     }
     const { organizationId } = parsed;
+    if(oauthError) return res.redirect(getSettingsRedirectUrl(req,oauthError==='access_denied'?'error=cancelled':'error=authorization_failed'));
 
-    if (!code) {
+    if (!code || typeof code!=='string' || code.length>8192) {
       return res.redirect(getSettingsRedirectUrl(req, 'error=missing_code'));
     }
 
@@ -264,7 +216,7 @@ export function registerEmailRoutes(
       refreshToken = tokens.refresh_token;
       oauth2Client.setCredentials(tokens);
     } catch (err) {
-      console.error('[Gmail OAuth] /callback — token exchange failed:', err);
+      console.error('[Gmail OAuth] /callback token exchange failed');
       // Mark the connection as failed if a prior record exists
       try { await storage.markEmailConnectionStatus(organizationId, 'token_exchange_failed'); } catch (_) {}
       return res.redirect(getSettingsRedirectUrl(req, 'error=token_exchange_failed'));
@@ -279,7 +231,7 @@ export function registerEmailRoutes(
       if (!data.email) throw new Error('Google did not return an email address');
       connectedEmail = data.email;
     } catch (err) {
-      console.error('[Gmail OAuth] /callback — Gmail profile lookup failed:', err);
+      console.error('[Gmail OAuth] /callback profile lookup failed');
       try { await storage.markEmailConnectionStatus(organizationId, 'token_exchange_failed'); } catch (_) {}
       return res.redirect(getSettingsRedirectUrl(req, 'error=profile_lookup_failed'));
     }
@@ -292,7 +244,7 @@ export function registerEmailRoutes(
       });
       console.log(`[Gmail OAuth] /callback — connection stored for org ${organizationId}, email ${connectedEmail}`);
     } catch (err) {
-      console.error('[Gmail OAuth] /callback — failed to store connection:', err);
+      console.error('[Gmail OAuth] /callback connection storage failed');
       return res.redirect(getSettingsRedirectUrl(req, 'error=storage_failed'));
     }
 

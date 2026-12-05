@@ -1,0 +1,74 @@
+import {randomUUID} from 'node:crypto';
+import {readFileSync} from 'node:fs';
+import {afterAll,expect,jest,test} from '@jest/globals';
+import {eq,sql} from 'drizzle-orm';
+import request from 'supertest';
+import {google} from 'googleapis';
+import {resolveOrganizationRoleAuthority} from '@shared/organizationRoleAuthority';
+import {organizations,users,userOrganizations,inboundEmailMailboxes,emailSettings} from '@shared/schema';
+import {db,pool} from '../db';
+import {registerEmailRoutes} from '../routes/email.routes';
+import {registerInboundOrderRoutes} from '../routes/inboundOrders.routes';
+import {nativeSiteWitness} from './helpers/nativeSiteWitness';
+import {safeTestDatabaseUrl} from './helpers/safeTestDatabase';
+
+const url=safeTestDatabaseUrl({TEST_DATABASE_URL:process.env.TEST_DATABASE_URL});
+if(!url || url!==process.env.DATABASE_URL || new URL(url).hostname!=='127.0.0.1') throw new Error('Disposable loopback fixture required');
+afterAll(()=>pool.end());
+test('staff and gateway share setup; only the initiating browser can consume consent once',async()=>{
+  await db.execute(sql`alter table user_organizations add column if not exists is_active boolean not null default true`);
+  if(!(await db.execute(sql`select to_regclass('gmail_browser_states') as present`)).rows[0].present) await db.execute(sql.raw(readFileSync('server/db/migrations_v2/0288_gmail_browser_states.sql','utf8')));
+  const org=randomUUID(),other=randomUUID(),user=randomUUID();
+  await db.insert(organizations).values([org,other].map(id=>({id,slug:id,name:'Gmail fixture'})));
+  await db.insert(users).values({id:user,role:'admin'});await db.insert(userOrganizations).values({organizationId:org,userId:user,role:'owner'});
+  const [mailbox,foreign]=await db.insert(inboundEmailMailboxes).values([org,other].map(organizationId=>({organizationId,name:'Inbound',emailAddress:'inbound@example.invalid'}))).returning();
+  const w=nativeSiteWitness(),api=request(w.app);
+  const actor={organizationId:org,userId:user,organizationRole:'owner',permissions:[...resolveOrganizationRoleAuthority('owner').grants]};
+  w.app.use((req,_res,next)=>{Object.assign(req,{sessionID:req.get('Fixture-Session')||'fixture-browser',user:{id:user,accountType:'INTERNAL_USER'},organizationId:org,actorOrgRole:req.get('Fixture-Role')||'owner'});next();});
+  const pass=(_req:any,_res:any,next:any)=>next(),guards={isAuthenticated:pass,tenantContext:pass,isAdmin:pass,assertInternalUser:()=>true};
+  await w.mount(async()=>{registerEmailRoutes(w.app,guards);registerInboundOrderRoutes(w.app,guards);});
+  const inbound='/api/inbound-orders/email/mailboxes/gmail',outbound='/api/email/google';
+  const env={...process.env};process.env.GOOGLE_CLIENT_ID='fixture';process.env.GOOGLE_CLIENT_SECRET='fixture-secret';process.env.APP_URL='http://localhost:3100';process.env.APP_PUBLIC_WEB_ORIGIN='http://localhost:3100';delete process.env.GOOGLE_INBOUND_OAUTH_REDIRECT_URI; delete process.env.GOOGLE_OAUTH_REDIRECT_URI;
+  const exchange=jest.spyOn(google.auth.OAuth2.prototype,'getToken').mockImplementation((async()=>({tokens:{refresh_token:'fixture-only',scope:'https://www.googleapis.com/auth/gmail.modify'}})) as any);
+  const profile=jest.spyOn(google,'oauth2').mockReturnValue({userinfo:{get:async()=>({data:{email:'authorized@example.invalid',verified_email:true}})}} as any);
+  const states=()=>db.execute(sql`select purpose from gmail_browser_states where organization_id=${org}`);
+  try {
+    for(const [path,op,purpose] of [[outbound,'email.gmail_setup','outbound'],[inbound,'inbound.gmail_setup','inbound']] as const){
+      const args=purpose==='inbound'?{reconnectMailboxId:mailbox.id}:{};
+      const start=()=>api.get(path+'/start').query(args);
+      const observed=await w.dispatch(actor,op,args);expect({status:observed.status,summary:observed.summary}).toMatchObject({status:'succeeded'});
+      const data=(await start().expect(200)).body.data;
+      expect(observed.result?.data).toEqual(data);expect(data.requiresPersonalConsent).toBe(true);expect(data.href).toMatch(/^\/settings\/email#/);expect(JSON.stringify(observed)).not.toMatch(/accounts\.google|fixture-secret|refresh_token/);
+      expect((await states()).rows).toHaveLength(0);
+      const denied=await w.dispatch({...actor,organizationRole:'employee'},op,args);expect(denied.status).not.toBe('succeeded');
+      expect((await start().set('Fixture-Role','employee').set('X-PH-Gmail-Consent','start')).status).toBeGreaterThanOrEqual(400);
+      expect((await w.dispatch(actor,op,{...args,state:'client-value'})).status).not.toBe('succeeded');
+      if(purpose==='inbound') await api.get(path+'/start').query({reconnectMailboxId:foreign.id}).set('X-PH-Gmail-Consent','start').expect(404);
+      expect((await states()).rows).toHaveLength(0);
+      const result=await start().set('X-PH-Gmail-Consent','start').expect(200);
+      const provider=new URL(result.body.url??result.body.data.url),state=provider.searchParams.get('state')!;
+      expect(provider.hostname).toBe('accounts.google.com');expect(provider.searchParams.get('prompt')).toBe('consent');expect(provider.searchParams.get('scope')).toContain(`gmail.${purpose==='inbound'?'modify':'send'}`);
+      expect(provider.searchParams.get('redirect_uri')).toContain(path+'/callback');expect(state).toMatch(/^[\w-]{43}$/);
+      const callback=()=>api.get(path+'/callback').query({code:'fake-code',state});
+      expect((await callback().set('Fixture-Session','other')).headers.location).toContain('invalid_state');
+      expect((await api.get((purpose==='inbound'?outbound:inbound)+'/callback').query({state,code:'fake-code'})).headers.location).toContain('invalid_state');
+      const replies=await Promise.all([callback(),callback()]);expect(replies.filter(r=>r.headers.location.includes('invalid_state'))).toHaveLength(1);
+      expect(replies.some(r=>/connected=true/i.test(r.headers.location))).toBe(true);
+      expect((await states()).rows).toHaveLength(0);
+    }
+    expect(exchange).toHaveBeenCalledTimes(2);expect(profile).toHaveBeenCalledTimes(2);
+    expect((await db.select().from(emailSettings).where(eq(emailSettings.organizationId,org)))[0].fromAddress).toBe('authorized@example.invalid');
+    expect((await db.select().from(inboundEmailMailboxes).where(eq(inboundEmailMailboxes.id,mailbox.id)))[0].emailAddress).toBe('authorized@example.invalid');
+    const begin=async()=>new URL((await api.get(outbound+'/start').set('X-PH-Gmail-Consent','start').expect(200)).body.url).searchParams.get('state')!;
+    const denied=await begin();
+    const finish=(state:string,error?:string)=>api.get(outbound+'/callback').query(error?{state,error}:{state,code:'fake-code'});
+    expect((await finish(denied,'access_denied')).headers.location).toContain('cancelled');
+    expect((await finish(denied)).headers.location).toContain('invalid_state');
+    const expired=await begin();await db.execute(sql`update gmail_browser_states set expires_at=now() where organization_id=${org}`);
+    expect((await finish(expired)).headers.location).toContain('invalid_state');
+    const revoked=await begin();await db.execute(sql`update user_organizations set is_active=false where user_id=${user} and organization_id=${org}`);
+    expect((await finish(revoked)).headers.location).toContain('invalid_state');
+    expect((await w.dispatch(actor,'email.gmail_setup',{})).status).not.toBe('succeeded');
+    expect(exchange).toHaveBeenCalledTimes(2);
+  } finally {jest.restoreAllMocks();for(const key of ['GOOGLE_CLIENT_ID','GOOGLE_CLIENT_SECRET','APP_URL','APP_PUBLIC_WEB_ORIGIN','GOOGLE_INBOUND_OAUTH_REDIRECT_URI','GOOGLE_OAUTH_REDIRECT_URI']) if(env[key]===undefined) delete process.env[key];else process.env[key]=env[key];}
+},60000);
