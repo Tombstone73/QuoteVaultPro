@@ -13,6 +13,7 @@ import {
   decimal,
   index,
   uniqueIndex,
+  unique,
   integer,
   jsonb,
   numeric,
@@ -2886,6 +2887,12 @@ export type MaterialImportRowStatus =
 
 export type MaterialImportRowAction = 'create' | 'update' | 'skip' | null;
 
+export const materialCsvSources = pgTable('material_csv_sources', {
+  id: uuid('id').primaryKey().defaultRandom(), organizationId: varchar('organization_id').notNull().references(() => organizations.id, { onDelete: 'cascade' }),
+  userId: varchar('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }), filename: varchar('filename', { length: 255 }),
+  csvText: text('csv_text').notNull(), sha256: varchar('sha256', { length: 64 }).notNull(), expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+}, t => [unique().on(t.organizationId, t.userId), check('material_csv_source_size_ck', sql`octet_length(${t.csvText}) between 1 and 3145728`)]);
+
 export const materialImportBatches = pgTable('material_import_batches', {
   id: varchar('id').primaryKey().default(sql`gen_random_uuid()`),
   organizationId: varchar('organization_id').notNull().references(() => organizations.id, { onDelete: 'cascade' }),
@@ -3522,7 +3529,7 @@ export type CustomerWithRelations = Customer & {
   contacts: CustomerContact[];
   notes: (CustomerNote & { user: User })[];
   creditTransactions: (CustomerCreditTransaction & { user: User })[];
-  quotes?: Quote[];
+  quotes?: Pick<Quote,'id'|'quoteNumber'|'status'|'totalPrice'|'createdAt'|'numberCore'|'displayNumber'>[];
   assignedUser?: User | null;
   customerProductionFolderReference?: CustomerProductionFolderReference | null;
   localCompanyFolderPath?: string | null;
@@ -7549,6 +7556,21 @@ export const purchaseOrderPayments = pgTable('purchase_order_payments', {
   index('po_payment_recorded_by_idx').on(table.recordedByUserId),
   index('po_payment_voided_by_idx').on(table.voidedByUserId).where(sql`voided_by_user_id IS NOT NULL`),
 ]);
+
+// A replacement invalidates outstanding reviews of the previous upload.
+export const procurementOriginalStages = pgTable('procurement_original_stages', {
+  id:uuid('id').primaryKey().defaultRandom(),organizationId:varchar('organization_id').notNull().references(()=>organizations.id,{onDelete:'cascade'}),
+  userId:varchar('user_id').notNull().references(()=>users.id,{onDelete:'cascade'}),filename:varchar('filename',{length:255}).notNull(),
+  mimeType:varchar('mime_type',{length:128}).notNull(),sha256:varchar('sha256',{length:64}).notNull(),originalBytes:bytea('original_bytes').notNull(),
+  expiresAt:timestamp('expires_at',{withTimezone:true}).notNull(),
+},t=>[unique().on(t.organizationId,t.userId),check('procurement_stage_bytes_ck',sql`octet_length(${t.originalBytes}) between 1 and 10485760 and ${t.sha256}=encode(sha256(${t.originalBytes}),'hex')`)]);
+
+export const purchaseOrderEmailQueue=pgTable('purchase_order_email_queue',{
+  id:uuid('id').primaryKey().defaultRandom(),organizationId:varchar('organization_id').notNull().references(()=>organizations.id,{onDelete:'cascade'}),
+  purchaseOrderId:varchar('purchase_order_id').notNull().references(()=>purchaseOrders.id),userId:varchar('user_id').notNull().references(()=>users.id),
+  requestKey:uuid('request_key').notNull(),fingerprint:varchar('fingerprint',{length:64}).notNull(),payload:jsonb('payload').notNull(),
+  status:varchar('status',{length:20}).notNull().default('queued'),providerMessageId:text('provider_message_id'),createdAt:timestamp('created_at',{withTimezone:true}).defaultNow().notNull(),
+},t=>[unique().on(t.organizationId,t.purchaseOrderId,t.requestKey),index('purchase_order_email_queue_pending').on(t.createdAt).where(sql`${t.status}='queued'`)]);
 
 // Native evidence survives deletion of the originating upload or chat. Never
 // include originalBytes in a generic PO detail/list projection.

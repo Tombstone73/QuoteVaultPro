@@ -1835,6 +1835,22 @@
       "when": 1796515200000,
       "tag": "0268_assistant_conversation_operator_mode",
       "breakpoints": true
+    },
+    {
+      "idx": 268,
+      "version": "7",
+      "when": 1796601600000,
+      "tag": "0269_procurement_original_stages",
+      "breakpoints": true
+    },
+    {
+      "idx":269,"version":"7","when":1796688000000,"tag":"0270_purchase_order_email_queue","breakpoints":true
+    },
+    {
+      "idx":270,"version":"7","when":1796774400000,"tag":"0271_staff_order_create_effects","breakpoints":true
+    },
+    {
+      "idx":271,"version":"7","when":1796860800000,"tag":"0272_material_csv_sources","breakpoints":true
     }
   ]
 }
