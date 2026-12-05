@@ -7,6 +7,7 @@ import { organizations, organizationAiSettings, pbv2TreeVersions, productIntakeS
 import { db } from '../db';
 import { staffOperationsFor } from '../operations';
 import { registerProductRoutes } from '../routes/products.routes';
+import { registerQuoteRoutes } from '../routes/quotes.routes';
 import { registerCatalogMigrationLabRoutes } from '../routes/catalogMigrationLab.routes';
 import { registerAssistantExecutionRoutes } from '../routes/assistantExecution.routes';
 import { createCleanCapabilityGateway } from '../services/assistant/cleanCapabilityGateway';
@@ -26,11 +27,44 @@ async function staffFixture(options:{platformDeveloper?:boolean;organizationRole
   const auth:express.RequestHandler = (req,_res,next) => {Object.assign(req,{organizationId,orgRole:options.organizationRole ?? 'admin',user:{id:userId,role:'admin',accountType:'INTERNAL_USER',isPlatformDeveloper:options.platformDeveloper===true}}); next();};
   const middleware = {isAuthenticated:auth,isAdmin:auth,tenantContext:auth,isAdminOrOwner:auth,requireOrgOwnerAdmin:auth};
   registerProductRoutes(app,middleware); registerAssistantExecutionRoutes(app,middleware);
+  registerQuoteRoutes(app,middleware);
   registerCatalogMigrationLabRoutes(app,{...middleware,assertInternalUser:()=>true});
   const actor = {organizationId,userId,organizationRole:options.organizationRole ?? 'admin',permissions:['assistant.internal_staff']};
   const registry = staffOperationsFor(app), gateway = createCleanCapabilityGateway({vision:false,staffOperations:registry});
   return {organizationId,userId,app,actor,registry,gateway};
 }
+
+test('ordinary summary and sheet price inspect the same staff product and selection without writes or private fields',async()=>{
+  const {organizationId,userId,app,actor,gateway}=await staffFixture();
+  const [product]=await db.insert(products).values({organizationId,name:'Board',description:'Native board',pricingProfileKey:'flat_goods',sheetWidth:'48',sheetHeight:'96',pricingProfileConfig:{sheetWidth:48,sheetHeight:96,allowRotation:false},aiParsingDescription:'private-catalog-marker'}).returning();
+  const choices=['matte','gloss'].map((value,i)=>({value,label:value,sortOrder:i,pricingOverride:{mode:'set_base_rate',unit:'perSqft',appliesTo:'area',amount:i?350:200,label:value}}));
+  const tree={schemaVersion:2,status:'ACTIVE',rootNodeIds:['finish'],edges:[],meta:{pricingV2:{base:{perSqftCents:100}}},nodes:{finish:{id:'finish',kind:'question',type:'INPUT',status:'ENABLED',key:'finish',label:'Finish',input:{type:'select',valueType:'ENUM',selectionKey:'finish',defaultValue:'matte'},pricingImpact:[],weightImpact:[],choices}}};
+  const [v]=await db.insert(pbv2TreeVersions).values({organizationId,productId:product.id,status:'ACTIVE',treeJson:tree,schemaVersion:2,createdByUserId:userId}).returning();
+  await db.update(products).set({pbv2ActiveTreeVersionId:v.id}).where(eq(products.id,product.id));
+  const context={scope:{organizationId,userId},actor,permissions:actor.permissions,conversationId:randomUUID()} as any;
+  const dispatch=(operation:string,args:object,ctx=context)=>gateway.execute({toolName:'application.dispatch',arguments:{operation,arguments:args},context:ctx});
+  const state=()=>db.execute(sql`select (select to_jsonb(p) from products p where id=${product.id}) product,(select jsonb_agg(to_jsonb(v)) from pbv2_tree_versions v where product_id=${product.id}) versions,(select count(*) from quotes where organization_id=${organizationId}) quotes,(select count(*) from audit_logs where organization_id=${organizationId}) audits`);
+  const initial=(await state()).rows;
+  const native=(await request(app).get(`/api/products/${product.id}`).expect(200)).body;
+  const summary=await dispatch('products.get_summary',{productId:product.id});expect(summary.status).toBe('succeeded');
+  expect(summary.result?.data).toMatchObject({name:native.name,treeVersionId:native.pbv2ActiveTreeVersionId,options:[{key:'finish',choices:[{value:'matte'},{value:'gloss'}]}]});
+  expect(JSON.stringify(summary)).not.toContain('private-catalog-marker');
+  const args={productId:product.id,width:24,height:24,quantity:9,expectedTreeVersionId:v.id,optionSelectionsJson:{finish:{value:'gloss'}}};
+  const http=(await request(app).post('/api/quotes/calculate').send({...args,optionSelectionsJson:JSON.stringify(args.optionSelectionsJson)}).expect(200)).body;
+  const priced=await dispatch('products.get_pricing',args);expect(priced.status).toBe('succeeded');const data=priced.result?.data as any;
+  expect(data.priceBreakdown).toEqual(http.priceBreakdown);expect(data.linePrice).toBeGreaterThan(0);
+  expect(data.sheetLayout.computedSheets).toBeGreaterThan(0);expect(data.sheetLayout).toMatchObject({computedSheets:http.pbv2SnapshotJson.pbv2PricingSnapshot.sheetYield.computedSheets,sheetUsageMethod:'exact_flat_goods'});
+  const matte=await dispatch('products.get_pricing',{...args,optionSelectionsJson:{finish:{value:'matte'}}});expect((matte.result?.data as any).linePrice).toBeLessThan(data.linePrice);
+  expect(JSON.stringify(data)).not.toMatch(/treeJson|formulaVariables|rawSelections|costPerUnit/);
+  const other=await staffFixture();const foreign={...context,scope:{organizationId:other.organizationId,userId:other.userId},actor:other.actor};
+  expect((await dispatch('products.get_summary',{productId:product.id},foreign)).status).not.toBe('succeeded');expect((await dispatch('products.get_pricing',args,foreign)).status).not.toBe('succeeded');
+  expect((await state()).rows).toEqual(initial);
+  await db.update(pbv2TreeVersions).set({status:'DEPRECATED'}).where(eq(pbv2TreeVersions.id,v.id));
+  const [replacement]=await db.insert(pbv2TreeVersions).values({organizationId,productId:product.id,status:'ACTIVE',schemaVersion:2,treeJson:tree,createdByUserId:userId}).returning();
+  await db.update(products).set({pbv2ActiveTreeVersionId:replacement.id}).where(eq(products.id,product.id));
+  expect((await dispatch('products.get_pricing',args)).status).not.toBe('succeeded');await request(app).post('/api/quotes/calculate').send(args).expect(409);
+  expect((await dispatch('products.get_pricing',{...args,expectedTreeVersionId:replacement.id})).status).toBe('succeeded');
+});
 
 test('staff variant HTTP CRUD uses the mounted registry and does not authorize by known IDs',async()=>{
   const {app,registry,organizationId}=await staffFixture();

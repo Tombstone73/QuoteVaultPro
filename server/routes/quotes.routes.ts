@@ -1,3 +1,4 @@
+import { calculatedProductPrice } from '../operations/productInspection';
 import { OrderDeadlineValidationError } from "../services/orderDeadlineService";
 import { orderDeadlineStateSchema } from "@shared/orderDeadline";
 import { prepareLineCreateRequest, readLineCreateResult, runLineCreateRequest } from "../services/lineCreateRequests";
@@ -656,6 +657,7 @@ export function registerQuoteRoutes(
   operations.register(createPricedQuote);
   operations.register(savePricedQuoteEdit);
   operations.register(quoteConfiguration);
+  operations.register(calculatedProductPrice);
   operations.register(quoteEditorState);
   const readChoices = (operation: { id: string }, byQuote = false) => async (req: any, res: import('express').Response) => {
     try { return res.json(await operations.read(operation.id, staffActorFromRequest(req), byQuote ? { quoteId: req.params.id } : req.query)); }
@@ -670,139 +672,13 @@ export function registerQuoteRoutes(
 
   app.post("/api/quotes/calculate", isAuthenticated, tenantContext, async (req: any, res) => {
     try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-
-      // Import PricingService for PBV2-only pricing
-      const { priceLineItem } = await import("../services/pricing/PricingService");
-
-      // Extract request fields
-      const {
-        productId,
-        variantId,
-        width,
-        height,
-        quantity,
-        optionSelectionsJson, // PBV2 selections
-        pbv2TreeVersionIdOverride, // Optional: specific tree version to use
-        overridePriceCents, // Optional staff-entered effective total preview
-      } = req.body;
-
-      // PBV2_DEBUG: Log calculation entry point
-      if (process.env.PBV2_DEBUG === "1") {
-        console.log("[PBV2_CALC_ENTRY] " + JSON.stringify({
-          productId,
-          organizationId,
-          hasOptionSelectionsJson: !!optionSelectionsJson,
-          selectionKeys: Object.keys(optionSelectionsJson || {})
-        }));
-      }
-
-      // Validation: required fields
-      if (!productId) {
-        return res.status(400).json({ message: "productId is required" });
-      }
-      if (!quantity || quantity <= 0) {
-        return res.status(400).json({ message: "quantity must be a positive number" });
-      }
-
-      // Parse PBV2 selections from JSON string or use directly
-      let pbv2ExplicitSelections: Record<string, any> = {};
-      if (optionSelectionsJson) {
-        try {
-          pbv2ExplicitSelections = typeof optionSelectionsJson === 'string'
-            ? JSON.parse(optionSelectionsJson)
-            : optionSelectionsJson;
-        } catch (parseError) {
-          return res.status(400).json({
-            message: "Invalid optionSelectionsJson format",
-            error: (parseError as Error).message
-          });
-        }
-      }
-
-      // Validate selections structure (must be Record<string, any>)
-      if (typeof pbv2ExplicitSelections !== 'object' || Array.isArray(pbv2ExplicitSelections)) {
-        return res.status(400).json({
-          message: "optionSelectionsJson must be an object mapping optionId -> selection"
-        });
-      }
-
-      // Load product to validate PBV2-ready
-      const [product] = await db
-        .select({
-          id: products.id,
-          name: products.name,
-          pbv2ActiveTreeVersionId: products.pbv2ActiveTreeVersionId,
-          measurementMode: products.measurementMode,
-          pricingProfileKey: products.pricingProfileKey,
-        })
-        .from(products)
-        .where(
-          and(
-            eq(products.id, productId),
-            eq(products.organizationId, organizationId)
-          )
-        )
-        .limit(1);
-
-      if (!product) {
-        return res.status(404).json({ message: "Product not found" });
-      }
-
-      // Debug: Log what we actually fetched
-      console.log(`[CALCULATE_DEBUG] productId=${productId} pbv2ActiveTreeVersionId=${product.pbv2ActiveTreeVersionId} hasOverride=${!!pbv2TreeVersionIdOverride}`);
-
-      if (!product.pbv2ActiveTreeVersionId && !pbv2TreeVersionIdOverride) {
-        console.warn(`[CALCULATE_PBV2_MISSING] productId=${productId} organizationId=${organizationId} - Product loaded but pbv2ActiveTreeVersionId is ${product.pbv2ActiveTreeVersionId}`);
-        return res.status(400).json({
-          message: "Product does not have PBV2 pricing configured (missing pbv2ActiveTreeVersionId)"
-        });
-      }
-
-      const treeVersionIdForDimensions = pbv2TreeVersionIdOverride || product.pbv2ActiveTreeVersionId;
-      let runtimeWidth = dimensionsForProductPricing(product, width, height).widthIn;
-      let runtimeHeight = dimensionsForProductPricing(product, width, height).heightIn;
-      if (product.measurementMode !== "quantity_only" && product.pricingProfileKey !== "fee" && treeVersionIdForDimensions) {
-        const [treeVersionForDimensions] = await db
-          .select({ treeJson: pbv2TreeVersions.treeJson })
-          .from(pbv2TreeVersions)
-          .where(
-            and(
-              eq(pbv2TreeVersions.id, treeVersionIdForDimensions),
-              eq(pbv2TreeVersions.organizationId, organizationId)
-            )
-          )
-          .limit(1);
-        const resolvedDimensions = resolvePbv2RuntimeDimensions({
-          treeJson: treeVersionForDimensions?.treeJson,
-          widthIn: width,
-          heightIn: height,
-        });
-        runtimeWidth = resolvedDimensions.widthIn;
-        runtimeHeight = resolvedDimensions.heightIn;
-      }
-
-      if (!Number.isFinite(runtimeWidth) || runtimeWidth <= 0 || !Number.isFinite(runtimeHeight) || runtimeHeight <= 0) {
-        return res.status(400).json({ message: "width and height must be positive" });
-      }
-
-      // Call unified PricingService with error handling
-      let pricingResult;
-      try {
-        pricingResult = await priceLineItem({
-          organizationId,
-          productId,
-          quantity,
-          widthIn: runtimeWidth,
-          heightIn: runtimeHeight,
-          pbv2ExplicitSelections,
-          pbv2TreeVersionIdOverride,
-          overridePriceCents: Number.isFinite(Number(overridePriceCents))
-            ? Math.max(0, Math.round(Number(overridePriceCents)))
-            : undefined,
-        });
-      } catch (pricingError: any) {
+      const {productId,variantId,width,height,quantity,pbv2TreeVersionIdOverride,expectedTreeVersionId,overridePriceCents}=req.body;
+      let selections=req.body.optionSelectionsJson;
+      if(typeof selections==='string'){try{selections=JSON.parse(selections);}catch{return res.status(400).json({message:'Invalid optionSelectionsJson format'});}}
+      return res.json(await operations.read(calculatedProductPrice.id,staffActorFromRequest(req),{productId,variantId,width,height,quantity,pbv2TreeVersionIdOverride,expectedTreeVersionId,overridePriceCents,optionSelectionsJson:selections??{}}));
+    } catch(pricingError:any){
+      if(pricingError instanceof StaffOperationError)return res.status(pricingError.status).json({message:pricingError.message});
+      const productId=req.body?.productId;
         // Convert PBV2 schema version errors to 400 with friendly message
         if (pricingError.code === 'PBV2_E_SCHEMA_VERSION_MISMATCH') {
           console.warn(`[CALCULATE_PBV2_SCHEMA_MISMATCH] productId=${productId} schemaVersion=${pricingError.schemaVersion}`);

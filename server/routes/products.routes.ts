@@ -1,3 +1,4 @@
+import { productSummary } from '../operations/productInspection';
 import {registerLegacyProductOperations, stageProductCsv, OverrideError} from '../services/products/legacyProductOperations';
 /**
  * products.routes.ts
@@ -274,6 +275,7 @@ export function registerProductRoutes(
   registerLegacyProductOperations(app);
   app.post('/api/products/import/stage',isAuthenticated,tenantContext,isAdmin,async(req,res)=>{try{return res.status(201).json(await db.transaction(tx=>stageProductCsv(staffActorFromRequest(req),req.body?.csvData,tx)));}catch(e){return res.status(e instanceof StaffOperationError?e.status:400).json({message:e instanceof Error?e.message:'Invalid CSV'});}});
   const nativeProducts = staffOperationsFor(app);
+  nativeProducts.register(productSummary);
   const writeProduct = (req: Parameters<typeof staffActorFromRequest>[0], operation:string, input:unknown) => db.transaction(tx => nativeProducts.execute(operation,staffActorFromRequest(req),input,tx),{isolationLevel:'serializable'});
   registerProductCreateOperation(app);
 
@@ -912,32 +914,8 @@ export function registerProductRoutes(
   });
 
   app.get("/api/products/:id", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-      const product = await storage.getProductById(organizationId, req.params.id);
-      if (!product) {
-        return res.status(404).json({ message: "Product not found" });
-      }
-
-      // DEV-ONLY: Log what's being returned
-      if (process.env.NODE_ENV !== 'production' && product.optionTreeJson) {
-        const nodeCount = typeof product.optionTreeJson === 'object'
-          ? Object.keys((product.optionTreeJson as any).nodes || {}).length
-          : 0;
-        console.log('[GET /api/products/:id] RETURNING optionTreeJson:', {
-          type: typeof product.optionTreeJson,
-          nodeCount,
-          isString: typeof product.optionTreeJson === 'string',
-          preview: typeof product.optionTreeJson === 'string' ? (product.optionTreeJson as string).slice(0, 100) : null,
-        });
-      }
-
-      res.json(product);
-    } catch (error) {
-      console.error("Error fetching product:", error);
-      res.status(500).json({ message: "Failed to fetch product" });
-    }
+    try {const result=await nativeProducts.read(productSummary.id,staffActorFromRequest(req),{productId:req.params.id}) as {native:unknown};return res.json(result.native);}
+    catch(error){return res.status(error instanceof StaffOperationError?error.status:500).json({message:error instanceof StaffOperationError?error.message:'Failed to fetch product'});}
   });
 
   app.get("/api/products/:id/design-config", isAuthenticated, tenantContext, async (req: any, res) => {
