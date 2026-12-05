@@ -153,7 +153,11 @@ test('single-job note is stale after state change; foreign job and demoted routi
 test('native schedule retains the eligible line and reports the held line, including on GO replay',async()=>{
   for(const mode of ['staff','go']){const {orderId,lines}=await fixture(true),args={orderId,lineItemIds:lines};const go=mode==='go'?await review('production.intake.schedule',args):()=>call('POST','/api/orders/:orderId/production/schedule',{orderId},{lineItemIds:lines});
     const jobs=()=>db.select().from(s.productionJobs).where(eq(s.productionJobs.orderId,orderId));expect(await jobs()).toHaveLength(0);const res=await go();expect(res.status).toBe(200);
-    expect((await jobs()).map(j=>j.lineItemId)).toEqual([lines[0]]);if(mode==='staff')expect(res.body.data.failed).toMatchObject([{lineItemId:lines[1],code:'LINE_ITEM_ON_HOLD'}]);else{expect(res.body.data.result.status).toBe('partially_failed');const before=await jobs();expect((await go()).body.data.result).toEqual(res.body.data.result);expect(await jobs()).toEqual(before);}
+    expect((await jobs()).map(j=>j.lineItemId)).toEqual([lines[0]]);if(mode==='staff')expect(res.body.data.failed).toMatchObject([{lineItemId:lines[1],code:'LINE_ITEM_ON_HOLD'}]);else{expect(res.body.data.result.status).toBe('partially_failed');const before=await jobs();
+      const plan=res.body.data.plan;
+      const restored=await call('GET','/api/assistant/plans/:planId/status',{planId:plan.id},undefined);
+      expect(restored).toMatchObject({status:200,body:{data:{status:'partially_failed'}}});
+      expect((await go()).body.data.result).toEqual(res.body.data.result);expect(await jobs()).toEqual(before);}
   }});
 
 test('bulk start and status use the native eligibility gates, timers and durable state on both paths',async()=>{

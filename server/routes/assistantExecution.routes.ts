@@ -398,7 +398,7 @@ export function registerAssistantExecutionRoutes(app: Express, middleware: { isA
   });
 
   const hasReadinessOutcome = (plan: ExecutionPlanRecord) => hasNativeOutcomeCommand(plan) && ["failed", "succeeded", "partially_failed"].includes(plan.status);
-  const isNativeHistory = (plan: ExecutionPlanRecord) => plan.commandName === nativeReviewAction && ['succeeded', 'cancelled', 'failed', 'invalidated', 'expired'].includes(plan.status);
+  const isNativeHistory = (plan: ExecutionPlanRecord) => plan.commandName === nativeReviewAction && ['succeeded', 'partially_failed', 'cancelled', 'failed', 'invalidated', 'expired'].includes(plan.status);
   async function authorizeNativeView(req: Request, plan: ExecutionPlanRecord) {
     if (!plan.turnId) throw freshProposal();
     const actor = {...staffActorFromRequest(req),previewReads:bindPreviewReads(req)};

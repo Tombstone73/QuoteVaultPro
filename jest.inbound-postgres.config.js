@@ -25,6 +25,7 @@ export default {
     '**/tests/bulkFulfillment.postgres.integration.ts',
     '**/tests/groupedStripeInitiation.postgres.integration.ts',
     '**/tests/productPlanningProviderSubmissions.postgres.integration.ts',
+    '**/tests/productionBoardGo.postgres.integration.ts',
     '**/tests/gmailBrowserSetup.postgres.integration.ts',
     '**/tests/normalQuoteSave.postgres.integration.ts',
     '**/tests/customerPortalRoles.postgres.integration.ts',
