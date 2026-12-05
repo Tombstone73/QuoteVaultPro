@@ -13,6 +13,7 @@ import {
   aiTurns,
 } from "@shared/schema";
 import type { AssistantContextEnvelope, AssistantStructuredCard } from "@shared/assistantContracts";
+import { bindNativeReviewCards } from '../services/assistant/execution/nativeOperationReview';
 import type {
   AssistantConversationDetailRecord,
   AssistantConversationRecord,
@@ -327,7 +328,7 @@ export class DrizzleAssistantRepository implements AssistantRepository {
           role: "assistant",
           sequence: nextSequence + 1,
           content: input.response,
-          structuredCards: input.structuredCards ?? [],
+          structuredCards: bindNativeReviewCards(input.structuredCards ?? [], { ...input, turnId: turn.id }),
           operatorEvidence: input.cleanEvidence,
           provider: input.provider ?? null,
           model: input.model ?? null,

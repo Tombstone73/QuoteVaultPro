@@ -174,6 +174,8 @@ export interface AssistantRouteDependencies {
   repository?: AssistantRepository;
 }
 
+import { staffOperationsFor } from '../operations';
+
 export function registerAssistantRoutes(
   app: Express,
   middleware: { isAuthenticated: RequestHandler; tenantContext: RequestHandler; isAdmin?: RequestHandler },
@@ -183,6 +185,7 @@ export function registerAssistantRoutes(
   const service = dependencies.service ?? new AssistantService(
     repository,
     new OrganizationAssistantCapabilityResolver(),
+    undefined, undefined, staffOperationsFor(app),
   );
   const { isAuthenticated, tenantContext } = middleware;
   const scoped = [isAuthenticated, tenantContext];

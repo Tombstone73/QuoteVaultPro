@@ -180,6 +180,20 @@ describe("AssistantPlanCard", () => {
     expect(Array.from(container.querySelectorAll("button")).some(b=>b.textContent?.includes("GO"))).toBe(false);
   });
 
+  it('shows native input, details and effects before sending only the saved confirmation', () => {
+    const context = buildSafeAssistantContext('/assistant', 'Assistant'), onConfirm = jest.fn(() => undefined);
+    const card = {kind: 'action_plan', plan: {id: 'saved', action: 'native.reviewed_operation', status: 'awaiting_confirmation', planVersion: 2,
+      confirmationAvailable: true, confirmationToken: 'opaque-token', preview: {summary: 'Adjust draft', sideEffects: [{description: 'Change draft quantity'}],
+        nativeReview: {operation: 'future.change', input: {quantity: 11}, details: {before: 'previous value'}}}}};
+    act(() => root.render(<AssistantPlanCard card={card} context={context} allowGenericConfirmation onConfirm={onConfirm}/>));
+    for (const text of ['future.change', '11', 'previous value', 'Change draft quantity']) expect(container.textContent).toContain(text);
+    const go = () => Array.from(container.querySelectorAll('button')).find(b => b.textContent?.includes('GO'));
+    act(() => go()!.click());
+    expect(onConfirm).toHaveBeenCalledWith({planId: 'saved', expectedPlanVersion: 2, confirmationToken: 'opaque-token', context});
+    act(() => root.render(<AssistantPlanCard card={{...card, plan: {...card.plan, preview: {summary: 'Incomplete'}}}} context={context} allowGenericConfirmation onConfirm={onConfirm}/>));
+    expect(go()).toBeUndefined();
+  });
+
   it.each([true, false])("shows an executing intake as unfinalized without action controls (receipts: %s)", (hasReceipt) => {
     const action = "production.intake_line_items";
     const steps = [{ commandName: action, status: "succeeded", summary: "Line A: job A at print/queue." }, { commandName: action, status: "unknown", summary: "Line B: no verified outcome." }];

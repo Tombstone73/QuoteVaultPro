@@ -7,6 +7,9 @@ import { createPurchasingCommandDefinition, createPurchasingExecutionCommand } f
 import { and, eq, inArray } from "drizzle-orm";
 import { aiIdempotencyRecords } from "@shared/schema";
 import { db } from "../db";
+import { staffOperationsFor, staffActorFromRequest, StaffOperationError } from '../operations';
+import { nativeReviewAction, readNativeReview } from '../services/assistant/execution/nativeOperationReview';
+import { runNativeReview } from '../services/assistant/execution/nativeOperationExecution';
 import {
   assistantCancelExecutionPlanRequestSchema,
   assistantConfirmationRequestSchema,
@@ -97,6 +100,10 @@ function scope(req: Request): ExecutionActorScope {
 }
 
 function planDto(plan: ExecutionPlanRecord, executionStarted = false): AssistantExecutionPlan {
+  // A terminal receipt is not permission to reread reviewed rows, which may now be deleted or inaccessible.
+  if (plan.commandName === nativeReviewAction && ['succeeded', 'cancelled', 'invalidated', 'failed', 'expired'].includes(plan.status)) {
+    plan = {...plan, affectedRecords: [], preview: {title: 'Native operation', summary: `Reviewed operation: ${plan.status}.`, sideEffects: [], affectedRecords: []}};
+  }
   const status = plan.status as AssistantExecutionPlan["status"];
   const cancellationAvailable = ["draft", "resolving", "awaiting_input", "preview_ready", "awaiting_confirmation", "confirmed"].includes(status);
   const quoteInternalNote = plan.preview.quoteInternalNote;
@@ -123,6 +130,7 @@ function planDto(plan: ExecutionPlanRecord, executionStarted = false): Assistant
     commandVersion: plan.commandVersion, status, riskLevel: plan.riskLevel as AssistantExecutionPlan["riskLevel"],
     planVersion: plan.version, contextVersion: "v1", preview: {
       title: plan.preview.title, summary: plan.preview.summary,
+      ...(plan.preview.nativeReview ? {nativeReview: plan.preview.nativeReview} : {}),
       ...(plan.preview.purchasingReview ? { purchasingReview: plan.preview.purchasingReview } : {}),
       affectedEntities,
       sideEffects: plan.preview.sideEffects.map((description) => ({ label: "Planned side effect", description, affectedRecordCount: plan.affectedRecords.length, reversible: false })),
@@ -167,6 +175,7 @@ async function readReadinessResults(actor: ExecutionActorScope, planIds: string[
 }
 
 function safeError(res: Response, error: unknown) {
+  if (error instanceof StaffOperationError) return res.status(error.status).json({error: {code: 'native_operation_unavailable', message: 'The native operation is unavailable. Request a fresh review.', retryable: false}});
   if (error instanceof ExecutionPlanError) {
     if (error.code === "ASSISTANT_DISABLED") return res.status(503).json({ error: { code: "assistant_disabled", message: error.message, retryable: false } });
     const notFound = error.code === "PLAN_NOT_FOUND";
@@ -311,6 +320,11 @@ function reviewedProposal(registry: ReturnType<typeof createProductionAssistantC
   const parsed = z.object({ action: z.string() }).catchall(z.unknown()).safeParse(cards[0].plan);
   if (!parsed.success) throw freshProposal();
   const { action, ...fields } = parsed.data;
+  if (action === nativeReviewAction && conversation) {
+    const review = readNativeReview(parsed.data, {organizationId: conversation.organizationId, userId: conversation.userId, conversationId, turnId});
+    return {commandName: action, commandVersion: review.snapshot.version, arguments: review, native: review,
+      readiness: false, materialFingerprint: undefined, supersedeAwaitingProposal: undefined, reuseAwaitingPlan: false};
+  }
   const command = registry.get(action);
   if (!command || action === quoteInternalNoteCommandName) throw freshProposal(); // No supported single-note proposal producer.
   const readiness = action === physicalReadinessCommandName || action === productionCompletionCommandName;
@@ -342,6 +356,7 @@ function verifyPlan(plan: ExecutionPlanRecord, proposal: ReturnType<typeof revie
 }
 
 export function registerAssistantExecutionRoutes(app: Express, middleware: { isAuthenticated: RequestHandler; tenantContext: RequestHandler }, dependencies: AssistantExecutionRouteDependencies = {}): void {
+  const native = staffOperationsFor(app);
   const production = createProductionExecution();
   const service = dependencies.service ?? production.service;
   const compositeService = dependencies.compositeService ?? createQuoteInternalNoteCompositeExecutionService();
@@ -363,6 +378,11 @@ export function registerAssistantExecutionRoutes(app: Express, middleware: { isA
       });
       const conversationId = req.params.conversationId;
       const proposal = reviewedProposal(production.metadataRegistry, conversation, conversationId, input.turnId);
+      if (proposal.native) {
+        const prepared = await runNativeReview(native, staffActorFromRequest(req), conversationId, input.turnId, proposal.native, input.context);
+        if (prepared.kind !== 'prepared') throw freshProposal();
+        return res.status(201).json({success: true, data: {plan: planDto(prepared.plan), confirmationToken: prepared.token}});
+      }
       if (proposal.readiness && (input.context.entityType !== "order" || input.context.entityId !== proposal.arguments.preview.scope.orderId)) throw new ExecutionPlanError("CONTEXT_CHANGED", "Reopen the reviewed order before creating this plan.");
       const plan = await service.createPlan(actor, { conversationId, turnId: input.turnId, commandName: proposal.commandName, arguments: proposal.arguments, context: input.context,
         reuseAwaitingPlan: proposal.reuseAwaitingPlan, supersedeAwaitingProposal: proposal.supersedeAwaitingProposal });
@@ -373,6 +393,15 @@ export function registerAssistantExecutionRoutes(app: Express, middleware: { isA
   });
 
   const hasReadinessOutcome = (plan: ExecutionPlanRecord) => hasNativeOutcomeCommand(plan) && ["failed", "succeeded", "partially_failed"].includes(plan.status);
+  const isNativeHistory = (plan: ExecutionPlanRecord) => plan.commandName === nativeReviewAction && ['succeeded', 'cancelled', 'failed', 'invalidated', 'expired'].includes(plan.status);
+  async function authorizeNativeView(req: Request, plan: ExecutionPlanRecord) {
+    if (!plan.turnId) throw freshProposal();
+    const actor = staffActorFromRequest(req);
+    const review = readNativeReview(plan.sanitizedArguments, {...actor, conversationId: plan.conversationId, turnId: plan.turnId});
+    if (!actor.permissions.includes('assistant.internal_staff')) throw freshProposal();
+    if (isNativeHistory(plan)) await native.inspect(review.operation, actor);
+    else await native.preview(review.operation, actor, review.snapshot.input);
+  }
   const isExecutingIntake = (plan: ExecutionPlanRecord) => plan.commandName === productionIntakeCommandName && plan.status === "executing";
   async function restoredDtos(actor: ExecutionActorScope, plans: ExecutionPlanRecord[], conversation?: Awaited<ReturnType<DrizzleAssistantRepository["getConversation"]>>) {
     const ids = plans.filter(hasReadinessOutcome).map(plan => plan.id);
@@ -406,6 +435,7 @@ export function registerAssistantExecutionRoutes(app: Express, middleware: { isA
   async function restoredPlan(req: Request) {
     const actor = scope(req);
     const plan = await service.getPlan(actor, req.params.planId);
+    if (plan.commandName === nativeReviewAction) await authorizeNativeView(req, plan);
     if (!hasNativeOutcomeCommand(plan)) return (await restoredDtos(actor, [plan]))[0];
     // The individual lookup checks ownership; the conversation lookup also checks current command authority.
     const authorized = await service.listConversationPlans(actor, plan.conversationId);
@@ -418,8 +448,11 @@ export function registerAssistantExecutionRoutes(app: Express, middleware: { isA
       const actor = scope(req);
       const conversation = await conversationRepository.getConversation({ organizationId: actor.organizationId, userId: actor.userId, conversationId: req.params.conversationId });
       if (!conversation) throw new ExecutionPlanError("PLAN_NOT_FOUND", "Conversation plans are not available.");
-      const plans = await service.listConversationPlans(actor, req.params.conversationId);
-      return res.json({ success: true, data: await restoredDtos(actor, plans.filter(plan => hasReadinessOutcome(plan) || isExecutingIntake(plan) || plan.commandName === quoteDraftCreateCommandName || plan.commandName === quoteDraftUpdateCommandName), conversation) });
+      const plans = await service.listConversationPlans(actor, req.params.conversationId, async plan => {
+        if (!isNativeHistory(plan)) return false;
+        try { await authorizeNativeView(req, plan); return true; } catch { return false; }
+      });
+      return res.json({ success: true, data: await restoredDtos(actor, plans.filter(plan => isNativeHistory(plan) || hasReadinessOutcome(plan) || isExecutingIntake(plan) || plan.commandName === quoteDraftCreateCommandName || plan.commandName === quoteDraftUpdateCommandName), conversation) });
     } catch (error) { return safeError(res, error); }
   });
   app.get("/api/assistant/plans/:planId", ...guarded, async (req, res) => {
@@ -443,7 +476,14 @@ export function registerAssistantExecutionRoutes(app: Express, middleware: { isA
       const plan = await service.getPlan(actor, req.params.planId);
       if (!plan.turnId) throw freshProposal();
       const conversation = await conversationRepository.getConversation({ organizationId: actor.organizationId, userId: actor.userId, conversationId: plan.conversationId });
-      verifyPlan(plan, reviewedProposal(production.metadataRegistry, conversation, plan.conversationId, plan.turnId), plan.conversationId, plan.turnId);
+       const proposal = reviewedProposal(production.metadataRegistry, conversation, plan.conversationId, plan.turnId);
+       verifyPlan(plan, proposal, plan.conversationId, plan.turnId);
+       if (proposal.native) {
+         const result = await runNativeReview(native, staffActorFromRequest(req), plan.conversationId, plan.turnId, proposal.native, input.context,
+           {planId: plan.id, expectedVersion: input.expectedPlanVersion, token: input.confirmationToken});
+         if (result.kind !== 'executed') throw freshProposal();
+         return res.json({success: true, data: {plan: planDto(result.plan), result: result.result, accepted: true, executionStarted: Boolean(result.result)}});
+       }
       const result = await service.confirmAndExecute(actor, { planId: req.params.planId, expectedVersion: input.expectedPlanVersion, token: input.confirmationToken, context: input.context });
       return res.json({ success: true, data: { plan: planDto(result.plan, Boolean(result.result)), result: result.result ?? null, accepted: true, executionStarted: Boolean(result.result) } });
     } catch (error) {

@@ -379,6 +379,7 @@ export const assistantCustomerSummaryResultSchema = z.object({
  * name when that is part of the question, but tenant-wide reads deliberately
  * require no customer identifier. */
 export const assistantQuoteSearchInputSchema = z.object({
+  source: z.enum(["internal", "customer_quick_quote"]).optional(),
   customer: z.string().trim().min(1).max(240).optional(),
   quoteNumber: z.string().trim().min(1).max(64).optional(),
   lifecycle: z.enum(["open", "closed"]).optional(),
@@ -388,6 +389,7 @@ export const assistantQuoteSearchInputSchema = z.object({
     end: assistantIsoDateTimeSchema,
   }).strict().optional(),
   sort: z.enum(["newest", "oldest", "total_desc", "total_asc"]).optional(),
+  offset: z.number().int().min(0).max(2147483647).optional(),
   limit: z.number().int().min(1).max(20).optional(),
 }).strict().superRefine((value, ctx) => {
   if (value.lifecycle && value.status) {
@@ -1296,6 +1298,7 @@ export const assistantUndoAvailabilitySchema = z.object({
   expiresAt: assistantIsoDateTimeSchema.nullable(),
 }).strict();
 export const assistantExecutionPreviewSchema = z.object({
+  nativeReview: z.object({operation: z.string(), input: z.record(z.unknown()), details: z.record(z.unknown())}).strict().optional(),
   purchasingReview: purchasingReviewSchema.optional(),
   title: z.string().trim().min(1).max(240),
   summary: z.string().trim().min(1).max(2_000),

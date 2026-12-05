@@ -6,6 +6,8 @@ import { createOperatorCapabilityBindings, nonPortableOperations, type OperatorC
 import type { AssistantOperatorToolExecutor, AssistantOperatorTrustedContext } from './operatorRuntime';
 import { readInputJsonSchema } from './readToolDescriptor';
 import { canonicalCapabilityRegistry } from './canonicalCapabilityRegistry';
+import { StaffOperationError, type StaffOperationRegistry } from '../../operations';
+import { makeNativeOperationCard } from './execution/nativeOperationReview';
 
 const name = z.string().min(1).max(120);
 const discover = z.object({ query: z.string().max(120).optional(), offset: z.number().int().min(0).max(10000).optional(), limit: z.number().int().min(1).max(30).optional() }).strict();
@@ -21,6 +23,7 @@ const doors = [
 export function createCleanCapabilityGateway(options: {
   vision: boolean; writeAudit?: (event: AssistantToolExecutionAudit) => void | Promise<void>;
   bindings?: typeof createOperatorCapabilityBindings;
+  staffOperations?: StaffOperationRegistry;
 }): AssistantOperatorToolExecutor {
   const reads = new AssistantOrchestrationService(createStage2AssistantToolAdapters(), options.writeAudit);
   const bindings = (options.bindings ?? createOperatorCapabilityBindings)(options);
@@ -56,12 +59,18 @@ export function createCleanCapabilityGateway(options: {
       const rejected = { toolName, status: 'rejected' as const, warning: 'The operation is unavailable or the gateway arguments are invalid.' };
       const success = (data: Record<string, unknown>) => ({ toolName, status: 'succeeded' as const, result: { status: 'succeeded' as const, data } });
       if (!context.permissions.includes('assistant.internal_staff')) return { toolName, status: 'permission_denied' };
+      const staff = options.staffOperations;
+      const actor = { ...context.scope, organizationRole: context.actor.organizationRole ?? null, email: context.actor.email, permissions: context.permissions };
+      // A migrated operation is exclusively governed by its native policy, even
+      // if an older projection had the same name and would have allowed access.
+      const nativeIds = new Set(staff?.coverage().map(op => op.id));
       if (toolName === 'application.discover') {
         const parsed = discover.safeParse(args);
         if (!parsed.success) return rejected;
         const { query = '', offset = 0, limit = 20 } = parsed.data;
         const terms = query.toLowerCase().split(/[\s./_-]+/).filter(Boolean);
-        const matches = Array.from(operations.values()).filter(op => op.permitted(context) && terms.every(t => `${op.name} ${op.description}`.toLowerCase().includes(t)));
+        const native = staff ? (await staff.discover(actor)).map(op => ({name: op.id, kind: op.kind === 'protected' ? 'preparation' : 'read', description: op.description})) : [];
+        const matches = [...native, ...Array.from(operations.values()).filter(op => !nativeIds.has(op.name) && op.permitted(context))].filter(op => terms.every(t => `${op.name} ${op.description}`.toLowerCase().includes(t)));
         const exclusions = [
           ...nonPortableOperations.filter(b => b.grants.every(p => context.permissions.includes(p))).map(({ name, reason }) => ({ name, reason })),
         ];
@@ -74,6 +83,27 @@ export function createCleanCapabilityGateway(options: {
         return success({ operations: matches.slice(offset, offset + limit).map(({ name, description, kind }) => ({ name, description, kind })), total, nextOffset: offset + limit < Math.max(total, gaps.length) ? offset + limit : null, unavailable: gaps.slice(offset, offset + limit) });
       }
       if (toolName !== 'application.inspect' && toolName !== 'application.dispatch') return rejected;
+      if (staff && typeof args.operation === 'string' && nativeIds.has(args.operation)) {
+        const id = args.operation;
+        try {
+          if (toolName === 'application.inspect') {
+            if (!inspect.safeParse(args).success) return rejected;
+            const spec = await staff.inspect(id, actor);
+            return success({...spec, name: id, kind: spec.kind === 'protected' ? 'preparation' : 'read', confirmation: spec.kind === 'protected' ? 'GO after review' : 'not_required'});
+          }
+          const parsed = dispatch.safeParse(args);
+          if (!parsed.success) return rejected;
+          if (staff.kindOf(id) === 'read') {
+            const data = await staff.read(id, actor, parsed.data.arguments);
+            return { toolName: id, status: 'succeeded', result: { status: 'succeeded', data } };
+          }
+          const preview = await staff.preview(id, actor, parsed.data.arguments);
+          return { toolName: id, status: 'succeeded', presentation: { cards: [makeNativeOperationCard(id, preview)] } };
+        } catch (err) {
+          if (err instanceof StaffOperationError) return {toolName: id, status: err.status === 403 ? 'permission_denied' : 'rejected', warning: err.message};
+          return {toolName: id, status: 'failed', warning: 'PrintersHero could not complete this request. Check the inputs or try again.'};
+        }
+      }
       const op = typeof args.operation === 'string' && operations.get(args.operation);
       if (!op || !op.permitted(context)) return rejected;
       if (toolName === 'application.inspect') return inspect.safeParse(args).success ? success({ name: op.name, kind: op.kind, description: op.description, ...await op.inspect(context) }) : rejected;

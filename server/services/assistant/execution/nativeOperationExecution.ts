@@ -1,0 +1,77 @@
+import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import { and, eq } from 'drizzle-orm';
+import { aiConfirmations, aiMessages, organizationAiSettings, organizations, userOrganizations } from '@shared/schema';
+import type { AssistantContextEnvelope } from '@shared/assistantContracts';
+import { db } from '../../../db';
+import type { StaffOperationActor, StaffOperationRegistry } from '../../../operations';
+import { DrizzleAssistantExecutionRepository } from '../../../storage/assistantExecution.repo';
+import { ExecutionPlanningService } from './executionPlanningService';
+import { nativeReviewAction, normalizeNativeSnapshot, readNativeReview, type NativeReview } from './nativeOperationReview';
+import { ExecutionPlanError, type ExecutionCommandDefinition } from './types';
+
+export async function runNativeReview(registry: StaffOperationRegistry, actor: StaffOperationActor, conversationId: string, turnId: string,
+  review: NativeReview, context: AssistantContextEnvelope, confirmation?: {planId: string; token: string; expectedVersion: number}) {
+  const stale = () => new ExecutionPlanError('PLAN_STALE', 'The operation or its reviewed state changed. Request a fresh proposal.');
+  return db.transaction(async tx => {
+    const owner = {...actor, conversationId, turnId};
+    const scope = {...actor, environment: process.env.NODE_ENV ?? 'development'};
+    const [membership] = await tx.select({role: userOrganizations.role}).from(userOrganizations)
+      .innerJoin(organizations, eq(organizations.id, userOrganizations.organizationId)).where(and(
+        eq(userOrganizations.organizationId, actor.organizationId), eq(userOrganizations.userId, actor.userId),
+        eq(organizations.deleteState, 'active'), eq(organizations.isArchived, false))).for('share');
+    if (!membership || membership.role.toLowerCase() !== actor.organizationRole?.toLowerCase() || !actor.permissions.includes('assistant.internal_staff')) {
+      throw new ExecutionPlanError('PERMISSION_CHANGED', 'Your staff authority changed.');
+    }
+    const [enabled] = await tx.select({master: organizationAiSettings.isEnabled, assistant: organizationAiSettings.assistantEnabled}).from(organizationAiSettings)
+      .where(eq(organizationAiSettings.orgId, actor.organizationId)).for('share');
+    if (!enabled?.master || !enabled.assistant) throw new ExecutionPlanError('ASSISTANT_DISABLED', 'The assistant is disabled.');
+    const messages = await tx.select({role: aiMessages.role, cards: aiMessages.structuredCards}).from(aiMessages).where(and(
+      eq(aiMessages.orgId, actor.organizationId), eq(aiMessages.actorUserId, actor.userId), eq(aiMessages.conversationId, conversationId), eq(aiMessages.turnId, turnId))).for('share');
+    const replies = messages.filter(m => m.role === 'assistant');
+    const cards = replies.flatMap(m => m.cards.filter(c => c.kind === 'action_proposal' || c.kind === 'action_plan'));
+    if (replies.length !== 1 || messages.filter(m => m.role === 'user').length !== 1 || cards.length !== 1 || cards[0].kind !== 'action_proposal' ||
+      !isDeepStrictEqual(readNativeReview(cards[0].plan, owner), review)) throw stale();
+
+    const current = async () => {
+      const actual = await registry.preview(review.operation, actor, review.snapshot.input, tx);
+      if (!isDeepStrictEqual(normalizeNativeSnapshot(actual), review.snapshot)) throw stale();
+    };
+    const presentation = {title: review.operation, summary: review.snapshot.preview.summary,
+      nativeReview: {operation: review.operation, input: review.snapshot.input, details: review.snapshot.preview.details}, sideEffects: review.snapshot.effects, affectedRecords: []};
+    const command: ExecutionCommandDefinition = {
+      name: nativeReviewAction, version: review.snapshot.version, requiredPermissions: ['assistant.internal_staff'], riskLevel: 'high',
+      testOnly: false, confirmationTtlMs: 10 * 60_000, maxAffectedRecords: 0,
+      buildPreview: async () => ({arguments: review, preview: presentation}),
+      revalidate: async () => { await current(); return {valid: true}; },
+      execute: async () => {
+        await registry.execute(review.operation, actor, review.snapshot.input, tx);
+        const summary = `Completed ${review.operation}.`;
+        return {status: 'succeeded', summary, steps: [{commandName: review.operation, commandVersion: review.snapshot.version, status: 'succeeded', summary}]};
+      },
+    };
+    const repo = new DrizzleAssistantExecutionRepository(tx);
+    const service = new ExecutionPlanningService(repo, {get: name => name === nativeReviewAction ? command : undefined, list: () => [command]}, {allowProductionExecution: true, savedNativeCommand: command});
+    let plan = await repo.get(scope, review.proposalId);
+    if (plan && (plan.commandName !== nativeReviewAction || plan.commandVersion !== review.snapshot.version || plan.turnId !== turnId ||
+      plan.conversationId !== conversationId || !isDeepStrictEqual(plan.sanitizedArguments, review) || !isDeepStrictEqual(plan.preview, presentation))) throw stale();
+    if (confirmation) {
+      if (!plan || confirmation.planId !== plan.id) throw stale();
+      // A native proposal is immutable. v1 is the initial preview and v2 the only issued review.
+      if (confirmation.expectedVersion !== 2 || (plan.status !== 'succeeded' && confirmation.expectedVersion !== plan.version)) throw stale();
+      if (plan.status === 'succeeded') {
+        // A receipt may describe a row no longer present. Verify the consumed token, context, and current operation access before replay.
+        await registry.inspect(review.operation, actor);
+        const [used] = await tx.select({id: aiConfirmations.id}).from(aiConfirmations).where(and(eq(aiConfirmations.planId, plan.id),
+          eq(aiConfirmations.orgId, actor.organizationId), eq(aiConfirmations.userId, actor.userId), eq(aiConfirmations.status, 'used'),
+          eq(aiConfirmations.tokenHash, createHash('sha256').update(confirmation.token).digest('hex'))));
+        if (!used || plan.contextHash !== createHash('sha256').update(JSON.stringify(context)).digest('hex')) throw stale();
+      }
+      return {kind: 'executed' as const, ...await service.confirmAndExecute(scope, {...confirmation, context})};
+    }
+    await current();
+    plan ??= await service.createPlan(scope, {conversationId, turnId, nativeReviewPlanId: review.proposalId, context, arguments: review, commandName: nativeReviewAction});
+    if (!['preview_ready', 'awaiting_confirmation'].includes(plan.status) || plan.contextHash !== createHash('sha256').update(JSON.stringify(context)).digest('hex')) throw stale();
+    return {kind: 'prepared' as const, ...await service.issueConfirmation(scope, plan.id, plan.version)};
+  }, {isolationLevel: 'serializable'});
+}

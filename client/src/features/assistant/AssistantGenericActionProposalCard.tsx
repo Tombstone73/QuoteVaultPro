@@ -57,6 +57,13 @@ export function toGenericActionProposal(card: unknown, supportingCards: unknown[
   const cardRecord = record(card); if (!cardRecord || text(cardRecord.kind) !== "action_proposal") return null;
   const proposal = record(cardRecord.proposal) ?? record(cardRecord.plan) ?? cardRecord;
   const command = text(proposal.action); const turnId = text(proposal.turnId) ?? text(cardRecord.turnId);
+  if (command === 'native.reviewed_operation' && turnId && /^[a-f0-9]{64}$/.test(text(proposal.proposalFingerprint) ?? '')) {
+    const operation = text(proposal.operation); const snapshot = record(proposal.snapshot);
+    if (!operation || !snapshot || !record(snapshot.input) || !record(record(snapshot.preview)?.details)) return null;
+    const parameters = [{label: 'Input', value: JSON.stringify(snapshot.input)}, {label: 'Reviewed details', value: JSON.stringify(record(snapshot.preview)?.details)},
+      ...(Array.isArray(snapshot.effects) ? snapshot.effects.filter((value): value is string => typeof value === 'string').map(value => ({label: 'Expected effect', value})) : [])];
+    return {turnId, command, humanAction: operation, title: operation, summary: text(record(snapshot.preview)?.summary), sourceLinks: [], affectedEntities: [], parameters, riskLevel: null, warnings: []};
+  }
   if (!command || !turnId || !genericActionCommands.has(command as never)) return null;
   const sessionKey = command === "products.update_existing_product" ? "productId" : command.startsWith("materials.") ? "proposalFingerprint" : command.startsWith("customers.") || command.startsWith("contacts.") ? "crmIntakeSessionId" : command.startsWith("orders.") || command === "quotes.convert_to_order" ? "orderIntakeSessionId" : command.startsWith("production.") ? "productionIntakeSessionId" : command.startsWith("fulfillment.") ? "fulfillmentIntakeSessionId" : command.startsWith("billing.") ? "billingIntakeSessionId" : "paymentIntakeSessionId";
   const fingerprint = text(proposal.proposalFingerprint);

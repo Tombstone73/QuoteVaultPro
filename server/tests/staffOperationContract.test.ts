@@ -1,0 +1,84 @@
+import express, { type Express } from 'express';
+import request from 'supertest';
+import { jest } from '@jest/globals';
+import type { AssistantOperatorTrustedContext } from '../services/assistant/operatorRuntime';
+import { z } from 'zod';
+import { defineStaffProtected, defineStaffRead, staffActorFromRequest, staffOperationsFor,
+  type StaffOperationActor, type StaffOperationTransaction } from '../operations';
+
+const owner: StaffOperationActor = { organizationId: 'north', userId: 'staff', organizationRole: 'owner', permissions: [] };
+const member = { ...owner, organizationRole: 'member' };
+const base = { id: 'sample.show', description: 'View one staff record',
+  transports: [{ method: 'GET', path: '/api/sample/:id' }] as const,
+  input: z.object({ id: z.string() }).strict(), available: (a: StaffOperationActor) => a.organizationRole === 'owner',
+  authorize(a: StaffOperationActor, { id }: { id: string }) { if (id !== a.organizationId) throw new Error('Missing row'); } };
+
+// A native module: no gateway imports or separate registration hook.
+function mount(app: Express) {
+  const registry = staffOperationsFor(app);
+  registry.register(defineStaffRead({ ...base, choices: a => ({ ids: [a.organizationId] }), read: (a,input) => ({ id: input.id, by: a.userId }) }));
+  app.get('/api/sample/:id', async (req, res, next) => {
+    try { res.json(await registry.read(base.id, staffActorFromRequest(req), req.params)); } catch (err) { next(err); }
+  });
+}
+
+test('a late native route is discoverable and callable through the existing gateway without another binding', async () => {
+  jest.unstable_mockModule('../db', () => ({ db: {}, pool: {}, hasQuoteAttachmentPagesTable: () => false, hasPageCountStatusColumn: () => false }));
+  const { createCleanCapabilityGateway } = await import('../services/assistant/cleanCapabilityGateway');
+  const app = express();
+  const gateway = createCleanCapabilityGateway({ vision: false, staffOperations: staffOperationsFor(app) });
+  mount(app);
+  const context = { scope: { organizationId: owner.organizationId, userId: owner.userId }, actor: { userId: owner.userId, email: null, organizationRole: owner.organizationRole },
+    permissions: ['assistant.internal_staff'], conversationId: 'conv', correlationId: 'turn', goal: 'Inspect sample', context: { route: '/' } } as AssistantOperatorTrustedContext;
+  const discovery = await gateway.execute({ toolName: 'application.discover', arguments: { query: base.id }, context });
+  expect(discovery.result?.data).toMatchObject({ operations: [{ name: base.id }] });
+  const observation = await gateway.execute({ toolName: 'application.dispatch', arguments: { operation: base.id, arguments: { id: 'north' } }, context });
+  expect(observation.result?.data).toEqual({ by: owner.userId, id: 'north' });
+});
+
+test.each([true, false])('native module registered once; consumer captured before mount: %s', async early => {
+  const app = express();
+  app.use((req, _res, next) => { req.user = { id: owner.userId }; req.organizationId = owner.organizationId; req.orgRole = 'owner'; next(); });
+  const earlyConsumer = early ? staffOperationsFor(app) : undefined;
+  mount(app);
+  const consumer = earlyConsumer ?? staffOperationsFor(app);
+  expect((await consumer.discover(owner)).map(x => x.id)).toEqual([base.id]);
+  expect(consumer.coverage()).toEqual([{ id: base.id, transports: base.transports }]);
+  expect(await consumer.inspect(base.id, owner)).toMatchObject({ inputSchema: { additionalProperties: false }, choices: { ids: ['north'] } });
+  const native = await request(app).get('/api/sample/north').expect(200);
+  expect(await consumer.read(base.id, owner, { id: 'north' })).toEqual(native.body);
+  expect(await staffOperationsFor(express()).discover(owner)).toEqual([]);
+  expect(() => mount(app)).toThrow('Duplicate');
+});
+
+test('inspect, discovery, row and argument checks fail closed', async () => {
+  const app = express(); mount(app); const ops = staffOperationsFor(app);
+  expect(await ops.discover(member)).toEqual([]);
+  await expect(ops.inspect(base.id, member)).rejects.toMatchObject({ status: 404 });
+  await expect(ops.read(base.id, member, {})).rejects.toMatchObject({ status: 404 });
+  await expect(ops.discover({ ...owner, organizationRole: null })).rejects.toMatchObject({ status: 403 });
+  await expect(ops.read(base.id, owner, { id: 'south' })).rejects.toThrow('Missing row');
+  await expect(ops.read(base.id, owner, { id: 'north', organizationId: 'south' })).rejects.toMatchObject({ status: 400 });
+  expect(() => ops.register(defineStaffRead({ ...base, id: 'unsafe', input: z.object({ id: z.string(), rows: z.array(z.object({})) }).strict(), read: () => null }))).toThrow('strict');
+});
+
+test('preview never executes; execution validates current row state inside the supplied transaction', async () => {
+  const ops = staffOperationsFor(express());
+  const tx = {} as StaffOperationTransaction;
+  let open = true; let writes = 0;
+  ops.register(defineStaffProtected({ ...base, id: 'sample.close', version: '1', effects: ['Close record'],
+    transports: [{ method: 'POST', path: '/api/sample/:id/close' }],
+    authorize(a, input, context) { base.authorize(a, input); if (context) expect(context).toBe(tx); if (!open) throw new Error('Already closed'); },
+    preview(_a, input, context) { expect(context).toBe(tx); return { summary: 'Close record', details: { target: input.id, updated: new Date(0) }, revision: 'row-v4' }; },
+    execute(_a, _input, context) { expect(context).toBe(tx); writes++; open = false; return writes; } }));
+  const args = { id: 'north' };
+  expect(await ops.preview('sample.close', owner, args, tx)).toEqual({ version: '1', effects: ['Close record'], revision: 'row-v4', input: args,
+    preview: { summary: 'Close record', details: { target: 'north', updated: '1970-01-01T00:00:00.000Z' } } });
+  expect(writes).toBe(0);
+  await expect(ops.read('sample.close', owner, args)).rejects.toThrow('not a read');
+  await expect(ops.execute('sample.close', owner, args, undefined!)).rejects.toThrow('transaction');
+  await expect(ops.execute('sample.close', member, args, tx)).rejects.toMatchObject({ status: 404 });
+  await ops.execute('sample.close', owner, args, tx);
+  await expect(ops.execute('sample.close', owner, args, tx)).rejects.toThrow('Already closed');
+  expect(writes).toBe(1);
+});

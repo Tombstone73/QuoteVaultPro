@@ -40,6 +40,7 @@ export interface ExecutionAffectedRecord {
 }
 
 export interface ExecutionPlanPreview {
+  nativeReview?: {operation: string; input: Record<string, unknown>; details: Record<string, unknown>};
   purchasingReview?: {label:string; value:string}[];
   title: string;
   summary: string;
@@ -231,6 +232,7 @@ export interface ExecutionConfirmationRecord {
 }
 
 export interface ExecutionStepResult {
+  commandVersion?: string;
   commandName: string;
   status: "succeeded" | "failed" | "skipped";
   summary: string;

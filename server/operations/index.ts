@@ -1,0 +1,187 @@
+import type { Express, Request } from 'express';
+import { z } from 'zod';
+import { zodToJsonSchema } from 'zod-to-json-schema';
+import { normalizeOrganizationRole, resolveOrganizationRoleAuthority } from '@shared/organizationRoleAuthority';
+import type { db } from '../db';
+
+export type StaffOperationTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+export interface StaffOperationActor {
+  readonly organizationId: string;
+  readonly userId: string;
+  readonly organizationRole: string | null;
+  readonly permissions: readonly string[];
+  readonly email?: string | null;
+  readonly ipAddress?: string | null;
+  readonly userAgent?: string | null;
+}
+
+export class StaffOperationError extends Error {
+  constructor(readonly status: number, message: string) { super(message); }
+}
+
+/** Only call after staff authentication and tenantContext. No role, org, or grants from request input. */
+export function staffActorFromRequest(req: Request & { user?: unknown; actorOrgRole?: string }): StaffOperationActor {
+  const user = req.user as { id?: string; claims?: { sub?: string }; email?: string; accountType?: string; role?: string } | undefined;
+  const userId = user?.id ?? user?.claims?.sub;
+  const authority = resolveOrganizationRoleAuthority(req.actorOrgRole ?? req.orgRole);
+  if (!userId || !req.organizationId || user?.accountType === 'PORTAL_CUSTOMER' || user?.role === 'customer' || !authority.role ||
+    (user?.id && user.claims?.sub && user.id !== user.claims.sub)) {
+    throw new StaffOperationError(403, 'Staff organization context required');
+  }
+  return { organizationId: req.organizationId, userId, organizationRole: authority.role,
+    permissions: authority.grants, email: user?.email ?? null, ipAddress: req.ip ?? null, userAgent: req.get('user-agent') ?? null };
+}
+
+type Result<T> = T | Promise<T>;
+export type StaffOperationTransport = { method: 'GET' | 'POST' | 'PATCH' | 'DELETE' | 'PUT'; path: string };
+type Schema = z.ZodType<Record<string, unknown>, z.ZodTypeDef, any>;
+type Policy<S extends Schema> = {
+  id: string;
+  description: string;
+  transports: readonly StaffOperationTransport[];
+  input: S;
+  available(actor: StaffOperationActor, tx?: StaffOperationTransaction): Result<boolean>;
+  /** Throw if the target is inaccessible or its current state forbids this operation. */
+  authorize(actor: StaffOperationActor, input: z.output<S>, tx?: StaffOperationTransaction): Result<void>;
+  choices?(actor: StaffOperationActor): Result<Record<string, unknown>>;
+};
+type Read<S extends Schema> = Policy<S> & {
+  read(actor: StaffOperationActor, input: z.output<S>): Result<unknown>;
+};
+type Preview = { summary: string; details: Record<string, unknown> };
+type Protected<S extends Schema> = Policy<S> & {
+  version: string;
+  effects: readonly string[];
+  preview(actor: StaffOperationActor, input: z.output<S>, tx?: StaffOperationTransaction): Result<Preview & { revision: string }>;
+  execute(actor: StaffOperationActor, input: z.output<S>, tx: StaffOperationTransaction): Result<unknown>;
+};
+export function defineStaffRead<S extends Schema>(definition: Read<S>) { return { ...definition, kind: 'read' as const }; }
+export function defineStaffProtected<S extends Schema>(definition: Protected<S>) { return { ...definition, kind: 'protected' as const }; }
+type Operation = ReturnType<typeof defineStaffRead> | ReturnType<typeof defineStaffProtected>;
+export type StaffOperationPreview = { version: string; revision: string; effects: string[]; input: Record<string, unknown>; preview: Preview };
+
+// Reject stripping/passthrough objects, arbitrary records and opaque input nodes even inside arrays or unions.
+function checkSchema(schema: z.ZodTypeAny, root = false): void {
+  if (schema instanceof z.ZodEffects && schema._def.effect.type === 'refinement') return checkSchema(schema.innerType(), root);
+  if (schema instanceof z.ZodObject) {
+    if (schema._def.unknownKeys !== 'strict' || !(schema._def.catchall instanceof z.ZodNever)) throw new Error('Staff operation objects must be strict');
+    for (const child of Object.values<z.ZodTypeAny>(schema.shape)) checkSchema(child);
+    return;
+  }
+  if (!root) {
+    if (schema instanceof z.ZodOptional || schema instanceof z.ZodNullable) return checkSchema(schema.unwrap());
+    if (schema instanceof z.ZodDefault) return checkSchema(schema.removeDefault());
+    if (schema instanceof z.ZodArray) return checkSchema(schema.element);
+    if (schema instanceof z.ZodUnion || schema instanceof z.ZodDiscriminatedUnion) {
+      for (const option of schema.options) checkSchema(option);
+      return;
+    }
+    if (schema instanceof z.ZodString || schema instanceof z.ZodBoolean || schema instanceof z.ZodNumber ||
+      schema instanceof z.ZodLiteral || schema instanceof z.ZodNull || schema instanceof z.ZodEnum || schema instanceof z.ZodNativeEnum) return;
+  }
+  throw new Error(`Unsupported staff operation input type: ${schema._def.typeName}`);
+}
+
+function summary(op: Operation) {
+  return { id: op.id, kind: op.kind, description: op.description, effects: op.kind === 'protected' ? [...op.effects] : [] };
+}
+
+// Stored reviews travel through JSONB. Compare the same representation during preparation and confirmation.
+function reviewRecord(record: Record<string, unknown>): Record<string, unknown> {
+  return JSON.parse(JSON.stringify(record, function (key, value) {
+    const original = this[key];
+    if (original instanceof Date) return original.toISOString();
+    if (value === null || typeof value === 'string' || typeof value === 'boolean' || Number.isFinite(value)) return value;
+    if (value === undefined && !Array.isArray(this)) return undefined;
+    if (original === value && (Array.isArray(value) || (value && typeof value === 'object' &&
+      (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null)))) return value;
+    throw new Error('Protected operation review contains a non-JSON value');
+  }));
+}
+
+function requireActor(actor: StaffOperationActor) {
+  if (!actor?.organizationId?.trim() || !actor.userId?.trim() || !normalizeOrganizationRole(actor.organizationRole)) {
+    throw new StaffOperationError(403, 'Staff organization context required');
+  }
+}
+
+export class StaffOperationRegistry {
+  private readonly operations = new Map<string, Operation>();
+
+  register(op: Operation) {
+    if (!/^[a-z][a-zA-Z0-9_.-]*$/.test(op.id) || !op.description.trim()) throw new Error('Invalid staff operation metadata');
+    if (this.operations.has(op.id)) throw new Error(`Duplicate staff operation: ${op.id}`);
+    checkSchema(op.input, true);
+    if (!op.transports?.length || op.transports.some(t => !t.path.startsWith('/api/') || !['GET', 'POST', 'PATCH', 'DELETE', 'PUT'].includes(t.method))) {
+      throw new Error(`Staff operation ${op.id} must identify its native transport`);
+    }
+    if (op.kind === 'protected' && (!op.version.trim() || !op.effects.length || op.effects.some(e => !e.trim()))) {
+      throw new Error(`Protected operation ${op.id} must declare a version and effects`);
+    }
+    this.operations.set(op.id, Object.freeze(op.kind === 'protected' ? { ...op, effects: Object.freeze([...op.effects]) } : { ...op }));
+  }
+
+  /** Composition diagnostics only; not a caller-facing discovery surface. */
+  kindOf(id: string) { return this.operations.get(id)?.kind; }
+
+  coverage() {
+    return Array.from(this.operations.values(), op => ({ id: op.id, transports: op.transports.map(t => ({ ...t })) }));
+  }
+
+  async discover(actor: StaffOperationActor) {
+    requireActor(actor);
+    const visible = [];
+    for (const op of Array.from(this.operations.values())) if (await op.available(actor)) visible.push(summary(op));
+    return visible.sort((a, b) => a.id.localeCompare(b.id));
+  }
+
+  private async lookup(id: string, actor: StaffOperationActor, tx?: StaffOperationTransaction) {
+    requireActor(actor);
+    const op = this.operations.get(id);
+    if (!op || !(await op.available(actor, tx))) throw new StaffOperationError(404, 'Staff operation unavailable');
+    return op;
+  }
+
+  async inspect(id: string, actor: StaffOperationActor) {
+    const op = await this.lookup(id, actor);
+    return { ...summary(op), inputSchema: zodToJsonSchema(op.input), choices: await op.choices?.(actor) ?? {} };
+  }
+
+  private async authorizedInput(op: Operation, actor: StaffOperationActor, raw: unknown, tx?: StaffOperationTransaction) {
+    const parsed = await op.input.safeParseAsync(raw);
+    if (!parsed.success) throw new StaffOperationError(400, parsed.error.message);
+    await op.authorize(actor, parsed.data, tx);
+    return parsed.data;
+  }
+
+  async read(id: string, actor: StaffOperationActor, raw: unknown) {
+    const op = await this.lookup(id, actor);
+    if (op.kind !== 'read') throw new StaffOperationError(400, 'Operation is not a read');
+    return op.read(actor, await this.authorizedInput(op, actor, raw));
+  }
+
+  async preview(id: string, actor: StaffOperationActor, raw: unknown, tx?: StaffOperationTransaction): Promise<StaffOperationPreview> {
+    const op = await this.lookup(id, actor, tx);
+    if (op.kind !== 'protected') throw new StaffOperationError(400, 'Operation is not protected');
+    const input = await this.authorizedInput(op, actor, raw, tx);
+    const { revision, summary, details } = await op.preview(actor, input, tx);
+    if (!revision?.trim() || !summary?.trim() || !details || Array.isArray(details) || typeof details !== 'object') throw new Error('Invalid protected operation preview');
+    return { version: op.version, revision, input: reviewRecord(input), preview: { summary, details: reviewRecord(details) }, effects: [...op.effects] };
+  }
+
+  /** For authenticated native routes and the confirmed review transaction only. */
+  async execute(id: string, actor: StaffOperationActor, raw: unknown, tx: StaffOperationTransaction) {
+    if (!tx) throw new Error('Protected execution requires a transaction');
+    const op = await this.lookup(id, actor, tx);
+    if (op.kind !== 'protected') throw new StaffOperationError(400, 'Operation is not protected');
+    return op.execute(actor, await this.authorizedInput(op, actor, raw, tx), tx);
+  }
+}
+
+// A live registry on the application, never a process-global catalog or an import-time registration.
+const registryKey = Symbol.for('printershero.staffOperations');
+export function staffOperationsFor(app: Express): StaffOperationRegistry {
+  const owner = app as Express & { [registryKey]?: StaffOperationRegistry };
+  if (!Object.hasOwn(owner, registryKey)) Object.defineProperty(owner, registryKey, { value: new StaffOperationRegistry() });
+  return owner[registryKey]!;
+}

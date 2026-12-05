@@ -171,6 +171,8 @@ function mayPersistTrustedObservation(toolName: string): boolean {
   return !toolName.startsWith("analytics.");
 }
 
+import type { StaffOperationRegistry } from '../../operations';
+
 export class AssistantService {
   constructor(
     private readonly repo: AssistantRepository,
@@ -178,6 +180,7 @@ export class AssistantService {
     private readonly operatorDecisionProvider: (organizationId: string, resolver: Pick<typeof aiProviderResolver, "resolveProvider">) => AssistantOperatorDecisionProvider =
       (organizationId, resolver) => new CleanAssistantOperatorDecisionProvider(organizationId, undefined, resolver),
     private readonly operatorProviderResolver: Pick<typeof aiProviderResolver, "resolveProvider"> = aiProviderResolver,
+    private readonly staffOperations?: StaffOperationRegistry,
   ) {}
 
   async getCapabilities(scope: AssistantScope, actor?: AssistantActor) {
@@ -186,6 +189,15 @@ export class AssistantService {
     const writeFrameworkEnabled = Boolean(resolved.enabled && resolved.toolsEnabled);
     const { readTools, preparationTools } = writeFrameworkEnabled
       ? await getAssistantCapabilityProjection(actor?.permissions ?? []) : { readTools: [], preparationTools: [] };
+    if (writeFrameworkEnabled && actor?.permissions?.includes('assistant.internal_staff') && this.staffOperations) {
+      const mounted = new Set(this.staffOperations.coverage().map(op => op.id));
+      for (const list of [readTools, preparationTools]) {
+        for (let i = list.length - 1; i >= 0; --i) if (mounted.has(list[i])) list.splice(i, 1);
+      }
+      for (const op of await this.staffOperations.discover({...scope, ...actor, permissions: actor.permissions, organizationRole: actor.organizationRole ?? null})) {
+        (op.kind === 'read' ? readTools : preparationTools).push(op.id);
+      }
+    }
     const readToolsEnabled = readTools.length > 0;
     const writeActionsEnabled = preparationTools.length > 0;
     return {
@@ -343,7 +355,7 @@ export class AssistantService {
     const resolved = { provider: config?.provider ?? null, model: config?.model ?? null, evidence };
     if (!config?.enabled) return this.persistOperatorResponse(input, { response: ASSISTANT_UNAVAILABLE_REPLY, status: "failed", errorCode: "operator_unavailable", cards: [{kind: "provider_unavailable", title: "Provider unavailable", summary: ASSISTANT_UNAVAILABLE_REPLY, sourceLinks: [], toolStatus: "failed"}], audits: [] }, resolved);
     const audits: AssistantToolExecutionAudit[] = [];
-    const gateway = createCleanCapabilityGateway({ vision: resolveAiProviderCapabilities(config).vision, writeAudit: audit => { audits.push(audit); } });
+    const gateway = createCleanCapabilityGateway({ vision: resolveAiProviderCapabilities(config).vision, staffOperations: this.staffOperations, writeAudit: audit => { audits.push(audit); } });
     const runtime = new CleanAssistantOperatorRuntime(this.operatorDecisionProvider(scope.organizationId, { resolveProvider: async () => config }), gateway);
     const sourceKey = (ids: readonly string[]) => JSON.stringify([...ids].sort());
     const sourceChanged = lastEvidence && sourceKey(attachmentIds) !== sourceKey(lastEvidence.attachmentIds);

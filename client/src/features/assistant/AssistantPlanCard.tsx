@@ -77,6 +77,7 @@ export type AssistantPlanCardModel = {
   } | null;
   affectedEntities: Array<{ id: string; type: string; label: string; href: string | null }>;
   sideEffects: string[];
+  nativeReview?: {operation: string; input: Record<string, unknown>; details: Record<string, unknown>};
   purchasingReview?: Array<{label:string; value:string}>;
   missingInformation: string[];
   undo: { available: boolean; label: string | null; expiresAt: string | null } | null;
@@ -512,8 +513,11 @@ export function toAssistantPlanCardModel(card: unknown): AssistantPlanCardModel 
   const completedOrderPath = asText(completedOrder?.sourceLink);
   const completedQuote = asRecord(executionDetails?.quote);
   const completedQuotePath = asText(completedQuote?.sourceLink);
+  const native = asRecord(previewRecord?.nativeReview);
+  const operation = asText(native?.operation), input = asRecord(native?.input), details = asRecord(native?.details);
   return {
     id,
+    nativeReview: action === 'native.reviewed_operation' && operation && input && details ? {operation, input, details} : undefined,
     title: asText(cardRecord.title) ?? asText(plan.title) ?? "Proposed action",
     action,
     status: asText(plan.status) ?? asText(cardRecord.status) ?? "preview_ready",
@@ -815,7 +819,7 @@ export function AssistantPlanCard({
   };
   const actionLabel = plan.quoteInternalNote ? "Add internal quote note" : isPbv2PricingEdit ? (plan.pbv2PricingEdit?.kind === "matrix" ? "Replace inactive pricing matrix" : "Replace inactive quantity tiers") : isCloneInactiveDraft ? "Clone to inactive product draft" : isConfigurableProduct ? "Create configurable inactive product draft" : isProductPricingRollback ? "Roll back product pricing" : isProductPricingChangeSet ? "Adjust product pricing" : isQuoteDraftUpdate ? "Update draft quote" : isQuoteDraft ? "Create draft quote" : isProductDraftUpdate ? "Update inactive product draft" : isCanonicalProductDraft ? "Create canonical inactive product draft" : isProductDraft ? "Create inactive product draft" : genericActionLabel ?? "Proposed action";
   const goLabel = isPbv2PricingEdit ? (plan.pbv2PricingEdit?.kind === "matrix" ? "GO replace inactive matrix" : "GO replace inactive quantity tiers") : isCloneInactiveDraft ? "GO clone inactive draft" : isConfigurableProduct ? "GO create configurable inactive draft" : isProductPricingRollback ? "GO roll back product pricing" : isProductPricingChangeSet ? "GO adjust product pricing" : isQuoteDraftUpdate ? "GO update draft quote" : isQuoteDraft ? "GO create draft quote" : isProductDraftUpdate ? "GO update inactive draft" : isCanonicalProductDraft ? "GO create canonical inactive draft" : isProductDraft ? "GO create inactive draft" : "GO add internal note";
-  const canConfirmGeneric = Boolean(onConfirm && genericPlan && (!isPurchasingCommand(plan.action) || plan.purchasingReview?.length) && plan.planVersion && plan.confirmationAvailable && plan.confirmationToken && plan.status === "awaiting_confirmation" && !staleForContext && !plan.staleReason);
+  const canConfirmGeneric = Boolean(onConfirm && genericPlan && (plan.action !== 'native.reviewed_operation' || (plan.nativeReview && plan.sideEffects.length)) && (!isPurchasingCommand(plan.action) || plan.purchasingReview?.length) && plan.planVersion && plan.confirmationAvailable && plan.confirmationToken && plan.status === "awaiting_confirmation" && !staleForContext && !plan.staleReason);
   return <section className="mt-2 rounded-md border border-primary/25 bg-background/80 p-3 text-xs" aria-label={`Execution plan: ${plan.title}`}>
     <div className="flex items-start justify-between gap-3">
       <div><p className="font-semibold">{plan.title}</p>{plan.action ? <p className="mt-0.5 text-muted-foreground">Action: {actionLabel}</p> : null}</div>
@@ -844,6 +848,7 @@ export function AssistantPlanCard({
     {plan.missingInformation.length ? <div className="mt-2"><p className="font-medium">Information still needed</p><ul className="mt-1 list-disc space-y-0.5 pl-4">{plan.missingInformation.map((item) => <li key={item}>{item}</li>)}</ul></div> : null}
     {plan.affectedEntities.length ? <div className="mt-2"><p className="font-medium">Affected records</p><ul className="mt-1 space-y-1">{plan.affectedEntities.map((entity) => <li key={`${entity.type}-${entity.id}`}>{entity.href ? <a className="text-primary underline-offset-2 hover:underline" href={entity.href}>{entity.label}</a> : entity.label} <span className="text-muted-foreground">({entity.type})</span></li>)}</ul></div> : null}
     {plan.purchasingReview?.length ? <dl className="mt-2 space-y-1">{plan.purchasingReview.map((row,i) => <div key={i}><dt className="inline font-medium">{row.label}: </dt><dd className="inline">{row.value}</dd></div>)}</dl> : isPurchasingCommand(plan.action) && plan.status === "awaiting_confirmation" ? <p role="alert">The complete purchasing review is unavailable. Prepare a fresh review before GO.</p> : null}
+    {plan.nativeReview && <div className="mt-2"><p className="font-medium">{plan.nativeReview.operation}</p>{Object.entries({Input: plan.nativeReview.input, 'Reviewed details': plan.nativeReview.details}).map(([label, value]) => <div key={label}><p>{label}</p><pre className="whitespace-pre-wrap break-all">{JSON.stringify(value, null, 2)}</pre></div>)}</div>}
     {plan.sideEffects.length ? <div className="mt-2"><p className="font-medium">Expected effects</p><ul className="mt-1 list-disc space-y-0.5 pl-4">{plan.sideEffects.map((item) => <li key={item}>{item}</li>)}</ul></div> : null}
     {plan.undo ? <p className="mt-2 text-muted-foreground">Undo: {plan.undo.available ? (plan.undo.label || "May be available after execution") : "Not available for this plan"}{plan.undo.expiresAt ? ` (until ${new Date(plan.undo.expiresAt).toLocaleString()})` : ""}</p> : null}
     {plan.steps.length ? <div className="mt-2"><p className="flex items-center gap-1 font-medium"><ListChecks className="h-3.5 w-3.5" aria-hidden="true" />Execution status</p><ul className="mt-1 space-y-1">{plan.steps.map((step) => <li key={step.id}><span className="font-medium">{step.label}</span>: {step.status}{step.detail ? ` — ${step.detail}` : ""}</li>)}</ul></div> : null}
