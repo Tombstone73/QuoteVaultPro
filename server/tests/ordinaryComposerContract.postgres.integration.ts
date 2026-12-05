@@ -1,5 +1,5 @@
 // HTTP integration contracts with a scripted decision provider, not autonomous model tests.
-import { afterAll, beforeAll, expect, test } from '@jest/globals';
+import { afterAll, beforeAll, expect, jest, test } from '@jest/globals';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -99,6 +99,46 @@ test('composer contract: resolve and rename the owned saved report only after GO
   expect((await read(mine.id))[0].title).toBe(renamed);
   expect(await read(foreign.id)).toEqual([foreign]);
   review.assertReload();
+});
+
+test('composer contract: persisted quote reference stays link-only across reload, GO and receipt replay', async () => {
+  const fetch = jest.spyOn(globalThis, 'fetch').mockImplementation(async () => { throw Error('External fetch forbidden'); });
+  try {
+    await (await import('../routes/attachments.routes')).registerAttachmentRoutes(app, {...guards, platformIsAdmin: manager});
+    const [quote] = await db.insert(s.quotes).values({organizationId:org, userId:actor, status:'draft', totalPrice:'0'}).returning();
+    const [product] = await db.insert(s.products).values({organizationId:org, name:'Fixture sign', description:'Fixture sign'}).returning();
+    const [line] = await db.insert(s.quoteLineItems).values({quoteId:quote.id, productId:product.id, productName:product.name,
+      width:'1', height:'1', quantity:1, linePrice:'0', pbv2SnapshotJson:{}, priceBreakdown:{basePrice:0, optionsPrice:0, total:0, formula:'0'}}).returning();
+    const input = {quoteId:quote.id, lineItemId:line.id, fileName:'vendor.pdf', fileUrl:'https://supplier.invalid/vendor.pdf'};
+    const operation = 'documents.linkQuoteReference';
+    decide = async () => dispatch(operation, input);
+    const state = async () => ({
+      attachments: await db.select().from(s.quoteAttachments).where(eq(s.quoteAttachments.organizationId,org)),
+      assets: await db.select().from(s.assets).where(eq(s.assets.organizationId,org)),
+      links: await db.select().from(s.assetLinks).where(eq(s.assetLinks.organizationId,org)),
+      originals: await db.select().from(s.fileRecords).where(eq(s.fileRecords.organizationId,org)),
+    });
+    const initial = await state();
+    const review = await reviewed(await conversation(), `Record ${input.fileUrl} as vendor.pdf on quote ${quote.id}, line ${line.id}. Link only; do not retrieve it.`, operation);
+    review.assertReload();
+    expect(review.snapshot.input).toEqual(input);
+    expect(review.snapshot.preview.details).toEqual({...input, sourceKind:'external_link_only',bytesVerified:false,productionRole:'artwork',productionQuantity:1,assetRole:'primary'});
+    expect(await state()).toEqual(initial);
+    const first = await review.confirm().set(signed()).expect(200);
+    const written = await state();
+    const added = written.attachments.filter(r => !initial.attachments.some(old => old.id===r.id));
+    expect(added).toHaveLength(1);
+    expect(added[0]).toMatchObject({quoteId:quote.id,quoteLineItemId:line.id,fileUrl:input.fileUrl,fileName:input.fileName,fileRecordId:null,checksum:null,productionRole:'artwork',productionQuantity:1});
+    expect(written.assets.filter(r=>!initial.assets.some(old=>old.id===r.id))).toEqual([expect.objectContaining({id:added[0].id,fileKey:null,fileRecordId:null})]);
+    expect(written.links.filter(r=>!initial.links.some(old=>old.id===r.id))).toEqual([expect.objectContaining({assetId:added[0].id,parentType:'quote_line_item',parentId:line.id,role:'primary'})]);
+    expect(written.originals).toEqual(initial.originals);
+    await review.confirm().set(signed(other)).expect(409);
+    const replay = await review.confirm().set(signed()).expect(200);
+    expect(replay.body.data.plan.id).toBe(first.body.data.plan.id);
+    expect(replay.body.data.plan.status).toBe('succeeded');
+    expect(await state()).toEqual(written);
+    expect(fetch).not.toHaveBeenCalled();
+  } finally { fetch.mockRestore(); }
 });
 
 test('composer contract: selected conversation original becomes a tracking draft, never receipt or payment', async () => {
