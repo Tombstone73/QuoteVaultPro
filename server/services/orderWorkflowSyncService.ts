@@ -71,6 +71,7 @@ export async function syncParentOrderForOperationalChildren(tx: DbLike, args: {
   lineItemId?: string | null;
   actorUserId?: string | null;
   source: string;
+  previewOnly?: boolean;
 }): Promise<OrderSyncResult> {
   const row = await loadOrderWithOperationalChild(tx, args);
   if (!row) {
@@ -133,7 +134,7 @@ export async function syncParentOrderForOperationalChildren(tx: DbLike, args: {
     };
   }
 
-  await tx
+  if (!args.previewOnly) await tx
     .update(orders)
     .set({
       status: "in_production",

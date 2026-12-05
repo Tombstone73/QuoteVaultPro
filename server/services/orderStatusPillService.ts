@@ -188,10 +188,11 @@ export async function getDefaultPill(
  */
 export async function createStatusPill(
   organizationId: string,
-  data: Omit<InsertOrderStatusPill, 'organizationId' | 'key'> & { key?: string }
+  data: Omit<InsertOrderStatusPill, 'organizationId' | 'key'> & { key?: string },
+  executor: typeof db | import('../operations').StaffOperationTransaction = db,
 ): Promise<OrderStatusPill> {
   const baseKey = slugifyStatusPillKey(data.key || data.name);
-  const existingKeys = await db
+  const existingKeys = await executor
     .select({ key: orderStatusPills.key })
     .from(orderStatusPills)
     .where(eq(orderStatusPills.organizationId, organizationId));
@@ -201,7 +202,7 @@ export async function createStatusPill(
 
   // If this pill is marked as default, unset other defaults in the same state scope
   if (data.isDefault) {
-    await db
+    await executor
       .update(orderStatusPills)
       .set({ isDefault: false, updatedAt: sql`now()` })
       .where(
@@ -214,7 +215,7 @@ export async function createStatusPill(
   }
 
   // Create the new pill
-  const [pill] = await db
+  const [pill] = await executor
     .insert(orderStatusPills)
     .values({
       ...data,
@@ -232,13 +233,14 @@ export async function createStatusPill(
 export async function updateStatusPill(
   organizationId: string,
   pillId: string,
-  data: Partial<Omit<InsertOrderStatusPill, 'organizationId' | 'key'>>
+  data: Partial<Omit<InsertOrderStatusPill, 'organizationId' | 'key'>>,
+  transaction?: import('../operations').StaffOperationTransaction,
 ): Promise<OrderStatusPill> {
   if ('key' in (data as object)) {
     throw new Error('Status pill keys are immutable. Change the label instead.');
   }
   // Load existing pill to verify org ownership
-  const [existing] = await db
+  const [existing] = await (transaction ?? db)
     .select()
     .from(orderStatusPills)
     .where(and(eq(orderStatusPills.id, pillId), eq(orderStatusPills.organizationId, organizationId)))
@@ -252,7 +254,7 @@ export async function updateStatusPill(
   }
   const safeData = buildStatusPillUpdateData(data);
 
-  return withOperationalEventScope(() => db.transaction(async (tx) => {
+  const write = async (tx: import('../operations').StaffOperationTransaction) => {
     if (data.isDefault === true) {
       await tx
         .update(orderStatusPills)
@@ -284,15 +286,16 @@ export async function updateStatusPill(
         recordOperationalDependency({ organizationId, dependencies: ['invoices.ready'], origin: 'staff' });
     }
     return updated;
-  }), { origin: 'staff' });
+  };
+  return transaction ? write(transaction) : withOperationalEventScope(() => db.transaction(write), {origin:'staff'});
 }
 
 /**
  * Soft delete (deactivate) a status pill
  */
-export async function deleteStatusPill(organizationId: string, pillId: string): Promise<void> {
+export async function deleteStatusPill(organizationId: string, pillId: string, executor: typeof db | import('../operations').StaffOperationTransaction = db): Promise<void> {
   // Load existing pill to verify org ownership
-  const [existing] = await db
+  const [existing] = await executor
     .select()
     .from(orderStatusPills)
     .where(and(eq(orderStatusPills.id, pillId), eq(orderStatusPills.organizationId, organizationId)))
@@ -308,7 +311,7 @@ export async function deleteStatusPill(organizationId: string, pillId: string): 
   }
 
   // Check if any orders are using this pill
-  const [ordersUsingPill] = await db
+  const [ordersUsingPill] = await executor
     .select({ count: sql<number>`count(*)::int` })
     .from(orders)
     .where(
@@ -323,7 +326,7 @@ export async function deleteStatusPill(organizationId: string, pillId: string): 
   }
 
   // Soft delete by setting is_active = false
-  await db
+  await executor
     .update(orderStatusPills)
     .set({ isActive: false, updatedAt: sql`now()` })
     .where(eq(orderStatusPills.id, pillId));
@@ -332,9 +335,9 @@ export async function deleteStatusPill(organizationId: string, pillId: string): 
 /**
  * Set a pill as the default for its state scope
  */
-export async function setDefaultPill(organizationId: string, pillId: string): Promise<OrderStatusPill> {
+export async function setDefaultPill(organizationId: string, pillId: string, executor: typeof db | import('../operations').StaffOperationTransaction = db): Promise<OrderStatusPill> {
   // Load existing pill to verify org ownership and get state scope
-  const [existing] = await db
+  const [existing] = await executor
     .select()
     .from(orderStatusPills)
     .where(and(eq(orderStatusPills.id, pillId), eq(orderStatusPills.organizationId, organizationId)))
@@ -345,7 +348,7 @@ export async function setDefaultPill(organizationId: string, pillId: string): Pr
   }
 
   // Unset other defaults in the same state scope
-  await db
+  await executor
     .update(orderStatusPills)
     .set({ isDefault: false, updatedAt: sql`now()` })
     .where(
@@ -357,7 +360,7 @@ export async function setDefaultPill(organizationId: string, pillId: string): Pr
     );
 
   // Set this pill as default
-  const [updated] = await db
+  const [updated] = await executor
     .update(orderStatusPills)
     .set({ isDefault: true, updatedAt: sql`now()` })
     .where(eq(orderStatusPills.id, pillId))

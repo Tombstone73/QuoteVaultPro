@@ -67,12 +67,14 @@ export async function assertParentOrderInProduction(tx: DbLike, args: {
   orderId?: string | null;
   lineItemId?: string | null;
   action: string;
+  previewOnly?: boolean;
 }) {
-  await syncParentOrderForOperationalChildren(tx, {
+  const sync = await syncParentOrderForOperationalChildren(tx, {
     organizationId: args.organizationId,
     orderId: args.orderId ?? null,
     lineItemId: args.lineItemId ?? null,
     source: `production_gate:${args.action}`,
+    ...(args.previewOnly && {previewOnly:true}),
   });
 
   const order = await loadOrderForProductionOwner(tx, args);
@@ -97,7 +99,7 @@ export async function assertParentOrderInProduction(tx: DbLike, args: {
     );
   }
 
-  if (order.status !== "in_production") {
+  if (order.status !== "in_production" && !(args.previewOnly && sync.changed && sync.toStatus === 'in_production')) {
     throw blocked(
       `Cannot ${args.action}: parent order ${order.orderNumber ?? order.id} is ${order.status}, not in_production.`,
       {

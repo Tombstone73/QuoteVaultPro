@@ -2396,7 +2396,7 @@ export async function buildEligibleProofArtworkDebugSummary(tx: any, args: {
   };
 }
 
-async function loadLatestArtworkProofSource(tx: any, args: {
+export async function loadLatestArtworkProofSource(tx: any, args: {
   organizationId: string;
   lineItemId: string;
   selectedSourceIds?: string[] | null;
@@ -2813,6 +2813,7 @@ export async function retireProofAuthorityForUpstream(tx: any, args: {
   actorUserId: string;
   reason: string;
   destination: "design" | "proofing";
+  previewOnly?: boolean;
 }) {
   const line = await loadProofLineItem(tx, args);
   if (line.orderId !== args.orderId) throw Object.assign(new Error("Proof order context changed"), { statusCode: 409 });
@@ -2830,6 +2831,12 @@ export async function retireProofAuthorityForUpstream(tx: any, args: {
   if (actionable.some((version: any) => version.lineItemId !== args.lineItemId || memberships.some((member: any) => member.proofVersionId === version.id && member.lineItemId !== args.lineItemId))) {
     throw Object.assign(new Error("This line belongs to an active combined proof. Resolve the combined proof before returning an individual line upstream."), { statusCode: 409, code: "UPSTREAM_SHARED_PROOF" });
   }
+  if (args.previewOnly) return {
+    priorApprovedProofVersionId:line.approvedProofVersionId,
+    priorProofs:related.map((v:any)=>({id:v.id,status:v.status,versionNumber:v.versionNumber})).sort((a:any,b:any)=>a.id.localeCompare(b.id)),
+    supersededProofVersionIds:args.destination==='design'?actionable.map((v:any)=>v.id).sort():[],
+    resumedProofVersionId:args.destination==='proofing'?actionable[0]?.id??null:null,
+  };
   const superseded = args.destination === "design"
     ? await supersedeActionableProofVersions(tx, args)
     : [];

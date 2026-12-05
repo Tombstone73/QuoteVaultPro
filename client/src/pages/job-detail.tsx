@@ -76,7 +76,7 @@ export default function JobDetail(props: any) {
     updateJob.mutate({ statusKey: value });
   };
   const handleAssign = async (value: string) => {
-    const userId = value === 'unassigned' ? undefined : value;
+    const userId = value === 'unassigned' ? null : value;
     updateJob.mutate({ assignedToUserId: userId });
   };
   const handleAddNote = () => {
