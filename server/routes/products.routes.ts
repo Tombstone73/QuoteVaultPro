@@ -1,3 +1,7 @@
+import {productSandboxPreview,PreviewRejected} from '../operations/productSandboxPreview';
+import {descriptionOperation,registerProductDescriptionSubmission} from '../operations/productDescriptionSubmission';
+import {planningSubmissionResult} from '../services/productPlanningProviderSubmissions';
+import {withOperationalEventScope} from '../services/operationalDependencyEvents';
 import { productSummary } from '../operations/productInspection';
 import { registerProductAdministration } from '../operations/productAdministration';
 import {registerLegacyProductOperations, stageProductCsv, OverrideError} from '../services/products/legacyProductOperations';
@@ -260,12 +264,14 @@ export function registerProductRoutes(
     isAdminOrOwner,
     requireOrgOwnerAdmin,
     tenantContext,
+    descriptionGenerator,
   }: {
     isAuthenticated: any;
     isAdmin: any;
     isAdminOrOwner: any;
     requireOrgOwnerAdmin: any;
     tenantContext: any;
+    descriptionGenerator?: Pick<typeof productParsingDescriptionGeneratorService,'prepare'>;
   }
 ): void {
   registerProductEditorStaffOperations(app);
@@ -274,6 +280,8 @@ export function registerProductRoutes(
   registerLegacyProductOperations(app);
   app.post('/api/products/import/stage',isAuthenticated,tenantContext,isAdmin,async(req,res)=>{try{return res.status(201).json(await db.transaction(tx=>stageProductCsv(staffActorFromRequest(req),req.body?.csvData,tx)));}catch(e){return res.status(e instanceof StaffOperationError?e.status:400).json({message:e instanceof Error?e.message:'Invalid CSV'});}});
   const nativeProducts = staffOperationsFor(app);
+  nativeProducts.register(productSandboxPreview);
+  registerProductDescriptionSubmission(nativeProducts,descriptionGenerator);
   nativeProducts.register(productSummary);
   const writeProduct = (req: Parameters<typeof staffActorFromRequest>[0], operation:string, input:unknown) => db.transaction(tx => nativeProducts.execute(operation,staffActorFromRequest(req),input,tx),{isolationLevel:'serializable'});
   registerProductCreateOperation(app);
@@ -662,168 +670,10 @@ export function registerProductRoutes(
 
   app.post("/api/pbv2/pricing-preview", isAuthenticated, tenantContext, async (req: any, res) => {
     try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-
-      const {
-        pricingFormulaOverride,
-        manualFormulaText,
-        pricingFormulaId,
-        formulaSourceMode,
-        pricingProfileKey,
-        pricingProfileConfig,
-        formulaVariables,
-        productPrimaryMaterialId,
-        debug,
-      } = req.body ?? {};
-
-      // Validate + normalize the (TEMP, editor-only) preview payload. On rejection
-      // we return a structured envelope so the sandbox can show actionable detail.
-      const validation = validatePricingPreviewRequest(req.body ?? {});
-      if (!validation.ok) {
-        return res.status(validation.status).json(validation.envelope);
-      }
-      const { treeJson, widthNum, heightNum, quantityNum, pbv2ExplicitSelections, measurementMode } = validation.normalized;
-      const normalizedFormulaSourceMode = typeof formulaSourceMode === "string" && formulaSourceMode.trim()
-        ? formulaSourceMode.trim()
-        : undefined;
-      const sourceModeIsLibrary = normalizedFormulaSourceMode === "library" || normalizedFormulaSourceMode === "formulaLibrary";
-      const overrideFormula = !sourceModeIsLibrary && typeof pricingFormulaOverride === "string" && pricingFormulaOverride.trim()
-        ? pricingFormulaOverride
-        : undefined;
-      let pricingFormulaLibrary: { id: string; name?: string | null; code?: string | null; expression: string; config?: Record<string, any> | null } | undefined;
-      const normalizedPricingFormulaId = typeof pricingFormulaId === "string" && pricingFormulaId.trim()
-        ? pricingFormulaId.trim()
-        : "";
-      if (normalizedPricingFormulaId) {
-        const [formula] = await db
-          .select({
-            id: pricingFormulas.id,
-            name: pricingFormulas.name,
-            code: pricingFormulas.code,
-            expression: pricingFormulas.expression,
-            config: pricingFormulas.config,
-          })
-          .from(pricingFormulas)
-          .where(and(eq(pricingFormulas.id, normalizedPricingFormulaId), eq(pricingFormulas.organizationId, organizationId)))
-          .limit(1);
-        if (typeof formula?.expression === "string" && formula.expression.trim()) {
-          pricingFormulaLibrary = { id: formula.id, name: formula.name, code: formula.code, expression: formula.expression, config: formula.config as any };
-        } else {
-          return res.json({
-            success: false,
-            message: "Formula Library selection could not be resolved",
-            errors: [{
-              code: "PBV2_E_FORMULA_LIBRARY_NOT_FOUND",
-              message: `Selected Formula Library item '${normalizedPricingFormulaId}' could not be resolved.`,
-            }],
-            debug: {
-              pricingSystem: "pbv2",
-              formulaRaw: "",
-              variables: {},
-              formulaSourceMode: "library",
-              resolvedFormulaSource: "none",
-              resolvedFormulaId: normalizedPricingFormulaId,
-              resolvedFormulaName: null,
-              resolvedFormulaExpression: "",
-              manualFormulaPresent: (
-                (typeof pricingFormulaOverride === "string" && pricingFormulaOverride.trim().length > 0) ||
-                (typeof manualFormulaText === "string" && manualFormulaText.trim().length > 0)
-              ),
-              manualFormulaIgnored: (
-                (typeof pricingFormulaOverride === "string" && pricingFormulaOverride.trim().length > 0) ||
-                (typeof manualFormulaText === "string" && manualFormulaText.trim().length > 0)
-              ),
-              errors: [{
-                code: "PBV2_E_FORMULA_LIBRARY_NOT_FOUND",
-                message: `Selected Formula Library item '${normalizedPricingFormulaId}' could not be resolved.`,
-              }],
-            },
-          });
-        }
-      } else if (sourceModeIsLibrary) {
-        return res.json({
-          success: false,
-          message: "Formula Library mode is selected, but no Formula Library item is selected",
-          errors: [{
-            code: "PBV2_E_FORMULA_LIBRARY_NOT_FOUND",
-            message: "Formula Library mode is selected, but no Formula Library item is selected.",
-          }],
-          debug: {
-            pricingSystem: "pbv2",
-            formulaRaw: "",
-            variables: {},
-            formulaSourceMode: "library",
-            resolvedFormulaSource: "none",
-            resolvedFormulaId: null,
-            resolvedFormulaName: null,
-            resolvedFormulaExpression: "",
-            manualFormulaPresent: (
-              (typeof pricingFormulaOverride === "string" && pricingFormulaOverride.trim().length > 0) ||
-              (typeof manualFormulaText === "string" && manualFormulaText.trim().length > 0)
-            ),
-            manualFormulaIgnored: (
-              (typeof pricingFormulaOverride === "string" && pricingFormulaOverride.trim().length > 0) ||
-              (typeof manualFormulaText === "string" && manualFormulaText.trim().length > 0)
-            ),
-            errors: [{
-              code: "PBV2_E_FORMULA_LIBRARY_NOT_FOUND",
-              message: "Formula Library mode is selected, but no Formula Library item is selected.",
-            }],
-          },
-        });
-      }
-
-      const { evaluatePricingPreviewFromTree } = await import("../services/pricing/PricingService");
-      const normalizedPrimaryMaterialId = typeof productPrimaryMaterialId === "string" && productPrimaryMaterialId.trim()
-        ? productPrimaryMaterialId.trim()
-        : null;
-      let materialRecords: any[] = [];
-      if (debug) {
-        const runtimeSelectionContext = pbv2ToRuntimeSelectionContext(treeJson, pbv2ExplicitSelections, {
-          widthIn: widthNum,
-          heightIn: heightNum,
-          quantity: quantityNum,
-          sqft: (widthNum * heightNum) / 144,
-        });
-        const materialIds = collectPbv2WeightMaterialIds({
-          runtimeSelectionContext,
-          productPrimaryMaterialId: normalizedPrimaryMaterialId,
-        });
-        if (materialIds.length > 0) {
-          materialRecords = await db
-            .select()
-            .from(materials)
-            .where(and(eq(materials.organizationId, organizationId), inArray(materials.id, materialIds)));
-        }
-      }
-
-      const result = evaluatePricingPreviewFromTree({
-        treeJson,
-        widthIn: widthNum,
-        heightIn: heightNum,
-        quantity: quantityNum,
-        pbv2ExplicitSelections,
-        pricingFormulaOverride: overrideFormula,
-        manualFormulaText: typeof manualFormulaText === "string" ? manualFormulaText : undefined,
-        formulaSourceMode: normalizedFormulaSourceMode as any,
-        pricingFormulaLibrary,
-        pricingProfileKey: typeof pricingProfileKey === "string" ? pricingProfileKey : undefined,
-        pricingProfileConfig: pricingProfileConfig ?? undefined,
-        measurementMode,
-        formulaVariables: formulaVariables && typeof formulaVariables === "object" && !Array.isArray(formulaVariables)
-          ? formulaVariables as Record<string, number>
-          : undefined,
-        productPrimaryMaterialId: normalizedPrimaryMaterialId,
-        materialRecords,
-        debug: Boolean(debug),
-      });
-
-      return res.json({
-        success: true,
-        data: result,
-      });
+      return res.json(await nativeProducts.read(productSandboxPreview.id,staffActorFromRequest(req),{formJson:JSON.stringify(req.body??{})}));
     } catch (error: any) {
+      if(error instanceof PreviewRejected)return res.status(error.status).json(error.envelope);
+      if(error instanceof StaffOperationError)return res.status(error.status).json({message:error.message});
       if (error?.name === "ZodError") {
         return res.status(400).json(
           buildPreviewErrorEnvelope(
@@ -872,11 +722,9 @@ export function registerProductRoutes(
         return res.status(500).json({ success: false, message: "Missing organization context" });
       }
 
-      const result = await productParsingDescriptionGeneratorService.generate({
-        organizationId,
-        actorUserId: getUserId(req.user) ?? null,
-        input: req.body,
-      });
+      const actor=staffActorFromRequest(req);
+      const ticket=await withOperationalEventScope(()=>db.transaction(tx=>nativeProducts.execute(descriptionOperation,actor,{contextJson:JSON.stringify(req.body??{})},tx))) as {submissionId:string};
+      const result=await planningSubmissionResult(actor,ticket.submissionId);
 
       return res.json({
         success: true,
@@ -890,6 +738,7 @@ export function registerProductRoutes(
           message: error.message,
         });
       }
+      if(error instanceof StaffOperationError)return res.status(error.status).json({success:false,message:error.message});
       if (error instanceof z.ZodError) {
         return res.status(400).json({
           success: false,

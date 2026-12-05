@@ -561,7 +561,7 @@ describe("Catalog Migration Lab routes", () => {
     expect(response.body.success).toBe(false);
   });
 
-  test("allows platform developers", async () => {
+  test("a platform flag on the request without a persisted grant does not authorize analysis", async () => {
     const response = await request(buildApp({ orgRole: "employee", userRole: "employee", isPlatformDeveloper: true }))
       .post("/api/admin/catalog-migration-lab/analyze")
       .send({
@@ -570,9 +570,8 @@ describe("Catalog Migration Lab routes", () => {
         }),
       });
 
-    expect(response.status).toBe(200);
-    expect(response.body.success).toBe(true);
-    expect(response.body.data.counts.totalProducts).toBe(1);
+    expect(response.status).toBe(404);
+    expect(response.body.success).toBe(false);
   });
 
   test("malformed JSON fails safely", async () => {

@@ -21,11 +21,12 @@ export function hasIntakeAuthority(role:unknown,platformAdmin:unknown,platformDe
 export function intakeActorFromRequest(req:Request) {
   return staffActorFromRequest(req);
 }
-const policy = {available: async(actor:StaffOperationActor,tx?:StaffOperationTransaction) => {
+export const catalogLabPolicy = {available: async(actor:StaffOperationActor,tx?:StaffOperationTransaction) => {
   if(hasIntakeAuthority(actor.organizationRole,false,false)) return true;
   const [user]=await (tx ?? db).select({admin:users.isPlatformAdmin,developer:users.isPlatformDeveloper}).from(users).where(eq(users.id,actor.userId)).limit(1).catch(()=>[]);
   return hasIntakeAuthority(null,user?.admin,user?.developer);
 }, authorize: () => { /* All targets are tenant-scoped by the wizard services. */ }};
+const policy=catalogLabPolicy;
 const session = z.object({sessionId: z.string().min(1).max(160)}).strict();
 export function registerIntakeDiagnostics(app:Express,deps:{list:(org:string,id?:string)=>Promise<import('@shared/productIntakeWizardSchemas').ProductIntakeAiDiagnostic[]>;ready:(org:string,user:string)=>Promise<import('@shared/productIntakeWizardSchemas').ProductIntakeAiReadiness>}) {
   const ops=staffOperationsFor(app);

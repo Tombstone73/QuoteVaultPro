@@ -178,11 +178,11 @@ export class ProductParsingDescriptionGeneratorService {
     private readonly productStore = storage,
   ) {}
 
-  async generate(args: {
+  async prepare(args: {
     organizationId: string;
     actorUserId: string | null;
     input: unknown;
-  }): Promise<ProductParsingDescriptionResult> {
+  }) {
     const input = productParsingDescriptionContextSchema.parse(args.input);
     const productId = text(input.productId);
 
@@ -207,16 +207,11 @@ export class ProductParsingDescriptionGeneratorService {
       throw new ProductParsingDescriptionGeneratorError("ai_unavailable", "AI generation is not enabled for order parsing.", 503);
     }
 
+    const request={orgId:args.organizationId,feature:AI_FEATURE as typeof AI_FEATURE,system:systemPrompt(),user:userPrompt(input,optionLabels),promptVersion:PROMPT_VERSION,providerConfig:resolved};
+    return {request,run:async ():Promise<ProductParsingDescriptionResult>=>{
     let response: AiProviderResponse;
     try {
-      response = await this.provider.generateJson({
-        orgId: args.organizationId,
-        feature: AI_FEATURE,
-        system: systemPrompt(),
-        user: userPrompt(input, optionLabels),
-        promptVersion: PROMPT_VERSION,
-        providerConfig: resolved,
-      });
+      response = await this.provider.generateJson(request);
     } catch (error) {
       throw new ProductParsingDescriptionGeneratorError("ai_generation_failed", compactError(error), 502);
     }
@@ -272,6 +267,11 @@ export class ProductParsingDescriptionGeneratorService {
         ...validated.sourceFields,
       ])),
     };
+    }};
+  }
+
+  async generate(args: {organizationId:string;actorUserId:string|null;input:unknown}):Promise<ProductParsingDescriptionResult> {
+    return (await this.prepare(args)).run();
   }
 }
 

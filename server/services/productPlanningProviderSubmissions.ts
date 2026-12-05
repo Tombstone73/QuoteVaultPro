@@ -49,11 +49,12 @@ export function registerPlanningSubmissionStatus(registry:StaffOperationRegistry
   }));
 }
 
-async function currentAccess(actor: Actor, tx: Tx) {
+type SubmissionPolicy = (actor: Actor, tx?: Tx) => boolean | Promise<boolean>;
+async function currentAccess(actor: Actor, tx: Tx, available:SubmissionPolicy) {
   const [r] = await tx.select({role: userOrganizations.role, accountType: users.accountType}).from(userOrganizations)
     .innerJoin(users, eq(users.id,userOrganizations.userId)).innerJoin(organizations, eq(organizations.id,userOrganizations.organizationId))
     .where(and(eq(userOrganizations.userId, actor.userId),eq(userOrganizations.organizationId,actor.organizationId),eq(organizations.isArchived,false),eq(organizations.deleteState,'active'))).for('share');
-  if (!r || r.accountType === 'PORTAL_CUSTOMER' || r.role !== actor.organizationRole || !await planningAvailable(actor, tx)) throw new StaffOperationError(403,'Planning authority changed.');
+  if (!r || r.accountType === 'PORTAL_CUSTOMER' || r.role !== actor.organizationRole || !await available(actor, tx)) throw new StaffOperationError(403,'Provider submission authority changed.');
 }
 
 export function registerPlanningSubmission<S extends z.ZodType<Record<string,unknown>,z.ZodTypeDef,any>>(registry: StaffOperationRegistry, def: {
@@ -70,13 +71,26 @@ export function registerPlanningSubmission<S extends z.ZodType<Record<string,unk
     try {await work.run(inspector);} catch (error) {if (error !== capture) throw error;}
     if (!request) throw new Error('Planning analysis did not produce a native request');
     const revision = planningDigest([1,def.id,actor.organizationId,actor.userId,actor.organizationRole,input,work.source,request]);
-    return {work, request, revision};
+    const finish=()=>work.finish(new ProductPlanningAiAssistant(deps.provider, undefined, deps.resolve, (prompt,cfg) => {
+      if (planningDigest(envelope(actor.organizationId,prompt,cfg)) !== planningDigest(request)) throw new Error('Provider routing changed.');
+    }));
+    return {finish, request, revision};
   }
+  registerDurableProviderSubmission(registry,{...def,available:planningAvailable,prepare});
+}
+
+/** Each feature supplies its own native access check and exact wire request. Only the durable claim/delivery mechanism is shared. */
+export function registerDurableProviderSubmission<S extends z.ZodType<Record<string,unknown>,z.ZodTypeDef,any>>(registry:StaffOperationRegistry,def:{
+  id:string; description:string; transports:StaffOperationTransport[]; input:S; effects:string[]; available:SubmissionPolicy;
+  choices?:(actor:Actor)=>Promise<Record<string,unknown>>;
+  prepare:(actor:Actor,input:z.output<S>,tx?:Tx)=>Promise<{revision:string;request:{provider:string|null;model:string|null;mode:string;promptVersion:string;enabled:boolean};finish:()=>Promise<(tx:Tx)=>Promise<unknown>>}>;
+}) {
+  const prepare=def.prepare;
 
   async function deliver(actor: Actor, id: string, input: z.output<S>, revision: string) {
     // This commit is the send fence. A crash after it is ambiguous, never a reclaimable lease.
     const claim = await db.transaction(async tx => {
-      await currentAccess(actor, tx);
+      await currentAccess(actor, tx,def.available);
       const {rows} = await tx.execute(sql`update product_planning_provider_submissions set state='claimed', claimed_at=now()
         where id=${id} and state='queued' and actor_user_id=${actor.userId} and organization_id=${actor.organizationId} and operation=${def.id} and revision=${revision} returning provider_request`);
       if (!rows.length) return null;
@@ -88,12 +102,9 @@ export function registerPlanningSubmission<S extends z.ZodType<Record<string,unk
     });
     if (!claim) return;
     try {
-      const ai = new ProductPlanningAiAssistant(deps.provider, undefined, deps.resolve, (prompt,cfg) => {
-        if (planningDigest(envelope(actor.organizationId,prompt,cfg)) !== planningDigest(claim.request)) throw new Error('Provider routing changed.');
-      });
-      const save = await claim.work.finish(ai);
+      const save = await claim.finish();
       await db.transaction(async tx => {
-        await currentAccess(actor,tx);
+        await currentAccess(actor,tx,def.available);
         if ((await prepare(actor,input,tx)).revision !== revision) {
           await tx.execute(sql`update product_planning_provider_submissions set state='stale',finished_at=now() where id=${id}`); return;
         }
@@ -105,11 +116,11 @@ export function registerPlanningSubmission<S extends z.ZodType<Record<string,unk
     }
   }
 
-  registry.register(defineStaffProtected({...def, available: planningAvailable, authorize: () => {}, version: '1',
+  registry.register(defineStaffProtected({...def, authorize: () => {}, version: '1',
     preview: async (actor,input,tx) => {
       const {request,revision} = await prepare(actor,input,tx);
       return {revision, summary: `Submit request: ${def.description}`, details: {provider:request.provider,model:request.model,mode:request.mode,promptVersion:request.promptVersion,
-        delivery:'GO records the submission. Inspect planning submission status for delivery; uncertain or claimed requests are not automatically resent.',
+         delivery:'GO records the submission. Claimed or uncertain submissions are not automatically resent.',
         providerEnabled:request.enabled,requestDigest:planningDigest(request),sourceRevision:revision,input}};
     },
     execute: async (actor,input,tx) => {

@@ -1,8 +1,8 @@
 import type { Express, Request, Response, NextFunction } from "express";
 import { z } from "zod";
 import { and, eq, or, sql } from "drizzle-orm";
-import { registerIntakeStaffOperations, registerIntakeDiagnostics, intakeCleanupFilter, intakeActorFromRequest, hasIntakeAuthority } from "../services/productIntakeWizard/intakeStaffOperations";
-import { staffOperationsFor, StaffOperationError, type StaffOperationTransaction } from '../operations';
+import { registerIntakeStaffOperations, registerIntakeDiagnostics, intakeCleanupFilter, intakeActorFromRequest, hasIntakeAuthority,catalogLabPolicy } from "../services/productIntakeWizard/intakeStaffOperations";
+import { defineStaffRead, staffOperationsFor, StaffOperationError, type StaffOperationTransaction } from '../operations';
 import { catalogMigrationLabAnalyzerRequestSchema, type CatalogMigrationLabAnalyzerRequest } from "@shared/catalogMigrationLabSchemas";
 import {
   productIntakeAnswersPatchRequestSchema,
@@ -202,6 +202,12 @@ export function registerCatalogMigrationLabRoutes(app: Express, middleware: Rout
   );
   registerIntakeStaffOperations(app,getReferenceData,{...middleware,runAnalysis:async params=>generateProductIntakeBriefWithRun({...params,sourceFingerprint:fingerprintProductIntakeRequest(params.request,params.analyzer),provider:middleware.productIntakeAiProvider,diagnosticsStore:intakeDiagnosticsStore,aiReadiness:await getAiReadiness(params.orgId,params.createdByUserId ?? null,await safeCurrentDatabaseIdentifier())})});
   registerIntakeDiagnostics(app,{list:(org,id)=>intakeDiagnosticsStore.listRecent(org,{sessionId:id}),ready:async(org,user)=>getAiReadiness(org,user,await safeCurrentDatabaseIdentifier())});
+  const catalogAnalyze=defineStaffRead({...catalogLabPolicy,id:'catalog_migration.analyze',description:'Analyze an InfoFlo catalog JSON export against tenant reference data, without importing it.',transports:[{method:'POST',path:'/api/admin/catalog-migration-lab/analyze'}],input:z.object({requestJson:z.string().min(2)}).strict(),read:async(actor,{requestJson})=>{
+    const parsed=catalogMigrationLabAnalyzerRequestSchema.parse(JSON.parse(requestJson));
+    if(requestPayloadSize(parsed)>CATALOG_MIGRATION_LAB_MAX_SOURCE_BYTES)throw Object.assign(new Error('Catalog source JSON is too large for Phase 1 analyzer.'),{code:'SOURCE_TOO_LARGE',statusCode:413});
+    return analyzeCatalogMigrationSource(parsed,await getReferenceData(actor.organizationId));
+  },projectForDispatch:(_a,result)=>({counts:(result as ReturnType<typeof analyzeCatalogMigrationSource>).counts})});
+  operations.register(catalogAnalyze);
 
   app.post(
     "/api/admin/catalog-migration-lab/analyze",
@@ -220,21 +226,11 @@ export function registerCatalogMigrationLabRoutes(app: Express, middleware: Rout
           });
         }
 
-        const parsed = catalogMigrationLabAnalyzerRequestSchema.parse(req.body ?? {});
-        const payloadSize = requestPayloadSize(parsed);
-        if (payloadSize > CATALOG_MIGRATION_LAB_MAX_SOURCE_BYTES) {
-          return res.status(413).json({
-            success: false,
-            message: "Catalog source JSON is too large for Phase 1 analyzer.",
-            errorCode: "SOURCE_TOO_LARGE",
-          });
-        }
-
-        const referenceData = await getReferenceData(organizationId);
-        const data = analyzeCatalogMigrationSource(parsed, referenceData);
+        const data=await read(req,catalogAnalyze.id,{requestJson:JSON.stringify(req.body??{})});
 
         return res.json({ success: true, data });
       } catch (error: any) {
+        if(error instanceof StaffOperationError)return res.status(error.status).json({success:false,message:error.message});
         if (error instanceof SyntaxError) {
           return res.status(400).json({
             success: false,
