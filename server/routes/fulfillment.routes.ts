@@ -873,20 +873,8 @@ export function registerFulfillmentRoutes(
     }
   });
 
-  app.post('/api/fulfillment/pickup/:ticketId/picked-up', isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      const actorUserId = getUserId(req.user) || null;
-
-      const ticket = await canonicalFulfillmentOperations.markPickupPickedUp(organizationId, req.params.ticketId, actorUserId);
-      return res.json({ success: true, data: ticket });
-    } catch (error: any) {
-      if (error instanceof FulfillmentHttpError) {
-        return res.status(error.status).json({ success: false, message: error.message, code: error.code });
-      }
-      console.error('[fulfillment] mark pickup picked-up error:', error);
-      return res.status(500).json({ success: false, message: 'Failed to mark pickup picked-up' });
-    }
+  app.post('/api/fulfillment/pickup/:ticketId/picked-up', isAuthenticated, tenantContext, (_req, res) => {
+    return res.status(409).json({ success: false, message: 'Use the quantity-aware pickup handoff action; whole-order pickup is no longer permitted.', code: 'PICKUP_QUANTITY_REQUIRED' });
   });
 
   app.post('/api/fulfillment/pickup/:ticketId/handoffs', isAuthenticated, tenantContext, async (req: any, res) => {
