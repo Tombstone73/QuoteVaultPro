@@ -5,11 +5,15 @@ import { customers, portalFollowUpItems as items } from '@shared/schema';
 import { db } from '../db';
 import { defineStaffProtected, defineStaffRead, staffActorFromRequest, StaffOperationError, staffOperationsFor, type StaffOperationActor, type StaffOperationTransaction } from '../operations';
 import { listPortalFollowUpItems, updatePortalFollowUpStatus } from '../services/portalFollowUps';
+import { fingerprint } from '../operations/readEvidence';
 
 const path = "/api/internal/portal-follow-ups";
 const statusPath = `${path}/:id/status`;
 const filter = z.enum(['open', 'all', 'new', 'pending', 'completed']);
 const status = z.enum(['new', 'pending', 'completed']);
+const listInput = z.object({ status: filter.default('open'), limit: z.number().int().min(1).max(50).default(10) }).strict();
+const listContract = fingerprint(['portal_follow_ups.list', filter.options, 'limit:1..50']);
+const readList = (actor: StaffOperationActor, input: z.output<typeof listInput>) => listPortalFollowUpItems(actor.organizationId, input.status, input.limit);
 
 async function available(actor: StaffOperationActor, tx?: StaffOperationTransaction) {
   if (!actor.organizationRole || !actor.permissions.includes('assistant.internal_staff')) return false;
@@ -33,8 +37,21 @@ export function registerPortalFollowUpRoutes(app: Express, { isAuthenticated, te
   const list = defineStaffRead({
     id: 'portal_follow_ups.list', description: 'List the internal portal follow-up queue and unresolved count.',
     transports: [{ method: 'GET', path }], available, authorize() {},
-    input: z.object({ status: filter.default('open'), limit: z.number().int().min(1).max(50).default(10) }).strict(),
-    read: (actor, input) => listPortalFollowUpItems(actor.organizationId, input.status, input.limit),
+    input: listInput, read: readList,
+    evidence: { version: 1, requireReceipt: true,
+      capture(result, raw) {
+        const { status, limit } = listInput.parse(raw);
+        return { view: 3, rows: [], exact: { contract: listContract, selectors: [filter.options.indexOf(status), limit], display: fingerprint(result) } };
+      },
+      async reauthorize(actor, { view, rows, exact, sealedPreview }) {
+        if (view !== 3 || rows.length || sealedPreview || exact?.contract !== listContract || exact.selectors.length !== 2) return false;
+        const [index, limit] = exact.selectors;
+        if (typeof index !== 'number' || !filter.options[index] || typeof limit !== 'number') return false;
+        const input = listInput.safeParse({ status: filter.options[index], limit });
+        // Registry lookup already reapplied available(), including the current customer link.
+        return input.success && fingerprint(await readList(actor, input.data)) === exact.display;
+      },
+    },
   });
   const update = defineStaffProtected({
     id: 'portal_follow_ups.update_status', description: 'Change the status of one internal portal follow-up.',

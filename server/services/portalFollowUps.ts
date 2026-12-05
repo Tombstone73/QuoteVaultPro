@@ -154,7 +154,7 @@ export async function listPortalFollowUpItems(
       .select()
       .from(portalFollowUpItems)
       .where(and(eq(portalFollowUpItems.organizationId, organizationId), inArray(portalFollowUpItems.status, statuses as PortalFollowUpStatus[])))
-      .orderBy(desc(portalFollowUpItems.createdAt))
+      .orderBy(desc(portalFollowUpItems.createdAt), desc(portalFollowUpItems.id))
       .limit(boundedLimit),
     db
       .select({ count: sql<number>`count(*)::int` })
