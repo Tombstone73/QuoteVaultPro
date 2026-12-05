@@ -3,6 +3,9 @@ import { orderDeadlineStateSchema } from "@shared/orderDeadline";
 import { prepareLineCreateRequest, readLineCreateResult, runLineCreateRequest } from "../services/lineCreateRequests";
 import { QuotesRepository } from "../storage/quotes.repo";
 import { countPendingApprovalQuotes } from "../services/approvalBadgeCount";
+import { canListPendingApprovals } from "../storage/quoteSearch";
+import { defineStaffRead, staffActorFromRequest, staffOperationsFor, StaffOperationError } from "../operations";
+import { quoteListOperation, quoteListQuery } from "../operations/quotes";
 /**
  * quotes.routes.ts
  *
@@ -1189,33 +1192,19 @@ export function registerQuoteRoutes(
     }
   });
 
-  app.get("/api/quotes/pending-approvals/count", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-      const userRole = normalizeRole(req.actorOrgRole ?? req.orgRole);
-      if (!['owner', 'admin', 'manager', 'employee'].includes(userRole)) {
-        return res.status(403).json({ error: "Only internal users can view pending approvals" });
-      }
-      return res.json({ success: true, count: await countPendingApprovalQuotes(organizationId) });
-    } catch (error) {
-      console.error("Error counting pending approvals:", error);
-      return res.status(500).json({ error: "Failed to count pending approvals" });
-    }
+  const operations = staffOperationsFor(app);
+  operations.register(quoteListOperation);
+  const approvalPolicy = {
+    input: z.object({}).strict(), available: (actor: { organizationRole: string | null }) => canListPendingApprovals(actor.organizationRole),
+    authorize: () => {}, // lookup rechecks availability before every read.
+  };
+  const approvalCount = defineStaffRead({ ...approvalPolicy, id: 'quotes.pending_approvals_count',
+    transports: [{ method: 'GET', path: '/api/quotes/pending-approvals/count' }], description: 'Count quotes in the tenant-wide approval queue.',
+    read: async ({ organizationId }) => ({ success: true, count: await countPendingApprovalQuotes(organizationId) }),
   });
-
-  app.get("/api/quotes/pending-approvals", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-
-      const userRole = normalizeRole(req.actorOrgRole ?? req.orgRole);
-      const isApprover = ['owner', 'admin', 'manager', 'employee'].includes(userRole);
-
-      if (!isApprover) {
-        return res.status(403).json({ error: "Only internal users can view pending approvals" });
-      }
-
+  const approvalList = defineStaffRead({ ...approvalPolicy, id: 'quotes.pending_approvals',
+    transports: [{ method: 'GET', path: '/api/quotes/pending-approvals' }], description: 'List the tenant-wide approval queue with requester details.',
+    async read({ organizationId }) {
       // Query quotes with status='pending_approval' for this organization
       const pendingQuotes = await db
         .select({
@@ -1303,78 +1292,33 @@ export function registerQuoteRoutes(
         };
       });
 
-      res.json({
+      return {
         success: true,
         data: formattedQuotes,
         count: formattedQuotes.length,
-      });
-    } catch (error) {
-      console.error("Error fetching pending approvals:", error);
-      res.status(500).json({ error: "Failed to fetch pending approvals" });
-    }
-  });
-
-  app.get("/api/quotes", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-      const userId = getUserId(req.user);
-      if (!userId) {
-        return res.status(401).json({ message: "Unauthorized" });
-      }
-      // Quote visibility is tenant-membership scoped. The global user role is not
-      // authoritative when a person has different roles in different organizations.
-      const userRole = normalizeRole(req.actorOrgRole ?? req.orgRole);
-
-      const pageRaw = req.query.page as string | undefined;
-      const pageSizeRaw = req.query.pageSize as string | undefined;
-      const includeThumbnailsRaw = req.query.includeThumbnails as string | undefined;
-      const status = req.query.status as any;
-      const sortBy = req.query.sortBy as string | undefined;
-      const sortDir = (req.query.sortDir as string | undefined) === 'asc' ? 'asc' : 'desc';
-
-      const filters = {
-        search: typeof req.query.search === "string" ? req.query.search.trim() : undefined,
-        searchCustomer: req.query.searchCustomer as string | undefined,
-        searchProduct: req.query.searchProduct as string | undefined,
-        startDate: req.query.startDate as string | undefined,
-        endDate: req.query.endDate as string | undefined,
-        minPrice: req.query.minPrice as string | undefined,
-        maxPrice: req.query.maxPrice as string | undefined,
-        userRole,
-        source: req.query.source as string | undefined,
-        status: status as any,
-        portalVisibility:
-          req.query.portalVisibility === "visible" || req.query.portalVisibility === "hidden"
-            ? (req.query.portalVisibility as "visible" | "hidden")
-            : undefined,
       };
-
-      const hasPaging = pageRaw !== undefined || pageSizeRaw !== undefined;
-      if (hasPaging) {
-        const page = Math.max(1, parseInt(pageRaw || '1', 10) || 1);
-        const pageSize = Math.min(200, Math.max(1, parseInt(pageSizeRaw || '25', 10) || 25));
-        const includeThumbnails = includeThumbnailsRaw === 'true' || includeThumbnailsRaw === '1';
-
-        const result = await storage.getUserQuotesPaginated(organizationId, userId, {
-          ...filters,
-          sortBy,
-          sortDir,
-          page,
-          pageSize,
-          includeThumbnails,
-        });
-
-        return res.json(result);
-      }
-
-      const quotes = await storage.getUserQuotes(organizationId, userId, filters);
-      return res.json(quotes);
-    } catch (error) {
-      console.error("Error fetching quotes:", error);
-      res.status(500).json({ message: "Failed to fetch quotes" });
     }
   });
+  operations.register(approvalCount);
+  operations.register(approvalList);
+  const readQuoteOperation = (operation: { id: string }) =>
+    async (req: any, res: import('express').Response) => {
+      try {
+        if (!getUserId(req.user)) return res.sendStatus(401);
+        const actor = staffActorFromRequest(req);
+        return res.json(await operations.read(operation.id, actor, operation === quoteListOperation ? quoteListQuery(req.query) : {}));
+      } catch (error) {
+        if (error instanceof StaffOperationError) {
+          if (operation !== quoteListOperation && error.status === 404) return res.status(403).json({ error: 'Only internal users can view pending approvals' });
+          return res.status(error.status).json({ message: error.message });
+        }
+        console.error('Error reading quotes:', error);
+        return res.status(500).json({ message: 'Failed to fetch quotes' });
+      }
+    };
+  app.get('/api/quotes/pending-approvals/count', isAuthenticated, tenantContext, readQuoteOperation(approvalCount));
+  app.get('/api/quotes/pending-approvals', isAuthenticated, tenantContext, readQuoteOperation(approvalList));
+  app.get('/api/quotes', isAuthenticated, tenantContext, readQuoteOperation(quoteListOperation));
 
   app.get("/api/quotes/export.csv", isAuthenticated, tenantContext, async (req: any, res) => {
     try {

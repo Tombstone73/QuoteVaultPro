@@ -8,6 +8,7 @@ import {
 } from "@shared/quoteWorkflow";
 import type { z } from "zod";
 import type { assistantQuoteSearchInputSchema } from "@shared/assistantContracts";
+import { quoteListConditions, quoteListWorkflow, quoteListStatusFilter, type QuoteListActor } from "./quoteSearch";
 
 export type AssistantQuoteSearchInput = z.infer<typeof assistantQuoteSearchInputSchema>;
 
@@ -24,7 +25,7 @@ export type AssistantQuoteSearchRecord = {
 };
 
 export interface AssistantQuoteSearchRepository {
-  search(organizationId: string, input: AssistantQuoteSearchInput): Promise<{ totalMatchingQuotes: number; quotes: AssistantQuoteSearchRecord[] }>;
+  search(actor: QuoteListActor, input: AssistantQuoteSearchInput): Promise<{ totalMatchingQuotes: number; quotes: AssistantQuoteSearchRecord[] }>;
 }
 
 function escapedPattern(value: string): string {
@@ -41,21 +42,11 @@ function displayQuoteNumber(row: { displayNumber: string | null; numberCore: num
 export class DrizzleAssistantQuoteSearchRepository implements AssistantQuoteSearchRepository {
   constructor(private readonly dbInstance = db) {}
 
-  async search(organizationId: string, input: AssistantQuoteSearchInput) {
-    const converted = sql<boolean>`(${quotes.convertedToOrderId} is not null OR exists (
-      select 1 from ${orders}
-      where ${orders.quoteId} = ${quotes.id}
-        and ${orders.organizationId} = ${organizationId}
-    ))`;
-    const open = sql<boolean>`(
-      NOT ${converted}
-      AND (
-        ${quotes.status} = 'draft'
-        OR ${quotes.status} = 'pending_approval'
-        OR (${quotes.status} = 'pending' AND (${quotes.validUntil} is null OR ${quotes.validUntil} >= now()))
-      )
-    )`;
-    const conditions = [eq(quotes.organizationId, organizationId)];
+  async search(actor: QuoteListActor, input: AssistantQuoteSearchInput) {
+    const { organizationId } = actor;
+    const { converted, state } = quoteListWorkflow(organizationId);
+    const open = sql<boolean>`(${state} in ('draft', 'pending_approval', 'sent'))`;
+    const conditions = quoteListConditions(actor, input.source);
 
     if (input.customer) {
       const pattern = escapedPattern(input.customer);
@@ -81,18 +72,8 @@ export class DrizzleAssistantQuoteSearchRepository implements AssistantQuoteSear
     }
     if (input.lifecycle === "open") conditions.push(open);
     if (input.lifecycle === "closed") conditions.push(sql`NOT ${open}`);
-    if (input.status) {
-      const statusConditions: Record<QuoteWorkflowState, typeof open> = {
-        draft: sql`(${quotes.status} = 'draft' AND NOT ${converted})`,
-        pending_approval: sql`(${quotes.status} = 'pending_approval' AND NOT ${converted})`,
-        sent: sql`(${quotes.status} = 'pending' AND (${quotes.validUntil} is null OR ${quotes.validUntil} >= now()) AND NOT ${converted})`,
-        approved: sql`(${quotes.status} = 'active' AND NOT ${converted})`,
-        rejected: sql`${quotes.status} = 'canceled'`,
-        expired: sql`(${quotes.status} = 'pending' AND ${quotes.validUntil} is not null AND ${quotes.validUntil} < now() AND NOT ${converted})`,
-        converted,
-      };
-      conditions.push(statusConditions[input.status]);
-    }
+    const statusCondition = quoteListStatusFilter(organizationId, input.status);
+    if (statusCondition) conditions.push(statusCondition);
 
     const whereClause = and(...conditions);
     const orderBy = input.sort === "oldest"
@@ -131,7 +112,7 @@ export class DrizzleAssistantQuoteSearchRepository implements AssistantQuoteSear
       .leftJoin(customerContacts, and(eq(customerContacts.id, quotes.contactId), eq(customerContacts.organizationId, organizationId)))
       .where(whereClause)
       .orderBy(...orderBy)
-      .limit(limit);
+      .limit(limit).offset(input.offset ?? 0);
 
     return {
       totalMatchingQuotes,

@@ -145,7 +145,7 @@ export function createStage2AssistantToolAdapters(): AssistantToolAdapters {
     "quotes.search": {
       async execute(rawInput, context): Promise<AssistantToolResultEnvelope> {
         const input = assistantQuoteSearchInputSchema.parse(rawInput);
-        const result = await quoteSearch.execute(contextForLegacyAdapter(context), input);
+        const result = await quoteSearch.execute({ scope: { ...context.scope, organizationRole: context.actor.organizationRole } }, input);
         const data = assistantQuoteSearchResultSchema.parse(result.data);
         return {
           status: "succeeded",
