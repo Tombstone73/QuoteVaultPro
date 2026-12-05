@@ -15,6 +15,9 @@
 import type { Express, RequestHandler } from "express";
 import { customerUploadReviewSchema, customerUploadPromotionSchema, reviewQuoteUpload, promoteQuoteUpload, listQuoteAttachments, quoteDocuments } from '../operations/quoteUploads';
 import { StaffOperationError, staffActorFromRequest, staffOperationsFor } from '../operations';
+import { assetTicket, assetTransfer, decodeSelection, selectedOriginals, type ArchiveManifest, type AssetManifest } from '../operations/staffFileTransfers';
+import { privateRevision } from '../operations/settingsCapture';
+import { sendScopedFileArchive } from '../services/storage/scopedFileArchive';
 import { quoteFileLinks, quoteArtworkScope, quoteArtworkArchive, scopedArtwork, quoteVisibility, applyQuoteVisibility, removeQuoteArtwork, allocateArtwork, allocateQuoteArtwork, attachQuoteArtwork, linkCanonicalQuoteArtwork } from '../operations/quoteArtwork';
 import { withOperationalEventScope } from "../services/operationalDependencyEvents";
 import path from "path";
@@ -53,7 +56,6 @@ import {
   createRequestLogOnce,
   enrichAttachmentWithUrls,
   normalizeObjectKeyForDb,
-  resolveDerivativeFileAccess,
   resolveOriginalFileAccess,
   scheduleSupabaseObjectSelfCheck,
   tryExtractSupabaseObjectKeyFromUrl
@@ -64,6 +66,8 @@ import { ObjectPermission } from "../objectAcl";
 import { resolveLocalStoragePath } from "../services/localStoragePath";
 import { storageApplicationService } from "../services/storage/StorageApplicationService";
 import { canonicalFileReadResolver } from "../services/storage/CanonicalFileReadResolver";
+import { canonicalDerivativeReadResolver } from '../services/storage/CanonicalDerivativeReadResolver';
+import { pipeline } from 'node:stream/promises';
 import { deleteStoredObjectKeysIfUnreferenced } from "../services/storage/storageReferenceGuard";
 import { CustomerUploadReviewError, promoteCustomerUpload, reviewCustomerUpload } from "../services/customerUploadReview.service";
 import { storageRegistry } from "../services/storage/StorageRegistry";
@@ -264,6 +268,8 @@ export async function registerAttachmentRoutes(
   staffOperationsFor(app).register(quoteVisibility);
   staffOperationsFor(app).register(quoteArtworkArchive);
   staffOperationsFor(app).register(quoteFileLinks);
+  staffOperationsFor(app).register(selectedOriginals);
+  staffOperationsFor(app).register(assetTransfer);
 
   app.patch("/api/quotes/:quoteId/line-items/:lineItemId/attachments/:attachmentId/artwork-allocation", isAuthenticated, tenantContextMiddleware, async (req: any, res) => {
     const organizationId = getRequestOrganizationId(req);
@@ -597,192 +603,44 @@ export async function registerAttachmentRoutes(
   // ══════════════════════════════════════════════════════════════════════════
 
   /**
-   * GET /api/objects/download?key=<objectKey>&filename=<name>
-   * Same-origin download endpoint that ALWAYS sets Content-Disposition: attachment.
-   *
-   * Security: only accepts object keys (not arbitrary external URLs) and enforces
-   * that the key is tenant-scoped (first path segment must match organizationId).
+   * Redeem an authenticated asset selection. The client never chooses a storage key.
    */
   app.get("/api/objects/download", isAuthenticated, tenantContext, async (req: any, res) => {
     try {
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
 
-      const rawKeyParam = (req.query.key ?? req.query.objectPath ?? "").toString();
-      if (!rawKeyParam) return res.status(400).json({ error: "Missing key" });
-
-      let decodedKey = rawKeyParam;
-      try {
-        decodedKey = decodeURIComponent(rawKeyParam);
-      } catch {
-        // keep rawKeyParam
-      }
-
-      const requestedKeyRaw = normalizeObjectKeyForDb(decodedKey);
-      const requestedKey = normalizeTenantObjectKey(requestedKeyRaw);
-      if (!requestedKey) return res.status(400).json({ error: "Invalid key" });
-
-      const candidateKeys = getTenantObjectKeyCandidates(requestedKeyRaw);
-      if (candidateKeys.length === 0) return res.status(400).json({ error: "Invalid key" });
-
-      // Tenant safety (compatible with legacy keys):
-      // - If the key contains an org segment anywhere, enforce it matches organizationId.
-      // - Otherwise allow (mirrors existing behavior while still avoiding arbitrary URLs).
-      const orgInKey = extractNormalizedOrgIdFromKey(requestedKeyRaw);
-      if (orgInKey && orgInKey !== organizationId) {
-        return res.status(403).json({ error: "Access denied" });
-      }
-
-      const rawFilename = (req.query.filename ?? "").toString();
-      const resolvedName = (rawFilename || path.basename(requestedKey) || "download")
+      const { assetId, variant, handle: ticket } = req.query;
+      const expires = Number(req.query.expires);
+      if (Object.keys(req.query).some(k => !['assetId','variant','handle','expires'].includes(k)) || !Number.isSafeInteger(expires) || expires <= Date.now() || typeof ticket !== 'string' || !['download','thumb'].includes(variant)) return res.status(400).json({ error: 'Invalid download handle' });
+      const actor = staffActorFromRequest(req);
+      const { asset } = await staffOperationsFor(app).read(assetTransfer.id, actor, {assetId, variant}) as AssetManifest;
+      if (ticket !== assetTicket(actor, asset, variant, expires)) return res.status(404).json({ error: 'Download unavailable' });
+      const source = variant === 'thumb' ? await canonicalDerivativeReadResolver.resolveDerivative(asset.fileRecordId!, 'thumbnail') : await canonicalFileReadResolver.resolveOriginal(asset.fileRecordId!);
+      const key = ('localPathRef' in source ? source.localPathRef : null) ?? source.objectKey;
+      if (source.status !== 'available' || !source.providerConfigId || !key) return res.sendStatus(404);
+      const resolvedName = (asset.fileName || 'download')
         .replace(/[\r\n\t\0]/g, " ")
         .replace(/"/g, "'")
         .slice(0, 240);
 
-      const bucketParamRaw = (req.query.bucket ?? "").toString().trim();
-      const bucketParam = /^[a-z0-9._-]+$/i.test(bucketParamRaw) ? bucketParamRaw : "";
-      const providerConfigId = typeof req.query.providerConfigId === "string" ? req.query.providerConfigId : null;
-
-      if (providerConfigId) {
-        for (const keyToTry of candidateKeys) {
-          try {
-            const handle = await tryResolveProviderHandle({
-              organizationId,
-              providerConfigId,
-              key: keyToTry,
-            });
-
-            if (!handle) {
-              break;
-            }
-
-            if (handle.kind === "local_path") {
-              await fsPromises.access(handle.value, fsPromises.constants.R_OK);
-              return res.download(path.resolve(handle.value), resolvedName);
-            }
-
-            const upstream = await fetch(handle.value);
-            if (!upstream.ok) {
-              throw new Error(`Upstream fetch failed: ${upstream.status} ${upstream.statusText}`);
-            }
-
-            res.setHeader("Content-Disposition", `attachment; filename="${resolvedName}"`);
-            res.setHeader("Content-Type", upstream.headers.get("content-type") || "application/octet-stream");
-            res.setHeader("Cache-Control", "private, max-age=0, must-revalidate");
-
-            const body: any = (upstream as any).body;
-            if (body && typeof Readable.fromWeb === "function") {
-              const nodeStream = Readable.fromWeb(body);
-              nodeStream.on("error", (err) => {
-                console.error("[objects:download] Stream error:", err);
-                if (!res.headersSent) res.status(500).end();
-              });
-              return nodeStream.pipe(res);
-            }
-
-            return res.send(Buffer.from(await upstream.arrayBuffer()));
-          } catch (providerError: any) {
-            if (process.env.NODE_ENV === "development") {
-              console.log(`[objects:download] provider miss key="${keyToTry}":`, providerError?.message || providerError);
-            }
-          }
-        }
-      }
-
-      // 1) Supabase: fetch bytes server-side and stream with attachment headers.
-      if (isSupabaseConfigured()) {
-        const supabaseService = new SupabaseStorageService(bucketParam || undefined);
-        for (const keyToTry of candidateKeys) {
-          try {
-            const _dlBucket = supabaseService.bucketName;
-            const _dlCached = getSignedUrlFromCache(_dlBucket, keyToTry);
-            const signedUrl = _dlCached ?? await supabaseService.getSignedDownloadUrl(keyToTry, 3600);
-            if (!_dlCached) setSignedUrlInCache(_dlBucket, keyToTry, signedUrl);
-            const upstream = await fetch(signedUrl);
-            if (!upstream.ok) {
-              throw new Error(`Upstream fetch failed: ${upstream.status} ${upstream.statusText}`);
-            }
-
-            if (process.env.NODE_ENV === "development" && keyToTry !== requestedKey) {
-              console.log(`[objects:download] resolved via fallback requested="${requestedKey}" key="${keyToTry}"`);
-            }
-
-            res.setHeader("Content-Disposition", `attachment; filename="${resolvedName}"`);
-            res.setHeader("Content-Type", upstream.headers.get("content-type") || "application/octet-stream");
-            res.setHeader("Cache-Control", "private, max-age=0, must-revalidate");
-
-            // Stream if possible; otherwise buffer.
-            const body: any = (upstream as any).body;
-            if (body && typeof Readable.fromWeb === "function") {
-              const nodeStream = Readable.fromWeb(body);
-              nodeStream.on("error", (err) => {
-                console.error("[objects:download] Stream error:", err);
-                if (!res.headersSent) res.status(500).end();
-              });
-              return nodeStream.pipe(res);
-            }
-
-            const buf = Buffer.from(await upstream.arrayBuffer());
-            return res.send(buf);
-          } catch (supabaseError: any) {
-            // keep trying candidates
-            if (process.env.NODE_ENV === "development") {
-              console.log(`[objects:download] supabase miss key="${keyToTry}":`, supabaseError?.message || supabaseError);
-            }
-          }
-        }
-      }
-
-      // 2) Local filesystem
-      for (const keyToTry of candidateKeys) {
-        try {
-          const localPath = resolveLocalStoragePath(keyToTry);
-          await fsPromises.access(localPath, fsPromises.constants.R_OK);
-          if (process.env.NODE_ENV === "development" && keyToTry !== requestedKey) {
-            console.log(`[objects:download] local resolved via fallback requested="${requestedKey}" key="${keyToTry}"`);
-          }
-          return res.download(path.resolve(localPath), resolvedName);
-        } catch {
-          // keep trying
-        }
-      }
-
-      // 3) GCS via Replit ObjectStorage
-      const userId = getUserId((req as any).user);
-      const objectStorageService = new ObjectStorageService();
-      for (const keyToTry of candidateKeys) {
-        try {
-          const objectRoutePath = `/objects/${keyToTry}`;
-          const objectFile = await objectStorageService.getObjectEntityFile(objectRoutePath);
-
-          const canAccess = await objectStorageService.canAccessObjectEntity({
-            objectFile,
-            userId: userId ?? undefined,
-            requestedPermission: ObjectPermission.READ,
-          });
-
-          if (!canAccess) {
-            return res.status(403).json({ error: "Access denied" });
-          }
-
-          if (process.env.NODE_ENV === "development" && keyToTry !== requestedKey) {
-            console.log(`[objects:download] gcs resolved via fallback requested="${requestedKey}" key="${keyToTry}"`);
-          }
-
-          res.setHeader("Content-Disposition", `attachment; filename="${resolvedName}"`);
-          return objectStorageService.downloadObject(objectFile, res);
-        } catch {
-          // keep trying
-        }
-      }
-
-      throw new ObjectNotFoundError();
+      const handle = await tryResolveProviderHandle({ organizationId, providerConfigId: source.providerConfigId, key });
+      if (!handle) return res.sendStatus(404);
+      res.setHeader('Cache-Control','private, no-store');
+      if (variant === 'download') res.attachment(resolvedName);
+      res.type(variant === 'thumb' ? (source.mimeType && /^image\/(png|webp|jpeg|gif)$/i.test(source.mimeType) ? source.mimeType : 'application/octet-stream') : 'application/octet-stream');
+      res.setHeader('X-Content-Type-Options','nosniff');
+      if (handle.kind === 'local_path') return res.sendFile(path.resolve(handle.value), {dotfiles:'deny'});
+      const upstream = await fetch(handle.value, {redirect:'error'});
+      if (!upstream.ok || !upstream.body) return res.sendStatus(503);
+      await pipeline(Readable.fromWeb(upstream.body as any), res);
     } catch (error: any) {
       if (error instanceof ObjectNotFoundError) {
         return res.status(404).json({ error: "Object not found" });
       }
       console.error("[objects:download] Error:", error);
-      return res.status(500).json({ error: error?.message || "Failed to download" });
+      if (res.headersSent) return res.destroy();
+      return res.status(error instanceof StaffOperationError ? error.status : 500).json({ error: 'Download unavailable' });
     }
   });
 
@@ -1314,40 +1172,11 @@ export async function registerAttachmentRoutes(
    */
   app.get("/api/assets/:id/download", isAuthenticated, tenantContext, async (req: any, res) => {
     try {
-      const assetId = req.params.id; // Asset IDs are strings (varchar)
-      if (!assetId) {
-        return res.status(400).json({ error: "Invalid asset ID" });
-      }
-
-      const organizationId = getRequestOrganizationId(req);
-      
-      // Lookup asset
-      const [asset] = await db
-        .select({
-          fileRecordId: assets.fileRecordId,
-          fileKey: assets.fileKey,
-          fileName: assets.fileName,
-          mimeType: assets.mimeType,
-        })
-        .from(assets)
-        .where(and(
-          eq(assets.id, assetId),
-          eq(assets.organizationId, organizationId)
-        ))
-        .limit(1);
-
-      if (!asset) {
-        return res.status(404).json({ error: "Asset not found" });
-      }
-
-      const resolved = await resolveOriginalFileAccess(asset);
-      if (!resolved.downloadUrl) {
-        return res.status(404).json({ error: "Asset unavailable", availabilityStatus: resolved.availabilityStatus });
-      }
-
-      return res.redirect(302, resolved.downloadUrl);
+      const { authenticatedUrl } = await staffOperationsFor(app).read(assetTransfer.id, staffActorFromRequest(req), { assetId: req.params.id, variant: 'download' }) as AssetManifest;
+      return res.redirect(302, authenticatedUrl);
     } catch (error) {
       console.error("[/api/assets/:id/download] Error:", error);
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ error: error.message });
       return res.status(500).json({ error: "Failed to download asset" });
     }
   });
@@ -1359,48 +1188,11 @@ export async function registerAttachmentRoutes(
    */
   app.get("/api/assets/:id/thumb", isAuthenticated, tenantContext, async (req: any, res) => {
     try {
-      const assetId = req.params.id; // Asset IDs are strings (varchar)
-      if (!assetId) {
-        return res.status(400).json({ error: "Invalid asset ID" });
-      }
-
-      const organizationId = getRequestOrganizationId(req);
-      
-      // Lookup asset
-      const [asset] = await db
-        .select({
-          id: assets.id,
-          fileRecordId: assets.fileRecordId,
-          fileName: assets.fileName,
-        })
-        .from(assets)
-        .where(and(
-          eq(assets.id, assetId),
-          eq(assets.organizationId, organizationId)
-        ))
-        .limit(1);
-
-      if (!asset) {
-        // No thumbnail available, return 404
-        return res.status(404).json({ error: "Thumbnail not found" });
-      }
-
-      const thumbAccess = await resolveDerivativeFileAccess(asset, "thumbnail", {
-        logOnce: createRequestLogOnce(),
-      });
-
-      if (!thumbAccess.url || !thumbAccess.objectPath) {
-        return res.status(404).json({ error: "Thumbnail not found" });
-      }
-
-      // Redirect to authenticated /objects/ proxy
-      const objectPath = thumbAccess.objectPath;
-      const filename = asset.fileName ? `thumb_${asset.fileName}` : 'thumbnail';
-      const redirectUrl = `/objects/${objectPath}?filename=${encodeURIComponent(filename)}`;
-      
-      return res.redirect(302, redirectUrl);
+      const { authenticatedUrl } = await staffOperationsFor(app).read(assetTransfer.id, staffActorFromRequest(req), { assetId: req.params.id, variant: 'thumb' }) as AssetManifest;
+      return res.redirect(302, authenticatedUrl);
     } catch (error) {
       console.error("[/api/assets/:id/thumb] Error:", error);
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ error: error.message });
       return res.status(500).json({ error: "Failed to fetch thumbnail" });
     }
   });
@@ -1783,6 +1575,7 @@ export async function registerAttachmentRoutes(
       if (!userId) return res.status(401).json({ error: "Unauthorized" });
 
       const { filename, mimeType, size, purpose, quoteId, orderId, temporary } = req.body || {};
+      if ((temporary === true && (purpose !== 'order-attachment' || quoteId || orderId)) || (quoteId && orderId)) return res.status(400).json({ error: 'Invalid upload target' });
       if (!filename || typeof filename !== "string") return res.status(400).json({ error: "filename is required" });
       if (!mimeType || typeof mimeType !== "string") return res.status(400).json({ error: "mimeType is required" });
       if (size == null || Number.isNaN(Number(size))) return res.status(400).json({ error: "size is required" });
@@ -1870,11 +1663,11 @@ export async function registerAttachmentRoutes(
       if (!uploadId) return res.status(400).json({ error: "uploadId is required" });
       if (!Number.isInteger(idx) || idx < 0) return res.status(400).json({ error: "Invalid chunkIndex" });
 
-      const { loadUploadSessionMeta, writeUploadChunkFromStream, saveUploadSessionMeta } = await import(
+      const { loadOwnedUpload, writeUploadChunkFromStream, saveUploadSessionMeta } = await import(
         "../services/chunkedUploads"
       );
-      const meta = await loadUploadSessionMeta(uploadId);
-      if (meta.organizationId !== organizationId) return res.status(404).json({ error: "Upload session not found" });
+      const meta = await loadOwnedUpload(uploadId, organizationId, userId);
+      if (meta.status === 'finalized') return res.status(409).json({ error: 'Upload already finalized' });
       if (idx >= meta.totalChunks) return res.status(400).json({ error: "chunkIndex out of bounds" });
 
       // Stream chunk directly to disk (no base64, no buffering the whole file in memory).
@@ -1888,7 +1681,7 @@ export async function registerAttachmentRoutes(
       return res.json({ success: true, data: { received: true } });
     } catch (error) {
       console.error("[Uploads:Chunk] Error:", error);
-      return res.status(500).json({ error: "Failed to upload chunk" });
+      return res.status((error as any)?.statusCode ?? 500).json({ error: "Failed to upload chunk" });
     }
   });
 
@@ -1927,7 +1720,9 @@ export async function registerAttachmentRoutes(
         if (!order) return res.status(404).json({ error: "Order not found" });
       }
 
-      const { finalizeUploadSession } = await import("../services/chunkedUploads");
+      const { finalizeUploadSession, loadOwnedUpload } = await import("../services/chunkedUploads");
+      const meta = await loadOwnedUpload(uploadId, organizationId, userId);
+      if (meta.orderId !== (orderId ?? null) || meta.quoteId !== (quoteId ?? null)) return res.status(404).json({ error: 'Upload session not found' });
       const finalized = await finalizeUploadSession({
         uploadId,
         organizationId,
@@ -1947,7 +1742,7 @@ export async function registerAttachmentRoutes(
       });
     } catch (error: any) {
       console.error("[Uploads:Finalize] Error:", error);
-      return res.status(500).json({ error: error?.message || "Failed to finalize upload" });
+      return res.status(error?.statusCode ?? 500).json({ error: 'Failed to finalize upload' });
     }
   });
 
@@ -2471,333 +2266,31 @@ export async function registerAttachmentRoutes(
     }
   });
 
-  // Universal bulk zip download endpoint (supports both attachmentIds and modal scope)
+  app.get('/api/attachments/zip/:handle', isAuthenticated, tenantContext, async (req, res) => {
+    try {
+      const actor = staffActorFromRequest(req);
+      const { scope, revision } = decodeSelection(actor, req.params.handle);
+      const manifest = await staffOperationsFor(app).read(selectedOriginals.id, actor, scope) as ArchiveManifest;
+      if (privateRevision(manifest.files) !== revision) throw new StaffOperationError(409, 'Attachment selection changed');
+      await sendScopedFileArchive({ ...manifest, organizationId: actor.organizationId, res });
+    } catch (e) { if (!res.headersSent) res.status(e instanceof StaffOperationError ? e.status : 500).json({ error: 'Attachment selection unavailable' }); }
+  });
+  // The historical variant names all resolved to the original. The modal and
+  // native contract deliberately offer originals only.
   app.post('/api/attachments/zip', isAuthenticated, tenantContext, async (req: any, res) => {
-    console.info('[zip] Route handler hit', { url: req.originalUrl, method: req.method, bodyKeys: Object.keys(req.body ?? {}) });
     try {
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ error: 'Missing organization context' });
 
       const { attachmentIds, scope, parentType, parentId, intent = "original" } = req.body;
-      
-      // Validate intent if provided
-      const downloadIntent: DownloadIntent = ["original", "print", "proof", "preferred"].includes(intent)
-        ? intent
-        : "original";
-
-      let attachmentsToInclude: Array<{
-        id: string;
-        fileRecordId?: string | null;
-        fileName: string;
-        originalFilename?: string | null;
-        orderLineItemId?: string | null;
-      }> = [];
-
-      // Mode 1: Specific attachment IDs
-      if (attachmentIds && Array.isArray(attachmentIds) && attachmentIds.length > 0) {
-        // Ensure all IDs are strings (not undefined/null)
-        const validIds = attachmentIds.filter((id) => id && typeof id === 'string');
-        
-        if (validIds.length === 0) {
-          return res.status(400).json({ error: 'No valid attachment IDs provided' });
-        }
-
-        // DEBUG
-        if (process.env.DEBUG_ZIP === '1') {
-          console.info('[zip] Mode 1: Selected IDs', { count: validIds.length, sampleIds: validIds.slice(0, 3) });
-        }
-
-        // Try ORDER attachments first
-        const orderAttachmentRows = await db
-          .select({
-            id: orderAttachments.id,
-            fileRecordId: orderAttachments.fileRecordId,
-            fileName: orderAttachments.fileName,
-            originalFilename: orderAttachments.originalFilename,
-            orderLineItemId: orderAttachments.orderLineItemId,
-          })
-          .from(orderAttachments)
-          .innerJoin(orders, eq(orders.id, orderAttachments.orderId))
-          .where(
-            and(
-              inArray(orderAttachments.id, validIds),
-              eq(orders.organizationId, organizationId)
-            )
-          );
-
-        // DEBUG
-        if (process.env.DEBUG_ZIP === '1') {
-          console.info('[zip] Mode 1: orderAttachmentRows', { count: orderAttachmentRows.length });
-        }
-
-        // If no order attachments found, try QUOTE attachments
-        if (orderAttachmentRows.length === 0) {
-          const quoteAttachmentRows = await db
-            .select({
-              id: quoteAttachments.id,
-              fileRecordId: quoteAttachments.fileRecordId,
-              fileName: quoteAttachments.fileName,
-              originalFilename: quoteAttachments.originalFilename,
-              orderLineItemId: sql<string | null>`NULL`.as('orderLineItemId'),
-            })
-            .from(quoteAttachments)
-            .innerJoin(quotes, eq(quotes.id, quoteAttachments.quoteId))
-            .where(
-              and(
-                inArray(quoteAttachments.id, validIds),
-                eq(quotes.organizationId, organizationId)
-              )
-            );
-          
-          // DEBUG
-          if (process.env.DEBUG_ZIP === '1') {
-            console.info('[zip] Mode 1: quoteAttachmentRows', { count: quoteAttachmentRows.length });
-          }
-          
-          attachmentsToInclude = quoteAttachmentRows as any;
-        } else {
-          attachmentsToInclude = orderAttachmentRows;
-        }
-      }
-      // Mode 2: Modal scope (all attachments for order/quote)
-      else if (scope === 'modal' && parentType && parentId) {
-        if (parentType === 'order') {
-          // Verify order belongs to org
-          const [orderRow] = await db
-            .select({ id: orders.id, orderNumber: orders.orderNumber })
-            .from(orders)
-            .where(and(eq(orders.id, parentId), eq(orders.organizationId, organizationId)))
-            .limit(1);
-
-          if (!orderRow) {
-            return res.status(404).json({ error: 'Order not found' });
-          }
-
-          // Collect all order-level + line-item attachments
-          const allOrderAttachments = await db
-            .select({
-              id: orderAttachments.id,
-              fileRecordId: orderAttachments.fileRecordId,
-              fileName: orderAttachments.fileName,
-              originalFilename: orderAttachments.originalFilename,
-              orderLineItemId: orderAttachments.orderLineItemId,
-            })
-            .from(orderAttachments)
-            .where(eq(orderAttachments.orderId, parentId))
-            .orderBy(orderAttachments.createdAt);
-
-          attachmentsToInclude = allOrderAttachments;
-        } else if (parentType === 'quote') {
-          // Verify quote belongs to org
-          const [quoteRow] = await db
-            .select({ id: quotes.id, quoteNumber: quotes.quoteNumber })
-            .from(quotes)
-            .where(and(eq(quotes.id, parentId), eq(quotes.organizationId, organizationId)))
-            .limit(1);
-
-          if (!quoteRow) {
-            return res.status(404).json({ error: 'Quote not found' });
-          }
-
-          // For quotes, we use quoteAttachments table
-          // (This endpoint is designed for orders primarily, but we support quotes too)
-          const allQuoteAttachments = await db
-            .select({
-              id: quoteAttachments.id,
-              fileRecordId: quoteAttachments.fileRecordId,
-              fileName: quoteAttachments.fileName,
-              originalFilename: quoteAttachments.originalFilename,
-              orderLineItemId: sql<string | null>`NULL`.as('orderLineItemId'),
-            })
-            .from(quoteAttachments)
-            .where(and(eq(quoteAttachments.quoteId, parentId), eq(quoteAttachments.organizationId, organizationId)))
-            .orderBy(quoteAttachments.createdAt);
-
-          attachmentsToInclude = allQuoteAttachments as any;
-        } else {
-          return res.status(400).json({ error: 'Invalid parentType. Must be "order" or "quote".' });
-        }
-      } else {
-        return res.status(400).json({ error: 'Must provide either attachmentIds or scope parameters' });
-      }
-
-      if (attachmentsToInclude.length === 0) {
-        return res.status(404).json({ error: 'No attachments found' });
-      }
-
-      // DEBUG
-      if (process.env.DEBUG_ZIP === '1') {
-        console.info('[zip] attachmentsToInclude', {
-          count: attachmentsToInclude.length,
-          first: attachmentsToInclude[0] ? {
-            id: attachmentsToInclude[0].id,
-            fileRecordId: attachmentsToInclude[0].fileRecordId,
-            fileName: attachmentsToInclude[0].fileName,
-            originalFilename: attachmentsToInclude[0].originalFilename,
-          } : null
-        });
-      }
-
-      // Build file list with paths using the resolver
-      const files: Array<{ filename: string; objectPath: string }> = [];
-      const missingFiles: string[] = [];
-
-      for (const att of attachmentsToInclude) {
-        const resolved = await resolveAttachmentDownloadTarget(att, downloadIntent);
-        
-        // Prefix with line-item folder if this is a line item attachment
-        const filename = att.orderLineItemId
-          ? `line-item-${att.orderLineItemId}/${resolved.displayFilename}`
-          : resolved.displayFilename;
-
-        if (resolved.objectPath) {
-          files.push({ filename, objectPath: resolved.objectPath });
-        } else {
-          missingFiles.push(resolved.displayFilename);
-        }
-      }
-
-      // DEBUG
-      if (process.env.DEBUG_ZIP === '1') {
-        console.info('[zip] Files resolved for packing', {
-          validCount: files.length,
-          missingCount: missingFiles.length,
-          files: files.slice(0, 5).map(f => ({ filename: f.filename, objectPath: f.objectPath })),
-        });
-      }
-
-      // DEBUG
-      if (process.env.DEBUG_ZIP === '1') {
-        console.info('[zip] Files to add', {
-          validCount: files.length,
-          missingCount: missingFiles.length,
-          files: files.map(f => ({ filename: f.filename, objectPath: f.objectPath })),
-        });
-      }
-
-      if (files.length === 0) {
-        const diagnostics = process.env.DEBUG_ZIP === '1' ? {
-          totalAttachments: attachmentsToInclude.length,
-          resolvedFiles: files.length,
-          missingFiles: missingFiles.slice(0, 5),
-          mode: attachmentIds ? 'selected' : 'modal-scope',
-        } : undefined;
-        return res.status(404).json({ 
-          error: 'No valid file paths found for attachments',
-          ...(diagnostics && { diagnostics })
-        });
-      }
-
-      // Stream zip using archiver
-      const archiver = (await import('archiver')).default;
-      const archive = archiver('zip', { zlib: { level: 9 } });
-
-      const zipFilename = scope === 'modal'
-        ? `${parentType}-${parentId}-attachments.zip`
-        : `selected-attachments-${Date.now()}.zip`;
-
-      res.setHeader('Content-Type', 'application/zip');
-      res.setHeader('Content-Disposition', `attachment; filename="${zipFilename}"`);
-
-      archive.on('error', (err: Error) => {
-        console.error('[AttachmentsZip:POST] Archiver error:', err);
-        if (!res.headersSent) {
-          res.status(500).json({ error: 'Failed to create zip archive' });
-        }
-      });
-
-      archive.pipe(res);
-
-      const errorLog: string[] = [];
-
-      // Helper to resolve local storage path
-      const resolveLocalStoragePath = (key: string): string => {
-        const root = process.env.FILE_STORAGE_ROOT || './data/uploads';
-        return path.join(root, key);
-      };
-
-      // Process files sequentially - archiver queues streams internally
-      for (const file of files) {
-        if (process.env.DEBUG_ZIP === '1') {
-          console.info('[zip] Processing file', { filename: file.filename, objectPath: file.objectPath });
-        }
-        
-        try {
-          const keyToTry = file.objectPath;
-          let streamAdded = false;
-
-          // 1) Try Supabase
-          if (isSupabaseConfigured()) {
-            try {
-              const supabaseService = new SupabaseStorageService();
-              const signedUrl = await supabaseService.getSignedDownloadUrl(keyToTry, 3600);
-              const upstream = await fetch(signedUrl);
-              if (upstream.ok) {
-                const body: any = (upstream as any).body;
-                if (body && typeof Readable.fromWeb === 'function') {
-                  const nodeStream = Readable.fromWeb(body);
-                  const safeFilename = file.filename.replace(/[<>:"/\\|?*]/g, '_');
-                  // Archiver queues streams internally, no need to await
-                  archive.append(nodeStream, { name: safeFilename });
-                  streamAdded = true;
-                  if (process.env.DEBUG_ZIP === '1') {
-                    console.info('[zip] Added from Supabase:', safeFilename);
-                  }
-                }
-              }
-            } catch (supabaseError) {
-              // fall through to local
-            }
-          }
-
-          // 2) Try local filesystem
-          if (!streamAdded) {
-            const localPath = resolveLocalStoragePath(keyToTry);
-            await fsPromises.access(localPath, fsPromises.constants.R_OK);
-            const fs = await import('fs');
-            const nodeStream = fs.createReadStream(localPath);
-            const safeFilename = file.filename.replace(/[<>:"/\\|?*]/g, '_');
-            // Archiver queues streams internally, no need to await
-            archive.append(nodeStream, { name: safeFilename });
-            streamAdded = true;
-            if (process.env.DEBUG_ZIP === '1') {
-              console.info('[zip] Added from local:', safeFilename);
-            }
-          }
-
-          if (!streamAdded) {
-            errorLog.push(`Missing: ${file.filename} (${keyToTry})`);
-            console.warn(`[AttachmentsZip:POST] Could not resolve file: ${file.filename} (${keyToTry})`);
-            if (process.env.DEBUG_ZIP === '1') {
-              console.info('[zip] Failed to resolve file:', { filename: file.filename, objectPath: keyToTry });
-            }
-          }
-        } catch (err) {
-          errorLog.push(`Error: ${file.filename} - ${String(err)}`);
-          console.error(`[AttachmentsZip:POST] Failed to add ${file.filename}:`, err);
-          if (process.env.DEBUG_ZIP === '1') {
-            console.info('[zip] Exception when processing:', { filename: file.filename, error: String(err) });
-          }
-          // Continue with other files
-        }
-      }
-
-      // DEBUG
-      if (process.env.DEBUG_ZIP === '1') {
-        console.info('[zip] Loop complete, finalizing archive');
-      }
-
-      // Add ERRORS.txt if any files were missing
-      if (errorLog.length > 0) {
-        const errorsContent = `The following files could not be included in this zip:\n\n${errorLog.join('\n')}\n`;
-        archive.append(errorsContent, { name: 'ERRORS.txt' });
-      }
-
-      await archive.finalize();
+      if (intent !== 'original' || (!attachmentIds && scope !== 'modal')) throw new StaffOperationError(400, 'Expected an original attachment selection');
+      const actor = staffActorFromRequest(req);
+      const manifest = await staffOperationsFor(app).read(selectedOriginals.id, actor, { parentType, parentId, attachmentIds }) as ArchiveManifest;
+      await sendScopedFileArchive({ ...manifest, organizationId, res });
     } catch (error) {
       console.error('[AttachmentsZip:POST] Error:', error);
       if (!res.headersSent) {
-        return res.status(500).json({ error: 'Failed to generate zip archive' });
+        return res.status(error instanceof StaffOperationError ? error.status : 500).json({ error: 'Attachment selection unavailable' });
       }
     }
   });

@@ -30,7 +30,7 @@ export async function sendScopedFileArchive(args: {
       if (!record) throw new Error("A file is unavailable in storage");
       const resolved = await canonicalFileReadResolver.resolveOriginal(file.fileRecordId);
       if (resolved.status !== "available" || !resolved.providerConfigId) throw new Error("A file is unavailable in storage");
-      const config = await storageProviderConfigRepository.getById(resolved.providerConfigId);
+      const config = await storageProviderConfigRepository.getByIdForOrganization(organizationId, resolved.providerConfigId);
       if (!config) throw new Error("A file is unavailable in storage");
       const handle = await storageRegistry.getAdapter(config.providerType).getDownloadHandle({
         providerConfig: config,

@@ -259,7 +259,7 @@ export function ViewAllAttachmentsDialog({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',
-        body: JSON.stringify({ attachmentIds: selectedArray, intent: 'original' }),
+        body: JSON.stringify({ parentType, parentId: orderId, attachmentIds: selectedArray, intent: 'original' }),
       });
 
       if (!response.ok) {
