@@ -15,10 +15,10 @@ export class PortalPermissionError extends Error {
 
 /** Called at the service boundary, before any external or database mutation. */
 export async function portalActionAllowed(req: Request, action: PortalAction): Promise<boolean> {
-  if (action === 'payment' && (req as Request & { guestPaymentScope?: unknown }).guestPaymentScope) return true; // Existing verified invoice-token scope.
   if (req.staffPortalPreview) {
     return action === 'payment' && await canExecuteStaffPortalPreviewPayment(req);
   } else {
+    if (action === 'payment' && (req as Request & { guestPaymentScope?: unknown }).guestPaymentScope) return true; // Existing verified invoice-token scope.
     const access = req.portalAccess as typeof customerPortalAccess.$inferSelect | null;
     const customer = req.portalCustomer as typeof customers.$inferSelect | undefined;
     const userId = (req.user as { id?: string } | undefined)?.id;
