@@ -95,7 +95,7 @@ export function createCleanCapabilityGateway(options: {
     async execute({ toolName, arguments: args, context }) {
       const rejected = { toolName, status: 'rejected' as const, warning: 'The operation is unavailable or the gateway arguments are invalid.' };
       const success = (data: Record<string, unknown>) => ({ toolName, status: 'succeeded' as const, result: { status: 'succeeded' as const, data } });
-      if (!context.permissions.includes('assistant.internal_staff')) return { toolName, status: 'permission_denied' };
+      if (!context.scope.userId || context.actor.userId !== context.scope.userId || !context.permissions.includes('assistant.internal_staff')) return { toolName, status: 'permission_denied' };
       const staff = options.staffOperations;
       const actor = staffActor(context);
       // A migrated operation is exclusively governed by its native policy, even

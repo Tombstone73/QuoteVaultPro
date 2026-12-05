@@ -6,6 +6,13 @@ jest.unstable_mockModule('../db', () => ({ db: {}, pool: {}, hasQuoteAttachmentP
 const { createCleanCapabilityGateway } = await import('../services/assistant/cleanCapabilityGateway');
 const context = { permissions: ['assistant.internal_staff', 'catalog.read', 'finance.read', 'assistant.quotes.update_draft'], scope: { organizationId: 'one', userId: 'staff' }, actor: { userId: 'staff', email: null }, context: { route: '/quotes' }, goal: 'inspect', conversationId: 'conv', correlationId: 'turn' } as AssistantOperatorTrustedContext;
 
+test.each(['application.discover','application.inspect','application.dispatch'])('%s refuses mismatched authenticated actor and conversation owner', async toolName => {
+  const gateway = createCleanCapabilityGateway({vision:false});
+  const observation = await gateway.execute({toolName, context:{...context,actor:{...context.actor,userId:'other'}}, arguments:toolName==='application.discover'?{}:{operation:'quotes.search',...(toolName==='application.dispatch'?{arguments:{}}:{})}});
+  expect(observation).toMatchObject({status:'permission_denied'});
+  expect(observation.result).toBeUndefined();
+});
+
 test('registered reads are all discoverable and inspectable without executing a read', async () => {
   const gateway = createCleanCapabilityGateway({ vision: false });
   expect(gateway.catalog().map(t => t.name)).toEqual(['application.discover', 'application.inspect', 'application.dispatch']);
