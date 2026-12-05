@@ -14,7 +14,7 @@ import type { Express } from "express";
 import { z } from "zod";
 import { db } from "../db";
 import { users, userOrganizations, organizations } from "@shared/schema";
-import { eq, and } from "drizzle-orm";
+import { eq, and, exists } from "drizzle-orm";
 import { writePlatformAuditLog } from "../services/platformAuditLogService";
 import { orgSelection, readMyOrgSelection } from '../operations/organizationDiscovery';
 import { staffOperationsFor } from '../operations';
@@ -80,31 +80,29 @@ export function registerMeRoutes(app: Express) {
 
     try {
       // Verify user has a membership in this org (don't leak org existence)
-      const [membership] = await db
-        .select({ role: userOrganizations.role, isArchived: organizations.isArchived })
+      const membership = db
+        .select({ id: organizations.id })
         .from(userOrganizations)
         .innerJoin(organizations, eq(userOrganizations.organizationId, organizations.id))
         .where(
           and(
             eq(userOrganizations.userId, userId),
             eq(userOrganizations.organizationId, orgId),
+            eq(userOrganizations.isActive, true),
+            eq(organizations.deleteState, 'active'),
             eq(organizations.isArchived, false)
           )
         )
         .limit(1);
 
-      if (!membership) {
+      const [updated] = await db.update(users).set({ lastActiveOrgId: orgId })
+        .where(and(eq(users.id, userId), exists(membership))).returning({ id: users.id });
+      if (!updated) {
         return res.status(404).json({
           success: false,
           message: "Organization not found or you do not have access.",
         });
       }
-
-      // Persist active org choice
-      await db
-        .update(users)
-        .set({ lastActiveOrgId: orgId })
-        .where(eq(users.id, userId));
 
       // Audit log (platform-level — crosses org context)
       await writePlatformAuditLog({

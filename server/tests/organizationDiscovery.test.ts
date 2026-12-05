@@ -8,12 +8,13 @@ const db = drizzle(async (sql, params) => {
   if (sql.includes('from "user_organizations"')) {
     expect(sql).toContain('"user_organizations"."user_id" = $1');
     if (params[0] !== 'reader') return { rows: [] };
-    if (sql.includes('"delete_state"')) {
-      expect(params.slice(2, 4)).toEqual(['active', false]);
+    expect(sql).toContain('"user_organizations"."is_active" =');
+    if (sql.includes('limit')) {
+      expect(params.slice(2, 5)).toEqual([true, 'active', false]);
       return { rows: params[1] === 'shop' ? [['shop']] : [] };
     }
     if (sql.includes('"is_archived"')) {
-      expect(params).toEqual(['reader', false]);
+      expect(params).toEqual(['reader', true, false, 'active']);
       return { rows: [['shop', 'Shop', 'shop', false, 'employee', true]] };
     }
     return { rows: [['shop', 'employee', true, 'Shop', 'shop', 'business', 'active'],

@@ -10,6 +10,8 @@ import {pureReadEvidence,type PureReadFields} from './readEvidence';
 
 export type StaffOperationTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
 export interface StaffOperationActor {
+  /** Issued only by the validated GO transaction, never parsed from a transport. */
+  readonly confirmedReview?: { readonly planId:string; readonly operation:string; readonly version:string; readonly revision:string };
   readonly documentVision?: boolean;
   readonly currentOrderId?: string;
   readonly previewReads?: import('../services/staffPreviewReadAuthority').PreviewReadAuthority;

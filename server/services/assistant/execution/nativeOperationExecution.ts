@@ -3,7 +3,8 @@ import { isStaffLinkDelivery } from '../../../operations/staffLinkDelivery';
 import { isPartialBatch, staffBatchSummary } from '../../../operations/staffBatchReceipt';
 import { isDeepStrictEqual } from 'node:util';
 import { and, eq } from 'drizzle-orm';
-import { aiConfirmations, aiMessages, aiMessageAttachments, organizationAiSettings, organizations, userOrganizations } from '@shared/schema';
+import { aiConfirmations, aiMessages, aiMessageAttachments, organizationAiSettings } from '@shared/schema';
+import { hasCurrentStaffMembership } from '../../../operations/currentStaffMembership';
 import type { AssistantContextEnvelope } from '@shared/assistantContracts';
 import { db } from '../../../db';
 import type { StaffOperationActor, StaffOperationRegistry } from '../../../operations';
@@ -19,11 +20,7 @@ export async function runNativeReview(registry: StaffOperationRegistry, actor: S
   const transaction = () => db.transaction(async tx => {
     const owner = {...actor, conversationId, turnId};
     const scope = {...actor, environment: process.env.NODE_ENV ?? 'development'};
-    const [membership] = await tx.select({role: userOrganizations.role}).from(userOrganizations)
-      .innerJoin(organizations, eq(organizations.id, userOrganizations.organizationId)).where(and(
-        eq(userOrganizations.organizationId, actor.organizationId), eq(userOrganizations.userId, actor.userId),
-        eq(organizations.deleteState, 'active'), eq(organizations.isArchived, false))).for('share');
-    if (!membership || membership.role.toLowerCase() !== actor.organizationRole?.toLowerCase() || !actor.permissions.includes('assistant.internal_staff')) {
+    if (!actor.permissions.includes('assistant.internal_staff') || !await hasCurrentStaffMembership(actor, tx)) {
       throw new ExecutionPlanError('PERMISSION_CHANGED', 'Your staff authority changed.');
     }
     const [enabled] = await tx.select({master: organizationAiSettings.isEnabled, assistant: organizationAiSettings.assistantEnabled}).from(organizationAiSettings)
@@ -53,7 +50,9 @@ export async function runNativeReview(registry: StaffOperationRegistry, actor: S
       buildPreview: async () => ({arguments: review, preview: presentation}),
       revalidate: async () => { await current(); return {valid: true}; },
       execute: async () => {
-        const writerResult = await registry.execute(review.operation, sourceActor, review.snapshot.input, tx, {humanChallenge:confirmation?.humanChallenge});
+        const writerResult = await registry.execute(review.operation, {...sourceActor, confirmedReview: confirmation && {
+          planId: confirmation.planId, operation: review.operation, version: review.snapshot.version, revision: review.snapshot.revision,
+        }}, review.snapshot.input, tx, {humanChallenge:confirmation?.humanChallenge});
         if (isStaffLinkDelivery(writerResult)) deliveryHandle = writerResult;
         const summary = staffBatchSummary(writerResult)??`Completed ${review.operation}.`;
         const partial = isPartialBatch(writerResult);

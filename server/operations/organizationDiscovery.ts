@@ -11,7 +11,7 @@ export async function readMyOrgSelection(userId: string) {
   const orgs = await db.select({ id: organizations.id, name: organizations.name, slug: organizations.slug,
     isArchived: organizations.isArchived, role: userOrganizations.role, isDefault: userOrganizations.isDefault })
     .from(userOrganizations).innerJoin(organizations, eq(userOrganizations.organizationId, organizations.id))
-    .where(and(eq(userOrganizations.userId, userId), eq(organizations.isArchived, false)));
+    .where(and(eq(userOrganizations.userId, userId), eq(userOrganizations.isActive, true), eq(organizations.isArchived, false), eq(organizations.deleteState, 'active')));
   const [user] = await db.select({ lastActiveOrgId: users.lastActiveOrgId }).from(users).where(eq(users.id, userId)).limit(1);
   return { orgs, lastActiveOrgId: resolveActiveOrganization(orgs, user?.lastActiveOrgId)?.id ?? null };
 }
@@ -27,7 +27,7 @@ const policy = {
     const [membership] = await db.select({ id: organizations.id }).from(userOrganizations)
       .innerJoin(organizations, eq(userOrganizations.organizationId, organizations.id))
       .where(and(eq(userOrganizations.userId, actor.userId), eq(organizations.id, actor.organizationId),
-        eq(organizations.deleteState, 'active'), eq(organizations.isArchived, false))).limit(1);
+        eq(userOrganizations.isActive, true), eq(organizations.deleteState, 'active'), eq(organizations.isArchived, false))).limit(1);
     if (!membership) throw new StaffOperationError(403, 'Current organization membership required');
   },
 };

@@ -96,6 +96,7 @@ export const tenantContext: RequestHandler = async (req, res, next) => {
         .where(
           and(
             eq(userOrganizations.userId, user.id),
+            eq(userOrganizations.isActive, true),
             eq(userOrganizations.organizationId, headerOrgId)
           )
         )
@@ -141,6 +142,7 @@ export const tenantContext: RequestHandler = async (req, res, next) => {
         .where(
           and(
             eq(userOrganizations.userId, user.id),
+            eq(userOrganizations.isActive, true),
             eq(userOrganizations.organizationId, userRow.lastActiveOrgId)
           )
         )
@@ -179,6 +181,7 @@ export const tenantContext: RequestHandler = async (req, res, next) => {
       .where(
         and(
           eq(userOrganizations.userId, user.id),
+          eq(userOrganizations.isActive, true),
           eq(userOrganizations.isDefault, true)
         )
       )
@@ -204,6 +207,7 @@ export const tenantContext: RequestHandler = async (req, res, next) => {
     // 4. If user has exactly one org membership, auto-select and persist it
     const allOrgs = await db
       .select({
+        isActive: userOrganizations.isActive,
         organizationId: userOrganizations.organizationId,
         slug: organizations.slug,
         orgRole: userOrganizations.role,
@@ -215,7 +219,7 @@ export const tenantContext: RequestHandler = async (req, res, next) => {
       .where(eq(userOrganizations.userId, user.id));
 
     // Filter out soft-deleted/pending orgs
-    const activeOrgs = allOrgs.filter(o => o.deleteState === 'active' && !o.isArchived);
+    const activeOrgs = allOrgs.filter(o => o.isActive && o.deleteState === 'active' && !o.isArchived);
 
     if (activeOrgs.length === 1) {
       req.organizationId = activeOrgs[0].organizationId;
@@ -239,6 +243,10 @@ export const tenantContext: RequestHandler = async (req, res, next) => {
       });
     }
 
+    if (allOrgs.length) {
+      return res.status(403).json({ message: 'No accessible organization membership' });
+    }
+
     // 5. Auto-provision: dev/test safety net — creates membership in default org
     // In production, this indicates a data integrity issue (user with 0 memberships);
     // return ORG_SELECTION_REQUIRED so the UI can guide them.
@@ -254,19 +262,11 @@ export const tenantContext: RequestHandler = async (req, res, next) => {
     console.warn(`[TenantContext] User ${user.id} has no organization membership - auto-provisioning to default org (dev/test only)`);
     
     try {
-      await db
-        .insert(userOrganizations)
-        .values({
-          userId: user.id,
-          organizationId: DEFAULT_ORGANIZATION_ID,
-          role: 'member',
-          isDefault: true,
-        })
-        .onConflictDoNothing();
-      
-      req.organizationId = DEFAULT_ORGANIZATION_ID;
-      req.organizationSlug = DEFAULT_ORGANIZATION_SLUG;
-      req.orgRole = 'member';
+      const provisioned = await provisionDefaultMembership(user.id);
+      if (!provisioned) return res.status(403).json({ message: 'No accessible organization membership' });
+      req.organizationId = provisioned.organizationId;
+      req.organizationSlug = provisioned.slug;
+      req.orgRole = provisioned.role;
       return next();
     } catch (provisionError) {
       console.error('[TenantContext] Failed to auto-provision user to default org:', provisionError);
@@ -290,8 +290,8 @@ export const optionalTenantContext: RequestHandler = async (req, res, next) => {
   try {
     const user = req.user as any;
     
-    if (!user?.id) {
-      // Not authenticated - continue without org context
+    if (!user?.id || isPortalCustomerIdentity(user)) {
+      // Not an internal identity - continue without org context
       return next();
     }
 
@@ -300,11 +300,15 @@ export const optionalTenantContext: RequestHandler = async (req, res, next) => {
     
     if (headerOrgId) {
       const membership = await db
-        .select()
+        .select({ id: organizations.id })
         .from(userOrganizations)
+        .innerJoin(organizations, eq(userOrganizations.organizationId, organizations.id))
         .where(
           and(
             eq(userOrganizations.userId, user.id),
+            eq(userOrganizations.isActive, true),
+            eq(organizations.isArchived, false),
+            eq(organizations.deleteState, 'active'),
             eq(userOrganizations.organizationId, headerOrgId)
           )
         )
@@ -327,6 +331,9 @@ export const optionalTenantContext: RequestHandler = async (req, res, next) => {
       .where(
         and(
           eq(userOrganizations.userId, user.id),
+          eq(userOrganizations.isActive, true),
+          eq(organizations.isArchived, false),
+          eq(organizations.deleteState, 'active'),
           eq(userOrganizations.isDefault, true)
         )
       )
@@ -361,59 +368,39 @@ export async function getUserOrganizations(userId: string) {
     })
     .from(userOrganizations)
     .innerJoin(organizations, eq(userOrganizations.organizationId, organizations.id))
-    .where(eq(userOrganizations.userId, userId));
+    .where(and(eq(userOrganizations.userId, userId), eq(userOrganizations.isActive, true)));
 }
 
 /**
  * Helper to set a user's default organization
  */
 export async function setDefaultOrganization(userId: string, organizationId: string) {
-  // First, unset current default
-  await db
-    .update(userOrganizations)
-    .set({ isDefault: false })
-    .where(eq(userOrganizations.userId, userId));
-  
-  // Then set the new default
-  await db
-    .update(userOrganizations)
-    .set({ isDefault: true, updatedAt: new Date() })
-    .where(
-      and(
-        eq(userOrganizations.userId, userId),
-        eq(userOrganizations.organizationId, organizationId)
-      )
-    );
+  return db.transaction(async tx => {
+    const [target] = await tx.select({ id: organizations.id }).from(userOrganizations)
+      .innerJoin(organizations, eq(userOrganizations.organizationId, organizations.id))
+      .where(and(eq(userOrganizations.userId, userId), eq(userOrganizations.organizationId, organizationId),
+        eq(userOrganizations.isActive, true), eq(organizations.isArchived, false), eq(organizations.deleteState, 'active'))).for('update');
+    if (!target) return false;
+    await tx.update(userOrganizations).set({ isDefault: false }).where(eq(userOrganizations.userId, userId));
+    await tx.update(userOrganizations).set({ isDefault: true, updatedAt: new Date() })
+      .where(and(eq(userOrganizations.userId, userId), eq(userOrganizations.organizationId, organizationId)));
+    return true;
+  });
 }
 
-/**
- * Ensures a user has a membership in at least the default organization.
- * Call this after user creation/login to guarantee they have org access.
- */
-export async function ensureUserOrganization(userId: string): Promise<string> {
-  // Check if user already has any org membership
-  const existing = await db
-    .select({ organizationId: userOrganizations.organizationId })
-    .from(userOrganizations)
-    .where(eq(userOrganizations.userId, userId))
-    .limit(1);
-  
-  if (existing.length > 0) {
-    return existing[0].organizationId;
-  }
-  
-  // Create membership in default org
-  await db
-    .insert(userOrganizations)
-    .values({
-      userId,
-      organizationId: DEFAULT_ORGANIZATION_ID,
-      role: 'member',
-      isDefault: true,
-    })
-    .onConflictDoNothing();
-  
-  return DEFAULT_ORGANIZATION_ID;
+// Provision only genuinely tenantless identities. Never use an insert conflict as authority.
+async function provisionDefaultMembership(userId: string) {
+  return db.transaction(async tx => {
+    const [anyMembership] = await tx.select({ id: userOrganizations.organizationId }).from(userOrganizations)
+      .where(eq(userOrganizations.userId, userId)).limit(1);
+    if (anyMembership) return null;
+    const [org] = await tx.select({ slug: organizations.slug }).from(organizations).where(and(eq(organizations.id, DEFAULT_ORGANIZATION_ID),
+      eq(organizations.isArchived, false), eq(organizations.deleteState, 'active'))).for('share');
+    if (!org) return null;
+    const [inserted] = await tx.insert(userOrganizations).values({ userId, organizationId: DEFAULT_ORGANIZATION_ID, role: 'member', isDefault: true })
+      .onConflictDoNothing().returning({ organizationId: userOrganizations.organizationId, role: userOrganizations.role });
+    return inserted ? { ...inserted, slug: org.slug } : null;
+  }, { isolationLevel: 'serializable' });
 }
 
 /**
