@@ -80,7 +80,7 @@ type BillingScope = {
 };
 
 /** Calculation only. Timestamps are written by recomputeOrderBillingStatus, never by readers. */
-export async function readOrderBillingDecision(params: BillingScope) {
+export async function readOrderBillingDecision(params: BillingScope, ignoreOverride = false) {
   const { organizationId, orderId } = params;
   const executor = params.executor ?? db;
 
@@ -92,6 +92,7 @@ export async function readOrderBillingDecision(params: BillingScope) {
       billingReadyPolicy: orders.billingReadyPolicy,
       billingReadyOverride: orders.billingReadyOverride,
       billingReadyOverrideAt: orders.billingReadyOverrideAt,
+      billingReadyOverrideNote: orders.billingReadyOverrideNote,
     })
     .from(orders)
     .where(and(eq(orders.id, orderId), eq(orders.organizationId, organizationId)))
@@ -105,7 +106,7 @@ export async function readOrderBillingDecision(params: BillingScope) {
 
   // Override is a manual force-ready switch.
   // If override is active, ensure status + timestamps are consistent.
-  if (order.billingReadyOverride) return { order, current, target: 'ready' as const };
+  if (order.billingReadyOverride && !ignoreOverride) return { order, current, target: 'ready' as const };
 
   // Policy precedence: per-order column first; fallback to org default ONLY if NULL/empty.
   const rawOrderPolicy = typeof order.billingReadyPolicy === 'string' ? order.billingReadyPolicy.trim() : null;

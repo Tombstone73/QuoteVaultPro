@@ -1,5 +1,6 @@
 import { and, asc, desc, eq, sql } from "drizzle-orm";
 import { db } from "../db";
+import type { StaffOperationTransaction as Tx } from '../operations';
 import {
   orderWorkflowStatuses,
   orderWorkflowTransitions,
@@ -62,8 +63,12 @@ export function mapLegacyStatusToCategory(status: string): WorkflowCategory {
   }
 }
 
-async function getActiveVersion(organizationId: string) {
-  const [active] = await db
+export function lockOrderWorkflow(tx: Tx, organizationId: string) {
+  return tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`order-workflow:${organizationId}`}, 0))`);
+}
+
+async function getActiveVersion(organizationId: string, executor: Pick<typeof db, 'select'> = db) {
+  const [active] = await executor
     .select()
     .from(orderWorkflowVersions)
     .where(and(eq(orderWorkflowVersions.organizationId, organizationId), eq(orderWorkflowVersions.isActive, true)))
@@ -72,8 +77,11 @@ async function getActiveVersion(organizationId: string) {
   return active ?? null;
 }
 
-async function createInitialActiveWorkflow(organizationId: string, createdByUserId?: string | null) {
-  return db.transaction(async (tx) => {
+async function createInitialActiveWorkflow(organizationId: string, createdByUserId?: string | null, transaction?: Tx) {
+  return (transaction ?? db).transaction(async (tx) => {
+    await lockOrderWorkflow(tx, organizationId);
+    const existing = await getActiveVersion(organizationId, tx);
+    if (existing) return existing;
     const [created] = await tx
       .insert(orderWorkflowVersions)
       .values({
@@ -154,24 +162,24 @@ async function createInitialActiveWorkflow(organizationId: string, createdByUser
   });
 }
 
-async function ensureActiveWorkflow(organizationId: string, createdByUserId?: string | null) {
-  let active = await getActiveVersion(organizationId);
+async function ensureActiveWorkflow(organizationId: string, createdByUserId?: string | null, tx?: Tx) {
+  let active = await getActiveVersion(organizationId, tx);
   if (!active) {
-    active = await createInitialActiveWorkflow(organizationId, createdByUserId);
+    active = await createInitialActiveWorkflow(organizationId, createdByUserId, tx);
   }
   return active;
 }
 
-export async function getOrderWorkflow(organizationId: string, createdByUserId?: string | null) {
-  const active = await ensureActiveWorkflow(organizationId, createdByUserId);
+export async function getOrderWorkflow(organizationId: string, createdByUserId?: string | null, tx?: Tx) {
+  const active = await ensureActiveWorkflow(organizationId, createdByUserId, tx);
 
   const [statuses, transitions] = await Promise.all([
-    db
+    (tx ?? db)
       .select()
       .from(orderWorkflowStatuses)
       .where(eq(orderWorkflowStatuses.workflowVersionId, active.id))
       .orderBy(asc(orderWorkflowStatuses.sortOrder), asc(orderWorkflowStatuses.createdAt)),
-    db
+    (tx ?? db)
       .select()
       .from(orderWorkflowTransitions)
       .where(eq(orderWorkflowTransitions.workflowVersionId, active.id)),
@@ -188,8 +196,10 @@ export async function upsertOrderWorkflowDraft(
   organizationId: string,
   createdByUserId?: string | null,
   payload?: { name?: string; statuses?: WorkflowStatusInput[] },
+  transaction?: Tx,
 ) {
-  return db.transaction(async (tx) => {
+  return (transaction ?? db).transaction(async (tx) => {
+    await lockOrderWorkflow(tx, organizationId);
     const [existingDraft] = await tx
       .select()
       .from(orderWorkflowVersions)
@@ -206,7 +216,7 @@ export async function upsertOrderWorkflowDraft(
     let draft = existingDraft;
 
     if (!draft) {
-      const active = await ensureActiveWorkflow(organizationId, createdByUserId);
+      const active = await ensureActiveWorkflow(organizationId, createdByUserId, tx);
       const [createdDraft] = await tx
         .insert(orderWorkflowVersions)
         .values({
@@ -288,8 +298,9 @@ export async function upsertOrderWorkflowDraft(
   });
 }
 
-export async function publishOrderWorkflowDraft(organizationId: string) {
-  return db.transaction(async (tx) => {
+export async function publishOrderWorkflowDraft(organizationId: string, transaction?: Tx) {
+  return (transaction ?? db).transaction(async (tx) => {
+    await lockOrderWorkflow(tx, organizationId);
     const [draft] = await tx
       .select()
       .from(orderWorkflowVersions)
@@ -334,11 +345,12 @@ export async function updateOrderWorkflowStatus(args: {
   workflowStatusId: string;
   changedByUserId?: string | null;
   note?: string | null;
-}) {
+}, transaction?: Tx) {
   const { organizationId, orderId, workflowStatusId, changedByUserId, note } = args;
 
-  return db.transaction(async (tx) => {
-    const active = await ensureActiveWorkflow(organizationId, changedByUserId ?? null);
+  return (transaction ?? db).transaction(async (tx) => {
+    await lockOrderWorkflow(tx, organizationId);
+    const active = await ensureActiveWorkflow(organizationId, changedByUserId ?? null, tx);
 
     const [targetStatus] = await tx
       .select()
@@ -365,7 +377,7 @@ export async function updateOrderWorkflowStatus(args: {
       })
       .from(orders)
       .where(and(eq(orders.id, orderId), eq(orders.organizationId, organizationId)))
-      .limit(1);
+      .limit(1).for('update');
 
     if (!orderRow) {
       throw new Error("Order not found");

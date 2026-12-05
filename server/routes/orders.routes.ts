@@ -6,6 +6,11 @@ import { projectOrderShipmentTracking } from "../services/shipmentTrackingServic
 import { OrderDeadlineValidationError } from "../services/orderDeadlineService";
 import { orderDeadlineStateSchema } from "@shared/orderDeadline";
 import { canonicalPrepressOperations } from "../services/canonicalPrepressOperations";
+import { orderWorkflowVersions, orderWorkflowStatuses, orderWorkflowTransitions } from '@shared/schema';
+import { workflowStatusPillMappings } from '@shared/schema';
+import { statusNotificationRulesSchema } from '@shared/statusNotifications';
+import { workflowStatusPillAssignmentSourceSchema, workflowStatusPillTriggerSchema } from '@shared/orderStatusWorkflowAutomation';
+import { lockOrderWorkflow } from '../services/orderWorkflowService';
 import { recordOperationalDependency, withOperationalEventScope } from "../services/operationalDependencyEvents";
 import { orderLifecycleDependencies } from "../services/orderOperationalDependencies";
 import { lineWorkflowOperationalDependencies } from "../services/lineWorkflowOperationalDependencies";
@@ -65,11 +70,8 @@ import {
     productTypes,
     insertOrderSchema,
     updateOrderSchema,
-    insertOrderInternalNoteSchema,
     insertOrderLineItemSchema,
-    insertOrderLineItemNoteSchema,
     updateOrderLineItemSchema,
-    updateLineItemDesignBriefSchema,
     insertMaterialSchema,
     updateMaterialSchema,
     insertMaterialReorderRequestSchema,
@@ -94,6 +96,11 @@ import { portalContext, tenantContext, getPortalCustomer } from "../tenantContex
 import { recomputeOrderBillingStatus } from "../services/orderBillingService";
 import { staffOperationsFor, staffActorFromRequest, StaffOperationError } from '../operations';
 import { quoteConversion, legacyQuoteConversion } from '../operations/quoteConversion';
+import { fingerprint as artifactFingerprint } from '../operations/readEvidence';
+import { updateOrderArtifact, updateOrderVisibility } from '../operations/orderArtifactMetadata';
+import { attachOriginal, linkOrderOriginal } from '../operations/orderAttachmentOriginal';
+import { removeOrderArtifact } from '../operations/orderArtifactRemoval';
+import { artworkSummary, orderArchive, attachJobFile, detachJobFile, jobFileList } from '../operations/orderArtifactJobs';
 import { registerCurrentOrderStatus, orderDetail, orderDeadline, orderCancellationEligibility, orderDesignBilling, orderListNote, setOrderListNote, projectStaffOrder, orderListInput, orderListContract, orderDiagnostic, reorderOrderLines, orderUpsPayer, voidOrderComponent, editOrderMetadata } from '../operations/orders';
 import { getInitialWorkflowState, transitionLineItemWorkflowState } from "../services/lineItemWorkflowService";
 import { hasSavedLineProductChange, hasSavedLineRoutingChange, savedLineRequirementConflict } from "@shared/savedLineRouting";
@@ -155,6 +162,7 @@ import {
 } from "./helpers/orderCreationIdempotency.helpers";
 import { getClientBooleanOverride } from "../lib/clientBooleanOverride";
 import { getOrderTravelerSource } from "../services/orderTravelerSourceService";
+import { registerOrderDocumentReads } from '../operations/orderDocuments';
 import {
     mergePricingIntoSpecsJson,
     resolvePersistedLineItemPricing,
@@ -193,7 +201,8 @@ import {
 } from "../services/orderWorkflowService";
 import { cancelOrder, OrderCancellationError } from "../services/orderCancellationService";
 import { createRedoOrderSchema, redoOrderValidationMessages, redoOrderPreviewSchema } from "@shared/orderRedo";
-import { duplicateOrder, previewRedoOrder, OrderDuplicationError } from "../services/orderDuplicationService";
+import { OrderDuplicationError } from "../services/orderDuplicationService";
+import { createReplacement, deleteCommercialOrder, duplicateCommercialOrder, nativeCopyActor, previewReplacement } from '../operations/orderCopyDeletion';
 import { reconcileOrderAutoClose, reconcileOrderAutoCloseFailSoft } from "../services/orderAutoCloseService";
 import { assessOrderOperationalCompletion } from "../services/orderCompletionPolicy";
 import { cancelOrderRequestSchema } from "@shared/orderCancellation";
@@ -219,7 +228,7 @@ import {
 import { generatePackingSlipHtmlForOrder } from "../services/packingSlipService";
 import { getFileUploadNamingPolicy } from "../prepressFileService";
 import { uniqueOrderViewerFilesByFileRecordId, withOrderOriginalArtworkDisplayFilename } from "../services/originalArtworkFiles";
-import { generateOrderPdfBytes, orderPdfFilename, OrderPdfEligibilityError } from "../lib/orderPdf";
+import { generateOrderPdfBytes } from "../lib/orderPdf";
 import { shouldAutoScheduleCreatedOrderLineItem } from "../services/orderLineItemCreationPolicy";
 import { assignPromotedCustomerUpload, CustomerUploadReviewError, designateCustomerUploadArtworkSide, promoteCustomerUpload, reviewCustomerUpload, selectAssignedCustomerUploadForArtwork, selectCustomerUploadPrimaryArtworkCandidate } from "../services/customerUploadReview.service";
 import { duplicateMaterial, prepareDuplicateMaterial, DuplicateMaterialError } from "../services/materialDuplicationService";
@@ -359,7 +368,7 @@ const historicalFulfillmentReconciliationSchema = z.object({
     reason: z.enum(['historical_backlog_cleanup', 'completed_outside_printershero', 'other']),
     note: z.string().trim().max(500).optional(),
     sourceInvoiceId: z.string().uuid().optional(),
-}).superRefine((value, context) => {
+}).strict().superRefine((value, context) => {
     if (value.reason === 'other' && !value.note) {
         context.addIssue({ code: z.ZodIssueCode.custom, path: ['note'], message: 'A short note is required when selecting Other.' });
     }
@@ -1314,6 +1323,16 @@ export async function registerOrderRoutes(
 ) {
     const { isAuthenticated, tenantContext, isAdmin, isAdminOrOwner } = deps;
     const staffOps = staffOperationsFor(app);
+    staffOps.register(updateOrderArtifact);
+    staffOps.register(updateOrderVisibility);
+    staffOps.register(artworkSummary);
+    staffOps.register(orderArchive);
+    const removeAttachment = removeOrderArtifact(true), removeFile = removeOrderArtifact(false);
+    staffOps.register(removeAttachment);
+    staffOps.register(removeFile);
+    staffOps.register(jobFileList);
+    staffOps.register(attachJobFile);
+    staffOps.register(detachJobFile);
     staffOps.register(reopenStaffOrder);
     staffOps.register(orderPayerHandoff);
     const commercialHeader=orderCommercialHeaderOperation(snapshotCustomerData);staffOps.register(commercialHeader);
@@ -1405,6 +1424,11 @@ export async function registerOrderRoutes(
             },
             source: args.source,
             persistLink: async (tx, stored) => {
+                if (!args.orderLineItemId) {
+                    const row = await linkOrderOriginal(tx, args, { ...stored.storedObject, fileRecordId: stored.fileRecord.id, fileName: stored.storedObject.originalFilename });
+                    if (args.checkpointLink) await args.checkpointLink(tx,row.id);
+                    return row;
+                }
                 if (args.orderLineItemId && args.role === "artwork") {
                     await canonicalArtworkWriteService.attachSourceArtwork({
                         tx,
@@ -1750,20 +1774,58 @@ export async function registerOrderRoutes(
         return { warnings, proofSyncFailed };
     };
 
+    const inspectOrderWorkflow = defineStaffRead({
+        id: 'orders.inspectWorkflow', description: 'Inspect the active order workflow, statuses and transitions for the staff organization.',
+        input: z.object({}).strict(), pureReadFields: {}, transports: [{ method: 'GET', path: '/api/workflow/order' }],
+        available: () => true, authorize: () => {}, async read({ organizationId }) {
+            const [version] = await db.select().from(orderWorkflowVersions).where(and(eq(orderWorkflowVersions.organizationId, organizationId), eq(orderWorkflowVersions.isActive, true))).orderBy(desc(orderWorkflowVersions.createdAt)).limit(1);
+            if (!version) return null;
+            const statuses = await db.select().from(orderWorkflowStatuses).where(eq(orderWorkflowStatuses.workflowVersionId, version.id)).orderBy(asc(orderWorkflowStatuses.sortOrder), asc(orderWorkflowStatuses.createdAt));
+            const transitions = await db.select().from(orderWorkflowTransitions).where(eq(orderWorkflowTransitions.workflowVersionId, version.id));
+            return { version, statuses, transitions };
+        },
+    });
+    staffOps.register(inspectOrderWorkflow);
     app.get("/api/workflow/order", isAuthenticated, tenantContext, async (req: any, res) => {
         try {
             const organizationId = getRequestOrganizationId(req);
             if (!organizationId) return res.status(500).json({ success: false, message: "Missing organization context" });
 
-            const userId = getUserId(req.user);
-            const data = await getOrderWorkflow(organizationId, userId ?? null);
+            const actor = staffActorFromRequest(req);
+            const data = await staffOps.read(inspectOrderWorkflow.id, actor, {}) ?? await getOrderWorkflow(organizationId, actor.userId);
             return res.json({ success: true, data });
         } catch (error: any) {
             console.error("[GET /api/workflow/order]", error);
+            if (error instanceof StaffOperationError) return res.status(error.status).json({ success: false, message: error.message });
             return res.status(500).json({ success: false, message: "Failed to load order workflow", error: error?.message });
         }
     });
 
+    const workflowAdmin = (a: StaffOperationActor) => hasAdminOrOwnerOperationalRole(a.organizationRole);
+    const workflowRevision = (data: unknown) => createHash('sha256').update(JSON.stringify(data)).digest('hex');
+    async function workflowFacts(org: string, tx?: StaffOperationTransaction) {
+        if (tx) await lockOrderWorkflow(tx, org);
+        const reader = tx ?? db;
+        const versions = await reader.select().from(orderWorkflowVersions).where(and(eq(orderWorkflowVersions.organizationId, org), or(eq(orderWorkflowVersions.isActive, true), isNull(orderWorkflowVersions.publishedAt)))).orderBy(orderWorkflowVersions.id);
+        const ids = versions.map(v => v.id);
+        const statuses = ids.length ? await reader.select().from(orderWorkflowStatuses).where(inArray(orderWorkflowStatuses.workflowVersionId, ids)).orderBy(orderWorkflowStatuses.id) : [];
+        const transitions = ids.length ? await reader.select().from(orderWorkflowTransitions).where(inArray(orderWorkflowTransitions.workflowVersionId, ids)).orderBy(orderWorkflowTransitions.id) : [];
+        const bootstrap = versions.some(v => v.isActive) ? [] : await reader.select({ id: orders.id, status: orders.status, workflowStatusId: orders.workflowStatusId }).from(orders).where(eq(orders.organizationId, org)).orderBy(orders.id);
+        return { versions, statuses, transitions, bootstrap };
+    }
+    const saveWorkflowDraft = defineStaffProtected({ id: 'orders.saveWorkflowDraft', description: 'Save the organization order workflow draft.', version: '1', input: workflowDraftPayloadSchema,
+        available: workflowAdmin, authorize: () => {}, transports: [{ method: 'POST', path: '/api/workflow/order/draft' }],
+        effects: ['Create or update the organization draft. Replacing statuses removes its previous transitions. First use initializes active statuses and links existing orders.'],
+        async preview(a,input,tx) { const facts = await workflowFacts(a.organizationId,tx); return { summary: 'Save order workflow draft', details: { organizationId:a.organizationId, draft: input, bootstrapOrderCount:facts.bootstrap.length }, revision: workflowRevision(facts) }; },
+        execute: (a,input,tx) => upsertOrderWorkflowDraft(a.organizationId,a.userId,input,tx),
+    });
+    const publishWorkflow = defineStaffProtected({ id:'orders.publishWorkflow', description:'Make the organization workflow draft active.', version:'1', input:z.object({}).strict(),
+        available:workflowAdmin, authorize:()=>{}, transports:[{method:'POST',path:'/api/workflow/order/publish'}], effects:['Deactivate the current version and publish the reviewed draft with its statuses and transitions.'],
+        async preview(a,_input,tx) { const facts = await workflowFacts(a.organizationId,tx); const draft = facts.versions.find(v => !v.isActive && !v.publishedAt); if (!draft) throw new StaffOperationError(400,'No draft workflow found to publish'); return {summary:`Publish ${draft.name}`,details:{organizationId:a.organizationId,draftId:draft.id,statuses:facts.statuses.filter(s=>s.workflowVersionId===draft.id),transitions:facts.transitions.filter(t=>t.workflowVersionId===draft.id)},revision:workflowRevision(facts)}; },
+        execute:(a,_i,tx)=>publishOrderWorkflowDraft(a.organizationId,tx),
+    });
+    staffOps.register(saveWorkflowDraft);
+    staffOps.register(publishWorkflow);
     app.post("/api/workflow/order/draft", isAuthenticated, tenantContext, isAdminOrOwner, async (req: any, res) => {
         try {
             const organizationId = getRequestOrganizationId(req);
@@ -1774,11 +1836,12 @@ export async function registerOrderRoutes(
                 return res.status(400).json({ success: false, message: fromZodError(parsed.error).message });
             }
 
-            const userId = getUserId(req.user);
-            const data = await upsertOrderWorkflowDraft(organizationId, userId ?? null, parsed.data);
+            const actor = staffActorFromRequest(req);
+            const data = await db.transaction(tx => staffOps.execute(saveWorkflowDraft.id, actor, parsed.data, tx));
             return res.json({ success: true, data, message: "Draft workflow saved" });
         } catch (error: any) {
             console.error("[POST /api/workflow/order/draft]", error);
+            if (error instanceof StaffOperationError) return res.status(error.status).json({ success:false, message:error.message });
             return res.status(500).json({ success: false, message: "Failed to save draft workflow", error: error?.message });
         }
     });
@@ -1788,10 +1851,12 @@ export async function registerOrderRoutes(
             const organizationId = getRequestOrganizationId(req);
             if (!organizationId) return res.status(500).json({ success: false, message: "Missing organization context" });
 
-            const data = await publishOrderWorkflowDraft(organizationId);
+            const actor = staffActorFromRequest(req);
+            const data = await db.transaction(tx => staffOps.execute(publishWorkflow.id, actor, req.body ?? {}, tx));
             return res.json({ success: true, data, message: "Workflow published" });
         } catch (error: any) {
             const message = String(error?.message || "Failed to publish workflow");
+            if (error instanceof StaffOperationError) return res.status(error.status).json({ success:false, message });
             if (message.includes("No draft workflow")) {
                 return res.status(400).json({ success: false, message });
             }
@@ -1800,31 +1865,31 @@ export async function registerOrderRoutes(
         }
     });
 
-    app.post("/api/orders/:orderId/status", isAuthenticated, tenantContext, async (req: any, res) => {
-        try {
-            const organizationId = getRequestOrganizationId(req);
-            if (!organizationId) return res.status(500).json({ success: false, message: "Missing organization context" });
-
-            const userId = getUserId(req.user);
-            if (!userId) return res.status(401).json({ success: false, message: "Unauthorized" });
-
-            const { orderId } = req.params;
-            const { workflowStatusId, toStatus, reason } = req.body ?? {};
+    const workflowTarget = z.object({orderId:z.string().uuid()}).strict();
+    const statusInput = workflowTarget.extend({workflowStatusId:z.string().trim().min(1).optional(),toStatus:z.string().trim().min(1).optional(),reason:z.string().max(2000).nullish()});
+    async function scopedOrder(org:string,orderId:string,tx?:StaffOperationTransaction) {
+        const q=(tx??db).select().from(orders).where(and(eq(orders.organizationId,org),eq(orders.id,orderId))).limit(1);
+        const [order]=await (tx?q.for('update'):q); if(!order)throw new StaffOperationError(404,'Order not found'); return order;
+    }
+    const setWorkflowStatus = defineStaffProtected({id:'orders.setWorkflowStatus',version:'1',description:'Change an order status within its active workflow.',input:statusInput,available:()=>true,
+        authorize:async(a,i,tx)=>{if(tx)await lockOrderWorkflow(tx,a.organizationId);await scopedOrder(a.organizationId,i.orderId,tx);}, transports:[{method:'POST',path:'/api/orders/:orderId/status'}],effects:['Apply the active workflow transition and append its status event and both audit records. First use can initialize the workflow.'],
+        async preview(a,i,tx){const facts=await workflowFacts(a.organizationId,tx); const order=await scopedOrder(a.organizationId,i.orderId,tx);const active=facts.versions.find(v=>v.isActive);const target=facts.statuses.find(s=>s.workflowVersionId===active?.id && s.isActive && (i.workflowStatusId?s.id===i.workflowStatusId:s.key===i.toStatus?.toLowerCase()));if(!target)throw new StaffOperationError(400,'Initialize the workflow and select a valid active status');return {summary:`Change order ${order.orderNumber} to ${target.label}`,details:{orderId:i.orderId,from:order.status,targetId:target.id,to:target.label,reason:i.reason??null},revision:workflowRevision([order.updatedAt,order.workflowStatusId,order.status,facts])};},
+        async execute({organizationId,userId,email},{orderId,workflowStatusId,toStatus,reason},tx){
 
             let resolvedWorkflowStatusId: string | undefined = typeof workflowStatusId === "string" && workflowStatusId.trim().length > 0
                 ? workflowStatusId.trim()
                 : undefined;
 
             if (!resolvedWorkflowStatusId && typeof toStatus === "string" && toStatus.trim().length > 0) {
-                const workflow = await getOrderWorkflow(organizationId, userId);
+                const workflow = await getOrderWorkflow(organizationId, userId, tx);
                 const matched = workflow.statuses.find((s: any) => s.key === toStatus.trim().toLowerCase());
                 resolvedWorkflowStatusId = matched?.id;
             }
 
             if (!resolvedWorkflowStatusId) {
-                return res.status(400).json({ success: false, message: "workflowStatusId or valid toStatus is required" });
+                throw new StaffOperationError(400, 'workflowStatusId or valid toStatus is required');
             }
-            if (['canceled', 'cancelled'].includes(String(toStatus || '').trim().toLowerCase())) return res.status(409).json({ success: false, code: 'USE_CANONICAL_CANCELLATION', message: 'Use the canonical order cancellation operation.' });
+            if (['canceled', 'cancelled'].includes(String(toStatus || '').trim().toLowerCase())) throw new StaffOperationError(409,'USE_CANONICAL_CANCELLATION');
 
             const transition = await updateOrderWorkflowStatus({
                 organizationId,
@@ -1832,10 +1897,10 @@ export async function registerOrderRoutes(
                 workflowStatusId: resolvedWorkflowStatusId,
                 changedByUserId: userId,
                 note: typeof reason === "string" ? reason : null,
-            });
+            }, tx);
 
-            const userName = `${req.user.firstName || ''} ${req.user.lastName || ''}`.trim() || req.user.email;
-            await storage.createAuditLog(organizationId, {
+            const userName = email ?? undefined;
+            await tx.insert(auditLogs).values({ organizationId,
                 userId,
                 userName,
                 actionType: 'UPDATE',
@@ -1847,7 +1912,7 @@ export async function registerOrderRoutes(
                 newValues: { workflowStatusId: transition.toStatusId, status: transition.toStatusLabel, canonicalState: transition.canonicalState },
             });
 
-            await storage.createOrderAuditLog({
+            await new OrdersRepository(tx).createOrderAuditLog({
                 orderId: transition.order.id,
                 userId,
                 userName,
@@ -1858,13 +1923,22 @@ export async function registerOrderRoutes(
                 metadata: { workflowStatusId: transition.toStatusId, canonicalState: transition.canonicalState },
             });
 
-            return res.json({
+            return {
                 success: true,
-                data: transition.order,
+                data: projectStaffOrder(transition.order),
                 message: `Order status changed to ${transition.toStatusLabel}`,
-            });
+            };
+        },
+    });
+    staffOps.register(setWorkflowStatus);
+    app.post("/api/orders/:orderId/status", isAuthenticated, tenantContext, async (req: any, res) => {
+        try {
+            const actor=staffActorFromRequest(req);
+            return res.json(await db.transaction(tx=>staffOps.execute(setWorkflowStatus.id,actor,{...req.body,orderId:req.params.orderId},tx)));
         } catch (error: any) {
             const message = String(error?.message || "Failed to change order status");
+            if(message==='USE_CANONICAL_CANCELLATION')return res.status(409).json({success:false,code:message,message:'Use the canonical order cancellation operation.'});
+            if(error instanceof StaffOperationError)return res.status(error.status).json({success:false,message});
             if (
                 message.includes("Transition not allowed") ||
                 message.includes("Invalid workflowStatusId") ||
@@ -2169,9 +2243,10 @@ export async function registerOrderRoutes(
             if (q.invoice !== undefined && q.invoice !== 'no_invoice' && q.invoice !== 'has_invoice') return res.status(400).json({ message: 'invoice must be one of: no_invoice, has_invoice' });
             if (q.due !== undefined && !isOrderDueFilter(q.due)) return res.status(400).json({ message: 'due must be one of: today, tomorrow, overdue' });
             const input = orderListInput.parse({ search: q.search, status: q.status, state: q.state, statusPillId: q.statusPillId, statusPillIds: parseOrderStatusPillIdsQuery(req.query.statusPillIds),
+                ...(q.view==='summary' && {view:'summary'}),
                 priority: q.priority, customerId: q.customerId, startDate: q.startDate, endDate: q.endDate, invoice: q.invoice, due: q.due, sortBy: q.sortBy, sortDir: q.sortDir === 'asc' ? 'asc' : 'desc',
                 page: q.page === undefined ? undefined : Math.max(1, parseInt(q.page, 10) || 1), pageSize: q.pageSize === undefined ? undefined : Math.min(200, Math.max(1, parseInt(q.pageSize, 10) || 25)) });
-            res.json(q.includeThumbnails === 'true' || q.includeThumbnails === '1' ? await readOrderList(actor.organizationId, input, true) : await staffOps.read(listOrders.id, actor, input));
+            res.json(!input.view && (q.includeThumbnails === 'true' || q.includeThumbnails === '1') ? await readOrderList(actor.organizationId, input, true) : await staffOps.read(listOrders.id, actor, input));
         } catch (error) {
             if (error instanceof StaffOperationError) return res.status(error.status).json({ message: error.message });
             if (error instanceof z.ZodError) return res.status(400).json({ message: 'Invalid order filters' });
@@ -2181,14 +2256,21 @@ export async function registerOrderRoutes(
     });
 
     // The Orders tab needs only this count, not every operational badge.
-    app.get('/api/orders/open-count', isAuthenticated, tenantContext, async (req: any, res) => {
-        try {
-            const organizationId = getRequestOrganizationId(req);
-            if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
+    const openOrderCount = defineStaffRead({
+        id: 'orders.openCount', description: 'Count orders in the open order bucket of the authenticated organization.',
+        input: z.object({}).strict(), pureReadFields: {}, transports: [{ method: 'GET', path: '/api/orders/open-count' }],
+        available: () => true, authorize: () => {}, async read({ organizationId }) {
             const [result] = await db.select({ count: sql<number>`count(*)::int` }).from(orders)
                 .where(canonicalOpenOrderBucketPredicate(organizationId));
-            return res.json({ count: result?.count ?? 0 });
+            return { count: result?.count ?? 0 };
+        },
+    });
+    staffOps.register(openOrderCount);
+    app.get('/api/orders/open-count', isAuthenticated, tenantContext, async (req: any, res) => {
+        try {
+            return res.json(await staffOps.read(openOrderCount.id, staffActorFromRequest(req), {}));
         } catch (error) {
+            if (error instanceof StaffOperationError) return res.status(error.status).json({ message: error.message });
             console.error("Error fetching Open order count:", error);
             return res.status(500).json({ message: "Failed to fetch Open order count" });
         }
@@ -2209,7 +2291,7 @@ export async function registerOrderRoutes(
         try {
             const organizationId = getRequestOrganizationId(req);
             if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-            res.json(await staffOps.read(orderDetail.id, staffActorFromRequest(req), { orderId: req.params.id }));
+            res.json(await staffOps.read(orderDetail.id, staffActorFromRequest(req), { orderId: req.params.id, ...(['readiness','summary'].includes(req.query.view) && {view:req.query.view}) }));
         } catch (error) {
             if (error instanceof StaffOperationError) return res.status(error.status).json({message:error.message});
             console.error("Error fetching order:", error);
@@ -2230,17 +2312,11 @@ export async function registerOrderRoutes(
         }
     });
 
-    app.get("/api/orders/:id/pdf", isAuthenticated, tenantContext, async (req: any, res) => {
-        try {
-            const organizationId = getRequestOrganizationId(req);
-            if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-            if (!assertInternalStaffUser(req, res)) return;
-
-            const order = await storage.getOrderById(organizationId, req.params.id);
-            if (!order) {
-                return res.status(404).json({ message: "Order not found" });
-            }
-
+    registerOrderDocumentReads(app, isAuthenticated, tenantContext, {
+        order: (org, id) => storage.getOrderById(org, id),
+        traveler: getOrderTravelerSource,
+        packingSlip: generatePackingSlipHtmlForOrder,
+        deliverPdf: async (organizationId, order, req: any) => {
             const [organization] = await db
                 .select()
                 .from(organizations)
@@ -2265,17 +2341,8 @@ export async function registerOrderRoutes(
                     : `Previewed order PDF for ${(order as any).displayNumber || order.orderNumber}.`,
             });
 
-            res.setHeader("Content-Type", "application/pdf");
-            res.setHeader("Cache-Control", "no-store");
-            res.setHeader("Content-Disposition", `${req.query?.disposition === "download" ? "attachment" : "inline"}; filename="${orderPdfFilename(order)}"`);
-            return res.status(200).send(Buffer.from(pdfBytes));
-        } catch (error) {
-            if (error instanceof OrderPdfEligibilityError) {
-                return res.status(error.statusCode).json({ message: error.message });
-            }
-            console.error("Error generating order PDF:", error);
-            return res.status(500).json({ message: "Failed to generate order PDF" });
-        }
+            return pdfBytes;
+        },
     });
 
     app.patch("/api/orders/:orderId/proof-policy", isAuthenticated, tenantContext, isAdminOrOwner, async (req: any, res) => {
@@ -2453,64 +2520,12 @@ export async function registerOrderRoutes(
         }
     });
 
-    // Order Traveler — assembles a clean, print-ready whole-order summary
-    // (header + all line items) for the shared ticket-printing framework.
-    // Read-only; backend stays the source of truth for material names etc.
-    app.get("/api/orders/:orderId/traveler", isAuthenticated, tenantContext, async (req: any, res) => {
-        try {
-            const organizationId = getRequestOrganizationId(req);
-            if (!organizationId) {
-                return res.status(500).json({ success: false, message: "Missing organization context", code: "MISSING_ORGANIZATION_CONTEXT" });
-            }
-            const orderId = String(req.params.orderId || "");
-            if (!orderId.trim()) return res.status(400).json({ message: "orderId required" });
-
-            const traveler = await getOrderTravelerSource(organizationId, orderId);
-            if (!traveler) return res.status(404).json({ message: "Order not found" });
-            return res.json({ success: true, data: traveler });
-        } catch (error) {
-            console.error("Error building order traveler:", error);
-            return res.status(500).json({ message: "Failed to build order traveler" });
-        }
-    });
-
-    // Packing slip preview/generation. Read-only: this does not create shipments
-    // and does not update fulfillment/order state.
-    app.post("/api/orders/:orderId/packing-slip", isAuthenticated, tenantContext, async (req: any, res) => {
-        try {
-            const organizationId = getRequestOrganizationId(req);
-            if (!organizationId) return res.status(500).json({ success: false, message: "Missing organization context" });
-
-            const orderId = String(req.params.orderId || "");
-            if (!orderId.trim()) {
-                return res.status(400).json({ success: false, message: "orderId required", code: "VALIDATION_ERROR" });
-            }
-
-            const html = await generatePackingSlipHtmlForOrder(organizationId, orderId);
-            if (!html) {
-                return res.status(404).json({ success: false, message: "Order not found", code: "NOT_FOUND" });
-            }
-
-            return res.json({
-                success: true,
-                data: {
-                    html,
-                    filename: `packing-slip-${orderId}.html`,
-                },
-            });
-        } catch (error) {
-            console.error("Error building packing slip:", error);
-            return res.status(500).json({ success: false, message: "Failed to build packing slip" });
-        }
-    });
-
     // Print-history logging for an order traveler. Order travelers are not tied
     // to a production job, so we use the existing generic `audit_logs` table
     // (no migration needed) rather than `production_events`.
     app.post("/api/orders/:orderId/traveler-print", isAuthenticated, tenantContext, async (req: any, res) => {
         try {
-            const organizationId = getRequestOrganizationId(req);
-            if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
+            const { organizationId } = staffActorFromRequest(req);
             const orderId = String(req.params.orderId || "");
             if (!orderId.trim()) return res.status(400).json({ message: "orderId required" });
 
@@ -2533,11 +2548,12 @@ export async function registerOrderRoutes(
                 entityType: "order",
                 entityId: orderId,
                 entityName: order.orderNumber,
-                description: `Printed order traveler for ${order.orderNumber}`,
+                description: `Browser reported opening the print dialog for order traveler ${order.orderNumber}`,
             });
 
             return res.json({ success: true, data: { success: true } });
         } catch (error) {
+            if (error instanceof StaffOperationError) return res.status(error.status).json({ message: error.message });
             console.error("Error logging order traveler print:", error);
             return res.status(500).json({ message: "Failed to log order traveler print" });
         }
@@ -3475,44 +3491,29 @@ export async function registerOrderRoutes(
     });
 
     // Order Status Transition Endpoint
-    app.post("/api/orders/:orderId/transition", isAuthenticated, tenantContext, async (req: any, res) => {
-        try {
-            const organizationId = getRequestOrganizationId(req);
-            if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-            const userId = getUserId(req.user);
-            if (!userId) return res.status(401).json({ error: "Unauthorized" });
-
-            const { orderId } = req.params;
-            const { toStatus, reason } = req.body;
-
-            if (!toStatus || typeof toStatus !== 'string') {
-                return res.status(400).json({ success: false, message: "toStatus is required" });
-            }
-            if (['canceled', 'cancelled'].includes(toStatus.trim().toLowerCase())) return res.status(409).json({ success: false, code: 'USE_CANONICAL_CANCELLATION', message: 'Use the canonical order cancellation operation.' });
-
-            const order = await storage.getOrderById(organizationId, orderId);
-            if (!order) return res.status(404).json({ success: false, message: "Order not found" });
-
-            const lineItems = await db
+    const transitionInput = z.object({ orderId: z.string().uuid(), toStatus: z.string().trim().min(1).max(100), reason: z.string().trim().max(2000).nullish() }).strict();
+    async function transitionPlan(organizationId: string, { orderId, toStatus }: z.infer<typeof transitionInput>, tx?: StaffOperationTransaction) {
+            if (['canceled', 'cancelled'].includes(toStatus.toLowerCase())) throw Object.assign(new StaffOperationError(409, 'Use the canonical order cancellation operation.'), { code: 'USE_CANONICAL_CANCELLATION' });
+            const executor = tx ?? db;
+            if (tx) await lockOrderProductionOverrideLines(tx, organizationId, orderId);
+            const query = executor.select().from(orders).where(and(eq(orders.organizationId, organizationId), eq(orders.id, orderId))).limit(1);
+            const [order] = await (tx ? query.for('update') : query);
+            if (!order) throw new StaffOperationError(404, 'Order not found');
+            const lineItems = await executor
                 .select()
                 .from(orderLineItems)
                 .where(eq(orderLineItems.orderId, orderId));
 
-            const attachments = await db
+            const attachments = await executor
                 .select()
                 .from(orderAttachments)
                 .where(eq(orderAttachments.orderId, orderId));
 
-            let jobsCount = 0;
-            try {
-                const jobRecords = await db
-                    .select()
+                const jobRecords = await executor
+                    .select({ id: jobs.id })
                     .from(jobs)
                     .where(eq(jobs.orderId, orderId));
-                jobsCount = jobRecords.length;
-            } catch (err) {
-                console.warn('[OrderTransition] Could not load jobs count:', err);
-            }
+            const jobsCount = jobRecords.length;
 
             const orgPreferences = await getOrgPreferences(organizationId);
 
@@ -3521,9 +3522,7 @@ export async function registerOrderRoutes(
                 if (requireLineItemsDone) {
                     const incompleteLi = lineItems.filter(li => li.status !== 'complete' && li.status !== 'canceled');
                     if (incompleteLi.length > 0) {
-                        return res.status(400).json({
-                            success: false,
-                            message: `Cannot complete order: ${incompleteLi.length} line item(s) are not finished.`,
+                        throw Object.assign(new StaffOperationError(400, `Cannot complete order: ${incompleteLi.length} line item(s) are not finished.`), {
                             code: 'LINE_ITEMS_NOT_COMPLETE',
                             incompleteCount: incompleteLi.length,
                         });
@@ -3543,13 +3542,26 @@ export async function registerOrderRoutes(
             });
 
             if (!validation.ok) {
-                return res.status(400).json({
-                    success: false,
-                    message: validation.message,
-                    code: validation.code,
-                });
+                throw Object.assign(new StaffOperationError(400, validation.message ?? 'Invalid transition'), { code: validation.code });
             }
-
+            return { order, validation, details: { orderId, number: order.orderNumber, from: order.status, toStatus, jobsCount, attachmentsCount: attachments.length, lines: lineItems.map(l => ({ id: l.id, status: l.status, quantity: l.quantity })).sort((a,b) => a.id.localeCompare(b.id)) } };
+    }
+    async function scheduleTransitionProduction(tx: StaffOperationTransaction, organizationId: string, orderId: string, userId: string) {
+        const { scheduleOrderLineItemsForProduction } = await import('../services/productionScheduling');
+        const { syncParentOrderForOperationalChildren } = await import('../services/orderWorkflowSyncService');
+        const result = await scheduleOrderLineItemsForProduction({ organizationId, orderId, actorUserId: userId, proofGateExecutor: tx, transactionRunner: { transaction: run => run(tx) }, syncParentOrderForOperationalChildrenFn: syncParentOrderForOperationalChildren });
+        if (!result.success || result.data.failed.length) throw new StaffOperationError(409, 'Production scheduling failed; transition rolled back');
+        return result;
+    }
+    const transitionStaffOrder = defineStaffProtected({
+        id: 'orders.transitionStatus', version: '1', description: 'Change the legacy order status using the native transition rules.',
+        input: transitionInput, available: () => true, authorize: async (actor, input, tx) => { await productionTarget(actor, input, tx); },
+        transports: [{ method: 'POST', path: '/api/orders/:orderId/transition' }],
+        effects: ['Update status and both audit ledgers. Entering production schedules eligible work and deducts configured inventory on a new order.'],
+        async preview(actor, input, tx) { const { order, details } = await transitionPlan(actor.organizationId, input, tx); return { summary: `Change order ${order.orderNumber} to ${input.toStatus}`, details: { ...details, reason: input.reason ?? null, scheduleProduction: input.toStatus === 'in_production', deductInventory: order.status === 'new' && input.toStatus === 'in_production' }, revision: createHash('sha256').update(JSON.stringify([order.updatedAt, details])).digest('hex') }; },
+        async execute({ organizationId, userId, email }, input, tx) {
+            const { orderId, toStatus, reason } = input;
+            const { order, validation } = await transitionPlan(organizationId, input, tx);
             const updateData: Partial<InsertOrder> = {
                 status: toStatus as any,
             };
@@ -3560,59 +3572,28 @@ export async function registerOrderRoutes(
             const isMovingIntoProduction = order.status !== 'in_production' && toStatus === 'in_production';
             
             if (order.status === 'new' && toStatus === 'in_production') {
-                try {
-                    const inventoryDeduction = await storage.autoDeductInventoryWhenOrderMovesToProduction(organizationId, orderId, userId);
+                    const inventoryDeduction = await new InventoryRepository(tx).autoDeductInventoryWhenOrderMovesToProduction(organizationId, orderId, userId);
                     if (inventoryDeduction.skippedStockDeductionCount > 0) {
                         validation.warnings = validation.warnings || [];
                         validation.warnings.push(
                             `${inventoryDeduction.skippedStockDeductionCount} material stock deduction(s) skipped: manual inventory review required.`
                         );
                     }
-                } catch (invErr) {
-                    console.error('[OrderTransition] Inventory deduction failed:', invErr);
-                    validation.warnings = validation.warnings || [];
-                    validation.warnings.push('Inventory deduction failed - please verify stock levels manually.');
-                }
                 updateData.startedProductionAt = now;
             }
 
-            const updatedOrder = await storage.updateOrder(organizationId, orderId, updateData);
+            const updatedOrder = await new OrdersRepository(tx).updateOrder(organizationId, orderId, updateData);
             
-            // Auto-schedule production jobs after status update (fail-soft)
             if (isMovingIntoProduction) {
-                if (process.env.NODE_ENV === 'development') {
-                    console.log(`[OrderTransition:TRIGGER] Detected transition to in_production for orderId=${orderId}`);
-                }
-                
-                try {
-                    const { scheduleOrderLineItemsForProduction } = await import('../services/productionScheduling');
-                    const { loadProductionLineItemStatusRulesForOrganization, appendEvent } = await import('../productionHelpers');
-                    
-                    const scheduleResult = await scheduleOrderLineItemsForProduction({
-                        organizationId,
-                        orderId,
-                        lineItemIds: undefined, // Schedule ALL production-required items
-                        loadRoutingRules: loadProductionLineItemStatusRulesForOrganization,
-                        appendEvent,
-                    });
-                    
-                    if (process.env.NODE_ENV === 'development') {
-                        console.log(`[OrderTransition:TRIGGER] Auto-scheduled production jobs for order ${orderId}:`, scheduleResult.data);
-                    }
-                    
+                    const scheduleResult = await scheduleTransitionProduction(tx, organizationId, orderId, userId);
                     if (scheduleResult.success && scheduleResult.data.createdJobCount > 0) {
                         validation.warnings = validation.warnings || [];
                         validation.warnings.push(`✓ Scheduled ${scheduleResult.data.createdJobCount} line item(s) for production.`);
                     }
-                } catch (productionErr: any) {
-                    console.error('[OrderTransition:TRIGGER] Production auto-scheduling failed:', productionErr);
-                    validation.warnings = validation.warnings || [];
-                    validation.warnings.push('Production auto-scheduling failed - use "Send to Production" button if needed.');
-                }
             }
-            const userName = `${req.user.firstName || ''} ${req.user.lastName || ''}`.trim() || req.user.email;
+            const userName = email ?? undefined;
 
-            await storage.createAuditLog(organizationId, {
+            await tx.insert(auditLogs).values({ organizationId,
                 userId,
                 userName,
                 actionType: 'UPDATE',
@@ -3624,7 +3605,7 @@ export async function registerOrderRoutes(
                 newValues: { status: toStatus, reason },
             });
 
-            await storage.createOrderAuditLog({
+            await new OrdersRepository(tx).createOrderAuditLog({
                 orderId: updatedOrder.id,
                 userId,
                 userName,
@@ -3635,53 +3616,42 @@ export async function registerOrderRoutes(
                 metadata: null,
             });
 
-            return res.json({
+            return {
                 success: true,
-                data: updatedOrder,
+                data: projectStaffOrder(updatedOrder),
                 message: `Order status changed to ${toStatus}`,
                 warnings: validation.warnings,
-            });
+            };
+        },
+    });
+    staffOps.register(transitionStaffOrder);
+    app.post("/api/orders/:orderId/transition", isAuthenticated, tenantContext, async (req: any, res) => {
+        try {
+            const actor = staffActorFromRequest(req);
+            return res.json(await withOperationalEventScope(() => db.transaction(tx => staffOps.execute(transitionStaffOrder.id, actor, { ...req.body, orderId: req.params.orderId }, tx)), { origin: 'staff' }));
         } catch (error: any) {
+            if (error instanceof StaffOperationError) return res.status(error.status).json({ success: false, message: error.message, code: 'code' in error ? error.code : undefined, incompleteCount: 'incompleteCount' in error ? error.incompleteCount : undefined });
             console.error('[OrderTransition] Error:', error);
             return res.status(500).json({ success: false, message: "Failed to transition order status", error: error?.message });
         }
     });
 
     // TitanOS State Transitions
-    app.post("/api/orders/:orderId/complete-production", isAuthenticated, tenantContext, async (req: any, res) => {
+    async function finishOrderProduction(tx: StaffOperationTransaction, actor: StaffOperationActor, orderId: string, data: z.infer<typeof completeProductionRequestSchema>) {
         const timing = productionOverrideTiming();
-        let timingOrganizationId: string | undefined;
-        try {
-            if (!assertInternalStaffUser(req, res)) return;
-            const organizationId = getRequestOrganizationId(req);
-            timingOrganizationId = organizationId;
-            if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-            const userId = getUserId(req.user);
-            if (!userId) return res.status(401).json({ error: "Unauthorized" });
-
-            const { orderId } = req.params;
-            const userName = `${req.user.firstName || ""} ${req.user.lastName || ""}`.trim() || req.user.email;
-            const request = completeProductionRequestSchema.safeParse(req.body ?? {});
-            if (!request.success) {
-                return res.status(400).json({ success: false, message: request.error.issues[0]?.message || "Invalid Complete Production request" });
-            }
-            const confirmBypass = request.data.confirmBypass === true;
-            const confirmProductionBootstrap = request.data.confirmProductionBootstrap === true;
-            const closeJobOverride = request.data.closeJobOverride === true;
-            if (confirmBypass && !hasAdminOrOwnerOperationalRole(req)) {
-                return res.status(403).json({
-                    success: false,
-                    code: "PRODUCTION_BYPASS_OVERRIDE_FORBIDDEN",
-                    message: "Only an owner or administrator may bypass production prerequisites.",
-                });
-            }
+        const { organizationId, userId } = actor;
+        const userName = actor.email ?? undefined;
+        const request = { data };
+        const confirmBypass = data.confirmBypass === true;
+        const confirmProductionBootstrap = data.confirmProductionBootstrap === true;
+        const closeJobOverride = data.closeJobOverride === true;
 
             // The Close Job Override preview is the canonical source for
             // historical production quantity.  Old Orders can have line-item
             // workflow labels that look complete while production events still
             // show remaining work; do not use those labels as the recovery
             // authority.
-            const result = await timing.run('transaction', () => withOperationalEventScope(() => db.transaction(async (tx) => {
+            const result = await timing.run('transaction', async () => {
                 const [order] = await timing.run('workflow_locks', async () => {
                   await lockOrderProductionOverrideLines(tx, organizationId, orderId);
                   return tx
@@ -3991,7 +3961,7 @@ export async function registerOrderRoutes(
                         }
 
                         await assertNoActiveRunOwnsJobs([activeJob.id]);
-                        await timing.run('job_completion', () => completeProductionJobWorkflow(tx, {
+                        await timing.run('job_completion', async () => await completeProductionJobWorkflow(tx, {
                             organizationId,
                             userId,
                             jobId: activeJob.id,
@@ -4009,9 +3979,9 @@ export async function registerOrderRoutes(
                                     bypassedPrerequisites: bypassesByLineId.get(line.id) ?? [],
                                 }
                                 : null,
-                            auditUserName: `${req.user.firstName || ""} ${req.user.lastName || ""}`.trim() || req.user.email || null,
-                            ipAddress: req.ip || null,
-                            userAgent: req.headers["user-agent"] || null,
+                            auditUserName: userName ?? null,
+                            ipAddress: actor.ipAddress ?? null,
+                            userAgent: actor.userAgent ?? null,
                         }));
                         completedJobIds.push(activeJob.id);
                     }
@@ -4075,23 +4045,13 @@ export async function registerOrderRoutes(
                 const nextPreviewToken = request.data.expectedPreviewToken ? (await new FulfillmentService({ dbInstance: tx as unknown as typeof db })
                     .getHistoricalFulfillmentReconciliationPreview(organizationId, orderId)).previewToken : undefined;
                 return { order: updatedOrder, completedJobIds, alreadyCompleted: false, nextPreviewToken };
-            })));
-
-            if ((result as any).requiresConfirmation) {
-                return res.status(409).json({
-                    success: false,
-                    code: "PRODUCTION_BYPASS_CONFIRMATION_REQUIRED",
-                    message: "Production steps are incomplete. Confirm the bypass to complete production.",
-                    details: { bypasses: (result as any).bypasses },
-                });
+            });
+            if ('requiresConfirmation' in result && result.requiresConfirmation) {
+                throw Object.assign(new Error('Production steps are incomplete. Confirm the bypass to complete production.'), { statusCode: 409, code: 'PRODUCTION_BYPASS_CONFIRMATION_REQUIRED', details: { bypasses: result.bypasses } });
             }
-
-            // Billing readiness recompute (fail-soft)
-            try {
-                const recompute = await timing.run('billing_projection', () => recomputeOrderBillingStatus({ organizationId, orderId }));
-                if ((recompute as any).updated) {
-                    try {
-                        await storage.createOrderAuditLog({
+            const recompute = await timing.run('billing_projection', () => recomputeOrderBillingStatus({ organizationId, orderId, executor: tx }));
+            if (recompute.updated) {
+                        await tx.insert(orderAuditLog).values({
                             orderId,
                             userId,
                             userName,
@@ -4101,21 +4061,66 @@ export async function registerOrderRoutes(
                             note: `Billing status auto-updated: ${(recompute as any).from} → ${(recompute as any).to}`,
                             metadata: recompute as any,
                         });
-                    } catch { }
-                }
-            } catch (e) {
-                console.warn('[BillingReady] Recompute failed:', e);
             }
 
-            return res.json({
+            return {
                 success: true,
-                data: result.order,
+                data: projectStaffOrder(result.order),
                 completedJobCount: result.completedJobIds.length,
                 alreadyCompleted: result.alreadyCompleted,
                 nextPreviewToken: result.nextPreviewToken,
                 message: result.alreadyCompleted ? "Order production was already completed" : "Order production completed",
-            });
+            };
+    }
+
+    const ordinaryProductionInput = z.object({ orderId: z.string().uuid() }).strict();
+    const overrideProductionInput = ordinaryProductionInput.extend({ options: completeProductionRequestSchema });
+    const productionTarget = async (actor: StaffOperationActor, { orderId }: { orderId: string }, tx?: StaffOperationTransaction) => {
+        const [row] = await (tx ?? db).select({ id: orders.id }).from(orders).where(and(eq(orders.organizationId, actor.organizationId), eq(orders.id, orderId))).limit(1);
+        if (!row) throw new StaffOperationError(404, 'Order not found');
+    };
+    const productionReview = async (actor: StaffOperationActor, { orderId }: { orderId: string }, tx?: StaffOperationTransaction) => {
+        if (tx) await lockOrderProductionOverrideLines(tx, actor.organizationId, orderId);
+        const evidence = await inspectRecovery(actor.organizationId, orderId, tx);
+        return { summary: 'Complete order production', details: { orderId, ...evidence }, revision: evidence.previewToken };
+    };
+    const completeOrderProduction = defineStaffProtected({
+        id: 'orders.completeProduction', version: '1', input: ordinaryProductionInput, description: 'Complete eligible production jobs and hand the order to fulfillment.',
+        available: () => true, authorize: productionTarget, transports: [{ method: 'POST', path: '/api/orders/:orderId/complete-production' }],
+        effects: ['Complete jobs and record production events, create the fulfillment handoff, update order state and billing readiness. No prerequisite bypass.'],
+        preview: productionReview, execute: (actor, { orderId }, tx) => finishOrderProduction(tx, actor, orderId, {}),
+    });
+    const overrideOrderProduction = defineStaffProtected({
+        id: 'orders.overrideProduction', version: '1', input: overrideProductionInput, description: 'Administratively complete order production using explicitly selected override options.',
+        available: actor => hasAdminOrOwnerOperationalRole(actor.organizationRole), authorize: async (actor, input, tx) => {
+            await productionTarget(actor, input, tx);
+            if (input.options.sourceInvoiceId) {
+                const [invoice] = await (tx ?? db).select({ id: invoices.id }).from(invoices).where(and(eq(invoices.organizationId, actor.organizationId), eq(invoices.orderId, input.orderId), eq(invoices.id, input.options.sourceInvoiceId))).limit(1);
+                if (!invoice) throw new StaffOperationError(404, 'Invoice not found on this order');
+            }
+        }, transports: [{ method: 'POST', path: '/api/orders/:orderId/complete-production' }],
+        effects: ['Apply the confirmed prerequisite bypass, production bootstrap or historical parent repair; complete jobs, record audit history, hand off to fulfillment and update billing readiness.'],
+        async preview(actor, input, tx) { const plan = await productionReview(actor, input, tx); return { ...plan, summary: 'Override order production', details: { ...plan.details, options: input.options } }; },
+        execute: (actor, { orderId, options }, tx) => finishOrderProduction(tx, actor, orderId, options),
+    });
+    staffOps.register(completeOrderProduction);
+    staffOps.register(overrideOrderProduction);
+    app.post("/api/orders/:orderId/complete-production", isAuthenticated, tenantContext, async (req: any, res) => {
+        const timing = productionOverrideTiming();
+        const timingOrganizationId = getRequestOrganizationId(req) ?? undefined;
+        try {
+            if (!assertInternalStaffUser(req, res)) return;
+            const request = completeProductionRequestSchema.safeParse(req.body ?? {});
+            if (!request.success) return res.status(400).json({ success: false, message: request.error.issues[0]?.message || 'Invalid Complete Production request' });
+            const actor = staffActorFromRequest(req);
+            const orderId = req.params.orderId;
+            if (Object.keys(request.data).length) {
+                if (!hasAdminOrOwnerOperationalRole(actor.organizationRole)) return res.status(403).json({ success: false, code: 'PRODUCTION_BYPASS_OVERRIDE_FORBIDDEN', message: 'Only an owner or administrator may override production prerequisites.' });
+                return res.json(await withOperationalEventScope(() => db.transaction(tx => staffOps.execute(overrideOrderProduction.id, actor, { orderId, options: request.data }, tx)), { origin: 'staff' }));
+            }
+            return res.json(await withOperationalEventScope(() => db.transaction(tx => staffOps.execute(completeOrderProduction.id, actor, { orderId }, tx)), { origin: 'staff' }));
         } catch (error: any) {
+            if (error instanceof StaffOperationError) return res.status(error.status).json({ success: false, message: error.message });
             const retry = productionOverrideRetryError(error);
             if (retry) return res.status(retry.status).json({ success: false, ...retry });
             if (error instanceof FulfillmentHttpError) return res.status(error.status).json({ success: false, code: error.code, message: error.message, committed: false });
@@ -4133,29 +4138,23 @@ export async function registerOrderRoutes(
         }
     });
 
-    app.post("/api/orders/:orderId/complete", isAuthenticated, tenantContext, async (req: any, res) => {
-        try {
-            if (!assertInternalStaffUser(req, res)) return;
-            const organizationId = getRequestOrganizationId(req);
-            const userId = getUserId(req.user);
-            if (!organizationId) return res.status(500).json({ success: false, message: "Missing organization context" });
-            if (!userId) return res.status(401).json({ success: false, message: "Authentication required" });
-
-            const parsed = z.object({ notes: z.string().trim().max(2000).optional() }).parse(req.body ?? {});
-            const orderId = String(req.params.orderId);
-            const order = await storage.getOrderById(organizationId, orderId);
-            if (!order) return res.status(404).json({ success: false, message: "Order not found" });
-
-            const lineRows = await db.select({ productId: orderLineItems.productId, status: orderLineItems.status })
+    const completionInput = ordinaryProductionInput.extend({ notes: z.string().trim().max(2000).optional() });
+    async function assessCompletion(organizationId: string, orderId: string, tx?: StaffOperationTransaction) {
+            const executor = tx ?? db;
+            if (tx) await lockOrderProductionOverrideLines(tx, organizationId, orderId);
+            const scope = executor.select().from(orders).where(and(eq(orders.organizationId, organizationId), eq(orders.id, orderId))).limit(1);
+            const [order] = await (tx ? scope.for('update') : scope);
+            if (!order) throw new StaffOperationError(404, 'Order not found');
+            const lineRows = await executor.select({ productId: orderLineItems.productId, status: orderLineItems.status })
                 .from(orderLineItems)
                 .where(eq(orderLineItems.orderId, orderId));
             const productIds = Array.from(new Set(lineRows.map((line) => line.productId)));
             const productRows = productIds.length > 0
-                ? await db.select({ id: products.id, workflowIntent: products.workflowIntent }).from(products)
+                ? await executor.select({ id: products.id, workflowIntent: products.workflowIntent }).from(products)
                     .where(and(eq(products.organizationId, organizationId), inArray(products.id, productIds)))
                 : [];
             const workflowIntentByProductId = new Map(productRows.map((product) => [product.id, product.workflowIntent]));
-            const invoiceRows = await db.select({ status: invoices.status, balanceDue: invoices.balanceDue })
+            const invoiceRows = await executor.select({ status: invoices.status, balanceDue: invoices.balanceDue })
                 .from(invoices)
                 .where(and(eq(invoices.organizationId, organizationId), eq(invoices.orderId, orderId)));
             const assessment = assessOrderOperationalCompletion({
@@ -4165,12 +4164,24 @@ export async function registerOrderRoutes(
                 invoices: invoiceRows,
             });
             if (!assessment.ok) {
-                return res.status(409).json({ success: false, code: assessment.code, message: assessment.message });
+                throw Object.assign(new StaffOperationError(409, assessment.message), { code: assessment.code });
             }
-
+            return { order, assessment };
+    }
+    const completeOperationalOrder = defineStaffProtected({
+        id: 'orders.completeOperationally', version: '1', description: 'Mark an eligible order operationally complete without creating an invoice.',
+        input: completionInput, available: () => true, authorize: productionTarget,
+        transports: [{ method: 'POST', path: '/api/orders/:orderId/complete' }],
+        effects: ['Complete the order and audit the change; recompute billing readiness, apply the configured completion pill and queue eligible notifications. Evaluate auto-close against existing invoices.'],
+        async preview({ organizationId }, { orderId, notes }, tx) {
+            const { order, assessment } = await assessCompletion(organizationId, orderId, tx);
+            const details = { orderId, number: order.orderNumber, from: order.state, notes: notes ?? null, ...assessment };
+            return { summary: `Mark order ${order.orderNumber} operationally complete`, details, revision: createHash('sha256').update(JSON.stringify([order.updatedAt, details])).digest('hex') };
+        },
+        async execute({ organizationId, userId, email }, { orderId, notes }, tx) {
+            const { order, assessment } = await assessCompletion(organizationId, orderId, tx);
             const now = new Date().toISOString();
-            await withOperationalEventScope(async () => {
-                const [completedOrder] = await db.update(orders).set({
+                const [completedOrder] = await tx.update(orders).set({
                     state: "production_complete",
                     status: "operationally_complete",
                     canonicalState: "completed",
@@ -4183,17 +4194,15 @@ export async function registerOrderRoutes(
                     recordOperationalDependency({ organizationId, entityId: orderId, origin: 'staff',
                         dependencies: orderLifecycleDependencies(order.state, 'production_complete') });
                 }
-            });
-
-            const userName = `${req.user.firstName || ""} ${req.user.lastName || ""}`.trim() || req.user.email;
-            await storage.createOrderAuditLog({
+            const userName = email ?? undefined;
+            await new OrdersRepository(tx).createOrderAuditLog({
                 orderId,
                 userId,
                 userName,
                 actionType: "order_completed_operationally",
                 fromStatus: order.state,
                 toStatus: "production_complete",
-                note: parsed.notes || "Order marked operationally complete",
+                note: notes || "Order marked operationally complete",
                 metadata: {
                     serviceFeeOnly: assessment.serviceFeeOnly,
                     invoiceCount: assessment.activeInvoiceCount,
@@ -4202,14 +4211,9 @@ export async function registerOrderRoutes(
                 },
             });
 
-            try {
-                await recomputeOrderBillingStatus({ organizationId, orderId });
-            } catch (error) {
-                console.warn("[CompleteOrder] Billing readiness recompute failed:", error);
-            }
-
-            const { applyWorkflowStatusPillFailSoft } = await import("../services/workflowStatusPillService");
-            await applyWorkflowStatusPillFailSoft({
+            await recomputeOrderBillingStatus({ organizationId, orderId, executor: tx });
+            const { applyWorkflowStatusPill } = await import("../services/workflowStatusPillService");
+            await applyWorkflowStatusPill({
                 organizationId,
                 orderId,
                 triggerKey: "order_completed",
@@ -4218,20 +4222,28 @@ export async function registerOrderRoutes(
                 source: "system",
                 reason: "Order marked operationally complete",
                 metadata: { invoiceCount: assessment.activeInvoiceCount, needsInvoicing: assessment.needsInvoicing },
-            });
-            await reconcileOrderAutoCloseFailSoft({ organizationId, orderId, actorUserId: userId, actorUserName: userName, source: "manual_operational_completion" });
-
-            const updatedOrder = await storage.getOrderById(organizationId, orderId);
-            return res.json({
+            }, tx);
+            await reconcileOrderAutoClose({ organizationId, orderId, actorUserId: userId, actorUserName: userName, source: "manual_operational_completion" }, tx);
+            const updatedOrder = await new OrdersRepository(tx).getOrderById(organizationId, orderId);
+            return {
                 success: true,
-                data: updatedOrder,
+                data: updatedOrder ? projectStaffOrder(updatedOrder) : null,
                 invoiceAction: assessment.needsInvoicing ? "ready_to_invoice" : "existing_invoice_preserved",
                 invoiceCount: assessment.activeInvoiceCount,
                 message: assessment.needsInvoicing
                     ? "Order completed and is ready to invoice."
                     : "Order completed. Existing invoice preserved.",
-            });
+            };
+        },
+    });
+    staffOps.register(completeOperationalOrder);
+    app.post("/api/orders/:orderId/complete", isAuthenticated, tenantContext, async (req: any, res) => {
+        try {
+            if (!assertInternalStaffUser(req, res)) return;
+            const actor = staffActorFromRequest(req);
+            return res.json(await withOperationalEventScope(() => db.transaction(tx => staffOps.execute(completeOperationalOrder.id, actor, { ...req.body, orderId: req.params.orderId }, tx)), { origin: 'staff' }));
         } catch (error: any) {
+            if (error instanceof StaffOperationError) return res.status(error.status).json({ success: false, code: 'code' in error ? error.code : undefined, message: error.message });
             if (error instanceof z.ZodError) {
                 return res.status(400).json({ success: false, code: "VALIDATION_ERROR", message: fromZodError(error).message });
             }
@@ -4269,6 +4281,23 @@ export async function registerOrderRoutes(
         }
     });
 
+    const recoveryTarget = z.object({ orderId: z.string().uuid() }).strict();
+    const recoveryAdmin = (actor: StaffOperationActor) => hasAdminOrOwnerOperationalRole(actor.organizationRole);
+    const inspectRecovery = async (organizationId: string, orderId: string, tx?: StaffOperationTransaction) => {
+        if (tx) return canonicalFulfillmentOperations.inTransaction(tx).getHistoricalFulfillmentReconciliationPreview(organizationId, orderId);
+        return db.transaction(async snapshot => {
+            await snapshot.execute(sql`set transaction isolation level repeatable read read only`);
+            await snapshot.execute(sql`select set_config('statement_timeout', '15s', true), set_config('lock_timeout', '3s', true)`);
+            return canonicalFulfillmentOperations.inTransaction(snapshot).getHistoricalFulfillmentReconciliationPreview(organizationId, orderId);
+        });
+    };
+    const historicalRecoveryPreview = defineStaffRead({
+        id: 'orders.historicalRecoveryPreview', description: 'Inspect outstanding production and fulfillment obligations on an organization order.',
+        input: recoveryTarget, pureReadFields: { orderId: 'uuid' }, available: recoveryAdmin, authorize: () => {},
+        transports: [{ method: 'GET', path: '/api/orders/:orderId/historical-fulfillment-reconciliation' }],
+        read: (actor, { orderId }) => inspectRecovery(actor.organizationId, orderId),
+    });
+    staffOps.register(historicalRecoveryPreview);
     app.get("/api/orders/:orderId/historical-fulfillment-reconciliation", isAuthenticated, tenantContext, async (req: any, res) => {
         try {
             if (!assertInternalStaffUser(req, res)) return;
@@ -4277,22 +4306,44 @@ export async function registerOrderRoutes(
             }
             const organizationId = getRequestOrganizationId(req);
             if (!organizationId) return res.status(401).json({ success: false, message: 'Missing organization context' });
-            const result = await withOperationalEventScope(() => db.transaction(async tx => {
-                await tx.execute(sql`set transaction isolation level repeatable read read only`);
-                await tx.execute(sql`select set_config('statement_timeout', '15s', true), set_config('lock_timeout', '3s', true)`);
-                return new FulfillmentService({ dbInstance: tx as unknown as typeof db })
-                    .getHistoricalFulfillmentReconciliationPreview(organizationId, String(req.params.orderId));
-            }));
+            const result = await staffOps.read(historicalRecoveryPreview.id, staffActorFromRequest(req), { orderId: req.params.orderId });
             return res.json({ success: true, data: result });
         } catch (error: any) {
             if (error instanceof FulfillmentHttpError) {
                 return res.status(error.status).json({ success: false, code: error.code, message: error.message });
             }
             console.error('[HistoricalFulfillmentReconciliationPreview] Error:', error);
+            if (error instanceof StaffOperationError) return res.status(error.status).json({ success: false, message: error.message });
             return res.status(500).json({ success: false, code: 'HISTORICAL_RECONCILIATION_PREVIEW_FAILED', message: 'Failed to prepare historical fulfillment reconciliation.' });
         }
     });
 
+    const historicalRecovery = defineStaffProtected({
+        id: 'orders.reconcileHistoricalFulfillment', version: '1', description: 'Reconcile completed historical fulfillment on an organization order.',
+        input: recoveryTarget.extend({ reconciliation: historicalFulfillmentReconciliationSchema }), available: recoveryAdmin,
+        transports: [{ method: 'POST', path: '/api/orders/:orderId/reconcile-historical-fulfillment' }],
+        effects: ['Allocate outstanding physical quantities administratively and finish eligible fulfillment jobs.', 'Update the parent status, synchronize its production pill, record the reconciliation and evaluate auto-close. No shipment, invoice or payment is created.'],
+        authorize: async ({ organizationId }, { orderId, reconciliation }, tx) => {
+            const [order] = await (tx ?? db).select({ id: orders.id }).from(orders).where(and(eq(orders.organizationId, organizationId), eq(orders.id, orderId))).limit(1);
+            if (!order) throw new StaffOperationError(404, 'Order not found');
+            if (reconciliation.sourceInvoiceId) {
+                const [invoice] = await (tx ?? db).select({ id: invoices.id }).from(invoices).where(and(eq(invoices.organizationId, organizationId), eq(invoices.orderId, orderId), eq(invoices.id, reconciliation.sourceInvoiceId))).limit(1);
+                if (!invoice) throw new StaffOperationError(404, 'Invoice not found on this order');
+            }
+        },
+        async preview({ organizationId }, { orderId, reconciliation }, tx) {
+            const current = await inspectRecovery(organizationId, orderId, tx);
+            if (current.canceled || !current.productionComplete) throw new StaffOperationError(409, 'Order is canceled or production is incomplete.');
+            if (reconciliation.expectedPreviewToken && reconciliation.expectedPreviewToken !== current.previewToken) throw new StaffOperationError(409, 'Refresh the live recovery preview.');
+            return { summary: 'Reconcile historical order fulfillment', details: { orderId, ...reconciliation, remainingFulfillmentQuantity: current.remainingFulfillmentQuantity, orderState: current.orderState }, revision: current.previewToken };
+        },
+        async execute(actor, { orderId, reconciliation }, tx) {
+            const service = new FulfillmentService({ dbInstance: tx as unknown as typeof db, autoCloseReconciler: input => reconcileOrderAutoClose(input, tx) });
+            const current = await inspectRecovery(actor.organizationId, orderId, tx);
+            return service.reconcileHistoricalFulfillment(actor.organizationId, { ...reconciliation, orderId, actorUserId: actor.userId, actorUserName: actor.email, expectedPreviewToken: reconciliation.expectedPreviewToken ?? current.previewToken });
+        },
+    });
+    staffOps.register(historicalRecovery);
     app.post("/api/orders/:orderId/reconcile-historical-fulfillment", isAuthenticated, tenantContext, async (req: any, res) => {
         try {
             if (!assertInternalStaffUser(req, res)) return;
@@ -4303,16 +4354,8 @@ export async function registerOrderRoutes(
             const userId = getUserId(req.user);
             if (!organizationId || !userId) return res.status(401).json({ success: false, message: 'Missing organization or user context' });
             const parsed = historicalFulfillmentReconciliationSchema.parse(req.body ?? {});
-            const userName = `${req.user.firstName || ''} ${req.user.lastName || ''}`.trim() || req.user.email || null;
-            const result = await canonicalFulfillmentOperations.reconcileHistoricalFulfillment(organizationId, {
-                orderId: String(req.params.orderId),
-                actorUserId: userId,
-                actorUserName: userName,
-                reason: parsed.reason,
-                note: parsed.note ?? null,
-                sourceInvoiceId: parsed.sourceInvoiceId ?? null,
-                expectedPreviewToken: parsed.expectedPreviewToken,
-            });
+            const actor = staffActorFromRequest(req);
+            const result = await withOperationalEventScope(() => db.transaction(tx => staffOps.execute(historicalRecovery.id, actor, { orderId: req.params.orderId, reconciliation: parsed }, tx)), { origin: 'staff' }) as Awaited<ReturnType<typeof canonicalFulfillmentOperations.reconcileHistoricalFulfillment>>;
             return res.json({
                 success: true,
                 data: result,
@@ -4330,6 +4373,7 @@ export async function registerOrderRoutes(
             const retry = productionOverrideRetryError(error);
             if (retry) return res.status(retry.status).json({ success: false, ...retry, message: 'Fulfillment reconciliation was rolled back because the job was busy or exceeded its processing limit. Refresh the live preview before retrying. Production may already be complete from the preceding operation.' });
             console.error('[HistoricalFulfillmentReconciliation] Error:', error);
+            if (error instanceof StaffOperationError) return res.status(error.status).json({ success: false, message: error.message });
             return res.status(500).json({ success: false, code: 'HISTORICAL_RECONCILIATION_FAILED', message: 'Failed to reconcile historical fulfillment.' });
         }
     });
@@ -4398,46 +4442,33 @@ export async function registerOrderRoutes(
         }
     });
 
+    const stateInput = workflowTarget.extend({nextState:z.literal('production_complete'),notes:z.string().max(2000).optional()});
+    const setOrderState = defineStaffProtected({id:'orders.setState',description:'Transition the order lifecycle state to production complete.',version:'1',input:stateInput,available:()=>true,
+        transports:[{method:'PATCH',path:'/api/orders/:orderId/state'}],effects:['Update the order state, production timestamp, legacy status and fulfillment routing; append a state transition audit event. Does not complete production jobs or cancel/close the order.'],
+        async authorize(a,i,tx){
+            const order=await scopedOrder(a.organizationId,i.orderId,tx);
+            const {isTerminalState,validateOrderStateTransition}=await import('../services/orderStateService');
+            const state=z.enum(['open','production_complete','closed','canceled']).parse(order.state);
+            if(isTerminalState(state))throw Object.assign(new StaffOperationError(400,`Cannot transition from ${state} state.`),{code:'TERMINAL_STATE'});
+            const lines=await (tx??db).select({id:orderLineItems.id}).from(orderLineItems).where(eq(orderLineItems.orderId,i.orderId));
+            const v=validateOrderStateTransition(state,i.nextState,{order,lineItemsCount:lines.length});
+            if(!v.ok)throw Object.assign(new StaffOperationError(409,v.message??'Invalid transition'),{code:v.code});
+        },
+        authorizeReceipt:async(a,i,tx)=>{await scopedOrder(a.organizationId,i.orderId,tx);},
+        async preview(a,i,tx){const order=await scopedOrder(a.organizationId,i.orderId,tx);const details={orderId:i.orderId,number:order.orderNumber,from:order.state,to:i.nextState,notes:i.notes??null};return {summary:`Transition order ${order.orderNumber}`,details,revision:workflowRevision([order.updatedAt,order.status,details])};},
+        async execute(a,i,tx){const {transitionOrderState}=await import('../services/orderStateService');const result=await transitionOrderState({...i,organizationId:a.organizationId,actorUserId:a.userId,actorUserName:a.email??undefined},tx);return projectStaffOrder(result);},
+    });
+    staffOps.register(setOrderState);
     app.patch("/api/orders/:orderId/state", isAuthenticated, tenantContext, async (req: any, res) => {
         try {
-            const organizationId = getRequestOrganizationId(req);
-            if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-            const userId = getUserId(req.user);
-            if (!userId) return res.status(401).json({ error: "Unauthorized" });
-
-            const { orderId } = req.params;
-            const { nextState, notes } = req.body;
-
-            if (!nextState) return res.status(400).json({ success: false, message: "nextState is required" });
-            if (String(nextState).trim().toLowerCase() === "closed") return res.status(409).json({ success: false, code: "USE_CANONICAL_CLOSURE", message: "Use the guarded Close Order operation." });
-            if (['canceled', 'cancelled'].includes(String(nextState).trim().toLowerCase())) return res.status(409).json({ success: false, code: 'USE_CANONICAL_CANCELLATION', message: 'Use the canonical order cancellation operation.' });
-
-            const { validateOrderStateTransition, transitionOrderState, isTerminalState } = await import('../services/orderStateService');
-            const order = await storage.getOrderById(organizationId, orderId);
-            if (!order) return res.status(404).json({ success: false, message: "Order not found" });
-
-            if (isTerminalState(order.state as any)) {
-                return res.status(400).json({ success: false, message: `Cannot transition from ${order.state} state.`, code: 'TERMINAL_STATE' });
-            }
-
-            const lineItems = await db.select({ id: orderLineItems.id }).from(orderLineItems).where(eq(orderLineItems.orderId, orderId));
-            const validation = validateOrderStateTransition(order.state as any, nextState as any, { order: order as any, lineItemsCount: lineItems.length });
-            if (!validation.ok) {
-                return res.status(409).json({ success: false, code: validation.code, message: validation.message });
-            }
-
-            const userName = `${req.user.firstName || ''} ${req.user.lastName || ''}`.trim() || req.user.email;
-            const updatedOrder = await transitionOrderState({
-                organizationId,
-                orderId,
-                nextState: nextState as any,
-                actorUserId: userId,
-                actorUserName: userName,
-                notes,
-            });
-
-            return res.json({ success: true, data: updatedOrder, message: `Order transitioned to ${nextState}` });
+            const actor=staffActorFromRequest(req);
+            const nextState=String(req.body?.nextState??'').trim().toLowerCase();
+            if(nextState==='closed')return res.status(409).json({success:false,code:'USE_CANONICAL_CLOSURE',message:'Use the guarded Close Order operation.'});
+            if(['canceled','cancelled'].includes(nextState))return res.status(409).json({success:false,code:'USE_CANONICAL_CANCELLATION',message:'Use the canonical order cancellation operation.'});
+            const data=await withOperationalEventScope(()=>db.transaction(tx=>staffOps.execute(setOrderState.id,actor,{...req.body,orderId:req.params.orderId},tx)),{origin:'staff'});
+            return res.json({success:true,data,message:`Order transitioned to ${nextState}`});
         } catch (error: any) {
+            if(error instanceof StaffOperationError)return res.status(error.status).json({success:false,code:'code' in error?error.code:undefined,message:error.message});
             console.error('[OrderStateTransition] Error:', error);
             return res.status(500).json({ success: false, message: "Failed to transition order state", error: error?.message });
         }
@@ -4445,8 +4476,14 @@ export async function registerOrderRoutes(
 
     registerOrderStatusPillCatalogRoutes(app, { isAuthenticated, tenantContext, isAdminOrOwner });
 
+    const pillRulesInput=z.object({pillId:z.string().min(1),rules:statusNotificationRulesSchema}).strict();
+    async function notificationPill(org:string,id:string,tx?:StaffOperationTransaction){const q=(tx??db).select().from(orderStatusPills).where(and(eq(orderStatusPills.organizationId,org),eq(orderStatusPills.id,id))).limit(1);const [pill]=await(tx?q.for('update'):q);if(!pill)throw new StaffOperationError(404,'Status pill not found');return pill;}
+    const configureNotifications=defineStaffProtected({id:'orders.configureStatusNotifications',description:'Configure the notification channels, recipients, delay and templates for a status pill.',version:'1',input:pillRulesInput,available:workflowAdmin,
+        transports:[{method:'PUT',path:'/api/settings/order-status-pills/:pillId/notifications'}],effects:['Replace the notification rules on this organization pill for subsequent eligible delivery. Does not send a notification.'],
+        authorize:async(a,i,tx)=>{await notificationPill(a.organizationId,i.pillId,tx);},async preview(a,i,tx){const p=await notificationPill(a.organizationId,i.pillId,tx);return {summary:`Configure notifications for ${p.name}`,details:{pillId:p.id,previous:p.notificationRules,next:i.rules},revision:workflowRevision(p)};},async execute(a,i,tx){const {updateOrderStatusNotificationRules}=await import('../services/orderStatusNotifications');return updateOrderStatusNotificationRules(a.organizationId,i.pillId,i.rules,tx);},
+    });
+    staffOps.register(configureNotifications);
     app.put("/api/settings/order-status-pills/:pillId/notifications", isAuthenticated, tenantContext, isAdminOrOwner, async (req, res) => {
-        const { statusNotificationRulesSchema } = await import("@shared/statusNotifications");
         const parsed = statusNotificationRulesSchema.safeParse(req.body);
         if (!parsed.success) return res.status(400).json({ message: "Invalid notification rules. Enter a delay from 0 to 604800 seconds." });
         const pillId = req.params.pillId;
@@ -4454,88 +4491,134 @@ export async function registerOrderRoutes(
         try {
             const organizationId = getRequestOrganizationId(req);
             if (!organizationId) return res.status(403).json({ message: "Missing organization context." });
-            const { updateOrderStatusNotificationRules } = await import("../services/orderStatusNotifications");
-            const data = await updateOrderStatusNotificationRules(organizationId, pillId, parsed.data);
+            const actor=staffActorFromRequest(req);
+            const data=await db.transaction(tx=>staffOps.execute(configureNotifications.id,actor,{pillId,rules:parsed.data},tx));
             return res.json({ success: true, data });
         } catch (error: any) {
             if (error.statusCode) return res.status(error.statusCode).json({ message: error.message });
             console.error("[StatusPills] Could not save notifications", error);
+            if(error instanceof StaffOperationError)return res.status(error.status).json({message:error.message});
             return res.status(500).json({ message: "Could not save status notifications." });
         }
     });
 
+    const workflowPillMappings = defineStaffRead({
+        id: 'orders.workflowPillMappings', description: 'Inspect organization workflow status mappings.',
+        input: z.object({}).strict(), pureReadFields: {}, transports: [{ method: 'GET', path: '/api/settings/workflow-status-pill-mappings' }],
+        available: actor => hasAdminOrOwnerOperationalRole(actor.organizationRole), authorize: () => {},
+        async read({ organizationId }) {
+            const { listWorkflowStatusPillMappings } = await import('../services/workflowStatusPillService');
+            return listWorkflowStatusPillMappings(organizationId);
+        },
+    });
+    staffOps.register(workflowPillMappings);
     app.get("/api/settings/workflow-status-pill-mappings", isAuthenticated, tenantContext, isAdminOrOwner, async (req: any, res) => {
         try {
             const organizationId = getRequestOrganizationId(req);
             if (!organizationId) return res.status(500).json({ success: false, message: "Missing organization context" });
+            const actor = staffActorFromRequest(req);
+            if (!recoveryAdmin(actor)) throw new StaffOperationError(403, 'Organization administrator or owner required');
             const { seedDefaultPillsForOrg } = await import('../services/orderStatusPillService');
-            const { listWorkflowStatusPillMappings } = await import('../services/workflowStatusPillService');
             await seedDefaultPillsForOrg(organizationId);
-            const mappings = await listWorkflowStatusPillMappings(organizationId);
+            const mappings = await staffOps.read(workflowPillMappings.id, actor, {});
             return res.json({ success: true, data: mappings, mappings });
         } catch (error: any) {
             console.error('[WorkflowStatusPillMappings:GET] Error:', error);
+            if (error instanceof StaffOperationError) return res.status(error.status).json({ success: false, message: error.message });
             return res.status(500).json({ success: false, message: "Failed to fetch workflow status mappings" });
         }
     });
 
+    const mappingInput=z.object({triggerKey:workflowStatusPillTriggerSchema,targetStatusKey:z.string().regex(/^[a-z0-9]+(?:_[a-z0-9]+)*$/).max(100),source:workflowStatusPillAssignmentSourceSchema.optional(),isActive:z.boolean().optional(),overwriteExceptionStatus:z.boolean().optional()}).strict();
+    async function mappingFacts(org:string,i:z.infer<typeof mappingInput>,tx?:StaffOperationTransaction){
+        if(tx)await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`workflow-pill:${org}:${i.triggerKey}`},0))`);
+        const reader=tx??db;
+        const q=reader.select().from(orderStatusPills).where(and(eq(orderStatusPills.organizationId,org),eq(orderStatusPills.key,i.targetStatusKey))).limit(1);
+        const [pill]=await(tx?q.for('share'):q);if(!pill)throw new StaffOperationError(400,'Target status pill key does not exist in this organization');
+        const [mapping]=await reader.select().from(workflowStatusPillMappings).where(and(eq(workflowStatusPillMappings.organizationId,org),eq(workflowStatusPillMappings.triggerKey,i.triggerKey))).limit(1);return {pill,mapping:mapping??null};
+    }
+    const configureMapping=defineStaffProtected({id:'orders.updateWorkflowPillMapping',description:'Change which organization pill is assigned by a workflow trigger.',version:'1',input:mappingInput,available:workflowAdmin,
+        transports:[{method:'PATCH',path:'/api/settings/workflow-status-pill-mappings/:triggerKey'}],effects:['Insert or replace the trigger mapping, including enablement and exception-overwrite policy. No existing order is changed.'],authorize:async(a,i,tx)=>{await mappingFacts(a.organizationId,i,tx);},
+        async preview(a,i,tx){const facts=await mappingFacts(a.organizationId,i,tx);return {summary:`Configure ${i.triggerKey} mapping`,details:{organizationId:a.organizationId,previous:facts.mapping,next:i,targetPillId:facts.pill.id},revision:workflowRevision(facts)};},async execute(a,i,tx){const {upsertWorkflowStatusPillMapping}=await import('../services/workflowStatusPillService');return upsertWorkflowStatusPillMapping({...i,organizationId:a.organizationId},tx);},
+    });
+    staffOps.register(configureMapping);
     app.patch("/api/settings/workflow-status-pill-mappings/:triggerKey", isAuthenticated, tenantContext, isAdminOrOwner, async (req: any, res) => {
         try {
             const organizationId = getRequestOrganizationId(req);
             if (!organizationId) return res.status(500).json({ success: false, message: "Missing organization context" });
-            const { workflowStatusPillAssignmentSourceSchema, workflowStatusPillTriggerSchema } = await import('@shared/orderStatusWorkflowAutomation');
-            const triggerKey = workflowStatusPillTriggerSchema.parse(req.params.triggerKey);
-            const payload = z.object({
-                targetStatusKey: z.string().regex(/^[a-z0-9]+(?:_[a-z0-9]+)*$/).max(100),
-                source: workflowStatusPillAssignmentSourceSchema.optional(),
-                isActive: z.boolean().optional(),
-                overwriteExceptionStatus: z.boolean().optional(),
-            }).parse(req.body);
-            const { upsertWorkflowStatusPillMapping } = await import('../services/workflowStatusPillService');
-            const mapping = await upsertWorkflowStatusPillMapping({ organizationId, triggerKey, ...payload });
+            const actor=staffActorFromRequest(req);
+            const mapping=await db.transaction(tx=>staffOps.execute(configureMapping.id,actor,{...req.body,triggerKey:req.params.triggerKey},tx));
             return res.json({ success: true, data: mapping });
         } catch (error: any) {
             const message = error instanceof z.ZodError ? fromZodError(error).message : error?.message || "Failed to update workflow status mapping";
+            if(error instanceof StaffOperationError)return res.status(error.status).json({success:false,message});
             return res.status(400).json({ success: false, message });
         }
     });
 
     // Assign Status Pill
-    app.patch("/api/orders/:orderId/status-pill", isAuthenticated, tenantContext, async (req: any, res) => {
-        try {
-            const organizationId = getRequestOrganizationId(req);
-            if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-            const userId = getUserId(req.user);
-            if (!userId) return res.status(401).json({ error: "Unauthorized" });
-
-            const { orderId } = req.params;
-            const statusPillId = (req.body?.statusPillId ?? null) as string | null;
-            const value = (req.body?.value ?? req.body?.statusPillValue ?? null) as string | null;
+    const pillAssignmentInput = ordinaryProductionInput.extend({ statusPillId: z.string().min(1).nullish(), value: z.string().min(1).max(200).nullish(), reason: z.string().trim().max(2000).nullish() });
+    async function pillAssignmentPlan(organizationId: string, input: z.infer<typeof pillAssignmentInput>, tx?: StaffOperationTransaction) {
+        const executor = tx ?? db;
+        if (tx) await lockOrderProductionOverrideLines(tx, organizationId, input.orderId);
+        const query = executor.select({ id: orders.id, number: orders.orderNumber, state: orders.state, pillId: orders.statusPillId, label: orders.statusPillValue, updatedAt: orders.updatedAt }).from(orders).where(and(eq(orders.organizationId, organizationId), eq(orders.id, input.orderId))).limit(1);
+        const [order] = await (tx ? query.for('update') : query);
+        if (!order) throw new StaffOperationError(404, 'Order not found');
+        const pillScope = eq(orderStatusPills.organizationId, organizationId);
+        const targetQuery = executor.select().from(orderStatusPills).where(and(pillScope, eq(orderStatusPills.isActive, true), input.statusPillId ? eq(orderStatusPills.id, input.statusPillId) : or(eq(orderStatusPills.key, input.value ?? ''), eq(orderStatusPills.name, input.value ?? '')))).limit(1);
+        const [target] = input.statusPillId || input.value ? await (tx ? targetQuery.for('share') : targetQuery) : [];
+        if ((input.statusPillId || input.value) && !target) throw new StaffOperationError(400, 'Active status pill not found');
+        const [previous] = order.pillId || order.label ? await executor.select({ key: orderStatusPills.key }).from(orderStatusPills).where(and(pillScope, order.pillId ? eq(orderStatusPills.id, order.pillId) : eq(orderStatusPills.name, order.label!))).limit(1) : [];
+        const schedule = order.state === 'open' && target?.key === 'in_production' && previous?.key !== 'in_production' && order.label?.trim().toLowerCase().replace(/[_-]+/g, ' ').replace(/\s+/g, ' ') !== 'in production';
+        return { order, target, schedule };
+    }
+    const assignStaffPill = defineStaffProtected({
+        id: 'orders.assignStatusPill', version: '1', description: 'Set or clear the operational status pill on an organization order.',
+        input: pillAssignmentInput, available: () => true, authorize: productionTarget, transports: [{ method: 'PATCH', path: '/api/orders/:orderId/status-pill' }],
+        effects: ['Update the order pill, audit and status event, enqueue configured customer/staff notifications, and update count dependencies.', 'Entering the in-production pill on an open order schedules eligible lines using their native routing rules.'],
+        async preview({ organizationId }, input, tx) {
+            const { order, target, schedule } = await pillAssignmentPlan(organizationId, input, tx);
+            const production = schedule ? await inspectRecovery(organizationId, order.id, tx) : null;
+            const details = { orderId: order.id, number: order.number, previous: order.label, next: target?.name ?? null, productionScheduling: schedule, reason: input.reason ?? null, notificationRules: target?.notificationRules ?? null };
+            return { summary: `Change status pill on order ${order.number}`, details, revision: createHash('sha256').update(JSON.stringify([order, target, production?.previewToken])).digest('hex') };
+        },
+        async execute({ organizationId, userId, email }, input, tx) {
+            const { orderId } = input;
+            const { target, schedule } = await pillAssignmentPlan(organizationId, input, tx);
             const { assignOrderStatusPill } = await import('../services/orderStatusPillService');
-            const userName = `${req.user.firstName || ''} ${req.user.lastName || ''}`.trim() || req.user.email;
-
             const assignment = await assignOrderStatusPill({
                 organizationId,
                 orderId,
-                statusPillId,
-                statusPillValue: value,
+                statusPillId: target?.id ?? null,
                 actorUserId: userId,
-                actorUserName: userName,
+                actorUserName: email ?? undefined,
                 source: 'user',
-                reason: typeof req.body?.reason === 'string' ? req.body.reason.trim() || null : null,
-            });
-
-            const updatedOrder = await storage.getOrderById(organizationId, orderId);
+                reason: input.reason || null,
+                scheduleProductionJobs: false,
+            }, tx);
+            if (assignment.eventId && schedule) {
+                await scheduleTransitionProduction(tx, organizationId, orderId, userId);
+            }
+            const updatedOrder = await new OrdersRepository(tx).getOrderById(organizationId, orderId);
             const label = assignment.statusPill?.name ?? null;
-            return res.json({
+            return {
                 success: true,
-                data: updatedOrder,
+                data: updatedOrder ? projectStaffOrder(updatedOrder) : null,
                 statusPill: assignment.statusPill,
                 eventId: assignment.eventId,
                 openCountChanged: assignment.openCountChanged,
                 message: label ? `Status pill set to "${label}"` : 'Status pill cleared',
-            });
+            };
+        },
+    });
+    staffOps.register(assignStaffPill);
+    app.patch("/api/orders/:orderId/status-pill", isAuthenticated, tenantContext, async (req: any, res) => {
+        try {
+            const actor = staffActorFromRequest(req);
+            const input = { orderId: req.params.orderId, statusPillId: req.body?.statusPillId, value: req.body?.value ?? req.body?.statusPillValue, reason: req.body?.reason };
+            return res.json(await withOperationalEventScope(() => db.transaction(tx => staffOps.execute(assignStaffPill.id, actor, input, tx)), { origin: 'staff' }));
         } catch (error: any) {
+            if (error instanceof StaffOperationError) return res.status(error.status).json({ success: false, message: error.message });
             console.error('[StatusPill:PATCH] Error:', error);
             return res.status(500).json({ success: false, message: error?.message || "Failed to update status pill" });
         }
@@ -4571,16 +4654,20 @@ export async function registerOrderRoutes(
     });
 
     // Order Attachments
-    app.get("/api/orders/:orderId/attachments", isAuthenticated, tenantContext, async (req: any, res) => {
-        try {
-            const { orderId } = req.params;
-            const { includeLineItems } = req.query;
-            const organizationId = getRequestOrganizationId(req);
-            if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
+    const orderAttachmentsView = defineStaffRead({ id: 'documents.orderAttachmentsView', description: 'List order attachments, optionally including line-item files and their scoped identifiers.',
+        input: z.object({ orderId: z.string().uuid(), view: z.enum(['order','all']).default('order') }).strict(),
+        transports: [{ method: 'GET', path: '/api/orders/:orderId/attachments' }],
+        available: actor => actor.permissions.includes('assistant.internal_staff'), authorize: () => {}, pureReadFields: { orderId: 'uuid', view: ['order','all'] },
+        projectForDispatch(_actor, result) {
+            const data = result as { data: any[]; assets?: any[] };
+            const file = (f: any) => ({ id: f.id, fileRecordId: f.fileRecordId, lineItemId: f.orderLineItemId, name: f.displayFilename || f.fileName, role: f.role, side: f.side, status: f.customerUploadReviewStatus, promotion: f.customerUploadPromotionType, source: f.source });
+            return { files: data.data.map(file), assets: data.assets?.map(file) ?? [] };
+        },
+        async read({ organizationId }, { orderId, view }) {
             const order = await storage.getOrderById(organizationId, orderId);
-            if (!order) return res.status(404).json({ error: "Order not found" });
+            if (!order) throw new StaffOperationError(404, 'Order not found');
             const whereConditions: any[] = [eq(orderAttachments.orderId, orderId)];
-            if (includeLineItems !== 'true') {
+            if (view !== 'all') {
                 whereConditions.push(or(isNull(orderAttachments.orderLineItemId), eq(orderAttachments.portalFileCategory, "customer_upload")));
             }
             const files = await db.select().from(orderAttachments).where(and(...whereConditions)).orderBy(desc(orderAttachments.createdAt));
@@ -4603,7 +4690,7 @@ export async function registerOrderRoutes(
             ));
             let lineItemAssetItems: any[] = [];
 
-            if (includeLineItems === 'true') {
+            if (view === 'all') {
                 const lineItemRows = await db
                     .select({ id: orderLineItems.id })
                     .from(orderLineItems)
@@ -4708,11 +4795,13 @@ export async function registerOrderRoutes(
                     return bt - at;
                 });
 
-            return res.json({ success: true, data: allItems });
-        } catch (error) {
-            console.error('[OrderAttachmentsUnified:GET] Error:', error);
-            return res.status(500).json({ error: 'Failed to fetch attachments' });
-        }
+            return { success: true, data: allItems };
+        },
+    });
+    staffOps.register(orderAttachmentsView);
+    app.get("/api/orders/:orderId/attachments", isAuthenticated, tenantContext, async (req: any, res) => {
+        try { return res.json(await staffOps.read(orderAttachmentsView.id, staffActorFromRequest(req), { orderId: req.params.orderId, view: req.query.includeLineItems === 'true' ? 'all' : 'order' })); }
+        catch (error) { return res.status(error instanceof StaffOperationError ? error.status : 500).json({ error: 'Failed to fetch order files' }); }
     });
 
     app.post("/api/orders/:orderId/dev-stage18p-upload-fixtures", isAuthenticated, tenantContext, isAdminOrOwner, async (req: any, res) => {
@@ -4995,6 +5084,57 @@ export async function registerOrderRoutes(
         }
     });
 
+    async function authorizeUpload(actor: StaffOperationActor, i: {orderId:string;attachmentId:string}, tx?:StaffOperationTransaction) {
+        const q=(tx??db).select({id:orderAttachments.id}).from(orderAttachments).innerJoin(orders,and(eq(orders.id,orderAttachments.orderId),eq(orders.organizationId,actor.organizationId))).where(and(eq(orderAttachments.orderId,i.orderId),eq(orderAttachments.id,i.attachmentId),eq(orderAttachments.portalFileCategory,'customer_upload'))).limit(1);
+        if(!(await (tx?q.for('update'):q)).length) throw new StaffOperationError(404,'Customer upload not found');
+    }
+    async function previewUploadChange(actor:StaffOperationActor,input:{orderId:string;attachmentId:string;targetLineItemId?:string},fileName:string,tx?:StaffOperationTransaction) {
+        const store=tx??db;
+        const related=store.select().from(orderAttachments).where(and(eq(orderAttachments.orderId,input.orderId),input.targetLineItemId?or(eq(orderAttachments.orderLineItemId,input.targetLineItemId),eq(orderAttachments.id,input.attachmentId)):eq(orderAttachments.id,input.attachmentId))).orderBy(orderAttachments.id);
+        const rows=await(tx?related.for('update'):related);
+        const lineQuery=input.targetLineItemId && store.select({specs:orderLineItems.specsJson}).from(orderLineItems).where(and(eq(orderLineItems.orderId,input.orderId),eq(orderLineItems.id,input.targetLineItemId)));
+        const line=lineQuery?await(tx?lineQuery.for('update'):lineQuery):[];
+        const details={...input,fileName,related:rows.map(r=>({id:r.id,role:r.role,side:r.side,candidate:r.customerUploadPrimaryCandidateSide}))};
+        return {summary:'Update customer upload '+fileName,details,revision:artifactFingerprint([actor.organizationId,rows,line])};
+    }
+    const orderUploadReview = defineStaffProtected({ id: 'documents.orderUploadReview', version: '1', description: 'Apply the native order customer upload review workflow.',
+        transports: [{method:'POST',path:'/api/orders/:orderId/attachments/:attachmentId/customer-upload-review'}],
+        input: customerUploadReviewSchema.extend({orderId:z.string().uuid(),attachmentId:z.string().uuid()}).strict(), available: actor => actor.permissions.includes('assistant.internal_staff'),
+        authorize: authorizeUpload, effects: ['Record review on the scoped customer upload and its native audit trail'],
+        async preview(actor,input,tx) {
+            const inspectOnly = true;
+            const row = await reviewCustomerUpload({
+                organizationId: actor.organizationId,
+                entityType: "order",
+                entityId: input.orderId,
+                attachmentId: input.attachmentId,
+                status: input.status,
+                reviewNote: input.reviewNote,
+                actorUserId: actor.userId,
+                actorUserName: actor.email ?? null,
+                ipAddress: actor.ipAddress,
+                userAgent: actor.userAgent,
+            }, tx, inspectOnly);
+            return previewUploadChange(actor,input,row.fileName,tx);
+        },
+        async execute(actor,input,tx) {
+            const inspectOnly = false;
+            const row = await reviewCustomerUpload({
+                organizationId: actor.organizationId,
+                entityType: "order",
+                entityId: input.orderId,
+                attachmentId: input.attachmentId,
+                status: input.status,
+                reviewNote: input.reviewNote,
+                actorUserId: actor.userId,
+                actorUserName: actor.email ?? null,
+                ipAddress: actor.ipAddress,
+                userAgent: actor.userAgent,
+            }, tx, inspectOnly);
+            return {attachmentId:row.id, fileName:row.fileName};
+        },
+    });
+    staffOps.register(orderUploadReview);
     app.post("/api/orders/:orderId/attachments/:attachmentId/customer-upload-review", isAuthenticated, tenantContext, async (req: any, res) => {
         try {
             if (!assertInternalStaffUser(req, res)) return;
@@ -5006,26 +5146,53 @@ export async function registerOrderRoutes(
             const parsed = customerUploadReviewSchema.safeParse(req.body);
             if (!parsed.success) return res.status(400).json({ error: fromZodError(parsed.error).message });
 
-            const updated = await reviewCustomerUpload({
-                organizationId,
-                entityType: "order",
-                entityId: req.params.orderId,
-                attachmentId: req.params.attachmentId,
-                status: parsed.data.status,
-                reviewNote: parsed.data.reviewNote,
-                actorUserId: userId,
-                actorUserName: `${req.user?.firstName || ""} ${req.user?.lastName || ""}`.trim() || req.user?.email || null,
-                ipAddress: req.ip,
-                userAgent: req.get?.("user-agent") || null,
-            });
+            const updated = await db.transaction(async tx => { const actor = staffActorFromRequest(req); await staffOps.execute(orderUploadReview.id, actor, { ...parsed.data, orderId: req.params.orderId, attachmentId: req.params.attachmentId }, tx);
+                const [row] = await tx.select().from(orderAttachments).where(and(eq(orderAttachments.id, req.params.attachmentId), eq(orderAttachments.orderId, req.params.orderId))).limit(1); return row; });
             return res.json({ success: true, data: await enrichAttachmentWithUrls(updated) });
         } catch (error: any) {
+            if (error instanceof StaffOperationError) return res.status(error.status).json({ error: error.message });
             if (error instanceof CustomerUploadReviewError) return res.status(error.statusCode).json({ error: error.message });
             console.error("[OrderAttachments:CustomerUploadReview] Error:", error);
             return res.status(500).json({ error: "Failed to review customer upload" });
         }
     });
 
+    const orderUploadPromotion = defineStaffProtected({ id: 'documents.orderUploadPromotion', version: '1', description: 'Apply the native order customer upload promotion workflow.',
+        transports: [{method:'POST',path:'/api/orders/:orderId/attachments/:attachmentId/customer-upload-promotion'}],
+        input: customerUploadPromotionSchema.extend({orderId:z.string().uuid(),attachmentId:z.string().uuid()}).strict(), available: actor => actor.permissions.includes('assistant.internal_staff'),
+        authorize: authorizeUpload, effects: ['Record promotion on the scoped customer upload and its native audit trail'],
+        async preview(actor,input,tx) {
+            const inspectOnly = true;
+            const row = await promoteCustomerUpload({
+                organizationId: actor.organizationId,
+                entityType: "order",
+                entityId: input.orderId,
+                attachmentId: input.attachmentId,
+                promotion: input.promotion,
+                actorUserId: actor.userId,
+                actorUserName: actor.email ?? null,
+                ipAddress: actor.ipAddress,
+                userAgent: actor.userAgent,
+            }, tx, inspectOnly);
+            return previewUploadChange(actor,input,row.fileName,tx);
+        },
+        async execute(actor,input,tx) {
+            const inspectOnly = false;
+            const row = await promoteCustomerUpload({
+                organizationId: actor.organizationId,
+                entityType: "order",
+                entityId: input.orderId,
+                attachmentId: input.attachmentId,
+                promotion: input.promotion,
+                actorUserId: actor.userId,
+                actorUserName: actor.email ?? null,
+                ipAddress: actor.ipAddress,
+                userAgent: actor.userAgent,
+            }, tx, inspectOnly);
+            return {attachmentId:row.id, fileName:row.fileName};
+        },
+    });
+    staffOps.register(orderUploadPromotion);
     app.post("/api/orders/:orderId/attachments/:attachmentId/customer-upload-promotion", isAuthenticated, tenantContext, async (req: any, res) => {
         try {
             if (!assertInternalStaffUser(req, res)) return;
@@ -5037,25 +5204,57 @@ export async function registerOrderRoutes(
             const parsed = customerUploadPromotionSchema.safeParse(req.body);
             if (!parsed.success) return res.status(400).json({ error: fromZodError(parsed.error).message });
 
-            const updated = await promoteCustomerUpload({
-                organizationId,
-                entityType: "order",
-                entityId: req.params.orderId,
-                attachmentId: req.params.attachmentId,
-                promotion: parsed.data.promotion,
-                actorUserId: userId,
-                actorUserName: `${req.user?.firstName || ""} ${req.user?.lastName || ""}`.trim() || req.user?.email || null,
-                ipAddress: req.ip,
-                userAgent: req.get?.("user-agent") || null,
-            });
+            const updated = await db.transaction(async tx => { const actor = staffActorFromRequest(req); await staffOps.execute(orderUploadPromotion.id, actor, { ...parsed.data, orderId: req.params.orderId, attachmentId: req.params.attachmentId }, tx);
+                const [row] = await tx.select().from(orderAttachments).where(and(eq(orderAttachments.id, req.params.attachmentId), eq(orderAttachments.orderId, req.params.orderId))).limit(1); return row; });
             return res.json({ success: true, data: await enrichAttachmentWithUrls(updated) });
         } catch (error: any) {
+            if (error instanceof StaffOperationError) return res.status(error.status).json({ error: error.message });
             if (error instanceof CustomerUploadReviewError) return res.status(error.statusCode).json({ error: error.message });
             console.error("[OrderAttachments:CustomerUploadPromotion] Error:", error);
             return res.status(500).json({ error: "Failed to promote customer upload" });
         }
     });
 
+    const orderUploadAssignment = defineStaffProtected({ id: 'documents.orderUploadAssignment', version: '1', description: 'Apply the native order customer upload assignment workflow.',
+        transports: [{method:'POST',path:'/api/orders/:orderId/attachments/:attachmentId/customer-upload-assignment'}],
+        input: customerUploadAssignmentSchema.extend({orderId:z.string().uuid(),attachmentId:z.string().uuid()}).strict(), available: actor => actor.permissions.includes('assistant.internal_staff'),
+        authorize: authorizeUpload, effects: ['Record assignment on the scoped customer upload and its native audit trail'],
+        async preview(actor,input,tx) {
+            const inspectOnly = true;
+            const row = await assignPromotedCustomerUpload({
+                organizationId: actor.organizationId,
+                sourceOrderId: input.orderId,
+                targetOrderId: input.targetOrderId,
+                targetLineItemId: input.targetLineItemId,
+                attachmentId: input.attachmentId,
+                assignmentType: input.assignmentType,
+                assignmentNote: input.assignmentNote,
+                actorUserId: actor.userId,
+                actorUserName: actor.email ?? null,
+                ipAddress: actor.ipAddress,
+                userAgent: actor.userAgent,
+            }, tx, inspectOnly);
+            return previewUploadChange(actor,input,row.fileName,tx);
+        },
+        async execute(actor,input,tx) {
+            const inspectOnly = false;
+            const row = await assignPromotedCustomerUpload({
+                organizationId: actor.organizationId,
+                sourceOrderId: input.orderId,
+                targetOrderId: input.targetOrderId,
+                targetLineItemId: input.targetLineItemId,
+                attachmentId: input.attachmentId,
+                assignmentType: input.assignmentType,
+                assignmentNote: input.assignmentNote,
+                actorUserId: actor.userId,
+                actorUserName: actor.email ?? null,
+                ipAddress: actor.ipAddress,
+                userAgent: actor.userAgent,
+            }, tx, inspectOnly);
+            return {attachmentId:row.id, fileName:row.fileName};
+        },
+    });
+    staffOps.register(orderUploadAssignment);
     app.post("/api/orders/:orderId/attachments/:attachmentId/customer-upload-assignment", isAuthenticated, tenantContext, async (req: any, res) => {
         try {
             if (!assertInternalStaffUser(req, res)) return;
@@ -5067,27 +5266,57 @@ export async function registerOrderRoutes(
             const parsed = customerUploadAssignmentSchema.safeParse(req.body);
             if (!parsed.success) return res.status(400).json({ error: fromZodError(parsed.error).message });
 
-            const updated = await assignPromotedCustomerUpload({
-                organizationId,
-                sourceOrderId: req.params.orderId,
-                targetOrderId: parsed.data.targetOrderId,
-                targetLineItemId: parsed.data.targetLineItemId,
-                attachmentId: req.params.attachmentId,
-                assignmentType: parsed.data.assignmentType,
-                assignmentNote: parsed.data.assignmentNote,
-                actorUserId: userId,
-                actorUserName: `${req.user?.firstName || ""} ${req.user?.lastName || ""}`.trim() || req.user?.email || null,
-                ipAddress: req.ip,
-                userAgent: req.get?.("user-agent") || null,
-            });
+            const updated = await db.transaction(async tx => { const actor = staffActorFromRequest(req); await staffOps.execute(orderUploadAssignment.id, actor, { ...parsed.data, orderId: req.params.orderId, attachmentId: req.params.attachmentId }, tx);
+                const [row] = await tx.select().from(orderAttachments).where(and(eq(orderAttachments.id, req.params.attachmentId), eq(orderAttachments.orderId, req.params.orderId))).limit(1); return row; });
             return res.json({ success: true, data: await enrichAttachmentWithUrls(updated) });
         } catch (error: any) {
+            if (error instanceof StaffOperationError) return res.status(error.status).json({ error: error.message });
             if (error instanceof CustomerUploadReviewError) return res.status(error.statusCode).json({ error: error.message });
             console.error("[OrderAttachments:CustomerUploadAssignment] Error:", error);
             return res.status(500).json({ error: "Failed to assign customer upload" });
         }
     });
 
+    const orderUploadArtworkSelection = defineStaffProtected({ id: 'documents.orderUploadArtworkSelection', version: '1', description: 'Apply the native order customer upload artwork-selection workflow.',
+        transports: [{method:'POST',path:'/api/orders/:orderId/attachments/:attachmentId/customer-upload-artwork-selection'}],
+        input: customerUploadArtworkSelectionSchema.extend({orderId:z.string().uuid(),attachmentId:z.string().uuid()}).strict(), available: actor => actor.permissions.includes('assistant.internal_staff'),
+        authorize: authorizeUpload, effects: ['Record artwork-selection on the scoped customer upload and its native audit trail'],
+        async preview(actor,input,tx) {
+            const inspectOnly = true;
+            const row = await selectAssignedCustomerUploadForArtwork({
+                organizationId: actor.organizationId,
+                sourceOrderId: input.orderId,
+                targetOrderId: input.targetOrderId,
+                targetLineItemId: input.targetLineItemId,
+                attachmentId: input.attachmentId,
+                artworkSelectionType: input.artworkSelectionType,
+                artworkSelectionNote: input.artworkSelectionNote,
+                actorUserId: actor.userId,
+                actorUserName: actor.email ?? null,
+                ipAddress: actor.ipAddress,
+                userAgent: actor.userAgent,
+            }, tx, inspectOnly);
+            return previewUploadChange(actor,input,row.fileName,tx);
+        },
+        async execute(actor,input,tx) {
+            const inspectOnly = false;
+            const row = await selectAssignedCustomerUploadForArtwork({
+                organizationId: actor.organizationId,
+                sourceOrderId: input.orderId,
+                targetOrderId: input.targetOrderId,
+                targetLineItemId: input.targetLineItemId,
+                attachmentId: input.attachmentId,
+                artworkSelectionType: input.artworkSelectionType,
+                artworkSelectionNote: input.artworkSelectionNote,
+                actorUserId: actor.userId,
+                actorUserName: actor.email ?? null,
+                ipAddress: actor.ipAddress,
+                userAgent: actor.userAgent,
+            }, tx, inspectOnly);
+            return {attachmentId:row.id, fileName:row.fileName};
+        },
+    });
+    staffOps.register(orderUploadArtworkSelection);
     app.post("/api/orders/:orderId/attachments/:attachmentId/customer-upload-artwork-selection", isAuthenticated, tenantContext, async (req: any, res) => {
         try {
             if (!assertInternalStaffUser(req, res)) return;
@@ -5099,27 +5328,57 @@ export async function registerOrderRoutes(
             const parsed = customerUploadArtworkSelectionSchema.safeParse(req.body);
             if (!parsed.success) return res.status(400).json({ error: fromZodError(parsed.error).message });
 
-            const updated = await selectAssignedCustomerUploadForArtwork({
-                organizationId,
-                sourceOrderId: req.params.orderId,
-                targetOrderId: parsed.data.targetOrderId,
-                targetLineItemId: parsed.data.targetLineItemId,
-                attachmentId: req.params.attachmentId,
-                artworkSelectionType: parsed.data.artworkSelectionType,
-                artworkSelectionNote: parsed.data.artworkSelectionNote,
-                actorUserId: userId,
-                actorUserName: `${req.user?.firstName || ""} ${req.user?.lastName || ""}`.trim() || req.user?.email || null,
-                ipAddress: req.ip,
-                userAgent: req.get?.("user-agent") || null,
-            });
+            const updated = await db.transaction(async tx => { const actor = staffActorFromRequest(req); await staffOps.execute(orderUploadArtworkSelection.id, actor, { ...parsed.data, orderId: req.params.orderId, attachmentId: req.params.attachmentId }, tx);
+                const [row] = await tx.select().from(orderAttachments).where(and(eq(orderAttachments.id, req.params.attachmentId), eq(orderAttachments.orderId, req.params.orderId))).limit(1); return row; });
             return res.json({ success: true, data: await enrichAttachmentWithUrls(updated) });
         } catch (error: any) {
+            if (error instanceof StaffOperationError) return res.status(error.status).json({ error: error.message });
             if (error instanceof CustomerUploadReviewError) return res.status(error.statusCode).json({ error: error.message });
             console.error("[OrderAttachments:CustomerUploadArtworkSelection] Error:", error);
             return res.status(500).json({ error: "Failed to select customer upload for artwork-side handling" });
         }
     });
 
+    const orderUploadArtworkSideDesignation = defineStaffProtected({ id: 'documents.orderUploadArtworkSideDesignation', version: '1', description: 'Apply the native order customer upload artwork-side-designation workflow.',
+        transports: [{method:'POST',path:'/api/orders/:orderId/attachments/:attachmentId/customer-upload-artwork-side-designation'}],
+        input: customerUploadArtworkSideDesignationSchema.extend({orderId:z.string().uuid(),attachmentId:z.string().uuid()}).strict(), available: actor => actor.permissions.includes('assistant.internal_staff'),
+        authorize: authorizeUpload, effects: ['Record artwork-side-designation on the scoped customer upload and its native audit trail'],
+        async preview(actor,input,tx) {
+            const inspectOnly = true;
+            const row = await designateCustomerUploadArtworkSide({
+                organizationId: actor.organizationId,
+                sourceOrderId: input.orderId,
+                targetOrderId: input.targetOrderId,
+                targetLineItemId: input.targetLineItemId,
+                attachmentId: input.attachmentId,
+                side: input.side,
+                designationNote: input.designationNote,
+                actorUserId: actor.userId,
+                actorUserName: actor.email ?? null,
+                ipAddress: actor.ipAddress,
+                userAgent: actor.userAgent,
+            }, tx, inspectOnly);
+            return previewUploadChange(actor,input,row.fileName,tx);
+        },
+        async execute(actor,input,tx) {
+            const inspectOnly = false;
+            const row = await designateCustomerUploadArtworkSide({
+                organizationId: actor.organizationId,
+                sourceOrderId: input.orderId,
+                targetOrderId: input.targetOrderId,
+                targetLineItemId: input.targetLineItemId,
+                attachmentId: input.attachmentId,
+                side: input.side,
+                designationNote: input.designationNote,
+                actorUserId: actor.userId,
+                actorUserName: actor.email ?? null,
+                ipAddress: actor.ipAddress,
+                userAgent: actor.userAgent,
+            }, tx, inspectOnly);
+            return {attachmentId:row.id, fileName:row.fileName};
+        },
+    });
+    staffOps.register(orderUploadArtworkSideDesignation);
     app.post("/api/orders/:orderId/attachments/:attachmentId/customer-upload-artwork-side-designation", isAuthenticated, tenantContext, async (req: any, res) => {
         try {
             if (!assertInternalStaffUser(req, res)) return;
@@ -5131,27 +5390,57 @@ export async function registerOrderRoutes(
             const parsed = customerUploadArtworkSideDesignationSchema.safeParse(req.body);
             if (!parsed.success) return res.status(400).json({ error: fromZodError(parsed.error).message });
 
-            const updated = await designateCustomerUploadArtworkSide({
-                organizationId,
-                sourceOrderId: req.params.orderId,
-                targetOrderId: parsed.data.targetOrderId,
-                targetLineItemId: parsed.data.targetLineItemId,
-                attachmentId: req.params.attachmentId,
-                side: parsed.data.side,
-                designationNote: parsed.data.designationNote,
-                actorUserId: userId,
-                actorUserName: `${req.user?.firstName || ""} ${req.user?.lastName || ""}`.trim() || req.user?.email || null,
-                ipAddress: req.ip,
-                userAgent: req.get?.("user-agent") || null,
-            });
+            const updated = await db.transaction(async tx => { const actor = staffActorFromRequest(req); await staffOps.execute(orderUploadArtworkSideDesignation.id, actor, { ...parsed.data, orderId: req.params.orderId, attachmentId: req.params.attachmentId }, tx);
+                const [row] = await tx.select().from(orderAttachments).where(and(eq(orderAttachments.id, req.params.attachmentId), eq(orderAttachments.orderId, req.params.orderId))).limit(1); return row; });
             return res.json({ success: true, data: await enrichAttachmentWithUrls(updated) });
         } catch (error: any) {
+            if (error instanceof StaffOperationError) return res.status(error.status).json({ error: error.message });
             if (error instanceof CustomerUploadReviewError) return res.status(error.statusCode).json({ error: error.message });
             console.error("[OrderAttachments:CustomerUploadArtworkSideDesignation] Error:", error);
             return res.status(500).json({ error: "Failed to designate customer upload artwork side" });
         }
     });
 
+    const orderUploadPrimaryArtworkCandidate = defineStaffProtected({ id: 'documents.orderUploadPrimaryArtworkCandidate', version: '1', description: 'Apply the native order customer upload primary-artwork-candidate workflow.',
+        transports: [{method:'POST',path:'/api/orders/:orderId/attachments/:attachmentId/customer-upload-primary-artwork-candidate'}],
+        input: customerUploadPrimaryArtworkCandidateSchema.extend({orderId:z.string().uuid(),attachmentId:z.string().uuid()}).strict(), available: actor => actor.permissions.includes('assistant.internal_staff'),
+        authorize: authorizeUpload, effects: ['Record primary-artwork-candidate on the scoped customer upload and its native audit trail'],
+        async preview(actor,input,tx) {
+            const inspectOnly = true;
+            const row = await selectCustomerUploadPrimaryArtworkCandidate({
+                organizationId: actor.organizationId,
+                sourceOrderId: input.orderId,
+                targetOrderId: input.targetOrderId,
+                targetLineItemId: input.targetLineItemId,
+                attachmentId: input.attachmentId,
+                side: input.side,
+                candidateNote: input.candidateNote,
+                actorUserId: actor.userId,
+                actorUserName: actor.email ?? null,
+                ipAddress: actor.ipAddress,
+                userAgent: actor.userAgent,
+            }, tx, inspectOnly);
+            return previewUploadChange(actor,input,row.fileName,tx);
+        },
+        async execute(actor,input,tx) {
+            const inspectOnly = false;
+            const row = await selectCustomerUploadPrimaryArtworkCandidate({
+                organizationId: actor.organizationId,
+                sourceOrderId: input.orderId,
+                targetOrderId: input.targetOrderId,
+                targetLineItemId: input.targetLineItemId,
+                attachmentId: input.attachmentId,
+                side: input.side,
+                candidateNote: input.candidateNote,
+                actorUserId: actor.userId,
+                actorUserName: actor.email ?? null,
+                ipAddress: actor.ipAddress,
+                userAgent: actor.userAgent,
+            }, tx, inspectOnly);
+            return {attachmentId:row.id, fileName:row.fileName};
+        },
+    });
+    staffOps.register(orderUploadPrimaryArtworkCandidate);
     app.post("/api/orders/:orderId/attachments/:attachmentId/customer-upload-primary-artwork-candidate", isAuthenticated, tenantContext, async (req: any, res) => {
         try {
             if (!assertInternalStaffUser(req, res)) return;
@@ -5163,21 +5452,11 @@ export async function registerOrderRoutes(
             const parsed = customerUploadPrimaryArtworkCandidateSchema.safeParse(req.body);
             if (!parsed.success) return res.status(400).json({ error: fromZodError(parsed.error).message });
 
-            const updated = await selectCustomerUploadPrimaryArtworkCandidate({
-                organizationId,
-                sourceOrderId: req.params.orderId,
-                targetOrderId: parsed.data.targetOrderId,
-                targetLineItemId: parsed.data.targetLineItemId,
-                attachmentId: req.params.attachmentId,
-                side: parsed.data.side,
-                candidateNote: parsed.data.candidateNote,
-                actorUserId: userId,
-                actorUserName: `${req.user?.firstName || ""} ${req.user?.lastName || ""}`.trim() || req.user?.email || null,
-                ipAddress: req.ip,
-                userAgent: req.get?.("user-agent") || null,
-            });
+            const updated = await db.transaction(async tx => { const actor = staffActorFromRequest(req); await staffOps.execute(orderUploadPrimaryArtworkCandidate.id, actor, { ...parsed.data, orderId: req.params.orderId, attachmentId: req.params.attachmentId }, tx);
+                const [row] = await tx.select().from(orderAttachments).where(and(eq(orderAttachments.id, req.params.attachmentId), eq(orderAttachments.orderId, req.params.orderId))).limit(1); return row; });
             return res.json({ success: true, data: await enrichAttachmentWithUrls(updated) });
         } catch (error: any) {
+            if (error instanceof StaffOperationError) return res.status(error.status).json({ error: error.message });
             if (error instanceof CustomerUploadReviewError) return res.status(error.statusCode).json({ error: error.message });
             console.error("[OrderAttachments:CustomerUploadPrimaryArtworkCandidate] Error:", error);
             return res.status(500).json({ error: "Failed to select customer upload primary artwork candidate" });
@@ -5254,15 +5533,24 @@ export async function registerOrderRoutes(
 
     // A duplicate is a new commercial order, never a resurrection or mutation
     // of the historical source.  Owner/Admin is resolved by tenantContext.
+    staffOps.register(createReplacement);
+    staffOps.register(deleteCommercialOrder);
+    staffOps.register(duplicateCommercialOrder);
+    staffOps.register(previewReplacement);
+    const executeOrderCopyOrDeletion = (id:string, req:any, input:Record<string,unknown>) => {
+        const actor = nativeCopyActor(staffActorFromRequest(req), [req.user.firstName,req.user.lastName].filter(Boolean).join(' ') || req.user.email || null);
+        return withOperationalEventScope(()=>db.transaction(tx=>staffOps.execute(id,actor,input,tx)));
+    };
     app.post("/api/orders/:id/redo/preview", isAuthenticated, tenantContext, isAdminOrOwner, requireOrderLineItemAdminOrOwner, async (req: any,res) => {
         try {
             const organizationId = getRequestOrganizationId(req), actorUserId = getUserId(req.user);
             if (!organizationId || !actorUserId) return res.status(401).json({message:"Staff authorization required."});
             const parsed = redoOrderPreviewSchema.safeParse(req.body);
             if (!parsed.success) return res.status(400).json({message:redoOrderValidationMessages(parsed.error).join(" ")});
-            const preview = await previewRedoOrder({organizationId,sourceOrderId:req.params.id,actorUserId,actorOrgRole:String(req.actorOrgRole ?? req.orgRole ?? ""),details:parsed.data});
+            const preview = await staffOps.read(previewReplacement.id,staffActorFromRequest(req),{orderId:req.params.id,details:parsed.data});
             return res.json({preview});
         } catch (error: any) {
+            if (error instanceof StaffOperationError && error.status === 404) return res.status(404).json({message:'Order not found.',code:'ORDER_NOT_FOUND'});
             if (error instanceof OrderDuplicationError) return res.status(error.code === "ORDER_NOT_FOUND" ? 404 : error.code === "STALE_SOURCE" ? 409 : 400).json({message:error.message,code:error.code});
             console.error("[Preview Redo Order]",error);
             return res.status(error.statusCode || 500).json({message:error.statusCode ? error.message : "Unable to review replacement pricing. Try again before confirming."});
@@ -5276,10 +5564,10 @@ export async function registerOrderRoutes(
             if (!organizationId || !actorUserId) return res.status(401).json({ message: "Staff authorization required." });
             const parsed = createRedoOrderSchema.safeParse(req.body);
             if (!parsed.success) return res.status(400).json({ message: redoOrderValidationMessages(parsed.error).join(" ") });
-            const order = await duplicateOrder({ organizationId, sourceOrderId: req.params.id, actorUserId,
-                actorName: [req.user.firstName, req.user.lastName].filter(Boolean).join(" ") || req.user.email || null, actorOrgRole:String(req.actorOrgRole ?? req.orgRole ?? ""), redo: parsed.data });
+            const order = await executeOrderCopyOrDeletion(createReplacement.id,req,{orderId:req.params.id,redo:parsed.data});
             return res.status(201).json({ order });
         } catch (error: any) {
+            if (error instanceof StaffOperationError && error.status === 404) return res.status(404).json({message:'Order not found.',code:'ORDER_NOT_FOUND'});
             if (error instanceof OrderDuplicationError) return res.status(error.code === "ORDER_NOT_FOUND" ? 404 : ["STALE_SOURCE", "REDO_KEY_CONFLICT", "REDO_REVIEW_STALE"].includes(error.code) ? 409 : 400).json({ message: error.message, code: error.code });
             console.error("[Create Redo Order]", error);
             return res.status(error.statusCode || 500).json({ message: error.statusCode ? error.message : "Unable to create replacement order." });
@@ -5293,12 +5581,7 @@ export async function registerOrderRoutes(
             const userId = getUserId(req.user);
             if (!userId) return res.status(401).json({ success: false, message: "User not authenticated" });
 
-            const createDuplicate = () => duplicateOrder({
-                organizationId,
-                sourceOrderId: req.params.id,
-                actorUserId: userId,
-                actorName: `${req.user.firstName || ""} ${req.user.lastName || ""}`.trim() || req.user.email || null,
-            });
+            const createDuplicate = () => executeOrderCopyOrDeletion(duplicateCommercialOrder.id,req,{orderId:req.params.id});
             const result = await orderCreationIdempotencyStore.run(
                 {
                     scope: `${organizationId}:${userId}:orders:${req.params.id}:duplicate`,
@@ -5309,6 +5592,7 @@ export async function registerOrderRoutes(
             );
             return res.status(result.replayed ? 200 : 201).json({ success: true, data: { order: result.value } });
         } catch (error: any) {
+            if (error instanceof StaffOperationError && error.status === 404) return res.status(404).json({success:false,message:'Order not found.',code:'ORDER_NOT_FOUND'});
             if (error instanceof OrderDuplicationError) {
                 return res.status(error.code === "ORDER_NOT_FOUND" ? 404 : 400).json({ success: false, message: error.message, code: error.code });
             }
@@ -5322,80 +5606,16 @@ export async function registerOrderRoutes(
 
     app.patch("/api/orders/:orderId/attachments/:attachmentId/portal-visibility", isAuthenticated, tenantContext, async (req: any, res) => {
         try {
-            if (!assertInternalStaffUser(req, res)) return;
-
-            const { orderId, attachmentId } = req.params;
-            const organizationId = getRequestOrganizationId(req);
-            if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-            const userId = getUserId(req.user);
-
-            const parsed = portalAttachmentVisibilitySchema.safeParse(req.body);
-            if (!parsed.success) {
-                return res.status(400).json({ error: fromZodError(parsed.error).message });
-            }
-
-            const order = await storage.getOrderById(organizationId, orderId);
-            if (!order) return res.status(404).json({ error: "Attachment not found" });
-
-            const [existing] = await db
-                .select()
-                .from(orderAttachments)
-                .where(and(
-                    eq(orderAttachments.id, attachmentId),
-                    eq(orderAttachments.orderId, orderId),
-                    isNull(orderAttachments.orderLineItemId)
-                ))
-                .limit(1);
-
-            if (!existing) return res.status(404).json({ error: "Attachment not found" });
-
-            const patch = normalizePortalVisibilityPatch(parsed.data);
-            const [updated] = await db
-                .update(orderAttachments)
-                .set({
-                    ...patch,
-                    portalVisibilityUpdatedAt: new Date(),
-                    portalVisibilityUpdatedBy: userId ?? null,
-                    updatedAt: new Date(),
-                } as any)
-                .where(and(
-                    eq(orderAttachments.id, attachmentId),
-                    eq(orderAttachments.orderId, orderId),
-                    isNull(orderAttachments.orderLineItemId)
-                ))
-                .returning();
-
-            try {
-                await db.insert(auditLogs).values({
-                    organizationId,
-                    userId: userId ?? null,
-                    userName: `${req.user?.firstName || ""} ${req.user?.lastName || ""}`.trim() || req.user?.email || null,
-                    actionType: "portal_file_visibility.updated",
-                    entityType: "order_attachment",
-                    entityId: attachmentId,
-                    entityName: updated?.originalFilename || updated?.fileName || attachmentId,
-                    description: patch.customerVisible
-                        ? "Order attachment marked visible in the customer portal."
-                        : "Order attachment hidden from the customer portal.",
-                    oldValues: {
-                        customerVisible: existing.customerVisible,
-                        portalFileCategory: existing.portalFileCategory,
-                        portalDisplayName: existing.portalDisplayName,
-                        portalDescription: existing.portalDescription,
-                    },
-                    newValues: patch,
-                    ipAddress: req.ip,
-                    userAgent: req.get?.("user-agent") || null,
-                } as any);
-            } catch (auditError) {
-                console.error("[OrderAttachments:PortalVisibility] Audit log failed:", auditError);
-            }
-
-            const enriched = await enrichAttachmentWithUrls(updated);
-            return res.json({ success: true, data: enriched });
+            const actor = staffActorFromRequest(req);
+            const input = { ...req.body, orderId: req.params.orderId, attachmentId: req.params.attachmentId };
+            const updated = await withOperationalEventScope(() => db.transaction(async tx => {
+                await staffOps.execute(updateOrderVisibility.id, actor, input, tx);
+                const [row] = await tx.select().from(orderAttachments).where(and(eq(orderAttachments.id,input.attachmentId),eq(orderAttachments.orderId,input.orderId))).limit(1);
+                return row;
+            }), { origin: 'staff' });
+            return res.json({ success: true, data: await enrichAttachmentWithUrls(updated) });
         } catch (error) {
-            console.error("[OrderAttachments:PortalVisibility] Error:", error);
-            return res.status(500).json({ error: "Failed to update portal visibility" });
+            return res.status(error instanceof StaffOperationError ? error.status : 500).json({ error: 'Unable to update order attachment' });
         }
     });
 
@@ -5465,6 +5685,14 @@ export async function registerOrderRoutes(
         }
     });
 
+    const finishOrderOriginal = async (organizationId:string, attachment:typeof orderAttachments.$inferSelect) => {
+        const { triggerThumbnailGenerationForAttachment } = await import('../workers/thumbnailWorker');
+        triggerThumbnailGenerationForAttachment({ attachmentType:'order',attachmentId:attachment.id,reason:'order-attachment-upload' });
+        await kickoffOrderPdfThumbnailProcessing({organizationId,attachment,logLabel:'OrderAttachments:POST'});
+    };
+    const attachCurrentOrderFile=attachOriginal(true,finishOrderOriginal), attachCurrentOrderAttachment=attachOriginal(false,finishOrderOriginal);
+    staffOps.register(attachCurrentOrderFile);
+    staffOps.register(attachCurrentOrderAttachment);
     app.post("/api/orders/:orderId/attachments", isAuthenticated, tenantContext, async (req: any, res) => {
         try {
             const { orderId } = req.params;
@@ -5609,204 +5837,11 @@ export async function registerOrderRoutes(
 
     app.delete("/api/orders/:orderId/attachments/:attachmentId", isAuthenticated, tenantContext, async (req: any, res) => {
         try {
-            const { orderId, attachmentId } = req.params;
-            const organizationId = getRequestOrganizationId(req);
-            if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-
-            const order = await storage.getOrderById(organizationId, orderId);
-            if (!order) return res.status(404).json({ error: "Order not found" });
-
-            const [attachment] = await db
-                .select()
-                .from(orderAttachments)
-                .where(
-                    and(
-                        eq(orderAttachments.id, attachmentId),
-                        eq(orderAttachments.orderId, orderId),
-                        isNull(orderAttachments.orderLineItemId)
-                    )
-                )
-                .limit(1);
-
-            if (!attachment) return res.status(404).json({ error: "Attachment not found" });
-
-            await db
-                .delete(orderAttachments)
-                .where(
-                    and(
-                        eq(orderAttachments.id, attachmentId),
-                        eq(orderAttachments.orderId, orderId),
-                        isNull(orderAttachments.orderLineItemId)
-                    )
-                );
-
-            try {
-                const resolvedOriginal = attachment.fileRecordId
-                    ? await canonicalFileReadResolver.resolveOriginal(String(attachment.fileRecordId))
-                    : null;
-                const storageKey = String(resolvedOriginal?.objectKey ?? resolvedOriginal?.localPathRef ?? attachment.fileUrl ?? "");
-                const storageProvider = resolvedOriginal?.providerType === "local_filesystem"
-                    ? "local"
-                    : resolvedOriginal?.providerType === "s3"
-                        ? "s3"
-                        : resolvedOriginal?.objectKey
-                            ? "supabase"
-                            : ((attachment.storageProvider as "local" | "s3" | "gcs" | "supabase" | null | undefined) ?? null);
-
-                if (storageKey) {
-                    const [{ orderRefs = 0 } = {}] = attachment.fileRecordId
-                        ? await db
-                            .select({ orderRefs: sql<number>`count(*)` })
-                            .from(orderAttachments)
-                            .where(eq(orderAttachments.fileRecordId, String(attachment.fileRecordId)))
-                        : !storageProvider
-                            ? [{ orderRefs: 0 }]
-                        : await db
-                            .select({ orderRefs: sql<number>`count(*)` })
-                            .from(orderAttachments)
-                            .where(
-                                and(
-                                    eq(orderAttachments.fileUrl, storageKey),
-                                    eq(orderAttachments.storageProvider, storageProvider)
-                                )
-                            );
-
-                    const [{ quoteRefs = 0 } = {}] = attachment.fileRecordId
-                        ? await db
-                            .select({ quoteRefs: sql<number>`count(*)` })
-                            .from(quoteAttachments)
-                            .where(
-                                and(
-                                    eq(quoteAttachments.organizationId, organizationId),
-                                    eq(quoteAttachments.fileRecordId, String(attachment.fileRecordId))
-                                )
-                            )
-                        : !storageProvider
-                            ? [{ quoteRefs: 0 }]
-                        : await db
-                            .select({ quoteRefs: sql<number>`count(*)` })
-                            .from(quoteAttachments)
-                            .where(
-                                and(
-                                    eq(quoteAttachments.organizationId, organizationId),
-                                    eq(quoteAttachments.fileUrl, storageKey),
-                                    eq(quoteAttachments.storageProvider, storageProvider)
-                                )
-                            );
-
-                    const remainingAttachmentRefs = Number(orderRefs) + Number(quoteRefs);
-                    let hasRemainingAssetLinksForFile = false;
-                    const normalizedFileKey = normalizeObjectKeyForDb(storageKey);
-
-                    try {
-                        const { assets, assetLinks, assetVariants } = await import("@shared/schema");
-                        const matchingAssets = attachment.fileRecordId
-                            ? await db
-                                .select({ id: assets.id, fileKey: assets.fileKey })
-                                .from(assets)
-                                .where(and(eq(assets.organizationId, organizationId), eq(assets.fileRecordId, String(attachment.fileRecordId))))
-                            : await db
-                                .select({ id: assets.id, fileKey: assets.fileKey })
-                                .from(assets)
-                                .where(and(eq(assets.organizationId, organizationId), eq(assets.fileKey, normalizedFileKey)));
-
-                        if (matchingAssets.length > 0) {
-                            await Promise.all(
-                                matchingAssets.map((asset) =>
-                                    db
-                                        .delete(assetLinks)
-                                        .where(
-                                            and(
-                                                eq(assetLinks.organizationId, organizationId),
-                                                eq(assetLinks.assetId, asset.id),
-                                                eq(assetLinks.parentType, "order"),
-                                                eq(assetLinks.parentId, orderId)
-                                            )
-                                        )
-                                )
-                            );
-
-                            const linkCounts = await Promise.all(
-                                matchingAssets.map(async (asset) => {
-                                    const [{ cnt = 0 } = {}] = await db
-                                        .select({ cnt: sql<number>`count(*)` })
-                                        .from(assetLinks)
-                                        .where(and(eq(assetLinks.organizationId, organizationId), eq(assetLinks.assetId, asset.id)));
-                                    return Number(cnt);
-                                })
-                            );
-
-                            hasRemainingAssetLinksForFile = linkCounts.some((count) => count > 0);
-
-                            if (!hasRemainingAssetLinksForFile && remainingAttachmentRefs === 0) {
-                                for (const asset of matchingAssets) {
-                                    const variants = await db
-                                        .select({ key: assetVariants.key })
-                                        .from(assetVariants)
-                                        .where(and(eq(assetVariants.organizationId, organizationId), eq(assetVariants.assetId, asset.id)));
-
-                                    await deleteStoredObjectKeysIfUnreferenced({
-                                        organizationId,
-                                        fileRecordId: attachment.fileRecordId ? String(attachment.fileRecordId) : null,
-                                        legacyStorageProvider: storageProvider,
-                                        keys: [...variants.map((variant) => variant.key || ""), normalizedFileKey],
-                                        exclusions: { assetIds: [asset.id] },
-                                        logContext: {
-                                            route: "order-attachment-delete",
-                                            orderId,
-                                            attachmentId: attachment.id,
-                                            assetId: asset.id,
-                                        },
-                                    });
-
-                                    await db.delete(assets).where(and(eq(assets.organizationId, organizationId), eq(assets.id, asset.id)));
-                                }
-                            }
-                        }
-                    } catch (assetCleanupError) {
-                        console.error("[OrderAttachments:DELETE] Asset cleanup failed (non-blocking):", assetCleanupError);
-                    }
-
-                    if (remainingAttachmentRefs === 0 && !hasRemainingAssetLinksForFile && storageProvider) {
-                        const derivativeRows = attachment.fileRecordId
-                            ? await fileDerivativeRepository.listByFileRecordId(String(attachment.fileRecordId))
-                            : [];
-                        const derivativeKeys = attachment.fileRecordId
-                            ? derivativeRows.map((row) => row.objectKey ?? null)
-                            : [(attachment as any).thumbKey ?? null, (attachment as any).previewKey ?? null];
-
-                        const derivativeDeletion = await deleteStoredObjectKeysIfUnreferenced({
-                            organizationId,
-                            fileRecordId: attachment.fileRecordId ? String(attachment.fileRecordId) : null,
-                            legacyStorageProvider: storageProvider,
-                            keys: [storageKey, ...derivativeKeys],
-                            logContext: {
-                                route: "order-attachment-delete",
-                                orderId,
-                                attachmentId: attachment.id,
-                            },
-                        });
-
-                        if (attachment.fileRecordId && !derivativeDeletion.skipped && derivativeDeletion.failedKeys.length === 0) {
-                            await fileDerivativeRepository.deleteByFileRecordId(String(attachment.fileRecordId));
-                        } else if (attachment.fileRecordId && (derivativeDeletion.skipped || derivativeDeletion.failedKeys.length > 0)) {
-                            console.warn("[OrderAttachments:DELETE] Skipped derivative row cleanup due to storage delete failures", {
-                                fileRecordId: String(attachment.fileRecordId),
-                                failedKeys: derivativeDeletion.failedKeys,
-                                skipped: derivativeDeletion.skipped,
-                                reason: derivativeDeletion.reason ?? null,
-                            });
-                        }
-                    }
-                }
-            } catch (cleanupError) {
-                console.error("[OrderAttachments:DELETE] Storage cleanup failed (non-blocking):", cleanupError);
-            }
-
+            const actor = staffActorFromRequest(req);
+            await withOperationalEventScope(() => db.transaction(tx => staffOps.execute(removeAttachment.id, actor, { orderId: req.params.orderId, attachmentId: req.params.attachmentId }, tx)), { origin: 'staff' });
             return res.json({ success: true });
         } catch (error) {
-            console.error("[OrderAttachments:DELETE] Error:", error);
-            return res.status(500).json({ error: "Failed to delete order attachment" });
+            return res.status(error instanceof StaffOperationError ? error.status : 500).json({ error: 'Failed to remove order file' });
         }
     });
 
@@ -6540,14 +6575,9 @@ export async function registerOrderRoutes(
         try {
             const organizationId = getRequestOrganizationId(req);
             if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-            const userId = getUserId(req.user);
-            const order = await storage.getOrderById(organizationId, req.params.id);
-            await storage.deleteOrder(organizationId, req.params.id);
-            if (userId && order) {
-                await storage.createAuditLog(organizationId, { userId, userName: `${req.user.firstName || ''} ${req.user.lastName || ''}`.trim() || req.user.email, actionType: 'DELETE', entityType: 'order', entityId: req.params.id, entityName: order.orderNumber, description: `Deleted order ${order.orderNumber}` });
-            }
-            res.json({ message: "Order deleted successfully" });
+            res.json(await executeOrderCopyOrDeletion(deleteCommercialOrder.id,req,{orderId:req.params.id}));
         } catch (error) {
+            if (error instanceof StaffOperationError) return res.status(error.status).json({message:error.message});
             if (error instanceof OrderDeletionProtectedError) {
                 return res.status(error.statusCode).json({
                     success: false,
@@ -7120,16 +7150,24 @@ export async function registerOrderRoutes(
 
     app.post('/api/orders/:id/audit', isAuthenticated, tenantContext, orderNoteHandler(orderNotes.orderAuditAppend));
 
-    app.get('/api/orders/:id/files', isAuthenticated, tenantContext, async (req: any, res) => {
-        try {
-            const organizationId = getRequestOrganizationId(req);
-            const files = await storage.listOrderFiles(req.params.id);
+    const orderFilesView = defineStaffRead({ id: 'documents.orderFilesView', description: 'List order files and linked order assets and their scoped identifiers.',
+        input: z.object({ orderId: z.string().uuid() }).strict(),
+        transports: [{ method: 'GET', path: '/api/orders/:id/files' }],
+        available: actor => actor.permissions.includes('assistant.internal_staff'), authorize: () => {}, pureReadFields: { orderId: 'uuid' },
+        projectForDispatch(_actor, result) {
+            const data = result as { data: any[]; assets?: any[] };
+            const file = (f: any) => ({ id: f.id, fileRecordId: f.fileRecordId, lineItemId: f.orderLineItemId, name: f.displayFilename || f.fileName, role: f.role, side: f.side, status: f.customerUploadReviewStatus, promotion: f.customerUploadPromotionType, source: f.source });
+            return { files: data.data.map(file), assets: data.assets?.map(file) ?? [] };
+        },
+        async read({ organizationId }, { orderId }) {
+            if (!await storage.getOrderById(organizationId, orderId)) throw new StaffOperationError(404, 'Order not found');
+            const files = await storage.listOrderFiles(orderId);
             const logOnce = createRequestLogOnce();
             const [orderRow] = organizationId
                 ? await db
                     .select({ orderNumber: orders.orderNumber })
                     .from(orders)
-                    .where(and(eq(orders.id, req.params.id), eq(orders.organizationId, organizationId)))
+                    .where(and(eq(orders.id, orderId), eq(orders.organizationId, organizationId)))
                     .limit(1)
                 : [];
             const namingPolicy = organizationId ? await getFileUploadNamingPolicy(organizationId) : null;
@@ -7148,7 +7186,7 @@ export async function registerOrderRoutes(
                 try {
                     const { assetRepository } = await import('../services/assets/AssetRepository');
                     const { enrichAssetsWithRoles } = await import('../services/assets/enrichAssetWithUrls');
-                    const linkedAssets = await assetRepository.listAssetsForParent(organizationId, 'order', req.params.id);
+                    const linkedAssets = await assetRepository.listAssetsForParent(organizationId, 'order', orderId);
                     const assetsWithUrls = await enrichAssetsWithRoles(linkedAssets);
                     enrichedAssets = namingPolicy
                         ? assetsWithUrls.map((asset: any) => withOrderOriginalArtworkDisplayFilename(asset, {
@@ -7161,11 +7199,13 @@ export async function registerOrderRoutes(
                 }
             }
 
-            res.json({ success: true, data: enrichedFiles, assets: enrichedAssets });
-        } catch (error) {
-            console.error('Error fetching order files:', error);
-            res.status(500).json({ error: 'Failed to fetch files' });
-        }
+            return { success: true, data: enrichedFiles, assets: enrichedAssets };
+        },
+    });
+    staffOps.register(orderFilesView);
+    app.get('/api/orders/:id/files', isAuthenticated, tenantContext, async (req: any, res) => {
+        try { return res.json(await staffOps.read(orderFilesView.id, staffActorFromRequest(req), { orderId: req.params.id })); }
+        catch (error) { return res.status(error instanceof StaffOperationError ? error.status : 500).json({ error: 'Failed to fetch order files' }); }
     });
 
     // Unlink an asset from an order (removes the asset_link row; does NOT delete the asset)
@@ -7616,238 +7656,35 @@ export async function registerOrderRoutes(
 
     app.patch('/api/orders/:orderId/files/:fileId', isAuthenticated, tenantContext, async (req: any, res) => {
         try {
-            const userId = getUserId(req.user);
-            const organizationId = getRequestOrganizationId(req);
-            if (!organizationId) return res.status(500).json({ error: 'Missing organization context' });
-            const [order] = await db
-                .select({ organizationId: orders.organizationId })
-                .from(orders)
-                .where(and(eq(orders.id, req.params.orderId), eq(orders.organizationId, organizationId)))
-                .limit(1);
-
-            if (!order?.organizationId) {
-                return res.status(404).json({ error: 'Order not found' });
-            }
-
-            const [file] = await db
-                .select({ id: orderAttachments.id })
-                .from(orderAttachments)
-                .where(and(eq(orderAttachments.id, req.params.fileId), eq(orderAttachments.orderId, req.params.orderId)))
-                .limit(1);
-            if (!file) return res.status(404).json({ error: 'File not found' });
-
-            const { role, side, isPrimary, description } = req.body;
-            const validRoles = ['artwork', 'proof', 'reference', 'customer_po', 'setup', 'output', 'other'];
-            const validSides = ['front', 'back', 'both', 'na'];
-
-            if (role && !validRoles.includes(role)) return res.status(400).json({ error: 'Invalid role' });
-            if (side && !validSides.includes(side)) return res.status(400).json({ error: 'Invalid side' });
-
-            const updates: any = {};
-            if (role !== undefined) updates.role = role;
-            if (side !== undefined) updates.side = side;
-            if (isPrimary !== undefined) updates.isPrimary = isPrimary;
-            if (description !== undefined) updates.description = description;
-
-            const updated = await storage.updateOrderFileMeta(req.params.fileId, updates);
-            await storage.createOrderAuditLog({
-                orderId: req.params.orderId,
-                userId,
-                userName: `${req.user.firstName || ''} ${req.user.lastName || ''}`.trim() || req.user.email,
-                actionType: 'file_updated',
-                fromStatus: null,
-                toStatus: null,
-                note: `File metadata updated: ${updated.fileName}`,
-                metadata: { fileId: updated.id, updates } as any,
-            });
-
-            if ((updated as any).orderLineItemId && userId) {
-                try {
-                    await withOperationalEventScope(() => db.transaction((tx) => autoSyncCanonicalProofForLineItem(tx, {
-                        organizationId: String(order.organizationId),
-                        lineItemId: String((updated as any).orderLineItemId),
-                        actorUserId: userId,
-                        reason: 'artwork_saved',
-                    })));
-                } catch (proofSyncError) {
-                    console.error('[AutoProofSync:ORDER_FILE_UPDATE] Failed (non-fatal):', proofSyncError);
-                }
-            }
-
-            res.json({ success: true, data: updated });
+            const actor = staffActorFromRequest(req);
+            const input = { ...req.body, orderId: req.params.orderId, attachmentId: req.params.fileId };
+            const updated = await withOperationalEventScope(() => db.transaction(async tx => {
+                await staffOps.execute(updateOrderArtifact.id, actor, input, tx);
+                const [row] = await tx.select().from(orderAttachments).where(and(eq(orderAttachments.id,input.attachmentId),eq(orderAttachments.orderId,input.orderId))).limit(1);
+                return row;
+            }), { origin: 'staff' });
+            return res.json({ success: true, data: updated });
         } catch (error) {
-            res.status(500).json({ error: 'Failed to update file metadata' });
+            return res.status(error instanceof StaffOperationError ? error.status : 500).json({ error: 'Unable to update order attachment' });
         }
     });
 
     app.delete('/api/orders/:orderId/files/:fileId', isAuthenticated, tenantContext, async (req: any, res) => {
         try {
-            const organizationId = getRequestOrganizationId(req);
-            if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-
-            const [order] = await db.select({ id: orders.id }).from(orders)
-                .where(and(eq(orders.id, req.params.orderId), eq(orders.organizationId, organizationId)))
-                .limit(1);
-
-            if (!order) return res.status(404).json({ error: 'Order not found' });
-
-            const userId = getUserId(req.user);
-            const files = await storage.listOrderFiles(req.params.orderId);
-            const file = files.find(f => f.id === req.params.fileId);
-
-            if (!file) {
-                return res.status(404).json({ error: 'File not found' });
-            }
-
-            const deleted = await storage.detachOrderFile(req.params.fileId);
-            if (!deleted) {
-                return res.status(404).json({ error: 'File not found' });
-            }
-
-            // Best-effort cleanup of stored objects
-            try {
-                const resolvedOriginal = file.fileRecordId
-                    ? await canonicalFileReadResolver.resolveOriginal(String(file.fileRecordId))
-                    : null;
-                const storageKey = String(resolvedOriginal?.objectKey ?? resolvedOriginal?.localPathRef ?? file.fileUrl ?? '');
-                const storageProvider = resolvedOriginal?.providerType === 'local_filesystem'
-                    ? 'local'
-                    : resolvedOriginal?.providerType === 's3'
-                        ? 's3'
-                        : resolvedOriginal?.objectKey
-                            ? 'supabase'
-                            : ((file.storageProvider as 'local' | 's3' | 'gcs' | 'supabase' | null | undefined) ?? null);
-
-                if (storageKey) {
-                    const [{ orderRefs = 0 } = {}] = file.fileRecordId
-                        ? await db
-                            .select({ orderRefs: sql<number>`count(*)` })
-                            .from(orderAttachments)
-                            .where(eq(orderAttachments.fileRecordId, String(file.fileRecordId)))
-                        : !storageProvider
-                            ? [{ orderRefs: 0 }]
-                            : await db
-                                .select({ orderRefs: sql<number>`count(*)` })
-                                .from(orderAttachments)
-                                .where(
-                                    and(
-                                        eq(orderAttachments.fileUrl, storageKey),
-                                        eq(orderAttachments.storageProvider, storageProvider)
-                                    )
-                                );
-
-                    const [{ quoteRefs = 0 } = {}] = file.fileRecordId
-                        ? await db
-                            .select({ quoteRefs: sql<number>`count(*)` })
-                            .from(quoteAttachments)
-                            .where(
-                                and(
-                                    eq(quoteAttachments.organizationId, organizationId),
-                                    eq(quoteAttachments.fileRecordId, String(file.fileRecordId))
-                                )
-                            )
-                        : !storageProvider
-                            ? [{ quoteRefs: 0 }]
-                            : await db
-                                .select({ quoteRefs: sql<number>`count(*)` })
-                                .from(quoteAttachments)
-                                .where(
-                                    and(
-                                        eq(quoteAttachments.organizationId, organizationId),
-                                        eq(quoteAttachments.fileUrl, storageKey),
-                                        eq(quoteAttachments.storageProvider, storageProvider)
-                                    )
-                                );
-
-                    let hasRemainingAssetLinksForFile = false;
-                    try {
-                        const matchingAssets = file.fileRecordId
-                            ? await db
-                                .select({ id: assets.id })
-                                .from(assets)
-                                .where(and(eq(assets.organizationId, organizationId), eq(assets.fileRecordId, String(file.fileRecordId))))
-                            : await db
-                                .select({ id: assets.id })
-                                .from(assets)
-                                .where(and(eq(assets.organizationId, organizationId), eq(assets.fileKey, normalizeObjectKeyForDb(storageKey))));
-
-                        if (matchingAssets.length > 0) {
-                            const linkCounts = await Promise.all(
-                                matchingAssets.map(async (asset) => {
-                                    const [{ cnt = 0 } = {}] = await db
-                                        .select({ cnt: sql<number>`count(*)` })
-                                        .from(assetLinks)
-                                        .where(and(eq(assetLinks.organizationId, organizationId), eq(assetLinks.assetId, asset.id)));
-                                    return Number(cnt);
-                                })
-                            );
-
-                            hasRemainingAssetLinksForFile = linkCounts.some((count) => count > 0);
-                        }
-                    } catch (assetRefError) {
-                        console.error('[OrderFiles:DELETE] Asset reference check failed (non-blocking):', assetRefError);
-                    }
-
-                    if (Number(orderRefs) + Number(quoteRefs) === 0 && !hasRemainingAssetLinksForFile && storageProvider) {
-                        const derivativeRows = file.fileRecordId
-                            ? await fileDerivativeRepository.listByFileRecordId(String(file.fileRecordId))
-                            : [];
-                        const derivativeKeys = file.fileRecordId
-                            ? derivativeRows.map((row) => row.objectKey ?? null)
-                            : [file.thumbnailRelativePath ?? (file as any).thumbKey ?? null, (file as any).previewKey ?? null];
-
-                        const derivativeDeletion = await deleteStoredObjectKeysIfUnreferenced({
-                            organizationId,
-                            fileRecordId: file.fileRecordId ? String(file.fileRecordId) : null,
-                            legacyStorageProvider: storageProvider,
-                            keys: [storageKey, ...derivativeKeys],
-                            logContext: {
-                                route: "order-file-delete",
-                                orderId: req.params.orderId,
-                                attachmentId: file.id,
-                            },
-                        });
-
-                        if (file.fileRecordId && !derivativeDeletion.skipped && derivativeDeletion.failedKeys.length === 0) {
-                            await fileDerivativeRepository.deleteByFileRecordId(String(file.fileRecordId));
-                        } else if (file.fileRecordId && (derivativeDeletion.skipped || derivativeDeletion.failedKeys.length > 0)) {
-                            console.warn("[OrderFiles:DELETE] Skipped derivative row cleanup due to storage delete failures", {
-                                fileRecordId: String(file.fileRecordId),
-                                failedKeys: derivativeDeletion.failedKeys,
-                                skipped: derivativeDeletion.skipped,
-                                reason: derivativeDeletion.reason ?? null,
-                            });
-                        }
-                    }
-                }
-            } catch {
-                // ignore
-            }
-
-            if (file) {
-                await storage.createOrderAuditLog({
-                    orderId: req.params.orderId,
-                    userId,
-                    userName: `${req.user.firstName || ''} ${req.user.lastName || ''}`.trim() || req.user.email,
-                    actionType: 'file_deleted',
-                    fromStatus: null,
-                    toStatus: null,
-                    note: `File removed: ${file.fileName}`,
-                    metadata: { fileId: file.id, fileName: file.fileName } as any,
-                });
-            }
-            res.json({ success: true });
+            const actor = staffActorFromRequest(req);
+            await withOperationalEventScope(() => db.transaction(tx => staffOps.execute(removeFile.id, actor, { orderId: req.params.orderId, attachmentId: req.params.fileId }, tx)), { origin: 'staff' });
+            return res.json({ success: true });
         } catch (error) {
-            res.status(500).json({ error: 'Failed to delete file' });
+            return res.status(error instanceof StaffOperationError ? error.status : 500).json({ error: 'Failed to remove order file' });
         }
     });
 
-    app.get('/api/orders/:id/artwork-summary', isAuthenticated, async (req: any, res) => {
+    app.get('/api/orders/:id/artwork-summary', isAuthenticated, tenantContext, async (req: any, res) => {
         try {
-            const summary = await storage.getOrderArtworkSummary(req.params.id);
+            const summary = await staffOps.read(artworkSummary.id, staffActorFromRequest(req), { orderId: req.params.id });
             res.json({ success: true, data: summary });
         } catch (error) {
-            res.status(500).json({ error: 'Failed to fetch artwork summary' });
+            res.status(error instanceof StaffOperationError ? error.status : 500).json({ error: 'Failed to fetch artwork summary' });
         }
     });
 
@@ -11059,13 +10896,13 @@ export async function registerOrderRoutes(
     });
 
     // Job file routes
-    app.get('/api/jobs/:id/files', isAuthenticated, async (req: any, res) => {
+    app.get('/api/jobs/:id/files', isAuthenticated, tenantContext, async (req: any, res) => {
         try {
-            const files = await storage.listJobFiles(req.params.id);
+            const files = await staffOps.read(jobFileList.id, staffActorFromRequest(req), { jobId: req.params.id });
             res.json({ success: true, data: files });
         } catch (error) {
             console.error('Error fetching job files:', error);
-            res.status(500).json({ error: 'Failed to fetch job files' });
+            res.status(error instanceof StaffOperationError ? error.status : 500).json({ error: 'Failed to fetch job files' });
         }
     });
 
@@ -11090,35 +10927,24 @@ export async function registerOrderRoutes(
                 return res.status(400).json({ error: `Invalid role. Must be one of: ${validRoles.join(', ')}` });
             }
 
-            // Fetch job to get orderId and verify tenant ownership
-            const job = await storage.getJob(organizationId, req.params.id);
-            if (!job) {
-                return res.status(404).json({ error: 'Job not found' });
-            }
-
-            const jobFile = await storage.attachFileToJob({
-                jobId: req.params.id,
-                organizationId,
-                orderId: job.orderId || null,
-                fileId,
-                role: role || 'artwork',
-                attachedByUserId: userId,
-            });
+            const actor = staffActorFromRequest(req);
+            const jobFile = await db.transaction(tx => staffOps.execute(attachJobFile.id, actor, { jobId: req.params.id, attachmentId: fileId, role: role || 'artwork' }, tx));
 
             res.json({ success: true, data: jobFile });
         } catch (error) {
             console.error('Error attaching file to job:', error);
-            res.status(500).json({ error: 'Failed to attach file to job' });
+            res.status(error instanceof StaffOperationError ? error.status : 500).json({ error: 'Failed to attach file to job' });
         }
     });
 
-    app.delete('/api/jobs/:jobId/files/:fileId', isAuthenticated, async (req: any, res) => {
+    app.delete('/api/jobs/:jobId/files/:fileId', isAuthenticated, tenantContext, async (req: any, res) => {
         try {
-            await storage.detachJobFile(req.params.fileId);
+            const actor = staffActorFromRequest(req);
+            await db.transaction(tx => staffOps.execute(detachJobFile.id, actor, { jobId: req.params.jobId, linkId: req.params.fileId }, tx));
             res.json({ success: true });
         } catch (error) {
             console.error('Error detaching file from job:', error);
-            res.status(500).json({ error: 'Failed to detach file from job' });
+            res.status(error instanceof StaffOperationError ? error.status : 500).json({ error: 'Failed to detach file from job' });
         }
     });
 
@@ -11126,161 +10952,14 @@ export async function registerOrderRoutes(
     app.get('/api/orders/:orderId/attachments.zip', isAuthenticated, tenantContext, async (req: any, res) => {
         try {
             const { orderId } = req.params;
-            const organizationId = getRequestOrganizationId(req);
-            if (!organizationId) return res.status(500).json({ message: 'Missing organization context' });
-
-            // Verify order access
-            const [orderRow] = await db
-                .select({ id: orders.id, orderNumber: orders.orderNumber })
-                .from(orders)
-                .where(and(eq(orders.id, orderId), eq(orders.organizationId, organizationId)))
-                .limit(1);
-
-            if (!orderRow) return res.status(404).json({ error: 'Order not found' });
-
-            // Collect all attachments (order-level + line-item assets)
-            const attachmentRows = await db
-                .select({
-                    id: orderAttachments.id,
-                    fileRecordId: orderAttachments.fileRecordId,
-                    fileName: orderAttachments.fileName,
-                    originalFilename: orderAttachments.originalFilename,
-                })
-                .from(orderAttachments)
-                .where(eq(orderAttachments.orderId, orderId))
-                .orderBy(orderAttachments.createdAt);
-
-            const lineItemRows = await db
-                .select({ id: orderLineItems.id })
-                .from(orderLineItems)
-                .where(eq(orderLineItems.orderId, orderId));
-
-            const lineItemIds = lineItemRows.map((r) => r.id).filter(Boolean) as string[];
-
-            let lineItemAssetRows: any[] = [];
-            if (lineItemIds.length) {
-                const linkRows = await db
-                    .select({
-                        assetId: assetLinks.assetId,
-                    })
-                    .from(assetLinks)
-                    .where(
-                        and(
-                            eq(assetLinks.organizationId, organizationId),
-                            eq(assetLinks.parentType, 'order_line_item'),
-                            inArray(assetLinks.parentId, lineItemIds)
-                        )
-                    );
-
-                const assetIds = Array.from(new Set(linkRows.map((r) => r.assetId).filter(Boolean) as string[]));
-                if (assetIds.length) {
-                    lineItemAssetRows = await db
-                        .select({
-                            id: assets.id,
-                            fileRecordId: assets.fileRecordId,
-                            fileName: assets.fileName,
-                        })
-                        .from(assets)
-                        .where(and(eq(assets.organizationId, organizationId), inArray(assets.id, assetIds)));
-                }
-            }
-
-            // Build file list with objectPaths
-            const files: Array<{ filename: string; objectPath: string }> = [];
-
-            for (const att of attachmentRows) {
-                const resolved = await resolveOriginalFileAccess(att, { logOnce: createRequestLogOnce() });
-                if (resolved.objectPath) files.push({ filename: resolved.displayFilename, objectPath: resolved.objectPath });
-            }
-
-            const logOnce = createRequestLogOnce();
-            for (const asset of lineItemAssetRows) {
-                const resolved = await resolveOriginalFileAccess(asset, { logOnce });
-                if (resolved.objectPath) files.push({ filename: resolved.displayFilename, objectPath: resolved.objectPath });
-            }
-
-            if (files.length === 0) {
-                return res.status(404).json({ error: 'No attachments found for this order' });
-            }
-
-            // Stream zip using archiver
-            const archiver = (await import('archiver')).default;
-            const { Readable } = await import('stream');
-            const { promises: fsPromises } = await import('fs');
-            const path = await import('path');
-            const { SupabaseStorageService, isSupabaseConfigured } = await import('../supabaseStorage');
-
-            const archive = archiver('zip', { zlib: { level: 9 } });
-
-            const zipFilename = `Order-${orderRow.orderNumber || orderId}-attachments.zip`;
-            res.setHeader('Content-Type', 'application/zip');
-            res.setHeader('Content-Disposition', `attachment; filename="${zipFilename}"`);
-
-            archive.on('error', (err: Error) => {
-                console.error('[OrderAttachmentsZip] Archiver error:', err);
-                if (!res.headersSent) {
-                    res.status(500).json({ error: 'Failed to create zip archive' });
-                }
-            });
-
-            archive.pipe(res);
-
-            // Helper to get file stream (mirrors /objects endpoint logic)
-            const resolveLocalStoragePath = (key: string): string => {
-                const root = process.env.FILE_STORAGE_ROOT || './data/uploads';
-                return path.join(root, key);
-            };
-
-            for (const file of files) {
-                try {
-                    const keyToTry = file.objectPath;
-                    let streamAdded = false;
-
-                    // 1) Try Supabase
-                    if (isSupabaseConfigured()) {
-                        try {
-                            const supabaseService = new SupabaseStorageService();
-                            const signedUrl = await supabaseService.getSignedDownloadUrl(keyToTry, 3600);
-                            const upstream = await fetch(signedUrl);
-                            if (upstream.ok) {
-                                const body: any = (upstream as any).body;
-                                if (body && typeof Readable.fromWeb === 'function') {
-                                    const nodeStream = Readable.fromWeb(body);
-                                    const safeFilename = file.filename.replace(/[<>:"/\\|?*]/g, '_');
-                                    archive.append(nodeStream, { name: safeFilename });
-                                    streamAdded = true;
-                                }
-                            }
-                        } catch (supabaseError) {
-                            // fall through to local
-                        }
-                    }
-
-                    // 2) Try local filesystem
-                    if (!streamAdded) {
-                        const localPath = resolveLocalStoragePath(keyToTry);
-                        await fsPromises.access(localPath, fsPromises.constants.R_OK);
-                        const fs = await import('fs');
-                        const nodeStream = fs.createReadStream(localPath);
-                        const safeFilename = file.filename.replace(/[<>:"/\\|?*]/g, '_');
-                        archive.append(nodeStream, { name: safeFilename });
-                        streamAdded = true;
-                    }
-
-                    if (!streamAdded) {
-                        console.warn(`[OrderAttachmentsZip] Could not resolve file: ${file.filename} (${keyToTry})`);
-                    }
-                } catch (err) {
-                    console.error(`[OrderAttachmentsZip] Failed to add ${file.filename}:`, err);
-                    // Continue with other files
-                }
-            }
-
-            await archive.finalize();
+            const actor = staffActorFromRequest(req);
+            const manifest = await staffOps.read(orderArchive.id, actor, { orderId }) as Awaited<ReturnType<typeof orderArchive.read>>;
+            const { sendScopedFileArchive } = await import('../services/storage/scopedFileArchive');
+            await sendScopedFileArchive({ organizationId: actor.organizationId, files: manifest.files, downloadName: manifest.downloadName, res });
         } catch (error) {
             console.error('[OrderAttachmentsZip:GET] Error:', error);
             if (!res.headersSent) {
-                return res.status(500).json({ error: 'Failed to generate zip archive' });
+                return res.status(error instanceof StaffOperationError ? error.status : 500).json({ error: 'Failed to generate zip archive' });
             }
         }
     });

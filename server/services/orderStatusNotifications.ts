@@ -127,8 +127,8 @@ export async function scheduleOrderStatusNotifications(tx: Transaction, organiza
   await tx.update(orders).set({ statusNotificationEventId: eventId }).where(orderScope(organizationId, orderId));
 }
 
-export async function updateOrderStatusNotificationRules(organizationId: string, pillId: string, rules: StatusNotificationRules) {
-  return db.transaction(async tx => {
+export async function updateOrderStatusNotificationRules(organizationId: string, pillId: string, rules: StatusNotificationRules, transaction?: Transaction) {
+  return (transaction ?? db).transaction(async tx => {
     const [pill] = await tx.select().from(orderStatusPills).where(and(
       eq(orderStatusPills.organizationId, organizationId), eq(orderStatusPills.id, pillId),
     )).for("update");

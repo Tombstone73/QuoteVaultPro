@@ -62,7 +62,7 @@ export async function getOrderTravelerSource(
     const [contact] = await executor
       .select({ firstName: customerContacts.firstName, lastName: customerContacts.lastName })
       .from(customerContacts)
-      .where(eq(customerContacts.id, order.contactId))
+      .where(and(eq(customerContacts.organizationId, organizationId), eq(customerContacts.id, order.contactId)))
       .limit(1);
     if (contact) contactName = `${contact.firstName ?? ""} ${contact.lastName ?? ""}`.trim() || null;
   }

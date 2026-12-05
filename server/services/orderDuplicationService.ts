@@ -48,7 +48,7 @@ async function prepareDuplication(tx: OrderTransaction, input: RedoAdapterInput,
       .select()
       .from(orderLineItems)
       .where(eq(orderLineItems.orderId, sourceOrder.id))
-      .orderBy(orderLineItems.sortOrder, orderLineItems.createdAt).for("update");
+      .orderBy(orderLineItems.sortOrder, orderLineItems.createdAt, orderLineItems.id).for("update");
     let sourceLines = allSourceLines;
     if (redo) {
       if (requireOrderConcurrencyTimestamp(sourceOrder.updatedAt) !== requireOrderConcurrencyTimestamp(redo.expectedUpdatedAt)) throw new OrderDuplicationError("STALE_SOURCE", "The source order changed. Refresh before creating a replacement.");
@@ -188,6 +188,28 @@ async function prepareRedoCommercials(tx: OrderTransaction, input: RedoAdapterIn
     lineItems:priced.map((line: any) => ({...line,taxAmount:(taxes.get(line.id)?.taxAmount ?? 0).toFixed(2),isTaxableSnapshot:taxes.get(line.id)?.isTaxableSnapshot ?? false})) as CreateOrderLineItemInput[] };
 }
 
+async function artworkForCopy(tx: OrderTransaction, organizationId: string, orderId: string, lineIds: string[]) {
+  const reusableArtwork = await tx.select().from(lineItemArtwork).where(and(eq(lineItemArtwork.organizationId, organizationId),
+    eq(lineItemArtwork.orderId, orderId), eq(lineItemArtwork.role, 'customer_source'), eq(lineItemArtwork.status, 'current'),
+    inArray(lineItemArtwork.lineItemId, lineIds))).orderBy(lineItemArtwork.id).for('update');
+  const sourceAttachments = reusableArtwork.length ? await tx.select().from(orderAttachments).where(and(eq(orderAttachments.orderId, orderId),
+    eq(orderAttachments.role, 'artwork'), inArray(orderAttachments.fileRecordId, reusableArtwork.map(a => a.fileRecordId))))
+    .orderBy(orderAttachments.id).for('update') : [];
+  return { reusableArtwork, sourceAttachments };
+}
+
+export async function reviewOrderCopy(tx: OrderTransaction, input: RedoAdapterInput, redo?: RedoOrderDetails) {
+  const prepared = await prepareDuplication(tx, input, redo);
+  const {sourceOrder, sourceLines} = prepared;
+  const {reusableArtwork, sourceAttachments} = await artworkForCopy(tx, input.organizationId, sourceOrder.id, sourceLines.map(l => l.id));
+  const pricing = redo ? (await prepareRedoCommercials(tx,input,redo,prepared)).preview : null;
+  const details = {orderId:sourceOrder.id, orderNumber:sourceOrder.orderNumber, state:sourceOrder.state, status:sourceOrder.status,
+    customerId:sourceOrder.customerId, contactId:sourceOrder.contactId, sourceTotal:sourceOrder.total,
+    lines:sourceLines.map((l,i) => ({id:l.id, description:l.description, role:prepared.lineItems[i].lineItemRole, sourceParentId:l.parentLineItemId, quantity:prepared.lineItems[i].quantity,sourceLineTotal:l.totalPrice})),
+    artwork:reusableArtwork.map(a => ({id:a.id,lineItemId:a.lineItemId,fileRecordId:a.fileRecordId,attachmentId:sourceAttachments.find(f=>f.orderLineItemId===a.lineItemId && f.fileRecordId===a.fileRecordId)?.id ?? null})), pricing};
+  return {details, summary:`${redo?'Replace selected lines from':'Duplicate'} order ${sourceOrder.orderNumber}`, revision:createHash('sha256').update(JSON.stringify([sourceOrder,sourceLines,reusableArtwork,sourceAttachments,pricing])).digest('hex')};
+}
+
 export async function previewRedoOrder(input: RedoAdapterInput & { details: RedoOrderDetails }) {
   if (!hasAdminOrOwnerOperationalRole(input.actorOrgRole)) throw Object.assign(new Error("Organization Admin or Owner pricing permission is required."), {statusCode:403});
   const details = redoOrderPreviewSchema.parse(input.details);
@@ -204,11 +226,11 @@ export async function duplicateOrder(input: {
   actorName?: string | null;
   actorOrgRole?: string;
   redo?: CreateRedoOrderRequest;
-}) {
+}, executor?: OrderTransaction) {
   const redo = input.redo ? createRedoOrderSchema.parse(input.redo) : undefined;
   if (redo?.disposition === "charge_customer" && !hasAdminOrOwnerOperationalRole(input.actorOrgRole)) throw Object.assign(new Error("Organization Admin or Owner pricing permission is required."), {statusCode:403});
   const fingerprint = redo ? createHash("sha256").update(JSON.stringify({ sourceOrderId: input.sourceOrderId, actorUserId: input.actorUserId, ...redo, lines: [...redo.lines].sort((a,b) => a.sourceLineItemId.localeCompare(b.sourceLineItemId)) })).digest("hex") : null;
-  return withOperationalEventScope(() => db.transaction(async (tx) => {
+  const perform = async (tx:OrderTransaction) => {
     const repository = new OrdersRepository(tx, true);
     if (redo) {
       // Database-scoped lock plus durable key survives retries, workers and restarts.
@@ -289,23 +311,7 @@ export async function duplicateOrder(input: {
       }
     }
 
-    const sourceLineIds = sourceLines.map((line) => line.id);
-    const reusableArtwork = sourceLineIds.length
-      ? await tx.select().from(lineItemArtwork).where(and(
-        eq(lineItemArtwork.organizationId, input.organizationId),
-        eq(lineItemArtwork.orderId, sourceOrder.id),
-        eq(lineItemArtwork.role, "customer_source"),
-        eq(lineItemArtwork.status, "current"),
-        inArray(lineItemArtwork.lineItemId, sourceLineIds),
-      ))
-      : [];
-    const sourceAttachments = reusableArtwork.length
-      ? await tx.select().from(orderAttachments).where(and(
-        eq(orderAttachments.orderId, sourceOrder.id),
-        eq(orderAttachments.role, "artwork"),
-        inArray(orderAttachments.fileRecordId, reusableArtwork.map((artwork) => artwork.fileRecordId)),
-      ))
-      : [];
+    const {reusableArtwork, sourceAttachments} = await artworkForCopy(tx,input.organizationId,sourceOrder.id,sourceLines.map(l=>l.id));
 
     for (const artwork of reusableArtwork) {
       const newLineItemId = newLineBySourceId.get(artwork.lineItemId);
@@ -412,5 +418,6 @@ export async function duplicateOrder(input: {
     });
 
     return redo ? repository.getOrderById(input.organizationId, duplicated.id) : duplicated;
-  }));
+  };
+  return executor ? perform(executor) : withOperationalEventScope(() => db.transaction(perform));
 }

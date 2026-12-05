@@ -2250,13 +2250,9 @@ export class OrdersRepository {
         }
     }
 
-    async deleteOrder(organizationId: string, id: string): Promise<void> {
-        // Keep the guard and delete in one transaction. The row lock prevents
-        // a concurrent production insert from appearing between the history
-        // check and the hard delete, which could otherwise reintroduce the
-        // cascade-loss race this policy is meant to prevent.
-        await withOperationalEventScope(() => this.dbInstance.transaction(async (tx) => {
-            const [order] = await tx.select({ id: orders.id, state: orders.state, statusPillValue: orders.statusPillValue,
+    async lockDeletableOrder(organizationId: string, id: string) {
+            const tx = this.dbInstance;
+            const [order] = await tx.select({ id: orders.id, orderNumber: orders.orderNumber, updatedAt: orders.updatedAt, status: orders.status, state: orders.state, statusPillValue: orders.statusPillValue,
                 statusPillKey: orderStatusPills.key }).from(orders)
                 .leftJoin(orderStatusPills, and(eq(orderStatusPills.id, orders.statusPillId), eq(orderStatusPills.organizationId, organizationId)))
                 .where(and(
@@ -2299,6 +2295,13 @@ export class OrdersRepository {
                 });
             }
 
+            return order;
+    }
+
+    async deleteOrder(organizationId: string, id: string): Promise<void> {
+        await withOperationalEventScope(() => this.dbInstance.transaction(async tx => {
+            const order = await this.withExecutor(tx).lockDeletableOrder(organizationId,id);
+            if (!order) return;
             await tx.delete(orders).where(and(eq(orders.id, id), eq(orders.organizationId, organizationId)));
             stageDeletedOrderDependencies({ organizationId, order, origin: 'staff' });
         }));

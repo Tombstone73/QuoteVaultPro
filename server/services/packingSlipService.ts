@@ -244,7 +244,7 @@ export async function generatePackingSlipHtmlForOrder(organizationId: string, or
         phone: customerContacts.phone,
       })
       .from(customerContacts)
-      .where(eq(customerContacts.id, order.contactId))
+      .where(and(eq(customerContacts.organizationId, organizationId), eq(customerContacts.id, order.contactId)))
       .limit(1))[0]
     : null;
 

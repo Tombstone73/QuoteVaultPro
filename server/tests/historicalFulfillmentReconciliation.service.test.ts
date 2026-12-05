@@ -3,7 +3,10 @@ import { getTableName } from "drizzle-orm";
 
 jest.unstable_mockModule("../db", () => ({ db: {}, pool: {}, hasQuoteAttachmentPagesTable: () => false, hasPageCountStatusColumn: () => false }));
 jest.unstable_mockModule("../emailService", () => ({ emailService: { sendEmail: jest.fn() } }));
+const syncBullet = jest.fn(async () => ({ changed: false }));
+jest.unstable_mockModule('../services/productionBulletReconciliationService', () => ({ synchronizeCompletedProductionBulletInTransaction: syncBullet }));
 jest.unstable_mockModule("../services/billingInvoiceAutomation", () => ({
+  BillingInvoiceAutomationService: class { constructor() { throw new Error('Historical recovery must not create terminal billing automation'); } },
   billingInvoiceAutomationService: {
     ensureOrderBackedInvoiceForOrderTrigger: jest.fn(),
   },
@@ -26,7 +29,7 @@ function selectChain(rows: any[]) {
 }
 
 function selectRowsChain(rows: any[]) {
-  const filtered = { orderBy: async () => rows, then: (resolve: any, reject: any) => Promise.resolve(rows).then(resolve, reject) };
+  const filtered = { orderBy: async () => rows, limit: async () => rows, then: (resolve: any, reject: any) => Promise.resolve(rows).then(resolve, reject) };
   return {
     from: () => ({
       innerJoin: () => ({ where: () => filtered }),
@@ -132,6 +135,7 @@ test("historical reconciliation completes fulfilled-only backlog without billing
   })]);
   expect(audits).toEqual([expect.objectContaining({ actionType: "ORDER_HISTORICAL_FULFILLMENT_RECONCILED" })]);
   expect(billingAutomationService.ensureOrderBackedInvoiceForOrderTrigger).not.toHaveBeenCalled();
+  expect(syncBullet).toHaveBeenCalledWith(fakeTx, expect.objectContaining({ orderId: 'order-1', source: 'close_job_override' }));
 });
 
 test("historical reconciliation preview identifies a physical order that needs production bootstrap", async () => {
@@ -149,7 +153,8 @@ test("historical reconciliation preview identifies a physical order that needs p
         requiresProductionJob: true, workflowIntent: "standard_production",
         workflowState: "new", lifecycleStatus: "new",
       }]))
-      .mockImplementationOnce(() => selectRowsChain([])),
+      .mockImplementationOnce(() => selectRowsChain([]))
+      .mockImplementationOnce(() => selectRowsChain([])), // no active repack draft
   };
   const service = new FulfillmentService({
     dbInstance: fakeDb as any,
@@ -160,6 +165,7 @@ test("historical reconciliation preview identifies a physical order that needs p
         projection: {
           requiresFulfillment: true,
           orderedQuantity: 5,
+          productionRequired: true,
           productionCompleteQuantity: 0,
           fulfilledQuantity: 0,
           remainingQuantity: 5,
@@ -191,14 +197,15 @@ test("historical reconciliation preview requires bootstrap for an unowned line e
       ]))
       .mockImplementationOnce(() => selectRowsChain([
         { lineItemId: "line-active", stationKey: "flatbed", status: "in_progress" },
-      ])),
+       ]))
+      .mockImplementationOnce(() => selectRowsChain([])), // no active repack draft
   };
   const service = new FulfillmentService({
     dbInstance: fakeDb as any,
     dashboardRepo: {
       listLineEligibility: jest.fn(async () => [
-        { id: "line-active", orderId: "order-1", projection: { requiresFulfillment: true, orderedQuantity: 1, productionCompleteQuantity: 0, fulfilledQuantity: 0, remainingQuantity: 1 } },
-        { id: "line-missing", orderId: "order-1", projection: { requiresFulfillment: true, orderedQuantity: 1, productionCompleteQuantity: 0, fulfilledQuantity: 0, remainingQuantity: 1 } },
+        { id: "line-active", orderId: "order-1", projection: { requiresFulfillment: true, productionRequired: true, orderedQuantity: 1, productionCompleteQuantity: 0, fulfilledQuantity: 0, remainingQuantity: 1 } },
+        { id: "line-missing", orderId: "order-1", projection: { requiresFulfillment: true, productionRequired: true, orderedQuantity: 1, productionCompleteQuantity: 0, fulfilledQuantity: 0, remainingQuantity: 1 } },
       ]),
     } as any,
     shipmentRepo: {} as any,

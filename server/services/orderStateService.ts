@@ -182,17 +182,17 @@ export async function transitionOrderState(args: {
   actorUserName?: string;
   notes?: string;
   metadata?: Record<string, any>;
-}): Promise<Order> {
-  return withOperationalEventScope(async () => {
+}, tx?: import('../operations').StaffOperationTransaction): Promise<Order> {
+  if (!tx) return withOperationalEventScope(() => db.transaction(executor => transitionOrderState(args, executor)));
   const { organizationId, orderId, nextState, actorUserId, actorUserName, notes, metadata } = args;
   if (['canceled', 'cancelled'].includes(String(nextState || '').toLowerCase())) throw new Error('USE_CANONICAL_CANCELLATION');
 
   // Load order with org scope
-  const [order] = await db
+  const [order] = await tx
     .select()
     .from(orders)
     .where(and(eq(orders.id, orderId), eq(orders.organizationId, organizationId)))
-    .limit(1);
+    .limit(1).for('update');
 
   if (!order) {
     throw new Error('Order not found');
@@ -225,7 +225,7 @@ export async function transitionOrderState(args: {
   updateData.status = mapStateToLegacyStatus(nextState) as any;
 
   // Execute update in transaction
-  const [updatedOrder] = await db
+  const [updatedOrder] = await tx
     .update(orders)
     .set(updateData)
     .where(eq(orders.id, orderId))
@@ -237,8 +237,7 @@ export async function transitionOrderState(args: {
   }
 
   // Create audit log entry
-  try {
-    await db.insert(orderAuditLog).values({
+    await tx.insert(orderAuditLog).values({
       orderId,
       userId: actorUserId,
       userName: actorUserName || 'System',
@@ -252,13 +251,8 @@ export async function transitionOrderState(args: {
         timestamp: now,
       },
     });
-  } catch (auditError) {
-    console.error('[OrderStateService] Failed to create audit log:', auditError);
-    // Don't fail the transition if audit fails
-  }
 
   return updatedOrder;
-  });
 }
 
 /**

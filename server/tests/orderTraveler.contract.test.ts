@@ -10,17 +10,12 @@ const orderRoutesSource = () => readFileSync(
 describe("order traveler identification projection", () => {
   test("projects canonical order PO and job label into the traveler payload", () => {
     const source = orderRoutesSource();
-    const travelerRouteStart = source.indexOf('app.get("/api/orders/:orderId/traveler"');
-    const travelerRouteEnd = source.indexOf('app.post("/api/orders/:orderId/traveler-print"');
-    const travelerRoute = source.slice(travelerRouteStart, travelerRouteEnd);
     const travelerSource = readFileSync(
       path.join(process.cwd(), "server/services/orderTravelerSourceService.ts"),
       "utf8",
     );
 
-    expect(travelerRouteStart).toBeGreaterThan(-1);
-    expect(travelerRouteEnd).toBeGreaterThan(travelerRouteStart);
-    expect(travelerRoute).toContain("getOrderTravelerSource(organizationId, orderId)");
+    expect(source).toContain('traveler: getOrderTravelerSource');
     expect(travelerSource).toContain("poNumber: orders.poNumber");
     expect(travelerSource).toContain("jobLabel: orders.label");
     expect(travelerSource).toContain("poNumber: order.poNumber ?? null");

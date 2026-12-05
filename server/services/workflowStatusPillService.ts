@@ -126,10 +126,11 @@ export async function upsertWorkflowStatusPillMapping(args: {
   source?: WorkflowStatusPillAssignmentSource;
   isActive?: boolean;
   overwriteExceptionStatus?: boolean;
-}) {
+}, transaction?: import('../operations').StaffOperationTransaction): Promise<WorkflowStatusPillMapping> {
+  if (!transaction) return db.transaction(tx => upsertWorkflowStatusPillMapping(args, tx));
   const triggerKey = workflowStatusPillTriggerSchema.parse(args.triggerKey);
   const source = workflowStatusPillAssignmentSourceSchema.parse(args.source ?? "system");
-  const [target] = await db
+  const [target] = await transaction
     .select({ key: orderStatusPills.key, isActive: orderStatusPills.isActive })
     .from(orderStatusPills)
     .where(and(
@@ -142,7 +143,7 @@ export async function upsertWorkflowStatusPillMapping(args: {
     throw new Error("Enabled workflow automation can only target an active status pill");
   }
 
-  const [mapping] = await db
+  const [mapping] = await transaction
     .insert(workflowStatusPillMappings)
     .values({
       organizationId: args.organizationId,
