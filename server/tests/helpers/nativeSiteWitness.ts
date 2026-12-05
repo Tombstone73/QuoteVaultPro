@@ -64,8 +64,9 @@ export function nativeSiteWitness() {
       assert.equal(chat.status,'succeeded'); assert.deepEqual(json(chat.result?.data),res.body.data,'chat projection');
       return evidence(transport,native,'read');
     },
-    async change<T>(http:()=>request.Test,actor:StaffOperationActor,operation:string,args:Args, state:()=>Promise<T>, restore:()=>Promise<void>, oracle:(v:T)=>void) {
-      const before=await state();reset();await http().expect(200);const native=only(calls,'native execute'),transport=only(routes,'native request');
+    async change<T>(http:()=>request.Test,actor:StaffOperationActor,operation:string,args:Args, state:()=>Promise<T>, restore:()=>Promise<void>, oracle:(v:T)=>void, response?:(browser:any,result:any)=>void) {
+      const before=await state();reset();const httpResult=await http().expect(200);const native=only(calls,'native execute'),transport=only(routes,'native request');
+      response?.(httpResult.body,native.result);
       const after=await state();oracle(after);assert.notDeepEqual(after,before,'native write missing');
       await restore();assert.deepEqual(await state(),before,'fixture restoration');reset();
       const plan=await dispatchNativeGoFixture(app,gateway,actor,operation,args);

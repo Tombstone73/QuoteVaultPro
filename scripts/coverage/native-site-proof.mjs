@@ -18,6 +18,10 @@ const cases=[
   ['purchasing.vendors.edit','PATCH /api/vendors/:id','vendors.edit','owner','persisted-write',selector({id:'$vendor'},{},{phone:'5550101010'})],
   ['billing.reminders.update_settings','PUT /api/invoices/reminder-settings','invoices.replaceReminderSettings','owner','persisted-write',selector({},{},{enabled:false,maxReminders:2})],
   ['billing.reminders.settings','GET /api/invoices/reminder-settings','invoices.reminderSettings','owner','read',selector()],
+  ['production.job_status.list','GET /api/settings/job-statuses','jobs.statuses.list','owner','read',selector()],
+  ['production.job_status.create','POST /api/settings/job-statuses','jobs.statuses.create','owner','persisted-write',selector({},{},{key:'press_ready',label:'Ready for press',position:3,badgeVariant:'secondary',isDefault:false})],
+  ['production.job_status.edit','PATCH /api/settings/job-statuses/:id','jobs.statuses.update','owner','persisted-write',selector({id:'$jobStatus'},{},{label:'Ready for finishing',position:2})],
+  ['production.job_status.delete','DELETE /api/settings/job-statuses/:id','jobs.statuses.delete','owner','persisted-write',selector({id:'$jobStatus'})],
 ];
 function one(values,message){assert.equal(values.length,1,message);return values[0];}
 

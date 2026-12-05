@@ -5,7 +5,8 @@ import type {RequestHandler} from 'express';
 import request from 'supertest';
 import {eq} from 'drizzle-orm';
 import {resolveOrganizationRoleAuthority} from '@shared/organizationRoleAuthority';
-import {aiReports,customers,invoices,invoiceReminderSettings,organizations,users,userOrganizations,organizationAiSettings,vendors} from '@shared/schema';
+import {aiReports,customers,invoices,invoiceReminderSettings,organizations,users,userOrganizations,organizationAiSettings,vendors,jobStatuses} from '@shared/schema';
+import {registerRoutes} from '../routes';
 import {db,pool} from '../db';
 import {tenantContext} from '../tenantContext';
 import {registerAccountsReceivableReportRoutes} from '../routes/accountsReceivableReport.routes';
@@ -73,5 +74,33 @@ test('paired native HTTP and independent chat observations survive only exact be
   const settingsState=()=>db.select({enabled:invoiceReminderSettings.enabled,maxReminders:invoiceReminderSettings.maxReminders}).from(invoiceReminderSettings).where(eq(invoiceReminderSettings.organizationId,org));
   rows.push(await w.change(()=>api.put(path).send(settings),staff,'invoices.replaceReminderSettings',settings,settingsState,async()=>{await db.delete(invoiceReminderSettings).where(eq(invoiceReminderSettings.organizationId,org));},s=>expect(s).toEqual([settings])));
   rows.push(await w.inspect(()=>api.get(path),staff,'invoices.reminderSettings',{},s=>expect(s).toMatchObject(settings)));
+
+  // Shapes from job-status-settings.tsx and useJobs.ts. Mount the real job and
+  // GO routes and their actual route guards; replace only session deserialization.
+  const j=nativeSiteWitness(),japi=request(j.app);
+  j.app.use((req,_res,next)=>{Object.assign(req,{user:{id:req.get('X-Fixture-Peer')?peer:owner,accountType:'INTERNAL_USER'},isAuthenticated:()=>true});next();});
+  const stack=j.app._router.stack,offset=stack.length;
+  await j.mount(async()=>{await registerRoutes(j.app);});
+  stack.splice(offset,stack.length-offset,...stack.slice(offset).filter((l:any)=>l.route||l.handle?.stack));
+  const statusPath='/api/settings/job-statuses',otherOrg=randomUUID(),target=randomUUID(),outside=randomUUID();
+  await db.insert(organizations).values({id:otherOrg,name:'Out of scope',slug:otherOrg});
+  const form={key:'press_ready',label:'Ready for press',position:3,badgeVariant:'secondary',isDefault:false};
+  const initial={key:'press_old',label:'Old label',position:1,badgeVariant:'default',isDefault:false};
+  const foreign={...initial,key:'foreign_only',label:'Foreign stage'};
+  await db.insert(jobStatuses).values([{id:outside,organizationId:otherOrg,...foreign},{id:target,organizationId:org,...initial}]);j.bind(target,'jobStatus');
+  const view=async()=>db.select({organizationId:jobStatuses.organizationId,key:jobStatuses.key,label:jobStatuses.label,position:jobStatuses.position,badgeVariant:jobStatuses.badgeVariant,isDefault:jobStatuses.isDefault}).from(jobStatuses).orderBy(jobStatuses.key);
+  const foreignRow={organizationId:otherOrg,...foreign},original={organizationId:org,...initial},created={organizationId:org,...form};
+  const jobList=()=>japi.get(statusPath);
+  rows.push(await j.inspect(jobList,staff,'jobs.statuses.list',{},v=>{expect(v).toHaveLength(1);expect(v[0]).toEqual({...original,id:target,createdAt:expect.any(String),updatedAt:expect.any(String)});}));
+  const post=()=>japi.post(statusPath).send(form);
+  await post().set('X-Fixture-Peer','1').expect(403);expect((await j.dispatch(member,'jobs.statuses.create',form)).status).not.toBe('succeeded');expect(await view()).toEqual([foreignRow,original]);
+  const rowResponse=(browser:any,result:any)=>expect(browser).toEqual({success:true,data:result});
+  rows.push(await j.change(post,staff,'jobs.statuses.create',form,view,async()=>{await db.delete(jobStatuses).where(eq(jobStatuses.key,form.key));},v=>expect(v).toEqual([foreignRow,original,created]),rowResponse));
+  const editFields={label:'Ready for finishing',position:2},editArgs={...editFields,id:target};
+  const patch=()=>japi.patch(`${statusPath}/${target}`).send(editFields);
+  rows.push(await j.change(patch,staff,'jobs.statuses.update',editArgs,view,async()=>{await db.update(jobStatuses).set(initial).where(eq(jobStatuses.id,target));},v=>expect(v).toEqual([foreignRow,{...original,...editFields},created]),rowResponse));
+  const del=()=>japi.delete(`${statusPath}/${target}`);
+  await japi.delete(`${statusPath}/${outside}`).expect(404);expect((await j.dispatch(staff,'jobs.statuses.delete',{id:outside})).status).not.toBe('succeeded');
+  rows.push(await j.change(del,staff,'jobs.statuses.delete',{id:target},view,async()=>{await db.insert(jobStatuses).values({...original,...editFields,id:target});},v=>expect(v).toEqual([foreignRow,created]),(browser,result)=>{expect(browser).toEqual({success:true});expect(result).toBeNull();}));
   if(process.env.PH_NATIVE_SITE_OUTPUT)writeFileSync(process.env.PH_NATIVE_SITE_OUTPUT,JSON.stringify(rows,null,2)+'\n',{flag:'wx'});
 },90000);

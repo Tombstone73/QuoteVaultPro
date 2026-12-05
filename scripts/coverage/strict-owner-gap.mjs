@@ -6,6 +6,7 @@ nonStaff.add('source-pinned attended transfer');
 nonStaff.add('source-pinned attended organization scope selection');
 nonStaff.add('source-pinned customer checkout; staff preview denied');
 nonStaff.add('source-pinned object byte delivery');
+nonStaff.add('source-pinned staff checkout telemetry');
 nonStaff.add('authenticated organization-scoped legacy screenshot byte delivery');
 export function reviewedExclusions(inventory){const result=new Map();for(const row of inventory.remainder)if(nonStaff.has(row.disposition))result.set(row.at+'#'+row.transport,row.disposition);return result;}
 export function ownerGaps(inventory,rows,ui,mounted,tx=[]){

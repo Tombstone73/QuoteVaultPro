@@ -126,6 +126,22 @@ test('paired HTTP proof rejects identical JSON from bypass and gateway-only proj
   assert.equal((await probe()).passed,false);changed.mock.restore();
 });
 
+test('paired scenarios reject a swapped delegate, omitted owner gate and raw browser projection on the gateway',async(t)=>{
+  const {httpReadParity}=await import('./http-read-parity');
+  const {registerRoutes}=await import('../../server/routes');
+  const app=express();await registerRoutes(app);
+  const probe=async(id:string)=>(await httpReadParity(app,id))[0];
+  const stack=(path:string)=>app._router.stack.find((s:any)=>s.route?.path===path&&s.route.methods.get).route.stack;
+  const reg=staffOperationsFor(app),read=reg.read.bind(reg),receipt=reg.readWithReceipt.bind(reg);
+  for(const id of ['customers.contacts','timeline.audit_logs','media.list'])assert.equal((await probe(id)).passed,true,id);
+  const swapped=t.mock.method(reg,'read',async(...a:Parameters<typeof read>)=>read(a[0]==='customers.contacts'?'customers.notes':a[0],a[1],a[2]));
+  assert.equal((await probe('customers.contacts')).passed,false);swapped.mock.restore();
+  const guard=stack('/api/audit-logs').at(-2);const bypass=t.mock.method(guard,'handle',(_req:any,_res:any,next:()=>void)=>next());
+  assert.equal((await probe('timeline.audit_logs')).passed,false);bypass.mock.restore();
+  const leaked=t.mock.method(reg,'readWithReceipt',async(...a:Parameters<typeof receipt>)=>{const out=await receipt(...a);return {...out,data:(out.data as any[]).map(v=>({...v,url:'https://example.invalid/private'}))};});
+  assert.equal((await probe('media.list')).passed,false);leaked.mock.restore();
+});
+
 test('ordinary full application detects extra Express endpoint with untouched gateway and registry', () => {
   const native=census(fileURLToPath(new URL('../../',import.meta.url)));
   const mounted=normalRegistration({testDirectMount:true});
