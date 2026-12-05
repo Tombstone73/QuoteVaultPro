@@ -62,6 +62,16 @@ test('one committed provider claim across HTTP and GO; scoped immutable request 
   for(const actor of [{...f.actor,userId:randomUUID()},{...f.actor,organizationId:randomUUID()}]) await expect(planningSubmissionResult(actor,String(job.id))).rejects.toMatchObject({status:404});
 });
 
+test('deactivation after staging prevents the provider claim even when the membership role is unchanged',async()=>{
+  const f=await fixture();
+  await expect(withOperationalEventScope(async()=>{
+    await db.transaction(tx=>f.registry.execute(f.op,f.actor,{id:f.id},tx));
+    await db.update(userOrganizations).set({isActive:false}).where(eq(userOrganizations.userId,f.actor.userId));
+  })).rejects.toMatchObject({status:403});
+  expect(f.calls).toHaveLength(0);
+  expect(await f.jobs()).toMatchObject([{state:'queued',claimed_at:null}]);
+});
+
 test('stale review cannot send; ambiguous provider result is durable and never automatically retried',async()=>{
   const f=await fixture(),stale=await f.go();
   await f.http.patch(`/api/product-planning/work-items/${f.id}`).send({title:'Changed since review'}).expect(200);
@@ -99,7 +109,7 @@ test('all provider transports and aliases retain native results with provider di
   const f=await fixture(); f.control.enabled=false;
   const p='/api/product-planning', item=`${p}/work-items/${f.id}`, csv='Title,Module\nSynthetic,Core';
   const batch=(await f.http.post(`${p}/import/csv/commit`).send({csv}).expect(201)).body.data.batch.id;
-  const [bug]=await db.insert(bugReports).values({orgId:f.actor.organizationId,createdByUserId:f.actor.userId,createdByEmail:'fixture@example.test',referenceNumber:randomUUID(),title:'Synthetic bug',description:'Test',type:'bug',severity:'high',status:'open',url:'/test',userAgent:'jest'}).returning();
+  const [bug]=await db.insert(bugReports).values({orgId:f.actor.organizationId,createdByUserId:f.actor.userId,createdByEmail:'fixture@example.test',referenceNumber:`B-${Date.now()}`,title:'Synthetic bug',description:'Test',type:'bug',severity:'high',status:'open',url:'/test',userAgent:'jest'}).returning();
   for(const path of [`${item}/ai/analyze`,`${item}/ai-review`,`${item}/generate-implementation-notes`,`${item}/suggest-epic`,`${p}/ai/analyze-backlog`,`${p}/ai/suggest-epics`,`${p}/ai/go-live-readiness`,`${p}/ai/backlog-health`,`${p}/roadmap/analyze`,`${p}/import/csv/ai-review`,`${p}/imports/${batch}/analyze`,`/api/bug-reports/${bug.id}/product-planning-summary`]) {
     const response=await f.http.post(path).send(path.includes('/csv/')?{csv}:{});
     expect({path,status:response.status,source:response.body.data?.source}).toEqual({path,status:201,source:'rule_based_fallback'});

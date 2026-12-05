@@ -53,7 +53,7 @@ type SubmissionPolicy = (actor: Actor, tx?: Tx) => boolean | Promise<boolean>;
 async function currentAccess(actor: Actor, tx: Tx, available:SubmissionPolicy) {
   const [r] = await tx.select({role: userOrganizations.role, accountType: users.accountType}).from(userOrganizations)
     .innerJoin(users, eq(users.id,userOrganizations.userId)).innerJoin(organizations, eq(organizations.id,userOrganizations.organizationId))
-    .where(and(eq(userOrganizations.userId, actor.userId),eq(userOrganizations.organizationId,actor.organizationId),eq(organizations.isArchived,false),eq(organizations.deleteState,'active'))).for('share');
+    .where(and(eq(userOrganizations.userId, actor.userId),eq(userOrganizations.organizationId,actor.organizationId),eq(userOrganizations.isActive,true),eq(organizations.isArchived,false),eq(organizations.deleteState,'active'))).for('share');
   if (!r || r.accountType === 'PORTAL_CUSTOMER' || r.role !== actor.organizationRole || !await available(actor, tx)) throw new StaffOperationError(403,'Provider submission authority changed.');
 }
 

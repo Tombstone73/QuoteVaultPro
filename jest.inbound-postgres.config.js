@@ -4,6 +4,7 @@ import base from './jest.config.js';
 export default {
   ...base,
   testMatch: [
+    '**/tests/activeMembership.postgres.integration.ts',
     '**/tests/paymentReadiness.postgres.integration.ts',
     '**/tests/tenantLifecycle.postgres.integration.ts',
     '**/tests/chatGptRevoke.postgres.integration.ts',
@@ -22,6 +23,7 @@ export default {
     '**/tests/shipmentRepacking.postgres.integration.ts',
     '**/tests/bulkFulfillment.postgres.integration.ts',
     '**/tests/groupedStripeInitiation.postgres.integration.ts',
+    '**/tests/productPlanningProviderSubmissions.postgres.integration.ts',
     '**/tests/normalQuoteSave.postgres.integration.ts',
     '**/tests/customerPortalRoles.postgres.integration.ts',
     '**/tests/purchaseOrderWorkflow.postgres.integration.ts',
@@ -53,6 +55,7 @@ export default {
     '**/tests/inboundGmailAcknowledgement.postgres.integration.ts',
     '**/tests/artworkWorkflow.postgres.integration.ts',
     '**/tests/orderArtworkNative.postgres.integration.ts',
+    '**/tests/artworkAccessNative.postgres.integration.ts',
     '**/tests/orderArtifactJobs.postgres.integration.ts',
     '**/tests/orderNotesNative.postgres.integration.ts',
     '**/tests/quoteRoutingAndConversion.contract.test.ts',
