@@ -152,6 +152,9 @@ export type ReviewedProductionIntakeTransactionHook = (context: {
 }) => Promise<ScheduledItem>;
 
 export type ExecuteReviewedProductionIntakeInput = {
+  /** Protected dispatch owns the enclosing transaction. Use a savepoint per line
+   * and defer the order hook until the enclosing transaction commits. */
+  enclosingTransaction?: Parameters<Parameters<typeof db.transaction>[0]>[0];
   input: ReviewedProductionIntakeInput;
   reviewed: ReviewedProductionIntakePreview;
   traceId?: string;
@@ -203,7 +206,7 @@ async function executeReviewedProductionIntakeCore(args: ExecuteReviewedProducti
   for (const lineItemId of input.lineItemIds) {
     try {
       let executed = false;
-      const committed = await runReviewedIntakeTransaction(async tx => {
+      const runLine = async (tx: Parameters<Parameters<typeof db.transaction>[0]>[0]) => {
         executed = false;
         let executeCalled = false;
         const execute = async (): Promise<ScheduledItem> => {
@@ -253,14 +256,19 @@ async function executeReviewedProductionIntakeCore(args: ExecuteReviewedProducti
           throw Object.assign(new Error("Native intake receipt does not match the selected line."), { code: "INTAKE_RECEIPT_MISMATCH" });
         }
         return outcome;
-      });
+      };
+      const committed = args.enclosingTransaction ? await args.enclosingTransaction.transaction(runLine) : await runReviewedIntakeTransaction(runLine);
       scheduled.push(committed);
       if (executed) newlyCommitted.push(committed);
     } catch (error) {
       failed.push(toFailedItem(lineItemId, traceId, "reviewed_intake", error));
     }
   }
-  const postcommit = await applyProductionIntakePostCommit(input, newlyCommitted, traceId);
+  if(args.enclosingTransaction && newlyCommitted.length){
+    const {afterOperationalCommit}=await import('./operationalDependencyEvents');
+    afterOperationalCommit(async()=>{await applyProductionIntakePostCommit(input,newlyCommitted,traceId);});
+  }
+  const postcommit = args.enclosingTransaction ? {status:'deferred' as const,reason:'after_enclosing_commit'} : await applyProductionIntakePostCommit(input, newlyCommitted, traceId);
   return { success: true, data: { createdJobCount: scheduled.filter(item => !item.reused).length,
     existingJobCount: scheduled.filter(item => item.reused).length, skippedNonProductionCount: 0,
     affectedLineItemIds: scheduled.map(item => item.lineItemId), scheduled, failed,
@@ -304,7 +312,7 @@ export async function previewReviewedProductionIntake(raw: ReviewedProductionInt
 
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
-async function readReviewedProductionIntake(tx: Parameters<Parameters<typeof db.transaction>[0]>[0], input: ReviewedProductionIntakeInput, lock = false): Promise<ReviewedProductionIntakePreview> {
+export async function readReviewedProductionIntake(tx: Parameters<Parameters<typeof db.transaction>[0]>[0], input: ReviewedProductionIntakeInput, lock = false): Promise<ReviewedProductionIntakePreview> {
     if (lock) await lockWorkflowLines(tx, input.organizationId, input.lineItemIds);
     const orderQuery = tx.select({ id: orders.id, state: orders.state, status: orders.status, canceledAt: orders.canceledAt,
       customerId: orders.customerId, total: orders.total })

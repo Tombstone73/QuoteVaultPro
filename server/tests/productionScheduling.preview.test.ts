@@ -59,7 +59,7 @@ jest.unstable_mockModule("../routes/production.shared", () => ({
   getProductionConfigForOrganization: write, getProductionLineItemStatusRulesForOrganization: write,
   getProductionStationStepKeysForStation: write, getProductionStationStepState: write, getProductionStationStepsForOrganization: write,
   loadProductionLineItemStatusRulesForOrganization: write, normalizeProductionStepKey: write, normalizeProductionStepLabel: write,
-  productionLineItemStatusRulesSchema: z.array(z.unknown()), productionManagedStepTriggerSchema: z.object({}),
+  productionLineItemStatusRulesSchema: z.array(z.object({id:z.string()}).strict()), productionManagedStepTriggerSchema: z.object({}),
   reorderProductionStationSteps: write, setProductionLineItemStatusRulesForOrganization: write, updateProductionStationStep: write,
 }));
 
@@ -336,7 +336,7 @@ describe("reviewed native per-line execution", () => {
     const { registerProductionConfigRoutes } = await import("../routes/productionConfig.routes");
     const app = express();
     app.use(express.json());
-    const passthrough = (req: any, _res: any, next: any) => { req.organizationId = input.organizationId; req.user = { id: input.actorUserId }; next(); };
+    const passthrough = (req: any, _res: any, next: any) => { req.organizationId = input.organizationId; req.orgRole = 'employee'; req.user = { id: input.actorUserId }; next(); };
     registerProductionConfigRoutes(app, { isAuthenticated: passthrough, tenantContext: passthrough, isAdminOrOwner: passthrough,
       assertInternalUser: (req, res) => { if (!req.headers["x-portal"]) return true; res.status(403).json({ error: "Internal staff required" }); return false; } });
     return app;
@@ -581,7 +581,7 @@ describe("reviewed native per-line execution", () => {
   test("ordinary single-line staff intake also rejects hold under the shared native lock", async () => {
     const app = await staffApp();
     allowWrites = true;
-    results = [[{ id: "li_1", orderId: input.orderId, requiresDesign: false, requiresProofApproval: false, requiresPrepress: false }],
+    results = [[{id:"li_1"}],[{ id: "li_1", orderId: input.orderId, requiresDesign: false, requiresProofApproval: false, requiresPrepress: false }],
       [{ id: "li_1" }], [{ workflowState: "on_hold" }]];
     const response = await request(app).post("/api/production/intake/from-line-item/li_1").send({}).expect(409);
     expect(response.body.code).toBe("LINE_ITEM_ON_HOLD");

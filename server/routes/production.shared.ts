@@ -356,8 +356,8 @@ export const createProductionStationStep = async (args: {
   stationKey: string;
   key: string;
   label: string;
-}) => {
-  const maxSortResult = await db.execute(sql`
+}, store: Pick<typeof db,'execute'> = db) => {
+  const maxSortResult = await store.execute(sql`
     select coalesce(max(sort_order), 0) as "maxSortOrder"
     from production_station_steps
     where organization_id = ${args.organizationId}
@@ -365,7 +365,7 @@ export const createProductionStationStep = async (args: {
   `);
   const nextSortOrder = Number((maxSortResult.rows?.[0] as any)?.maxSortOrder ?? 0) + 10;
 
-  await db.execute(sql`
+  await store.execute(sql`
     insert into production_station_steps (
       organization_id,
       station_key,
@@ -394,14 +394,14 @@ export const updateProductionStationStep = async (args: {
   label?: string;
   active?: boolean;
   triggers?: Array<{ type: string; config: Record<string, unknown> }>;
-}) => {
+}, store: Pick<typeof db,'execute'> = db) => {
   const updates = [] as Array<ReturnType<typeof sql>>;
   if (typeof args.label !== "undefined") updates.push(sql`label = ${args.label}`);
   if (typeof args.active === "boolean") updates.push(sql`active = ${args.active}`);
   if (typeof args.triggers !== "undefined") updates.push(sql`triggers = ${JSON.stringify(args.triggers)}::jsonb`);
   updates.push(sql`updated_at = now()`);
 
-  await db.execute(sql`
+  await store.execute(sql`
     update production_station_steps
     set ${sql.join(updates, sql`, `)}
     where organization_id = ${args.organizationId}
@@ -451,8 +451,9 @@ export const reorderProductionStationSteps = async (args: {
 export const setProductionLineItemStatusRulesForOrganization = async (
   organizationId: string,
   rules: z.infer<typeof productionLineItemStatusRulesSchema>,
+  store: Pick<typeof db,'select'|'update'> = db,
 ) => {
-  const rows = await db
+  const rows = await store
     .select({ settings: organizations.settings })
     .from(organizations)
     .where(eq(organizations.id, organizationId))
@@ -470,7 +471,7 @@ export const setProductionLineItemStatusRulesForOrganization = async (
     },
   };
 
-  await db.update(organizations).set({ settings: next }).where(eq(organizations.id, organizationId));
+  await store.update(organizations).set({ settings: next }).where(eq(organizations.id, organizationId));
   return next;
 };
 

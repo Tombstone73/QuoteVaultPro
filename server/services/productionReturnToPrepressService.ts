@@ -45,14 +45,16 @@ export function getReturnToPrepressBlockedReason(job: {
   return null;
 }
 
-export async function returnProductionJobsToPrepressInTransaction(tx: any, input: {
+type ReturnSelection = {
   organizationId: string;
   actorUserId: string;
   station: "flatbed" | "roll";
   jobIds: string[];
   reason: string;
   requireUnstarted?: boolean;
-}): Promise<ReturnToPrepressResult[]> {
+};
+
+export async function inspectProductionReturn(tx: any, input: ReturnSelection, lock: boolean) {
   if (input.jobIds.length === 0) {
     throw new ReturnToPrepressError("Select at least one production job.", 400, "RETURN_TO_PREPRESS_EMPTY_SELECTION");
   }
@@ -61,8 +63,8 @@ export async function returnProductionJobsToPrepressInTransaction(tx: any, input
   const references = await tx.select({ lineItemId: productionJobs.lineItemId }).from(productionJobs)
     .where(and(eq(productionJobs.organizationId, input.organizationId), inArray(productionJobs.id, input.jobIds)));
   if (references.length !== input.jobIds.length || references.some((row: any) => !row.lineItemId)) throw new ReturnToPrepressError("Selected production work changed. Refresh before returning it.", 409, "RETURN_TO_PREPRESS_OWNER_CHANGED");
-  await lockWorkflowLines(tx, input.organizationId, references.map((row: any) => row.lineItemId));
-  const rows = await tx
+  if (lock) await lockWorkflowLines(tx, input.organizationId, references.map((row: any) => row.lineItemId));
+  const selection = tx
     .select({ job: productionJobs, line: orderLineItems, order: orders })
     .from(productionJobs)
     .innerJoin(orderLineItems, and(eq(productionJobs.lineItemId, orderLineItems.id), eq(productionJobs.orderId, orderLineItems.orderId)))
@@ -71,8 +73,8 @@ export async function returnProductionJobsToPrepressInTransaction(tx: any, input
       eq(productionJobs.organizationId, input.organizationId),
       inArray(productionJobs.id, input.jobIds),
       eq(orders.organizationId, input.organizationId),
-    ))
-    .for("update");
+    )).orderBy(productionJobs.id);
+  const rows = await (lock ? selection.for('update') : selection);
   if (rows.length !== input.jobIds.length) {
     throw new ReturnToPrepressError("One or more selected jobs no longer have a valid tenant-owned order and line item.", 422, "RETURN_TO_PREPRESS_INVALID_SELECTION");
   }
@@ -125,6 +127,11 @@ export async function returnProductionJobsToPrepressInTransaction(tx: any, input
     }
   }
 
+  return rows as Array<{job:typeof productionJobs.$inferSelect;line:typeof orderLineItems.$inferSelect;order:typeof orders.$inferSelect}>;
+}
+
+export async function returnProductionJobsToPrepressInTransaction(tx: any, input: ReturnSelection): Promise<ReturnToPrepressResult[]> {
+  const rows = await inspectProductionReturn(tx,input,true);
   const results: ReturnToPrepressResult[] = [];
   for (const { job, line } of rows as Array<any>) {
     const workflowTransition = await transitionLineItemWorkflowState(tx, {

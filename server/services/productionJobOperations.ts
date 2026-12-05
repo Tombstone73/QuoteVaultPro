@@ -15,6 +15,7 @@ import { previewStatusNotificationRecipients } from './orderStatusNotifications'
 
 const text = z.string().optional();
 export const productionQueueQuery = z.object({ status: text, view: text, station: text, search: text,
+  format:z.literal('summary').optional(),
   sortBy: z.enum(['newest', 'oldest', 'due_date', 'customer', 'priority', 'status']).optional(),
   sortDirection: z.enum(['asc', 'desc']).optional(), orderId: text, customerId: text, orderState: text,
   completion: z.enum(['all', 'unfinished', 'terminal']).optional(), productionOnly: z.boolean().optional() }).strict();
@@ -37,7 +38,7 @@ export async function recoverableFulfillmentSuccessors(store: Pick<typeof db, 's
       store.select({ id: productionEvents.productionJobId }).from(productionEvents).where(and(eq(productionEvents.organizationId, organizationId),
         eq(productionEvents.type, 'intake'), sql`${productionEvents.payload}->>'previousJobId' = ${job.id}`))))).orderBy(productionJobs.id);
 }
-async function describe(action: Action, actor: StaffOperationActor, input: { jobId: string; skipProduction?: boolean }, tx?: StaffOperationTransaction) {
+export async function describe(action: Action, actor: StaffOperationActor, input: { jobId: string; skipProduction?: boolean }, tx?: StaffOperationTransaction) {
   const store = tx ?? db;
   const { organizationId } = actor;
   const [job] = await store.select().from(productionJobs).where(and(eq(productionJobs.organizationId, organizationId), eq(productionJobs.id, input.jobId))).limit(1);
@@ -98,11 +99,23 @@ async function describe(action: Action, actor: StaffOperationActor, input: { job
     revision: createHash('sha256').update(JSON.stringify([action, job.updatedAt, details, deliveryRevision])).digest('hex') };
 }
 
+const boardDisplayJob=z.object({id:z.string(),orderId:z.string(),orderNumber:z.string(),displayNumber:z.string().nullish(),customerName:z.string(),stationKey:z.string(),stepKey:z.string(),status:z.string(),qty:z.number().nullish(),standaloneProductionCompletedQuantity:z.number().int().nonnegative(),jobDescription:z.string().nullish(),dueDate:z.union([z.string(),z.date()]).nullish()});
+
+function projectBoardDisplay(native:unknown) {
+  // Select display scalars, never nested line snapshots, artwork or storage URLs.
+  const {data:rows}=z.object({data:z.array(boardDisplayJob)}).parse(native);
+  const byStation:Record<string,number>=Object.create(null),byStatus:Record<string,number>=Object.create(null);
+  for(const row of rows){byStation[row.stationKey]=(byStation[row.stationKey]??0)+1;byStatus[row.status]=(byStatus[row.status]??0)+1;}
+  return {matchingWithinBoard:rows.length,byStation,byStatus,truncated:rows.length>20,jobs:rows.slice(0,20).map(r=>({...r,sourceLink:{entityId:r.id,label:`Job for order ${r.displayNumber??r.orderNumber}`,href:`/production/jobs/${encodeURIComponent(r.id)}`}}))};
+}
+
 export function registerProductionJobOperations(registry: StaffOperationRegistry,
   read: (actor: StaffOperationActor, query: z.infer<typeof productionQueueQuery>) => Promise<unknown>,
   restore: (actor: StaffOperationActor, input: z.infer<typeof undo>, tx: StaffOperationTransaction) => Promise<unknown>) {
-  registry.register(defineStaffRead({ ...policy, id: 'production.jobs.queue', description: 'Production queue with timer, artwork, station, search and sort projections.',
-    transports: [{ method: 'GET', path: base }], input: productionQueueQuery, read }));
+  registry.register(defineStaffRead({ ...policy, id: 'production.jobs.queue', description: 'Production board with native priority and due-date sorting. Summary rows include ordered quantity and standalone finished quantity. Run-member outcomes and order-wide remaining quantities belong to production runs and order reconciliation, not this board.',
+    transports: [{ method: 'GET', path: base }], input: productionQueueQuery, read,
+    projectForDispatch:(_actor,native)=>projectBoardDisplay(native),
+    sourceLinks:data=>(data as ReturnType<typeof projectBoardDisplay>).jobs.map(r=>r.sourceLink) }));
   registry.register(defineStaffProtected({ ...policy, id: 'production.jobs.start', input: target, transports: [post('start')],
     description: 'Start or resume individual work after ownership, parent, proof and credit checks.', effects: ['Start the timer; move queued or paused work into progress.'],
     preview: (a, i, tx) => describe('start', a, i, tx), execute: (a, i, tx) => canonical.startJobInTransaction(tx, { ...i, organizationId: a.organizationId, actorUserId: a.userId }) }));

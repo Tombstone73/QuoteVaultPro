@@ -119,11 +119,13 @@ export async function assertParentOrderInProductionForJob(tx: DbLike, args: {
   organizationId: string;
   job: ProductionOwnerRef;
   action: string;
+  previewOnly?: boolean;
 }) {
   return assertParentOrderInProduction(tx, {
     organizationId: args.organizationId,
     orderId: args.job.orderId ?? null,
     lineItemId: args.job.lineItemId ?? null,
     action: args.action,
+    previewOnly: args.previewOnly,
   });
 }
