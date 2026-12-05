@@ -4,8 +4,7 @@ import {Socket} from 'node:net';
 import {mock} from 'node:test';
 import assert from 'node:assert/strict';
 import {db} from '../../server/db';
-import {userOrganizations} from '../../shared/schema';
-import {PgDialect} from 'drizzle-orm/pg-core';
+import {membershipFixture} from './membership-fixture';
 import {staffOperationsFor} from '../../server/operations';
 import {createCleanCapabilityGateway} from '../../server/services/assistant/cleanCapabilityGateway';
 import {SharedRepository} from '../../server/storage/shared.repo';
@@ -60,8 +59,7 @@ export async function httpReadParity(app:express.Express,only?:string){
   const router=express.Router();router.stack.push(...app._router.stack.filter((l:any)=>l.route||l.handle?.stack));
   const transport=express();transport.use(router); // same ordered Express routes and middleware; session deserialization is the fixture boundary
   let role='member',allowed=true;
-  const dialect=new PgDialect();
-  const select=mock.method(db,'select',(fields:any)=>{assert.ok(!fields||fields.role && Object.keys(fields).every(k=>['role','deleteState','isArchived'].includes(k)),'unexpected persistence');let scoped=false;const q:any={from:(table:unknown)=>{assert.equal(table,userOrganizations);return q;},where:(sql:any)=>{const compiled=dialect.sqlToQuery(sql);assert.ok(compiled.params.includes(userId),'membership lacks actor constraint');assert.match(compiled.sql,/organization_id/);scoped=compiled.params.includes(org);return q;},innerJoin:()=>q,limit:async()=>allowed&&scoped?[{role,deleteState:'active',isArchived:false}]:[]};return q;});
+  const select=mock.method(db,'select',membershipFixture(userId,org,()=>({role,active:allowed})));
   const read=mock.method(registry,'read'),receipt=mock.method(registry,'readWithReceipt');
   function http(url:string,logged=true,requestedOrg=org){return new Promise<{status:number,body:any,path:string}>((resolve,reject)=>{const req:any=new IncomingMessage(new Socket());req.url=url;req.method='GET';req.headers={'x-organization-id':requestedOrg};req.user={id:userId,accountType:'STAFF',email:'staff@example.invalid'};req.isAuthenticated=()=>logged;
     const res:any=new ServerResponse(req);res.end=(chunk:any)=>{try{resolve({status:res.statusCode,body:JSON.parse(String(chunk)),path:req.route?.path});}catch(e){reject(e);}return res;};

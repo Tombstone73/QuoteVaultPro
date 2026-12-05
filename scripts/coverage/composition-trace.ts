@@ -1,5 +1,7 @@
 import type {Express} from 'express';
 import {mock} from 'node:test';
+import {db} from '../../server/db';
+import {membershipFixture} from './membership-fixture';
 import {staffOperationsFor} from '../../server/operations';
 
 // Drive real installed composition bodies and real mounted HTTP handlers from
@@ -16,6 +18,7 @@ export async function compositionTrace(app:Express){
   const rows:Record<string,unknown>={'orders.list':{items:[]},'quotes.list':{items:[]},'customers.list':{data:{customers:[]}},'contacts.list':{contacts:[]},'invoices.list':{data:[]},'payments.listReceipts':{rows:[]},'orders.detail':order,'quotes.detail':order,'customers.detail':order,'contacts.detail':{contact:order},'invoices.detail':{invoice:order},'payments.receipt':{receipt:payment},'fulfillment.queue':{rows:[{orderId:k}]},'fulfillment.order_detail':workspace,'fulfillment.shipment_detail':{orderId:k},'payments.invoiceHistory':[],'customers.contacts':[],'timeline.events':[]};
   const errors:string[]=[],deps:Record<string,Set<string>>={},staff:Record<string,string[]>={};
   const original=reg.read.bind(reg),seen=new Set<string>();let current='';
+  const membership=mock.method(db,'select',membershipFixture(actor.userId,actor.organizationId,()=>({role:'owner',active:true})));
   const reads=mock.method(reg,'read',async(id:string,a:any,args:any)=>{
     if(!current)return original(id,a,args);
     if(!leaves.includes(id)||reg.kindOf(id)!=='read'||a.organizationId!==actor.organizationId||a.userId!==actor.userId)throw Error(`unexpected or unavailable leaf ${id}`);
@@ -47,6 +50,6 @@ export async function compositionTrace(app:Express){
       try{await layers[0].route.stack.at(-1).handle(req,res);}catch(e){errors.push(`staff witness ${path}: ${String(e)}`);}
       for(const id of seen)(staff[id]??=[]).push('GET '+path);
     }
-  }finally{inspect.mock.restore();receiptSpy.mock.restore();reads.mock.restore();}
+  }finally{inspect.mock.restore();receiptSpy.mock.restore();reads.mock.restore();membership.mock.restore();}
   return {edges:Object.fromEntries(Object.entries(deps).map(([id,edges])=>[id,[...edges].sort()])),staff,errors};
 }
