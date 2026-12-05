@@ -25,8 +25,9 @@
  */
 
 import type { Express } from "express";
-import { and, desc, eq } from "drizzle-orm";
-import { accountingSyncJobs, organizations } from "@shared/schema";
+import { eq } from "drizzle-orm";
+import { organizations } from "@shared/schema";
+import { qbAdmin, registerQuickBooksControls, listJobs, jobDetail } from '../operations/quickbooks';
 import { db } from "../db";
 import { getRequestOrganizationId } from "../tenantContext";
 import * as quickbooksService from "../quickbooksService";
@@ -44,7 +45,7 @@ import { resolveQuickBooksPreferencesFromOrgPreferences } from "@shared/quickBoo
 import { requireDeveloperAccess } from "../middleware/requireDeveloperAccess";
 import { z } from 'zod';
 import { createHash } from 'node:crypto';
-import { defineStaffProtected, defineStaffRead, staffOperationsFor, StaffOperationError, type StaffOperationActor, type StaffOperationTransaction } from '../operations';
+import { defineStaffProtected, defineStaffRead, staffOperationsFor, staffActorFromRequest, StaffOperationError, type StaffOperationTransaction } from '../operations';
 
 async function syncPolicy(organizationId: string, tx?: StaffOperationTransaction) {
   const [org] = await (tx ?? db).select({ settings: organizations.settings }).from(organizations).where(eq(organizations.id, organizationId)).limit(1);
@@ -61,7 +62,12 @@ export function registerQuickBooksRoutes(
 ): void {
   const { isAuthenticated, tenantContext, isAdminOrOwner } = middleware;
   const operations = staffOperationsFor(app);
-  const admin = { available: (a: StaffOperationActor) => ['owner', 'admin'].includes(a.organizationRole ?? ''), authorize: () => {} };
+  const admin = qbAdmin;
+  app.locals.recoverQuickBooksSubmissions=registerQuickBooksControls(operations,syncPolicy);
+  app.get('/api/integrations/quickbooks/jobs/:id/submission', isAuthenticated, tenantContext, async (req:any,res)=>{
+    try {res.json(await operations.read('quickbooks.submission_result',staffActorFromRequest(req),{id:req.params.id}));}
+    catch(error){res.status(error instanceof StaffOperationError?error.status:500).json({error:'Submission unavailable'});}
+  });
   const base = '/api/integrations/quickbooks';
   operations.register(defineStaffRead({ ...admin, id: 'quickbooks.status', description: 'Check QuickBooks connection and health without returning OAuth diagnostics.',
     input: z.object({}).strict(), transports: [{ method: 'GET', path: `${base}/status` }],
@@ -535,18 +541,7 @@ export function registerQuickBooksRoutes(
       const organizationId = getRequestOrganizationId(req);
       const { status, limit = 50 } = req.query;
 
-      // Filter jobs by organizationId
-      const conditions = [eq(accountingSyncJobs.organizationId, organizationId)];
-      if (status) {
-        conditions.push(eq(accountingSyncJobs.status, status));
-      }
-
-      const jobs = await db
-        .select()
-        .from(accountingSyncJobs)
-        .where(and(...conditions))
-        .orderBy(desc(accountingSyncJobs.createdAt))
-        .limit(parseInt(limit as string, 10));
+      const jobs = await listJobs(organizationId,status,Math.max(1,Math.min(100,Number(limit)||50)));
 
       res.json({ jobs });
     } catch (error: any) {
@@ -562,22 +557,12 @@ export function registerQuickBooksRoutes(
   app.get('/api/integrations/quickbooks/jobs/:id', isAuthenticated, tenantContext, isAdminOrOwner, async (req: any, res) => {
     try {
       const organizationId = getRequestOrganizationId(req);
-      const [job] = await db
-        .select()
-        .from(accountingSyncJobs)
-        .where(and(
-          eq(accountingSyncJobs.id, req.params.id),
-          eq(accountingSyncJobs.organizationId, organizationId)
-        ))
-        .limit(1);
-
-      if (!job) {
-        return res.status(404).json({ error: 'Job not found' });
-      }
+      const job = await jobDetail(organizationId,req.params.id);
 
       res.json({ job });
     } catch (error: any) {
       console.error('[QB Job Detail] Error:', error);
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ error: error.message });
       res.status(500).json({ error: 'Failed to fetch job' });
     }
   });
@@ -621,7 +606,7 @@ export function registerQuickBooksRoutes(
       }
 
       // Otherwise, trigger the legacy job processor (non-blocking)
-      syncWorker.triggerJobProcessing().catch((error) => {
+      syncWorker.triggerJobProcessing(organizationId).catch((error) => {
         console.error('[QB Manual Trigger] Error:', error);
       });
 

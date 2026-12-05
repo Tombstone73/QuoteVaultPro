@@ -5,7 +5,7 @@
 
 import { db } from '../db';
 import { accountingSyncJobs } from '../../shared/schema';
-import { eq } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import * as qbService from '../quickbooksService';
 import { getWorkerIntervalOverride, logWorkerTick } from './workerGates';
 
@@ -97,7 +97,7 @@ async function processSyncJob(job: any): Promise<void> {
 /**
  * Poll for pending sync jobs and process them
  */
-async function pollAndProcessJobs(): Promise<void> {
+async function pollAndProcessJobs(organizationId?: string): Promise<void> {
   if (isRunning) {
     console.log('[Sync Worker] Already processing jobs, skipping poll');
     return;
@@ -112,7 +112,7 @@ async function pollAndProcessJobs(): Promise<void> {
     const pendingJobs = await db
       .select()
       .from(accountingSyncJobs)
-      .where(eq(accountingSyncJobs.status, 'pending'))
+      .where(and(eq(accountingSyncJobs.status, 'pending'),organizationId === undefined ? undefined : eq(accountingSyncJobs.organizationId,organizationId)))
       .limit(10); // Process up to 10 jobs per poll
 
     if (pendingJobs.length === 0) {
@@ -143,7 +143,7 @@ async function pollAndProcessJobs(): Promise<void> {
 /**
  * Start the background worker
  */
-export function startSyncWorker(): void {
+export function startSyncWorker(recoverSubmissions?:()=>Promise<void>): void {
   if (workerInterval) {
     console.log('[Sync Worker] Worker already running');
     return;
@@ -153,13 +153,14 @@ export function startSyncWorker(): void {
   console.log(`[Sync Worker] Starting worker (poll interval: ${intervalMs}ms)`);
 
   // Run immediately on start
-  pollAndProcessJobs().catch((error) => {
+  const tick=async()=>{await pollAndProcessJobs();await recoverSubmissions?.();};
+  tick().catch((error) => {
     console.error('[Sync Worker] Error in initial poll:', error);
   });
 
   // Then poll on interval
   workerInterval = setInterval(() => {
-    pollAndProcessJobs().catch((error) => {
+    tick().catch((error) => {
       console.error('[Sync Worker] Error in scheduled poll:', error);
     });
   }, intervalMs);
@@ -197,7 +198,8 @@ export function getWorkerStatus(): {
 /**
  * Manually trigger job processing (useful for testing or manual triggers)
  */
-export async function triggerJobProcessing(): Promise<void> {
+export async function triggerJobProcessing(organizationId: string): Promise<void> {
+  if (!organizationId?.trim()) throw new Error('Organization required for manual sync');
   console.log('[Sync Worker] Manual trigger requested');
-  await pollAndProcessJobs();
+  await pollAndProcessJobs(organizationId);
 }

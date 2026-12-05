@@ -1,13 +1,23 @@
 import express from 'express';
+import request from 'supertest';
 import { expect, jest, test } from '@jest/globals';
 import { staffOperationsFor } from '../operations';
+import { withOperationalEventScope } from '../services/operationalDependencyEvents';
 
 const privateValue = 'not-for-staff-intent';
 const enqueue = jest.fn(async (..._args: unknown[]) => undefined);
 const update = jest.fn(async (..._args: unknown[]) => ({ epsLiveApiKey: privateValue }));
 const manager = { organizationId: 'tenant-a', userId: 'staff-a', organizationRole: 'admin', permissions: [] };
 const employee = { ...manager, organizationRole: 'employee' };
-const store = { select: () => ({ from: () => ({ where: () => ({ limit: () => [{ settings: {} }] }) }) }) };
+let role='admin', developer=false;
+const row={where:()=>row,innerJoin:()=>row,orderBy:()=>[{id:'local'}],limit:()=>[{settings:{},role,developer}]};
+let stagedPayload:unknown;
+const inserted=jest.fn((v:{payloadJson:unknown})=>{stagedPayload=v.payloadJson;return {returning:async()=>[{id:'submission'}]};});
+const set=jest.fn((_value:unknown)=>({where:()=>({returning:async()=>[{payload:stagedPayload}]})}));
+const store = { select: () => ({ from: () => row }),insert:()=>({values:inserted}),update:()=>({set}) };
+const customerLookup=jest.fn(async (..._args:unknown[])=>({raw:privateValue}));
+const queueRows=jest.fn(async (..._args:unknown[])=>({page:1,pageSize:25,totalCount:1,totalPages:1,items:[{id:'local',resourceType:'invoice',queueState:'queued',eligibility:'syncable',lastError:privateValue,paymentReference:privateValue}]}));
+const localQueue=jest.fn(async (..._args:unknown[])=>({requested:1,queued:1,skipped:0,rejected:0,results:[privateValue]}));
 jest.unstable_mockModule('../db', () => ({ db: store }));
 jest.unstable_mockModule('../tenantContext', () => ({ getRequestOrganizationId: (req: { organizationId: string }) => req.organizationId }));
 jest.unstable_mockModule('../middleware/requireDeveloperAccess', () => ({ requireDeveloperAccess: jest.fn() }));
@@ -15,17 +25,18 @@ jest.unstable_mockModule('../quickbooksService', () => ({
   getQuickBooksCustomerMigrationSourceStatus: async () => ({ state: 'connected', connected: true, lastOAuthErrorDescription: privateValue }),
   getActiveConnection: async () => ({ id: 'connection-a', companyId: privateValue, refreshToken: privateValue }),
   queueSyncJobsForOrganization: enqueue,
+  fetchQBCustomerForInspection:customerLookup,
 }));
 jest.unstable_mockModule('../workers/syncProcessor', () => ({}));
-jest.unstable_mockModule('../services/quickbooksSyncQueueWorker', () => Object.fromEntries(['getQuickBooksSyncStabilityWindowMs', 'enqueueSelectedQuickBooksSyncForOrg', 'getQuickBooksSyncQueueCountsForOrg', 'listQuickBooksSyncQueueItemsForOrg', 'runSelectedQuickBooksSyncForOrg', 'runQuickBooksSyncWorkerForOrg'].map(key => [key, jest.fn()])));
+jest.unstable_mockModule('../services/quickbooksSyncQueueWorker', () => ({getQuickBooksSyncStabilityWindowMs:jest.fn(),enqueueSelectedQuickBooksSyncForOrg:localQueue,getQuickBooksSyncQueueCountsForOrg:jest.fn(),listQuickBooksSyncQueueItemsForOrg:queueRows,runSelectedQuickBooksSyncForOrg:jest.fn(),runQuickBooksSyncWorkerForOrg:jest.fn()}));
 jest.unstable_mockModule('../services/payments/paymentProvider.service', () => ({
   getLocalPaymentConfiguration: async () => ({ revision: 'r1', configuredProvider: 'none' }),
   updatePaymentSettings: update, createHostedSession: jest.fn(), recordHostedResult: jest.fn(), getPaymentSettings: jest.fn(), PaymentProviderError: Error,
 }));
 
-async function registry() {
-  const app = express();
-  const middleware = { isAuthenticated: jest.fn(), tenantContext: jest.fn(), isAdminOrOwner: jest.fn() };
+async function registry(app=express()) {
+  const next = (req:any,_res:any,next:()=>void)=>{req.organizationId='tenant-a';next();};
+  const middleware = { isAuthenticated: next, tenantContext: next, isAdminOrOwner: next };
   (await import('../routes/quickbooks.routes')).registerQuickBooksRoutes(app, middleware);
   (await import('../routes/paymentProvider.routes')).registerPaymentProviderRoutes(app, middleware);
   return staffOperationsFor(app);
@@ -34,9 +45,49 @@ async function registry() {
 test('discovery excludes OAuth, hosted handoffs and internal worker; QuickBooks status never returns diagnostics', async () => {
   const ops = await registry();
   expect((await ops.discover(employee)).map(o => o.id)).toEqual(['payments.provider_configuration']);
-  expect((await ops.discover(manager)).map(o => o.id)).toEqual(['payments.provider_configuration', 'payments.update_provider_configuration', 'quickbooks.queue_pull', 'quickbooks.queue_push', 'quickbooks.status']);
+  const ids=(await ops.discover(manager)).map(o => o.id);
+  expect(ids).toEqual(expect.arrayContaining(['quickbooks.queue_pull','quickbooks.queue_push','quickbooks.status','quickbooks.import_invoices','quickbooks.enqueue_selected','quickbooks.trigger']));
+  expect(ids.join(' ')).not.toMatch(/oauth|auth_url|callback|debug_/);
   expect(JSON.stringify(await ops.read('quickbooks.status', manager, {}))).not.toContain(privateValue);
   await expect(ops.read('quickbooks.status', employee, {})).rejects.toThrow('unavailable');
+});
+
+test('native queue and dispatch use the same tenant source; only safe queue fields reach dispatch',async()=>{
+  const app=express(),ops=await registry(app);
+  const response=await request(app).get('/api/integrations/quickbooks/queue/items?view=queued');
+  const result=await ops.readWithReceipt('quickbooks.queue_items',manager,{view:'queued'});
+  expect(response.body.data.items[0].id).toBe('local');
+  expect(result.data).toMatchObject({items:[{id:'local',queueState:'queued'}]});
+  expect(JSON.stringify(result)).not.toContain(privateValue);
+  expect(queueRows.mock.calls.map(([i])=>(i as any).organizationId)).toEqual(['tenant-a','tenant-a']);
+  const input={items:[{id:'local',resourceType:'invoice'}]};
+  await ops.preview('quickbooks.enqueue_selected',manager,input);
+  expect(localQueue).not.toHaveBeenCalled();
+  expect(await ops.execute('quickbooks.enqueue_selected',manager,input,store as any)).toEqual({requested:1,queued:1,skipped:0,rejected:0});
+  expect(localQueue).toHaveBeenCalledWith({organizationId:'tenant-a',...input},store);
+});
+
+test('developer lookups recheck privilege after commit and never persist raw provider results',async()=>{
+  const ops=await registry(),id='quickbooks.debug_customer',input={customerId:'123'};
+  await expect(ops.preview(id,manager,input)).rejects.toThrow('unavailable');
+  try {
+    developer=true;
+    expect(JSON.stringify(await ops.preview(id,employee,input))).not.toContain(privateValue);
+    expect(inserted).not.toHaveBeenCalled();
+    await expect(withOperationalEventScope(async()=>{
+      await ops.execute(id,employee,input,store as any);
+      throw new Error('Commit aborted');
+    })).rejects.toThrow('Commit aborted');
+    expect(inserted).toHaveBeenCalledWith(expect.objectContaining({organizationId:'tenant-a',status:'processing'}));
+    expect(customerLookup).not.toHaveBeenCalled();
+    expect(set).not.toHaveBeenCalled();
+    await withOperationalEventScope(async()=>{await ops.execute(id,employee,input,store as any);developer=false;});
+    expect(customerLookup).not.toHaveBeenCalled();
+    developer=true;await withOperationalEventScope(()=>ops.execute(id,employee,input,store as any));
+    expect(customerLookup).toHaveBeenCalledWith('tenant-a','123');
+    expect(set).toHaveBeenCalledWith(expect.objectContaining({status:'synced'}));
+    role='employee';await expect(ops.preview('quickbooks.enqueue_selected',manager,{items:[{id:'local',resourceType:'invoice'}]})).rejects.toThrow('unavailable');
+  }finally{developer=false;role='admin';}
 });
 
 test('review only proposes jobs; default push policy blocks even the writer; enqueue receives the canonical transaction', async () => {

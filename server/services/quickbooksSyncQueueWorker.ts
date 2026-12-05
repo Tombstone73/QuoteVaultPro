@@ -2,7 +2,9 @@ import { and, asc, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { resolveHistoricalArState } from '@shared/historicalArAuthority';
 import { importedHistoricalInvoiceSql } from '../lib/historicalArAuthoritySql';
 import { randomUUID } from "node:crypto";
-import { db } from "../db";
+import { db as defaultDb } from "../db";
+import type { StaffOperationTransaction } from '../operations';
+const db = defaultDb;
 import { withOperationalEventScope } from './operationalDependencyEvents';
 import { stageInvoiceTimestampChange } from './invoiceOperationalDependencies';
 import { paymentMethodFilterKey, staffPaymentMethodDefinitions } from '@shared/paymentMethodCatalog';
@@ -961,7 +963,7 @@ export async function runSelectedQuickBooksSyncForOrg(params: {
 export async function enqueueSelectedQuickBooksSyncForOrg(params: {
   organizationId: string;
   items: Array<{ id: string; resourceType: 'invoice' | 'payment' }>;
-}): Promise<QuickBooksEnqueueSelectedResult> {
+}, db: typeof defaultDb | StaffOperationTransaction = defaultDb): Promise<QuickBooksEnqueueSelectedResult> {
   const unique = Array.from(new Map(params.items.map((item) => [`${item.resourceType}:${item.id}`, item])).values());
   const result: QuickBooksEnqueueSelectedResult = { requested: unique.length, queued: 0, skipped: 0, rejected: 0, results: [] };
 

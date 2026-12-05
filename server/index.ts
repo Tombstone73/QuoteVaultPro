@@ -337,7 +337,7 @@ process.on('uncaughtException', (error) => {
         );
         if (qbSyncEnabled) {
           console.log('[Server] Starting QuickBooks sync worker...');
-          startSyncWorker();
+          startSyncWorker(app.locals.recoverQuickBooksSubmissions);
         }
 
         // QB Queue Worker (invoice/payment outbox sync)
