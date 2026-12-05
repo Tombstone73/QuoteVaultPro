@@ -29,8 +29,26 @@ group('procurement',['server/services/purchasing/vendorDocumentStage.ts','client
 group('prepressFiles',['server/operations/prepressOriginals.ts','client/src/pages/PrepressProductionPageV2.tsx'],'4c5991dcfad97ed65c091f7052cd8f7664b55ea7016e99254d935ceac580d72d',[
   ['POST /api/prepress/line-item/:lineItemId/staged-original','Prepress upload control submits an original. Staging stores bytes and rotates a scoped receipt only; the separate protected upload/replace changes the line relationship.'],
 ]);
+group('orders',['client/src/pages/order-traveler.tsx','client/src/hooks/useProduction.ts'],'119dfa9dff141f56fcf29fbb7eaa33ad3c73a802a1ee31b498cefb82b7fff3c9',[
+  ['POST /api/orders/:orderId/traveler-print','Telemetry: Print Traveler calls window.print(), then fire-and-forget logTravelerPrint. The scoped POST inserts PRINT audit history for opening the dialog; it neither sends a print job nor proves paper was printed.'],
+]);
 
 // A fresh census supplies the source loader, including its in-memory mutation overrides.
+// These are positive effect witnesses, never exclusions or shared-dispatch proof.
+const connectionEffects = [
+  ['quickbooks','GET /api/integrations/quickbooks/callback','quickbooksService.exchangeCodeForTokens','persist the authoritative QuickBooks realm connection'],
+  ['fulfillment','GET /api/integrations/ups/callback','completeUpsAuthorization','consume pending authorization and persist UPS credentials'],
+  ['inboundOrders','GET /api/inbound-orders/email/mailboxes/gmail/callback','emailMailboxSettingsService.connectGmailMailbox','connect or reconnect the selected inbound mailbox'],
+  ['email','GET /api/email/google/callback','storage.upsertGmailConnection','persist the organization sender connection'],
+  ['chatGptConnection','GET /api/ai/connections/chatgpt/oauth/login','ory.acceptOAuth2LoginRequest','authenticate the personal provider challenge using the existing staff session'],
+  ['chatGptConnection','GET /api/ai/connections/chatgpt/oauth/consent','ory.getOAuth2ConsentRequest','display personal consent scopes and establish a CSRF-bound pending choice'],
+  ['chatGptConnection','POST /api/ai/connections/chatgpt/oauth/consent','ory.acceptOAuth2ConsentRequest','accept or reject a personal provider access grant'],
+];
+export function attendedEffect(file,row) {
+  const match=connectionEffects.find(([route,key,call])=>file===`server/routes/${route}.routes.ts` && `${row.method} ${row.path}`===key && row.handlerEvidence.calls.includes(call));
+  return match && `conditional attended authorization: ${match[3]}; no dispatch credit`;
+}
+
 // Missing, shadowed, renamed or changed source leaves the existing semantic gap intact.
 export function transferReviews(routes, load) {
   const matches = new Map();

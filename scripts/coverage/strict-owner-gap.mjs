@@ -15,6 +15,7 @@ export function ownerGaps(inventory,rows,ui,mounted,tx=[]){
     if(!ops.length&&nonStaff.has(other?.disposition))labels.push('reviewed non-business or nonstaff transport');
     else if(r.category==='platform-only')labels.push('platform actor, not tenant grant');
     else if(!ops.length&&r.category==='alias')labels.push('same-handler alias; inspect primary binding');
+    else if(!r.live&&ops.some(o=>o.id==='organization.diagnostics.customer_linkage')&&r.why?.startsWith('DEV only:'))labels.push('conditional DEV tenant diagnostic; standard mount cannot prove dispatch');
     else if(!r.declared.length){
       if(ops.length)labels.push('missing staff contract binding');
       else if(!other||other.disposition==='unresolved')labels.push('unclassified handler; investigate before assigning work');

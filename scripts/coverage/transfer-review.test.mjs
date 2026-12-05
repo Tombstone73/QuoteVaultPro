@@ -35,3 +35,35 @@ test('no inheritance by shadow, alias, sibling endpoint or another registrar',()
     assert.equal(transferReviews(candidates,read).size,0);
   }
 });
+test('provider effect under an OAuth callback is not ceremony, nor is a lookalike route',()=>{
+  const row={method:'GET',path:'/api/email/google/callback',at:'server/routes/email.routes.ts:224',guards:[],handlerEvidence:{calls:['oauth2Client.getToken','storage.upsertGmailConnection'],literalCalls:[]}};
+  const lookalike={...row,path:'/api/another/callback'};
+  const i=semanticInventory({routes:[row,lookalike],uiRequests:[],issues:[]},[]);
+  assert.equal(reviewedExclusions(i).size,0);
+  assert.match(i.remainder[0].disposition,/persist the organization sender connection/);
+  assert.equal(i.remainder[1].disposition,'unresolved');
+});
+test('traveler telemetry loses exclusion if the UI or native effect changes',()=>{
+  for (const [path,file,from,to] of [
+    ['/api/orders/:orderId/traveler-print','server/routes/orders.routes.ts','actionType: "PRINT"','actionType: "QUEUE_PRINT_JOB"'],
+    ['/api/orders/:orderId/traveler-print','client/src/pages/order-traveler.tsx','if (orderId) void logTravelerPrint(orderId);','await queuePrintOrder(orderId);'],
+  ]) {
+    const row=routes.find(r=>r.path===path),source=read(file),changed=source.replace(from,to);
+    assert.notEqual(source,changed);
+    assert.equal(transferReviews([row],read).size,1);
+    assert.equal(transferReviews([row],f=>f===file?changed:read(f)).size,0);
+  }
+});
+test('grouped checkout validation remains an open intent, including if it gains an initiation effect',()=>{
+  const row={method:'POST',path:'/api/portal/payments/stripe/validate',at:'server/routes/portal.routes.ts:425',guards:['authorizeStaffPreviewPayment'],handlerEvidence:{calls:['portalPost(validatePortalGroupedStripePayment)'],literalCalls:[]}};
+  const file='server/services/billing/groupedStripePaymentOperations.ts',source=read(file);
+  const mutated=source.replace('const expected = stripeBatchExpectedBalances','await initiateGroupedStripePayment(input); const expected = stripeBatchExpectedBalances');
+  assert.notEqual(mutated,source);
+  for(const body of [source,mutated]) {
+    const transfers=transferReviews([row],f=>f===file?body:read(f));
+    assert.equal(transfers.size,0);
+    const i=semanticInventory({routes:[row],uiRequests:[],issues:[],transfers},[]);
+    assert.deepEqual(i.operations.map(o=>o.semanticId),['portal.preview.grouped_validate']);
+    assert.equal(reviewedExclusions(i).size,0);
+  }
+});

@@ -6,6 +6,7 @@ import {classify} from './check-staff-surface.mjs';
 import {reviewed} from './native-intents.mjs';
 import {reviewedHandler} from './reviewed-handlers.mjs';
 import {reviewedDisposition} from './review-dispositions.mjs';
+import {attendedEffect} from './transfer-review.mjs';
 
 const normalize = k => k.replace(/:[\w]+/g, ':param');
 const keyOf = (file, transport) => `${file}#${transport}`;
@@ -43,13 +44,11 @@ export function semanticInventory(source, definitions = reviewed) {
       let disposition='unresolved';
       if(row.refusal) disposition='fixed refusal';
       else if(file.endsWith('/localBridge.routes.ts') && row.guards.includes('bridgeAuth')) disposition='machine-authenticated local agent';
-      else if(row.handlerEvidence.calls.some(fn=>['quickbooksService.exchangeCodeForTokens','completeUpsAuthorization','oauth2Client.getToken','emailMailboxSettingsService.connectGmailMailbox'].includes(fn)) && row.path.endsWith('/callback')) disposition='provider OAuth callback';
       else if(file.endsWith('/aiReports.routes.ts') && row.handlerEvidence.calls.includes('sharingService.resolvePublic')) disposition='public bearer report retrieval';
       else if(row.handlerEvidence.calls.includes('assertStage18PDevFixtureAccess')) disposition='developer fixture; conditional nonproduction';
       else if(file.endsWith('/operationalSummary.routes.ts') && row.handlerEvidence.calls.includes('operationalCountCoordinator.subscribe')) disposition='event transport subscription';
       else if(file.endsWith('/customerPortalAccess.routes.ts') && row.handlerEvidence.calls.some(f=>['previewCustomerPortalInvite','acceptCustomerPortalInvite','requestCustomerPortalAccess'].includes(f))) disposition='public portal onboarding';
       else if(file.endsWith('/guestInvoicePayment.routes.ts') && row.handlerEvidence.calls.some(f=>/^(getGuest|createGuest|validateGuest|confirmGuest)/.test(f))) disposition='guest-token invoice access or payment';
-      else if(file.endsWith('/chatGptConnection.routes.ts') && row.handlerEvidence.calls.some(f=>f.startsWith('ory.') && f.includes('OAuth2'))) disposition='OAuth handoff or consent protocol';
       else if(classification==='platform-only') disposition='conditional platform operation requires semantic review: '+evidence;
       else if(file.endsWith('/platform.ts') && row.handlerEvidence.calls.includes('bootstrapPlatformAdmin') && row.handlerEvidence.calls.includes('timingSafeTokenMatch')) disposition='one-time token-bound platform bootstrap; not an organization role';
       else if(file.endsWith('/platform.ts') && row.handlerEvidence.calls.includes('bcrypt.compare') && row.handlerEvidence.literalCalls.includes('from:authIdentities')) disposition='password reauthentication; no platform role granted';
@@ -68,7 +67,7 @@ export function semanticInventory(source, definitions = reviewed) {
       else if(portal && row.guards.includes('authorizeStaffPreviewPayment')) disposition='conditional staff preview payment';
       else if(portal && (row.guards.includes('...portalPricingPreviewMiddlewares') || (row.method==='GET' && row.guards.includes('denyStaffPreviewMutations')))) disposition='conditional staff preview read';
       else if(portal && row.guards.includes('denyStaffPreviewMutations') && ['POST','PUT','DELETE','PATCH'].includes(row.method)) disposition='customer mutation; staff preview denied';
-      if(disposition==='unresolved')disposition=reviewedDisposition(file,row)??disposition;
+      if(disposition==='unresolved')disposition=attendedEffect(file,row)??reviewedDisposition(file,row)??disposition;
       remainder.push({transport,nativeOwner:file,at:row.at,classification,evidence,disposition,handler:row.handlerEvidence,guards:row.guards,ui,ambiguous:rule.ambiguous});
       continue;
     }

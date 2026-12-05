@@ -18,6 +18,8 @@ export function loopMounts(scope,receiver,source){
   function module(sf){if(modules.has(sf))return modules.get(sf);const env=new Map();modules.set(sf,env);bind(sf.statements,env);
     for(const s of sf.statements)if(ts.isImportDeclaration(s))for(const e of s.importClause?.namedBindings?.elements??[]){const name=(e.propertyName??e.name).text,mod=s.moduleSpecifier.text;
       env.set(e.name.text,lazy(()=>{const resolved=path.posix.join(path.posix.dirname(sf.fileName),mod);if(['defineStaffRead','defineStaffProtected'].includes(name)&&/^server\/operations(?:\/index)?$/.test(resolved))return {constructorName:name};if(!mod.startsWith('.'))unsupported(s);return module(source(resolved+'.ts')).get(name)();}));}
+    for(const s of sf.statements)if(ts.isImportDeclaration(s)&&s.importClause?.namedBindings&&ts.isNamespaceImport(s.importClause.namedBindings)&&s.moduleSpecifier.text.startsWith('.')){
+      const ns=s.importClause.namedBindings.name.text;env.set(ns,lazy(()=>{const target=source(path.posix.join(path.posix.dirname(sf.fileName),s.moduleSpecifier.text)+'.ts'),e=module(target),obj=Object.create(null);for(const [k,get]of e)if(target.statements.some(st=>st.modifiers?.some(m=>m.kind===ts.SyntaxKind.ExportKeyword)&&(st.name?.text===k||st.declarationList?.declarations.some(d=>d.name.text===k))))Object.defineProperty(obj,k,{enumerable:true,get});return obj;}));}
     return env;
   }
   function prop(obj,key){if(!obj||!Object.hasOwn(obj,key))throw Error('unresolved property '+key);return obj[key];}
@@ -54,10 +56,13 @@ export function loopMounts(scope,receiver,source){
   }
   const base=new Map(module(scope.getSourceFile()));bind(scope.body?.statements??[],base);
   const readsTransport=n=>ts.isElementAccessExpression(n)&&ts.isPropertyAccessExpression(n.expression)&&n.expression.name.text==='transports'&&n.argumentExpression?.getText()==='0'||!!ts.forEachChild(n,readsTransport);
-  for(const loop of scope.body?.statements??[]){if(!ts.isForOfStatement(loop)||!ts.isBlock(loop.statement)||!readsTransport(loop.statement))continue;
+  for(const loop of scope.body?.statements??[]){if(!ts.isForOfStatement(loop)||!ts.isBlock(loop.statement))continue;
+    const formLoop=ts.isCallExpression(loop.expression)&&loop.expression.expression.getText()==='Object.values'&&ts.isPropertyAccessExpression(loop.expression.arguments[0]??{})&&loop.expression.arguments[0].name.text==='forms';
+    if(!readsTransport(loop.statement)&&!formLoop)continue;
     handled.add(loop);const start=sites.length;try{
       const binding=loop.initializer.declarations?.[0]?.name,tuple=binding&&ts.isArrayBindingPattern(binding),input=new Map(base),guardsByName=new Map();
       if(!binding||!(loop.initializer.flags&ts.NodeFlags.Const))unsupported(loop.initializer);
+      if(formLoop){for(const s of scope.body.statements){if(s===loop)break;if(ts.isVariableStatement(s)&&s.declarationList.flags&ts.NodeFlags.Const)for(const d of s.declarationList.declarations)if(ts.isObjectBindingPattern(d.name)&&scope.parameters.some(p=>p.name.getText()===d.initializer?.getText()))for(const e of d.name.elements)if(ts.isIdentifier(e.name)&&!e.dotDotDotToken&&!e.initializer)input.set(e.name.text,()=>e.name.text);}}
       if(tuple){
         if(binding.elements.length!==2||binding.elements.some(e=>!ts.isBindingElement(e)||!ts.isIdentifier(e.name)||e.initializer||e.dotDotDotToken))unsupported(binding);
         // Only literal [operation, [guard,...]] rows; no mutable policy arrays or arbitrary spread iterables.
@@ -86,12 +91,13 @@ export function loopMounts(scope,receiver,source){
           const guards=args.flatMap(a=>{if(tuple){const spread=ts.isSpreadElement(a),arg=spread?a.expression:a;if(!ts.isIdentifier(arg)||spread&&arg.text!==binding.elements[1].name.text)unsupported(a);
               const guards=spread?val(arg,env):[val(arg,env)];if(!Array.isArray(guards)||guards.some(v=>![...guardsByName.values()].includes(v)))unsupported(a);return guards.map(v=>v.guard);}
             if(!ts.isSpreadElement(a))return [a.getText()];const g=a.expression;
+            if(formLoop){const actual=val(g,env);if(!Array.isArray(actual)||actual.some(v=>typeof v!=='string'))unsupported(g);return actual;}
             const projected=new Map(env);for(const p of scope.parameters)if(ts.isObjectBindingPattern(p.name))for(const e of p.name.elements)projected.set(e.name.getText(),()=>e.name.getText());
             for(const s of scope.body.statements)if(ts.isVariableStatement(s))for(const d of s.declarationList.declarations)if(ts.isObjectBindingPattern(d.name)&&scope.parameters.some(p=>p.name.getText()===d.initializer?.getText()))for(const e of d.name.elements)projected.set(e.name.getText(),()=>e.name.getText());
             // A local policy array may close over middleware parameters.
             if(ts.isIdentifier(g)&&loop.statement.statements.some(s=>ts.isVariableStatement(s)&&s.declarationList.declarations.some(d=>d.name.getText()===g.text)))bind(loop.statement.statements.filter(ts.isVariableStatement),projected);
             return val(g,projected);});
-          for(const p of [paths].flat()){if(typeof p!=='string'||!p.startsWith('/'))unsupported(s);sites.push({method:method.toUpperCase(),path:p,at:loc(n),allocation:route?.at??loc(n),handler:candidate.fn,guards,expectedStack:tuple?[...guards,candidate.fn.name?.text??'<anonymous>']:undefined,effects:item.effects??[],effectAt:item.effectAt,callback:ts.isCallExpression(handler)?handler.arguments.find(ts.isArrowFunction):null});}
+          for(const p of [paths].flat()){if(typeof p!=='string'||!p.startsWith('/'))unsupported(s);sites.push({method:method.toUpperCase(),path:p,at:loc(n),allocation:route?.at??loc(n),handler:candidate.fn,guards,expectedStack:tuple||formLoop?[...guards,candidate.fn.name?.text??'<anonymous>']:undefined,effects:item.effects??[],effectAt:item.effectAt,callback:ts.isCallExpression(handler)?handler.arguments.find(ts.isArrowFunction):null});}
         }
         const skip={};try{statement(loop.statement);}catch(e){if(e!==skip)throw e;}
       }

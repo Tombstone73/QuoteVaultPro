@@ -4,6 +4,7 @@ import ts from 'typescript';
 import {nativeProxyTracer} from './native-proxy.mjs';
 import {adapterDecision} from './adapter-decisions.mjs';
 import {loopMounts} from './loop-mounts.mjs';
+import {createUiEventAnalyzer} from './ui-event-analysis.mjs';
 
 const walk = (node, visit) => { visit(node); ts.forEachChild(node, child => walk(child, visit)); };
 const text = n => n?.getText().replace(/\s+/g, ' ') ?? '';
@@ -12,38 +13,15 @@ const loc = n => `${n.getSourceFile().fileName}:${line(n)}`;
 const verbs = /^(get|post|put|patch|delete|all|head|options)$/;
 const unwrap = n => n && (ts.isAsExpression(n) || ts.isParenthesizedExpression(n)) ? unwrap(n.expression) : n;
 
-// Resolve only same-file, uniquely bound handlers. A state setter is evidence about the
-// immediate action, not proof that a downstream effect never persists a change.
-function eventEvidence(sf) {
-  const defs = new Map(), setters = new Map(), forms=new Map();
+function formSpreadEvidence(sf) {
+  const forms=new Map();
   function add(map,k,v) { map.set(k,map.has(k) ? null : v); }
   walk(sf,n => {
-    if (ts.isFunctionDeclaration(n) && n.name) add(defs,n.name.text,n.body);
     if (!ts.isVariableDeclaration(n) || !n.initializer) return;
-    if (ts.isIdentifier(n.name)) add(defs,n.name.text,n.initializer);
     if(ts.isIdentifier(n.name)&&ts.isCallExpression(n.initializer)&&text(n.initializer.expression)==='useForm'&&sf.statements.some(s=>ts.isImportDeclaration(s)&&s.moduleSpecifier.text==='react-hook-form'&&s.importClause?.namedBindings?.elements?.some(e=>e.name.text==='useForm')))add(forms,n.name.text,n);
-    if (ts.isArrayBindingPattern(n.name) && ts.isCallExpression(n.initializer) && /^(React\.)?useState$/.test(text(n.initializer.expression)) && n.name.elements[1]) add(setters,text(n.name.elements[1].name),loc(n));
   });
   const formRef=(name,n)=>{const d=forms.get(name);if(!d)return null;for(let p=n;p;p=p.parent){if(ts.isFunctionLike(p)&&p.parameters.some(v=>text(v.name)===name))return null;if(p===d.parent.parent.parent)return loc(d);}return null;};
-  const evidence=attr => {
-    let e=attr.initializer?.expression;
-    if (!e) return null;
-    if(ts.isArrowFunction(e)&&ts.isBlock(e.body)&&e.body.statements.length===0)return ['no-op','empty callback'];
-    if(ts.isArrowFunction(e)&&e.parameters.length===1){const param=text(e.parameters[0].name),body=e.body;
-      if(ts.isCallExpression(body)&&ts.isPropertyAccessExpression(body.expression)&&text(body.expression.expression)===param&&['preventDefault','stopPropagation'].includes(body.expression.name.text)&&!body.arguments.length)return ['event-control',body.expression.name.text];}
-    if(ts.isCallExpression(e)&&ts.isPropertyAccessExpression(e.expression)&&e.expression.name.text==='handleSubmit'&&formRef(text(e.expression.expression),e))return ['unresolved-form-submit',text(e.arguments[0]),formRef(text(e.expression.expression),e)];
-    if (ts.isIdentifier(e) && setters.get(e.text)) return ['state-setter',setters.get(e.text)];
-    if (ts.isIdentifier(e)) e=defs.get(e.text);
-    if (!e) return null;
-    const calls=[], refs=[];
-    walk(e,n => { if(ts.isCallExpression(n)) { calls.push(text(n.expression)); if (/^(apiRequest|fetch|apiFetch|apiFetchBlob)$/.test(text(n.expression))) refs.push([uiTransport(n),loc(n)]); } });
-    if (refs.length) return ['request-in-handler',refs];
-    if (calls.length === 1 && setters.get(calls[0])) return ['state-setter',setters.get(calls[0])];
-    if(calls.length===1&&/^[\w$]+\.setValue$/.test(calls[0])&&formRef(calls[0].split('.')[0],e)&&ts.isArrowFunction(e)&&ts.isCallExpression(e.body)&&text(e.body.expression)===calls[0])return ['local-form-edit',calls[0],formRef(calls[0].split('.')[0],e)];
-    const mutations=calls.filter(x=>/\.mutate(Async)?$/.test(x));
-    if (mutations.length) return ['mutation-trigger',mutations];
-    return null;
-  };evidence.spread=n=>{const e=n.expression;if(ts.isCallExpression(e)&&ts.isPropertyAccessExpression(e.expression)&&e.expression.name.text==='register'&&ts.isStringLiteralLike(e.arguments[0]??{})&&e.arguments.slice(1).every(a=>ts.isObjectLiteralExpression(a)&&a.properties.every(p=>ts.isPropertyAssignment(p)&&['required','valueAsNumber','min','max'].includes(text(p.name))&&[ts.SyntaxKind.TrueKeyword,ts.SyntaxKind.FalseKeyword,ts.SyntaxKind.NumericLiteral,ts.SyntaxKind.StringLiteral].includes(p.initializer.kind)))){const at=formRef(text(e.expression.expression),e);if(at)return ['form-field-binding',e.arguments[0].text,at];}return null;};return evidence;
+  return n=>{const e=n.expression;if(ts.isCallExpression(e)&&ts.isPropertyAccessExpression(e.expression)&&e.expression.name.text==='register'&&ts.isStringLiteralLike(e.arguments[0]??{})&&e.arguments.slice(1).every(a=>ts.isObjectLiteralExpression(a)&&a.properties.every(p=>ts.isPropertyAssignment(p)&&['required','valueAsNumber','min','max'].includes(text(p.name))&&[ts.SyntaxKind.TrueKeyword,ts.SyntaxKind.FalseKeyword,ts.SyntaxKind.NumericLiteral,ts.SyntaxKind.StringLiteral].includes(p.initializer.kind)))){const at=formRef(text(e.expression.expression),e);if(at)return ['form-field-binding',e.arguments[0].text,at];}return null;};
 }
 
 function uiTransport(call) {
@@ -111,12 +89,19 @@ export function census(root, overrides = new Map(), { semantic = false } = {}) {
     }
     return [];
   }
-  function scan(file, name = '', receiver = 'app') {
-    const key = `${file}#${name}:${receiver}`;
+  function scan(file, name = '', receiver = 'app', caller) {
+    const key = `${file}#${name}:${receiver}`+(caller?'@'+loc(caller):'');
     if (visited.has(key)) return;
     visited.add(key);
     const sf = source(file), scope = name ? sf.statements.find(s => s.name?.text === name) : sf;
     if (!scope) { issues.push(`unresolved registrar ${key}`); return; }
+    // Instance-specific factory parameters. Resolve only literal call arguments and
+    // straight-line const paths; never derive a mount from operation metadata.
+    const argument=id=>caller?.arguments[scope.parameters.findIndex(p=>text(p.name)===id)];
+    function boundPath(n,depth=0){if(!n||depth>4)return;if(ts.isStringLiteralLike(n))return n.text;
+      if(ts.isBinaryExpression(n)&&n.operatorToken.kind===ts.SyntaxKind.PlusToken){const a=boundPath(n.left,depth+1),b=boundPath(n.right,depth+1);if(a!==undefined&&b!==undefined)return a+b;}
+      if(ts.isPropertyAccessExpression(n)){const obj=argument(text(n.expression));if(obj&&ts.isObjectLiteralExpression(obj)&&obj.properties.every(p=>!ts.isSpreadAssignment(p)&&!ts.isComputedPropertyName(p.name??{}))){const ps=obj.properties.filter(p=>text(p.name)===n.name.text);if(ps.length===1&&ts.isStringLiteralLike(ps[0].initializer??{}))return ps[0].initializer.text;}}
+      if(ts.isIdentifier(n)){const ds=scope.body.statements.filter(s=>ts.isVariableStatement(s)&&(s.declarationList.flags&ts.NodeFlags.Const)).flatMap(s=>[...s.declarationList.declarations]).filter(d=>text(d.name)===n.text);if(ds.length===1)return boundPath(ds[0].initializer,depth+1);}}
     const imports = new Map(), receivers = new Map([[receiver, ['']]]), arrays = new Map(), localFns=new Map();
     const remember = (name,fn) => localFns.set(name,localFns.has(name)?null:fn);
     for(const s of sf.statements) if(ts.isFunctionDeclaration(s) && s.name) remember(s.name.text,s);
@@ -125,6 +110,7 @@ export function census(root, overrides = new Map(), { semantic = false } = {}) {
       if(ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer && (ts.isArrowFunction(n.initializer)||ts.isFunctionExpression(n.initializer))) remember(n.name.text,n.initializer);
     });
     const guardText = (n, depth=0) => {
+      if(caller&&ts.isSpreadElement(n)){const arg=argument(text(n.expression));if(arg&&ts.isArrayLiteralExpression(arg)&&arg.elements.every(ts.isIdentifier))return arg.elements.map(text);issues.push(`${loc(n)} unresolved bound guards`);}
       if (depth<3 && ts.isSpreadElement(n) && arrays.has(text(n.expression))) return [text(n), ...arrays.get(text(n.expression)).elements.flatMap(g => guardText(g,depth+1))];
       return [text(n).slice(0,90)];
     };
@@ -157,12 +143,17 @@ export function census(root, overrides = new Map(), { semantic = false } = {}) {
         if (!methods.length || methods.includes('route')) issues.push(`${loc(n)} unresolved route registration: ${text(expr)}`);
         for (const method of methods.filter(m => verbs.test(m))) {
           if (method === 'get' && args.length === 1 && text(args[0]).match(/^["']env["']$/)) continue;
-          const paths = strings(args[0], sf);
+          if(caller&&(!ts.isArrowFunction(args.at(-1))||n.parent.parent!==scope.body)){issues.push(`${loc(n)} unresolved bound handler`);continue;}
+          const bound=caller?boundPath(args[0]):undefined;
+          const paths = caller?(bound===undefined?[]:[bound]):strings(args[0], sf);
+          if(caller&&!paths.length)issues.push(`${loc(n)} unresolved bound path`);
           for (const base of prefix) for (const p of paths.length ? paths : [`?${text(args[0])}`]) {
             const endpoint = `${base}${base && p === '/' ? '' : p}`;
             const guards = args.slice(1, -1).flatMap(a => guardText(a));
             const aliasOf = ts.isArrayLiteralExpression(args[0]) && p !== paths[0] ? `${method.toUpperCase()} ${base}${paths[0]}` : null;
             const row = { method: method.toUpperCase(), path: endpoint, at: loc(n), guards, handler: text(args.at(-1)).slice(0, 80), registrar: key, aliasOf };
+            if(caller){row.allocation=loc(n);row.expectedStack=[...guards,'<anonymous>'];row.boundAt=loc(caller);}
+            if(file==='server/routes/debug.routes.ts'&&scope.body?.statements.some(s=>s.end<n.pos&&ts.isIfStatement(s)&&text(s.expression).replace(/\s+/g,'')==="process.env.NODE_ENV!=='development'"&&ts.isReturnStatement(s.thenStatement)))row.developmentOnly=true;
             row.proxy=traceProxy(args.at(-1));
             const boundHandler=ts.isIdentifier(args.at(-1)) ? localFns.get(text(args.at(-1))) : null;
             const statements=(boundHandler ?? args.at(-1))?.body?.statements;
@@ -229,6 +220,7 @@ export function census(root, overrides = new Map(), { semantic = false } = {}) {
                 if (/^(?:[\w$]+\.)*[\w$]+$/.test(fn) && !/^(res\.|console\.|Array\.|Object\.|Number\.|String$|Boolean$|Number$|Date\.|getRequestOrganizationId$|getUserId$|assertInternalUser$)/.test(fn) && !/\.(parse|map|filter|trim|toLowerCase|json|status)$/.test(fn)) calls.add(fn);
               });
               row.handlerEvidence = { at:loc(boundHandler ?? handler), reference:ts.isIdentifier(handler) || ts.isCallExpression(handler) ? text(handler).slice(0,100) : 'inline', calls:[...calls].sort(), literalCalls:[...literalCalls].sort(), discriminators };
+              row.inlineEventTarget=ts.isArrowFunction(handler)||ts.isFunctionExpression(handler);
               row.adapterDecision=adapterDecision(file,`${row.method} ${row.path}`,handler.getText());
             }
             routes.push(row);
@@ -244,21 +236,22 @@ export function census(root, overrides = new Map(), { semantic = false } = {}) {
           if (!fs.existsSync(path.join(root, dest))) { issues.push(`${loc(n)} unresolved app consumer: ${called}`); continue; }
           const f = source(dest).statements.find(s => s.name?.text === fn);
           if (!f?.parameters?.[i]) { issues.push(`${loc(n)} unresolved app consumer: ${called}`); continue; }
-          scan(dest, fn, text(f.parameters[i].name));
+          scan(dest, fn, text(f.parameters[i].name),dest==='server/operations/paymentReadiness.ts'&&fn==='paymentReadinessCheck'?n:undefined);
         }
       }
     });
   }
   scan('server/index.ts');
+  const analyzeEvent=createUiEventAnalyzer({source,routes});
   // All application client sources, including components whose runtime reachability is unknown.
   function client(dir) {
     for (const e of fs.readdirSync(path.join(root, dir), { withFileTypes: true }).sort((a,b) => a.name.localeCompare(b.name, 'en'))) {
       const file = `${dir}/${e.name}`;
       if (e.isDirectory()) { if (!['tests','__tests__','__mocks__'].includes(e.name)) client(file); continue; }
       if (!/\.[jt]sx?$/.test(file) || /\.(test|spec|d)\.[jt]sx?$/.test(file)) continue;
-      const sf=source(file), evidence=eventEvidence(sf);
+      const sf=source(file), spreadEvidence=formSpreadEvidence(sf);
       walk(sf, n => {
-        if (ts.isJsxAttribute(n) && /^on[A-Z]/.test(text(n.name))) ui.push(['event', loc(n), text(n.parent.parent.tagName), text(n.name), text(n.initializer).slice(0, 120),evidence(n)]);
+        if (ts.isJsxAttribute(n) && /^on[A-Z]/.test(text(n.name))) ui.push(['event', loc(n), text(n.parent.parent.tagName), text(n.name), text(n.initializer).slice(0, 120),analyzeEvent(n)]);
         if (ts.isJsxAttribute(n) && text(n.parent.parent.tagName) === 'Route' && text(n.name) === 'path') ui.push(['page', loc(n), text(n.initializer)]);
         if (ts.isJsxAttribute(n) && /^(href|action|formAction)$/.test(text(n.name))) ui.push(['link',loc(n),text(n.name),text(n.initializer).slice(0,120)]);
         // Include API paths even in custom hooks, generated links, query keys and wrappers
@@ -284,7 +277,7 @@ export function census(root, overrides = new Map(), { semantic = false } = {}) {
             uiRequests.push({transport,at:loc(n),owner});
           }
         }
-        if (ts.isJsxSpreadAttribute(n)) ui.push(['spread',loc(n),text(n.expression).slice(0,120),evidence.spread(n)]);
+        if (ts.isJsxSpreadAttribute(n)) ui.push(['spread',loc(n),text(n.expression).slice(0,120),spreadEvidence(n)]);
       });
     }
   }

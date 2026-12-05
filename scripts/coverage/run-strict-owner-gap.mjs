@@ -11,7 +11,7 @@ const root=fileURLToPath(new URL('../../',import.meta.url));
 // Run the actual producer. Never accept caller-supplied receipts or use evidence
 // from a different checkout as proof. Producer creates and removes its own PG.
 const startDigest=nativeSiteSourceDigest();
-const source=census(root,new Map(),{semantic:true}),mounted=normalRegistration(),inventory=semanticInventory(source),{rows,errors,integrityErrors}=compare(source,mounted,reviewedExclusions(inventory)),ui=linkUi(source.ui,rows);
+const source=census(root,new Map(),{semantic:true}),mounted=normalRegistration(),inventory=semanticInventory(source),{rows,errors,integrityErrors}=compare(source,mounted,reviewedExclusions(inventory)),ui=linkUi(source.ui,rows,mounted);
 const inventoryDigest=checkSemantic(inventory,null,'write').inventoryDigest;
 if(integrityErrors.length||inventory.errors.length)throw Error([...integrityErrors,...inventory.errors].join('\n'));
 const tx=freshNativeSiteProof({inventory,inventoryDigest,mounted});if(nativeSiteSourceDigest()!==startDigest)throw Error('Source changed between census and native transaction evidence');

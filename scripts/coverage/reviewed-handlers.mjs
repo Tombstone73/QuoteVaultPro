@@ -961,7 +961,13 @@ design.workflow.start executeExplicitLineItemWorkflowAction assertParentOrderInP
 design.workflow.return executeExplicitLineItemWorkflowAction toState=needs_design !assertParentOrderInProduction
 `);
 add('organization',`organization.lifecycle.request_deletion update:organizations actionType=org.delete.requested`);
-add('debug',`organization.diagnostics.customer_linkage allCustomers.find from:users from:quotes`);
+add('debug',`organization.diagnostics.customer_linkage ops.read(customerLinkageDiagnostic.id) staffActorFromRequest`);
+add('quickbooksRecord',`
+billing.quickbooks.retry_invoice handle:invoice_retry
+billing.quickbooks.enqueue_invoice handle:invoice_queue
+billing.quickbooks.sync_invoice handle:invoice_sync
+payments.quickbooks.sync_payment handle:payment_sync
+`);
 add('productPlanning',`planning.analysis.submission_status operations.read:productPlanning.submissionStatus`);
 add('customerPortalAccess',`
 crm.portal_access.create submitMail:portal.invite_contact
@@ -1189,6 +1195,10 @@ catalog.option_group_template.edit PATCH effect:prepareUpdate
 catalog.option_group_template.archive POST effect:mutable !effect:prepareUpdate !effect:cloneTemplateIntoTree
 `);
 export function reviewedHandler(file,row) {
+  if(file==='server/routes/quickbooksRecord.routes.ts'){
+    const target={'/api/invoices/:id/retry-qb-sync':'invoice_retry','/api/invoices/:id/qb/queue':'invoice_queue','/api/invoices/:id/qb/sync':'invoice_sync','/api/payments/:id/qb/sync':'payment_sync'}[row.path];
+    if(row.method!=='POST'||!target||!row.handlerEvidence.literalCalls.includes('handle:'+target)||!row.guards.includes('isAuthenticated')||!row.guards.includes('tenantContext'))return {ambiguous:[]};
+  }
   if(file.endsWith('/platform.ts') && !row.guards.some(g=>g==='requirePlatformAdminOr404'||g==='requirePlatformOperatorOr404'))return {ambiguous:[]};
   if(file.endsWith('/portal.routes.ts') && !((row.method==='GET' && row.guards.includes('denyStaffPreviewMutations'))||row.guards.includes('authorizeStaffPreviewPayment')||row.guards.includes('...portalPricingPreviewMiddlewares')))return {ambiguous:[]};
   if(row.guards.includes('bridgeAuth')) return {ambiguous:[]};

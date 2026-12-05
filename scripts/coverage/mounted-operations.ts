@@ -13,7 +13,7 @@ const app = express();
 const runtimeSites:{path:string;at:string;route:any}[]=[];
 const router=express.Router as any,originalRoute=router.route;
 router.route=function(this:any,path:any){const route=originalRoute.call(this,path);const stack=(new Error()).stack??'';
-  const at=stack.replaceAll('\\','/').split('\n').map(s=>s.match(/\/(server\/routes\/[^():]+\.ts:\d+):\d+/)?.[1]).find(Boolean);
+  const at=stack.replaceAll('\\','/').split('\n').map(s=>s.match(/\/(server\/(?:routes|operations)\/[^():]+\.ts:\d+):\d+/)?.[1]).find(Boolean);
   if(at)for(const p of [path].flat())runtimeSites.push({path:p,at,route});return route;};
 registerEpsCallbackRoutes(app);
 await registerRoutes(app);

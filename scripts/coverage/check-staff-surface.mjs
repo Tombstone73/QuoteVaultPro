@@ -4,6 +4,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { census } from './staff-surface.mjs';
 import {compositionSource} from './composition-source.mjs';
 import {reviewedExclusions} from './strict-owner-gap.mjs';
+import {mountedUiEvent} from './ui-event-analysis.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 export function normalRegistration({testDirectMount=false} = {}) {
@@ -26,7 +27,8 @@ export function classify(r) {
     return roles ? ['platform-only', `fresh DB platform flag required: ${roles}; tenant roles do not confer authority`] : ['unknown','platform bootstrap or reauthentication: no tenant role inferred'];
   }
   if (r.at.includes('epsCallback.routes') || /\/(?:webhook|callback)$/.test(r.path) || r.guards.includes('bridgeAuth')) return ['callback', 'provider callback path, EPS registrar or bridge agent authentication'];
-  if (/\/(?:localAuth|replitAuth)\.ts:|\/(?:auth\.routes|debug\.routes|platform|mcpBugReports\.routes)\.ts:/.test(r.at) || ['*','/api/health','/objects/health'].includes(r.path)) return ['infra', 'auth, platform, protocol, diagnostics, health or preflight registrar'];
+  if(r.developmentOnly&&r.guards.includes('tenantContext')&&r.handlerEvidence?.literalCalls.includes('ops.read(customerLinkageDiagnostic.id)'))return ['business-candidate','DEV only: tenant context and current staff actor passed to scoped customer-linkage diagnostic; not exercised by standard mount'];
+  if (/\/(?:localAuth|replitAuth)\.ts:|\/(?:auth\.routes|platform|mcpBugReports\.routes)\.ts:/.test(r.at) || ['*','/api/health','/objects/health'].includes(r.path)) return ['infra', 'auth, platform, protocol, diagnostics, health or preflight registrar'];
   if (r.at.includes('/portal.routes.ts:') && (r.guards.includes('authorizeStaffPreviewPayment') || r.guards.includes('...portalPricingPreviewMiddlewares') || (r.method==='GET' && r.guards.includes('denyStaffPreviewMutations')))) return ['unknown', 'portal context permits a staff-preview branch; actor-specific business equivalence unreviewed'];
   if (/^\/api\/(?:portal\/proof\/|guest\/|shared\/reports\/)/.test(r.path) || r.guards.some(g=>/portalContext|\.\.\.portal(?:Payment|PricingPreview)?Middlewares/.test(g)) || /\/(?:invites|customerPortalInvitePublic\.routes)\.ts:/.test(r.at)) return ['external', 'portal context, token endpoint or public invite registrar'];
   if (/\/(?:developerPortalImpersonation\.routes|assistantExecution\.routes|assistant\.routes)\.ts:/.test(r.at)) return ['infra', 'diagnostic impersonation or Assistant conversation/review transport; not the underlying tenant action'];
@@ -95,14 +97,14 @@ export function compare(c, mounted, exclusions=new Map()) {
   return {rows, errors, integrityErrors};
 }
 
-export function linkUi(ui, rows) {
+export function linkUi(ui, rows, mounted) {
   const normalize = s => s.replace(/:[\w]+/g, ':param');
   const index = new Map();
   for (const r of rows) { const k=normalize(r.key); index.set(k,[...new Set([...(index.get(k) ?? []), r.key])]); }
   return ui.map(site => {
     const [kind,,fn,transport] = site;
     if (kind === 'page') return ['navigation', ...site];
-    if (kind === 'event' && site[5]) return [site[5][0],...site];
+    if (kind === 'event') {const proof=mountedUiEvent(site[5],rows,mounted);return [proof[0],...site.slice(0,5),proof];}
     if(kind==='spread'&&site[3])return [site[3][0],...site];
     if(kind==='call'&&site[6])return [site[6][0],...site]; // constituent requests are independently resolved or fail
     if(kind==='link'&&fn==='href'&&/^(['"])(?:\/(?!\/|api(?:\/|\b))|#)[^'"]*\1$/.test(transport))return ['navigation-href',...site];
@@ -136,7 +138,7 @@ async function main() {
     mounted = {contracts:[], paths:[], unresolved:['NORMAL MOUNT FAILED: contract coverage unavailable']};
   }
   const {semanticInventory,checkSemantic}=await import('./semantic-inventory.mjs');
-  const inventory=semanticInventory(c),{rows,errors,integrityErrors}=compare(c,mounted,reviewedExclusions(inventory)),ui=linkUi(c.ui,rows),semantics=semanticDispatchCoverage(inventory,rows);
+  const inventory=semanticInventory(c),{rows,errors,integrityErrors}=compare(c,mounted,reviewedExclusions(inventory)),ui=linkUi(c.ui,rows,mounted),semantics=semanticDispatchCoverage(inventory,rows);
   const {inventoryDigest,evidence:intentReport}=checkSemantic(inventory,null,'write');
   semantics.summary.inventoryDigest=inventoryDigest;
   semantics.summary.unverifiedByOwner={};
@@ -153,6 +155,8 @@ async function main() {
   }
   const summary = {occurrences:rows.length, distinctTransports:new Set(rows.map(r=>r.key)).size, liveTransports:mountOK ? new Set(mounted.paths).size : null, declaredContracts:mountOK ? mounted.contracts.length : null, verifiedProxyTransports:mountOK ? new Set(rows.filter(r=>r.ids.length).map(r=>r.key)).size : null, distinctStaffCandidateTransports:new Set(rows.filter(r=>['unknown','business-candidate','verified-proxy'].includes(r.category)).map(r=>r.key)).size, routeClasses:counts(rows.map(r=>r.category)), uiSites:counts(c.ui.map(r=>r[0])), uiClasses:counts(ui.map(r=>r[0])), routeCheckFailures:errors.length};
   summary.inventoryDigest=inventoryDigest;
+  summary.unresolvedUiSites=ui.filter(r=>r[0].startsWith('unresolved-')).length;
+  summary.unresolvedEventsWithRequestCandidates=ui.filter(r=>r[0]==='unresolved-event'&&r.at(-1)?.[1]?.partial?.some(e=>e.kind==='request')).length;
   summary.pairedHttpReadCases=(mounted.httpReadParity??[]).filter(w=>w.passed).length;
   summary.pairedUniqueSiteTransports=rows.filter(r=>r.proof.some(p=>p.paired)).length;
   summary.tracedCompositions=mountOK?Object.keys(mounted.compositionTrace.edges).length:null;

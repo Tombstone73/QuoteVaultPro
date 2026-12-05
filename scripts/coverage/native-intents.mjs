@@ -314,10 +314,6 @@ payments.stripe GET:runtime_config /invoices/:id/payments/stripe/runtime-config
 payments.stripe POST:diagnose /invoices/:id/payments/stripe/diagnostics
 billing.invoices GET:bulk_permissions /invoices/bulk-action-permissions
 payments.resolution GET:order_summary /orders/:orderId/payment-resolution
-billing.quickbooks POST:retry_invoice /invoices/:id/retry-qb-sync
-billing.quickbooks POST:enqueue_invoice /invoices/:id/qb/queue
-billing.quickbooks POST:sync_invoice /invoices/:id/qb/sync
-payments.quickbooks POST:sync_payment /payments/:id/qb/sync
 payments.stripe POST:reconcile_event /payments/stripe/events/:eventId/reconcile
 billing.readiness POST:override /orders/:id/billing-ready-override
 billing.readiness POST:clear_override /orders/:id/clear-billing-ready-override
