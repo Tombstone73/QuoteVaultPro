@@ -25,6 +25,9 @@ const challenge = `${"Ab9_-".repeat(300)}==`;
 const provider = { getOAuth2LoginRequest, acceptOAuth2LoginRequest, getOAuth2ConsentRequest, acceptOAuth2ConsentRequest,
   rejectOAuth2ConsentRequest, listOAuth2ConsentSessions, revokeOAuth2ConsentSessions };
 
+const execute = jest.fn<(...args: any[]) => Promise<any>>();
+jest.unstable_mockModule('../db', () => ({ db: { execute, transaction: async (fn: Function) => fn({ execute }) } }));
+
 jest.unstable_mockModule("../services/mcp/oryDevConfig", () => ({ getOryDevConfig: () => config }));
 jest.unstable_mockModule("../services/mcp/oryDevOAuth", () => ({
   oryDevApi: () => provider,
@@ -49,6 +52,7 @@ beforeAll(async () => {
     req.sessionID = sessionId;
     req.isAuthenticated = (() => !!actor) as typeof req.isAuthenticated;
     req.orgRole = orgRole;
+    req.organizationId = 'org_1';
     next();
   });
   registerChatGptConnectionRoutes(app, (_req, _res, next) => next());
@@ -59,6 +63,7 @@ afterAll(() => {
 });
 beforeEach(() => {
   jest.clearAllMocks();
+  execute.mockResolvedValue({ rows: [{}] });
   actor = { id: "employee_1", accountType: "INTERNAL_USER", email: "employee@example.com" };
   orgRole = "admin";
   sessionStore = {};
@@ -89,6 +94,7 @@ describe("PH ChatGPT OAuth login and consent bridge", () => {
       if ("employee" in req.session) req.user = actor as typeof req.user;
       req.isAuthenticated = (() => !!req.user) as typeof req.isAuthenticated;
       req.orgRole = "owner";
+      req.organizationId = 'org_1';
       next();
     });
     registerChatGptConnectionRoutes(concurrentApp, (_req, _res, next) => next());
@@ -211,7 +217,7 @@ describe("PH ChatGPT OAuth login and consent bridge", () => {
     }));
   });
 
-  it("shows provider grants separately from plugin installation and revokes the authorized client", async () => {
+  it("binds native revoke submission to the displayed grants and browser session", async () => {
     listOAuth2ConsentSessions.mockResolvedValue({ data: [{
       consent_request_id: "grant_1", context: { ph_org_id: "org_1", integration: "chatgpt_bug_report" }, grant_scope: ["bug_reports:read"],
       grant_access_token_audience: [resource], consent_request: { client: { client_id: "chatgpt-test" } },
@@ -226,13 +232,13 @@ describe("PH ChatGPT OAuth login and consent bridge", () => {
     expect((await request(app).post("/api/ai/connections/chatgpt/revoke").set("Origin", config.webOrigin)
       .set("X-Chatgpt-Revoke-Csrf", status.body.data.csrfToken).send({})).status).toBe(403);
     expect(revokeOAuth2ConsentSessions).not.toHaveBeenCalled();
-    const revoked = await request(app).post("/api/ai/connections/chatgpt/revoke").set("Origin", config.webOrigin)
+    const captured = await request(app).post("/api/ai/connections/chatgpt/revoke/input").set("Origin", config.webOrigin)
       .set("X-Chatgpt-Revoke-Csrf", status.body.data.csrfToken).send({});
-    expect(revoked.status).toBe(200);
-    expect(revokeOAuth2ConsentSessions).toHaveBeenCalledWith({ subject: "employee_1", consentRequestId: "grant_1" });
+    expect(captured.status).toBe(200);
+    expect(Object.keys(captured.body.data)).toEqual(['handle']);
   });
 
-  it("recognizes and revokes an owner-approved business read grant without losing legacy bug-report grants", async () => {
+  it("recognizes business and legacy grants in the same reviewed selection", async () => {
     listOAuth2ConsentSessions.mockResolvedValue({ data: [
       { consent_request_id: "business_grant", context: { ph_org_id: "org_1", integration: "chatgpt_business_read" },
         grant_scope: ["business:read"], grant_access_token_audience: [resource], consent_request: { client: { client_id: "chatgpt-test" } } },
@@ -241,9 +247,32 @@ describe("PH ChatGPT OAuth login and consent bridge", () => {
     ] });
     const status = await request(app).get("/api/ai/connections/chatgpt/status");
     expect(status.body.data).toMatchObject({ authorizationGranted: true, scope: "business:read" });
-    const revoked = await request(app).post("/api/ai/connections/chatgpt/revoke").set("Origin", config.webOrigin)
+    const captured = await request(app).post("/api/ai/connections/chatgpt/revoke/input").set("Origin", config.webOrigin)
       .set("X-Chatgpt-Revoke-Csrf", status.body.data.csrfToken).send({});
-    expect(revoked.status).toBe(200);
-    expect(revokeOAuth2ConsentSessions).toHaveBeenCalledTimes(2);
+    const {staffOperationsFor}=await import('../operations');
+    const review=await staffOperationsFor(app).preview('chatgpt.revoke_connection',{organizationId:'org_1',userId:'employee_1',organizationRole:'admin',permissions:[]},captured.body.data);
+    expect(review.preview.details.grantCount).toBe(2);
+  });
+
+  it('withholds grant IDs and CSRF from dispatch, and refuses stale authority', async () => {
+    const { staffOperationsFor } = await import('../operations');
+    const registry = staffOperationsFor(app);
+    const staff = { userId: 'employee_1', organizationId: 'org_1', organizationRole: 'admin', permissions: [] };
+    const root = '/api/ai/connections/chatgpt';
+    listOAuth2ConsentSessions.mockResolvedValue({ data: [{ consent_request_id: 'private-grant-marker',
+      context: { ph_org_id: 'org_1', integration: 'chatgpt_bug_report' }, grant_scope: ['bug_reports:read'],
+      grant_access_token_audience: [resource], consent_request: { client: { client_id: 'chatgpt-test' } } }] });
+    const status = await request(app).get(root + '/status');
+    const captured = await request(app).post(root + '/revoke/input').set('Origin', config.webOrigin)
+      .set('X-Chatgpt-Revoke-Csrf', status.body.data.csrfToken).send({});
+    expect(captured.status).toBe(200);
+    const snapshot = await registry.preview('chatgpt.revoke_connection', staff, captured.body.data);
+    const read = await registry.readWithReceipt('chatgpt.connection_status', staff, {});
+    expect(JSON.stringify([read, snapshot])).not.toMatch(/csrfToken|private-grant-marker/);
+    execute.mockResolvedValueOnce({ rows: [] });
+    const { db } = await import('../db');
+    const confirm = () => db.transaction(tx => registry.execute('chatgpt.revoke_connection', staff, captured.body.data, tx));
+    await expect(confirm()).rejects.toThrow(/unavailable/);
+    expect(revokeOAuth2ConsentSessions).not.toHaveBeenCalled();
   });
 });

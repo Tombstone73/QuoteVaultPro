@@ -1,5 +1,12 @@
-import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type { Express, Request, RequestHandler } from "express";
+import { z } from 'zod';
+import { db } from '../db';
+import { aiAdminPolicy } from '../operations/aiAdministration';
+import { capturedSettingsInput, settingsCapture, settingsReceiptOwner } from '../operations/settingsCapture';
+import { completedChatGptRevoke, latestChatGptRevoke, submitChatGptRevoke } from '../services/chatGptRevokeSubmissions';
+import { withOperationalEventScope } from '../services/operationalDependencyEvents';
+import { defineStaffProtected, defineStaffRead, staffOperationsFor, staffActorFromRequest, StaffOperationError, type StaffOperationActor } from '../operations';
 import { DEVELOPMENT_API_ORIGIN } from "@shared/deploymentOrigins";
 import { CHATGPT_OAUTH_ROOT, isOryChallenge, parseChatGptOAuthContinuation } from "@shared/chatGptOAuthHandoff";
 import { getRequestOrganizationId, getUserOrganizations } from "../tenantContext";
@@ -21,12 +28,12 @@ function matchingToken(actual: string | undefined, expected: string | undefined)
 }
 // A status GET can overlap a consent GET. Signing the displayed grant set
 // avoids saving a stale copy of the PH session over the pending consent.
-function revokeToken(req: Request, grants: { consent_request_id?: string }[]): string | undefined {
+function revokeToken(req: Request, grants: { consent_request_id?: string }[], revision: string): string | undefined {
   if (!grants.length || grants.some((grant) => !grant.consent_request_id)) return undefined;
   if (!req.sessionID || !process.env.SESSION_SECRET) throw new Error("Missing session configuration");
   const grantIds = grants.map((grant) => grant.consent_request_id).sort();
   return createHmac("sha256", process.env.SESSION_SECRET)
-    .update(JSON.stringify(["chatgpt-revoke-v1", req.sessionID, actorId(req), getRequestOrganizationId(req), grantIds]))
+    .update(JSON.stringify(["chatgpt-revoke-v2", req.sessionID, actorId(req), getRequestOrganizationId(req), grantIds, revision]))
     .digest("base64url");
 }
 function actorId(req: Request): string | null {
@@ -143,7 +150,8 @@ export function registerChatGptConnectionRoutes(app: Express, tenantContext: Req
   });
 
   async function currentGrants(userId: string, orgId: string) {
-    const { data: sessions } = await ory.listOAuth2ConsentSessions({ subject: userId, pageSize: 250 });
+    const { data: sessions } = await ory.listOAuth2ConsentSessions({ subject: userId, pageSize: 250 })
+      .catch(() => { throw new StaffOperationError(503, 'Connection provider unavailable.'); });
     if (sessions.length === 250) throw new Error("Consent listing requires pagination");
     return sessions.filter((item) => {
       const context = item.context as { ph_org_id?: string; integration?: string } | undefined;
@@ -153,35 +161,79 @@ export function registerChatGptConnectionRoutes(app: Express, tenantContext: Req
     });
   }
 
+  const registry = staffOperationsFor(app);
+  const captures = settingsCapture<{ revision: string; count: number }>();
+  async function connectionStatus(a: StaffOperationActor) {
+      const grants = await currentGrants(a.userId, a.organizationId);
+      const targets = grants.map(g => JSON.stringify([g.consent_request_id, [...(g.grant_scope ?? [])].sort()])).sort();
+      const revision = createHash('sha256').update(JSON.stringify([activeConfig.apiBaseUrl, activeConfig.clientId, activeConfig.resource, targets])).digest('hex');
+      return { data: { providerConfigured: true, authorizationGranted: grants.length > 0, pluginInstallation: 'unknown',
+        scope: grants.some(g => g.grant_scope?.includes('business:read')) ? 'business:read' : 'bug_reports:read', resource: activeConfig.resource },
+        revision, grants: grants.map(g => ({ consent_request_id: g.consent_request_id })) };
+  }
+  const status = defineStaffRead({ ...aiAdminPolicy, id: 'chatgpt.connection_status', description: 'Read your organization-scoped ChatGPT connection status.',
+    input: z.object({}).strict(), transports: [{ method: 'GET', path: `${ROOT}/status` }],
+    async read(a) {
+      const result = await connectionStatus(a);
+      return { ...result, data: { ...result.data, lastRevocation: await latestChatGptRevoke(a) } };
+    }, projectForDispatch: (_a, result) => (result as Awaited<ReturnType<typeof connectionStatus>>).data });
+  const delivery = {
+    async inspect(actor: StaffOperationActor) {
+      const { revision, grants } = await connectionStatus(actor);
+      return { revision, ids: grants.flatMap(g => g.consent_request_id ? [g.consent_request_id] : []) };
+    },
+    async revoke(subject: string, consentRequestId: string) { await ory.revokeOAuth2ConsentSessions({ subject, consentRequestId }); },
+  };
+  const revoke = defineStaffProtected({ ...aiAdminPolicy, id: 'chatgpt.revoke_connection', version: '2', description: 'Submit revocation of the grants reviewed in your authenticated connection settings.',
+    input: capturedSettingsInput, transports: [{ method: 'POST', path: `${ROOT}/revoke` }], effects: ['Revoke your displayed ChatGPT grants in this organization.'],
+    authorizeReceipt: settingsReceiptOwner,
+    async preview(a, { handle }) {
+      const { revision, count } = captures.resolve(a, handle);
+      return { summary: 'Submit revocation of the displayed ChatGPT connection. Delivery is checked after commit.', details: { ownerId: a.userId, organizationId: a.organizationId, grantCount: count }, revision };
+    },
+    async execute(a, { handle }, tx) {
+      return submitChatGptRevoke(a, captures.resolve(a, handle).revision, tx, delivery);
+    } });
+  registry.register(status);
+  registry.register(revoke);
+
+  async function readStatus(req: Request) {
+    return await registry.read(status.id, staffActorFromRequest(req), {}) as Awaited<ReturnType<typeof connectionStatus>>;
+  }
   app.get(`${ROOT}/status`, member, tenantContext, ownerAdmin, async (req, res) => {
     try {
-      const grants = await currentGrants(actorId(req)!, getRequestOrganizationId(req));
-      const csrfToken = revokeToken(req, grants);
+      const { data, grants, revision } = await readStatus(req);
+      const csrfToken = revokeToken(req, grants, revision);
       res.set("Cache-Control", "private, no-store");
-      return res.json({ success: true, data: { providerConfigured: true, authorizationGranted: grants.length > 0,
-        pluginInstallation: "unknown", scope: grants.some((item) => item.grant_scope?.includes("business:read")) ? "business:read" : "bug_reports:read",
-        resource: config.resource, csrfToken } });
-    } catch {
+      return res.json({ success: true, data: { ...data, csrfToken } });
+    } catch (error) {
+      if (error instanceof StaffOperationError && error.status < 500) return res.status(403).json({ error: 'bug_report_access_denied' });
       return res.status(503).json({ error: "oauth_provider_unavailable" });
     }
   });
 
-  app.post(`${ROOT}/revoke`, member, tenantContext, ownerAdmin, async (req, res) => {
+  const revokeHandler = (captureOnly: boolean): RequestHandler => async (req, res) => {
     const supplied = req.get("x-chatgpt-revoke-csrf");
     if (!sameOrigin(req, config) || !supplied) {
       return res.status(403).json({ error: "invalid_revoke_submission" });
     }
     try {
-      const grants = await currentGrants(actorId(req)!, getRequestOrganizationId(req));
-      if (!matchingToken(supplied, revokeToken(req, grants))) {
+      const { grants, revision } = await readStatus(req);
+      if (!matchingToken(supplied, revokeToken(req, grants, revision))) {
         return res.status(403).json({ error: "invalid_revoke_submission" });
       }
-      for (const grant of grants) {
-        await ory.revokeOAuth2ConsentSessions({ subject: actorId(req)!, consentRequestId: grant.consent_request_id });
-      }
-      return res.json({ success: true, data: { authorizationGranted: false, pluginInstallation: "unknown" } });
-    } catch {
+      const actor = staffActorFromRequest(req);
+      const input = captures.capture(actor, { revision, count: grants.length });
+      const data = captureOnly ? input : await (async () => {
+        const result = await withOperationalEventScope(() => db.transaction(tx => registry.execute(revoke.id, actor, input, tx))) as { submissionId: string };
+        return completedChatGptRevoke(actor, result.submissionId);
+      })();
+      return res.set('Cache-Control', 'private, no-store').json({ success: true, data });
+    } catch (error) {
+      if (error instanceof StaffOperationError && error.status < 500) return res.status(error.status === 404 ? 403 : error.status).json({ error: 'invalid_revoke_submission' });
       return res.status(503).json({ error: "oauth_provider_unavailable" });
     }
-  });
+  };
+  app.post(`${ROOT}/revoke`, member, tenantContext, ownerAdmin, revokeHandler(false));
+  app.post(`${ROOT}/revoke/input`, member, tenantContext, ownerAdmin, revokeHandler(true));
 }

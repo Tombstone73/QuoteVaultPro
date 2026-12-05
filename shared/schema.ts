@@ -362,6 +362,7 @@ export const userOrganizations = pgTable("user_organizations", {
   userId: varchar("user_id").notNull().references(() => users.id, { onDelete: 'cascade' }),
   organizationId: varchar("organization_id").notNull().references(() => organizations.id, { onDelete: 'cascade' }),
   role: orgMemberRoleEnum("role").notNull().default('member'), // Role within this organization
+  isActive: boolean("is_active").notNull().default(true), // Canonical migration 0181
   isDefault: boolean("is_default").notNull().default(false), // User's default/active organization
   createdAt: timestamp("created_at").defaultNow().notNull(),
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
@@ -373,6 +374,7 @@ export const userOrganizations = pgTable("user_organizations", {
 ]);
 
 export const insertUserOrganizationSchema = createInsertSchema(userOrganizations).omit({
+  isActive: true,
   createdAt: true,
   updatedAt: true,
 }).extend({

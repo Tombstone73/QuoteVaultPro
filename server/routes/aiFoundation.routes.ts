@@ -1,124 +1,36 @@
-import type { Express } from "express";
-import { z } from "zod";
-import { db } from "../db";
-import { getRequestOrganizationId } from "../tenantContext";
-import { auditLogs } from "@shared/schema";
-import { aiProviderResolver } from "../services/ai/aiProviderResolver";
-import { AiSettingsServiceError, aiSettingsService } from "../services/ai/aiSettingsService";
+import type { Express, RequestHandler, Response } from 'express';
+import { db } from '../db';
+import { staffActorFromRequest, staffOperationsFor, StaffOperationError } from '../operations';
+import { aiCapabilities, aiSettings, captureAiSettings, editAiSettings } from '../operations/aiAdministration';
 
-function getUserId(user: any): string | null {
-  return user?.claims?.sub ?? user?.id ?? null;
+function fail(res: Response, error: unknown) {
+  const status = error instanceof StaffOperationError ? error.status : 500;
+  return res.status(status).json({ success: false, code: status === 400 ? 'AI_SETTINGS_INVALID' : 'AI_SETTINGS_ERROR',
+    message: status === 400 ? 'Invalid AI settings edit.' : 'AI settings request unavailable.' });
 }
 
-function getUserEmail(user: any): string | null {
-  return user?.email ?? user?.claims?.email ?? null;
-}
-
-function isOrgOwnerAdmin(req: any): boolean {
-  const role = String(req.actorOrgRole ?? req.orgRole ?? "").toLowerCase();
-  return role === "owner" || role === "admin";
-}
-
-function safeErrorPayload(error: unknown) {
-  if (error instanceof AiSettingsServiceError) {
-    return {
-      statusCode: error.statusCode,
-      payload: { success: false, code: error.code, message: error.message },
-    };
-  }
-  if (error instanceof z.ZodError) {
-    return {
-      statusCode: 400,
-      payload: { success: false, code: "AI_SETTINGS_INVALID", message: error.errors.map((item) => item.message).join("; ") },
-    };
-  }
-  return {
-    statusCode: 500,
-    payload: { success: false, code: "AI_SETTINGS_ERROR", message: "Failed to process AI settings request." },
-  };
-}
-
-async function auditAiSettingsUpdate(req: any, orgId: string, data: Record<string, unknown>): Promise<void> {
-  try {
-    await db.insert(auditLogs).values({
-      organizationId: orgId,
-      userId: getUserId(req.user),
-      userName: getUserEmail(req.user),
-      actionType: "UPDATE",
-      entityType: "organization_ai_settings",
-      entityId: orgId,
-      entityName: "AI Settings",
-      description: "Organization AI settings updated.",
-      newValues: data,
-      ipAddress: req.ip,
-      userAgent: req.get("user-agent"),
-    });
-  } catch (error) {
-    console.error("[AiFoundation] Failed to write AI settings audit log:", error);
-  }
-}
-
-export function registerAiFoundationRoutes(
-  app: Express,
-  middleware: {
-    isAuthenticated: any;
-    tenantContext: any;
-    requireOrgOwnerAdmin: any;
-  },
-): void {
+export function registerAiFoundationRoutes(app: Express, middleware: {
+  isAuthenticated: RequestHandler; tenantContext: RequestHandler; requireOrgOwnerAdmin: RequestHandler;
+}) {
   const { isAuthenticated, tenantContext, requireOrgOwnerAdmin } = middleware;
-
-  app.get("/api/ai/capabilities", isAuthenticated, tenantContext, async (req: any, res) => {
-    const orgId = getRequestOrganizationId(req);
-    if (!orgId) return res.status(500).json({ success: false, message: "Missing organization context" });
-
-    try {
-      const canManageSettings = isOrgOwnerAdmin(req);
-      const data = await aiProviderResolver.getCapabilities(orgId, {
-        canManageSettings,
-        canRunBugReview: canManageSettings,
-      });
-      return res.json({ success: true, data });
-    } catch (error) {
-      console.error("[AiFoundation] Failed to fetch capabilities:", error);
-      return res.status(500).json({ success: false, code: "AI_CAPABILITIES_ERROR", message: "Failed to fetch AI capabilities." });
-    }
+  const registry = staffOperationsFor(app);
+  for (const operation of [aiCapabilities, aiSettings, editAiSettings]) registry.register(operation);
+  for (const [operation, guards] of [[aiCapabilities, []], [aiSettings, [requireOrgOwnerAdmin]]] as const) {
+    app.get(operation.transports[0].path, isAuthenticated, tenantContext, ...guards, async (req, res) => {
+      try { return res.json({ success: true, data: await registry.read(operation.id, staffActorFromRequest(req), {}) }); }
+      catch (error) { return fail(res, error); }
+    });
+  }
+  app.post('/api/ai/settings/input', isAuthenticated, tenantContext, requireOrgOwnerAdmin, async (req, res) => {
+    try { return res.set('Cache-Control', 'private, no-store').json({ success: true, data: await captureAiSettings(staffActorFromRequest(req), req.body) }); }
+    catch (error) { return fail(res, error); }
   });
-
-  app.get("/api/ai/settings", isAuthenticated, tenantContext, requireOrgOwnerAdmin, async (req: any, res) => {
-    const orgId = getRequestOrganizationId(req);
-    if (!orgId) return res.status(500).json({ success: false, message: "Missing organization context" });
-
+  app.patch('/api/ai/settings', isAuthenticated, tenantContext, requireOrgOwnerAdmin, async (req, res) => {
     try {
-      const data = await aiSettingsService.getSettings(orgId);
+      const actor = staffActorFromRequest(req);
+      const input = await captureAiSettings(actor, req.body);
+      const data = await db.transaction(tx => registry.execute(editAiSettings.id, actor, input, tx));
       return res.json({ success: true, data });
-    } catch (error) {
-      const safe = safeErrorPayload(error);
-      console.error("[AiFoundation] Failed to fetch AI settings:", { code: safe.payload.code });
-      return res.status(safe.statusCode).json(safe.payload);
-    }
-  });
-
-  app.patch("/api/ai/settings", isAuthenticated, tenantContext, requireOrgOwnerAdmin, async (req: any, res) => {
-    const orgId = getRequestOrganizationId(req);
-    if (!orgId) return res.status(500).json({ success: false, message: "Missing organization context" });
-
-    try {
-      const data = await aiSettingsService.updateSettings(orgId, req.body);
-      await auditAiSettingsUpdate(req, orgId, {
-        mode: data.mode,
-        provider: data.provider,
-        model: data.model,
-        isEnabled: data.isEnabled,
-        hasApiKey: data.hasApiKey,
-        features: data.features,
-        monthlyUsageLimit: data.monthlyUsageLimit,
-      });
-      return res.json({ success: true, data });
-    } catch (error) {
-      const safe = safeErrorPayload(error);
-      console.error("[AiFoundation] Failed to update AI settings:", { code: safe.payload.code });
-      return res.status(safe.statusCode).json(safe.payload);
-    }
+    } catch (error) { return fail(res, error); }
   });
 }
