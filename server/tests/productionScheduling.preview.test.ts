@@ -54,7 +54,7 @@ jest.unstable_mockModule("../services/productionOwnership", () => ({ completeAct
 jest.unstable_mockModule("../services/orderProductionGate", () => ({ assertParentOrderInProductionForJob: write }));
 jest.unstable_mockModule("../services/canonicalPrepressOperations", () => ({ canonicalPrepressOperations: {} }));
 jest.unstable_mockModule("../routes/production.shared", () => ({
-  appendEvent: write, getTimerStateForJob: write,
+  appendEvent: write, getTimerStateForJob: write, toSeconds: write,
   createProductionStationStep: write, ensureActiveStationExists: write, getActiveProductionStationsForOrganization: write,
   getProductionConfigForOrganization: write, getProductionLineItemStatusRulesForOrganization: write,
   getProductionStationStepKeysForStation: write, getProductionStationStepState: write, getProductionStationStepsForOrganization: write,

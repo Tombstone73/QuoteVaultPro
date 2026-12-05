@@ -85,6 +85,8 @@ jest.unstable_mockModule("../services/orderTravelerSourceService", () => ({ getO
 jest.unstable_mockModule("../services/fulfillment/canonicalFulfillmentOperations", () => ({ canonicalFulfillmentOperations: {} }));
 jest.unstable_mockModule("../services/printAgentWake", () => ({ publishPrintAgentWake: wake, getPrintAgentRealtimeConfiguration: () => null }));
 jest.unstable_mockModule("../objectStorage", () => ({ ObjectStorageService: class {} }));
+jest.unstable_mockModule('../services/artwork/ArtworkFileAccessService', () => ({ readArtworkFileForOrganization: () => { throw new Error('Unexpected artwork read'); } }));
+jest.unstable_mockModule('../services/productionItemLabelService', () => ({ validateClaimedProductionLabelDestination: () => { throw new Error('Unexpected production label claim'); } }));
 jest.unstable_mockModule("../lib/appRuntimeConfig", () => ({ getPublicWebOrigin: () => "https://dev.printershero.com" }));
 const { registerPrinterProfileRoutes } = await import("../routes/printerProfiles.routes");
 const { registerLocalBridgeRoutes } = await import("../routes/localBridge.routes");

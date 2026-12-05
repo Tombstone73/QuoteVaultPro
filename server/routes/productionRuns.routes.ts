@@ -1,6 +1,12 @@
 import { resolveProductionStationWork } from "../services/productionStationPopulation";
 import { normalizeProductionStationKey } from "@shared/productionStations";
 import busboy from "busboy";
+import { createHash } from 'node:crypto';
+import { and, eq } from 'drizzle-orm';
+import { lineItemFiles, productionJobs, productionRuns, productionRunMembers } from '@shared/schema';
+import { db } from '../db';
+import { defineStaffProtected, staffOperationsFor, staffActorFromRequest, StaffOperationError } from '../operations';
+import { withOperationalEventScope } from '../services/operationalDependencyEvents';
 import type { Express } from "express";
 import { z } from "zod";
 import { getRequestOrganizationId } from "../tenantContext";
@@ -23,6 +29,7 @@ import {
   replaceProductionRunFile,
   retireProductionRunFile,
   transitionProductionRun,
+  transitionProductionRunInTransaction,
   uploadProductionRunFile,
 } from "../services/productionRunService";
 
@@ -166,6 +173,33 @@ function parseMultipartFile(req: any): Promise<{ buffer: Buffer; fileName: strin
 }
 
 export function registerProductionRunRoutes(app: Express, deps: { isAuthenticated: any; tenantContext: any; assertInternalUser: any }) {
+  const operations = staffOperationsFor(app);
+  const transitions = {
+    pause: { description: 'Pause a started production run and its member jobs.', effect: 'Returns the run to ready for production, pauses its member jobs and records a production audit entry.' },
+    start: { description: 'Start or resume a ready production run and its member jobs.', effect: 'Marks the run and member jobs in progress after native proof, credit and machine checks; records a production audit entry. Does not send a print job.' },
+    release: { description: 'Release a draft run to the production board.', effect: 'Marks the draft run ready for production after native file, proof and credit checks; records a production audit entry. Does not send a print job.' },
+  };
+  for (const action of ['pause', 'start', 'release'] as const) operations.register(defineStaffProtected({ id: `production.runs.${action}`, description: transitions[action].description,
+    transports: [{ method: 'POST', path: '/api/production/runs/:runId/transition' }], input: z.object({ runId: z.string().min(1).max(160), reason: z.string().max(2000).nullish() }).strict(),
+    available: () => true, authorize: () => {}, version: '2', effects: [transitions[action].effect],
+    preview: async (actor, input, tx) => {
+      const store = tx ?? db;
+      const query = store.select({ number: productionRuns.runNumber, station: productionRuns.stationKey, status: productionRuns.status, fileStrategy: productionRuns.productionFileStrategy, startedAt: productionRuns.startedAt, updatedAt: productionRuns.updatedAt }).from(productionRuns).where(and(eq(productionRuns.organizationId, actor.organizationId), eq(productionRuns.id, input.runId))).limit(1);
+      const [run] = await (tx ? query.for('update') : query);
+      if (!run) throw new StaffOperationError(404, 'Production run not found');
+      if (action === 'pause' && (!run.startedAt || run.status !== 'in_production')) throw new StaffOperationError(409, 'Only a started production run can be paused');
+      if (action === 'start' && run.status !== 'ready_for_production') throw new StaffOperationError(409, 'Only a ready or paused production run can be started');
+      if (action === 'release' && run.status !== 'draft') throw new StaffOperationError(409, 'Only a draft run can be released');
+      const members = store.select({ jobId: productionJobs.id, status: productionJobs.status, orderId: productionJobs.orderId, lineItemId: productionRunMembers.orderLineItemId, allocated: productionRunMembers.allocatedQuantity, machineId: productionJobs.assignedPrinterId, machineName: productionJobs.assignedPrinterName }).from(productionRunMembers).innerJoin(productionJobs, and(eq(productionJobs.organizationId, actor.organizationId), eq(productionJobs.id, productionRunMembers.productionJobId))).where(and(eq(productionRunMembers.organizationId, actor.organizationId), eq(productionRunMembers.productionRunId, input.runId))).orderBy(productionJobs.id);
+      const jobs = await (tx ? members.for('update') : members);
+      if (action === 'start' && (!jobs.length || (['flatbed', 'roll'].includes(run.station) && !jobs.some(j => j.machineId || j.machineName)))) throw new StaffOperationError(409, 'Run members and a compatible assigned machine are required');
+      const finalFiles = action === 'release' ? await store.select({ id: lineItemFiles.id, name: lineItemFiles.originalFilename }).from(lineItemFiles).where(and(eq(lineItemFiles.organizationId, actor.organizationId), eq(lineItemFiles.productionRunId, input.runId), eq(lineItemFiles.role, 'final'), eq(lineItemFiles.status, 'active'))).orderBy(lineItemFiles.id) : [];
+      if (action === 'release' && run.fileStrategy !== 'rip_managed' && !finalFiles.length) throw new StaffOperationError(409, 'A nested production file is required before release');
+      const details = { run, jobs, finalFiles, reason: input.reason ?? null };
+      return { revision: createHash('sha256').update(JSON.stringify(details)).digest('hex'), summary: `${action[0].toUpperCase()}${action.slice(1)} production run ${run.number}`, details };
+    },
+    execute: (actor, input, tx) => transitionProductionRunInTransaction(tx, { organizationId: actor.organizationId, actorUserId: actor.userId, ...input, action }),
+  }));
   app.get("/api/production/runs", deps.isAuthenticated, deps.tenantContext, async (req: any, res) => {
     try {
       if (!deps.assertInternalUser(req, res)) return;
@@ -281,8 +315,11 @@ export function registerProductionRunRoutes(app: Express, deps: { isAuthenticate
       if (!deps.assertInternalUser(req, res)) return;
       const organizationId = getRequestOrganizationId(req); const actorUserId = userId(req.user);
       if (!organizationId || !actorUserId) return res.status(401).json({ success: false, code: "UNAUTHENTICATED", message: "User is not authenticated." });
-      return res.json({ success: true, data: await transitionProductionRun({ organizationId, actorUserId, runId: req.params.runId, ...transitionSchema.parse(req.body) }) });
+      const input = transitionSchema.parse(req.body);
+      const data = Object.hasOwn(transitions, input.action) ? await withOperationalEventScope(() => db.transaction(tx => operations.execute(`production.runs.${input.action}`, staffActorFromRequest(req), { runId: req.params.runId, reason: input.reason }, tx)), { origin: 'staff' }) : await transitionProductionRun({ organizationId, actorUserId, runId: req.params.runId, ...input });
+      return res.json({ success: true, data });
     } catch (error) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ success: false, message: error.message });
       if (error instanceof ProductionRunError) return res.status(error.statusCode).json({ success: false, code: error.code, message: error.message });
       return res.status(500).json({ success: false, code: "PRODUCTION_RUN_TRANSITION_FAILED", message: "Unable to transition production run." });
     }

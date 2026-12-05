@@ -1,6 +1,8 @@
-import { randomUUID } from "crypto";
+import { createHash, randomUUID } from "crypto";
+import { defineStaffRead, defineStaffProtected, staffOperationsFor, staffActorFromRequest, StaffOperationError } from '../operations';
+import { hasAdminOrOwnerOperationalRole } from '@shared/roleAccess';
 import type { Express } from "express";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { z } from "zod";
 
 import { orderLineItems, orders, products, productionJobs } from "@shared/schema";
@@ -48,6 +50,21 @@ export function registerProductionConfigRoutes(
   },
 ): void {
   const { isAuthenticated, tenantContext, isAdminOrOwner, assertInternalUser } = middleware;
+  const operations = staffOperationsFor(app);
+  operations.register(defineStaffRead({ id: 'production.stations.list', description: 'List active production stations in display order.', transports: [{ method: 'GET', path: '/api/production/stations' }], input: z.object({}).strict(), available: () => true, authorize: () => {}, read: actor => getActiveProductionStationsForOrganization(actor.organizationId) }));
+  const reorder = 'production.stationSteps.reorder';
+  operations.register(defineStaffProtected({ id: reorder, description: 'Reorder all existing steps for a production station.',
+    transports: [{ method: 'PUT', path: '/api/production/steps/:stationKey/reorder' }],
+    input: z.object({ stationKey: z.string().trim().min(1).max(160), keys: z.array(z.string().min(1).max(160)).min(1).max(500) }).strict(),
+    available: actor => hasAdminOrOwnerOperationalRole(actor.organizationRole ?? ''), authorize: () => {}, version: '1', effects: ['Changes the display order of all steps at the selected station.'],
+    preview: async (actor, input, tx) => {
+      const { rows } = await (tx ?? db).execute(sql`select key, label, sort_order from production_station_steps where organization_id = ${actor.organizationId} and station_key = ${input.stationKey} order by sort_order, created_at, label ${tx ? sql`for update` : sql``}`);
+      const keys = input.keys.map(normalizeProductionStepKey);
+      if (!rows.length || rows.length !== keys.length || new Set(keys).size !== keys.length || rows.some(r => !keys.includes(String(r.key)))) throw new StaffOperationError(400, 'Reorder payload does not match current station steps');
+      return { revision: createHash('sha256').update(JSON.stringify(rows)).digest('hex'), summary: `Reorder steps at ${input.stationKey}`, details: { before: rows, after: keys } };
+    },
+    execute: async (actor, input, tx) => { await reorderProductionStationSteps({ organizationId: actor.organizationId, ...input }, tx); return { stationKey: input.stationKey, keys: input.keys.map(normalizeProductionStepKey) }; },
+  }));
 
   app.get("/api/production/config", isAuthenticated, tenantContext, async (req: any, res) => {
     try {
@@ -68,7 +85,7 @@ export function registerProductionConfigRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
 
-      const data = await getActiveProductionStationsForOrganization(organizationId);
+      const data = await operations.read('production.stations.list', staffActorFromRequest(req), {});
 
       res.json({ success: true, data });
     } catch (error) {
@@ -231,16 +248,13 @@ export function registerProductionConfigRoutes(
           return res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid reorder payload" });
         }
 
-        await reorderProductionStationSteps({
-          organizationId,
-          stationKey,
-          keys: parsed.data.keys,
-        });
+        await db.transaction(tx => operations.execute(reorder, staffActorFromRequest(req), { stationKey, keys: parsed.data.keys }, tx));
 
         const stationSteps = await getProductionStationStepsForOrganization(organizationId);
         res.json({ success: true, data: stationSteps });
       } catch (error) {
         const message = String((error as any)?.message || "Failed to reorder production steps");
+        if (error instanceof StaffOperationError) return res.status(error.status).json({ error: message });
         if (message.includes("Reorder payload")) {
           return res.status(400).json({ error: message });
         }

@@ -1,9 +1,12 @@
 import { listDirectPrintJobDiagnostics } from '../services/directPrintJobDiagnostics';
 import { buildPickupTravelerProgressSnapshot, pickupTravelerBoxSchema, pickupTravelerContext } from "@shared/pickupTravelerProgress";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { defineStaffProtected, defineStaffRead, staffActorFromRequest, staffOperationsFor, StaffOperationError, type StaffOperationTransaction } from '../operations';
 import { loadSavedPickupTraveler } from "../services/pickupTravelerLifecycle";
 import { getOrderTravelerSource } from "../services/orderTravelerSourceService";
 import type { Express } from "express";
+import { hasAdminOrOwnerOperationalRole } from '@shared/roleAccess';
+import { PrinterProfilesRepository } from '../storage/printerProfiles.repo';
 import { z } from "zod";
 import { insertPrinterProfileSchema, updatePrinterProfileSchema } from "@shared/schema";
 import { storage } from "../storage";
@@ -36,12 +39,12 @@ const pickupTravelerPrintSchema = z.union([
   }).strict(),
 ]);
 const quickNotePrintSchema = z.object({
-  destinationId: z.string().min(1),
+  destinationId: z.string().min(1).max(160),
   headline: z.string().max(240).optional().default(""),
   note: z.string().max(4000).optional().default(""),
   copies: z.coerce.number().int().min(1).max(25),
-  requestKey: z.string().min(1).max(160).optional(),
-});
+  requestKey: z.string().trim().min(1).max(160),
+}).strict().refine(v => Boolean(v.headline.trim() || v.note.trim()), 'Enter a headline or note');
 
 function getUserId(user: any): string | undefined {
   return user?.claims?.sub || user?.id;
@@ -128,6 +131,57 @@ export function registerPrinterProfileRoutes(
   },
 ): void {
   const { isAuthenticated, tenantContext, isAdminOrOwner } = middleware;
+  const operations = staffOperationsFor(app);
+  for (const action of ['default', 'deactivate'] as const) {
+    operations.register(defineStaffProtected({ id: `printing.profiles.${action}`, description: `${action === 'default' ? 'Set the default' : 'Deactivate a'} saved printer profile.`,
+      transports: [{ method: 'POST', path: `/api/printer-profiles/:id/${action}` }], input: z.object({ profileId: z.string().min(1).max(160) }).strict(),
+      available: actor => hasAdminOrOwnerOperationalRole(actor.organizationRole ?? ''), authorize: () => {}, version: '1',
+      effects: [action === 'default' ? 'Replaces the default printer for this intended use.' : 'Removes the profile from active destinations and clears its default flag. Undelivered Quick Notes may require resubmission.'],
+      preview: async (actor, input, tx) => {
+        const store = tx ?? db;
+        const [profile] = await store.select().from(printerProfiles).where(and(eq(printerProfiles.organizationId, actor.organizationId), eq(printerProfiles.id, input.profileId))).limit(1);
+        if (!profile) throw new StaffOperationError(404, 'Printer profile not found');
+        if (action === 'default' && !profile.isActive) throw new StaffOperationError(400, 'Inactive printer profiles cannot be set as default.');
+        const sameUse = action === 'default' ? await store.select({ id: printerProfiles.id, name: printerProfiles.displayName, isDefault: printerProfiles.isDefault }).from(printerProfiles).where(and(eq(printerProfiles.organizationId, actor.organizationId), eq(printerProfiles.intendedUse, profile.intendedUse))).orderBy(printerProfiles.id) : [];
+        const details = { profileId: profile.id, name: profile.displayName, active: profile.isActive, intendedUse: profile.intendedUse, default: profile.isDefault, previousDefaults: sameUse.filter(p => p.isDefault) };
+        return { summary: `${action === 'default' ? 'Make default' : 'Deactivate'}: ${profile.displayName}`, revision: createHash('sha256').update(JSON.stringify([profile.updatedAt, details, sameUse])).digest('hex'), details };
+      }, execute: async (actor, input, tx) => {
+        const repo = new PrinterProfilesRepository(tx);
+        return action === 'default' ? repo.setDefaultPrinterProfile(actor.organizationId, input.profileId, actor.userId) : repo.deactivatePrinterProfile(actor.organizationId, input.profileId, actor.userId);
+      },
+    }));
+  }
+  const noteId = 'printing.quickNote.submit';
+  async function noteDestination(organizationId: string, destinationId: string, tx?: StaffOperationTransaction) {
+    const store = tx ?? db;
+    const query = store.select().from(printerProfiles).where(and(eq(printerProfiles.organizationId, organizationId), eq(printerProfiles.id, destinationId), eq(printerProfiles.isActive, true))).limit(1);
+    const [destination] = await (tx ? query.for('share') : query);
+    if (!destination || !supportsDirectPrintDocument(destination, "quick_note") || !destination.printAgentId || !destination.windowsQueueName) throw new StaffOperationError(409, 'This Quick Note destination is not available for direct printing.');
+    const agentQuery = store.select({ id: localBridgeAgents.id, agentVersion: localBridgeAgents.agentVersion, configuredTravelerPrinterName: localBridgeAgents.configuredTravelerPrinterName, knownWindowsQueues: localBridgeAgents.knownWindowsQueues }).from(localBridgeAgents).where(and(eq(localBridgeAgents.id, destination.printAgentId), eq(localBridgeAgents.organizationId, organizationId), eq(localBridgeAgents.status, 'active'))).limit(1);
+    const [agent] = await (tx ? agentQuery.for('share') : agentQuery);
+    if (!agent || !supportsQuickNoteAgent(agent.agentVersion)) throw new StaffOperationError(409, "This printer's Windows Print Agent must be updated before it can print Quick Notes.");
+    if (!canAgentServeQueue(agent, destination.windowsQueueName)) throw new StaffOperationError(409, 'This Quick Note queue is not reported by the paired Print Agent.');
+    return { destination, agentId: agent.id };
+  }
+  operations.register(defineStaffProtected({ id: noteId, description: 'Submit an explicit Quick Note to a saved physical printer.',
+    transports: [{ method: 'POST', path: '/api/direct-print/quick-note' }], input: quickNotePrintSchema, version: '1',
+    effects: ['Durably queues the specified number of physical printed copies for the paired agent.'], available: () => true, authorize: () => {},
+    preview: async (actor, input, tx) => {
+      const { destination, agentId } = await noteDestination(actor.organizationId, input.destinationId, tx);
+      const revision = createHash('sha256').update(JSON.stringify([destination.id, destination.displayName, destination.location, agentId, destination.windowsQueueName, destination.receiptWidthMm, destination.trailingFeedMm])).digest('hex');
+      return { revision, summary: `Print ${input.copies} Quick Note copies on ${destination.displayName}`, details: { destinationId: destination.id, printer: destination.displayName, location: destination.location, headline: input.headline.trim(), note: input.note.trim(), copies: input.copies } };
+    },
+    execute: async (actor, input, tx) => {
+      const { destination, agentId } = await noteDestination(actor.organizationId, input.destinationId, tx);
+      const printContext = { version: 1, queueName: destination.windowsQueueName, headline: input.headline.trim(), body: input.note.trim(), receiptWidthMm: Number(destination.receiptWidthMm) || 80 };
+      const [created] = await tx.insert(directPrintJobs).values({ organizationId: actor.organizationId, orderId: null, destinationId: destination.id, agentId, documentType: "quick_note", copies: input.copies, printContext, trailingFeedMm: destination.trailingFeedMm, requestKey: input.requestKey, createdByUserId: actor.userId }).onConflictDoNothing({ target: [directPrintJobs.organizationId, directPrintJobs.requestKey] }).returning();
+      const job = created ?? (await tx.select().from(directPrintJobs).where(and(eq(directPrintJobs.organizationId, actor.organizationId), eq(directPrintJobs.requestKey, input.requestKey))).limit(1))[0];
+      const context = job?.printContext as typeof printContext | null;
+      if (!job || job.documentType !== 'quick_note' || job.createdByUserId !== actor.userId || job.destinationId !== destination.id || job.agentId !== agentId || job.copies !== input.copies || context?.headline !== printContext.headline || context.body !== printContext.body) throw Object.assign(new StaffOperationError(409, 'This key belongs to another print request.'), { code: 'QUICK_NOTE_IDEMPOTENCY_CONFLICT' });
+      // The agent polls its durable queue. Never wake a workstation before the review transaction commits.
+      return { id: job.id, status: job.status, destination: destination.displayName, duplicate: !created, durablyQueued: true, wake: { status: 'not_published', attempts: 0 } };
+    },
+  }));
 
   const assertDirectPrintStaff = (req: any, res: any) => {
     if (middleware.assertInternalUser) return middleware.assertInternalUser(req, res);
@@ -414,18 +468,21 @@ export function registerPrinterProfileRoutes(
     } catch (error) { sendError(res, error, "Failed to queue Traveler print"); }
   });
 
-  app.get("/api/direct-print/quick-note-destinations", isAuthenticated, tenantContext, async (req: any, res) => {
-    let organizationId: string | undefined;
-    try {
-      organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ success: false, code: "QUICK_NOTE_DESTINATIONS_UNAVAILABLE", error: "Could not load Quick Note destinations." });
-      const destinations = (await db.select({ id: printerProfiles.id, displayName: printerProfiles.displayName, location: printerProfiles.location, defaultCopies: printerProfiles.defaultCopies, receiptWidthMm: printerProfiles.receiptWidthMm, isDefault: printerProfiles.isDefault, isActive: printerProfiles.isActive, supportedDocuments: printerProfiles.supportedDocuments, agentId: printerProfiles.printAgentId, agentVersion: localBridgeAgents.agentVersion, configuredQueueName: localBridgeAgents.configuredTravelerPrinterName, knownWindowsQueues: localBridgeAgents.knownWindowsQueues, queueMapped: printerProfiles.windowsQueueName }).from(printerProfiles).leftJoin(localBridgeAgents, eq(printerProfiles.printAgentId, localBridgeAgents.id)).where(and(eq(printerProfiles.organizationId, organizationId), eq(printerProfiles.isActive, true)))).filter((item) => supportsDirectPrintDocument({ isActive: item.isActive, supportedDocuments: item.supportedDocuments, printAgentId: item.agentId, windowsQueueName: item.queueMapped }, "quick_note"));
-      return res.json({ success: true, data: destinations.map((item) => {
+  operations.register(defineStaffRead({ id: 'printing.quickNote.destinations', description: 'Find compatible Quick Note printers in this organization.', transports: [{ method: 'GET', path: '/api/direct-print/quick-note-destinations' }], input: z.object({}).strict(), available: () => true, authorize: () => {}, read: async ({ organizationId }) => {
+      const destinations = (await db.select({ id: printerProfiles.id, displayName: printerProfiles.displayName, location: printerProfiles.location, defaultCopies: printerProfiles.defaultCopies, isDefault: printerProfiles.isDefault, isActive: printerProfiles.isActive, supportedDocuments: printerProfiles.supportedDocuments, agentId: localBridgeAgents.id, agentVersion: localBridgeAgents.agentVersion, configuredQueueName: localBridgeAgents.configuredTravelerPrinterName, knownWindowsQueues: localBridgeAgents.knownWindowsQueues, queueMapped: printerProfiles.windowsQueueName }).from(printerProfiles).leftJoin(localBridgeAgents, and(eq(printerProfiles.printAgentId, localBridgeAgents.id), eq(localBridgeAgents.organizationId, organizationId), eq(localBridgeAgents.status, 'active'))).where(and(eq(printerProfiles.organizationId, organizationId), eq(printerProfiles.isActive, true)))).filter((item) => supportsDirectPrintDocument({ isActive: item.isActive, supportedDocuments: item.supportedDocuments, printAgentId: item.agentId, windowsQueueName: item.queueMapped }, "quick_note"));
+      return destinations.map((item) => {
         const quickNoteSupported = supportsQuickNoteAgent(item.agentVersion);
         const mapped = Boolean(item.agentId && canAgentServeQueue({ agentVersion: item.agentVersion, configuredTravelerPrinterName: item.configuredQueueName, knownWindowsQueues: item.knownWindowsQueues }, item.queueMapped));
-        return { ...item, quickNoteSupported, available: mapped && quickNoteSupported, unavailableReason: !item.agentId || !item.queueMapped ? "DIRECT_PRINT_UNAVAILABLE" : !quickNoteSupported ? "PRINT_AGENT_UPDATE_REQUIRED" : !mapped ? "PRINT_AGENT_CONFIGURATION_MISMATCH" : null };
-      }) });
+        return { id: item.id, displayName: item.displayName, location: item.location, defaultCopies: item.defaultCopies, isDefault: item.isDefault, agentVersion: item.agentVersion, quickNoteSupported, available: mapped && quickNoteSupported, unavailableReason: !item.agentId || !item.queueMapped ? "DIRECT_PRINT_UNAVAILABLE" : !quickNoteSupported ? "PRINT_AGENT_UPDATE_REQUIRED" : !mapped ? "PRINT_AGENT_CONFIGURATION_MISMATCH" : null };
+      });
+  } }));
+  app.get("/api/direct-print/quick-note-destinations", isAuthenticated, tenantContext, async (req: any, res) => {
+    const organizationId = getRequestOrganizationId(req);
+    try {
+      if (!assertDirectPrintStaff(req, res)) return;
+      return res.json({ success: true, data: await operations.read('printing.quickNote.destinations', staffActorFromRequest(req), {}) });
     } catch (error) {
+      if (error instanceof StaffOperationError) return sendError(res, error, 'Staff access required');
       const databaseError = error as { code?: unknown; message?: unknown };
       console.error("[QUICK NOTE DESTINATIONS] Failed", {
         operation: "list_quick_note_destinations",
@@ -439,26 +496,12 @@ export function registerPrinterProfileRoutes(
 
   app.post("/api/direct-print/quick-note", isAuthenticated, tenantContext, async (req: any, res) => {
     try {
-      const organizationId = getRequestOrganizationId(req);
-      const parsed = quickNotePrintSchema.parse(req.body || {});
-      const headline = parsed.headline.trim(); const note = parsed.note.trim();
-      const requestKey = String(req.header("Idempotency-Key") || parsed.requestKey || "").trim();
-      if (!organizationId || (!headline && !note) || !requestKey || requestKey.length > 160) return res.status(400).json({ success: false, code: "QUICK_NOTE_VALIDATION", error: "Enter a headline or note, select a destination, and provide a valid print request key." });
-      const [destination] = await db.select().from(printerProfiles).where(and(eq(printerProfiles.id, parsed.destinationId), eq(printerProfiles.organizationId, organizationId), eq(printerProfiles.isActive, true))).limit(1);
-      if (!destination || !supportsDirectPrintDocument(destination, "quick_note") || !destination.printAgentId || !destination.windowsQueueName) return res.status(409).json({ success: false, code: "DIRECT_PRINT_UNAVAILABLE", error: "This Quick Note destination is not available for direct printing." });
-      const [agent] = await db.select().from(localBridgeAgents).where(and(eq(localBridgeAgents.id, destination.printAgentId), eq(localBridgeAgents.organizationId, organizationId), eq(localBridgeAgents.status, "active"))).limit(1);
-      if (!agent || !supportsQuickNoteAgent(agent.agentVersion)) return res.status(409).json({ success: false, code: "PRINT_AGENT_UPDATE_REQUIRED", error: "This printer's Windows Print Agent must be updated before it can print Quick Notes." });
-      if (!canAgentServeQueue(agent, destination.windowsQueueName)) return res.status(409).json({ success: false, code: "PRINT_AGENT_CONFIGURATION_MISMATCH", error: "This Quick Note queue is not reported by the paired Print Agent." });
-      const printContext = { headline, body: note, receiptWidthMm: Number(destination.receiptWidthMm) || 80 };
-      const created = await db.insert(directPrintJobs).values({ organizationId, orderId: null, destinationId: destination.id, agentId: agent.id, documentType: "quick_note", copies: parsed.copies, printContext, trailingFeedMm: destination.trailingFeedMm, requestKey, createdByUserId: getUserId(req.user) ?? null }).onConflictDoNothing({ target: [directPrintJobs.organizationId, directPrintJobs.requestKey] }).returning();
-      const job = created[0] ?? (await db.select().from(directPrintJobs).where(and(eq(directPrintJobs.organizationId, organizationId), eq(directPrintJobs.requestKey, requestKey))).limit(1))[0];
-      if (!job) return res.status(500).json({ success: false, code: "QUICK_NOTE_CREATE_FAILED", error: "Could not create the Quick Note print job." });
-      const existingContext = job.printContext as { headline?: unknown; body?: unknown } | null;
-      if (!created[0] && (job.documentType !== "quick_note" || job.destinationId !== destination.id || job.copies !== parsed.copies || existingContext?.headline !== headline || existingContext?.body !== note)) {
-        return res.status(409).json({ success: false, code: "QUICK_NOTE_IDEMPOTENCY_CONFLICT", error: "This print request key was already used for different Quick Note content." });
-      }
-      const wake = await publishPrintAgentWake(agent.tokenHash);
-      return res.status(created[0] ? 202 : 200).json({ success: true, data: { id: job.id, status: job.status, destination: destination.displayName, duplicate: !created[0], durablyQueued: true, wake: { status: wake.published ? "published" : "not_published", attempts: wake.attempts } } });
+      if (!assertDirectPrintStaff(req, res)) return;
+      const header = req.header('Idempotency-Key');
+      if (header && req.body?.requestKey && header !== req.body.requestKey) throw new StaffOperationError(400, 'Print request keys must match');
+      const actor = staffActorFromRequest(req);
+      const job = await db.transaction(tx => operations.execute(noteId, actor, { ...req.body, requestKey: header ?? req.body?.requestKey }, tx)) as { duplicate: boolean };
+      return res.status(job.duplicate ? 200 : 202).json({ success: true, data: job });
     } catch (error) { return sendError(res, error, "Failed to queue Quick Note print"); }
   });
 
@@ -611,7 +654,7 @@ export function registerPrinterProfileRoutes(
     try {
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ success: false, error: "Missing organization context" });
-      const updated = await storage.setDefaultPrinterProfile(organizationId, req.params.id, getUserId(req.user));
+      const updated = await db.transaction(tx => operations.execute('printing.profiles.default', staffActorFromRequest(req), { profileId: req.params.id }, tx));
       res.json({ success: true, data: updated });
     } catch (error) {
       sendError(res, error, "Failed to set default printer profile");
@@ -622,7 +665,7 @@ export function registerPrinterProfileRoutes(
     try {
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ success: false, error: "Missing organization context" });
-      const updated = await storage.deactivatePrinterProfile(organizationId, req.params.id, getUserId(req.user));
+      const updated = await db.transaction(tx => operations.execute('printing.profiles.deactivate', staffActorFromRequest(req), { profileId: req.params.id }, tx));
       res.json({ success: true, data: updated });
     } catch (error) {
       sendError(res, error, "Failed to deactivate printer profile");

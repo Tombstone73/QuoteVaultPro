@@ -19,7 +19,7 @@ function validateProductionLabelMedia(profile: {
 }
 
 export class PrinterProfilesRepository {
-  constructor(private readonly dbInstance = db) {}
+  constructor(private readonly dbInstance: Pick<typeof db, 'select' | 'update' | 'delete' | 'transaction'> = db) {}
 
   async listPrinterProfiles(
     organizationId: string,

@@ -2359,8 +2359,12 @@ export async function completeCanceledProductionRunReturnToPrepress(input: { org
   return returnProductionRunToPrepress({ ...input, allowCanceledRepair: true });
 }
 
-export async function transitionProductionRun(input: { organizationId: string; runId: string; actorUserId: string; action: "release" | "start" | "pause" | "complete" | "cancel"; reason?: string | null }) {
-  return withOperationalEventScope(() => db.transaction(async (tx) => {
+type RunTransition = { organizationId: string; runId: string; actorUserId: string; action: "release" | "start" | "pause" | "complete" | "cancel"; reason?: string | null };
+export async function transitionProductionRun(input: RunTransition) {
+  return withOperationalEventScope(() => db.transaction(tx => transitionProductionRunInTransaction(tx, input)), { origin: 'staff' });
+}
+
+export async function transitionProductionRunInTransaction(tx: import('../operations').StaffOperationTransaction, input: RunTransition) {
     const [run] = await tx.select().from(productionRuns).where(and(eq(productionRuns.id, input.runId), eq(productionRuns.organizationId, input.organizationId))).for("update").limit(1);
     if (!run) throw new ProductionRunError("PRODUCTION_RUN_NOT_FOUND", "Production run was not found.", 404);
     if (input.action === "cancel" && run.status === "canceled") {
@@ -2469,5 +2473,4 @@ export async function transitionProductionRun(input: { organizationId: string; r
       changed: ACTIVE_PRODUCTION_RUN_STATUSES.includes(run.status as any) !== ACTIVE_PRODUCTION_RUN_STATUSES.includes(updated.status as any),
       origin: 'staff' });
     return reconciliation ? { ...updated, ...reconciliation } : updated;
-  }), { origin: 'staff' });
 }
