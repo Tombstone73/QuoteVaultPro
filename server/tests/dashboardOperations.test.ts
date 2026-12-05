@@ -24,11 +24,60 @@ jest.unstable_mockModule('../db', () => ({
   }), pool: {}, hasQuoteAttachmentPagesTable: () => false, hasPageCountStatusColumn: () => false,
 }));
 jest.unstable_mockModule('../storage', () => ({ storage: {} }));
+jest.unstable_mockModule('../services/thumbnailGenerator', () => ({ isThumbnailGenerationEnabled: () => true }));
 jest.unstable_mockModule('../services/activeProductionValueService', () => ({
   listActiveProductionValueCandidates: candidates,
   getActiveProductionValue: async (org: string) => ({totalCents:org === 'shop' ? 100 : 900,newCents:0,inProductionCents:org === 'shop' ? 100 : 900}),
 }));
 jest.unstable_mockModule('../services/operationalCountCoordinator', () => ({operationalCountCoordinator: {}}));
+
+test('authenticated runtime badge needs no tenant; staff discovery and dispatch are read-only', async () => {
+  const { registerSystemRoutes } = await import('../routes/system.routes');
+  const { createCleanCapabilityGateway } = await import('../services/assistant/cleanCapabilityGateway');
+  const app = express();
+  const unexpected = () => { throw new Error('Tenant or admin middleware invoked'); };
+  registerSystemRoutes(app, { isAuthenticated: (req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (!req.get('test-session')) return res.sendStatus(401);
+    Object.assign(req, { user: { id: 'reader' } }); next();
+  }, tenantContext: unexpected, isAdmin: unexpected });
+  const registry = staffOperationsFor(app);
+  registry.useMembershipCheck(async actor => actor.organizationId === 'shop');
+  const gateway = createCleanCapabilityGateway({ vision: false, staffOperations: registry });
+  const call = (tool: string, args: Record<string, unknown>, permissions = ['assistant.internal_staff'], organizationId = 'shop') => {
+    const actor = { userId: 'reader', organizationId, organizationRole: 'employee', permissions };
+    return gateway.execute({ toolName: tool, arguments: args, context: { scope: actor, actor, permissions } as any });
+  };
+  const original = process.env;
+  try {
+    process.env = { NODE_ENV: 'development', APP_ENV: 'development', DATABASE_URL: 'postgres://fixture:private@fixture.neon.tech/dev', BUILD_ID: 'build-test', DRIZZLE_AUTO_MIGRATE: '0' };
+    const environment = { appRuntime: 'deployed-dev', apiRuntime: 'deployed-dev', databaseRuntime: 'dev-cloud', databaseLabel: 'DEV Neon',
+      canMutateSharedDevData: true, migrationRunsOnStartup: false, warningMessage: 'LOCAL APP -> DEV CLOUD DB. Changes here affect shared DEV data.',
+      buildFingerprint: { gitSha: null, buildId: 'build-test', environment: 'development', operatorArchitectureVersion: 'operator-business-operations-v1' } };
+    const discovered = await call('application.discover', { query: 'organization.system' });
+    expect(discovered.result?.data).toMatchObject({ total: 2, operations: [
+      { name: 'organization.system.environment', kind: 'read' }, { name: 'organization.system.status', kind: 'read' },
+    ] });
+    for (const name of ['environment', 'status']) {
+      const operation = `organization.system.${name}`, path = `/api/system/${name}`;
+      await request(app).get(path).expect(401);
+      const http = (origin: string) => request(app).get(path).set('test-session', 'present').set('Host', 'api.dev.example').set('Origin', origin).expect(200);
+      const normal = await http('https://dev.example');
+      const envelope = (value: typeof environment) => name === 'environment' ? { success: true, data: value } : { thumbnailsEnabled: true, environment: value };
+      expect(normal.body).toEqual(envelope(environment));
+      expect((await http('http://localhost:3000')).body).toEqual(envelope({ ...environment, appRuntime: 'local' }));
+      const args = { operation, arguments: {} };
+      const result = await call('application.dispatch', args);
+      expect(result.status).toBe('succeeded');
+      expect(result.result?.data).toEqual(name === 'status' ? normal.body : normal.body.data);
+      for (const key of ['requestHost', 'requestOrigin', 'env', 'credentials']) {
+        expect((await call('application.dispatch', { operation, arguments: { [key]: 'override' } })).status).toBe('rejected');
+      }
+      expect((await call('application.dispatch', args, [])).status).toBe('permission_denied');
+      expect((await call('application.dispatch', args, undefined, 'revoked')).status).not.toBe('succeeded');
+      await request(app).post(path).set('test-session', 'present').expect(404);
+    }
+  } finally { process.env = original; }
+});
 
 test('mounted dashboard HTTP and application.dispatch share scoped projections and finance eligibility', async () => {
   const {registerSystemRoutes} = await import('../routes/system.routes');

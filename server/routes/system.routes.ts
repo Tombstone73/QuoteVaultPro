@@ -22,7 +22,7 @@ import { mediaUploads, nativeBrowserData, registerMediaOperations } from '../ope
 import { dashboardSummary, lowInventory, workValue } from '../operations/dashboard';
 import { staffActorFromRequest, StaffOperationError, staffOperationsFor } from '../operations';
 import { getAppEnv, getCookieDomain, getPublicWebOrigin } from "../lib/appRuntimeConfig";
-import { getRuntimeEnvironmentSummary } from "../lib/runtimeEnvironment";
+import { readSystemEnvironment, readSystemStatus, systemEnvironment, systemStatus } from '../operations/systemRuntime';
 import { getRequestOrganizationId } from "../tenantContext";
 
 function getUserId(user: any): string | undefined {
@@ -42,6 +42,8 @@ export function registerSystemRoutes(
   operations.register(dashboardSummary);
   operations.register(workValue);
   operations.register(lowInventory);
+  operations.register(systemStatus);
+  operations.register(systemEnvironment);
 
   // Health check endpoint (no auth required)
   app.get('/api/health', (req, res) => {
@@ -151,14 +153,7 @@ export function registerSystemRoutes(
    */
   app.get('/api/system/status', isAuthenticated, async (req: any, res) => {
     try {
-      const { isThumbnailGenerationEnabled } = await import('../services/thumbnailGenerator');
-      res.json({
-        thumbnailsEnabled: isThumbnailGenerationEnabled(),
-        environment: getRuntimeEnvironmentSummary({
-          requestHost: req.get("host") ?? null,
-          requestOrigin: req.get("origin") ?? null,
-        }),
-      });
+      res.json(await readSystemStatus({ requestHost: req.get('host') ?? null, requestOrigin: req.get('origin') ?? null }));
     } catch (error: any) {
       console.error('[System Status] Error:', error);
       res.status(500).json({ error: 'Failed to get system status' });
@@ -173,7 +168,7 @@ export function registerSystemRoutes(
     try {
       res.json({
         success: true,
-        data: getRuntimeEnvironmentSummary({
+        data: readSystemEnvironment({
           requestHost: req.get("host") ?? null,
           requestOrigin: req.get("origin") ?? null,
         }),
