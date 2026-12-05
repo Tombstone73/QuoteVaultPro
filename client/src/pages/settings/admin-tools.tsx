@@ -43,6 +43,7 @@ export default function AdminTools() {
 
   // Transactional reset
   const [resetModalOpen, setResetModalOpen] = useState(false);
+  const [requestKey,setRequestKey] = useState('');
 
   // QB import reset
   const [qbResetModalOpen, setQBResetModalOpen] = useState(false);
@@ -70,9 +71,11 @@ export default function AdminTools() {
 
   // Reset organization transactional data
   const resetMutation = useMutation({
-    mutationFn: async () => {
+    mutationFn: async (typedSlug:string) => {
       const response = await fetch("/api/admin/org/reset", {
         method: "POST",
+        headers: { 'Content-Type':'application/json' },
+        body: JSON.stringify({organizationSlug:organization?.slug,humanChallenge:typedSlug,acknowledged:true,requestKey}),
         credentials: "include",
       });
       if (!response.ok) {
@@ -106,7 +109,7 @@ export default function AdminTools() {
       const response = await fetch("/api/admin/org/reset-quickbooks-import", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(opts),
+        body: JSON.stringify({...opts,organizationSlug:organization?.slug,humanChallenge:qbSlugInput,acknowledged:qbConfirmChecked,requestKey}),
         credentials: "include",
       });
       if (!response.ok) {
@@ -166,11 +169,11 @@ export default function AdminTools() {
 
   // Delete organization mutation (requests deletion)
   const deleteMutation = useMutation({
-    mutationFn: async (reason?: string) => {
+    mutationFn: async (typedSlug:string) => {
       const response = await fetch("/api/admin/org", {
         method: "DELETE",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ reason }),
+        body: JSON.stringify({organizationSlug:organization?.slug,humanChallenge:typedSlug,acknowledged:true}),
         credentials: "include",
       });
       if (!response.ok) {
@@ -337,7 +340,7 @@ export default function AdminTools() {
               <Button
                 variant="destructive"
                 size="sm"
-                onClick={() => setResetModalOpen(true)}
+                onClick={() => {setRequestKey(crypto.randomUUID());setResetModalOpen(true);}}
                 disabled={isActionsDisabled}
                 className="ml-4 shrink-0"
               >
@@ -357,7 +360,7 @@ export default function AdminTools() {
               <Button
                 variant="destructive"
                 size="sm"
-                onClick={() => setQBResetModalOpen(true)}
+                onClick={() => {setRequestKey(crypto.randomUUID());setQBResetModalOpen(true);}}
                 disabled={isActionsDisabled}
                 className="ml-4 shrink-0"
               >
@@ -416,8 +419,8 @@ export default function AdminTools() {
         description="Permanently deletes all orders, invoices, quotes, customers, production records, and audit history for this organization. Products, users, company settings, and QuickBooks OAuth are preserved."
         confirmationSlug={orgSlug}
         confirmButtonText="Reset Transactional Data"
-        onConfirm={async () => {
-          await resetMutation.mutateAsync();
+        onConfirm={async (typedSlug) => {
+          await resetMutation.mutateAsync(typedSlug);
         }}
       />
 
@@ -543,8 +546,8 @@ export default function AdminTools() {
         description="This will submit a deletion request for platform administrator review. The organization will enter a pending state and a platform admin must finalize the deletion before it takes effect."
         confirmationSlug={orgSlug}
         confirmButtonText="Request Deletion"
-        onConfirm={async () => {
-          await deleteMutation.mutateAsync(undefined);
+        onConfirm={async (typedSlug) => {
+          await deleteMutation.mutateAsync(typedSlug);
         }}
       />
     </div>

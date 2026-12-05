@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { nativeHumanChallengeSchema } from './nativeHumanChallenge';
+import { nativeHumanChallengeMaxLength, nativeHumanChallengeSchema } from './nativeHumanChallenge';
 import { purchasingReviewSchema } from "./purchasingAssistantCommands";
 import { purchaseChargeAmount } from './purchaseOrderWorkflow';
 export { productionJobListInputSchema, productionJobListResultSchema } from "./productionJobList";
@@ -1415,7 +1415,7 @@ export const assistantCancelExecutionPlanRequestSchema = z.object({
   expectedPlanVersion: z.number().int().positive(),
 }).strict();
 export const assistantConfirmationRequestSchema = z.object({
-  humanChallenge: z.string().max(80).optional(),
+  humanChallenge: z.string().max(nativeHumanChallengeMaxLength).optional(),
   confirmationToken: z.string().trim().min(32).max(256),
   expectedPlanVersion: z.number().int().positive(),
   context: assistantContextEnvelopeSchema,

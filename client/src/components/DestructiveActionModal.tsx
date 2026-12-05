@@ -21,7 +21,7 @@ interface DestructiveActionModalProps {
   description: string;
   confirmationSlug: string;
   confirmButtonText?: string;
-  onConfirm: () => Promise<void>;
+  onConfirm: (typedSlug: string) => Promise<void>;
 }
 
 export function DestructiveActionModal({
@@ -44,7 +44,7 @@ export function DestructiveActionModal({
 
     setIsSubmitting(true);
     try {
-      await onConfirm();
+      await onConfirm(slugInput);
       handleClose();
     } catch (error) {
       // Error handling done by parent

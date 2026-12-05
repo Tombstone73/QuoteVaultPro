@@ -48,7 +48,7 @@ import { resolveProofApprovalLockEnabledFromOrgPreferences, resolveProofingPolic
 import {
   resolveInboundEmailIntakeSettingsFromPreferences,
 } from "@shared/inboundEmailIntakeSettings";
-import { resetTransactionalData, resetQuickBooksImportData } from "../services/orgResetService";
+import { InactiveOrganization, requestDeletion, resetQuickBooks, resetTransactional } from '../operations/tenantLifecycle';
 import { resolveFileUploadNamingPolicyFromPreferences } from "../prepressFileService";
 import { readTax, updateTax, updatePrefixTools, updateEmailIntake } from '../operations/organizationAdmin';
 import { currentOrg, orgMemberships, readCurrentOrg } from '../operations/organizationDiscovery';
@@ -93,6 +93,23 @@ export function registerOrganizationRoutes(
     return res.status(403).json({ message: "Access denied. Organization Owner role required for Admin Tools." });
   };
   const adminToolsGuards = [isAuthenticated, tenantContext, requireOrgOwnerAdmin, requireAdminToolsOwner];
+  const lifecycle = staffOperationsFor(app);
+  for(const op of [requestDeletion,resetTransactional,resetQuickBooks]) lifecycle.register(op);
+  const attendedLifecycle = (operation:string) => async(req:any,res:any) => {
+    try {
+      const {humanChallenge,acknowledged,...input}=req.body??{};
+      if(acknowledged!==true || !humanChallenge || (operation!==requestDeletion.id && !input.requestKey))
+        return res.status(400).json({success:false,message:'Complete the organization confirmation before proceeding.'});
+      const actor=staffActorFromRequest(req);
+      const result=await withOperationalEventScope(()=>db.transaction(tx=>lifecycle.execute(operation,actor,input,tx,{humanChallenge}),{isolationLevel:'serializable'}),{origin:'staff'});
+      return res.json(result);
+    } catch(error) {
+      if(error instanceof InactiveOrganization)return res.status(error.status).json({code:'ORG_ALREADY_PENDING_DELETE',message:error.message,deleteState:error.state});
+      if(error instanceof StaffOperationError)return res.status(error.status).json({success:false,message:error.message});
+      console.error('[Organization lifecycle]',error);
+      return res.status(500).json({success:false,message:'Organization operation failed.'});
+    }
+  };
 
   // ============================================================
   // ORGANIZATION MANAGEMENT ROUTES (Multi-Tenant)
@@ -124,7 +141,7 @@ export function registerOrganizationRoutes(
         return res.status(401).json({ message: "Unauthorized" });
       }
 
-      await setDefaultOrganization(userId, id);
+      if (!await setDefaultOrganization(userId, id)) return res.status(404).json({ message: 'Organization not found or you do not have access.' });
       res.json({ success: true });
     } catch (error) {
       console.error("Error setting default organization:", error);
@@ -521,25 +538,7 @@ export function registerOrganizationRoutes(
    * Preserves organization, users, products, materials, pricing, OAuth, and all config.
    * Requires owner role.
    */
-  app.post("/api/admin/org/reset", ...adminToolsGuards, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      const userId = getUserId(req.user);
-
-      if (!userId) {
-        return res.status(401).json({ message: "User ID not found" });
-      }
-
-      const result = await resetTransactionalData(organizationId, userId);
-      return res.json(result);
-    } catch (error: any) {
-      console.error("[Org Reset] Error:", error);
-      res.status(500).json({
-        success: false,
-        message: error.message || "Failed to reset organization transactional data",
-      });
-    }
-  });
+  app.post("/api/admin/org/reset", ...adminToolsGuards, attendedLifecycle(resetTransactional.id));
 
   /**
    * POST /api/admin/org/reset-quickbooks-import
@@ -548,38 +547,7 @@ export function registerOrganizationRoutes(
    * Preserves org, users, products, materials, and QB OAuth by default.
    * Requires owner role.
    */
-  app.post("/api/admin/org/reset-quickbooks-import", ...adminToolsGuards, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      const userId = getUserId(req.user);
-
-      if (!userId) {
-        return res.status(401).json({ message: "User ID not found" });
-      }
-
-      const bodySchema = z.object({
-        disconnectOAuth: z.boolean().default(false),
-        deleteQBCustomers: z.boolean().default(true),
-      });
-
-      const parsed = bodySchema.safeParse(req.body ?? {});
-      if (!parsed.success) {
-        return res.status(400).json({
-          success: false,
-          message: fromZodError(parsed.error).message,
-        });
-      }
-
-      const result = await resetQuickBooksImportData(organizationId, userId, parsed.data);
-      return res.json(result);
-    } catch (error: any) {
-      console.error("[QB Import Reset] Error:", error);
-      res.status(500).json({
-        success: false,
-        message: error.message || "Failed to reset QuickBooks import data",
-      });
-    }
-  });
+  app.post("/api/admin/org/reset-quickbooks-import", ...adminToolsGuards, attendedLifecycle(resetQuickBooks.id));
 
   /**
    * POST /api/admin/org/disable
@@ -624,90 +592,5 @@ export function registerOrganizationRoutes(
    * Only org owner can request. Platform admin must finalize.
    * Requires owner role.
    */
-  app.delete("/api/admin/org", ...adminToolsGuards, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      const userId = getUserId(req.user);
-
-      if (!userId) {
-        return res.status(401).json({ message: "User ID not found" });
-      }
-
-      // Get current org state
-      const [org] = await db
-        .select({
-          id: organizations.id,
-          deleteState: organizations.deleteState,
-          slug: organizations.slug,
-        })
-        .from(organizations)
-        .where(eq(organizations.id, organizationId))
-        .limit(1);
-
-      if (!org) {
-        return res.status(404).json({ message: "Organization not found" });
-      }
-
-      // Validate org is active (not already pending/deleted)
-      if (org.deleteState !== 'active') {
-        return res.status(409).json({
-          code: "ORG_ALREADY_PENDING_DELETE",
-          message: `Organization is already in ${org.deleteState} state`,
-          deleteState: org.deleteState,
-        });
-      }
-
-      // Extract optional reason from body
-      const { reason } = req.body || {};
-
-      // Update org to pending_delete state
-      await db
-        .update(organizations)
-        .set({
-          deleteState: 'pending_delete',
-          deleteRequestedAt: new Date(),
-          deleteRequestedByUserId: userId,
-          deleteReason: reason || null,
-        })
-        .where(eq(organizations.id, organizationId));
-
-      // Audit log
-      await db.insert(auditLogs).values({
-        organizationId,
-        userId,
-        actionType: "org.delete.requested",
-        entityType: "organization",
-        entityId: organizationId,
-        description: `Organization deletion requested${reason ? `: ${reason}` : ''}`,
-        newValues: {
-          deleteState: 'pending_delete',
-          reason: reason || null,
-        },
-      });
-
-      // Notify devs
-      const { notifyDev } = await import('../services/devNotify');
-      await notifyDev({
-        eventName: 'org.delete.requested',
-        priority: 'high',
-        organizationId,
-        userId,
-        message: `Organization "${org.slug}" deletion requested by user ${userId}`,
-        metadata: {
-          orgId: organizationId,
-          orgSlug: org.slug,
-          reason: reason || 'No reason provided',
-        },
-      });
-
-      return res.json({
-        success: true,
-        message: "Deletion request submitted. A platform administrator must finalize this action.",
-        deleteState: 'pending_delete',
-      });
-    } catch (error: any) {
-      console.error("[Org Delete Request] Error:", error);
-      res.status(500).json({ message: error.message || "Failed to request organization deletion" });
-    }
-  });
+  app.delete("/api/admin/org", ...adminToolsGuards, attendedLifecycle(requestDeletion.id));
 }
