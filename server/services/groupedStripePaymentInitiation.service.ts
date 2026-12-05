@@ -46,6 +46,7 @@ export async function initiateGroupedStripePayment(input: GroupedStripeInitiatio
   const leaseId = randomUUID();
   const now = new Date();
   const providerEvidence = { ...input.providerEvidence, source: input.source || "portal", invoiceIds, allocations,
+    ...(input.invoiceVersions && { invoiceVersions: input.invoiceVersions }),
     checkoutRequestKey: input.requestKey, checkoutLastActivityAt: now.toISOString(),
     expectedRemainingCents: Object.fromEntries(snapshots.map(row => [row.invoiceId, row.remainingCents])),
     initiationLeaseId: leaseId, initiationLeaseUntil: new Date(now.getTime() + 60000).toISOString() };

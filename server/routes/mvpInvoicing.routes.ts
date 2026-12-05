@@ -1,3 +1,4 @@
+import {invoiceBrowserValidate} from '../operations/stripeCheckoutValidation';
 import {invoiceBrowserStart,invoiceBrowserConfirm} from '../operations/singleCardCheckout';
 import { registerPaymentHistoryRoutes } from "./paymentHistory.routes";
 import { invoiceDetailForDispatch, invoiceQueueForDispatch } from '../operations/invoiceReadProjection';
@@ -80,8 +81,6 @@ import {
   shouldRecalculateInvoiceDueDateAfterSuccessfulSend,
 } from "../../shared/invoiceSendAutomation";
 import type { StripePaymentConfirmSuccessResponse } from "../../shared/stripePaymentConfirm";
-import { assertStripeAttemptIntent, findStripePaymentAttempt, retireCanceledStripeAttempt, markStripePaymentAttemptTerminalForPayment, recordStripePaymentAttemptIntent, reserveStripePaymentAttempt, resumeStripePaymentAttemptIntent } from "../services/stripePaymentAttempt.service";
-import { recoverStripeInvoiceClaims, touchStripeCheckoutActivity, lockAndValidateStripeInvoices } from "../services/stripeInvoicePaymentClaims.service";
 import {
   buildBulkInvoiceEmailRequestKey,
   enqueueBulkInvoiceEmailCampaign,
@@ -911,22 +910,7 @@ export async function registerMvpInvoicingRoutes(
   // Confirm Stripe payment (called after client confirmPayment succeeds)
   // Checks PaymentIntent status and updates payment record immediately
   // ------------------------------------------------------------
-  app.post("/api/invoices/:id/payments/stripe/validate", isAuthenticated, tenantContext, ...(requireOrgOwnerAdmin ? [requireOrgOwnerAdmin] : []), async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(401).json({ success: false });
-      const rel = await getInvoiceWithRelations(req.params.id);
-      if (!rel || rel.invoice.organizationId !== organizationId) return res.status(404).json({ success: false });
-      const intentId = String(req.body?.paymentIntentId || "");
-      const attempt = await findStripePaymentAttempt(organizationId, rel.invoice.id, intentId);
-      const context = attempt || rel.payments.find(payment => payment.provider === "stripe" && payment.stripePaymentIntentId === intentId && ["pending", "failed"].includes(payment.status));
-      if (!context||!['pending','failed'].includes(context.status)||!context.metadata?.customerId||context.metadata.customerId!==rel.invoice.customerId) return res.status(409).json({ success: false, error: "Checkout is no longer active. Reopen the payment form." });
-      await db.transaction(tx => lockAndValidateStripeInvoices(tx, organizationId, [{ invoiceId: rel.invoice.id,
-        remainingCents: context.amountCents, currency: context.currency,customerId:context.metadata.customerId,invoiceVersion:context.metadata.invoiceVersion, allowApprovedImportedQuickBooks: true }]));
-      await touchStripeCheckoutActivity(organizationId, rel.invoice.id, intentId);
-      return res.json({ success: true, data: { eligible: true } });
-    } catch (error: any) { return res.status(error.statusCode || 500).json({ success: false, error: error.message }); }
-  });
+  app.post("/api/invoices/:id/payments/stripe/validate", isAuthenticated, tenantContext, ...(requireOrgOwnerAdmin ? [requireOrgOwnerAdmin] : []), operations.bindAttendedPost(invoiceBrowserValidate));
 
   app.post("/api/invoices/:id/payments/stripe/confirm", isAuthenticated, tenantContext, ...(requireOrgOwnerAdmin ? [requireOrgOwnerAdmin] : []), operations.bindAttendedPost(invoiceBrowserConfirm));
 

@@ -1,3 +1,4 @@
+import { validateInvoiceCard } from './stripeCheckoutValidation';
 import {attendedPaymentDecision} from './index';
 import {ne} from 'drizzle-orm';import {auditLogs} from '@shared/schema';
 import {getInvoiceWithRelations} from '../invoicesService';import {recoverStripeInvoiceClaims,touchStripeCheckoutActivity} from '../services/stripeInvoicePaymentClaims.service';import {recordStripePaymentAttemptIntent,retireCanceledStripeAttempt} from '../services/stripePaymentAttempt.service';
@@ -338,6 +339,7 @@ const exact=(a:z.infer<typeof review>,b:{customerId:string;amountCents:number;cu
   if(a.customerId!==b.customerId||a.amountCents!==b.amountCents||a.currency!==b.currency)throw new StaffOperationError(409,'Review the current payer, amount and currency.');
 };
 export function registerInvoiceCardOperations(ops:StaffOperationRegistry){
+  ops.register(validateInvoiceCard);
   const available=async(a:StaffOperationActor,tx?:StaffOperationTransaction)=>['owner','admin'].includes(a.organizationRole??'')&&await hasCurrentStaffMembership(a,tx);
   ops.register(defineStaffRead({id:singlePaths.prepare,description:'Review a single staff invoice balance for attended card payment. No Stripe call.',input:key,transports:post('prepare'),available,authorize:()=>{},
     async read(a,i){const {details,eligible}=await source(a,i.invoiceId);return {...details,eligible};}}));

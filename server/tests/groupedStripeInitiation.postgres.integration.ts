@@ -405,6 +405,52 @@ test('original single HTTP branch resumes a legacy decline privately, blocks dem
   expect((await db.select().from(payments).where(eq(payments.stripePaymentIntentId,pi.id)))[0].metadata?.reconciliationRequired).toBe(true);
 });
 
+test('staff validation: original HTTP and persisted GO renew only the exact authorized claim',async()=>{
+  const {userOrganizations,organizationAiSettings}=await import('@shared/schema');
+  const {registerMvpInvoicingRoutes}=await import('../routes/mvpInvoicing.routes');
+  const {registerAssistantExecutionRoutes}=await import('../routes/assistantExecution.routes');
+  const {createCleanCapabilityGateway}=await import('../services/assistant/cleanCapabilityGateway');
+  const {staffOperationsFor}=await import('../operations');
+  const {dispatchNativeGoFixture}=await import('./helpers/nativeGoFixture');
+  await db.insert(userOrganizations).values({organizationId,userId,role:'admin'}).onConflictDoNothing();
+  await db.insert(organizationAiSettings).values({orgId:organizationId,isEnabled:true,assistantEnabled:true,mode:'printershero_managed'}).onConflictDoNothing();
+  const app=express();app.use(express.json());
+  const actor={organizationId,userId,organizationRole:'admin',permissions:['assistant.internal_staff']};
+  const auth:express.RequestHandler=(req,_res,next)=>{Object.assign(req,{organizationId,orgRole:'admin',user:{id:userId,role:'admin'}});next();};
+  await registerMvpInvoicingRoutes(app,{isAuthenticated:auth,tenantContext:auth});registerAssistantExecutionRoutes(app,{isAuthenticated:auth,tenantContext:auth});
+  const ops=staffOperationsFor(app),gateway=createCleanCapabilityGateway({vision:false,staffOperations:ops});
+  for(const kind of ['batch','attempt','payment'] as const){
+    const f=await fixture(),invoiceId=f.invoiceIds[0];let claimId:string,paymentIntentId='pi_test_'+randomUUID();
+    if(kind==='batch'){
+      const created=await initiateFullBalanceStripePayment({...f,expectedRemainingCents:f.providerEvidence.expectedRemainingCents});claimId=created.paymentBatchId;
+      paymentIntentId=Array.from(intents.values()).find(x=>x.metadata.customerPaymentBatchId===claimId).id;
+    }else if(kind==='attempt'){
+      const {attempt}=await reserveStripePaymentAttempt({...single(f),expectedInvoiceVersion:1});claimId=attempt.id;
+      await recordStripePaymentAttemptIntent({organizationId,attemptId:claimId,stripePaymentIntentId:paymentIntentId});
+    }else{
+      const [row]=await db.insert(payments).values({organizationId,invoiceId,amount:'100.00',amountCents:10000,currency:'USD',method:'credit_card',provider:'stripe',status:'pending',stripePaymentIntentId:paymentIntentId,metadata:{customerId,stripeAccountId:'acct_test',invoiceVersion:1}}).returning();claimId=row.id;
+    }
+    const activity=async()=>kind==='batch'?(await db.select().from(customerPaymentBatches).where(eq(customerPaymentBatches.id,claimId)))[0].providerEvidence.checkoutLastActivityAt:kind==='attempt'?(await db.select().from(stripePaymentAttempts).where(eq(stripePaymentAttempts.id,claimId)))[0].metadata.checkoutLastActivityAt:(await db.select().from(payments).where(eq(payments.id,claimId)))[0].metadata?.checkoutLastActivityAt;
+    const path=kind==='batch'?'/api/invoices/customer-payment/stripe/validate':`/api/invoices/${invoiceId}/payments/stripe/validate`;
+    const op=kind==='batch'?'payments.validateGroupedCard':'payments.validateInvoiceCard',input=kind==='batch'?{paymentBatchId:claimId}:{invoiceId,claimKind:kind,claimId};
+    const before=await activity();const post=()=>request(app).post(path).send({paymentIntentId});
+    expect((await post().expect(200)).body.data).toEqual({eligible:true});const native=await activity();expect(native).not.toEqual(before);
+    const plan=await dispatchNativeGoFixture(app,gateway,actor,op,input);expect(await activity()).toEqual(native);expect(JSON.stringify(plan.plan)).not.toMatch(/acct_test|pi_test_|test_secret/);
+    await db.update(userOrganizations).set({isActive:false}).where(eq(userOrganizations.userId,userId));
+    expect((await post()).status).not.toBe(200);expect((await plan.go()).status).not.toBe(200);expect(await activity()).toEqual(native);
+    await db.update(userOrganizations).set({isActive:true}).where(eq(userOrganizations.userId,userId));
+    await plan.go().expect(200);const saved=await activity();expect(saved).not.toEqual(native);await plan.go().expect(200);expect(await activity()).toEqual(saved);
+    const stale=await dispatchNativeGoFixture(app,gateway,actor,op,input);
+    await db.update(invoices).set({invoiceVersion:2}).where(eq(invoices.id,invoiceId));
+    await stale.go().expect(409);await post().expect(409);await plan.go().expect(409);expect(await activity()).toEqual(saved);
+    await db.update(invoices).set({invoiceVersion:1}).where(eq(invoices.id,invoiceId));
+    const replaced=await dispatchNativeGoFixture(app,gateway,actor,op,input);
+    const table=kind==='batch'?customerPaymentBatches:kind==='attempt'?stripePaymentAttempts:payments;
+    await db.update(table).set({stripePaymentIntentId:'pi_test_'+randomUUID()}).where(eq(table.id,claimId));
+    await replaced.go().expect(409);await plan.go().expect(409);await post().expect(kind==='batch'?404:409);expect(await activity()).toEqual(saved);
+  }
+},120000);
+
 test('selection recovery: native and persisted GO bind mixed exact claims, reject stale scope, journal partial outcomes without resend',async()=>{
   const {userOrganizations,organizationAiSettings}=await import('@shared/schema');
   const {registerAssistantExecutionRoutes}=await import('../routes/assistantExecution.routes');const {createCleanCapabilityGateway}=await import('../services/assistant/cleanCapabilityGateway');const {staffOperationsFor}=await import('../operations');const {dispatchNativeGoFixture}=await import('./helpers/nativeGoFixture');

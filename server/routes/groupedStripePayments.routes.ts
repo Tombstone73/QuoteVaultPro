@@ -1,3 +1,4 @@
+import {groupedBrowserValidate} from '../operations/stripeCheckoutValidation';
 import type { Express, RequestHandler } from "express";
 import {groupedBrowserStart,groupedBrowserConfirm,groupedBrowserStatus} from '../operations/groupedCardCheckout';
 import {registerSelectionRecovery,selectionRecoveryBrowser,selectionRecoveryStatus} from '../operations/stripeSelectionRecovery';
@@ -7,17 +8,9 @@ import { registerGroupedCardOperations, prepareGroupedCard, groupedCardStatus, s
 import { getRequestOrganizationId } from "../tenantContext";
 import { requireInvoiceBulkAction } from "../lib/invoiceBulkActionAuthority";
 import { resolveStripeRuntimeConfig } from "../services/stripeRuntimeConfig.service";
-import { prepareFullBalanceStripePayment, initiateFullBalanceStripePayment, validateGroupedStripePayment,
-  confirmGroupedStripePayment, readGroupedStripePayment } from "../services/billing/groupedStripePaymentOperations";
-import { previewCustomerPayment } from "../services/billing/customerPaymentOperations";
-import { recoverStripeInvoiceClaims } from "../services/stripeInvoicePaymentClaims.service";
+import { prepareFullBalanceStripePayment } from "../services/billing/groupedStripePaymentOperations";
 
 const selection = z.object({ invoiceIds: z.array(z.string().trim().min(1)).min(1).max(50) });
-const initiation = selection.extend({ idempotencyKey: z.string().trim().min(8).max(200),
-  restartCheckout: z.boolean().optional(),
-  expectedCustomerId:z.string().uuid(),expectedCurrency:z.string().regex(/^[A-Z]{3}$/),
-  expectedRemainingCents: z.record(z.string(), z.number().int().positive()) });
-const intent = z.object({ paymentIntentId: z.string().trim().min(1) });
 
 export function registerGroupedStripePaymentRoutes(app: Express, deps: { isAuthenticated: RequestHandler; tenantContext: RequestHandler }) {
   const boundary = [deps.isAuthenticated, deps.tenantContext, requireInvoiceBulkAction("payment")];
@@ -53,7 +46,7 @@ export function registerGroupedStripePaymentRoutes(app: Express, deps: { isAuthe
     return config.data;
   });
   app.post('/api/invoices/customer-payment/stripe/create-intent',...boundary,ops.bindAttendedPost(groupedBrowserStart));
-  post("validate", async (req, organizationId) => validateGroupedStripePayment({ organizationId, ...intent.parse(req.body) }));
+  app.post('/api/invoices/customer-payment/stripe/validate',...boundary,ops.bindAttendedPost(groupedBrowserValidate));
   app.post('/api/invoices/customer-payment/stripe/confirm',...boundary,ops.bindAttendedPost(groupedBrowserConfirm));
   app.post('/api/invoices/customer-payment/stripe/status',...boundary,ops.bindAttendedPost(groupedBrowserStatus));
   app.post('/api/invoices/customer-payment/stripe/recover',...boundary,ops.bindAttendedPost(selectionRecoveryBrowser));

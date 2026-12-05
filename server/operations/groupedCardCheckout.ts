@@ -1,3 +1,4 @@
+import { validateGroupedCard } from './stripeCheckoutValidation';
 import { and, eq, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import {attendedPaymentDecision} from './index';
@@ -47,6 +48,7 @@ export const groupedRequestStatus=defineStaffRead({id:'payments.groupedCardReque
       return {operation:r.operation,state:r.state,submissionState:r.state,paymentBatchId,allocation:ledger?.finalized?'posted':ledger?.reconciliationRequired?'held':ledger?'not_posted':'unknown'};}));
   }});
 export function registerGroupedCardOperations(ops:StaffOperationRegistry){
+  ops.register(validateGroupedCard);
   ops.register(prepareGroupedCard);ops.register(groupedCardStatus);ops.register(groupedRequestStatus);
   const available=policy;
   const authorizeSettled=async(a:StaffOperationActor,i:z.infer<typeof exact>&z.infer<typeof batch>,tx?:Parameters<typeof hasCurrentStaffMembership>[1])=>{const {batch:b,allocations}=await authorizedBatch({organizationId:a.organizationId,paymentBatchId:i.paymentBatchId},tx);requireExact(i,{...b,allocations});};
