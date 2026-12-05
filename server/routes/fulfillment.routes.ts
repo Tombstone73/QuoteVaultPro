@@ -1,7 +1,8 @@
 import { getShipmentUpsPayerView, parseUpsPayerInput, saveShipmentUpsPayer } from '../services/ups/upsPayers';
 import { hasAdminOrOwnerOperationalRole } from "@shared/roleAccess";
 import { renderUpsLabelImage, renderUpsLabelPdf } from "../services/ups/upsLabelRendering";
-import { loadOrderTrackingSummaries } from "../services/shipmentTrackingService";
+import { staffOperationsFor, staffActorFromRequest, StaffOperationError } from '../operations';
+import * as staff from '../services/fulfillment/staffOperations';
 import { fulfillmentHistoryNoteSchema } from "@shared/fulfillmentHistoryNote";
 import { saveShipmentCustomerAddressSchema } from '@shared/fulfillmentCustomerAddress';
 import { CanonicalCustomerContactError } from '../services/customers/canonicalCustomerContactOperations';
@@ -109,6 +110,18 @@ export function registerFulfillmentRoutes(
 ): void {
   const { isAuthenticated, tenantContext, requireOrgOwnerAdmin } = middleware;
   registerBulkFulfillmentRoutes(app, { isAuthenticated, tenantContext });
+  const operations = staffOperationsFor(app);
+  staff.registerFulfillmentOperations(operations);
+  async function invoke(req: any, op: { id: string; kind: 'read' | 'protected' }, input: unknown) {
+    try {
+      const actor = staffActorFromRequest(req);
+      return op.kind === 'read' ? await operations.read(op.id, actor, input) :
+        await db.transaction(tx => operations.execute(op.id, actor, input, tx));
+    } catch (error) {
+      if (error instanceof StaffOperationError) throw new FulfillmentHttpError(error.status === 404 ? 403 : error.status, error.message, error.status === 400 ? 'VALIDATION_ERROR' : 'FULFILLMENT_OPERATION_UNAVAILABLE');
+      throw error;
+    }
+  }
 
   app.get('/api/fulfillment/ups-environment', isAuthenticated, tenantContext, async (req: any, res) => {
     try { return res.json({ success: true, data: { mode: upsEnvironmentMode(),
@@ -400,23 +413,9 @@ export function registerFulfillmentRoutes(
   // Fulfillment Queue Dashboard (backend-only; UI wiring follows separately)
   app.get('/api/fulfillment/queue', isAuthenticated, tenantContext, async (req: any, res) => {
     try {
-      const organizationId = getRequestOrganizationId(req);
       const parsed = listQueueQuerySchema.parse(req.query || {});
-
-      const data = await canonicalFulfillmentOperations.listQueue(organizationId, {
-        type: parsed.type,
-        status: parsed.status,
-        showArchived: parsed.showArchived,
-        overdueOnly: parsed.overdueOnly,
-        search: parsed.search,
-        printer: parsed.printer,
-        page: parsed.page,
-        pageSize: parsed.pageSize,
-        sortBy: parsed.sortBy,
-        sortDirection: parsed.sortDirection,
-      });
-
-      return res.json({ success: true, data: { rows: data.rows, total: data.total } });
+      const { rows, total } = await canonicalFulfillmentOperations.listQueue(getRequestOrganizationId(req), parsed);
+      return res.json({ success: true, data: { rows, total } });
     } catch (error: any) {
       if (error?.name === 'ZodError') {
         return res.status(400).json({ success: false, message: 'Invalid query params', code: 'VALIDATION_ERROR' });
@@ -434,10 +433,7 @@ export function registerFulfillmentRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ success: false, message: 'Missing organization context' });
       const orderId = fulfillmentOrderIdSchema.parse(req.params.orderId);
-      const actorOrgRole = req.orgRole || (req.user as any)?.orgRole || (req.user as any)?.role || null;
-      const data = await canonicalFulfillmentOperations.getOrderDetail(organizationId, orderId, actorOrgRole);
-      const tracking = await loadOrderTrackingSummaries(organizationId, [orderId]);
-      return res.json({ success: true, data: { ...data, shipmentTracking: tracking.get(orderId) ?? null } });
+      return res.json({ success: true, data: await invoke(req, staff.detail, { orderId }) });
     } catch (error: any) {
       if (error?.name === 'ZodError') {
         return res.status(400).json({ success: false, message: 'Invalid order ID', code: 'VALIDATION_ERROR' });
@@ -606,11 +602,10 @@ export function registerFulfillmentRoutes(
 
   app.put('/api/fulfillment/orders/:orderId/pickup-handoffs/:handoffId/note', isAuthenticated, tenantContext, async (req: any, res) => {
     try {
-      const organizationId = getRequestOrganizationId(req);
       const orderId = fulfillmentOrderIdSchema.parse(req.params.orderId);
       const handoffId = fulfillmentOrderIdSchema.parse(req.params.handoffId);
       const { note } = fulfillmentHistoryNoteSchema.parse(req.body);
-      const data = await canonicalFulfillmentOperations.updatePickupHistoryNote(organizationId, orderId, handoffId, note, getUserId(req.user), req.orgRole);
+      const data = await invoke(req, staff.pickupNote, { orderId, handoffId, note });
       res.json({ success: true, data, message: 'Pickup history note saved' });
     } catch (error) {
       if (error instanceof z.ZodError) return res.status(400).json({ success: false, message: 'Invalid pickup history note', errors: error.errors });
@@ -641,8 +636,7 @@ export function registerFulfillmentRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ success: false, message: 'Missing organization context' });
       const parsed = fulfillmentNoteSchema.parse(req.body || {});
-      const actorUserId = getUserId(req.user) || null;
-      const data = await canonicalFulfillmentOperations.addOrderNote(organizationId, req.params.orderId, parsed.note, actorUserId);
+      const data = await invoke(req, staff.orderNote, { orderId: req.params.orderId, note: parsed.note });
       return res.json({ success: true, data, message: 'Fulfillment note added' });
     } catch (error: any) {
       if (error?.name === 'ZodError') {
@@ -695,17 +689,8 @@ export function registerFulfillmentRoutes(
 
   app.post('/api/fulfillment/shipments', isAuthenticated, tenantContext, async (req: any, res) => {
     try {
-      const organizationId = getRequestOrganizationId(req);
-      const actorUserId = getUserId(req.user) || null;
       const parsed = createFulfillmentShipmentSchema.parse(req.body || {});
-
-      const shipment = await canonicalFulfillmentOperations.createShipment(organizationId, {
-        scope: parsed.scope,
-        orderIds: parsed.orderIds,
-        primaryOrderId: parsed.primaryOrderId,
-        allocateReady: true,
-        actorUserId,
-      });
+      const shipment = await invoke(req, staff.createDraft, parsed) as Awaited<ReturnType<typeof canonicalFulfillmentOperations.createShipment>>;
 
       return res.json({ success: true, data: { shipmentId: shipment.id, shipment } });
     } catch (error: any) {
@@ -722,12 +707,7 @@ export function registerFulfillmentRoutes(
 
   app.get('/api/fulfillment/shipments/:shipmentId', isAuthenticated, tenantContext, async (req: any, res) => {
     try {
-      const organizationId = getRequestOrganizationId(req);
-      const shipment = await canonicalFulfillmentOperations.getShipment(organizationId, req.params.shipmentId);
-
-      if (!shipment) {
-        return res.status(404).json({ success: false, message: 'Shipment not found', code: 'NOT_FOUND' });
-      }
+      const shipment = await invoke(req, staff.shipmentDetail, { shipmentId: req.params.shipmentId });
 
       return res.json({ success: true, data: shipment });
     } catch (error) {
@@ -739,7 +719,7 @@ export function registerFulfillmentRoutes(
 
   app.get('/api/fulfillment/shipments/:shipmentId/current-order-destination', isAuthenticated, tenantContext, async (req: any, res) => {
     try {
-      const data = await canonicalFulfillmentOperations.getCurrentOrderDestination(getRequestOrganizationId(req), req.params.shipmentId);
+      const data = await invoke(req, staff.destination, { shipmentId: req.params.shipmentId });
       return res.json({ success: true, data });
     } catch (error) {
       if (error instanceof FulfillmentHttpError) return res.status(error.status).json({ success: false, message: error.message, code: error.code });
@@ -754,7 +734,7 @@ export function registerFulfillmentRoutes(
       if (!organizationId) return res.status(400).json({ success: false, message: 'Organization context is required' });
       const documentType = shippingDocumentTypeSchema.parse(req.params.documentType);
       const { packageId } = z.object({ packageId: z.string().trim().min(1).optional() }).strict().parse(req.query || {});
-      const data = await canonicalFulfillmentOperations.getShipmentDocument(organizationId, req.params.shipmentId, documentType, packageId);
+      const data = await invoke(req, staff.documentSource, { shipmentId: req.params.shipmentId, documentType, packageId });
       return res.json({ success: true, data });
     } catch (error: any) {
       if (error instanceof z.ZodError) return res.status(400).json({ success: false, message: 'Invalid shipping document type or package selection', code: 'VALIDATION_ERROR' });
@@ -863,7 +843,7 @@ export function registerFulfillmentRoutes(
 
   app.delete('/api/fulfillment/shipments/:shipmentId/packages/:packageId', isAuthenticated, tenantContext, async (req: any, res) => {
     try {
-      const deleted = await canonicalFulfillmentOperations.deleteShipmentPackage(getRequestOrganizationId(req), req.params.shipmentId, req.params.packageId, getUserId(req.user) || null);
+      const deleted = await invoke(req, staff.removePackage, { shipmentId: req.params.shipmentId, packageId: req.params.packageId });
       return res.json({ success: true, data: deleted });
     } catch (error: any) {
       if (error instanceof FulfillmentHttpError) return res.status(error.status).json({ success: false, message: error.message, code: error.code });
@@ -950,10 +930,7 @@ export function registerFulfillmentRoutes(
 
   app.post('/api/fulfillment/pickup/:orderId', isAuthenticated, tenantContext, async (req: any, res) => {
     try {
-      const organizationId = getRequestOrganizationId(req);
-      const actorUserId = getUserId(req.user) || null;
-
-      const ticket = await canonicalFulfillmentOperations.createOrGetPickupTicket(organizationId, req.params.orderId, actorUserId);
+      const ticket = await invoke(req, staff.pickupTicket, { orderId: req.params.orderId });
       return res.json({ success: true, data: ticket });
     } catch (error: any) {
       if (error instanceof FulfillmentHttpError) {

@@ -3,9 +3,19 @@ import { PgDialect } from 'drizzle-orm/pg-core';
 import { shipments, shipmentPackages, shipmentItems, shipmentOrders, orderLineItems, fulfillmentEvents } from '@shared/schema';
 import { resolveFulfillmentLineQuantity } from '@shared/fulfillmentReadiness';
 import { orderShippingContext } from '../services/fulfillment/shippingContext';
-import { ShipmentRepo, FulfillmentDashboardRepo } from '../services/fulfillment/repository';
+import { ShipmentRepo, FulfillmentDashboardRepo, remainingPackageAllocations } from '../services/fulfillment/repository';
 
-afterEach(() => jest.restoreAllMocks());
+afterEach(() => { jest.restoreAllMocks(); });
+
+test('draft allocation review is stable across row order, competing reservations, and shared material limits', () => {
+  const projection = resolveFulfillmentLineQuantity({ orderedQuantity: 4, readyWaitingQuantity: 4 });
+  const line = (id: string) => ({ id, orderId: 'A', productName: 'Print', projection,
+    stock: { status: 'tracked' as const, materialId: 'M', availableQuantity: 4, readyCapacity: 4 } });
+  const lines = [line('b'), line('a')], held = new Map([['a', 2]]);
+  const plan = remainingPackageAllocations(lines, held);
+  expect(plan).toEqual(remainingPackageAllocations([...lines].reverse(), held));
+  expect(plan.map(row => [row.orderLineItemId, row.quantity])).toEqual([['a', 2], ['b', 2]]);
+});
 
 function fixture(status = 'DRAFT') {
   const context = orderShippingContext({ id: 'order-a', shipToCompany: 'Recipient', shipToAddress1: '12 Main', shipToCity: 'Phoenix', shipToState: 'AZ', shipToPostalCode: '85001' });
@@ -78,7 +88,7 @@ describe('draft transaction and terminal package evidence', () => {
     const f = fixture();
     await f.repo.saveDraftShipment('org-a', 'shipment-a', { patch: { carrier: '', shipDate: new Date('2026-10-01T00:00:00Z') },
       packages: [{ id: 'package-a', upsPackagingType: '21', notes: 'Updated' }], items: [{ orderId: 'order-a', orderLineItemId: 'line-a', packageId: 'package-a', quantity: 1 }] });
-    expect(f.state.shipment.carrier).toBe('');
+    expect(f.state.shipment.carrier).toBeNull(); // Empty input clears the optional carrier.
     expect(() => shipments.shipDate.mapToDriverValue(f.state.shipment.shipDate)).not.toThrow();
     expect(f.state.packages[0]).toMatchObject({ notes: 'Updated', upsPackagingType: '21', weightLbs: '4', dimLengthIn: '10' });
     expect(f.state.items).toEqual([expect.objectContaining({ quantity: 1, packageId: 'package-a' })]);

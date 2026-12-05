@@ -6,7 +6,8 @@ import { and, asc, eq, inArray, ne, or, sql } from 'drizzle-orm';
 import { db } from '../../db';
 import { emailService } from '../../emailService';
 import { auditLogs, customers, fulfillmentChecklistItems, fulfillmentEvents, orderLineItems, organizations, orders, pickupTickets, productionJobs, products, shipmentItems, shipmentOrders, shipments } from '@shared/schema';
-import { FulfillmentDashboardRepo, PickupRepo, ShipmentRepo, resolveExistingActorUserId, stageFulfillmentQueue } from './repository';
+import { FulfillmentDashboardRepo, PickupRepo, ShipmentRepo, remainingPackageAllocations, resolveExistingActorUserId, stageFulfillmentQueue } from './repository';
+import { inheritedShipmentCarrier } from '@shared/shippingCarrier';
 import { FulfillmentHttpError } from './types';
 import { isCanceledOrder } from '@shared/operationalState';
 import { isFulfillmentQueueEligibleOrder } from './eligibility';
@@ -671,15 +672,13 @@ export class FulfillmentService {
       }
     }
 
-    return ordersForValidation;
+    return { ordersForValidation, lineEligibility };
   }
 
-  async createShipment(orgId: string, payload: {
+  private async shipmentDraftTargets(orgId: string, payload: {
     scope: 'SINGLE_ORDER' | 'MULTI_ORDER';
     orderIds: string[];
     primaryOrderId?: string;
-    actorUserId?: string | null;
-    allocateReady?: boolean;
   }) {
     const normalizedOrderIds = Array.from(new Set(payload.orderIds));
 
@@ -687,12 +686,28 @@ export class FulfillmentService {
       throw new FulfillmentHttpError(400, 'SINGLE_ORDER scope requires exactly one orderId', 'INVALID_SCOPE');
     }
 
-    await this.validateCombinedShipmentEligibility(orgId, normalizedOrderIds);
+    const eligible = await this.validateCombinedShipmentEligibility(orgId, normalizedOrderIds);
 
     const primaryOrderId = payload.primaryOrderId || normalizedOrderIds[0];
     if (!normalizedOrderIds.includes(primaryOrderId)) {
       throw new FulfillmentHttpError(400, 'primaryOrderId must be included in orderIds', 'INVALID_PRIMARY_ORDER');
     }
+    return { ...eligible, normalizedOrderIds, primaryOrderId };
+  }
+
+  async previewShipmentDraft(orgId: string, payload: { scope: 'SINGLE_ORDER' | 'MULTI_ORDER'; orderIds: string[]; primaryOrderId?: string }) {
+    const { normalizedOrderIds, primaryOrderId, ordersForValidation, lineEligibility } = await this.shipmentDraftTargets(orgId, payload);
+    const reserved = await this.shipmentRepo.listDraftReservationQuantities(orgId, lineEligibility.map(line => line.id));
+    const carrier = inheritedShipmentCarrier(ordersForValidation.map(order => effectiveOrderFulfillmentMethod(order.shippingMethod) === 'ship' ? order.carrier : null));
+    return { scope: payload.scope, primaryOrderId, orderIds: normalizedOrderIds, initialPackages: 1, ...carrier,
+      shippingContext: await resolveShipmentShippingContext(orgId, normalizedOrderIds, this.dbInstance),
+      allocations: remainingPackageAllocations(lineEligibility, reserved) };
+  }
+
+  async createShipment(orgId: string, payload: {
+    scope: 'SINGLE_ORDER' | 'MULTI_ORDER'; orderIds: string[]; primaryOrderId?: string; actorUserId?: string | null; allocateReady?: boolean;
+  }) {
+    const { normalizedOrderIds, primaryOrderId } = await this.shipmentDraftTargets(orgId, payload);
 
     const allocateReady = payload.allocateReady || await this.getPackingMode(orgId) === 'simple_verified_packing';
     const shipment = await this.dbInstance.transaction(async transaction => {
@@ -1287,10 +1302,11 @@ export class FulfillmentService {
     }), { origin: 'staff' });
   }
 
-  async createOrGetPickupTicket(orgId: string, orderId: string, actorUserId?: string | null) {
-    const [order] = await db
+  async getEligiblePickupOrder(orgId: string, orderId: string) {
+    const [order] = await this.dbInstance
       .select({
         id: orders.id,
+        orderNumber: orders.orderNumber,
         shippingMethod: orders.shippingMethod,
         state: orders.state,
         status: orders.status,
@@ -1308,6 +1324,11 @@ export class FulfillmentService {
       throw new FulfillmentHttpError(400, 'Pickup tickets can only be created for pickup orders', 'MIXED_FULFILLMENT_TYPES');
     }
 
+    return order;
+  }
+
+  async createOrGetPickupTicket(orgId: string, orderId: string, actorUserId?: string | null) {
+    await this.getEligiblePickupOrder(orgId, orderId);
     return this.pickupRepo.createOrGetDraftTicket(orgId, orderId, actorUserId);
   }
 

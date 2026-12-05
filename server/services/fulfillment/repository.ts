@@ -96,6 +96,20 @@ export type FulfillmentLineEligibilityRecord = {
   stock?: StockAvailability;
 };
 
+export function remainingPackageAllocations(lines: FulfillmentLineEligibilityRecord[], reserved: Map<string, number>) {
+  const materialBalances = new Map<string, number>();
+  // A scarce material shared by two lines must be assigned in the same order in preview and execution.
+  return [...lines].sort((a, b) => a.id.localeCompare(b.id)).flatMap(({ id, orderId, projection, stock }) => {
+    let quantity = Math.min(projection.remainingQuantity, projection.readyWaitingQuantity) - (reserved.get(id) ?? 0);
+    if (stock?.status === 'tracked' && stock.materialId) {
+      const balance = materialBalances.get(stock.materialId) ?? stock.availableQuantity ?? 0;
+      quantity = Math.max(0, Math.min(quantity, balance));
+      materialBalances.set(stock.materialId, balance - quantity);
+    }
+    return projection.requiresFulfillment && quantity > 0 ? [{ orderId, orderLineItemId: id, quantity, stockMaterialId: stock?.materialId ?? null }] : [];
+  });
+}
+
 function toShipAddressKey(order: {
   shipToName: string | null;
   shipToCompany: string | null;
@@ -740,18 +754,7 @@ export class ShipmentRepo {
     }
     const reserved = await this.listDraftReservationQuantities(orgId, lines.map(line => line.id), undefined, tx);
     // All drafts, including this one, already own their saved quantities.
-    const materialBalances = new Map<string, number>();
-    const additions = lines.flatMap(({ id, orderId, projection, stock }) => {
-      let quantity = Math.min(projection.remainingQuantity, projection.readyWaitingQuantity) - (reserved.get(id) ?? 0);
-      if (stock?.status === 'tracked' && stock.materialId) {
-        const balance = materialBalances.get(stock.materialId) ?? stock.availableQuantity ?? 0;
-        quantity = Math.max(0, Math.min(quantity, balance));
-        materialBalances.set(stock.materialId, balance - quantity);
-      }
-      return projection.requiresFulfillment && quantity > 0
-        ? [{ organizationId: orgId, shipmentId, orderId, orderLineItemId: id, packageId, quantity, stockMaterialId: stock?.materialId ?? null }]
-        : [];
-    });
+    const additions = remainingPackageAllocations(lines, reserved).map(row => ({ ...row, organizationId: orgId, shipmentId, packageId }));
     if (additions.length) await tx.insert(shipmentItems).values(additions);
     return additions.length;
   }
@@ -3810,6 +3813,8 @@ export class FulfillmentDashboardRepo {
     return this.dbInstance
       .select({
         id: orders.id,
+        carrier: orders.carrier,
+        orderNumber: orders.orderNumber,
         shippingMethod: orders.shippingMethod,
         state: orders.state,
         status: orders.status,

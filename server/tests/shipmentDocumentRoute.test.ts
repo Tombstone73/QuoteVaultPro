@@ -5,7 +5,7 @@ import { FulfillmentHttpError } from '../services/fulfillment/types';
 
 const getShipmentDocument = jest.fn<(...args: any[]) => Promise<any>>();
 const write = jest.fn(() => { throw new Error('Document GET must not write'); });
-jest.unstable_mockModule('../db', () => ({ db: { insert: write, update: write, delete: write } }));
+jest.unstable_mockModule('../db', () => ({ db: { insert: write, update: write, delete: write }, pool: {}, hasQuoteAttachmentPagesTable: () => false, hasPageCountStatusColumn: () => false }));
 jest.unstable_mockModule('../storage', () => ({ storage: {} }));
 jest.unstable_mockModule('../fulfillmentService', () => ({ updateOrderFulfillmentStatus: write, sendShipmentEmail: write }));
 jest.unstable_mockModule('../tenantContext', () => ({ getRequestOrganizationId: (req: any) => req.organizationId }));
@@ -23,8 +23,9 @@ function app() {
     isAuthenticated: (req: any, res: any, next: any) => req.headers['x-test-auth'] === 'staff' ? next() : res.status(401).json({ success: false }),
     tenantContext: (req: any, res: any, next: any) => {
       if (req.headers['x-test-portal']) return res.status(403).json({ success: false });
-      req.organizationId = req.headers['x-test-org']; next();
+      req.organizationId = req.headers['x-test-org']; req.user = { id: 'staff' }; req.orgRole = 'employee'; next();
     },
+    requireOrgOwnerAdmin: (_req: any, res: any) => res.sendStatus(403),
   });
   return application;
 }

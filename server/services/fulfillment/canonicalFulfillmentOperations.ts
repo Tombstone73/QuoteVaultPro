@@ -1,4 +1,6 @@
-import { fulfillmentServiceV2 } from "./service";
+import { FulfillmentService, fulfillmentServiceV2 } from "./service";
+import type { StaffOperationTransaction } from '../../operations';
+import type { db } from '../../db';
 
 /**
  * Named application boundary for fulfillment mutations.  FulfillmentService
@@ -6,6 +8,9 @@ import { fulfillmentServiceV2 } from "./service";
  * this façade instead of carrying their own workflow logic.
  */
 export class CanonicalFulfillmentOperations {
+  inTransaction(tx: StaffOperationTransaction) { return new FulfillmentService({ dbInstance: tx as unknown as typeof db }); }
+  getEligiblePickupOrder(...args: Parameters<typeof fulfillmentServiceV2.getEligiblePickupOrder>) { return fulfillmentServiceV2.getEligiblePickupOrder(...args); }
+  previewShipmentDraft(...args: Parameters<typeof fulfillmentServiceV2.previewShipmentDraft>) { return fulfillmentServiceV2.previewShipmentDraft(...args); }
   getBulkOrderContext(...args: Parameters<typeof fulfillmentServiceV2.getBulkOrderContext>) { return fulfillmentServiceV2.getBulkOrderContext(...args); }
   getDeliveryProgress(...args: Parameters<typeof fulfillmentServiceV2.getDeliveryProgress>) { return fulfillmentServiceV2.getDeliveryProgress(...args); }
   recordDelivery(...args: Parameters<typeof fulfillmentServiceV2.recordDelivery>) { return fulfillmentServiceV2.recordDelivery(...args); }

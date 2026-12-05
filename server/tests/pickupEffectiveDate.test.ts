@@ -105,6 +105,7 @@ test("HTTP scopes date correction to the authenticated organization role and rej
   registerFulfillmentRoutes(app, {
     isAuthenticated: (req: any, res: any, next: any) => { req.user = { id: "staff" }; next(); },
     tenantContext: (req: any, _res: any, next: any) => { req.organizationId = "org"; req.orgRole = String(req.get("Test-Role") || "employee"); next(); },
+    requireOrgOwnerAdmin: (_req: express.Request, res: express.Response) => res.sendStatus(403),
   });
   const url = "/api/fulfillment/orders/11111111-1111-4111-8111-111111111111/pickup-handoffs/22222222-2222-4222-8222-222222222222/details";
   expect((await request(app).patch(url).set("Test-Role", "employee").send({ effectivePickupDate: "2026-10-02" })).status).toBe(403);
