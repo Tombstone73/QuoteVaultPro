@@ -2,19 +2,16 @@ import {groupedBrowserValidate} from '../operations/stripeCheckoutValidation';
 import type { Express, RequestHandler } from "express";
 import {groupedBrowserStart,groupedBrowserConfirm,groupedBrowserStatus} from '../operations/groupedCardCheckout';
 import {registerSelectionRecovery,selectionRecoveryBrowser,selectionRecoveryStatus} from '../operations/stripeSelectionRecovery';
-import { z } from "zod";
 import { staffActorFromRequest, staffOperationsFor, StaffOperationError } from '../operations';
 import { registerGroupedCardOperations, prepareGroupedCard, groupedCardStatus, startGroupedCard, reconcileGroupedCard, groupedRequestStatus,releaseGroupedCard } from '../operations/groupedCardCheckout';
 import { getRequestOrganizationId } from "../tenantContext";
 import { requireInvoiceBulkAction } from "../lib/invoiceBulkActionAuthority";
-import { resolveStripeRuntimeConfig } from "../services/stripeRuntimeConfig.service";
-import { prepareFullBalanceStripePayment } from "../services/billing/groupedStripePaymentOperations";
-
-const selection = z.object({ invoiceIds: z.array(z.string().trim().min(1)).min(1).max(50) });
+import { groupedCheckoutConfiguration, browserCheckoutConfiguration } from '../operations/stripeCheckoutConfiguration';
 
 export function registerGroupedStripePaymentRoutes(app: Express, deps: { isAuthenticated: RequestHandler; tenantContext: RequestHandler }) {
   const boundary = [deps.isAuthenticated, deps.tenantContext, requireInvoiceBulkAction("payment")];
   const ops=staffOperationsFor(app);
+  ops.register(groupedCheckoutConfiguration);
   registerGroupedCardOperations(ops);
   registerSelectionRecovery(ops);
   const post = (path: string, work: (req: any, organizationId: string, actorUserId: string) => Promise<unknown>) => {
@@ -38,12 +35,15 @@ export function registerGroupedStripePaymentRoutes(app: Express, deps: { isAuthe
   post('start-reviewed',req=>reviewed(startGroupedCard,req));
   post('reconcile-reviewed',req=>reviewed(reconcileGroupedCard,req));
   post('release-reviewed',req=>reviewed(releaseGroupedCard,req));
-  post("runtime-config", async (req, organizationId) => {
-    const body = selection.parse(req.body);
-    await prepareFullBalanceStripePayment(organizationId, body.invoiceIds);
-    const config = await resolveStripeRuntimeConfig(organizationId);
-    if (!config.ok) throw Object.assign(new Error(config.error), { statusCode: 409, code: config.code });
-    return config.data;
+  app.post('/api/invoices/customer-payment/stripe/runtime-config', ...boundary, async (req, res) => {
+    res.set('Cache-Control','no-store');
+    try {
+      const local = await ops.read(groupedCheckoutConfiguration.id, staffActorFromRequest(req), {invoiceIds:req.body?.invoiceIds});
+      return res.json({success:true, data:await browserCheckoutConfiguration(local)});
+    } catch (e:any) {
+      return res.status(e.statusCode ?? (e instanceof StaffOperationError ? e.status : 500)).json({success:false,
+        error:e.statusCode || e instanceof StaffOperationError ? e.message : 'Unable to prepare payment configuration.', code:e.code, blockedInvoice:e.blockedInvoice});
+    }
   });
   app.post('/api/invoices/customer-payment/stripe/create-intent',...boundary,ops.bindAttendedPost(groupedBrowserStart));
   app.post('/api/invoices/customer-payment/stripe/validate',...boundary,ops.bindAttendedPost(groupedBrowserValidate));

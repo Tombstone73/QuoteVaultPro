@@ -68,7 +68,8 @@ import { buildInvoiceEmailRecipients, isValidInvoiceRecipientEmail, normalizeExp
 import { captureAndApply as captureAndApplyStripeObservation, retryByEvent as retryStripeObservationByEvent } from "../services/stripePaymentReconciliationService";
 import {registerInvoiceCardOperations,singlePaths,startStaffInvoiceAttempt,invoiceCardSource,invoiceReceiptObservation} from '../operations/singleCardCheckout';
 import { resolveStripeReadiness } from "../services/stripeReadiness.service";
-import { resolveStripeRuntimeConfig } from "../services/stripeRuntimeConfig.service";
+import { browserCheckoutConfiguration, findCheckoutInvoice, invoiceCheckoutConfiguration } from '../operations/stripeCheckoutConfiguration';
+import { existingTenantContext } from '../tenantContext';
 import { StripeRefundRecoveryError } from "../services/stripeRefundRecovery.service";
 import { applyInvoiceSendSuccessLifecycle } from "../services/invoiceSendLifecycleAutomation";
 import { getInvoiceFinancialPaymentEligibility } from "../../shared/paymentOrchestration";
@@ -220,6 +221,7 @@ export async function registerMvpInvoicingRoutes(
   const { isAuthenticated, tenantContext, requireOrgOwnerAdmin } = deps;
   registerInvoiceCustomerReleaseRoutes(app, deps);
   const operations = staffOperationsFor(app);
+  operations.register(invoiceCheckoutConfiguration);
   registerInvoiceCardOperations(operations);
   for(const [suffix,op] of Object.entries(singlePaths))app.post(`/api/invoices/:id/payments/stripe/${suffix}`,isAuthenticated,tenantContext,...(requireOrgOwnerAdmin?[requireOrgOwnerAdmin]:[]),async(req,res)=>{try{
     const a=staffActorFromRequest(req),input={...req.body,invoiceId:req.params.id};
@@ -872,33 +874,22 @@ export async function registerMvpInvoicingRoutes(
   // PaymentIntent is created so missing platform browser config cannot orphan
   // a pending payment attempt.
   app.get("/api/invoices/:id/payments/stripe/runtime-config", isAuthenticated, tenantContext, ...(requireOrgOwnerAdmin ? [requireOrgOwnerAdmin] : []), async (req: any, res) => {
+    res.set('Cache-Control','no-store');
     try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ success: false, error: "Missing organization context" });
-
-      const rel = await getInvoiceWithRelations(req.params.id);
-      if (!rel || (rel.invoice as any).organizationId !== organizationId) {
-        return res.status(404).json({ success: false, error: "Invoice not found" });
-      }
-
-      const runtimeConfig = await resolveStripeRuntimeConfig(organizationId);
-      if (!runtimeConfig.ok) {
-        return res.status(409).json({ success: false, error: runtimeConfig.error, code: runtimeConfig.code });
-      }
-
-      return res.json({ success: true, data: runtimeConfig.data });
+      const local = await operations.read(invoiceCheckoutConfiguration.id, staffActorFromRequest(req), {invoiceId:req.params.id});
+      return res.json({success:true,data:await browserCheckoutConfiguration(local)});
     } catch (error: any) {
-      console.error("[StripeRuntimeConfig] staff invoice configuration failed", { message: String(error?.message || error) });
+      if (error instanceof StaffOperationError) return res.status(error.status).json({success:false,error:error.message,code:(error as any).code});
       return res.status(500).json({ success: false, error: "Unable to prepare Stripe payment configuration" });
     }
   });
 
-  app.post("/api/invoices/:id/payments/stripe/diagnostics", stripeDiagnosticLimiter, isAuthenticated, tenantContext, ...(requireOrgOwnerAdmin ? [requireOrgOwnerAdmin] : []),
+  app.post("/api/invoices/:id/payments/stripe/diagnostics", stripeDiagnosticLimiter, isAuthenticated, existingTenantContext, ...(requireOrgOwnerAdmin ? [requireOrgOwnerAdmin] : []),
     stripeDiagnosticHandler(async (req) => {
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return null;
-      const rel = await getInvoiceWithRelations(req.params.id);
-      return rel && rel.invoice.organizationId === organizationId ? { organizationId, invoiceId: rel.invoice.id } : null;
+      const invoice = await findCheckoutInvoice(organizationId, req.params.id);
+      return invoice ? { organizationId, invoiceId: invoice.id } : null;
     }, ["staff_payment"]));
 
   // ------------------------------------------------------------

@@ -55,6 +55,7 @@ let readGroupedStripePayment: typeof import('../services/billing/groupedStripePa
 beforeAll(async () => { ({ initiateFullBalanceStripePayment, confirmGroupedStripePayment, readGroupedStripePayment } = await import('../services/billing/groupedStripePaymentOperations')); });
 let runtimeReady = true;
 jest.unstable_mockModule('../services/stripeRuntimeConfig.service', () => ({
+  prepareStripeRuntimeConfig: async () => { throw Error('Unexpected configuration lookup'); },
   resolveStripeRuntimeConfig: async () => runtimeReady
     ? { ok: true, data: { provider: 'stripe', mode: 'test', publishableKey: 'pk_test_fixture', connectedAccountId: 'acct_test', readyForPayments: true } }
     : { ok: false, code: 'STRIPE_UNAVAILABLE', error: 'Stripe unavailable' }
@@ -591,6 +592,37 @@ test('explicit recovery releases an abandoned single reservation using its origi
   await recoverStripeInvoiceClaims({ organizationId, invoiceIds: a.invoiceIds, cancelUnfunded: true });
   expect(keys.size - before).toBe(1); expect(Array.from(keys.values()).at(-1).status).toBe('canceled');
   await expect(initiateGroupedStripePayment(a)).resolves.toHaveProperty('clientSecret');
+});
+
+test('browser eligibility parity on PostgreSQL: void and zero balance refuse; paid label with an open balance reserves', async () => {
+  const {userOrganizations}=await import('@shared/schema');
+  const {existingTenantContext}=await import('../tenantContext');
+  const {registerMvpInvoicingRoutes}=await import('../routes/mvpInvoicing.routes');
+  await db.insert(userOrganizations).values({organizationId,userId,role:'admin',isActive:true}).onConflictDoNothing();
+  const app=express(); app.use(express.json());
+  await registerMvpInvoicingRoutes(app,{isAuthenticated:(req:any,_res:any,next:any)=>{req.user={id:userId};next();},tenantContext:existingTenantContext});
+  for (const [status,totalCents,reason] of [['void',10000,'Void invoices cannot accept payment.'],['billed',0,'Invoice is already paid.'],['paid',10000,null]] as const) {
+    const f=await fixture();
+    for(const [index,channel] of (['staff','portal'] as const).entries()) {
+      const invoiceId=f.invoiceIds[index];
+      await db.update(invoices).set({status,totalCents,balanceDue:(totalCents/100).toFixed(2)}).where(eq(invoices.id,invoiceId));
+      const body={checkoutKey:randomUUID(),restartCheckout:false,review:{customerId,currency:'USD',amountCents:totalCents}};
+      const count=create.mock.calls.length;
+      if(channel==='staff') {
+        const response=await request(app).post(`/api/invoices/${invoiceId}/payments/stripe/create-intent`).set('x-organization-id',organizationId).send(body).expect(reason?409:200);
+        if(reason)expect(response.body.error).toBe('Review the current payer, amount and currency before opening checkout.');
+        else expect(response.body.data.clientSecret).toBe('test_secret');
+      } else {
+        const result=portal.createPortalStripePaymentIntent(portalRequest(f,body),invoiceId);
+        if(reason)await expect(result).rejects.toThrow(reason);
+        else await expect(result).resolves.toMatchObject({clientSecret:'test_secret'});
+      }
+      const attempts=await db.select().from(stripePaymentAttempts).where(eq(stripePaymentAttempts.invoiceId,invoiceId));
+      expect(attempts).toEqual(reason?[]:[expect.objectContaining({channel,status:'pending',amountCents:totalCents})]);
+      expect(create.mock.calls.length-count).toBe(reason?0:1);
+      expect(await db.select().from(payments).where(eq(payments.invoiceId,invoiceId))).toEqual([]);
+    }
+  }
 });
 
 test('portal single checkout replays one intent and blocks grouped entry', async () => {

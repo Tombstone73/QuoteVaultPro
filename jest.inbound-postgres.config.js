@@ -7,6 +7,7 @@ export default {
     '**/tests/objectPolicyPublication.postgres.integration.ts',
     '**/tests/activeMembership.postgres.integration.ts',
     '**/tests/paymentReadiness.postgres.integration.ts',
+    '**/tests/stripeCheckoutConfiguration.postgres.integration.ts',
     '**/tests/tenantLifecycle.postgres.integration.ts',
     '**/tests/chatGptRevoke.postgres.integration.ts',
     '**/tests/pricingLibrary.postgres.integration.ts',

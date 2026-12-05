@@ -471,6 +471,11 @@ export async function getPaymentSettings(organizationId:string):Promise<SafePaym
   return (await preparePaymentSettings(organizationId)).finish();
 }
 
+export async function getLocalCheckoutSettings(organizationId: string) {
+  const { provider, stripeEnabled, epsReady } = toSafePaymentSettings(await getSettingsRow(organizationId));
+  return { provider, stripeEnabled, epsReady };
+}
+
 // Configuration only: unlike getPaymentSettings this does not probe a Stripe account.
 export async function getLocalPaymentConfiguration(org: string, tx?: StaffOperationTransaction) {
   const row = await getSettingsRow(org, tx);

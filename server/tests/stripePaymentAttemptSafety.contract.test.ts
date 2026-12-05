@@ -6,7 +6,7 @@ const source = (file: string) => readFileSync(path.join(process.cwd(), file), "u
 
 describe("Stripe PaymentIntent attempt safety", () => {
   test("staff and portal reserve a durable attempt instead of deriving idempotency from amount or terminal history", () => {
-    const staff = source("server/routes/mvpInvoicing.routes.ts");
+    const staff = source("server/operations/singleCardCheckout.ts");
     const portal = source("server/services/portal.service.ts");
     const attempts = source("server/services/stripePaymentAttempt.service.ts");
     const schema = source("shared/schema.ts");
@@ -34,8 +34,8 @@ describe("Stripe PaymentIntent attempt safety", () => {
   });
 
   test("all payment paths use the shared fail-closed runtime configuration boundary", () => {
-    expect(source("server/routes/stripe.routes.ts")).toContain("STRIPE_MODE_MISMATCH");
-    expect(source("server/routes/mvpInvoicing.routes.ts")).toContain("resolveStripeRuntimeConfig(organizationId)");
+    expect(source("server/services/stripeReadiness.service.ts")).toContain("STRIPE_MODE_MISMATCH");
+    expect(source("server/operations/singleCardCheckout.ts")).toContain("resolveStripeRuntimeConfig(organizationId)");
     expect(source("server/services/portal.service.ts")).toContain("resolveStripeRuntimeConfig(organizationId)");
   });
 

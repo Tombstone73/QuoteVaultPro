@@ -122,7 +122,7 @@ describe("Stripe runtime browser configuration", () => {
     const dialog = read("client/src/components/payments/StripePayDialog.tsx");
 
     expect(staff).toContain('"/api/invoices/:id/payments/stripe/runtime-config"');
-    expect(staff).toContain("(rel.invoice as any).organizationId !== organizationId");
+    expect(staff).toContain('operations.read(invoiceCheckoutConfiguration.id, staffActorFromRequest(req), {invoiceId:req.params.id})');
     expect(portal).toContain("getPortalInvoiceForPayment(scope, invoiceId)");
     expect(dialog).not.toContain("VITE_STRIPE_PUBLISHABLE_KEY");
     expect(dialog.indexOf("/payments/stripe/runtime-config")).toBeLessThan(dialog.indexOf("/payments/stripe/create-intent"));
