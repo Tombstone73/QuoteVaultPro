@@ -86,7 +86,16 @@ test('captured carrier adjustment is private, tenant-bound and records evidence 
     ['ups.labelEvidenceImage',{labelId:label.id},`${root}/labels/${label.id}/image`],
     ['ups.labelArchive',{},`${root}/all-labels.zip`],
   ] as const){expect((await ops.readWithReceipt(name,identity,{shipmentId,purchaseId,...input})).data).toEqual({href:link,requiresAuthentication:true});await request(app).get(link).expect(200).expect('Cache-Control','private, no-store');}
-  expect((await ops.read('ups.connectHandoff',identity,{}))).toMatchObject({requiresBrowser:true,href:'/settings/shipping'});
+  const setup = await ops.readWithReceipt('ups.connectHandoff',identity,{});
+  expect(setup.data).toMatchObject({requiresBrowser:true,href:'/settings/shipping'});
+  await ops.verifyReadReceipt('ups.connectHandoff',identity,setup.receipt);
+  const read = jest.spyOn(ops,'read');
+  try {
+    // This test app has no logged-in browser session. It can inspect setup but cannot begin consent.
+    await request(app).post('/api/integrations/ups/connect').send({accountNumber:'QA1234'}).expect(401);
+    expect(read).toHaveBeenCalledWith('ups.connectHandoff',expect.objectContaining({organizationId:org,userId:actor}),{});
+    await expect(ops.readWithReceipt('ups.connectHandoff',identity,{accountNumber:'QA1234'})).rejects.toMatchObject({status:400});
+  } finally { read.mockRestore(); }
   expect(fetchMock).not.toHaveBeenCalled();expect(credentials).not.toHaveBeenCalled();
 });
 

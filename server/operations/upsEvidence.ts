@@ -12,6 +12,7 @@ import { defineStaffProtected, defineStaffRead, type StaffOperationActor as Acto
 import { hasCurrentStaffMembership } from './currentStaffMembership';
 import { capturedSettingsInput, privateRevision, settingsCapture, settingsReceiptOwner } from './settingsCapture';
 import { afterOperationalCommit } from '../services/operationalDependencyEvents';
+import { pureReadEvidence } from './readEvidence';
 
 const base='/api/fulfillment/shipments/:shipmentId/ups-labels/:purchaseId';
 const target=z.object({shipmentId:z.string().min(1).max(200),purchaseId:z.string().uuid()}).strict();
@@ -19,8 +20,9 @@ const staff={available:hasCurrentStaffMembership,authorize:()=>{}};
 const admin={...staff,available:(a:Actor,tx?:Tx)=>hasAdminOrOwnerOperationalRole(a.organizationRole)&&hasCurrentStaffMembership(a,tx)};
 const missing=()=>new FulfillmentHttpError(404,'Shipment or UPS purchase not found.','NOT_FOUND');
 const get=(path:string)=>[{method:'GET' as const,path}];
+const connectInstructions=()=>({href:'/settings/shipping',requiresBrowser:true,action:'Open shipping settings to authorize an account; this handoff does not change the connection.'});
 export const connect=defineStaffRead({...admin,id:'ups.connectHandoff',description:'Open authenticated Shipping Settings for UPS account entry and consent. Only the initiating browser session can complete the single-use OAuth callback.',
-  input:z.object({}).strict(),transports:get('/api/integrations/ups/connect-handoff'),read:()=>({href:'/settings/shipping',requiresBrowser:true,action:'Open shipping settings to authorize an account; this handoff does not change the connection.'})});
+  input:z.object({}).strict(),evidence:pureReadEvidence({},async()=>connectInstructions()),transports:[...get('/api/integrations/ups/connect-handoff'),{method:'POST',path:'/api/integrations/ups/connect',kind:'attended-selector'}],read:connectInstructions});
 export const disconnect=defineStaffProtected({...admin,id:'ups.disconnect',version:'1',description:'Remove this organization\'s saved UPS authorization locally. Does not cancel shipments or revoke credentials at UPS.',input:z.object({}).strict(),transports:[{method:'POST',path:'/api/integrations/ups/disconnect'}],effects:['Remove the local UPS connection'],
   async preview(a,_i,tx){const [row]=await (tx??db).select({mode:upsAccountConnections.mode,updatedAt:upsAccountConnections.updatedAt}).from(upsAccountConnections).where(eq(upsAccountConnections.organizationId,a.organizationId));
     return {revision:privateRevision(row??null),summary:'Disconnect the saved UPS account locally',details:{hasSavedAccount:!!row,environment:row?.mode??null}};},execute:(a,_i,tx)=>disconnectUps(a.organizationId,tx)});
