@@ -2,6 +2,7 @@ param(
   [ValidateSet('Run', 'Cleanup')][string]$Action = 'Run',
   [string]$PgBin,
   [ValidateRange(1024, 65535)][int]$Port = 55481,
+  [ValidateSet('inbound-pg-validation','order-pg-validation')][string]$FixtureDirectory = 'inbound-pg-validation',
   [switch]$DownloadRuntime,
   [string[]]$TestPaths = @('server/tests/quoteRoutingAndConversion.contract.test.ts', 'server/tests/inboundEmail.postgres.integration.ts', 'server/tests/inboundEmailImport.postgres.integration.ts', 'server/tests/inboundGmailAcknowledgement.postgres.integration.ts'),
   [string]$TestNamePattern
@@ -9,10 +10,10 @@ param(
 $ErrorActionPreference = 'Stop'
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
 Set-Location -LiteralPath $repo
-$cache = Join-Path $repo 'node_modules/.cache/inbound-pg-validation'
+$cache = Join-Path $repo "node_modules/.cache/$FixtureDirectory"
 $data = [IO.Path]::GetFullPath((Join-Path $cache 'data'))
 if (-not $data.StartsWith($repo + [IO.Path]::DirectorySeparatorChar) -or
-    $data -ne [IO.Path]::GetFullPath((Join-Path $repo 'node_modules/.cache/inbound-pg-validation/data'))) {
+    $data -ne [IO.Path]::GetFullPath((Join-Path $repo "node_modules/.cache/$FixtureDirectory/data"))) {
   throw 'Unsafe cluster directory'
 }
 New-Item -ItemType Directory -Force -Path $cache | Out-Null
@@ -79,11 +80,12 @@ try {
   # Trust is restricted to this synthetic, short-lived loopback cluster.
   & (Join-Path $PgBin 'pg_ctl.exe') -D $data -l (Join-Path $cache 'server.log') -o "-h 127.0.0.1 -p $Port" -w start
   if ($LASTEXITCODE -ne 0) { throw 'Disposable PostgreSQL failed to start; no database setup attempted' }
-  node --import tsx scripts/qa/generate-inbound-test-foundation.mts
+  node --import tsx scripts/qa/generate-inbound-test-foundation.mts $FixtureDirectory
   if ($LASTEXITCODE -ne 0) { throw 'Synthetic foundation generation failed' }
-  node --import tsx scripts/qa/prepare-inbound-test-database.mts $Port
+  node --import tsx scripts/qa/prepare-inbound-test-database.mts $Port $FixtureDirectory
   if ($LASTEXITCODE -ne 0) { throw 'Isolated database verification/bootstrap failed' }
   $env:TEST_DATABASE_URL = "postgresql://inbound_test_admin@127.0.0.1:$Port/printershero_inbound_test"
+  $env:PH_PG_FIXTURE_DIRECTORY = $FixtureDirectory
   $env:NODE_OPTIONS = '--max-old-space-size=8192 --experimental-vm-modules'
   # setupInboundPostgres verifies server identity again before canonical runner.
   $jestArgs = @('node_modules/jest/bin/jest.js', '--config', 'jest.inbound-postgres.config.js', '--runInBand', '--cacheDirectory', 'node_modules/.cache/jest-inbound-pg', '--runTestsByPath') + $TestPaths

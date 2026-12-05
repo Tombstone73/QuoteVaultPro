@@ -7,6 +7,8 @@ import * as schema from '../../shared/schema.ts';
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
 
 const folder = 'server/db/migrations_v2';
+const fixture = process.argv[2] ?? 'inbound-pg-validation';
+if (!['inbound-pg-validation', 'order-pg-validation'].includes(fixture)) throw new Error('Invalid fixture directory');
 const sql = readdirSync(folder).filter(file => file.endsWith('.sql'))
   .map(file => readFileSync(`${folder}/${file}`, 'utf8')).join('\n');
 const snapshot = generateDrizzleJson(schema);
@@ -40,9 +42,15 @@ snapshot.tables['public.stations'].columns.id.default = 'gen_random_uuid()::text
 // 0247 introduces this composite FK target on the legacy Shipments table.
 // Let the actual migration create it instead of precreating it in the foundation.
 delete snapshot.tables['public.shipments'].indexes.shipments_org_identity_uidx;
+// 0265 creates this index unconditionally for vendor documents.
+delete snapshot.tables['public.purchase_orders'].indexes.purchase_orders_org_vendor_id_unique;
 const statements = await generateMigration(generateDrizzleJson({}), snapshot);
 // Unique indexes used by foreign keys must exist before ALTER TABLE ADD FK.
 statements.sort((a, b) => Number(a.startsWith('ALTER TABLE')) - Number(b.startsWith('ALTER TABLE')));
-writeFileSync('node_modules/.cache/inbound-pg-validation/bootstrap.sql', statements.join(';\n') +
+// Legacy migration 0024 supplies this partial conflict target on existing installations.
+const componentIndex=readFileSync('server/db/migrations/0024_order_line_item_components.sql','utf8').match(/CREATE UNIQUE INDEX IF NOT EXISTS order_line_item_components_pbv2_key_accepted_unique[^;]+;/)?.[0];
+if(!componentIndex) throw new Error('Missing legacy component acceptance index');
+statements.push(componentIndex);
+writeFileSync(`node_modules/.cache/${fixture}/bootstrap.sql`, statements.join(';\n') +
   ";\nINSERT INTO organizations (id,name,slug) VALUES ('inbound-bootstrap-test','Synthetic migration fixture','inbound-bootstrap-test');");
 console.log(`Generated synthetic foundation: ${Object.keys(snapshot.tables).length} tables, no customer data or migration ledger.`);
