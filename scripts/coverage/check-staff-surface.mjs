@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { census } from './staff-surface.mjs';
 import {compositionSource} from './composition-source.mjs';
+import {reviewedExclusions} from './strict-owner-gap.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 export function normalRegistration({testDirectMount=false} = {}) {
@@ -59,7 +60,7 @@ export function compositionFailures(source,mounted,sourceEvidence){
   for(const id of Object.keys(expected.edges))if(!Object.hasOwn(trace.edges,id))errors.push(`source composition not observed: ${id}`);
   return errors;
 }
-export function compare(c, mounted) {
+export function compare(c, mounted, exclusions=new Map()) {
   const staticKeys = new Set(c.routes.map(key)), live = new Set(mounted.paths), owners = new Map(), errors = [...c.issues, ...mounted.unresolved,...compositionFailures(c,mounted)];
   const kinds = new Map(mounted.contracts.map(op=>[op.id,op.kind]));
   for(const sample of mounted.selectors??[])if(sample.comparedId&&![403,404].includes(sample.registryStatus)) errors.push(`HTTP denies ${sample.role} but registry denial not established: ${sample.path} -> ${sample.comparedId}`);
@@ -71,7 +72,7 @@ export function compare(c, mounted) {
     }
   }
   for (const k of live) if (!staticKeys.has(k)) errors.push(`mounted but missing from source census: ${k}`);
-  for(const row of c.routes.filter(r=>r.allocation)){const sites=(mounted.runtimeSites??[]).filter(s=>s.at===row.allocation&&s.transport===key(row));if(sites.length!==1||!sites[0].stack.length||sites[0].stack.length!==row.guards.length+1)errors.push(`computed source handler differs from runtime attachment: ${key(row)} @ ${row.allocation}`);}
+  for(const row of c.routes.filter(r=>r.allocation)){const sites=(mounted.runtimeSites??[]).filter(s=>s.at===row.allocation&&s.transport===key(row));if(sites.length!==1||!sites[0].stack.length||sites[0].stack.length!==row.guards.length+1||row.expectedStack&&JSON.stringify(sites[0].stack)!==JSON.stringify(row.expectedStack))errors.push(`computed source handler differs from runtime attachment: ${key(row)} @ ${row.allocation}`);}
   for(const w of mounted.httpReadParity??[])if(!w.passed || !owners.get(w.transport)?.includes(w.id))errors.push(`HTTP vs gateway fixture failed: ${w.transport} -> ${w.id}: ${w.error??'unbound operation'}`);
   const rows = c.routes.map(r => {
     const k = key(r), declared = owners.get(k) ?? (r.aliasOf && owners.get(r.aliasOf)) ?? [];
@@ -80,6 +81,8 @@ export function compare(c, mounted) {
     for(const w of paired)proof.push({id:w.id,kind:'read',via:['paired HTTP + application.dispatch',w.fixture],paired:true});
     const ids = [...new Set(proof.map(p=>p.id))];
     let [category, why] = classify(r);
+    const disposition=exclusions.get(r.at+'#'+k);
+    if(disposition&&!declared.length&&['unknown','business-candidate'].includes(category)){category='reviewed-nonbusiness';why=disposition;}
     if (r.at.includes('/platform.ts:') && declared.length) errors.push(`tenant registry declares platform transport without separate platform-authority proof: ${k}`);
     if (ids.length && ['business-candidate','unknown'].includes(category)) { category='verified-proxy'; why='mounted handler dispatches the declared ID on the native per-app registry'; }
     return {key:k, category, why, at:r.at, live:live.has(k), ids, declared, proof, guards:r.guards.join(', ')};
@@ -100,6 +103,9 @@ export function linkUi(ui, rows) {
     const [kind,,fn,transport] = site;
     if (kind === 'page') return ['navigation', ...site];
     if (kind === 'event' && site[5]) return [site[5][0],...site];
+    if(kind==='spread'&&site[3])return [site[3][0],...site];
+    if(kind==='call'&&site[6])return [site[6][0],...site]; // constituent requests are independently resolved or fail
+    if(kind==='link'&&fn==='href'&&/^(['"])(?:\/(?!\/|api(?:\/|\b))|#)[^'"]*\1$/.test(transport))return ['navigation-href',...site];
     if (kind === 'api-reference') return ['path-reference',...site];
     if (kind !== 'call' || !transport) return [kind === 'call' && /^use/.test(fn) ? 'unresolved-hook' : 'unresolved-'+kind,...site];
     const matches = index.get(normalize(transport)) ?? [];
@@ -129,9 +135,8 @@ async function main() {
     console.error(e.message);
     mounted = {contracts:[], paths:[], unresolved:['NORMAL MOUNT FAILED: contract coverage unavailable']};
   }
-  const {rows, errors, integrityErrors} = compare(c,mounted), ui=linkUi(c.ui,rows);
   const {semanticInventory,checkSemantic}=await import('./semantic-inventory.mjs');
-  const inventory=semanticInventory(c), semantics=semanticDispatchCoverage(inventory,rows);
+  const inventory=semanticInventory(c),{rows,errors,integrityErrors}=compare(c,mounted,reviewedExclusions(inventory)),ui=linkUi(c.ui,rows),semantics=semanticDispatchCoverage(inventory,rows);
   const {inventoryDigest,evidence:intentReport}=checkSemantic(inventory,null,'write');
   semantics.summary.inventoryDigest=inventoryDigest;
   semantics.summary.unverifiedByOwner={};
@@ -139,6 +144,13 @@ async function main() {
   integrityErrors.push(...inventory.errors);errors.push(...inventory.errors);
   const counts = values => Object.fromEntries([...new Set(values)].sort().map(v => [v,values.filter(x=>x===v).length]));
   const mountOK = !mounted.unresolved.includes('NORMAL MOUNT FAILED: contract coverage unavailable');
+  if(mountOK&&!process.argv.includes('--check-drift')){
+    const {freshNativeSiteProof}=await import('./native-site-proof.mjs');
+    try{
+      const observed=freshNativeSiteProof({inventory,inventoryDigest,mounted});
+      for(const w of observed)console.log(JSON.stringify({transactionWitness:w}));
+    }catch(error){errors.push(`transaction parity unavailable: ${error.message}`);console.error(errors.at(-1));}
+  }
   const summary = {occurrences:rows.length, distinctTransports:new Set(rows.map(r=>r.key)).size, liveTransports:mountOK ? new Set(mounted.paths).size : null, declaredContracts:mountOK ? mounted.contracts.length : null, verifiedProxyTransports:mountOK ? new Set(rows.filter(r=>r.ids.length).map(r=>r.key)).size : null, distinctStaffCandidateTransports:new Set(rows.filter(r=>['unknown','business-candidate','verified-proxy'].includes(r.category)).map(r=>r.key)).size, routeClasses:counts(rows.map(r=>r.category)), uiSites:counts(c.ui.map(r=>r[0])), uiClasses:counts(ui.map(r=>r[0])), routeCheckFailures:errors.length};
   summary.inventoryDigest=inventoryDigest;
   summary.pairedHttpReadCases=(mounted.httpReadParity??[]).filter(w=>w.passed).length;

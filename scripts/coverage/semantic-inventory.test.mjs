@@ -4,6 +4,14 @@ import {nativeProxyTracer} from './native-proxy.mjs';
 import {loopMounts} from './loop-mounts.mjs';
 import {semanticDispatchCoverage} from './check-staff-surface.mjs';
 import {compositionFailures,nativeBranchMatches} from './check-staff-surface.mjs';
+import {reviewedExclusions,ownerGaps} from './strict-owner-gap.mjs';
+test('reviewed handoffs do not grant parity to business branches sharing a URL',()=>{
+  const remainder=[{at:'s.ts:1',transport:'GET /api/x',disposition:'provider OAuth callback'},{at:'s.ts:2',transport:'GET /api/x',disposition:'conditional staff preview read'}];
+  const inventory={operations:[],remainder},r=at=>({key:'GET /api/x',at,live:true,declared:[],ids:[],guards:'tenantContext'});
+  assert.deepEqual([...reviewedExclusions(inventory).keys()],['s.ts:1#GET /api/x']);
+  const result=ownerGaps(inventory,[r('s.ts:1'),r('s.ts:2')],[],{});
+  assert.equal(result.summary.normalizedOpenSites,1);assert.deepEqual(result.rows[0].verified,[]);assert.equal(result.rows[1].category,'conditional or equivalence review');
+});
 test('override and option writes require the actual selector of the mounted action',()=>{
   const override={method:'POST',path:'/api/products/:productId/pbv2/override/save'},option={method:'PATCH',path:'/api/products/:productId/options/:id'};
   for(const [r,id,right,wrong] of [[override,'products.edit_override','save','toggle'],[option,'products.edit_option','update','delete']]){
@@ -40,6 +48,18 @@ test('loop mounts follow handler attachment, not declared paths, verbs or unsele
   assert.ok(scan(fixture.replace('async(req,res)=>res.json(read(req))','missingHandler')).issues.length);
 });
 
+test('constant operation/guard tuples preserve exact role gates and require a trailing handler',()=>{
+  const code=`import {defineStaffRead} from '../operations';const a=defineStaffRead({transports:[{path:'/a'}]}),b=defineStaffRead({transports:[{path:'/b'}]});
+    function mount(app,middleware){const {auth,tenant,admin}=middleware;for(const [op,guards] of [[a,[]],[b,[admin]]] as const){app.get(op.transports[0].path,auth,tenant,...guards,async(req,res)=>res.json(await registry.read(op.id,req,{})));}}`;
+  function scan(src){const sf=ts.createSourceFile('server/routes/fixture.ts',src,ts.ScriptTarget.Latest,true);return loopMounts(sf.statements.at(-1),'app',()=>assert.fail('unexpected import'));}
+  const {sites,issues}=scan(code);assert.deepEqual(issues,[]);assert.deepEqual(sites.map(s=>[s.path,s.expectedStack]),[['/a',['auth','tenant','<anonymous>']],['/b',['auth','tenant','admin','<anonymous>']]]);
+  for(const [a,b] of [['async(req,res)=>res.json(await registry.read(op.id,req,{}))','missingHandler'],['op.transports[0].path','dynamicPath(op.transports[0].path)'],['[b,[admin]]','[b,makeGuards()]'],[',async(req,res)=>res.json(await registry.read(op.id,req,{}))','']]){const result=scan(code.replace(a,b));assert.ok(result.issues.length,b);assert.deepEqual(result.sites,[]);}
+  const c={routes:sites.map(s=>({...s,aliasOf:null})),issues:[]};const mounted={contracts:[],paths:['GET /a','GET /b'],unresolved:[],runtimeSites:sites.map(s=>({at:s.allocation,transport:'GET '+s.path,stack:s.expectedStack}))};
+  assert.deepEqual(compare(c,mounted).integrityErrors,[]);
+  assert.match(compare(c,{...mounted,paths:[...mounted.paths,'GET /invented']}).integrityErrors.join(),/missing from source census/);
+  assert.match(compare(c,{...mounted,runtimeSites:[mounted.runtimeSites[0],{...mounted.runtimeSites[1],stack:['auth','tenant','notAdmin','<anonymous>']}]}).integrityErrors.join(),/differs from runtime attachment/);
+});
+
 test('semantic numerator excludes unmapped selectors, body-dispatch ambiguity, and unverified aliases',()=>{
   const a={at:'file:1',transport:'POST /first'},b={at:'file:2',transport:'POST /alias'},c={at:'file:3',transport:'POST /decision'};
   const inventory={operations:[{semanticId:'first',native:[a,b]},{semanticId:'accept',native:[c]},{semanticId:'reject',native:[c]}],remainder:[{}]};
@@ -68,7 +88,7 @@ import test from 'node:test';
 import {fileURLToPath} from 'node:url';
 import {census} from './staff-surface.mjs';
 import {semanticInventory,checkSemantic} from './semantic-inventory.mjs';
-import {classify} from './check-staff-surface.mjs';
+import {classify,compare} from './check-staff-surface.mjs';
 
 const fixture=fileURLToPath(new URL('./fixtures',import.meta.url));
 const defs=[['read','GET /api/items/:id'],['edit','PATCH /api/items/:id'],['decide','POST /api/items/action']].map(([variant,transport])=>({variant,transport,id:'items.record',registrar:'server/index.ts'}));

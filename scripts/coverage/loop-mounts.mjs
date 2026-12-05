@@ -55,9 +55,22 @@ export function loopMounts(scope,receiver,source){
   const base=new Map(module(scope.getSourceFile()));bind(scope.body?.statements??[],base);
   const readsTransport=n=>ts.isElementAccessExpression(n)&&ts.isPropertyAccessExpression(n.expression)&&n.expression.name.text==='transports'&&n.argumentExpression?.getText()==='0'||!!ts.forEachChild(n,readsTransport);
   for(const loop of scope.body?.statements??[]){if(!ts.isForOfStatement(loop)||!ts.isBlock(loop.statement)||!readsTransport(loop.statement))continue;
-    handled.add(loop);try{
-      const entries=val(loop.expression,base),name=loop.initializer.declarations[0].name.text;if(!Array.isArray(entries)||!name)unsupported(loop);
-      for(const item of entries){const env=new Map(base);env.set(name,()=>item);const routeBindings=new Map();
+    handled.add(loop);const start=sites.length;try{
+      const binding=loop.initializer.declarations?.[0]?.name,tuple=binding&&ts.isArrayBindingPattern(binding),input=new Map(base),guardsByName=new Map();
+      if(!binding||!(loop.initializer.flags&ts.NodeFlags.Const))unsupported(loop.initializer);
+      if(tuple){
+        if(binding.elements.length!==2||binding.elements.some(e=>!ts.isBindingElement(e)||!ts.isIdentifier(e.name)||e.initializer||e.dotDotDotToken))unsupported(binding);
+        // Only literal [operation, [guard,...]] rows; no mutable policy arrays or arbitrary spread iterables.
+        let rows=loop.expression;while(ts.isAsExpression(rows)||ts.isParenthesizedExpression(rows))rows=rows.expression;
+        if(!ts.isArrayLiteralExpression(rows)||!rows.elements.every(e=>ts.isArrayLiteralExpression(e)&&e.elements.length===2&&ts.isIdentifier(e.elements[0])&&ts.isArrayLiteralExpression(e.elements[1])&&e.elements[1].elements.every(ts.isIdentifier)))unsupported(rows);
+        for(const s of scope.body.statements){if(s===loop)break;if(!ts.isVariableStatement(s)||!(s.declarationList.flags&ts.NodeFlags.Const))continue;
+          for(const d of s.declarationList.declarations)if(ts.isObjectBindingPattern(d.name)&&scope.parameters.some(p=>ts.isIdentifier(p.name)&&p.name.text===d.initializer?.getText())){
+            for(const e of d.name.elements)if(ts.isIdentifier(e.name)&&!e.initializer&&!e.dotDotDotToken&&(!e.propertyName||ts.isIdentifier(e.propertyName))){const guard={guard:(e.propertyName??e.name).text};guardsByName.set(e.name.text,guard);input.set(e.name.text,()=>guard);}
+          }
+        }
+      }
+      const entries=val(loop.expression,input),name=tuple?binding.elements[0].name.text:binding.text;if(!Array.isArray(entries)||!name)unsupported(loop);
+      for(const entry of entries){const env=new Map(input),item=tuple?entry[0]:entry;env.set(name,()=>item);if(tuple)env.set(binding.elements[1].name.text,()=>entry[1]);const routeBindings=new Map();
         function statement(s){
           if(ts.isBlock(s)){for(const child of s.statements)statement(child);return;}
           if(ts.isVariableStatement(s)){bind([s],env);for(const d of s.declarationList.declarations){const i=d.initializer;if(i&&ts.isCallExpression(i)&&i.expression.getText()===receiver+'.route')routeBindings.set(d.name.getText(),{path:val(i.arguments[0],env),at:loc(i)});}return;}
@@ -70,16 +83,18 @@ export function loopMounts(scope,receiver,source){
           const method=ts.isElementAccessExpression(f)?val(f.argumentExpression,env):f.name.text;if(!/^(get|patch|post|put|delete)$/.test(method))unsupported(s);
           const args=[...n.arguments],paths=route?route.path:val(args.shift(),env),handler=args.pop();if(!handler)unsupported(s);
           let candidate;if(ts.isCallExpression(handler))candidate=invoke(val(handler.expression,env),handler.arguments.map(a=>lazy(()=>val(a,env))));else candidate=val(handler,env);if(!candidate?.fn)unsupported(handler);
-          const guards=args.flatMap(a=>{if(!ts.isSpreadElement(a))return [a.getText()];const g=a.expression;
+          const guards=args.flatMap(a=>{if(tuple){const spread=ts.isSpreadElement(a),arg=spread?a.expression:a;if(!ts.isIdentifier(arg)||spread&&arg.text!==binding.elements[1].name.text)unsupported(a);
+              const guards=spread?val(arg,env):[val(arg,env)];if(!Array.isArray(guards)||guards.some(v=>![...guardsByName.values()].includes(v)))unsupported(a);return guards.map(v=>v.guard);}
+            if(!ts.isSpreadElement(a))return [a.getText()];const g=a.expression;
             const projected=new Map(env);for(const p of scope.parameters)if(ts.isObjectBindingPattern(p.name))for(const e of p.name.elements)projected.set(e.name.getText(),()=>e.name.getText());
             for(const s of scope.body.statements)if(ts.isVariableStatement(s))for(const d of s.declarationList.declarations)if(ts.isObjectBindingPattern(d.name)&&scope.parameters.some(p=>p.name.getText()===d.initializer?.getText()))for(const e of d.name.elements)projected.set(e.name.getText(),()=>e.name.getText());
             // A local policy array may close over middleware parameters.
             if(ts.isIdentifier(g)&&loop.statement.statements.some(s=>ts.isVariableStatement(s)&&s.declarationList.declarations.some(d=>d.name.getText()===g.text)))bind(loop.statement.statements.filter(ts.isVariableStatement),projected);
             return val(g,projected);});
-          for(const p of [paths].flat()){if(typeof p!=='string'||!p.startsWith('/'))unsupported(s);sites.push({method:method.toUpperCase(),path:p,at:loc(n),allocation:route?.at??loc(n),handler:candidate.fn,guards,effects:item.effects??[],effectAt:item.effectAt,callback:ts.isCallExpression(handler)?handler.arguments.find(ts.isArrowFunction):null});}
+          for(const p of [paths].flat()){if(typeof p!=='string'||!p.startsWith('/'))unsupported(s);sites.push({method:method.toUpperCase(),path:p,at:loc(n),allocation:route?.at??loc(n),handler:candidate.fn,guards,expectedStack:tuple?[...guards,candidate.fn.name?.text??'<anonymous>']:undefined,effects:item.effects??[],effectAt:item.effectAt,callback:ts.isCallExpression(handler)?handler.arguments.find(ts.isArrowFunction):null});}
         }
         const skip={};try{statement(loop.statement);}catch(e){if(e!==skip)throw e;}
       }
-    }catch(e){issues.push(`${loc(loop)} unresolved loop mount: ${e.message}`);}
+    }catch(e){sites.length=start;issues.push(`${loc(loop)} unresolved loop mount: ${e.message}`);}
   }return {sites,issues,handled};
 }

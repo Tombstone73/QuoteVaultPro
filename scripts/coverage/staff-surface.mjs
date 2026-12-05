@@ -15,17 +15,23 @@ const unwrap = n => n && (ts.isAsExpression(n) || ts.isParenthesizedExpression(n
 // Resolve only same-file, uniquely bound handlers. A state setter is evidence about the
 // immediate action, not proof that a downstream effect never persists a change.
 function eventEvidence(sf) {
-  const defs = new Map(), setters = new Map();
+  const defs = new Map(), setters = new Map(), forms=new Map();
   function add(map,k,v) { map.set(k,map.has(k) ? null : v); }
   walk(sf,n => {
     if (ts.isFunctionDeclaration(n) && n.name) add(defs,n.name.text,n.body);
     if (!ts.isVariableDeclaration(n) || !n.initializer) return;
     if (ts.isIdentifier(n.name)) add(defs,n.name.text,n.initializer);
+    if(ts.isIdentifier(n.name)&&ts.isCallExpression(n.initializer)&&text(n.initializer.expression)==='useForm'&&sf.statements.some(s=>ts.isImportDeclaration(s)&&s.moduleSpecifier.text==='react-hook-form'&&s.importClause?.namedBindings?.elements?.some(e=>e.name.text==='useForm')))add(forms,n.name.text,n);
     if (ts.isArrayBindingPattern(n.name) && ts.isCallExpression(n.initializer) && /^(React\.)?useState$/.test(text(n.initializer.expression)) && n.name.elements[1]) add(setters,text(n.name.elements[1].name),loc(n));
   });
-  return attr => {
+  const formRef=(name,n)=>{const d=forms.get(name);if(!d)return null;for(let p=n;p;p=p.parent){if(ts.isFunctionLike(p)&&p.parameters.some(v=>text(v.name)===name))return null;if(p===d.parent.parent.parent)return loc(d);}return null;};
+  const evidence=attr => {
     let e=attr.initializer?.expression;
     if (!e) return null;
+    if(ts.isArrowFunction(e)&&ts.isBlock(e.body)&&e.body.statements.length===0)return ['no-op','empty callback'];
+    if(ts.isArrowFunction(e)&&e.parameters.length===1){const param=text(e.parameters[0].name),body=e.body;
+      if(ts.isCallExpression(body)&&ts.isPropertyAccessExpression(body.expression)&&text(body.expression.expression)===param&&['preventDefault','stopPropagation'].includes(body.expression.name.text)&&!body.arguments.length)return ['event-control',body.expression.name.text];}
+    if(ts.isCallExpression(e)&&ts.isPropertyAccessExpression(e.expression)&&e.expression.name.text==='handleSubmit'&&formRef(text(e.expression.expression),e))return ['unresolved-form-submit',text(e.arguments[0]),formRef(text(e.expression.expression),e)];
     if (ts.isIdentifier(e) && setters.get(e.text)) return ['state-setter',setters.get(e.text)];
     if (ts.isIdentifier(e)) e=defs.get(e.text);
     if (!e) return null;
@@ -33,10 +39,11 @@ function eventEvidence(sf) {
     walk(e,n => { if(ts.isCallExpression(n)) { calls.push(text(n.expression)); if (/^(apiRequest|fetch|apiFetch|apiFetchBlob)$/.test(text(n.expression))) refs.push([uiTransport(n),loc(n)]); } });
     if (refs.length) return ['request-in-handler',refs];
     if (calls.length === 1 && setters.get(calls[0])) return ['state-setter',setters.get(calls[0])];
+    if(calls.length===1&&/^[\w$]+\.setValue$/.test(calls[0])&&formRef(calls[0].split('.')[0],e)&&ts.isArrowFunction(e)&&ts.isCallExpression(e.body)&&text(e.body.expression)===calls[0])return ['local-form-edit',calls[0],formRef(calls[0].split('.')[0],e)];
     const mutations=calls.filter(x=>/\.mutate(Async)?$/.test(x));
     if (mutations.length) return ['mutation-trigger',mutations];
     return null;
-  };
+  };evidence.spread=n=>{const e=n.expression;if(ts.isCallExpression(e)&&ts.isPropertyAccessExpression(e.expression)&&e.expression.name.text==='register'&&ts.isStringLiteralLike(e.arguments[0]??{})&&e.arguments.slice(1).every(a=>ts.isObjectLiteralExpression(a)&&a.properties.every(p=>ts.isPropertyAssignment(p)&&['required','valueAsNumber','min','max'].includes(text(p.name))&&[ts.SyntaxKind.TrueKeyword,ts.SyntaxKind.FalseKeyword,ts.SyntaxKind.NumericLiteral,ts.SyntaxKind.StringLiteral].includes(p.initializer.kind)))){const at=formRef(text(e.expression.expression),e);if(at)return ['form-field-binding',e.arguments[0].text,at];}return null;};return evidence;
 }
 
 function uiTransport(call) {
@@ -131,7 +138,7 @@ export function census(root, overrides = new Map(), { semantic = false } = {}) {
     for(const s of loopMount.sites){const calls=new Set();for(const node of [s.handler,s.callback].filter(Boolean))walk(node,n=>{if(ts.isCallExpression(n))calls.add(text(n.expression));});
       // Secondary evidence only: the handler must reference this iteration's op.id.
       const dispatch=[s.handler,s.callback].filter(Boolean).some(node=>/\.(?:execute|read)\(op\.id\s*,/.test(node.getText()));
-      routes.push({method:s.method,path:s.path,at:s.at,guards:s.guards,registrar:key,handler:'loop-bound handler',aliasOf:null,allocation:s.allocation,proxy:[],handlerEvidence:{at:loc(s.handler),reference:'loop-bound handler',calls:[...calls].sort(),literalCalls:dispatch?s.effects.map(x=>'effect:'+x):[],effectAt:s.effectAt,discriminators:[]}});}
+      routes.push({method:s.method,path:s.path,at:s.at,guards:s.guards,expectedStack:s.expectedStack,registrar:key,handler:'loop-bound handler',aliasOf:null,allocation:s.allocation,proxy:[],handlerEvidence:{at:loc(s.handler),reference:'loop-bound handler',calls:[...calls].sort(),literalCalls:dispatch?s.effects.map(x=>'effect:'+x):[],effectAt:s.effectAt,discriminators:[]}});}
     walk(scope, n => {
       if (!ts.isCallExpression(n) || text(n.expression) !== `${receiver}.use`) return;
       const [p, child] = n.arguments;
@@ -258,7 +265,15 @@ export function census(root, overrides = new Map(), { semantic = false } = {}) {
         if ((ts.isStringLiteralLike(n) || ts.isTemplateExpression(n)) && (n.text ?? n.head?.text ?? '').startsWith('/api/')) ui.push(['api-reference',loc(n),text(n).slice(0,140)]);
         if (ts.isCallExpression(n) && /^(?:(?:window|globalThis)\.)?(?:fetch|apiFetch(?:Blob)?|apiRequest|useMutation|useQuery|useInfiniteQuery)$/.test(text(n.expression))) {
           const transport = uiTransport(n);
-          ui.push(['call', loc(n), text(n.expression), transport, text(n.arguments[0]).slice(0, 120), text(n.arguments[1]).slice(0, 120)]);
+          let hook=null;const opts=n.arguments[0];if(/^use(?:Query|Mutation|InfiniteQuery)$/.test(text(n.expression))&&opts&&ts.isObjectLiteralExpression(opts)&&!opts.properties.some(ts.isSpreadAssignment)){
+            const p=opts.properties.find(p=>['queryFn','mutationFn'].includes(text(p.name)));const refs=[];
+            if(p)walk(p,v=>{if(ts.isCallExpression(v)&&uiTransport(v))refs.push([uiTransport(v),loc(v)]);});if(refs.length)hook=['hook-request-sites',refs];
+            if(!p&&text(n.expression)==='useQuery'){
+              const q=opts.properties.find(p=>text(p.name)==='queryKey')?.initializer;
+              if(q&&ts.isArrayLiteralExpression(q)&&q.elements.length===1&&ts.isStringLiteralLike(q.elements[0])&&q.elements[0].text.startsWith('/api/'))hook=['default-query-key-reference',q.elements[0].text]; // key only; not network or parity proof
+            }
+          }
+          ui.push(['call', loc(n), text(n.expression), transport, text(n.arguments[0]).slice(0, 120), text(n.arguments[1]).slice(0, 120),hook]);
           if (semantic && transport) {
             let owner = '<module>';
             for (let p=n.parent;p;p=p.parent) {
@@ -268,7 +283,7 @@ export function census(root, overrides = new Map(), { semantic = false } = {}) {
             uiRequests.push({transport,at:loc(n),owner});
           }
         }
-        if (ts.isJsxSpreadAttribute(n)) ui.push(['spread',loc(n),text(n.expression).slice(0,120)]); // may carry event handlers
+        if (ts.isJsxSpreadAttribute(n)) ui.push(['spread',loc(n),text(n.expression).slice(0,120),evidence.spread(n)]);
       });
     }
   }

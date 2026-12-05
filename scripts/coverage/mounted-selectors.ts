@@ -23,6 +23,23 @@ export async function mountedSelectors(app:Express){
     records.push({method:'POST',path,body,params,role,observedId:expected,input,status:res.code,scope:'post-auth selector only; no persisted write or middleware authority credit'});
   }
   try{
+    // Probe the trailing handlers separately from the role guard. Stop at the
+    // registry boundary before any provider/settings access; this is selector proof only.
+    for(const [path,id,role] of [['/api/ai/capabilities','ai.capabilities','member'],['/api/ai/settings','ai.settings','owner']]){
+      const matches=app._router.stack.filter((l:any)=>l.route?.path===path&&l.route.methods.get);assert.equal(matches.length,1);
+      const stack=matches[0].route.stack,req:any={user:{id:'selector-user'},actorOrgRole:role,orgRole:role,organizationId:'selector-tenant',get:()=>null};
+      let sent:any;const read=mock.method(registry,'read',async()=>({probe:id}));
+      try{await stack.at(-1).handle(req,{json(v:any){sent=v;}},()=>assert.fail());assert.deepEqual(sent,{success:true,data:{probe:id}});assert.equal(read.mock.callCount(),1);
+        const [target,actor,input]=read.mock.calls[0].arguments;assert.equal(target,id);assert.deepEqual([actor.userId,actor.organizationId,actor.organizationRole,input],['selector-user','selector-tenant',role,{}]);
+      }finally{read.mock.restore();}
+      records.push({method:'GET',path,role,observedId:id,input:{},scope:'mounted trailing handler selects registry read; no successful service effect credit'});
+      if(role==='owner'){
+        const gate=stack.at(-2).handle;assert.equal(gate.name,'requireOrgOwnerAdmin');const select=mock.method(db,'select',()=>({from:()=>({where:()=>({limit:async()=>[{role:'member'}]})})}));
+        let status=0,registryStatus=0;try{const member={...req,actorOrgRole:'member',orgRole:'member'};await gate(member,{status(n:number){status=n;return this;},json(){}},()=>assert.fail('member passed settings guard'));assert.equal(status,403);
+          try{await registry.read(id,staffActorFromRequest(member),{});}catch(e:any){registryStatus=e?.status;}assert.equal(registryStatus,404);
+        }finally{select.mock.restore();}records.push({method:'GET',path,role:'member',observedId:null,status,comparedId:id,registryStatus,scope:'HTTP and registry both denied before effect'});
+      }
+    }
     for(const action of ['release','start','pause','complete','cancel'])await sample('/api/production/runs/:runId/transition',{action,reason:'review'},{runId:''},'owner','production.runs.'+action,{runId:'',reason:'review'},400);
     await sample('/api/production/runs/:runId/transition',{action:'unknown'},{runId:''},'owner',null,null);
     await sample('/api/production/runs/:runId/reconcile-canceled-members',{}, {runId:''},'member',null,null,403);

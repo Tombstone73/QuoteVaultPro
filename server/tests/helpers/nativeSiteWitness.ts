@@ -3,7 +3,7 @@ import {randomUUID} from 'node:crypto';
 import express from 'express';
 import request from 'supertest';
 import {assistantContextEnvelopeSchema} from '@shared/assistantContracts';
-import {staffOperationsFor, type StaffOperationActor} from '../../operations';
+import {staffActorFromRequest, staffOperationsFor, type StaffOperationActor} from '../../operations';
 import {createCleanCapabilityGateway} from '../../services/assistant/cleanCapabilityGateway';
 import {dispatchNativeGoFixture} from './nativeGoFixture';
 
@@ -15,15 +15,20 @@ const identity = (a:StaffOperationActor) => ({org:a.organizationId,user:a.userId
 // Dedicated serial app per fixture. Observe only this registry, never substitute a result.
 export function nativeSiteWitness() {
   const app=express(), registry=staffOperationsFor(app), gateway=createCleanCapabilityGateway({vision:false,staffOperations:registry});
-  let calls:Call[]=[], routes:string[]=[];
-  app.use(express.json(),(req,res,next)=>{res.once('finish',()=>routes.push(`${req.method} ${req.baseUrl}${req.route?.path}`));next();});
+  const allocations=new WeakMap<object,string>(), bindings=new Map<string,string>();
+  type Site={at:string|undefined;transport:string;selector:unknown;actor:ReturnType<typeof identity>};
+  let calls:Call[]=[], previews:Call[]=[], routes:Site[]=[];
+  const normalize=(value:unknown)=>JSON.parse(JSON.stringify(value,(_key,v)=>typeof v==='string'?(bindings.get(v)??v):v));
+  app.use(express.json(),(req,res,next)=>{res.once('finish',()=>routes.push({at:allocations.get(req.route),transport:`${req.method} ${req.baseUrl}${req.route?.path}`,actor:identity(staffActorFromRequest(req)),selector:normalize({params:req.params,query:req.query,body:req.body??{}})}));next();});
   function capture(id:string, actor:StaffOperationActor, input:unknown) {
     const call:Call={id,actor:identity(actor),input:json(input)}; calls.push(call); return call;
   }
   const read=registry.read.bind(registry), execute=registry.execute.bind(registry);
   registry.read=async (...args)=>{const call=capture(...args);const value=await read(...args);call.result=json(value);return value;};
   registry.execute=async (...args)=>{const call=capture(args[0],args[1],args[2]);const value=await execute(...args);call.result=json(value);return value;};
-  const reset=()=>{calls=[];routes=[];};
+  const preview=registry.preview.bind(registry);
+  registry.preview=async(...args)=>{previews.push({id:args[0],actor:identity(args[1]),input:json(args[2])});return preview(...args);};
+  const reset=()=>{calls=[];routes=[];previews=[];};
   function only<T>(values:T[],label:string) { assert.equal(values.length,1,`expected one ${label}`);return values[0]; }
   function match(native:Call, chat:Call, actor:StaffOperationActor, operation:string,args:Args) {
     assert.equal(native.id,operation,'native target'); assert.equal(chat.id,operation,'chat target');
@@ -33,13 +38,29 @@ export function nativeSiteWitness() {
   const dispatch=async(actor:StaffOperationActor,operation:string,args:Args)=>gateway.execute({toolName:'application.dispatch',arguments:{operation,arguments:args},context:{
     scope:{organizationId:actor.organizationId,userId:actor.userId},actor:{...actor,permissions:[...actor.permissions],email:null,ipAddress:null,userAgent:null},permissions:[...actor.permissions],
     correlationId:randomUUID(),conversationId:randomUUID(),goal:'Inspect fixture',context:assistantContextEnvelopeSchema.parse({contextVersion:'v1',route:'/',pageTitle:'Fixture',capturedAt:new Date().toISOString(),unsavedChanges:false})}});
-  return {app,dispatch,
+  function evidence(site:Site,native:Call,behavior:'read'|'persisted-write'|'denial') {
+    assert.ok(site.at,'native Express allocation missing');assert.deepEqual(site.actor,native.actor,'HTTP tenant principal');
+    return {at:site.at,transport:site.transport,operation:native.id,role:native.actor.role,behavior,selector:site.selector};
+  }
+  return {app,dispatch,bind(id:string,name:string){bindings.set(id,`$${name}`);},
+    async mount(register:()=>Promise<void>){
+      const router=express.Router as any, original=router.route;
+      router.route=function(this:any,...args:unknown[]){const r=original.apply(this,args);
+        const at=new Error().stack?.replaceAll('\\','/').match(/\/(server\/routes\/[^():\n]+\.ts:\d+):\d+/)?.[1];if(at)allocations.set(r,at);return r;};
+      try {await register();}finally{router.route=original;}
+    },
+    async denied<T>(http:()=>request.Test,actor:StaffOperationActor,operation:string,args:Args,state:()=>Promise<T>){
+      const before=await state();reset();await http().expect(403);const native=only(calls,'denied writer'),site=only(routes,'native denial');
+      assert.deepEqual(await state(),before,'HTTP denial wrote rows');reset();const chat=await dispatch(actor,operation,args);
+      assert.equal(chat.status,'permission_denied');match(native,only(previews,'denied chat preview'),actor,operation,args);
+      assert.equal(calls.length,0);assert.deepEqual(await state(),before,'chat denial wrote rows');return evidence(site,native,'denial');
+    },
     async inspect(http:()=>request.Test,actor:StaffOperationActor,operation:string,args:Args,oracle:(v:any)=>void) {
       reset();const res=await http().expect(200), native=only(calls,'native read'), transport=only(routes,'native request');
       assert.ok(res.body.data!=null,'missing response'); oracle(res.body.data);assert.deepEqual(res.body.data,native.result,'native response');
       reset();const chat=await dispatch(actor,operation,args); match(native,only(calls,'chat read'),actor,operation,args);
       assert.equal(chat.status,'succeeded'); assert.deepEqual(json(chat.result?.data),res.body.data,'chat projection');
-      return {transport,operation:native.id,kind:'read' as const};
+      return evidence(transport,native,'read');
     },
     async change<T>(http:()=>request.Test,actor:StaffOperationActor,operation:string,args:Args, state:()=>Promise<T>, restore:()=>Promise<void>, oracle:(v:T)=>void) {
       const before=await state();reset();await http().expect(200);const native=only(calls,'native execute'),transport=only(routes,'native request');
@@ -47,9 +68,9 @@ export function nativeSiteWitness() {
       await restore();assert.deepEqual(await state(),before,'fixture restoration');reset();
       const plan=await dispatchNativeGoFixture(app,gateway,actor,operation,args);
       assert.deepEqual(await state(),before,'preview wrote rows');assert.equal(calls.length,0,'preview executed operation');
-      await plan.go().expect(200);match(native,only(calls,'confirmed execution'),actor,operation,args);
+      const confirmed=await plan.go().expect(200);assert.equal(confirmed.body.data.result.status,'succeeded');match(native,only(calls,'confirmed execution'),actor,operation,args);
       assert.deepEqual(await state(),after,'persisted GO effect');const replay=await plan.go();assert.equal(replay.status,200,`${operation} replay: ${JSON.stringify(replay.body.error)}`);
       assert.equal(calls.length,1,'receipt replay executed again');assert.deepEqual(await state(),after,'receipt replay wrote rows');
-      return {transport,operation:native.id,kind:'protected' as const};
+      return evidence(transport,native,'persisted-write');
     }};
 }

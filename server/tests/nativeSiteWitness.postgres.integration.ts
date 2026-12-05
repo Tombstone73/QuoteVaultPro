@@ -34,11 +34,12 @@ test('paired native HTTP and independent chat observations survive only exact be
   });
   const auth:RequestHandler=(req,_res,next)=>{Object.assign(req,{user:{id:req.get('X-Fixture-Peer')?peer:owner}});next();};
   const guards={isAuthenticated:auth,tenantContext,isAdminOrOwner:((req,res,next)=>req.orgRole==='member'?res.sendStatus(403):next()) as RequestHandler};
-  registerAccountsReceivableReportRoutes(w.app,guards);registerAiReportsRoutes(w.app,guards);registerProcurementRoutes(w.app,guards);
-  await registerMvpInvoicingRoutes(w.app,guards);registerAssistantExecutionRoutes(w.app,guards);
+  await w.mount(async()=>{registerAccountsReceivableReportRoutes(w.app,guards);registerAiReportsRoutes(w.app,guards);registerProcurementRoutes(w.app,guards);
+    await registerMvpInvoicingRoutes(w.app,guards);registerAssistantExecutionRoutes(w.app,guards);});
   const [included,excluded]=await db.insert(customers).values(['Included','Excluded'].map(companyName=>({organizationId:org,companyName}))).returning();
   await db.insert(invoices).values([included,included,excluded].map((c,i)=>({organizationId:org,customerId:c.id,invoiceNumber:1001+i,displayNumber:`AR-${i}`,createdByUserId:owner,accountingApprovedAt:new Date(),accountingApprovedVersion:1,invoiceVersion:1,status:'billed' as const,total:'100',totalCents:10000,balanceDue:'100',dueDate:new Date('2020-02-01')})));
   const filters={customerId:included.id,page:'1',pageSize:'1',sortBy:'invoiceNumber',sortDir:'desc'};
+  w.bind(included.id,'includedCustomer');
   const report=()=>api.get('/api/reports/accounts-receivable').query(filters);
   const reportOracle=(v:any)=>expect(v).toMatchObject({totalCount:2,pageRows:[{invoiceNumber:'AR-1'}],summary:{totalOutstandingCents:20000}});
   rows.push(await w.inspect(report,staff,'reports.accounts_receivable',filters,reportOracle));
@@ -48,15 +49,17 @@ test('paired native HTTP and independent chat observations survive only exact be
   await expect(w.inspect(()=>report().set('X-Fixture-Corrupt-Response','1'),staff,'reports.accounts_receivable',filters,reportOracle)).rejects.toThrow('native response');
 
   const reportId=randomUUID(), title='Reviewed',args={title,reportId};
+  w.bind(reportId,'ownerReport');
   const definition={version:'v1',title:'Monthly',audience:'private',timezone:'UTC',dataSnapshotAt:new Date().toISOString(),filters:{},sources:[],sections:[{kind:'kpi_grid',title:'Summary',items:[{label:'Count',value:'3'}]}]};
   await db.insert(aiReports).values({id:reportId,organizationId:org,ownerUserId:owner,title:'Monthly',definitionJson:definition,dataSnapshotAt:new Date()});
   const reportState=async()=>(await db.select({title:aiReports.title}).from(aiReports).where(eq(aiReports.id,reportId)))[0];
   const rename=()=>api.patch(`/api/ai-reports/${reportId}`).send({title});
-  await rename().set('X-Fixture-Peer','1').expect(403);expect((await w.dispatch(member,'reports.saved_update',args)).status).toBe('permission_denied');
+  rows.push(await w.denied(()=>rename().set('X-Fixture-Peer','1'),member,'reports.saved_update',args,reportState));
   expect(await reportState()).toEqual({title:'Monthly'});
   rows.push(await w.change(rename,staff,'reports.saved_update',args,reportState,async()=>{await db.update(aiReports).set({title:'Monthly'}).where(eq(aiReports.id,reportId));},s=>expect(s).toEqual({title})));
 
   const [vendor]=await db.insert(vendors).values({organizationId:org,name:'Independent purchasing fixture'}).returning();
+  w.bind(vendor.id,'vendor');
   const detail=()=>api.get(`/api/vendors/${vendor.id}`), vendorOracle=(v:any)=>expect(v).toMatchObject({id:vendor.id,name:vendor.name});
   rows.push(await w.inspect(detail,staff,'vendors.detail',{vendorId:vendor.id},vendorOracle));
   await expect(w.inspect(detail,staff,'vendors.list',{},vendorOracle)).rejects.toThrow('native target');

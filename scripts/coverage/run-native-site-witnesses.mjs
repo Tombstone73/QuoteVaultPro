@@ -5,6 +5,7 @@ import {tmpdir,devNull} from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import net from 'node:net';
+import {nativeSiteSourceDigest} from './native-site-source.mjs';
 
 const cwd=fileURLToPath(new URL('../../',import.meta.url));
 const scratch=mkdtempSync(path.join(tmpdir(),'ph-native-site-')),data=path.join(scratch,'data');
@@ -13,6 +14,7 @@ Object.assign(env,{DOTENV_CONFIG_PATH:devNull,NODE_ENV:'test',NODE_OPTIONS:'--ma
 const run=(bin,args)=>{const p=spawnSync(bin,args,{env,cwd,encoding:'utf8',stdio:bin==='pg_ctl'?'ignore':['ignore','pipe','pipe'],timeout:180000});if(p.error||p.status!==0)throw Error(`${bin} failed: ${p.error??p.status}\n${p.stdout??''}\n${p.stderr??''}`);};
 let started=false;
 try {
+  const sourceDigest=nativeSiteSourceDigest();
   const probe=net.createServer();await new Promise((r,j)=>probe.once('error',j).listen(0,'127.0.0.1',r));
   const port=probe.address().port;await new Promise(r=>probe.close(r));
   run('initdb',['-D',data,'-U','witness','-A','trust','--encoding=UTF8','--locale=C']);
@@ -28,7 +30,11 @@ try {
   delete env.DATABASE_URL;env.TEST_DATABASE_URL=url;
   run(process.execPath,['node_modules/jest/bin/jest.js','--config','jest.local-postgres.config.js','--runInBand','--runTestsByPath','server/tests/nativeSiteWitness.postgres.integration.ts']);
   const rows=readFileSync(env.PH_NATIVE_SITE_OUTPUT,'utf8');
-  if(process.argv[2])writeFileSync(process.argv[2],rows);else process.stdout.write(rows);
+  if(nativeSiteSourceDigest()!==sourceDigest)throw Error('Witness sources changed during run');
+  if(process.argv[2]==='--strict-challenge'){
+    if(!/^[0-9a-f]{64}$/.test(process.argv[3]??'')||!/^[0-9a-f]{64}$/.test(process.argv[4]??''))throw Error('Invalid strict challenge');
+    process.stdout.write(JSON.stringify({challenge:process.argv[3],inventoryDigest:process.argv[4],sourceDigest,rows:JSON.parse(rows)}));
+  }else if(process.argv[2])writeFileSync(process.argv[2],rows);else process.stdout.write(rows);
 } finally {
   if(started)run('pg_ctl',['-D',data,'-m','fast','-w','stop']);
   rmSync(scratch,{recursive:true,force:true,maxRetries:8,retryDelay:250});
