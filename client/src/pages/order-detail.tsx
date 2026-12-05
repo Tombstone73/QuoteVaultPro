@@ -115,6 +115,7 @@ import { isOrderCommerciallyEditable } from "@shared/orderCommercialEditability"
 import { ROUTES } from "@/config/routes";
 import { downloadAuthenticatedPdf, openAuthenticatedPdfForPrint, openAuthenticatedPdfPreview } from "@/lib/authenticatedPdfPreview";
 import { apiFetch } from "@/lib/queryClient";
+import { submitReviewedEmail } from '@/lib/reviewedEmail';
 import { hasEnteredShipToAddress, resolveCustomerShipTo } from "@/lib/customerShipTo";
 import { ORDER_SHIP_TO_FIELDS, normalizedOrderShipTo, saveAndVerifyOrderShipTo, type OrderShipToField } from "@shared/orderShipTo";
 import { isClearlyGeneratedInboundProvenance } from "@/lib/inboundInternalNotes";
@@ -1314,24 +1315,14 @@ export default function OrderDetail() {
       attachPdf: boolean;
     }) => {
       if (!orderId) throw new Error("Save the order before sending email.");
-      const response = await apiFetch(`/api/orders/${encodeURIComponent(orderId)}/email`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        credentials: "include",
-        body: JSON.stringify(payload),
-      });
-      const result = await response.json().catch(() => ({}));
-      if (!response.ok) {
-        throw new Error(result.message || result.error || "Failed to send order email.");
-      }
-      return result as { success: boolean; message?: string };
+      return submitReviewedEmail(`/api/orders/${encodeURIComponent(orderId)}/email`,payload);
     },
     onSuccess: async (result) => {
       setShowOrderEmailDialog(false);
       await queryClient.invalidateQueries({ queryKey: ["/api/customers", order?.customerId, "contacts"] });
       toast({
-        title: "Order email sent",
-        description: result.message || "The order email was sent successfully.",
+        title: "Order email queued",
+        description: result.message || "Delivery requested.",
       });
     },
     onError: (error: Error) => {

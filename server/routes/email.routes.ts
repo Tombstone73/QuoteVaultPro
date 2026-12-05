@@ -24,23 +24,15 @@ import { staffActorFromRequest, staffOperationsFor, StaffOperationError } from '
 import { deliverQueuedQuoteEmail, quoteSend, stageQuoteEmail } from '../services/quotes/quoteEmailQueue';
 import type { Express } from "express";
 import { google } from "googleapis";
-import { auditLogs, organizations } from "@shared/schema";
-import { eq } from "drizzle-orm";
+import { connectionStatus, disconnectEmail, updateFromName } from '../operations/organizationEmail';
+import { orderEmail, testEmail } from '../services/organizationEmailQueue';
 import { db } from "../db";
-import { getQuotePdfArtworkThumbnails } from "../services/quotePdfArtwork";
 import { storage } from "../storage";
 import { getRequestOrganizationId } from "../tenantContext";
 import { normalizeRole } from "@shared/roleAccess";
-import { emailService } from "../emailService";
-import { buildOrderCreationFingerprint, OrderCreationIdempotencyStore } from "./helpers/orderCreationIdempotency.helpers";
 import {
   QuoteEmailRecipientError,
-  sendQuoteEmailWithRecipientFallback,
 } from "../lib/quoteEmailRecipientFallback";
-import {
-  OrderEmailRecipientError,
-  sendOrderEmailWithRecipientFallback,
-} from "../lib/orderEmailRecipientFallback";
 
 // ---------------------------------------------------------------------------
 // OAuth state helpers — same pattern as quickbooksService.ts
@@ -112,33 +104,32 @@ export function registerEmailRoutes(
   const { isAuthenticated, tenantContext, isAdmin } = middleware;
   const staffOps = staffOperationsFor(app);
   staffOps.register(quoteSend);
+  staffOps.register(connectionStatus);
+  staffOps.register(disconnectEmail);
+  staffOps.register(updateFromName);
+  staffOps.register(testEmail);
+  staffOps.register(orderEmail);
+
+  const reviewedSend = (op:typeof orderEmail | typeof testEmail) => async (req:any,res:any) => {
+    try {
+      const actor=staffActorFromRequest(req), requestKey=req.get('Idempotency-Key');
+      const input=op===orderEmail ? {orderId:req.params.id,requestKey,message:req.body} : {...req.body,requestKey};
+      if(req.get('Email-Review')==='preview') {
+        const review=await staffOps.preview(op.id,actor,input);
+        return res.json({revision:review.revision,...review.preview});
+      }
+      const value=await db.transaction(async tx=>{
+        const current=await staffOps.preview(op.id,actor,input,tx);
+        if(req.get('Email-Review')!==current.revision) throw new StaffOperationError(409,'Review the current email before sending.');
+        return staffOps.execute(op.id,actor,input,tx);
+      },{isolationLevel:'serializable'});
+      return res.status(202).json(value);
+    } catch(error){return res.status(error instanceof StaffOperationError?error.status:500).json({success:false,message:error instanceof StaffOperationError?error.message:'Email request could not be processed.'});}
+  };
 
   // ==================== Email Sending Routes ====================
 
-  app.post("/api/email/test", isAuthenticated, tenantContext, isAdmin, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-      const { recipientEmail } = req.body;
-      if (!recipientEmail) {
-        return res.status(400).json({ message: "Recipient email is required" });
-      }
-
-      await emailService.sendTestEmail(organizationId, recipientEmail);
-      res.json({ success: true, message: "Test email sent successfully" });
-    } catch (error) {
-      console.error("[API] Error sending test email:", error);
-      const errorMessage = error instanceof Error ? error.message : "Failed to send test email";
-
-      // Return more specific status codes for timeouts
-      const statusCode = errorMessage.includes('timed out') ? 504 : 500;
-
-      res.status(statusCode).json({
-        success: false,
-        message: errorMessage
-      });
-    }
-  });
+  app.post("/api/email/test", isAuthenticated, tenantContext, isAdmin, reviewedSend(testEmail));
 
   app.post("/api/quotes/:id/email", isAuthenticated, tenantContext, async (req: any, res) => {
     const { id } = req.params;
@@ -174,62 +165,7 @@ export function registerEmailRoutes(
     }
   });
 
-  app.post("/api/orders/:id/email", isAuthenticated, tenantContext, async (req: any, res) => {
-    const { id } = req.params;
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-      const userId = getUserId(req.user);
-      const userRole = normalizeRole(req.actorOrgRole ?? req.orgRole);
-      const isInternalUser = ['owner', 'admin', 'manager', 'employee'].includes(userRole);
-
-      const result = await sendOrderEmailWithRecipientFallback(
-        {
-          getOrderById: storage.getOrderById.bind(storage),
-          getCustomerContacts: storage.getCustomerContacts.bind(storage),
-          updateCustomerContactForOrganization: storage.updateCustomerContactForOrganization.bind(storage),
-          createCustomerContactForOrganization: async (orgId, customerId, data) =>
-            storage.createCustomerContactForOrganization(orgId, customerId, data as any),
-          getOrganizationById: async (orgId) => {
-            const [organization] = await db
-              .select()
-              .from(organizations)
-              .where(eq(organizations.id, orgId))
-              .limit(1);
-            return organization as any;
-          },
-          sendOrderEmail: emailService.sendOrderEmail.bind(emailService),
-          createAuditLog: async (entry) => {
-            await db.insert(auditLogs).values(entry as any);
-          },
-        },
-        {
-          organizationId,
-          orderId: id,
-          userId,
-          userName: req.user?.email || req.user?.username || req.user?.name || null,
-          isInternalUser,
-          payload: req.body,
-          ipAddress: req.ip,
-          userAgent: req.get?.("user-agent") ?? null,
-        },
-      );
-
-      res.json(result);
-    } catch (error) {
-      console.error(`[ORDER_EMAIL] Error in email endpoint for order ${id}:`, error);
-      if (error instanceof OrderEmailRecipientError) {
-        return res.status(error.statusCode).json(error.result ?? {
-          success: false,
-          message: error.message,
-        });
-      }
-      res.status(500).json({
-        success: false,
-        message: error instanceof Error ? error.message : "Failed to send order email",
-      });
-    }
-  });
+  app.post("/api/orders/:id/email", isAuthenticated, tenantContext, reviewedSend(orderEmail));
 
   // ==================== Platform Gmail OAuth Routes (migration 0061) ====================
 
@@ -372,54 +308,10 @@ export function registerEmailRoutes(
   app.get("/api/email/connection", isAuthenticated, tenantContext, isAdmin, async (req: any, res) => {
     const platformConfigured = !!(process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET);
 
-    // Temporary diagnostics — logs boolean presence only, never values.
-    console.log('[Gmail OAuth] /connection — platform env check:', {
-      hasClientId: !!process.env.GOOGLE_CLIENT_ID,
-      hasClientSecret: !!process.env.GOOGLE_CLIENT_SECRET,
-      hasAppUrl: !!process.env.APP_URL,
-      appUrl: process.env.APP_URL || '(not set)',
-      nodeEnv: process.env.NODE_ENV || '(not set)',
-    });
-
     try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) {
-        console.error('[Gmail OAuth] /connection — missing organization context');
-        return res.json({
-          status: 'not_connected',
-          connected: false,
-          connectedEmail: null,
-          fromName: null,
-          settingsId: null,
-          connectedAt: null,
-          platformConfigured,
-        });
-      }
-
-      const settings = await storage.getDefaultEmailSettings(organizationId);
-
-      if (!settings) {
-        return res.json({
-          status: 'not_connected',
-          connected: false,
-          connectedEmail: null,
-          fromName: null,
-          settingsId: null,
-          connectedAt: null,
-          platformConfigured,
-        });
-      }
-
-      return res.json({
-        status: settings.connectionStatus,
-        connected: settings.connectionStatus === 'connected',
-        connectedEmail: settings.fromAddress || null,
-        fromName: settings.fromName || null,
-        settingsId: settings.id,
-        connectedAt: settings.connectedAt || null,
-        platformConfigured,
-      });
+      return res.json(await staffOps.read(connectionStatus.id, staffActorFromRequest(req), {}));
     } catch (error) {
+      if(error instanceof StaffOperationError) return res.status(error.status).json({message:error.message});
       // Log for Railway diagnostics but never crash the UI with a 500.
       console.error('[Gmail OAuth] /connection — unexpected error:', error);
       return res.json({
@@ -441,13 +333,9 @@ export function registerEmailRoutes(
    */
   app.post("/api/email/disconnect", isAuthenticated, tenantContext, isAdmin, async (req: any, res) => {
     try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-
-      await storage.disconnectGmailConnection(organizationId);
-      console.log(`[Gmail OAuth] /disconnect — org ${organizationId} disconnected`);
-      res.json({ success: true, message: 'Gmail account disconnected' });
+      res.json(await db.transaction(tx=>staffOps.execute(disconnectEmail.id,staffActorFromRequest(req),req.body ?? {},tx)));
     } catch (error) {
+      if(error instanceof StaffOperationError) return res.status(error.status).json({message:error.message});
       console.error('[Gmail OAuth] /disconnect error:', error);
       res.status(500).json({ message: 'Failed to disconnect Gmail account' });
     }
@@ -459,25 +347,9 @@ export function registerEmailRoutes(
    */
   app.patch("/api/email/from-name", isAuthenticated, tenantContext, isAdmin, async (req: any, res) => {
     try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-
-      const { fromName } = req.body;
-      if (!fromName || typeof fromName !== 'string' || !fromName.trim()) {
-        return res.status(400).json({ message: 'fromName is required' });
-      }
-
-      const settings = await storage.getDefaultEmailSettings(organizationId);
-      if (!settings) {
-        return res.status(404).json({ message: 'No email settings found' });
-      }
-
-      const updated = await storage.updateEmailSettings(organizationId, settings.id, {
-        fromName: fromName.trim(),
-      });
-
-      res.json({ success: true, fromName: updated.fromName });
+      res.json(await db.transaction(tx=>staffOps.execute(updateFromName.id,staffActorFromRequest(req),req.body,tx)));
     } catch (error) {
+      if(error instanceof StaffOperationError) return res.status(error.status).json({message:error.message});
       console.error('[Gmail OAuth] /from-name error:', error);
       res.status(500).json({ message: 'Failed to update display name' });
     }
