@@ -1,4 +1,32 @@
 import assert from 'node:assert/strict';
+import ts from 'typescript';
+import {nativeProxyTracer} from './native-proxy.mjs';
+import {semanticDispatchCoverage} from './check-staff-surface.mjs';
+
+test('semantic numerator excludes unmapped selectors, body-dispatch ambiguity, and unverified aliases',()=>{
+  const a={at:'file:1',transport:'POST /first'},b={at:'file:2',transport:'POST /alias'},c={at:'file:3',transport:'POST /decision'};
+  const inventory={operations:[{semanticId:'first',native:[a,b]},{semanticId:'accept',native:[c]},{semanticId:'reject',native:[c]}],remainder:[{}]};
+  const rows=[a,c].map(s=>({key:s.transport,at:s.at,ids:['native.run'],declared:['native.run']}));
+  assert.deepEqual(semanticDispatchCoverage(inventory,rows).summary,{inventoriedSemanticIds:3,verifiedSemanticIds:0,partiallyVerifiedSemanticIds:1,unmappedSemanticOccurrences:1});
+});
+
+test('lexical factory, parsed input and current transaction: only an unavoidable native effect earns proof',()=>{
+  const original=`function mount(app){const ops=staffOperationsFor(app);const schema=z.object({id:z.string()}).strict(); const wrap=work=>async(req,res)=>{try{res.json(await work(req))}catch(e){res.status(400).json({error:e.message})}}; const make=id=>wrap(req=>{const a=staffActorFromRequest(req);const args=schema.parse(req.body);return db.transaction(tx=>ops.execute(id,a,args,tx))}); app.post('/api/x',make('x.update'))}`;
+  function proof(src){const sf=ts.createSourceFile('fixture.ts',src,ts.ScriptTarget.Latest,true),scope=sf.statements[0];return nativeProxyTracer(scope,'app',new Map([['ops',[]],['staffOperationsFor',['server/operations','staffOperationsFor']],['staffActorFromRequest',['server/operations','staffActorFromRequest']],['db',['server/db','db']],['z',['server/routes/zod','z']]]))(scope.body.statements.at(-1).expression.arguments[1]);}
+  assert.deepEqual(proof(original).map(p=>p.id),['x.update']);
+  for(const [from,to] of [
+    ['ops.execute(id,a,args,tx)','storage.write(args)'],
+    ['ops.execute(id,a,args,tx)','req.body.legacy ? storage.write(args) : ops.execute(id,a,args,tx)'],
+    ['return db.transaction','const unused=storage.write(args);return db.transaction'],
+    ['return db.transaction(tx=>ops.execute(id,a,args,tx))','const declaration=()=>ops.execute(id,a,args,tx);return storage.write(args)'],
+    ['ops.execute(id,a,args,tx)','ops.execute(id,a,args,req.body)'],
+    ['const a=staffActorFromRequest(req)','const a=req.body.actor'],
+    ['res.status(400).json({error:e.message})','res.json(await storage.write(req.body))'],
+    ['const args=schema.parse(req.body)','const args=storage.parse(req.body)'],
+    ['res.json(await work(req))','const ignored=await work(req);res.json({ok:true})'],
+  ])assert.deepEqual(proof(original.replace(from,to)),[],to);
+  assert.deepEqual(proof(original.replace('const a=','const id="shadow.update";const a=')).map(p=>p.id),['shadow.update']);
+});
 import test from 'node:test';
 import {fileURLToPath} from 'node:url';
 import {census} from './staff-surface.mjs';

@@ -202,9 +202,9 @@ organization.staff.invite canAssignOrgRole emailService.sendEmail
 organization.staff.edit_role PATCH canAssignOrgRole
 `);
 add('system',`
-reports.dashboard.summary getDashboardSummary
-reports.dashboard.work_value getWorkValuePage
-reports.dashboard.low_inventory getLowInventoryDashboardItems
+reports.dashboard.summary operations.read:reports.dashboard.summary
+reports.dashboard.work_value operations.read:reports.dashboard.work_value
+reports.dashboard.low_inventory operations.read:reports.dashboard.low_inventory
 artwork.media.list storage.getAllMediaAssets
 artwork.media.create storage.createMediaAsset
 artwork.media.remove storage.deleteMediaAsset
@@ -323,7 +323,7 @@ inventory.csv.stage normalizeRow validateNormalizedRow
 inventory.csv.commit buildMaterialPayload appliedRowIds.push
 `);
 add('operationalSummary',`
-reports.operations.summary computeOperationalSummary
+reports.operations.summary operations.read:reports.operations.summary
 `);
 add('bulkFileRenamer',`
 artwork.rename.plan buildLocalRenamePlan issueLocalRenameToken

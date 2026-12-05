@@ -77,8 +77,21 @@ export function linkUi(ui, rows) {
   });
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const c = census(root);
+// The denominator comes solely from the handler/UI census. A shared URL with
+// multiple body actions is not branch proof; never fan one dispatch out to N IDs.
+export function semanticDispatchCoverage(inventory, rows) {
+  const site=n=>n.at+'#'+n.transport, intentsBySite=new Map();
+  for(const op of inventory.operations)for(const n of op.native){const k=site(n);if(!intentsBySite.has(k))intentsBySite.set(k,new Set());intentsBySite.get(k).add(op.semanticId);}
+  const mounted=new Map(rows.map(r=>[r.at+'#'+r.key,r]));
+  const records=inventory.operations.map(op=>{
+    const sites=op.native.map(n=>{const k=site(n),r=mounted.get(k);return {transport:n.transport,at:n.at,dispatchIds:r?.ids??[],verified:intentsBySite.get(k).size===1 && r?.ids.length===1 && r.declared.length===1};});
+    return {semanticId:op.semanticId,owner:op.owner,status:sites.every(s=>s.verified)?'all native sites verified':sites.some(s=>s.verified)?'some native sites verified':'unverified',sites};
+  });
+  return {records,summary:{inventoriedSemanticIds:records.length,verifiedSemanticIds:records.filter(r=>r.status==='all native sites verified').length,partiallyVerifiedSemanticIds:records.filter(r=>r.status==='some native sites verified').length,unmappedSemanticOccurrences:inventory.remainder.length}};
+}
+
+async function main() {
+  const c = census(root,new Map(),{semantic:true});
   let mounted;
   try { mounted = normalRegistration(); }
   catch (e) {
@@ -87,10 +100,18 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     mounted = {contracts:[], paths:[], unresolved:['NORMAL MOUNT FAILED: contract coverage unavailable']};
   }
   const {rows, errors, integrityErrors} = compare(c,mounted), ui=linkUi(c.ui,rows);
+  const {semanticInventory}=await import('./semantic-inventory.mjs');
+  const inventory=semanticInventory(c), semantics=semanticDispatchCoverage(inventory,rows);
+  integrityErrors.push(...inventory.errors);errors.push(...inventory.errors);
   const counts = values => Object.fromEntries([...new Set(values)].sort().map(v => [v,values.filter(x=>x===v).length]));
   const mountOK = !mounted.unresolved.includes('NORMAL MOUNT FAILED: contract coverage unavailable');
   const summary = {occurrences:rows.length, distinctTransports:new Set(rows.map(r=>r.key)).size, liveTransports:mountOK ? new Set(mounted.paths).size : null, declaredContracts:mountOK ? mounted.contracts.length : null, verifiedProxyTransports:mountOK ? new Set(rows.filter(r=>r.ids.length).map(r=>r.key)).size : null, distinctStaffCandidateTransports:new Set(rows.filter(r=>['unknown','business-candidate','verified-proxy'].includes(r.category)).map(r=>r.key)).size, routeClasses:counts(rows.map(r=>r.category)), uiSites:counts(c.ui.map(r=>r[0])), uiClasses:counts(ui.map(r=>r[0])), routeCheckFailures:errors.length};
   console.log(JSON.stringify(summary,null,2));
+  console.log(JSON.stringify(mountOK?semantics.summary:{semanticDispatchCoverage:null}));
+  const semanticReport=[JSON.stringify(mountOK?semantics.summary:{semanticDispatchCoverage:null}),...semantics.records.map(r=>JSON.stringify(r))].join('\n')+'\n';
+  const semanticDest=new URL('./semantic-dispatch.evidence.jsonl',import.meta.url);
+  if(process.argv.includes('--write-evidence')&&mountOK&&!integrityErrors.length)fs.writeFileSync(semanticDest,semanticReport);
+  else if(!fs.existsSync(semanticDest)||fs.readFileSync(semanticDest,'utf8').replaceAll('\r\n','\n')!==semanticReport){console.error('Semantic dispatch evidence drift');process.exitCode=1;}
   const report = [JSON.stringify(summary), ...rows.map(r => JSON.stringify(['route',r.key,r.category,r.at,r.why,r.guards,mountOK ? r.live : null,r.ids,r.declared,r.proof])), ...mounted.contracts.map(op=>JSON.stringify(['contract',op])), ...c.middleware.map(r=>JSON.stringify(['middleware',...r])), ...ui.map(r=>JSON.stringify(['ui',...r])), ...errors.map(e=>JSON.stringify(['gap',e]))].join('\n')+'\n';
   const dest = new URL('./staff-surface.evidence.jsonl',import.meta.url);
   if (process.argv.includes('--write-evidence') && mountOK) fs.writeFileSync(dest,report);
@@ -101,3 +122,4 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     console.error('Unresolved UI evidence remains; see uiClasses and individual source locations.'); process.exitCode=1;
   }
 }
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main().catch(error=>{console.error(error);process.exitCode=1;});

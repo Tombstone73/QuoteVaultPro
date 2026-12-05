@@ -78,6 +78,36 @@ test('every mounted platform management route denies org owner without current D
   assert.equal(staffOperationsFor(app).coverage().length,0);
 });
 
+test('real pricing and knowledge factories: registry calls through to tenant-scoped repository or input rejection',async(t)=>{
+  const {registerPricingRoutes}=await import('../../server/routes/pricing.routes');
+  const {registerAiKnowledgeRoutes}=await import('../../server/routes/aiKnowledge.routes');
+  const {SharedRepository}=await import('../../server/storage/shared.repo');
+  const {DrizzleAssistantKnowledgeRepository}=await import('../../server/storage/assistantKnowledge.repo');
+  const {db}=await import('../../server/db');
+  const app=express(),gate=(_req:any,_res:any,next:()=>void)=>next();
+  registerPricingRoutes(app,{isAuthenticated:gate,tenantContext:gate,isAdmin:gate});
+  registerAiKnowledgeRoutes(app,{isAuthenticated:gate,tenantContext:gate,requireOrgOwnerAdmin:gate});
+  const registry=staffOperationsFor(app),observed=t.mock.method(registry,'read');
+  const repo=t.mock.method(SharedRepository.prototype,'getPricingFormulaById',async()=>({id:'formula-probe'}));
+  const docs=t.mock.method(DrizzleAssistantKnowledgeRepository.prototype,'listDocuments',async()=>[]);
+  const status=t.mock.method(DrizzleAssistantKnowledgeRepository.prototype,'status',async()=>({count:0}));
+  const membership=t.mock.method(db,'select',()=>({from:()=>({where:()=>({limit:async()=>[{role:'owner'}]})})}));
+  async function get(path:string,params:object,query:object,role='member'){
+    const route=app._router.stack.find((s:any)=>s.route?.path===path&&s.route.methods.get).route;
+    const response:any={code:200,status(code:number){this.code=code;return this;},json(body:unknown){this.body=body;return this;}};
+    await route.stack.at(-1).handle({params,query,get:()=>null,user:{id:'actor'},organizationId:'org',actorOrgRole:role},response);return response;
+  }
+  const found=await get('/api/pricing-formulas/:id',{id:'formula-probe'},{});
+  assert.deepEqual(found.body,{id:'formula-probe'});assert.deepEqual(repo.mock.calls[0].arguments,['org','formula-probe']);
+  const rejected=await get('/api/ai/knowledge/search',{},{q:''});
+  assert.ok(rejected.code>=400);assert.deepEqual(observed.mock.calls.map(c=>[c.arguments[0],c.arguments[1].organizationId,c.arguments[2]]),[['pricing.inspect_formula','org',{id:'formula-probe'}],['knowledge.search','org',{q:''}]]);
+  const allowed=await get('/api/ai/knowledge',{}, {},'owner');
+  assert.equal(allowed.code,200);assert.deepEqual(allowed.body,{data:[],status:{count:0}});
+  assert.deepEqual(docs.mock.calls[0].arguments,[{organizationId:'org'}]);
+  assert.deepEqual(status.mock.calls[0].arguments,['org']);assert.ok(membership.mock.callCount()>0);
+  assert.equal(observed.mock.calls[2].arguments[0],'knowledge.list');
+});
+
 test('ordinary full application detects extra Express endpoint with untouched gateway and registry', () => {
   const native=census(fileURLToPath(new URL('../../',import.meta.url)));
   const mounted=normalRegistration({testDirectMount:true});
