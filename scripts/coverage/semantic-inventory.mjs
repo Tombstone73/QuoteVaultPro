@@ -5,6 +5,7 @@ import {census} from './staff-surface.mjs';
 import {classify} from './check-staff-surface.mjs';
 import {reviewed} from './native-intents.mjs';
 import {reviewedHandler} from './reviewed-handlers.mjs';
+import {factoryIntent} from './native-handler-inventory.mjs';
 import {reviewedDisposition} from './review-dispositions.mjs';
 import {attendedEffect} from './transfer-review.mjs';
 
@@ -29,7 +30,7 @@ export function semanticInventory(source, definitions = reviewed) {
     const file=row.at.split(':')[0], transport=`${row.method} ${row.path}`, normalized=normalize(transport);
     distinctTransportKeys.add(transport);
     const decision=row.adapterDecision;
-    const selector=keyOf(file,row.aliasOf ?? transport), rule=reviewedHandler(file,row), definition=decision?{witness:decision.must}:selectors.get(selector)?.[0] ?? rule.definition;
+    const selector=keyOf(file,row.aliasOf ?? transport), rule=reviewedHandler(file,row), definition=decision?{witness:decision.must}:selectors.get(selector)?.[0] ?? rule.definition ?? (source.reviewSource&&factoryIntent(file,row,source.reviewSource));
     const unique=sourceKeys.get(normalized).length===1;
     const ui=unique ? (requests.get(normalized) ?? []).map(({at,owner})=>({at,caller:owner})) : [];
     const transfer=source.transfers?.get(row.at+'#'+transport);

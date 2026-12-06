@@ -189,7 +189,7 @@ export function census(root, overrides = new Map(), { semantic = false } = {}) {
                     const val=site.arguments[k];if(!val||!ts.isStringLiteralLike(val)||!(p===val.text || p.endsWith('/'+val.text)))return;
                     site.arguments.forEach((arg,i)=>{
                       if(ts.isStringLiteralLike(arg) && i!==k) literalCalls.add(`binding:${text(parent.parameters[i]?.name)}=${arg.text}`);
-                      if(ts.isArrowFunction(arg))walk(arg.body,v=>{if(ts.isCallExpression(v))calls.add(`callback:${text(v.expression)}`);});
+                      if(ts.isArrowFunction(arg))walk(arg.body,v=>{if(ts.isCallExpression(v)){calls.add(`callback:${text(v.expression)}`);for(const a of v.arguments)if(ts.isIdentifier(a)||ts.isPropertyAccessExpression(a))literalCalls.add(`callback:${text(v.expression)}(${text(a)})`);}});
                     });
                   });
                 }
@@ -234,6 +234,7 @@ export function census(root, overrides = new Map(), { semantic = false } = {}) {
                 }
                 if (/^(?:[\w$]+\.)*[\w$]+$/.test(fn) && !/^(res\.|console\.|Array\.|Object\.|Number\.|String$|Boolean$|Number$|Date\.|getRequestOrganizationId$|getUserId$|assertInternalUser$)/.test(fn) && !/\.(parse|map|filter|trim|toLowerCase|json|status)$/.test(fn)) calls.add(fn);
               });
+              if(caller){const opt=argument('options');const id=opt&&ts.isObjectLiteralExpression(opt)&&opt.properties.find(p=>p.name?.text==='id')?.initializer;if(id&&ts.isStringLiteralLike(id))literalCalls.add('options.id='+id.text);}
               row.handlerEvidence = { at:loc(boundHandler ?? handler), reference:ts.isIdentifier(handler) || ts.isCallExpression(handler) ? text(handler).slice(0,100) : 'inline', calls:[...calls].sort(), literalCalls:[...literalCalls].sort(), discriminators };
               row.inlineEventTarget=ts.isArrowFunction(handler)||ts.isFunctionExpression(handler);
               row.adapterDecision=adapterDecision(file,`${row.method} ${row.path}`,handler.getText());
@@ -299,5 +300,5 @@ export function census(root, overrides = new Map(), { semantic = false } = {}) {
   client('client/src');
   if(semantic&&fs.existsSync(path.join(root,'client/src/components/payments/StripePayDialog.tsx')))uiRequests.push(...checkoutCallers(f=>overrides.get(f)??fs.readFileSync(path.join(root,f),'utf8')));
   const transfers = semantic ? transferReviews(routes, file => overrides.get(file) ?? fs.readFileSync(path.join(root,file),'utf8')) : undefined;
-  return { routes, ui, middleware, issues, registrars: [...visited].sort(), uiRequests, transfers };
+  return { routes, ui, middleware, issues, registrars: [...visited].sort(), uiRequests, transfers, reviewSource:file=>source(file).text };
 }

@@ -1194,6 +1194,7 @@ catalog.option_group_template.inspect GET effect:activeTemplate
 catalog.option_group_template.edit PATCH effect:prepareUpdate
 catalog.option_group_template.archive POST effect:mutable !effect:prepareUpdate !effect:cloneTemplateIntoTree
 `);
+import {invokedIntent} from './native-handler-inventory.mjs';
 export function reviewedHandler(file,row) {
   if(file==='server/routes/quickbooksRecord.routes.ts'){
     const target={'/api/invoices/:id/retry-qb-sync':'invoice_retry','/api/invoices/:id/qb/queue':'invoice_queue','/api/invoices/:id/qb/sync':'invoice_sync','/api/payments/:id/qb/sync':'payment_sync'}[row.path];
@@ -1205,7 +1206,7 @@ export function reviewedHandler(file,row) {
   const evidence=new Set([...row.handlerEvidence.calls,...(row.handlerEvidence.literalCalls ?? []),row.method]);
   const candidates=(rules.get(file) ?? []).filter(r=>r.terms.every(t=>t.startsWith('!')?!evidence.has(t.slice(1)):evidence.has(t)));
   const matches=[...new Map(candidates.map(r=>[r.id,r])).values()];
-  if(matches.length!==1) return {ambiguous:matches.map(m=>m.id)};
+  if(matches.length!==1) {const definition=!matches.length&&invokedIntent(file,row);return definition?{definition}:{ambiguous:matches.map(m=>m.id)};}
   const {id:semanticId,terms}=matches[0], split=semanticId.lastIndexOf('.');
   return {definition:{id:semanticId.slice(0,split),variant:semanticId.slice(split+1),witness:terms}};
 }

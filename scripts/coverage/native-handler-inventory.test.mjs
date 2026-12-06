@@ -1,0 +1,18 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {invokedIntent,factoryIntent} from './native-handler-inventory.mjs';
+
+const staff=['isAuthenticated','tenantContext'];
+const row=(method,guards,calls,literalCalls)=>({method,guards,handlerEvidence:{reference:'inline',calls,literalCalls}});
+test('print intent requires an actual action, staff guard, verb, and idempotency-key extraction',()=>{
+  const file='server/routes/printerProfiles.routes.ts',r=row('POST',staff,['printRequestKey','assertDirectPrintStaff'],['operations.execute:printing.ticket.queue']);
+  assert.equal(invokedIntent(file,r).variant,'queue');
+  for(const changed of [{...r,method:'GET'},{...r,guards:['bridgeAuth']},{...r,guards:['isAuthenticated']},{...r,handlerEvidence:{...r.handlerEvidence,calls:['assertDirectPrintStaff']}},{...r,handlerEvidence:{...r.handlerEvidence,literalCalls:['registry.register:printing.ticket.queue']}}])assert.equal(invokedIntent(file,changed),undefined);
+  const history=row('GET',[...staff,'isAdminOrOwner'],[],['operations.read:printing.jobs.history']);assert.ok(invokedIntent(file,history));assert.equal(invokedIntent(file,{...history,guards:staff}),undefined);
+});
+test('payload capture is separate from apply; wrong role or wrong validator does not match',()=>{
+  const r={...row('POST',[...staff,'requireOrgOwnerAdmin'],['form.capture','staffActorFromRequest'],[]),path:'/api/fulfillment/shipments/:shipmentId/ups-labels/:purchaseId/carrier-adjustments/capture'};
+  const file='server/routes/fulfillment.routes.ts',handler="form.capture(staffActorFromRequest(req),req.params.shipmentId,req.params.purchaseId??'',req.body)",src="adjustment:captured('ups.recordCarrierAdjustment','POST',`${base}/carrier-adjustments`,'reason',true,i=>adjustment.parse(i));drafts.capture(a,{shipmentId,purchaseId,body:parse(body)})";
+  const classify=(rr,s=src,h=handler)=>factoryIntent(file,rr,k=>k===file?h:s);
+  assert.equal(classify(r).variant,'carrier_adjustment');assert.equal(classify({...r,guards:staff}),undefined);assert.equal(classify(r,src.replace('adjustment.parse','other.parse')),undefined);assert.equal(classify(r,src,handler.replace('form.capture','form.apply')),undefined);
+});
