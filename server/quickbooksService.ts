@@ -3668,17 +3668,18 @@ export async function inspectQBImport(selection:ImportSelection,readSources=fetc
 export async function importQBInvoicesByIds(organizationId:string,ids:string[],mode:ImportSelection['mode'],user:string,modes:ImportSelection['modes'],digest:string,complete:(tx:ImportTx,result:QBInvoiceImportResult)=>Promise<void>,readSources=fetchImportSources){
   const sources=await readSources(organizationId,ids);
   return withOperationalEventScope(()=>db.transaction(async tx=>{
-    const plan=await planImport({organizationId,ids,mode,user,modes},sources,tx);
+    const plan=await planImport({organizationId,ids,mode,user,modes},sources,tx,true);
     if(plan.review.digest!==digest)throw new Error('QuickBooks review changed; no invoices imported');
     for(const write of plan.writes)await write();
     await complete(tx,plan.result);
     return plan.result;
   },{isolationLevel:'serializable'}),{origin:'integration'});
 }
-async function planImport({organizationId,mode,user:createdByUserId,modes:perInvoiceModes}:ImportSelection,qbInvoices:any[],db:ImportTx){
+async function planImport({organizationId,mode,user:createdByUserId,modes:perInvoiceModes}:ImportSelection,qbInvoices:any[],db:ImportTx,lock=false){
   const result: QBInvoiceImportResult = { created: 0, updated: 0, skipped: 0, excluded: 0, failed: 0, importedOpenAr: 0, importedHistorical: 0, stagedForReview: 0, numberingConflicts: 0, errors: [] };
   const rows:QBImportReviewRow[]=[],writes:Array<()=>Promise<void>>=[];
   const historicalNumbers=new Set<string>();
+  const priorVersions:Record<string,string>={};
   let allocations=0;
 
   for (const qbInvoice of qbInvoices) {
@@ -3744,15 +3745,17 @@ async function planImport({organizationId,mode,user:createdByUserId,modes:perInv
       // Find local customer (org-scoped)
       let localCustomerId: string | null = null;
       if (qbCustomerRefId) {
-        const [match] = await db
+        const query = db
           .select({ id: customers.id })
           .from(customers)
           .where(and(
             eq(customers.organizationId, organizationId),
             eq(customers.externalAccountingId, qbCustomerRefId),
           ))
-          .limit(1);
-        localCustomerId = match?.id ?? null;
+          .orderBy(customers.id).limit(2);
+        const matches=await (lock?query.for('share'):query);
+        if(matches.length>1)throw new Error('Ambiguous local QuickBooks customer identity; reconcile before import');
+        localCustomerId = matches[0]?.id ?? null;
       }
 
       if (!localCustomerId) {
@@ -3770,9 +3773,16 @@ async function planImport({organizationId,mode,user:createdByUserId,modes:perInv
 
       // Check for existing invoice (by QB Invoice Id, org-scoped)
       // Fetch customerPoNumber and importSource to apply PO preservation rules.
-      const [existing] = await db
+      const query = db
         .select({
           id: invoices.id,
+          // xmin catches even a legacy writer that does not advance the application version or timestamp.
+          rowVersion:sql<string>`xmin::text`,version:invoices.invoiceVersion,updatedAt:invoices.updatedAt,
+          customerId:invoices.customerId,contactId:invoices.contactId,qbId:invoices.qbInvoiceId,externalId:invoices.externalAccountingId,
+          number:invoices.invoiceNumber,displayNumber:invoices.displayNumber,status:invoices.status,currency:invoices.currency,
+          subtotal:invoices.subtotal,tax:invoices.tax,total:invoices.total,paid:invoices.amountPaid,
+          subtotalCents:invoices.subtotalCents,taxCents:invoices.taxCents,totalCents:invoices.totalCents,
+          arSourceCents:invoices.historicalArSourceBalanceCents,approvedAt:invoices.historicalArApprovedAt,approvedBy:invoices.historicalArApprovedByUserId,
           customerPoNumber: invoices.customerPoNumber,
           importSource: invoices.importSource,
           qbImportBalanceDue: invoices.qbImportBalanceDue,
@@ -3788,10 +3798,15 @@ async function planImport({organizationId,mode,user:createdByUserId,modes:perInv
             eq(invoices.externalAccountingId, qbInvoice.Id),
           ),
         ))
-        .limit(1);
+        .orderBy(invoices.id).limit(2);
+      const matches=await (lock?query.for('update'):query);
+      if(matches.length>1)throw new Error('Ambiguous local QuickBooks invoice identity; reconcile before import');
+      const existing=matches[0];
 
       if (existing) {
+        priorVersions[existing.id]=existing.rowVersion;
         row.local=existing.id;row.warnings.push('already_imported');
+        if((existing.qbId && existing.qbId!==row.id)||(existing.externalId && existing.externalId!==row.id)||existing.contactId)throw new Error('Conflicting billing or external invoice identity; reconcile before import');
         if (existing.importSource !== 'quickbooks') {
           row.warnings.push('native invoice identity: skip');
           result.skipped++;
@@ -3811,7 +3826,16 @@ async function planImport({organizationId,mode,user:createdByUserId,modes:perInv
         const newPoNumber = shouldUpdatePo ? extractedPo : existing.customerPoNumber ?? null;
         const newPoSource = shouldUpdatePo ? extractedPoSource : null;
 
-        row.ar=historicalArState;row.numbering='preserve existing';
+        row.ar=historicalArState;row.numbering=`preserve ${existing.displayNumber??existing.number}`;
+        row.warnings.push(
+          `Overwrite local invoice ${existing.id} (number ${existing.number}, QB ID ${existing.qbId??'none'}, external ID ${existing.externalId??'none'}, order ${existing.orderId??'none'}).`,
+          `Local customer ${existing.customerId??'none'} -> ${localCustomerId}; QuickBooks customer ${qbCustomerRefId}.`,
+          `Currency ${existing.currency} -> USD; subtotal ${existing.subtotal} -> ${totalAmt.toFixed(2)}; tax ${existing.tax} -> ${taxAmt.toFixed(2)}; total ${existing.total} -> ${totalAmt.toFixed(2)}.`,
+          `Subtotal/tax/total cents ${existing.subtotalCents}/${existing.taxCents}/${existing.totalCents} -> ${Math.round(totalAmt*100)}/${Math.round(taxAmt*100)}/${Math.round(totalAmt*100)}.`,
+          `Paid ${existing.paid} -> ${amountPaid.toFixed(2)}; local balance due ${existing.balanceDue} -> 0.00; imported source balance ${existing.qbImportBalanceDue??'none'} -> ${balance.toFixed(2)}.`,
+          `Status ${existing.status} -> ${status}; A/R ${existing.historicalArState??'none'} -> ${historicalArState}; A/R source cents ${existing.arSourceCents??'none'} -> ${Math.round(balance*100)}; prior A/R approval ${existing.approvedAt?.toISOString()??'none'} by ${existing.approvedBy??'none'} -> none.`,
+          `Local invoice version ${existing.version}, row revision ${existing.rowVersion}, last updated ${existing.updatedAt.toISOString()}.`
+        );
         writes.push(async () => {
         const [updated] = await db
           .update(invoices)
@@ -3823,6 +3847,7 @@ async function planImport({organizationId,mode,user:createdByUserId,modes:perInv
             subtotal: totalAmt.toFixed(2),
             tax: taxAmt.toFixed(2),
             total: totalAmt.toFixed(2),
+            subtotalCents: Math.round(totalAmt*100),taxCents: Math.round(taxAmt*100),totalCents: Math.round(totalAmt*100),currency:'USD',
             amountPaid: amountPaid.toFixed(2),
             balanceDue: '0.00',
             importSource: 'quickbooks',
@@ -3841,7 +3866,8 @@ async function planImport({organizationId,mode,user:createdByUserId,modes:perInv
             updatedAt: new Date(),
           })
           .where(and(eq(invoices.id, existing.id), eq(invoices.organizationId, organizationId))).returning();
-        if (updated) stageInvoiceTransition({ organizationId, invoiceId: existing.id,
+        if(!updated)throw new Error('Reviewed local invoice no longer exists');
+        stageInvoiceTransition({ organizationId, invoiceId: existing.id,
           previous: existing, next: updated, origin: 'integration' });
         });
 
@@ -3877,6 +3903,7 @@ async function planImport({organizationId,mode,user:createdByUserId,modes:perInv
         // not invoke any native document or shared Job Number allocator.
         const expectedNumber=historicalNumber?.value.displayNumber??await peekInvoiceNumber(organizationId,allocations++,db);
         row.ar=historicalArState;row.numbering=historicalNumber?expectedNumber:`allocate ${expectedNumber}`;
+        row.warnings.push(`Create local invoice (no prior local invoice); QuickBooks invoice ${row.id}, customer ${qbCustomerRefId} -> local customer ${localCustomerId}. Paid: none -> ${amountPaid.toFixed(2)}; local balance: none -> 0.00; status: none -> ${status}.`);
         writes.push(async()=>{
         const invoiceNumber = historicalNumber?.value.invoiceNumber ?? await generateNextInvoiceNumber(organizationId,db);
         const { displayNumber, numberCore } = historicalNumber
@@ -3931,7 +3958,9 @@ async function planImport({organizationId,mode,user:createdByUserId,modes:perInv
     }
   }
 
-  return {review:{rows,digest:fingerprint([organizationId,rows,result])},result,writes};
+  // Leave room for the request and envelope in the 64 KB GO card. Never shorten an overwrite disclosure.
+  if(Buffer.byteLength(JSON.stringify([rows,perInvoiceModes]))>24_000)throw new Error('Complete accounting review is too large; inspect fewer invoices');
+  return {review:{rows,digest:fingerprint([organizationId,rows,result,priorVersions])},result,writes};
 }
 
 // ==================== Single Invoice Lookup ====================
