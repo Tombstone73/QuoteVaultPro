@@ -28,6 +28,18 @@ try {
   // 0037_invoice_email_tracking_and_reminders.sql: conflict target for the native settings writer.
   run('psql',[url,'-X','-v','ON_ERROR_STOP=1','-c','CREATE UNIQUE INDEX IF NOT EXISTS invoice_reminder_settings_organization_id_uidx ON invoice_reminder_settings (organization_id)']);
   delete env.DATABASE_URL;env.TEST_DATABASE_URL=url;
+  if(['--direct-path-inbound','--direct-path-prepress'].includes(process.argv[2])){
+    // db:push does not recreate the migration-defined inbound conflict targets.
+    for(const f of ['0104_inbound_email_trust_rules.sql','0245_inbound_email_import_recovery.sql','0246_inbound_gmail_acknowledgements.sql']){
+      const sql=readFileSync(path.join(cwd,'server/db/migrations_v2',f),'utf8');
+      for(const [ddl] of sql.matchAll(/CREATE UNIQUE INDEX\s+(?:IF NOT EXISTS\s+)?[\w]+\s+ON\s+[^;]+;/gi))run('psql',[url,'-X','-v','ON_ERROR_STOP=1','-c',ddl.replace(/CREATE UNIQUE INDEX\s+(?:IF NOT EXISTS\s+)?/i,'CREATE UNIQUE INDEX IF NOT EXISTS ')]);
+    }
+    env.PH_DIRECT_PATH_OUTPUT=path.join(scratch,'direct.jsonl');
+    const inbound=process.argv[2]==='--direct-path-inbound';
+    run(process.execPath,['node_modules/jest/bin/jest.js','--config','jest.local-postgres.config.js','--runInBand','--setupFilesAfterEnv','./server/tests/setupLocalPostgres.ts','./scripts/coverage/direct-path-observer.ts','--testNamePattern',inbound?'native staff pull and persisted GO':'prepress HTTP and reviewed writes|single proof and final artwork decisions','--runTestsByPath',inbound?'server/tests/inboundEmailImport.postgres.integration.ts':'server/tests/proofFileLifecycle.postgres.integration.ts']);
+    if(nativeSiteSourceDigest()!==sourceDigest)throw Error('Direct path witness sources changed during run');
+    process.stdout.write(JSON.stringify({sourceDigest,rows:readFileSync(env.PH_DIRECT_PATH_OUTPUT,'utf8').trim().split('\n').map(JSON.parse)}));
+  }else{
   run(process.execPath,['node_modules/jest/bin/jest.js','--config','jest.local-postgres.config.js','--runInBand','--runTestsByPath','server/tests/nativeSiteWitness.postgres.integration.ts']);
   const rows=readFileSync(env.PH_NATIVE_SITE_OUTPUT,'utf8');
   if(nativeSiteSourceDigest()!==sourceDigest)throw Error('Witness sources changed during run');
@@ -35,6 +47,7 @@ try {
     if(!/^[0-9a-f]{64}$/.test(process.argv[3]??'')||!/^[0-9a-f]{64}$/.test(process.argv[4]??''))throw Error('Invalid strict challenge');
     process.stdout.write(JSON.stringify({challenge:process.argv[3],inventoryDigest:process.argv[4],sourceDigest,rows:JSON.parse(rows)}));
   }else if(process.argv[2])writeFileSync(process.argv[2],rows);else process.stdout.write(rows);
+  }
 } finally {
   if(started)run('pg_ctl',['-D',data,'-m','fast','-w','stop']);
   rmSync(scratch,{recursive:true,force:true,maxRetries:8,retryDelay:250});
