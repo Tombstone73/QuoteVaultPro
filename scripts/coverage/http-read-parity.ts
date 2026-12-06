@@ -36,12 +36,27 @@ for(const [path,id,method,admin] of [
 function accounting(path:string,id:string,method:string,input:any,args:any[],query='',variant?:string){cases.push({path,url:path.replace(':id',uuid)+query,id,repo:AccountingRepository,method,input,args,envelope:true,variant});}
 accounting('/api/vendors','vendors.list','getVendors',{search:'ink',page:2,pageSize:8,isActive:true},[org,{search:'ink',page:2,pageSize:8,isActive:true}],'?search=ink&page=2&pageSize=8&isActive=true');
 accounting('/api/vendors/:id','vendors.detail','getVendorById',{vendorId:uuid},[org,uuid],'','default');
-accounting('/api/purchase-orders','purchase_orders.list','getPurchaseOrders',{status:'draft',search:'ink'},[org,{status:'draft',search:'ink'}],'?status=draft&search=ink');
 accounting('/api/purchase-orders/related-orders/search','purchase_orders.related_orders','searchPurchaseOrderRelatedOrders',{query:'job',limit:7,recent:true},[org,{query:'job',limit:7,recent:true}],'?q=job&limit=7&recent=true');
-accounting('/api/purchase-orders/:id','purchase_orders.detail','getPurchaseOrderWithLines',{purchaseOrderId:uuid},[org,uuid],'','default');
 accounting('/api/purchase-orders/:id/payments','purchase_orders.payments','getPurchaseOrderPayments',{purchaseOrderId:uuid},[org,uuid]);
 const vendor=(name:string)=>({id:uuid,name,isActive:true,email:null,phone:null,salesRepName:null,salesRepEmail:null,salesRepPhone:null,website:null,notes:null,paymentTerms:'NET30',defaultLeadTimeDays:3,leadTimeText:null});
 const po=(poNumber:string)=>({id:uuid,poNumber,status:'issued',vendor:null,relatedOrder:null,issueDate:'2024-10-02T00:00:00.000Z',expectedDate:null,receivedDate:null,grandTotal:'10',subtotal:'10',taxTotal:'0',shippingTotal:'0',actualTotal:null,notes:null,lineItems:[]});
+const related={id:'job-1',orderNumber:'302',displayNumber:'PH-302'},supplier={id:'vendor-1',name:'Ink vendor'};
+const listPo=(m:string)=>({id:uuid,poNumber:m,status:'issued',version:3,revision:2,vendor:supplier,relatedOrder:related,itemSummary:'Cyan ink',grandTotal:'42.25',paymentTerms:'net_30',paymentMethod:'wire'});
+const browserPo=(m:string)=>({...listPo(m),paymentInstructions:'PRIVATE bank routing instructions'});
+const event={id:'event-1',actionType:'EMAIL_ACCEPTED',description:'Supplier email accepted',userName:'Staff',createdAt:'2026-01-01T00:00:00Z'};
+const detailPo=(m:string)=>({...listPo(m),lineItems:[{id:'line-1',description:'Ink',quantityOrdered:'2',quantityReceived:'1',unitCost:'20.00'}],revisions:[{revision:2,total:'42.25'}]});
+const browserDetailPo=(m:string)=>({...detailPo(m),paymentInstructions:'PRIVATE bank routing instructions',timeline:[{...event,oldValues:{paymentInstructions:'PRIVATE old account'},newValues:{revision:2,recipients:{bcc:['blind@example.invalid']}}}]});
+cases.push(
+  {path:'/api/purchase-orders',url:'/api/purchase-orders?status=issued&search=ink',id:'purchase_orders.list',variant:'default',input:{status:'issued',search:'ink'},repo:AccountingRepository,method:'getPurchaseOrders',args:[org,{status:'issued',search:'ink'}],envelope:true,row:m=>[browserPo(m)],browserExpected:m=>[browserPo(m)],expected:m=>[listPo(m)]},
+  {path:'/api/purchase-orders/:id',id:'purchase_orders.detail',variant:'default',input:{purchaseOrderId:uuid},repo:AccountingRepository,method:'getPurchaseOrderWithLines',args:[org,uuid],envelope:true,row:browserDetailPo,browserExpected:browserDetailPo,expected:m=>({...detailPo(m),timeline:[{...event,newValues:{revision:2}}]})},
+);
+for(const page of [2,3]){
+  const input={vendorId:supplier.id,status:'issued',page,limit:1},number=`PO-${page}`,id=`po/${page}`;
+  const summary=(m:string)=>({id,poNumber:number,status:'issued',vendor:supplier,relatedOrder:related,issueDate:'2026-01-01T00:00:00.000Z',expectedDate:null,grandTotal:'42.25',itemSummary:m});
+  cases.push({path:'/api/purchase-orders',url:`/api/purchase-orders?view=summary&vendorId=vendor-1&status=issued&page=${page}&limit=1`,id:'purchase_orders.search',variant:'summary',input,repo:AccountingRepository,method:'getPurchaseOrders',args:[org,{vendorId:supplier.id,status:'issued',page,pageSize:1,lookahead:true}],envelope:true,
+    row:m=>{const r={...summary(m),issueDate:new Date('2026-01-01'),paymentInstructions:'PRIVATE',relatedOrder:{...related,sourceLink:{href:'https://example.invalid/private'}}};return page===2?[r,{...r,id:'po/3',poNumber:'PO-3'}]:[r];},
+    expected:m=>({page,nextPage:page===2?3:null,purchaseOrders:[{...summary(m),sourceLink:{label:number,href:`/purchase-orders/po%2F${page}`}}]})});
+}
 cases.push(
   {path:'/api/admin/quotes',url:'/api/admin/quotes?searchCustomer=ink',id:'quotes.admin_list',input:{searchCustomer:'ink'},args:[org,{searchCustomer:'ink'}],repo:storage,method:'getAllQuotes',admin:true,row:m=>[{id:uuid,name:m,previewThumbnails:['https://example.invalid/private'],logo:'https://example.invalid/bearer'}],expected:m=>[{id:uuid,name:m,previewThumbnails:[],logo:null}]},
   {path:'/api/vendors/:id',url:`/api/vendors/${uuid}?view=profile`,id:'vendors.get',variant:'profile',method:'getVendorById',repo:storage,input:{id:uuid},args:[org,uuid],envelope:true,row:m=>({...vendor(m),privateInternal:'do not expose'}),expected:m=>({vendor:{...vendor(m),sourceLink:{label:m,href:`/vendors/${uuid}`}}})},
@@ -107,12 +122,21 @@ export async function httpReadParity(app:express.Express,only?:string){
         assert.equal(native.path,f.path);
         if(f.ownerOnly&&role!=='owner'||f.admin&&!['owner','admin'].includes(role)){assert.equal(native.status,403);assert.ok(['permission_denied','rejected','not_found'].includes(ai.status));assert.equal(calls.length+nativeEffects.length,0);assert.equal(nativeCalls.length,0,'HTTP guard must reject before dispatch');record.checks.push(role+' denied');continue;}
         assert.equal(native.status,200);assert.equal(ai.status,'succeeded');
-        const returned=f.envelope?native.body.data:native.body,expected=(f.expected??f.row)?.(marker)??[{id:uuid,name:marker}];assert.deepEqual(returned,f.browserExpected?f.browserExpected(marker):expected);assert.deepEqual(clean(ai.result?.data),expected);
+         const returned=f.envelope?native.body.data:native.body,expected=(f.expected??f.row)?.(marker)??[{id:uuid,name:marker}];assert.deepEqual(returned,f.browserExpected?f.browserExpected(marker):expected);assert.deepEqual(clean(ai.result?.data),expected);
+         if(f.id==='purchase_orders.detail')assert.deepEqual(ai.result?.provenance?.sourceLinks,[{entityId:uuid,label:marker,href:`/purchase-orders/${uuid}`}]);
+         if(['purchase_orders.detail','purchase_orders.list','purchase_orders.search'].includes(f.id))assert.doesNotMatch(JSON.stringify(ai),/PRIVATE|blind@example\.invalid|example\.invalid\/private/);
         const expectedCalls=steps.map(s=>[s.method,s.args]);assert.deepEqual(nativeEffects,expectedCalls);assert.deepEqual(calls,expectedCalls);assert.equal(nativeCalls.length,1);assert.equal(receipt.mock.calls.slice(g).length,1);
         for(const [i,call] of [nativeCalls[0],receipt.mock.calls[g]].entries()){const [id,a,input]=call.arguments;assert.equal(id,f.id);assert.deepEqual([a.userId,a.organizationId,a.organizationRole,a.email,a.permissions],[userId,org,role,'staff@example.invalid',resolveOrganizationRoleAuthority(role).grants]);assert.deepEqual(clean(input),i?(f.gatewayInput??f.input):f.input);}
         record.checks.push(role+' scope/input/result/repository');
       }
-      role='owner';calls.length=0;allowed=false;assert.equal((await http(url)).status,403);allowed=true;assert.equal((await http(url,false)).status,401);
+       if(f.id==='purchase_orders.detail'){
+         const missingId='02cc49ab-e9df-4a4d-921e-c12dacff7172';
+         methods[0].mock.mockImplementation(async(...args:any[])=>{assert.deepEqual(args,[org,missingId]);return undefined;});
+         assert.equal((await http(`/api/purchase-orders/${missingId}`)).status,404);
+         assert.equal((await dispatch(f.id,{purchaseOrderId:missingId})).status,'not_found');
+         record.checks.push('absent PO yields native 404 and gateway not_found');
+       }
+       role='owner';calls.length=0;allowed=false;assert.equal((await http(url)).status,403);allowed=true;assert.equal((await http(url,false)).status,401);
       assert.equal((await http(url,true,'other-org')).status,403);
       assert.equal((await dispatch(f.id,f.input,[])).status,'permission_denied');assert.equal((await dispatch(f.id,{...f.input,__unexpected:true})).status,'rejected');assert.equal(calls.length,0);
       record.checks.push('tenant membership required','foreign organization header denied by actor-scoped membership query','session required','gateway permission required','strict unexpected field rejected');record.passed=true;

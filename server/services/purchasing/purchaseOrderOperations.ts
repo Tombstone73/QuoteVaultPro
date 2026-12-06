@@ -98,12 +98,12 @@ async function state(actor: Actor, input: {purchaseOrderId?: string; paymentId?:
 export function registerPurchaseOrderOperations(app: Express) {
   const registry = staffOperationsFor(app);
   const repo = new AccountingRepository();
-  function read<S extends z.ZodType<Record<string,unknown>,z.ZodTypeDef,any>>(id:string, path:string,description:string,input:S,
-    run:(actor:Actor,input:z.output<S>)=>Promise<unknown>, adminOnly=false, replay?:{evidence:ReadEvidencePolicy;retainProjection?:boolean}|{pureReadFields:PureReadFields}) {
+  function read<S extends z.ZodType<Record<string,unknown>,z.ZodTypeDef,any>,R>(id:string, path:string,description:string,input:S,
+    run:(actor:Actor,input:z.output<S>)=>Promise<R>, adminOnly=false, replay?:{evidence:ReadEvidencePolicy;retainProjection?:boolean}|{pureReadFields:PureReadFields}, project?:(row:R)=>unknown) {
     registry.register(defineStaffRead({id,description,input,...replay,transports:[{method:'GET',path}],
       available:a=>!adminOnly || hasAdminOrOwnerOperationalRole(a.organizationRole),
       authorize:()=>{}, // Each native read scopes its query to the actor's organization.
-      read:run}));
+      ...(project && {projectForDispatch:(_actor:Actor,row:unknown)=>project(row as R)}),read:run}));
   }
   read('vendors.list','/api/vendors','List vendors with staff search and pagination.',z.object({search:z.string().optional(),isActive:z.boolean().optional(),page:z.number().optional(),pageSize:z.number().optional()}).strict(),(a,i)=>repo.getVendors(a.organizationId,i),false,
     {evidence:listReadEvidence((a,ids)=>repo.getVendors(a.organizationId,{pageSize:Math.max(1,ids.length)},ids))});
@@ -127,9 +127,20 @@ export function registerPurchaseOrderOperations(app: Express) {
     const reduced=rows.map(poSummary);
     return remembered(purchaseOrderSearchResultSchema.parse({page,nextPage:rows.length>limit?page+1:null,purchaseOrders:reduced.slice(0,limit)}),reduced);
   },false,snapshot(async(a,ids)=>(await repo.getPurchaseOrders(a.organizationId,undefined,ids)).map(poSummary)));
-  read('purchase_orders.list','/api/purchase-orders','List purchase orders with staff filters.',z.object({vendorId:id.optional(),status:z.string().optional(),search:z.string().optional(),startDate:z.string().optional(),endDate:z.string().optional()}).strict(),(a,i)=>repo.getPurchaseOrders(a.organizationId,i));
+  read('purchase_orders.list','/api/purchase-orders','List purchase orders with staff filters. Payment instructions stay in the staff editor.',z.object({vendorId:id.optional(),status:z.string().optional(),search:z.string().optional(),startDate:z.string().optional(),endDate:z.string().optional()}).strict(),(a,i)=>repo.getPurchaseOrders(a.organizationId,i),false,undefined,rows=>rows.map(({paymentInstructions,...row})=>row));
   read('purchase_orders.related_orders','/api/purchase-orders/related-orders/search','Find eligible related jobs and orders.',z.object({query:z.string().optional(),limit:z.number().optional(),recent:z.boolean().optional()}).strict(),(a,i)=>repo.searchPurchaseOrderRelatedOrders(a.organizationId,i));
-  read('purchase_orders.detail','/api/purchase-orders/:id','Read a purchase order, its lines, revisions and timeline.',target,(a,i)=>repo.getPurchaseOrderWithLines(a.organizationId,i.purchaseOrderId));
+  registry.register(defineStaffRead({id:'purchase_orders.detail',description:'Read a purchase order, its lines, revisions and timeline. Private payment instructions and raw audit snapshots stay in the staff editor.',input:target,transports:[{method:'GET',path:'/api/purchase-orders/:id'}],available:()=>true,authorize:()=>{},
+    read:(a,i)=>repo.getPurchaseOrderWithLines(a.organizationId,i.purchaseOrderId),recordLink:data=>{const {id,poNumber}=data as {id:string;poNumber:string};return {entityId:id,label:poNumber,href:`/purchase-orders/${encodeURIComponent(id)}`};},
+    projectForDispatch:(_,data)=>{
+    const po=data as Awaited<ReturnType<typeof repo.getPurchaseOrderWithLines>>;
+    if(!po) return null;
+    const {paymentInstructions,timeline,...detail}=po;
+    return {...detail,timeline:timeline.map(({id,actionType,description,createdAt,userId,userName,newValues})=>{
+      // Email acceptance is displayed by revision. Never relay the raw envelope or historical PO snapshots.
+      const revision=newValues && typeof newValues==='object' && 'revision' in newValues ? newValues.revision : undefined;
+      return {id,actionType,description,createdAt,userId,userName,...(typeof revision==='number' && Number.isSafeInteger(revision) && {newValues:{revision}})};
+    })};
+  }}));
   read('purchase_orders.payments','/api/purchase-orders/:id/payments','Read recorded payment history and balance.',target,(a,i)=>repo.getPurchaseOrderPayments(a.organizationId,i.purchaseOrderId));
   read('purchase_orders.vendor_documents','/api/purchase-orders/:id/vendor-documents','List linked supplier documents and their references without original file bytes.',target,(a,i)=>listVendorDocuments(a.organizationId,i.purchaseOrderId),true);
   const poPath=(id:string)=>'/api/purchase-orders/'+encodeURIComponent(id);
