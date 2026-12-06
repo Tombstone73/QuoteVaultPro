@@ -7,7 +7,7 @@ const root=new URL('../../',import.meta.url);
 export function nativeSiteSourceDigest(){
   const files=['package.json','package-lock.json','tsconfig.json','drizzle.config.ts','jest.config.js','jest.local-postgres.config.js',
     'server/tests/setupLocalPostgres.ts','server/tests/nativeSiteWitness.postgres.integration.ts',
-    ...['nativeSiteWitness.ts','nativeGoFixture.ts','safeTestDatabase.ts','localPostgresDriver.mjs'].map(f=>'server/tests/helpers/'+f)];
+    ...['nativeSiteWitness.ts','productionTransitionWitness.ts','nativeGoFixture.ts','safeTestDatabase.ts','localPostgresDriver.mjs'].map(f=>'server/tests/helpers/'+f)];
   function walk(dir){for(const e of readdirSync(fileURLToPath(new URL(dir+'/',root)),{withFileTypes:true})){
     const name=dir+'/'+e.name;if(e.isDirectory()){if(!['tests','node_modules','.cache'].includes(e.name))walk(name);}
     else if(/\.(?:ts|mjs|js|sql)$/.test(e.name))files.push(name);

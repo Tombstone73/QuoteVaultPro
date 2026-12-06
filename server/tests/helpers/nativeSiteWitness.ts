@@ -16,10 +16,10 @@ const identity = (a:StaffOperationActor) => ({org:a.organizationId,user:a.userId
 export function nativeSiteWitness() {
   const app=express(), registry=staffOperationsFor(app), gateway=createCleanCapabilityGateway({vision:false,staffOperations:registry});
   const allocations=new WeakMap<object,string>(), bindings=new Map<string,string>();
-  type Site={at:string|undefined;transport:string;selector:unknown;actor:ReturnType<typeof identity>};
+   type Site={at:string|undefined;transport:string;selector:unknown;actor:ReturnType<typeof identity>|null};
   let calls:Call[]=[], previews:Call[]=[], routes:Site[]=[];
   const normalize=(value:unknown)=>JSON.parse(JSON.stringify(value,(_key,v)=>typeof v==='string'?(bindings.get(v)??v):v));
-  app.use(express.json(),(req,res,next)=>{res.once('finish',()=>routes.push({at:allocations.get(req.route),transport:`${req.method} ${req.baseUrl}${req.route?.path}`,actor:identity(staffActorFromRequest(req)),selector:normalize({params:req.params,query:req.query,body:req.body??{}})}));next();});
+  app.use(express.json(),(req,res,next)=>{res.once('finish',()=>routes.push({at:allocations.get(req.route),transport:`${req.method} ${req.baseUrl}${req.route?.path}`,actor:req.organizationId&&req.orgRole?identity(staffActorFromRequest(req)):null,selector:normalize({params:req.params,query:req.query,body:req.body??{}})}));next();});
   function capture(id:string, actor:StaffOperationActor, input:unknown) {
     const call:Call={id,actor:identity(actor),input:json(input)}; calls.push(call); return call;
   }
@@ -75,7 +75,7 @@ export function nativeSiteWitness() {
       assert.deepEqual(await state(),before,'preview wrote rows');assert.equal(calls.length,0,'preview executed operation');
       const confirmed=await plan.go().expect(200);assert.equal(confirmed.body.data.result.status,'succeeded');match(native,only(calls,'confirmed execution'),actor,operation,args);
       assert.deepEqual(await state(),after,'persisted GO effect');const replay=await plan.go();assert.equal(replay.status,200,`${operation} replay: ${JSON.stringify(replay.body.error)}`);
-      assert.equal(calls.length,1,'receipt replay executed again');assert.deepEqual(await state(),after,'receipt replay wrote rows');
+      assert.deepEqual(replay.body.data.result,confirmed.body.data.result,'receipt replay changed result');assert.equal(calls.length,1,'receipt replay executed again');assert.deepEqual(await state(),after,'receipt replay wrote rows');
       return evidence(transport,native,'persisted-write');
     }};
 }

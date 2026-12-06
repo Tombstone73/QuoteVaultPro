@@ -15,10 +15,12 @@ import {registerMvpInvoicingRoutes} from '../routes/mvpInvoicing.routes';
 import {registerProcurementRoutes} from '../routes/procurement.routes';
 import {registerAssistantExecutionRoutes} from '../routes/assistantExecution.routes';
 import {nativeSiteWitness} from './helpers/nativeSiteWitness';
+import {runProductionTransitions} from './helpers/productionTransitionWitness';
 import {materialImportBatches,materialImportRows,importJobs,importJobRows} from '@shared/schema';
 
 afterAll(()=>pool.end());
 test('paired native HTTP and independent chat observations survive only exact behavior',async()=>{
+  expect((await pool.query("SELECT indexdef FROM pg_indexes WHERE tablename='ai_idempotency_records'")).rows.map(r=>r.indexdef)).toContainEqual(expect.stringContaining('org_id, actor_user_id, command_name, command_version, idempotency_key'));
   const org=randomUUID(), owner=randomUUID(), peer=randomUUID();
   const actor=(userId:string,role:'owner'|'member')=>({userId,organizationId:org,organizationRole:role,permissions:[...resolveOrganizationRoleAuthority(role).grants]});
   const staff=actor(owner,'owner'), member=actor(peer,'member');
@@ -83,10 +85,11 @@ test('paired native HTTP and independent chat observations survive only exact be
     if(req.get('X-Fixture-Hidden-Write')) await db.update(customers).set({companyName:included.companyName}).where(eq(customers.id,included.id));
     next();
   });
-  j.app.use((req,_res,next)=>{Object.assign(req,{user:{id:req.get('X-Fixture-Peer')?peer:owner,accountType:'INTERNAL_USER'},isAuthenticated:()=>true});next();});
+  j.app.use((req,_res,next)=>{Object.assign(req,{user:{id:req.get('X-Fixture-Peer')?peer:owner,accountType:req.get('X-Fixture-External')?'PORTAL_CUSTOMER':'INTERNAL_USER'},isAuthenticated:()=>true});next();});
   const stack=j.app._router.stack,offset=stack.length;
   await j.mount(async()=>{await registerRoutes(j.app);});
   stack.splice(offset,stack.length-offset,...stack.slice(offset).filter((l:any)=>l.route||l.handle?.stack));
+  rows.push(...await runProductionTransitions(j,staff));
   const statusPath='/api/settings/job-statuses',otherOrg=randomUUID(),target=randomUUID(),outside=randomUUID();
   await db.insert(organizations).values({id:otherOrg,name:'Out of scope',slug:otherOrg});
   const form={key:'press_ready',label:'Ready for press',position:3,badgeVariant:'secondary',isDefault:false};

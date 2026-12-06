@@ -25,6 +25,7 @@ const cases=[
   ['inventory.csv.list_imports','GET /api/admin/data/materials/imports','materials.listImports','owner','read',selector()],
   ['inventory.csv.import_detail','GET /api/admin/data/materials/imports/:batchId','materials.getImport','owner','read',selector({batchId:'$importBatch'})],
   ['imports.staged.inspect','GET /api/import/jobs/:id','importJobs.read','owner','read',selector({id:'$customerImportJob'})],
+  ...['release','start','pause','complete','cancel'].map(action=>[`production.runs.transition.${action}`,'POST /api/production/runs/:runId/transition',`production.runs.${action}`,'owner','persisted-write',selector({runId:'$productionRun'},{},{action,reason:'Fixture review'})]),
 ];
 function one(values,message){assert.equal(values.length,1,message);return values[0];}
 
@@ -38,7 +39,9 @@ export function validateNativeSiteEnvelope(envelope,{inventory,inventoryDigest,m
   return cases.map(([semanticId,transport,operation,role,behavior,selector])=>{
     const observed=one(envelope.rows.filter(w=>w.transport===transport&&w.operation===operation&&w.role===role&&w.behavior===behavior),'missing or duplicate scoped observation: '+operation);
     const {at}=observed;assert.deepEqual(observed,{at,transport,operation,role,behavior,selector},'unexpected selector or extra witness fields');
-    const site=one(inventory.operations.flatMap(o=>o.native.filter(n=>n.at===at&&n.transport===transport).map(n=>({o,n}))), 'ambiguous native inventory site');
+    const branch=semanticId.startsWith('production.runs.transition.');
+    const site=one(inventory.operations.flatMap(o=>o.native.filter(n=>n.at===at&&n.transport===transport&&(!branch||o.semanticId===semanticId)).map(n=>({o,n}))), 'ambiguous native inventory site');
+    if(branch)assert.ok(site.n.handler?.discriminators?.some(d=>d.field==='action'&&d.values.includes(selector.body.action)),'missing native action discriminator');
     assert.equal(site.o.semanticId,semanticId,'incorrect native branch');assert.ok(!site.n.aliasOf,'alias not exercised');
     one(mounted.paths.filter(p=>p===transport),'nonunique normal mount');
     // Router-local allocations may omit a mount prefix. The full path above and

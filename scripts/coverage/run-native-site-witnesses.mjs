@@ -24,15 +24,15 @@ try {
   env.DATABASE_URL=url;
   run(process.execPath,['node_modules/drizzle-kit/bin.cjs','push','--force']);
   // db:push omits the migration 0126 composite uniqueness constraint used for replay.
-  run('psql',[url,'-X','-v','ON_ERROR_STOP=1','-c','ALTER TABLE ai_idempotency_records ADD UNIQUE (org_id, actor_user_id, command_name, command_version, idempotency_key)']);
+  run('psql',['-d',url,'-X','-v','ON_ERROR_STOP=1','-c','ALTER TABLE ai_idempotency_records ADD UNIQUE (org_id, actor_user_id, command_name, command_version, idempotency_key)']);
   // 0037_invoice_email_tracking_and_reminders.sql: conflict target for the native settings writer.
-  run('psql',[url,'-X','-v','ON_ERROR_STOP=1','-c','CREATE UNIQUE INDEX IF NOT EXISTS invoice_reminder_settings_organization_id_uidx ON invoice_reminder_settings (organization_id)']);
+  run('psql',['-d',url,'-X','-v','ON_ERROR_STOP=1','-c','CREATE UNIQUE INDEX IF NOT EXISTS invoice_reminder_settings_organization_id_uidx ON invoice_reminder_settings (organization_id)']);
   delete env.DATABASE_URL;env.TEST_DATABASE_URL=url;
   if(['--direct-path-inbound','--direct-path-prepress'].includes(process.argv[2])){
     // db:push does not recreate the migration-defined inbound conflict targets.
     for(const f of ['0104_inbound_email_trust_rules.sql','0245_inbound_email_import_recovery.sql','0246_inbound_gmail_acknowledgements.sql']){
       const sql=readFileSync(path.join(cwd,'server/db/migrations_v2',f),'utf8');
-      for(const [ddl] of sql.matchAll(/CREATE UNIQUE INDEX\s+(?:IF NOT EXISTS\s+)?[\w]+\s+ON\s+[^;]+;/gi))run('psql',[url,'-X','-v','ON_ERROR_STOP=1','-c',ddl.replace(/CREATE UNIQUE INDEX\s+(?:IF NOT EXISTS\s+)?/i,'CREATE UNIQUE INDEX IF NOT EXISTS ')]);
+       for(const [ddl] of sql.matchAll(/CREATE UNIQUE INDEX\s+(?:IF NOT EXISTS\s+)?[\w]+\s+ON\s+[^;]+;/gi))run('psql',['-d',url,'-X','-v','ON_ERROR_STOP=1','-c',ddl.replace(/CREATE UNIQUE INDEX\s+(?:IF NOT EXISTS\s+)?/i,'CREATE UNIQUE INDEX IF NOT EXISTS ')]);
     }
     env.PH_DIRECT_PATH_OUTPUT=path.join(scratch,'direct.jsonl');
     const inbound=process.argv[2]==='--direct-path-inbound';
