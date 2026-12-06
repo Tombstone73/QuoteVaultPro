@@ -13,6 +13,7 @@ import { staffOperationsFor } from '../operations';
 import { registerAssistantRoutes } from '../routes/assistant.routes';
 import { registerAssistantExecutionRoutes } from '../routes/assistantExecution.routes';
 import { registerAiReportsRoutes } from '../routes/aiReports.routes';
+import { registerAiFoundationRoutes } from '../routes/aiFoundation.routes';
 import { registerAccountsReceivableReportRoutes } from '../routes/accountsReceivableReport.routes';
 import { registerProcurementRoutes } from '../routes/procurement.routes';
 import { registerOrderRoutes } from '../routes/orders.routes';
@@ -43,6 +44,7 @@ beforeAll(async () => {
   await db.insert(s.userOrganizations).values([org, other].map(organizationId => ({ organizationId, userId: actor, role: 'admin' as const })));
   await db.insert(s.organizationAiSettings).values([org, other].map(orgId => ({ orgId, isEnabled: true, assistantEnabled: true })));
   registerAiReportsRoutes(app, guards);
+  registerAiFoundationRoutes(app, { ...guards, requireOrgOwnerAdmin: manager });
   registerAccountsReceivableReportRoutes(app, guards);
   registerProcurementRoutes(app, guards, async () => { throw Error('Unexpected email'); });
   await registerOrderRoutes(app, guards);
@@ -121,6 +123,83 @@ test('completed report review uses current row authority for conversation GET an
     expect(response.body.error.code).toBe('history_forbidden');
     expect(response.text).not.toContain(title);
   }
+});
+
+test.each([true, false])('blocked v2 history is recovered read-only (stored review: %s)', async withReview => {
+  const url = await conversation(), conversationId = url.split('/').at(-1)!;
+  const title = `Original ${randomUUID()}`, secret = randomUUID(), unsafe = `Unverified private lookup: ${secret}`;
+  const [report] = await db.insert(s.aiReports).values({ organizationId: org, ownerUserId: actor, title, dataSnapshotAt: new Date(), definitionJson: {
+    version: 'v1', title, audience: 'private', timezone: 'UTC', dataSnapshotAt: new Date().toISOString(), filters: {}, sources: [],
+    sections: [{ kind: 'kpi_grid', title: 'Orders', items: [{ label: 'Count', value: '3' }] }],
+  } }).returning();
+  const missing = randomUUID();
+  decide = async ({ observations }) => {
+    if (!observations.length) return dispatch('reports.saved_get', { reportId: missing });
+    expect(observations[0]).toMatchObject({ toolName: 'reports.saved_get', status: 'rejected' });
+    return withReview ? dispatch('reports.saved_update', { reportId: report.id, title: 'Proposed title' }) : { kind: 'complete', response: unsafe };
+  };
+  const originalRequest = { context, message: 'Check the report.', clientRequestId: randomUUID() };
+  const turn = await request(app).post(`${url}/turns`).set(signed()).send(originalRequest).expect(201);
+  const { message, turnId } = turn.body.data;
+  if (withReview) expect(message.structuredCards).toEqual([expect.objectContaining({ kind: 'action_proposal', proposal: expect.objectContaining({ operation: 'reports.saved_update', turnId }) })]);
+  else expect(message.content).toBe(unsafe);
+
+  // Serialize the old representation even if new turns start recording more precise checks.
+  const [row] = await db.select().from(s.aiMessages).where(eq(s.aiMessages.id, message.id));
+  if (row.operatorEvidence?.version !== 2) throw Error('Expected v2 operator evidence');
+  await db.update(s.aiMessages).set({ content: unsafe, operatorEvidence: { ...row.operatorEvidence, nativeChecks: [{ kind: 'blocked' }] } }).where(eq(s.aiMessages.id, row.id));
+  const storedMessages = () => db.select().from(s.aiMessages).where(eq(s.aiMessages.conversationId, conversationId)).orderBy(s.aiMessages.sequence);
+  const originals = await storedMessages();
+  expect(originals).toHaveLength(2);
+  let first;
+  for (let i = 0; i < 2; i++) {
+    const history = await request(app).get(url).set(signed()).expect(200);
+    for (const fragment of ['Unverified private lookup', secret]) expect(history.text).not.toContain(fragment);
+    const messages = history.body.data.messages;
+    expect(messages).toHaveLength(2);
+    expect(messages[0]).toMatchObject({ id: originals[0].id, role: 'user', content: 'Check the report.' });
+    expect(messages[1]).toMatchObject({ id: row.id, role: 'assistant', content: withReview
+      ? 'Review the saved proposal below.' : 'The reply was saved, but its source access cannot be verified for display. You can ask again in this conversation.' });
+    expect(messages[1].structuredCards).toEqual(withReview ? message.structuredCards : []);
+    if (i === 0) first = messages; else expect(messages).toEqual(first);
+  }
+  let decisions = 0;
+  decide = async input => { decisions++; expect(JSON.stringify(input)).not.toContain(secret); return {kind:'complete',response:'Fresh safe answer.'}; };
+  const replay = await request(app).post(`${url}/turns`).set(signed()).send(originalRequest).expect(201);
+  expect(replay.body.data.turnId).toBe(turnId);
+  expect(replay.body.data.message.structuredCards).toEqual(withReview ? message.structuredCards : []);
+  expect(replay.text).not.toContain(secret);
+  expect(decisions).toBe(0);
+  const membership = and(eq(s.userOrganizations.organizationId, org), eq(s.userOrganizations.userId, actor));
+  await db.update(s.userOrganizations).set({ isActive: false }).where(membership);
+  try {
+    const denied = await request(app).get(url).set(signed()).expect(403);
+    for (const secret of [unsafe, title, turnId]) expect(denied.text).not.toContain(secret);
+  } finally { await db.update(s.userOrganizations).set({ isActive: true }).where(membership); }
+  expect(await storedMessages()).toEqual(originals);
+  expect(await db.select().from(s.aiTurns).where(eq(s.aiTurns.conversationId, conversationId))).toHaveLength(1);
+  expect(await db.select().from(s.aiExecutionPlans).where(eq(s.aiExecutionPlans.conversationId, conversationId))).toEqual([]);
+  expect(await db.select().from(s.aiCompositeExecutionPlans).where(eq(s.aiCompositeExecutionPlans.conversationId, conversationId))).toEqual([]);
+  expect(await db.select().from(s.aiReports).where(eq(s.aiReports.id, report.id))).toEqual([report]);
+  await request(app).post(`${url}/turns`).set(signed()).send({ context, message:'Ask a new question.', clientRequestId:randomUUID() }).expect(201);
+  expect(decisions).toBe(1);
+  expect((await request(app).get(url).set(signed()).expect(200)).body.data.messages.at(-1).content).toBe('Fresh safe answer.');
+  // Other cases in this suite enumerate every saved report in the fixture org.
+  await db.delete(s.aiReports).where(eq(s.aiReports.id, report.id));
+});
+
+test.each(['ai.capabilities', 'ai.settings'])('scoped AI read receipt restores %s history', async operation => {
+  const url = await conversation(), answer = `Verified response for ${operation}`;
+  decide = async ({ observations }) => {
+    if (!observations.length) return dispatch(operation, {});
+    expect(observations[0]).toMatchObject({ toolName: operation, status: 'succeeded' });
+    return { kind: 'complete', response: answer };
+  };
+  const turn = await request(app).post(`${url}/turns`).set(signed()).send({ context, message: 'Check current AI configuration.', clientRequestId: randomUUID() }).expect(201);
+  const [row] = await db.select().from(s.aiMessages).where(eq(s.aiMessages.id, turn.body.data.message.id));
+  expect(row.operatorEvidence).toMatchObject({ version: 2, nativeChecks: [{ kind: 'nativeRead', operation, receipt: expect.anything() }] });
+  const history = await request(app).get(url).set(signed()).expect(200);
+  expect(history.body.data.messages.at(-1)).toMatchObject({ id: row.id, content: answer });
 });
 
 test('composer contract: resolve and rename the owned saved report only after GO', async () => {
@@ -216,6 +295,12 @@ test('composer contract: selected conversation original becomes a tracking draft
     expect(review.snapshot.input).toMatchObject({ sourceId, vendorId: vendor.id, invoiceRef });
     expect(review.snapshot.effects).toEqual(['vendor_document.attach_original', 'purchase_order.create_only_if_draft_target']);
     review.assertReload();
+    // The incident-format saved turn lost the review check, but not its bound snapshot.
+    const [savedAnswer] = await db.select().from(s.aiMessages).where(and(eq(s.aiMessages.conversationId,conversationId),eq(s.aiMessages.role,'assistant')));
+    if (savedAnswer.operatorEvidence?.version !== 2) throw Error('Missing native turn evidence');
+    await db.update(s.aiMessages).set({operatorEvidence:{...savedAnswer.operatorEvidence,nativeChecks:[{kind:'blocked'}]}}).where(eq(s.aiMessages.id,savedAnswer.id));
+    const recovered = await request(app).get(url).set(signed()).expect(200);
+    expect(recovered.body.data.messages.at(-1).structuredCards[0].proposal.snapshot).toEqual(review.snapshot);
     // The same signed-in actor must not recover the saved review after either the source bytes or its ownership change.
     const changed = Buffer.from(bytes); changed[0] ^= 1;
     await writeFile(path.join(root, storageKey), changed);

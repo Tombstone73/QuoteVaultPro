@@ -12,6 +12,7 @@ import type { AssistantOperatorEvidence } from "@shared/assistantOperatorEvidenc
 import { createHash } from "node:crypto";
 import { createCleanCapabilityGateway } from "./cleanCapabilityGateway";
 import { maxNativeChecks, verifyNativeHistory, type ReviewExecutionLookup } from './nativeHistoryAuthority';
+import { nativeReviewAction, readNativeReview } from './execution/nativeOperationReview';
 import { CleanAssistantOperatorRuntime } from "./cleanOperatorRuntime";
 import { assistantTurnRequestSchema } from "@shared/assistantContracts";
 import type { AssistantToolExecutionAudit } from "./orchestration";
@@ -237,7 +238,7 @@ export class AssistantService {
   async getConversation(scope: AssistantScope, conversationId: string, actor: AssistantActor) {
     const conversation = await this.repo.getConversation({ ...scope, conversationId });
     if (!conversation) throw this.notFound();
-    if (conversation.operatorMode === "model_driven_v1") await this.cleanHistoryAuthority(conversation, actor);
+    if (conversation.operatorMode === "model_driven_v1") return this.cleanHistoryAuthority(conversation, actor);
     else if (!hasPermission(actor, "assistant.internal_staff") ||
       (!mayReadOrderEvidence(actor.permissions ?? []) && containsOrderReadEvidence(conversation)) ||
       !mayReplayRegisteredReads(conversation, null, actor.permissions ?? [], displayToolTitle)) {
@@ -286,10 +287,15 @@ export class AssistantService {
       const existing = await this.repo.getTurnByClientRequestId({ ...scope, conversationId, clientRequestId: request.clientRequestId });
       if (existing) {
         if (existing.conversation.operatorMode !== "model_driven_v1") throw this.newChatRequired();
-        await this.cleanHistoryAuthority(existing.conversation, actor, existing.assistantMessage);
+        const projected = await this.cleanHistoryAuthority(existing.conversation, actor, existing.assistantMessage);
         if (existing.userMessage.content !== request.message ||
           JSON.stringify((existing.userMessage.attachments ?? []).map(item => item.id).sort()) !== JSON.stringify([...request.attachmentIds].sort())) {
           throw new AssistantServiceError("ASSISTANT_REQUEST_ID_CONFLICT", "This request ID belongs to a different message. Refresh the conversation.", 409);
+        }
+        if (projected !== existing.conversation) {
+          const answer = projected.messages.find(m => m.id === existing.assistantMessage.id && m.role === 'assistant' && m.turnId === existing.turnId);
+          if (!answer) throw new AssistantServiceError('ASSISTANT_READ_HISTORY_FORBIDDEN', 'Unable to verify the saved turn.', 403);
+          return {...existing, conversation:projected, assistantMessage:answer};
         }
         return existing;
       }
@@ -333,11 +339,13 @@ export class AssistantService {
     // A change of effective grants or role starts a new evidence lineage.
     const authority = createHash("sha256").update(JSON.stringify([conversation.organizationId, actor.userId,
       actor.organizationRole ?? null, Array.from(new Set(actor.permissions)).sort()])).digest("hex");
+    const replacements = new Map<string, AssistantMessageRecord>();
     try {
       // getConversation returns a bounded suffix. A missing ancestor can have influenced any later reply.
       if (!hasPermission(actor, 'assistant.internal_staff') || actor.userId !== conversation.userId || conversation.messages.length >= 500) throw new Error();
       let count = 0;
-      for (const message of [...conversation.messages, ...(replay ? [replay] : [])]) {
+      let withholdProse = false;
+      for (const message of [...conversation.messages, ...(replay && !conversation.messages.some(m => m.id === replay.id) ? [replay] : [])]) {
         if (message.role !== 'assistant') continue;
         const evidence = message.cleanEvidence;
         if (!evidence || evidence.authority !== authority) throw new Error();
@@ -361,13 +369,34 @@ export class AssistantService {
           }
           sourceContext = {conversationId: conversation.id, activeAttachmentIds: ids};
         }
-        await verifyNativeHistory(evidence.nativeChecks, message, {...actor, organizationId: conversation.organizationId, organizationRole: actor.organizationRole ?? null,
-          permissions: actor.permissions ?? [], sourceContext}, conversation.id, this.staffOperations, this.repo.getNativeReviewExecution?.bind(this.repo));
+        const nativeActor = {...actor, organizationId: conversation.organizationId, organizationRole: actor.organizationRole ?? null, permissions: actor.permissions ?? [], sourceContext};
+        let checks = evidence.nativeChecks;
+        // A missing receipt blocks the model's prose, not an independently bound PH review.
+        // Older turns collapsed *all* checks into this one marker, including the review ID.
+        if (evidence.projectedHistory) withholdProse = false;
+        if (checks.some(c => c.kind === 'blocked')) withholdProse = true;
+        if (withholdProse) {
+          const cards: AssistantStructuredCard[] = [];
+          const reviews: typeof checks = [];
+          for (const raw of message.structuredCards ?? []) {
+            const card = raw as {kind?:string;plan?:{action?:string}} | null;
+            if (card?.kind !== 'action_proposal' || card.plan?.action !== nativeReviewAction) continue;
+            if (!message.turnId || message.conversationId !== conversation.id) throw new Error('Unbound review');
+            const plan = readNativeReview(card.plan,{...nativeActor,conversationId:conversation.id,turnId:message.turnId});
+            reviews.push({kind:'review',operation:plan.operation,proposalId:plan.proposalId});
+            cards.push({kind:'action_proposal',title:plan.operation,summary:plan.snapshot.preview.summary,sourceLinks:[],plan});
+          }
+          if (cards.length > 1) throw new Error('Ambiguous saved review');
+          checks = reviews;
+          replacements.set(message.id,{...message, structuredCards:cards, content:cards.length ? 'Review the saved proposal below.' : 'The reply was saved, but its source access cannot be verified for display. You can ask again in this conversation.',
+            cleanEvidence:{...evidence, observations:[], nativeChecks:reviews}});
+        }
+        await verifyNativeHistory(checks, message, nativeActor, conversation.id, this.staffOperations, this.repo.getNativeReviewExecution?.bind(this.repo));
       }
     } catch {
       throw new AssistantServiceError("ASSISTANT_READ_HISTORY_FORBIDDEN", "Your current access does not match this conversation. Start a new conversation.", 403);
     }
-    return authority;
+    return replacements.size ? {...conversation,messages:conversation.messages.map(m=>replacements.get(m.id) ?? m)} : conversation;
   }
 
   private async createModelDrivenTurn(input: { scope: AssistantScope; conversationId: string; actor: AssistantActor; request: AssistantTurnRequest; correlationId: string; signal?: AbortSignal }, conversation: AssistantConversationDetailRecord, toolsEnabled: boolean) {
@@ -378,7 +407,7 @@ export class AssistantService {
     // The bounded prose suffix may no longer contain the upload turn.
     const attachmentIds = request.attachmentIds.length ? request.attachmentIds : lastEvidence?.attachmentIds ?? documents.activeAttachmentIds;
     if (!request.attachmentIds.length && attachmentIds.length) await getAssistantImageRows({ ...scope, conversationId }, attachmentIds);
-    const evidence: AssistantOperatorEvidence = { version: 2, nativeChecks: [], authority, attachmentIds, observations: [] };
+    const evidence: AssistantOperatorEvidence = { version: 2, projectedHistory: true, nativeChecks: [], authority, attachmentIds, observations: [] };
     const config = toolsEnabled ? await this.operatorProviderResolver.resolveProvider({ orgId: scope.organizationId, feature: "assistant" }).catch(() => null) : null;
     const resolved = { provider: config?.provider ?? null, model: config?.model ?? null, evidence };
     if (!config?.enabled) return this.persistOperatorResponse(input, { response: ASSISTANT_UNAVAILABLE_REPLY, status: "failed", errorCode: "operator_unavailable", cards: [{kind: "provider_unavailable", title: "Provider unavailable", summary: ASSISTANT_UNAVAILABLE_REPLY, sourceLinks: [], toolStatus: "failed"}], audits: [] }, resolved);

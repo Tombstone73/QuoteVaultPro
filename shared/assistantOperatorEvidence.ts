@@ -8,6 +8,8 @@ export type NativeHistoryCheck =
   | { kind: 'inspect'; operation: string; digest: string };
 
 export type AssistantOperatorEvidence = ({ version: 1 } | {version: 2; nativeChecks: NativeHistoryCheck[]}) & {
+  /** This turn's provider received only the authorized/redacted conversation projection. */
+  projectedHistory?: true;
   authority: string;
   attachmentIds: string[];
   observations: { toolName: string; data: unknown; capturedAt: string; warning?: string }[];

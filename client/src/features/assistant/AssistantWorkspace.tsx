@@ -24,7 +24,7 @@ import { AssistantConversationSidebar } from "./AssistantConversationManagement"
 import { AssistantWorkingIndicator, resolveAssistantWorkingState, TurnElapsed } from "./AssistantWorkingIndicator";
 import { AssistantComposerInputs, AssistantImagePreviews } from "./AssistantComposerInputs";
 import { assistantImageUrl, type AssistantDraftImage } from "./useAssistantDraftImages";
-import { apiFetchBlob } from "@/lib/queryClient";
+import { apiFetchBlob, ApiRequestError } from "@/lib/queryClient";
 import type { AssistantResponseState } from "@shared/assistantContracts";
 import { ASSISTANT_MESSAGE_MAX_CONTENT_CHARS, ASSISTANT_MESSAGE_TOO_LONG_MESSAGE } from "@shared/assistantContracts";
 
@@ -891,6 +891,11 @@ function ConversationContent() {
     await sendOrdinaryTurn(message, false);
   };
   const recheckingHistory = detail.isFetching || detail.isError || detail.isPaused;
+  const historyStatus = detail.error instanceof ApiRequestError ? detail.error.status : null;
+  const historyHelp = detail.isPaused ? "Reconnect to the internet to reload history."
+    : historyStatus === 401 ? "Sign in again to reload history."
+    : historyStatus === 403 ? "You do not have access to this history. Contact your administrator if you need access."
+    : "Retry loading history before sending another message.";
   const persistedMessages = recheckingHistory ? [] : detail.data?.messages ?? [];
   const visibleTurnNotice = turnNotice?.conversationId === activeConversationId ? turnNotice?.message : null;
   const visibleOptimisticMessage = optimisticConversationId === activeConversationId ? optimisticUserMessage : null;
@@ -968,7 +973,10 @@ function ConversationContent() {
           <div ref={conversationScroll.containerRef} onScroll={conversationScroll.onScroll} className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain" aria-live="polite" data-review-history data-testid="assistant-message-history">
             <div ref={conversationScroll.contentRef} className="flow-root space-y-5 px-4 py-5 sm:px-6">
               {detail.isLoading ? <p className="text-sm text-muted-foreground">Loading conversation…</p> : null}
-              {recheckingHistory ? <p role="status" className="text-sm text-muted-foreground">{detail.isFetching ? "Checking access to chat history..." : "Chat history is unavailable."}</p> : null}
+              {recheckingHistory && <div className="space-y-2 text-sm text-muted-foreground">
+                <p role="status">{detail.isFetching ? "Checking access to chat history..." : `Chat history is unavailable. ${historyHelp}`}</p>
+                {!detail.isFetching && <Button type="button" variant="outline" size="sm" onClick={() => void detail.refetch()}>Retry history</Button>}
+              </div>}
               {!messages.length && !detail.isLoading && !recheckingHistory ? (
                 <div className="mx-auto mt-8 max-w-sm text-center">
                   <Bot className="mx-auto mb-3 h-8 w-8 text-primary" />

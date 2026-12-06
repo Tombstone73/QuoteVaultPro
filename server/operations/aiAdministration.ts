@@ -20,10 +20,10 @@ async function activeStaff(a: StaffOperationActor, tx?: StaffOperationTransactio
 export const aiAdminPolicy = { available: (a: StaffOperationActor, tx?: StaffOperationTransaction) => admin(a) && activeStaff(a, tx), authorize: () => {} };
 const empty = z.object({}).strict();
 export const aiCapabilities = defineStaffRead({ id: 'ai.capabilities', description: 'Read enabled AI features and staff permissions.',
-  input: empty, available: activeStaff, authorize: () => {}, transports: [{ method: 'GET', path: '/api/ai/capabilities' }],
+  input: empty, pureReadFields: {}, available: activeStaff, authorize: () => {}, transports: [{ method: 'GET', path: '/api/ai/capabilities' }],
   read: a => aiProviderResolver.getCapabilities(a.organizationId, { canManageSettings: admin(a), canRunBugReview: admin(a) }) });
 export const aiSettings = defineStaffRead({ ...aiAdminPolicy, id: 'ai.settings', description: 'Read organization AI settings without credentials.',
-  input: empty, transports: [{ method: 'GET', path: '/api/ai/settings' }], read: a => aiSettingsService.getSettings(a.organizationId) });
+  input: empty, pureReadFields: {}, transports: [{ method: 'GET', path: '/api/ai/settings' }], read: a => aiSettingsService.getSettings(a.organizationId) });
 
 const inputs = settingsCapture<AiSettingsUpdate>();
 export async function captureAiSettings(a: StaffOperationActor, body: unknown) {
