@@ -6,7 +6,7 @@ const root=new URL('../../',import.meta.url);
 // Include uncommitted service/guard changes, not just HEAD or the six route files.
 export function nativeSiteSourceDigest(){
   const files=['package.json','package-lock.json','tsconfig.json','drizzle.config.ts','jest.config.js','jest.local-postgres.config.js',
-    'server/tests/setupLocalPostgres.ts','server/tests/nativeSiteWitness.postgres.integration.ts',
+    'server/tests/setupLocalPostgres.ts','server/tests/nativeSiteWitness.postgres.integration.ts','server/tests/helpers/dashboardWitness.ts',
     'server/tests/chatGptRevoke.postgres.integration.ts','scripts/coverage/chatgpt-connection.evidence.jsonl',
     'client/src/components/settings/ChatGptExternalConnectionCard.tsx','client/src/lib/queryClient.ts',
     ...['nativeSiteWitness.ts','productionTransitionWitness.ts','stockCostWitness.ts','nativeGoFixture.ts','safeTestDatabase.ts','localPostgresDriver.mjs'].map(f=>'server/tests/helpers/'+f)];

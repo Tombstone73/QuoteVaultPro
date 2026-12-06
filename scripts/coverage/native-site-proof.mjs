@@ -28,6 +28,9 @@ const cases=[
   ['inventory.csv.import_detail','GET /api/admin/data/materials/imports/:batchId','materials.getImport','owner','read',selector({batchId:'$importBatch'})],
   ['imports.staged.inspect','GET /api/import/jobs/:id','importJobs.read','owner','read',selector({id:'$customerImportJob'})],
   ...['release','start','pause','complete','cancel'].map(action=>[`production.runs.transition.${action}`,'POST /api/production/runs/:runId/transition',`production.runs.${action}`,'owner','persisted-write',selector({runId:'$productionRun'},{},{action,reason:'Fixture review'})]),
+  ...['owner','member'].map(role=>['reports.dashboard.summary','GET /api/dashboard/summary','reports.dashboard.summary',role,'read',selector()]),
+  ['reports.dashboard.work_value','GET /api/dashboard/work-value','reports.dashboard.work_value','owner','read',selector({},{status:'new',search:'Window banner',page:'1'})],
+  ['reports.dashboard.low_inventory','GET /api/dashboard/low-inventory','reports.dashboard.low_inventory','member','read',selector({},{limit:'1'})],
 ];
 function one(values,message){assert.equal(values.length,1,message);return values[0];}
 
