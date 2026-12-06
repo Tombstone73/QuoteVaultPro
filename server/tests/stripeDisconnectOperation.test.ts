@@ -26,18 +26,17 @@ const fixture = drizzle(async (sql, params) => {
 });
 const db = Object.assign(fixture,{ transaction:(fn:Function)=>fn(fixture) });
 jest.unstable_mockModule('../db',()=>({db}));
-jest.unstable_mockModule('../tenantContext',()=>({getRequestOrganizationId:(req:{organizationId:string})=>req.organizationId}));
+jest.unstable_mockModule('../tenantContext',()=>({existingTenantContext:(_req:unknown,_res:unknown,next:()=>void)=>next(),getRequestOrganizationId:(req:{organizationId:string})=>req.organizationId}));
 const confidential='private-fixture-DO-NOT-RELEASE';
 const statusLookup=jest.fn(async (_org:string,_store:unknown)=>({connected:true,serverMode:'test',readyForPayments:true,status:'ready_test',
   lastError:confidential,stripeAccountId:confidential}));
 const settingsLookup=jest.fn(async (_org:string,_store:unknown)=>({provider:'eps',stripeEnabled:false,epsEnabled:true,epsMode:'test',epsReady:true,
   epsSupportedModes:['hosted_cnp'],epsAccountNumber:confidential,epsTestBaseUrl:confidential,epsTestApiKeyMasked:confidential}));
 jest.unstable_mockModule('../services/stripeRuntimeConfig.service',()=>({getStripePlatformBrowserConfig:()=>({ok:true,data:{mode:'test',publishableKey:confidential}})}));
-jest.unstable_mockModule('../services/productPlanningProviderSubmissions',()=>({registerDurableProviderSubmission:jest.fn()}));
 jest.unstable_mockModule('../operations/currentStaffMembership',()=>({hasCurrentStaffMembership:jest.fn()}));
 jest.unstable_mockModule('../services/stripeReadiness.service',()=>({prepareStripeReadiness:(org:string)=>({local:{mode:'test'},target:[],needsProbe:true,finish:()=>statusLookup(org,undefined)})}));
 jest.unstable_mockModule('../services/payments/paymentProvider.service',()=>({preparePaymentSettings:(org:string)=>({local:{configuredProvider:'eps'},target:[],needsProbe:false,finish:()=>settingsLookup(org,undefined)}),getLocalPaymentConfiguration:jest.fn(),
-  createHostedSession:jest.fn(),recordHostedResult:jest.fn(),updatePaymentSettings:jest.fn(),PaymentProviderError:class extends Error {}}));
+  createHostedSession:jest.fn(),prepareEpsCheckout:jest.fn(),recordHostedResult:jest.fn(),updatePaymentSettings:jest.fn(),PaymentProviderError:class extends Error {}}));
 const stripeClient = jest.fn(() => { throw new Error('No external access'); });
 jest.unstable_mockModule('../lib/stripe',()=>({getStripeClient:stripeClient,assertStripeServerConfig:()=>({mode:'test'})}));
 const app = express(); app.use(express.json());

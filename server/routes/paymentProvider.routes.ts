@@ -1,13 +1,13 @@
-import {epsBrowserStart,epsBrowserResult,recordHostedResultSchema} from '../operations/epsHostedCheckout';
+import {epsBrowserStart,epsBrowserResult,hostedCapture} from '../operations/epsHostedCheckout';
 import type { Express } from "express";
 import { z } from "zod";
 import type { StripeReadinessSource } from '../services/stripeReadiness.service';
 import { paymentReadinessCheck } from '../operations/paymentReadiness';
-import { hasPaymentRecordPermission,registerEpsOperations,stageHostedAttestation } from '../operations/epsHostedCheckout';
+import { hasPaymentRecordPermission,registerEpsOperations } from '../operations/epsHostedCheckout';
 import {db} from '../db';
-import {currencyEvidenceRead,currencyEvidenceApply,registerMerchantEvidence,stageMerchantEvidence} from '../operations/epsMerchantEvidence';
+import {currencyEvidenceRead,currencyEvidenceApply,registerMerchantEvidence,merchantCapture} from '../operations/epsMerchantEvidence';
 import { paymentSettingsReceipt } from '../operations/staffBatchReceipt';
-import { getRequestOrganizationId } from "../tenantContext";
+import { existingTenantContext, getRequestOrganizationId } from "../tenantContext";
 import { defineStaffProtected, defineStaffRead, staffActorFromRequest, staffOperationsFor, StaffOperationError } from '../operations';
 import {
   createHostedSession,
@@ -112,7 +112,8 @@ export function registerPaymentProviderRoutes(
   registerMerchantEvidence(operations);
   const evidenceError=(res:any,e:unknown)=>res.status(e instanceof StaffOperationError?e.status:e instanceof z.ZodError?400:500).json({error:e instanceof StaffOperationError?e.message:'Currency verification unavailable.'});
   app.get('/api/payment-settings/eps-merchant-currency',isAuthenticated,tenantContext,isAdminOrOwner,async(req,res)=>{try{return res.json(await operations.read(currencyEvidenceRead,staffActorFromRequest(req),{}));}catch(e){return evidenceError(res,e);}});
-  app.post('/api/payment-settings/eps-merchant-currency/stage',isAuthenticated,tenantContext,isAdminOrOwner,async(req,res)=>{try{return res.json(await stageMerchantEvidence(staffActorFromRequest(req),req.body));}catch(e){return evidenceError(res,e);}});
+  app.get('/api/payment-settings/eps-merchant-currency/capture',isAuthenticated,existingTenantContext,isAdminOrOwner,async(req,res)=>{try{return res.json(await operations.read('payments.merchantCurrencyCapture',staffActorFromRequest(req),req.query));}catch(e){return evidenceError(res,e);}});
+  app.post('/api/payment-settings/eps-merchant-currency/stage',isAuthenticated,existingTenantContext,isAdminOrOwner,operations.bindAttendedPost(merchantCapture));
   app.post('/api/payment-settings/eps-merchant-currency',isAuthenticated,tenantContext,isAdminOrOwner,async(req,res)=>{try{return res.json(await db.transaction(tx=>operations.execute(currencyEvidenceApply,staffActorFromRequest(req),req.body,tx)));}catch(e){return evidenceError(res,e);}});
   const readEps=(name:string)=>(req:any,res:any)=>operations.read(name,staffActorFromRequest(req),req.body).then(data=>res.json({success:true,data})).catch(()=>res.status(409).json({success:false,error:'EPS review unavailable.'}));
   const applyEps=(name:string)=>async(req:any,res:any)=>{try{const data=await operations.preview(name,staffActorFromRequest(req),req.body);return res.json({success:true,data});}catch{return res.status(409).json({success:false,error:'EPS review unavailable or changed.'});}};
@@ -121,10 +122,8 @@ export function registerPaymentProviderRoutes(
   app.post('/api/payments/eps/request-status',isAuthenticated,tenantContext,readEps('payments.hostedEpsStatus'));
   app.post('/api/payments/eps/attestations',isAuthenticated,tenantContext,requirePaymentRecordPermission,readEps('payments.hostedAttestations'));
   app.post('/api/payments/eps/apply-attestation',isAuthenticated,tenantContext,requirePaymentRecordPermission,applyEps('payments.applyHostedAttestation'));
-  app.post('/api/payments/eps/stage-attestation',isAuthenticated,tenantContext,requirePaymentRecordPermission,async(req,res)=>{try{
-    const a=staffActorFromRequest(req),body=recordHostedResultSchema.parse(req.body);
-    const data=await db.transaction(tx=>stageHostedAttestation(a,body,tx));return res.json({success:true,data});
-  }catch{return res.status(409).json({success:false,error:'Could not stage the pending payment evidence.'});}});
+  app.get('/api/payments/eps/result-capture',isAuthenticated,existingTenantContext,requirePaymentRecordPermission,async(req,res)=>{try{return res.json(await operations.read('payments.hostedResultCapture',staffActorFromRequest(req),req.query));}catch(e){return evidenceError(res,e);}});
+  app.post('/api/payments/eps/stage-attestation',isAuthenticated,existingTenantContext,requirePaymentRecordPermission,operations.bindAttendedPost(hostedCapture));
   const localStatus = defineStaffRead({ id: 'payments.provider_configuration', description: 'Inspect local payment provider configuration. Does not check live Stripe readiness.',
     transports: [{ method: 'GET', path: '/api/payment-settings/configuration' }], input: z.object({}).strict(), available: () => true, authorize: () => {},
     read: a => getLocalPaymentConfiguration(a.organizationId),

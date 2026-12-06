@@ -89,14 +89,21 @@ async function pending(a:StaffOperationActor,paymentId:string,tx?:StaffOperation
   return row;
 }
 // Raw evidence is received only by the authenticated native browser route. Never store it in an operation input, review, result or receipt.
-export async function stageHostedAttestation(a:StaffOperationActor,evidence:Omit<RecordHostedResultInput,'actor'|'organizationId'>,tx:StaffOperationTransaction){
+async function stageHostedAttestation(a:StaffOperationActor,evidence:Omit<RecordHostedResultInput,'actor'|'organizationId'>,tx:StaffOperationTransaction){
+  if(!await mayAttest(a,tx))throw new StaffOperationError(403,'Current payment recording permission required.');
   const target=await pending(a,evidence.paymentId,tx),attestationId=randomUUID();
   if(evidence.result==='approved' && (evidence.approvedAmountCents<=0 || (target.amountCents!==evidence.approvedAmountCents&&!evidence.amountOverride)))throw new StaffOperationError(409,'Review the approved amount and override.');
   const details={organizationId:a.organizationId,...target,result:evidence.result,approvedAmountCents:evidence.approvedAmountCents,amountOverride:!!evidence.amountOverride};
+  const {rows}=await tx.execute(sql`select id,provider_request from product_planning_provider_submissions where organization_id=${a.organizationId} and actor_user_id=${a.userId} and operation=${staged} and state='queued' and created_at>now()-interval '15 minutes' and input=${JSON.stringify(details)}::jsonb`);
+  for(const row of rows)if(fingerprint(JSON.parse(decryptAiSecret((row.provider_request as {encrypted:string}).encrypted)))===fingerprint(evidence))return {attestationId:row.id,...details};
   const sealed=encryptAiSecret(JSON.stringify(evidence));
   await tx.execute(sql`insert into product_planning_provider_submissions(id,organization_id,actor_user_id,actor_role,operation,revision,input,provider_request) values (${attestationId},${a.organizationId},${a.userId},${a.organizationRole},${staged},${attestationId},${JSON.stringify(details)}::jsonb,${JSON.stringify(sealed)}::jsonb)`);
   return {attestationId,...details};
 }
+export const hostedCapture=attendedPaymentDecision('/api/payments/eps/stage-attestation',recordHostedResultSchema,async(a,body,_req,res)=>{
+  try{return res.json({success:true,data:await db.transaction(tx=>stageHostedAttestation(a,body,tx))});}
+  catch(e){if(e instanceof StaffOperationError)throw e;return res.status(409).json({success:false,error:'Could not stage the pending payment evidence.'});}
+});
 async function load(a:StaffOperationActor,attestationId:string,tx?:StaffOperationTransaction){
   const {rows:[r]}=await(tx??db).execute(sql`select input,provider_request from product_planning_provider_submissions where id=${attestationId} and organization_id=${a.organizationId} and actor_user_id=${a.userId} and operation=${staged} and state='queued' and created_at>now()-interval '15 minutes' ${tx?sql`for update`:sql``}`);
   if(!r)throw new StaffOperationError(404,'Current browser attestation not found.');
@@ -106,6 +113,11 @@ async function load(a:StaffOperationActor,attestationId:string,tx?:StaffOperatio
   return {details:data,sealed:(r.provider_request as {encrypted:string}).encrypted};
 }
 export function registerEpsOperations(ops:StaffOperationRegistry){
+  ops.register(defineStaffRead({id:'payments.hostedResultCapture',description:'Open the invoice, select Record EPS Result for this pending payment and stage evidence in the authenticated browser. Refresh to retrieve your handle, then review apply separately.',
+    transports:[hostedCapture,{method:'GET',path:base+'result-capture'}],input:z.object({paymentId:id}).strict(),available:mayAttest,authorize:()=>{},
+    async read(a,{paymentId}){const target=await pending(a,paymentId);
+      const {rows}=await db.execute(sql`select id from product_planning_provider_submissions where organization_id=${a.organizationId} and actor_user_id=${a.userId} and operation=${staged} and state='queued' and created_at>now()-interval '15 minutes' and input @> ${JSON.stringify(target)}::jsonb order by created_at desc limit 20`);
+      return {browserPath:`/invoices/${target.invoiceId}`,paymentId,attestations:rows.map(row=>({attestationId:row.id})),nextOperation:apply};}}));
   ops.register(defineStaffRead({id:'payments.prepareHostedEps',description:'Review EPS hosted checkout eligibility, internal payer, amount and remaining balance; no processor request.',transports:post('prepare'),input:invoice,available:hasCurrentStaffMembership,authorize:()=>{},
     async read(a,i){const {settingsRevision,...review}=await prepareEpsCheckout(a.organizationId,i.invoiceId,i.amountCents);return {organizationId:a.organizationId,...i,...review};}}));
   const reviewed=invoice.extend({requestId:id,customerId:id.nullable(),contactId:id.nullable(),currency:z.string().regex(/^[A-Z]{3}$/),remainingCents:amount});
