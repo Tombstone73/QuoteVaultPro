@@ -76,7 +76,7 @@ type Policy<S extends Schema> = {
   description: string;
   transports: readonly StaffOperationTransport[];
   input: S;
-  available(actor: StaffOperationActor, tx?: StaffOperationTransaction): Result<boolean>;
+  available(this: void, actor: StaffOperationActor, tx?: StaffOperationTransaction): Result<boolean>;
   /** Throw if the target is inaccessible or its current state forbids this operation. */
   authorize(actor: StaffOperationActor, input: z.output<S>, tx?: StaffOperationTransaction): Result<void>;
   choices?(actor: StaffOperationActor): Result<Record<string, unknown>>;
@@ -237,7 +237,14 @@ export class StaffOperationRegistry {
     requireActor(actor);
     if (this.checkMembership && !await this.checkMembership(actor)) return [];
     const visible = [];
-    for (const op of Array.from(this.operations.values())) if (await op.available(actor)) visible.push(summary(op));
+    // Some policies read current membership or feature settings. Share their
+    // decision only within this enumeration, never across actors or requests.
+    const decisions = new Map<Operation['available'], boolean>();
+    for (const op of Array.from(this.operations.values())) {
+      const policy = op.available;
+      if (!decisions.has(policy)) decisions.set(policy, await policy(actor));
+      if (decisions.get(policy)) visible.push(summary(op));
+    }
     return visible.sort((a, b) => a.id.localeCompare(b.id));
   }
 

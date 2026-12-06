@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, expect, test } from '@jest/globals';
 import { randomUUID } from 'node:crypto';
 import express from 'express';
+import request from 'supertest';
 import { and, eq, inArray } from 'drizzle-orm';
 import * as s from '@shared/schema';
 import {assistantContextEnvelopeSchema} from '@shared/assistantContracts';
@@ -77,6 +78,34 @@ test('mounted config, steps, rules, ink choices, location and ticket detail shar
   expect((await dispatch('production.steps.list',{},'member')).status).not.toBe('succeeded');expect((await dispatch('production.jobs.detail',{jobId:randomUUID()})).status).not.toBe('succeeded');
   expect((await call('POST','/api/production/jobs/from-order/:orderId',{orderId:randomUUID()},{})).status).toBe(410);
   for(const method of ['PATCH','DELETE'])expect((await call(method,'/api/production/notes/:noteId',{noteId:randomUUID()},{text:'deny'})).status).not.toBe(200);
+});
+
+test('completed history and ticket detail release native recovery status, not private recovery notes',async()=>{
+  const {ids,lines,orderId}=await fixture(), completedAt=new Date(), runId=randomUUID();
+  const privateReason='private-recovery-note-fixture';
+  await db.update(s.productionJobs).set({status:'done',completedAt,previousStatus:'paused',previousStation:'roll',restoreReason:privateReason}).where(inArray(s.productionJobs.id,ids));
+  await db.update(s.productionJobs).set({restoreUntil:new Date(completedAt.getTime()+3_600_000)}).where(eq(s.productionJobs.id,ids[0]));
+  await db.insert(s.productionRuns).values({id:runId,organizationId:org,orderId,runNumber:123,status:'completed',stationKey:'roll'});
+  await db.insert(s.productionRunMembers).values({organizationId:org,productionRunId:runId,productionJobId:ids[1],orderLineItemId:lines[1],allocatedQuantity:1});
+  const historyOp='production.jobs.completedHistory',detailOp='production.jobs.detail';
+  const http=await request(app).get('/api/production/jobs/recently-completed').query({customerId:customer}).expect(200);
+  const chat=await dispatch(historyOp,{customerId:customer}); expect(chat.status).toBe('succeeded');
+  const jobs=(chat.result!.data as {jobs:{id:string}[]}).jobs;
+  for(const [i,jobId] of ids.entries()){
+    const row=http.body.data.find((r:{id:string})=>r.id===jobId);
+    const detail=(await request(app).get(`/api/production/jobs/${jobId}`).expect(200)).body.data;
+    const fields={completedAt:completedAt.toISOString(),undoAllowed:i===0,previousStation:'roll',previousStatus:'paused',restoredAt:null,restoreUntil:i===0?new Date(+completedAt+3_600_000).toISOString():null};
+    const historyFields={...fields,restoreStatusLabel:row.restoreStatusLabel,legacyRecoveryAction:i===0?null:'reopen_combined_run',productionRunId:i===0?null:runId,productionRunDisplayNumber:i===0?null:'PR-0123',productionRunStatus:i===0?null:'completed',undoUnavailableReason:row.undoUnavailableReason};
+    expect(row).toMatchObject({...historyFields,restoreReason:privateReason}); expect(detail).toMatchObject({...fields,restoreReason:privateReason});
+    expect(jobs.find(job=>job.id===jobId)).toMatchObject(historyFields);
+    const ticket=await dispatch(detailOp,{jobId});expect(ticket.status).toBe('succeeded');expect(ticket.result!.data).toMatchObject(fields);
+    expect(JSON.stringify(ticket)).not.toContain(privateReason);
+  }
+  expect(JSON.stringify(chat)).not.toContain(privateReason);
+  for(const [op,args] of [[historyOp,{customerId:customer}],[detailOp,{jobId:ids[0]}]] as const){
+    await expect(operations.read(op,{...actor,organizationRole:null},args)).rejects.toMatchObject({status:403});
+    expect((await dispatch(op,args,'customer')).status).not.toBe('succeeded');
+  }
 });
 
 test('native ink issue and persisted GO decrease unreserved stock exactly once and reject stale stock',async()=>{

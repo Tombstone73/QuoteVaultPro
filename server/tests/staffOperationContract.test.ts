@@ -46,6 +46,21 @@ test('a late native route is discoverable and callable through the existing gate
   expect(invalid).toMatchObject({ status: 'rejected', validationIssuePaths: ['id'], validationIssueCodes: ['invalid_type'] });
 });
 
+test('shared availability is checked once per catalog but always rechecked at use', async () => {
+  const registry = staffOperationsFor(express());
+  let enabled = true;
+  const policy = jest.fn(async (a: StaffOperationActor) => enabled && a.organizationRole === 'owner');
+  for (const id of ['sample.first','sample.second']) registry.register(defineStaffRead({...base,id,available:policy,read:()=>true}));
+  expect(await registry.discover(owner)).toHaveLength(2);
+  expect(policy).toHaveBeenCalledTimes(1);
+  expect(await registry.discover(member)).toEqual([]);
+  enabled=false;
+  await expect(registry.inspect('sample.first',owner)).rejects.toMatchObject({status:404});
+  await expect(registry.read('sample.second',owner,{id:'north'})).rejects.toMatchObject({status:404});
+  expect(await registry.discover(owner)).toEqual([]);
+  expect(policy).toHaveBeenCalledTimes(5);
+});
+
 test('dispatch rejects a browser-only input before invoking the native reader', async () => {
   const registry = staffOperationsFor(express());
   const read = jest.fn(() => ({ id: 'north' }));

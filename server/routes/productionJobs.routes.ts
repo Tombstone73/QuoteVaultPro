@@ -2019,7 +2019,7 @@ export function registerProductionJobsRoutes(
             runNumber: productionRuns.runNumber,
             runStatus: productionRuns.status,
           }).from(productionRunMembers)
-            .innerJoin(productionRuns, eq(productionRuns.id, productionRunMembers.productionRunId))
+            .innerJoin(productionRuns, and(eq(productionRuns.id, productionRunMembers.productionRunId), eq(productionRuns.organizationId, organizationId)))
             .where(and(
               eq(productionRunMembers.organizationId, organizationId),
               inArray(productionRunMembers.productionJobId, completedJobIds),
@@ -2265,10 +2265,25 @@ export function registerProductionJobsRoutes(
       };
   }
   const historyPath='/api/production/jobs/recently-completed';
+  // Release the native recovery decision, not the underlying events, notes or file records.
+  const recoveryDisplay = z.object({
+    completedAt: z.string().nullable(), restoreUntil: z.string().nullable(), restoredAt: z.string().nullable(),
+    previousStatus: z.string().nullable(), previousStation: z.string().nullable(), undoAllowed: z.boolean(),
+  });
+  const historyRecoveryDisplay = recoveryDisplay.extend({
+    restoreStatusLabel: z.string(), undoUnavailableReason: z.string().nullable(),
+    legacyRecoveryAction: z.enum(['reopen_combined_run','reopen_production','unavailable']).nullable(),
+    productionRunId: z.string().nullable(), productionRunDisplayNumber: z.string().nullable(), productionRunStatus: z.string().nullable(),
+  });
   const history = defineStaffRead({id:'production.jobs.completedHistory', description:'Recently completed jobs on the production board, by station, customer, search and rolling time range. The normal view excludes restored jobs and active prepress ownership. Search applies within the newest 500 matching candidates; not an all-time count.',
     transports:[{method:'GET',path:historyPath}],input:historyQuery,available:()=>true,authorize:()=>{},read:readCompletedHistory,
     projectForDispatch(_actor,value){ const {data,range}=value as Awaited<ReturnType<typeof readCompletedHistory>>;
-      return {range,matchingWithinBoard:data.length,truncated:data.length>20,jobs:data.slice(0,20).map(({id,orderId,orderNumber,customerName,itemName,totalQuantity,completedAt,stationKey})=>({id,orderId,orderNumber,customerName,itemName,totalQuantity,completedAt,stationKey,status:'done',sourceLink:{entityId:id,label:`Job for order ${orderNumber}`,href:`/production/jobs/${encodeURIComponent(id)}`},orderLink:{entityId:orderId,label:`Order ${orderNumber}`,href:`/orders/${encodeURIComponent(orderId)}`}}))}; },
+      return {range,matchingWithinBoard:data.length,truncated:data.length>20,jobs:data.slice(0,20).map(job=>{
+        const {id,orderId,orderNumber,customerName,itemName,totalQuantity,stationKey}=job;
+        return {id,orderId,orderNumber,customerName,itemName,totalQuantity,stationKey,status:'done',...historyRecoveryDisplay.parse(job),
+          sourceLink:{entityId:id,label:`Job for order ${orderNumber}`,href:`/production/jobs/${encodeURIComponent(id)}`},
+          orderLink:{entityId:orderId,label:`Order ${orderNumber}`,href:`/orders/${encodeURIComponent(orderId)}`}};
+      })}; },
     sourceLinks:data=>(data as {jobs:{sourceLink:{entityId:string;label:string;href:string};orderLink:{entityId:string;label:string;href:string}}[]}).jobs.flatMap(row=>[row.sourceLink,row.orderLink])});
   operations.register(history);
   app.get(historyPath, isAuthenticated, tenantContext, async (req:any,res) => {
@@ -2298,7 +2313,7 @@ export function registerProductionJobsRoutes(
     }
   });
 
-  const detailDisplay=z.object({id:z.string(),orderId:z.string(),orderNumber:z.string(),customerName:z.string(),stationKey:z.string(),stepKey:z.string(),status:z.string(),qty:z.number().nullish(),jobDescription:z.string().nullish(),assignedPrinterName:z.string().nullish(),reprintCount:z.number(),totalSeconds:z.number()});
+  const detailDisplay=recoveryDisplay.extend({id:z.string(),orderId:z.string(),orderNumber:z.string(),customerName:z.string(),stationKey:z.string(),stepKey:z.string(),status:z.string(),qty:z.number().nullish(),jobDescription:z.string().nullish(),assignedPrinterName:z.string().nullish(),reprintCount:z.number(),totalSeconds:z.number()});
   operations.register(defineStaffRead({id:'production.jobs.detail',description:'View production ticket, station, quantities, machine and elapsed time.',transports:[{method:'GET',path:'/api/production/jobs/:jobId'}],input:jobTarget,available:()=>true,authorize:()=>{},read:(a,i)=>readDetail(a.organizationId,i.jobId),projectForDispatch:(_a,data)=>detailDisplay.parse(data),sourceLinks:data=>{const j=detailDisplay.parse(data);return [{label:`Job for order ${j.orderNumber}`,entityId:j.id,href:`/production/jobs/${encodeURIComponent(j.id)}`}];}}));
   async function readDetail(organizationId:string,jobId:string){
 
