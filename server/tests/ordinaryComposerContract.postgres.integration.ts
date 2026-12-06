@@ -137,6 +137,16 @@ test('composer contract: persisted quote reference stays link-only across reload
     expect(replay.body.data.plan.id).toBe(first.body.data.plan.id);
     expect(replay.body.data.plan.status).toBe('succeeded');
     expect(await state()).toEqual(written);
+    const [original]=await db.insert(s.fileRecords).values({organizationId:org,originalFilename:'stored.pdf',mimeType:'application/pdf',sizeBytes:10,lifecycleState:'stored_hot'}).returning();
+    const [provider]=await db.insert(s.storageProviderConfigs).values({organizationId:org,providerType:'local_filesystem',role:'canonical',status:'configured',displayName:'Metadata only',configJson:{}}).returning();
+    const [placement]=await db.insert(s.storagePlacements).values({fileRecordId:original.id,providerConfigId:provider.id,localPathRef:'never-open-this-test-path'}).returning();
+    const storedInput={quoteId:quote.id,originalId:original.id,fileName:'stored.pdf'};
+    decide=async()=>dispatch('documents.linkStoredQuoteOriginal',storedInput);
+    const stored=await reviewed(await conversation(),'Link the existing stored.pdf original to this quote.', 'documents.linkStoredQuoteOriginal',[],['never-open-this-test-path']);
+    stored.assertReload();
+    await db.update(s.storagePlacements).set({localPathRef:'changed-test-path'}).where(eq(s.storagePlacements.id,placement.id));
+    await stored.confirm().set(signed()).expect(409);
+    expect((await state()).attachments).toEqual(written.attachments);
     expect(fetch).not.toHaveBeenCalled();
   } finally { fetch.mockRestore(); }
 });

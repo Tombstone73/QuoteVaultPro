@@ -25,11 +25,13 @@ test('legacy lookup selects exactly one current tenant-owned canonical placement
     insert into storage_provider_configs values ('p','tenant','validated'),('x','other','validated');
     insert into storage_placements values ('a','p','canonical','active','bucket','quote/a.pdf'),('a','p','canonical','inactive','bucket','stale'),('old','p','canonical','active','bucket','deleted'),('b','p','canonical','active','bucket','foreign-record'),('a','x','canonical','active','bucket','foreign-provider');`);
   const query={key:'quote/a.pdf',bucket:'bucket',providerConfigId:'p',filename:'ignored.pdf'};
+  fixture.exec(`alter table storage_provider_configs add column updated_at text; alter table storage_placements add column id text;
+    alter table storage_placements add column local_path_ref text; alter table storage_placements add column checksum text; alter table storage_placements add column size_bytes integer;`);
   expect(await legacyOriginalLocation('tenant',query)).toBe('/api/artwork/file-records/a/content?variant=original&download=1');
   expect(await legacyOriginalLocation('other',query)).toBeNull();
   for(const key of ['stale','deleted','foreign-record','foreign-provider','other/a.pdf','quote/A.pdf','../quote/a.pdf','https://example.test']) expect(await legacyOriginalLocation('tenant',{key})).toBeNull();
   for(const patch of [{bucket:'other'},{providerConfigId:'x'},{handle:'mixed'},{key:['quote/a.pdf']}]) expect(await legacyOriginalLocation('tenant',{...query,...patch})).toBeNull();
-  fixture.exec("insert into storage_placements values ('a','p','canonical','active','bucket','quote/a.pdf')");
+  fixture.exec("insert into storage_placements(file_record_id,provider_config_id,placement_role,placement_state,bucket,object_key) values ('a','p','canonical','active','bucket','quote/a.pdf')");
   expect(await legacyOriginalLocation('tenant',query)).toBeNull();
 });
 

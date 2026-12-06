@@ -3,7 +3,7 @@ import { createRequire } from 'node:module';
 import express from 'express';
 import { drizzle } from 'drizzle-orm/pg-proxy';
 import { getTableName, getTableColumns } from 'drizzle-orm';
-import { quotes,quoteLineItems,quoteAttachments,assets,assetLinks,storageProviderConfigs,storagePlacements,fileRecords } from '@shared/schema';
+import { organizations,users,userOrganizations,quotes,quoteLineItems,quoteAttachments,assets,assetLinks,storageProviderConfigs,storagePlacements,fileRecords } from '@shared/schema';
 import { StaffOperationRegistry, staffOperationsFor } from '../operations';
 
 // Run Drizzle's actual WHERE predicates against a private memory database. No
@@ -13,7 +13,7 @@ const memory = new DatabaseSync(':memory:');
 const fixture = drizzle(async (sql,params) => {
   const args:unknown[]=[];
   const statement=memory.prepare(sql.replace(/ for (share|update).*$/i,'').replace(/\$(\d+)/g,(_,n)=>{args.push(params[Number(n)-1]);return '?';}));
-  statement.setReturnArrays(true); return {rows:statement.all(...args)};
+  statement.setReturnArrays(true); return {rows:statement.all(...args.map(a=>typeof a==='boolean'?Number(a):a))};
 });
 let serial=0;
 const tx: any = {
@@ -30,7 +30,8 @@ const actor = { organizationId: 'org', userId: 'user', organizationRole: 'employ
 const target = { quoteId: 'q', lineItemId: 'line' };
 const body = { fileUrl: 'https://print.example.invalid/proof.pdf', fileName: 'proof.pdf', mimeType: 'application/pdf', fileSize: 10 };
 beforeAll(async () => {
-  for(const table of [quotes,quoteLineItems,quoteAttachments,assets,assetLinks,storageProviderConfigs,storagePlacements,fileRecords])memory.exec(`create table ${getTableName(table)} (${Object.values(getTableColumns(table)).map(c=>`"${c.name}" ${c.name==='id'?'text primary key':''}`).join(',')})`);
+  for(const table of [organizations,users,userOrganizations,quotes,quoteLineItems,quoteAttachments,assets,assetLinks,storageProviderConfigs,storagePlacements,fileRecords])memory.exec(`create table ${getTableName(table)} (${Object.values(getTableColumns(table)).map(c=>`"${c.name}" ${c.name==='id'?'text primary key':''}`).join(',')})`);
+  memory.exec(`insert into organizations(id,delete_state,is_archived) values('org','active',0);insert into users(id) values('user');insert into user_organizations(user_id,organization_id,is_active,role) values('user','org',1,'employee');`);
   memory.exec(`insert into quotes(id,organization_id,status) values('q','org','draft'),('foreign','other','draft'),('locked','org','active');
     insert into quote_line_items(id,quote_id) values('line','q'),('elsewhere','foreign'); create table saved(data text);`);
   operation = await import('../operations/quoteReferenceLink'); registry.register(operation.quoteReferenceLink); registry.register(operation.linkStoredQuoteOriginal);
@@ -136,5 +137,23 @@ test('staff legacy /objects input reuses exactly one owned record; no canonical 
     memory.exec("insert into storage_placements(id,file_record_id,provider_config_id,placement_role,placement_state,object_key) values('dup','original','provider','canonical','active','stored/proof.pdf')");
     await expect(operation.recordNativeQuoteLink(registry,actor,{quoteId:'q'},request,tx)).rejects.toMatchObject({status:400});
     expect(count()).toBe(1); expect(memory.prepare('select count(*) n from file_records').get().n).toBe(1);
+  } finally {memory.exec('rollback');}
+});
+
+test('ID dispatch checks current membership and a unique usable placement at both preview and execute',async()=>{
+  const input={quoteId:'q',originalId:'original',fileName:'proof.pdf'}, op=operation.linkStoredQuoteOriginal.id;
+  const deny=async(status:number)=>{await expect(registry.preview(op,actor,input,tx)).rejects.toMatchObject({status});await expect(registry.execute(op,actor,input,tx)).rejects.toMatchObject({status});expect(count()).toBe(0);};
+  memory.exec('begin');
+  try {
+    memory.exec(`insert into file_records(id,organization_id,lifecycle_state,original_filename,mime_type,size_bytes) values('original','org','stored_hot','proof.pdf','application/pdf',7);
+      insert into storage_provider_configs(id,organization_id,status) values('provider','org','configured');`);
+    await deny(404);
+    memory.exec("insert into storage_placements(id,file_record_id,provider_config_id,placement_role,placement_state,object_key) values('p','original','provider','canonical','superseded','test')");await deny(404);
+    memory.exec("update storage_placements set placement_state='active';update storage_provider_configs set status='disabled'");await deny(404);
+    memory.exec("update storage_provider_configs set status='configured',organization_id='other'");await deny(404);
+    memory.exec("update storage_provider_configs set organization_id='org';update user_organizations set is_active=0");await deny(403);
+    memory.exec("update user_organizations set is_active=1");const ready=await registry.preview(op,actor,input,tx);
+    memory.exec("insert into storage_placements(id,file_record_id,provider_config_id,placement_role,placement_state,object_key) values('dup','original','provider','canonical','active','different')");await deny(404);
+    memory.exec("delete from storage_placements where id='p'");expect((await registry.preview(op,actor,input,tx)).revision).not.toBe(ready.revision);
   } finally {memory.exec('rollback');}
 });

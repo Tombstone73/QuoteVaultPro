@@ -1,4 +1,4 @@
-import { and, eq, inArray } from 'drizzle-orm';
+import { and, eq, inArray, isNotNull, or } from 'drizzle-orm';
 import { z } from 'zod';
 import { fileRecords, storagePlacements, storageProviderConfigs } from '@shared/schema';
 import { db } from '../../db';
@@ -19,13 +19,19 @@ export async function legacyOriginalLocation(org: string, query: unknown) {
 export async function exactLegacyOriginalId(org: string, query: unknown, tx?: StaffOperationTransaction) {
   const parsed = legacyQuery.safeParse(query);
   if (!org || !parsed.success) return null;
-  const {key, bucket, providerConfigId} = parsed.data;
-  const selection = (tx ?? db).select({id:fileRecords.id}).from(storagePlacements)
+  return (await ownedCanonicalPlacement(org,parsed.data,tx))?.id ?? null;
+}
+
+export async function ownedCanonicalPlacement(org:string, source:{originalId:string} | z.infer<typeof legacyQuery>, tx?:StaffOperationTransaction) {
+  const selection = (tx ?? db).select({id:fileRecords.id, placementId:storagePlacements.id, providerId:storageProviderConfigs.id,
+    bucket:storagePlacements.bucket, key:storagePlacements.objectKey, local:storagePlacements.localPathRef,
+    providerVersion:storageProviderConfigs.updatedAt, checksum:storagePlacements.checksum, size:storagePlacements.sizeBytes}).from(storagePlacements)
     .innerJoin(fileRecords, and(eq(fileRecords.id,storagePlacements.fileRecordId),eq(fileRecords.organizationId,org)))
     .innerJoin(storageProviderConfigs, and(eq(storageProviderConfigs.id,storagePlacements.providerConfigId),eq(storageProviderConfigs.organizationId,org)))
-    .where(and(eq(storagePlacements.objectKey,key), inArray(fileRecords.lifecycleState,['stored_hot','stored_warm','stored_cold']),
+    .where(and('originalId' in source ? eq(fileRecords.id,source.originalId) : eq(storagePlacements.objectKey,source.key), inArray(fileRecords.lifecycleState,['stored_hot','stored_warm','stored_cold']),
+      or(isNotNull(storagePlacements.objectKey),isNotNull(storagePlacements.localPathRef)),
       inArray(storageProviderConfigs.status,['configured','validated']), eq(storagePlacements.placementRole,'canonical'), eq(storagePlacements.placementState,'active'),
-      bucket ? eq(storagePlacements.bucket,bucket) : undefined, providerConfigId ? eq(storagePlacements.providerConfigId,providerConfigId) : undefined)).limit(2);
+      'bucket' in source && source.bucket ? eq(storagePlacements.bucket,source.bucket) : undefined, 'providerConfigId' in source && source.providerConfigId ? eq(storagePlacements.providerConfigId,source.providerConfigId) : undefined)).limit(2);
   const rows = await (tx ? selection.for('share') : selection);
-  return rows.length === 1 ? rows[0].id : null;
+  return rows.length === 1 && (rows[0].key?.trim() || rows[0].local?.trim()) ? rows[0] : null;
 }

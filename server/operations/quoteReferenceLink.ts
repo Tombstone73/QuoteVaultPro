@@ -3,7 +3,8 @@ import { z } from 'zod';
 import { assetLinks, assets, fileRecords, quoteAttachments } from '@shared/schema';
 import { and, eq } from 'drizzle-orm';
 import { quoteFileAccess } from '@shared/quoteFileAccess';
-import { exactLegacyOriginalId } from '../services/storage/legacyOriginalLocation';
+import { exactLegacyOriginalId, ownedCanonicalPlacement } from '../services/storage/legacyOriginalLocation';
+import { hasCurrentStaffMembership } from './currentStaffMembership';
 import { isEpsArtwork } from '@shared/artworkPreview';
 import { defaultNewProductionArtworkAllocation } from '@shared/artworkAllocation';
 import { defineStaffProtected, StaffOperationError, type StaffOperationActor, type StaffOperationRegistry, type StaffOperationTransaction } from './index';
@@ -61,17 +62,20 @@ const storedInput = input.omit({fileUrl:true}).extend({originalId:id});
 async function storedOriginal(actor:StaffOperationActor,i:z.infer<typeof storedInput>,tx?:StaffOperationTransaction) {
   if (actor.sourceContext?.activeAttachmentIds.length) throw new StaffOperationError(409,'Cannot substitute a stored original for the selected document');
   await quoteArtworkScope({...i,organizationId:actor.organizationId},tx,true);
+  if (!await hasCurrentStaffMembership(actor,tx)) throw new StaffOperationError(403,'Current staff access required');
+  const placement=await ownedCanonicalPlacement(actor.organizationId,{originalId:i.originalId},tx);
+  if (!placement) throw new StaffOperationError(404,'No unique accessible canonical original');
   const query=(tx??db).select().from(fileRecords).where(and(eq(fileRecords.organizationId,actor.organizationId),eq(fileRecords.id,i.originalId))).limit(1);
   const [file]=await (tx?query.for('share'):query);
   if (!file || !['stored_hot','stored_warm','stored_cold'].includes(file.lifecycleState)) throw new StaffOperationError(404,'Original unavailable');
   if ((i.originalFilename??i.fileName)!==file.originalFilename || (i.fileSize!=null && i.fileSize!==file.sizeBytes) || (i.mimeType && i.mimeType!==file.mimeType) || isEpsArtwork(file.originalFilename,file.mimeType) || isEpsArtwork(i.fileName,i.mimeType)) throw new StaffOperationError(409,'Original metadata differs or requires validated upload');
-  return file;
+  return {file, placementRevision:createHash('sha256').update(JSON.stringify(placement)).digest('hex')};
 }
-export const linkStoredQuoteOriginal=defineStaffProtected({id:'documents.linkStoredQuoteOriginal',version:'1',description:'Link an existing tenant-owned stored original by ID; no copy or external retrieval.',input:storedInput,
+export const linkStoredQuoteOriginal=defineStaffProtected({id:'documents.linkStoredQuoteOriginal',version:'2',description:'Link an existing tenant-owned stored original by ID; no copy or external retrieval.',input:storedInput,
   available:()=>true,authorize:()=>{},transports:quoteReferenceLink.transports,effects:['Reuse the stored original. Line artwork receives quantity one and a primary asset relationship.'],
   async authorizeReceipt(actor,i,tx){await quoteArtworkScope({...i,organizationId:actor.organizationId},tx);},
-  async preview(actor,i,tx){const f=await storedOriginal(actor,i,tx);const details={...i,sourceKind:'canonical',filename:f.originalFilename,mimeType:f.mimeType,sizeBytes:f.sizeBytes,storedChecksum:f.checksum,bytesVerified:false};return {summary:`Link stored ${f.originalFilename}`,details,revision:JSON.stringify(details)};},
-  async execute(actor,i,tx){const file=await storedOriginal(actor,i,tx);return linkCanonicalQuoteArtwork(tx,{...i,organizationId:actor.organizationId,userId:actor.userId,userName:actor.email},file.id,{...file,bucket:null,storedFilename:null,extension:null});},
+  async preview(actor,i,tx){const {file:f,placementRevision}=await storedOriginal(actor,i,tx);const details={...i,sourceKind:'canonical',filename:f.originalFilename,mimeType:f.mimeType,sizeBytes:f.sizeBytes,storedChecksum:f.checksum,bytesVerified:false};return {summary:`Link stored ${f.originalFilename}`,details,revision:createHash('sha256').update(JSON.stringify([details,placementRevision])).digest('hex')};},
+  async execute(actor,i,tx){const {file}=await storedOriginal(actor,i,tx);return linkCanonicalQuoteArtwork(tx,{...i,organizationId:actor.organizationId,userId:actor.userId,userName:actor.email},file.id,{...file,bucket:null,storedFilename:null,extension:null});},
 });
 
 // Parse the entire legacy body, not just selected fields: a link may never silently
