@@ -238,7 +238,9 @@ export function createUiEventAnalyzer({source,routes,clientFiles}) {
         const imp=plugin(n.expression);if(imp?.spec==='react'&&imp.name==='useCallback'&&n.arguments.length===2)return invoke(pointer(n.arguments[0],env),args);
         if(ts.isPropertyAccessExpression(n.expression)&&n.expression.name.text==='handleSubmit'&&ts.isIdentifier(n.expression.expression)){
           const f=decl(n.expression.expression);if(f&&constant(f)&&isHook(f.initializer,'react-hook-form','useForm')){
-            owner('form-submit',n,{form:at(f)});if(n.arguments.length>=1&&n.arguments.length<=2){for(const callback of n.arguments)invoke(pointer(callback,env),[]);
+             // The invalid callback is an alternative, not a second effect of
+             // a successful submission. Only the MAY traversal follows both.
+             owner('form-submit',n,{form:at(f)});if(n.arguments.length===1){invoke(pointer(n.arguments[0],env),[]);
               if(!f.initializer.arguments.length&&uses(f).every(v=>{const access=v.parent,call=access.parent;if(!ts.isPropertyAccessExpression(access)||access.expression!==v||!ts.isCallExpression(call)||call.expression!==access)return false;return call===n||access.name.text==='register'&&call.arguments.length===1&&ts.isStringLiteralLike(call.arguments[0]);})){effects.push({kind:'event-control',at:at(n),method:'bounded form validation and submit'});return;}
             }fail(n,'form validation, subscriptions or submit result not closed');
           }
@@ -360,7 +362,21 @@ export function createUiEventAnalyzer({source,routes,clientFiles}) {
         if(ts.isBlock(n)){for(const s of n.statements){visit(s,env,trail);if(ts.isReturnStatement(s)||ts.isThrowStatement(s))break;}return;}
         if(ts.isIfStatement(n)||ts.isConditionalExpression(n)){const cond=n.expression??n.condition;visit(cond,env,trail);if(cond.kind!==ts.SyntaxKind.FalseKeyword)visit(n.thenStatement??n.whenTrue,env,trail);if(cond.kind!==ts.SyntaxKind.TrueKeyword)visit(n.elseStatement??n.whenFalse,env,trail);return;}
         if(!ts.isCallExpression(n)){ts.forEachChild(n,c=>visit(c,env,trail));return;}
-        const args=n.arguments.map(a=>pointer(a,env));fieldOwner(n.expression);for(const a of n.arguments)visit(a,env,trail);
+         const args=n.arguments.map(a=>pointer(a,env));fieldOwner(n.expression);for(const a of n.arguments)visit(a,env,trail);
+         // Field edits feed form state, not necessarily a submitted operation. Keep
+         // the exact form and its consumers as MAY evidence only.
+         const access=n.expression;
+         if(ts.isPropertyAccessExpression(access)&&access.name.text==='setValue'&&ts.isIdentifier(access.expression)&&n.arguments.length>=2&&ts.isStringLiteralLike(n.arguments[0])){
+           const form=decl(access.expression);
+           if(form&&constant(form)&&isHook(form.initializer,'react-hook-form','useForm')&&confinedObject(form)){
+             const field=n.arguments[0].text,consumers=[];
+             for(const use of uses(form)){const p=use.parent,call=p.parent;
+               if(!ts.isPropertyAccessExpression(p)||!ts.isCallExpression(call)||call.expression!==p)continue;
+               if(p.name.text==='handleSubmit'||['watch','getValues'].includes(p.name.text)&&(!call.arguments.length||ts.isStringLiteralLike(call.arguments[0])&&call.arguments[0].text===field))consumers.push({kind:p.name.text,at:at(call)});
+             }
+             owner('form-field-write',n,{form:at(form),field,consumers,outcome:'not witnessed'});
+           }
+         }
         const t=attempt(()=>value(pointer(n.expression,env)));if(!t)return;const f=t.node,imp=plugin(f);
         const native=ts.isIdentifier(f)&&f.text==='fetch'&&!decl(f)&&ts.isExternalModule(f.getSourceFile());
         if(native||wrapper(imp?.sf)&&['apiRequest','apiFetch','apiFetchBlob'].includes(imp.name)){

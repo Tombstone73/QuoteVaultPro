@@ -63,6 +63,21 @@ test('form field and focus owners are recorded without claiming a business outco
   const focus=`import {useRef} from 'react';function V(){const ref=useRef(null);return <><input ref={ref} onFocus={save}/><button onClick={()=>ref.current?.focus()}/></>}`;
   const [k,proof]=analyze(focus);assert.equal(k,'unresolved-event');assert.equal(proof.ownership.find(e=>e.kind==='focus-ref').targets[0].tag,'input');
 });
+test('invalid-submit callback is an alternative, not unconditional request proof',()=>{
+  const request="()=>fetch('/api/jobs/45/run',{method:'POST'})";
+  for(const callbacks of [`()=>{},${request}`,`${request},()=>{}`]){
+    const s=`import {useForm} from 'react-hook-form';function V(){const f=useForm();return <form onSubmit={f.handleSubmit(${callbacks})}/>}`;
+    const [kind,proof]=analyze(s,{event:'onSubmit'});assert.equal(kind,'unresolved-event');assert.ok(proof.ownership.some(e=>e.kind==='possible-request'));
+  }
+});
+test('staff adjust-inventory field gestures retain form, submit and field-specific consumers only',()=>{
+  const source=fs.readFileSync(new URL('../../client/src/components/AdjustInventoryForm.tsx',import.meta.url),'utf8');
+  const edge=(src,first)=>{const [kind,proof]=analyze(src,{event:'onValueChange',first});assert.equal(kind,'unresolved-event');return proof.ownership.find(e=>e.kind==='form-field-write');};
+  for(const [first,field] of [[true,'adjustmentMode'],[false,'reason']]){
+    const e=edge(source,first);assert.equal(e.field,field);assert.equal(e.outcome,'not witnessed');assert.deepEqual(new Set(e.consumers.map(c=>c.kind)),new Set(['watch','getValues','handleSubmit']));
+  }
+  for(const changed of [source.replace('"react-hook-form"','"./other"'),source.replace('form.setValue("reason"','form.setValue(dynamic'),source.replace('const reason =','form.setValue = other; const reason =')])assert.equal(edge(changed,false),undefined);
+});
 test('conditional requests retain candidates, not credit; dead nested callbacks do not become effects',()=>{
   const v="function V({id,ready}){return <button onClick={()=>{if(ready)fetch(`/api/jobs/${id}/run`,{method:'POST',body:id});const later=()=>fetch('/api/dead');}}/>}";
   const [k,p]=analyze(v);assert.equal(k,'unresolved-event');const sites=p.ownership.filter(e=>e.kind==='possible-request');assert.equal(sites.length,1);assert.equal(sites[0].urlPattern,'/api/jobs/{dynamic}/run');assert.equal(sites[0].candidates[0].registration,route.at);assert.ok(sites[0].body);
