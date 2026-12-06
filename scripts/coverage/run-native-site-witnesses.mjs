@@ -28,7 +28,16 @@ try {
   // 0037_invoice_email_tracking_and_reminders.sql: conflict target for the native settings writer.
   run('psql',['-d',url,'-X','-v','ON_ERROR_STOP=1','-c','CREATE UNIQUE INDEX IF NOT EXISTS invoice_reminder_settings_organization_id_uidx ON invoice_reminder_settings (organization_id)']);
   delete env.DATABASE_URL;env.TEST_DATABASE_URL=url;
-  if(['--direct-path-inbound','--direct-path-prepress'].includes(process.argv[2])){
+  if(process.argv[2]==='--configured-chatgpt'){
+    if(!/^[0-9a-f]{64}$/.test(process.argv[3]??''))throw Error('Invalid configured mount challenge');
+    // Migration 0084's conflict target is not part of db:push's schema projection.
+    run('psql',['-d',url,'-X','-v','ON_ERROR_STOP=1','-c','CREATE UNIQUE INDEX IF NOT EXISTS organization_ai_settings_org_uidx ON organization_ai_settings (org_id)']);
+    run('psql',['-d',url,'-X','-v','ON_ERROR_STOP=1','-f','server/db/migrations_v2/0286_chatgpt_revoke_submissions.sql']);
+    env.PH_CONFIGURED_SITE_OUTPUT=path.join(scratch,'configured.json');
+    run(process.execPath,['node_modules/jest/bin/jest.js','--config','jest.local-postgres.config.js','--runInBand','--runTestsByPath','server/tests/chatGptRevoke.postgres.integration.ts']);
+    if(nativeSiteSourceDigest()!==sourceDigest)throw Error('Configured mount sources changed during run');
+    process.stdout.write(JSON.stringify({challenge:process.argv[3],sourceDigest,rows:JSON.parse(readFileSync(env.PH_CONFIGURED_SITE_OUTPUT,'utf8'))}));
+  }else if(['--direct-path-inbound','--direct-path-prepress'].includes(process.argv[2])){
     // db:push does not recreate the migration-defined inbound conflict targets.
     for(const f of ['0104_inbound_email_trust_rules.sql','0245_inbound_email_import_recovery.sql','0246_inbound_gmail_acknowledgements.sql']){
       const sql=readFileSync(path.join(cwd,'server/db/migrations_v2',f),'utf8');

@@ -6,6 +6,7 @@ import {census} from './staff-surface.mjs';
 import {compare,linkUi,normalRegistration} from './check-staff-surface.mjs';
 import {checkSemantic,semanticInventory} from './semantic-inventory.mjs';
 import {ownerGaps,reviewedExclusions} from './strict-owner-gap.mjs';
+import {freshConfiguredChatGpt} from './configured-chatgpt.mjs';
 
 const root=fileURLToPath(new URL('../../',import.meta.url));
 // Run the actual producer. Never accept caller-supplied receipts or use evidence
@@ -16,6 +17,13 @@ const inventoryDigest=checkSemantic(inventory,null,'write').inventoryDigest;
 if(integrityErrors.length||inventory.errors.length)throw Error([...integrityErrors,...inventory.errors].join('\n'));
 const tx=freshNativeSiteProof({inventory,inventoryDigest,mounted});if(nativeSiteSourceDigest()!==startDigest)throw Error('Source changed between census and native transaction evidence');
 const {summary,rows:detail,unresolvedUi,compositions}=ownerGaps(inventory,rows,ui,mounted,tx);
+const configured=freshConfiguredChatGpt(inventory,mounted,startDigest);
+for(const proof of configured){
+  const sites=detail.filter(r=>r.at===proof.at&&r.transport===proof.transport&&r.semanticIds.includes(proof.semanticId));
+  if(sites.length!==1||sites[0].declared.length||sites[0].verified.length)throw Error('Configured proof does not match a unique standard-mount gap');
+  sites[0].configuredMount=proof;
+}
+summary.configuredDevScenarios=configured.length; // Neither standard-mount declarations nor unconditional closure.
 summary.inventoryDigest=inventoryDigest;summary.sourceDigest=startDigest;summary.rawRouteFailures=compare(source,mounted).errors.length;summary.strictRouteFailures=errors.length;
 summary.platformAuthoritySites=mounted.platformAuthority.length;
 const bucket=category=>category==='resolve wrapper then prove native effect'?'wrapper':category==='source contains native registry call: target, validation, result or persistence not proven'?'registry-call':null;

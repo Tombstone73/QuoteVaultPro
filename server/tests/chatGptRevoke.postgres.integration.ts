@@ -13,7 +13,7 @@ import { createCleanCapabilityGateway } from '../services/assistant/cleanCapabil
 import { withOperationalEventScope } from '../services/operationalDependencyEvents';
 import { dispatchNativeGoFixture } from './helpers/nativeGoFixture';
 import { tenantContext } from '../tenantContext';
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 
 const root = '/api/ai/connections/chatgpt', operation = 'chatgpt.revoke_connection';
 const org = randomUUID(), user = randomUUID(), actor = { organizationId: org, userId: user, organizationRole: 'admin', permissions: [...resolveOrganizationRoleAuthority('admin').grants] };
@@ -29,6 +29,10 @@ const list = jest.fn(async () => ({data: [org,otherOrg].map(o=>({consent_request
 const send = jest.fn(async () => {});
 jest.unstable_mockModule('../services/mcp/oryDevOAuth', () => ({ oryDevApi: () => ({ listOAuth2ConsentSessions: list, revokeOAuth2ConsentSessions: send }), trustedChatGptClient: () => true, validChatGptRequest: () => false, safeOryRedirect: () => null }));
 const app = express(); app.use(express.json());
+const allocations = new WeakMap<object,string>(), reached = new Map<string,string>();
+app.use((req,res,next)=>{res.once('finish',()=>{
+  const at=allocations.get(req.route); if(at && res.statusCode===200) reached.set(`${req.method} ${req.route.path}`,at);
+});next();});
 const pass: express.RequestHandler = (_r,_s,next) => next();
 app.use((req,_res,next) => { Object.assign(req,{ sessionID, isAuthenticated:()=>true, user:{id:signedIn,accountType:'INTERNAL_USER'} }); next(); });
 const middleware = { isAuthenticated:pass,tenantContext,requireOrgOwnerAdmin:pass };
@@ -40,8 +44,12 @@ beforeAll(async () => {
   Object.assign(process.env,env,{MCP_DEV_ENABLED:'false'});
   const disabled=express(); registerChatGptConnectionRoutes(disabled,tenantContext);
   await request(disabled).get(root+'/status').expect(404);
-  expect(staffOperationsFor(disabled).kindOf(operation)).toBeUndefined();
-  Object.assign(process.env,env); registerChatGptConnectionRoutes(app,tenantContext);
+  for(const path of ['/revoke','/revoke/input']) await request(disabled).post(root+path).send({}).expect(404);
+  expect(await staffOperationsFor(disabled).discover(actor)).toEqual([]);
+  Object.assign(process.env,env);
+  const router=express.Router as any,original=router.route;
+  router.route=function(this:any,...args:any[]) {const route=original.apply(this,args),at=new Error().stack?.replaceAll('\\','/').match(/\/(server\/routes\/chatGptConnection\.routes\.ts:\d+):\d+/)?.[1];if(at) allocations.set(route,at);return route;};
+  try {registerChatGptConnectionRoutes(app,tenantContext);} finally {router.route=original;}
   process.env.SESSION_SECRET = randomUUID();
   await db.insert(organizations).values({id:org,slug:org,name:'Revoke test'});
   await db.insert(users).values({id:user,email:`${user}@test.invalid`});
@@ -116,8 +124,17 @@ test('configured staff URLs: safe status, attended input only, identical native 
     const {data}=statusResponse.body;
     expect(read.mock.calls).toEqual([[readId,expect.objectContaining({userId:user,organizationId:org}),{}]]);
     const {csrfToken,...publicStatus}=data;
+    expect(Object.keys(publicStatus).sort()).toEqual(['authorizationGranted','lastRevocation','pluginInstallation','providerConfigured','resource','scope']);
+    expect(typeof csrfToken).toBe('string');
     expect((await registry.readWithReceipt(readId,actor,{})).data).toEqual(publicStatus);
     const post=(path:string,from=origin)=>request(app).post(path).set('origin',from).set('x-chatgpt-revoke-csrf',csrfToken).send({});
+    await db.update(userOrganizations).set({role:'member'}).where(eq(userOrganizations.userId,peer)); signedIn=peer;
+    try {
+      await request(app).get(statusPath).expect(403);
+      for(const path of [capturePath,revokePath]) await post(path).expect(403);
+      const member={...actor,userId:peer,organizationRole:'member',permissions:[...resolveOrganizationRoleAuthority('member').grants]};
+      expect((await registry.discover(member)).some(o=>o.id.startsWith('chatgpt.'))).toBe(false);
+    } finally {signedIn=user;await db.update(userOrganizations).set({role:'admin'}).where(eq(userOrganizations.userId,peer));}
     for (const path of [capturePath,revokePath]) {
       await post(path,'https://other.invalid').expect(403);
       sessionID='different-session'; await post(path).expect(403); sessionID='fixture-session';
@@ -126,6 +143,8 @@ test('configured staff URLs: safe status, attended input only, identical native 
     }
     const captureResponse=await post(capturePath).expect(200);
     const captured=captureResponse.body.data;
+    await expect(registry.preview(operation,actor,{...captured,grantId:grant})).rejects.toThrow();
+    await expect(registry.read(readId,actor,{organizationId:otherOrg})).rejects.toThrow();
     expect(Object.keys(captured)).toEqual(['handle']); expect(write).not.toHaveBeenCalled(); expect(send).not.toHaveBeenCalled(); expect(await submitCount()).toBe(before);
     const captureEvidence={transport:`POST ${capturePath}`,mount:'configured DEV',httpStatus:captureResponse.status,operation:write.mock.calls[0]?.[0]??null,result:'private input delivery',deliveredFields:Object.keys(captured),submissions:await submitCount()-before,revocations:send.mock.calls.length};
     for(const forbidden of [{...actor,userId:peer},{...actor,organizationId:otherOrg}]) await expect(registry.preview(operation,forbidden,captured)).rejects.toThrow(/unavailable/i);
@@ -146,6 +165,9 @@ test('configured staff URLs: safe status, attended input only, identical native 
     const observations=[{transport:`GET ${statusPath}`,mount:'configured DEV',httpStatus:statusResponse.status,operation:read.mock.calls[0][0],result:'same public status; CSRF only in native response'},captureEvidence,
       {transport:`POST ${revokePath}`,mount:'configured DEV',httpStatus:revokeResponse.status,operation:write.mock.calls[1][0],confirmedGoOperation:write.mock.calls[0][0],submissionsPerPath:[await submitCount()-before-goRows,goRows],revocationsPerPath:[send.mock.calls.length-goCalls,goCalls]}];
     expect(observations).toEqual(readFileSync('scripts/coverage/chatgpt-connection.evidence.jsonl','utf8').trim().split('\n').map(line=>JSON.parse(line)));
+    if(process.env.PH_CONFIGURED_SITE_OUTPUT) writeFileSync(process.env.PH_CONFIGURED_SITE_OUTPUT, JSON.stringify(observations.map(o=>{
+      const at=reached.get(o.transport);expect(at).toMatch(/^server\/routes\/chatGptConnection\.routes\.ts:\d+$/);return {...o,at};
+    })),{flag:'wx'});
   } finally { read.mockRestore(); write.mockRestore(); }
 });
 
