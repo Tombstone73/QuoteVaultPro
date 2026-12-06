@@ -88,6 +88,8 @@ type Read<S extends Schema> = Policy<S> & {
   projectForDispatch?(actor: StaffOperationActor, data: unknown): unknown;
   evidence?: ReadEvidencePolicy;
   pureReadFields?: PureReadFields;
+  /** This read must not release a result to chat unless it can be reauthorized. */
+  requiresHistory?: boolean;
   /** Reduced DTO safe for bounded continuation after verifying its native receipt. */
   retainProjection?: boolean;
   /** Single-record result with a canonical staff link; null means the record was not visible. */
@@ -151,6 +153,11 @@ function checkSchema(schema: z.ZodTypeAny, root = false): void {
   throw new Error(`Unsupported staff operation input type: ${schema._def.typeName}`);
 }
 
+function operationInputSchema(op: Operation, actor: StaffOperationActor) {
+  const schema = op.kind === 'read' ? op.dispatchInput?.(actor) : op.inputForActor?.(actor);
+  return zodToJsonSchema(schema ?? op.input);
+}
+
 function summary(op: Operation) {
   return { id: op.id, kind: op.kind, description: op.description, effects: op.kind === 'protected' ? [...op.effects] : [] };
 }
@@ -201,6 +208,7 @@ export class StaffOperationRegistry {
         return read.projectForDispatch ? read.projectForDispatch(a,data) : data;
       })};
     }
+    if (op.kind === 'read' && op.requiresHistory && !op.evidence) throw new Error(`Missing history policy for ${op.id}`);
     if (!/^[a-z][a-zA-Z0-9_.-]*$/.test(op.id) || !op.description.trim()) throw new Error('Invalid staff operation metadata');
     if (this.operations.has(op.id)) throw new Error(`Duplicate staff operation: ${op.id}`);
     checkSchema(op.input, true);
@@ -239,6 +247,17 @@ export class StaffOperationRegistry {
   }
 
   async discover(actor: StaffOperationActor, ids?: readonly string[], query = '') {
+    return this.authorizedCatalog(actor, ids, query);
+  }
+
+  async discoverPage(actor: StaffOperationActor, options: { query?: string; ids?: readonly string[]; offset?: number; limit?: number }) {
+    const visible = await this.authorizedCatalog(actor, options.ids, options.query);
+    const offset = options.offset ?? 0;
+    const page = visible.slice(offset, options.limit === undefined ? undefined : offset + options.limit);
+    return { total: visible.length, page: page.map(entry => ({...entry, inputSchema: operationInputSchema(this.operations.get(entry.id)!, actor)})) };
+  }
+
+  private async authorizedCatalog(actor: StaffOperationActor, ids?: readonly string[], query = '') {
     requireActor(actor);
     if (this.checkMembership && !await this.checkMembership(actor)) return [];
     const visible = [];
@@ -272,8 +291,7 @@ export class StaffOperationRegistry {
 
   async inspect(id: string, actor: StaffOperationActor) {
     const op = await this.lookup(id, actor);
-    const schema = op.kind === 'read' ? op.dispatchInput?.(actor) : op.inputForActor?.(actor);
-    return { ...summary(op), inputSchema: zodToJsonSchema(schema ?? op.input), choices: await op.choices?.(actor) ?? {} };
+    return { ...summary(op), inputSchema: operationInputSchema(op, actor), choices: await op.choices?.(actor) ?? {} };
   }
 
   private async receiptAccess(id: string, actor: StaffOperationActor, snapshot: StaffOperationPreview, tx?: StaffOperationTransaction) {
@@ -328,7 +346,7 @@ export class StaffOperationRegistry {
       const projection=readProjectionSchema.parse(op.evidence.capture(data,raw,actor)), version=op.evidence.version;
       receipt=readReceiptSchema.parse({version,projection,binding:fingerprint([actor.organizationId,actor.userId,id,version,projection])});
     } catch {
-      if (op.evidence.requireReceipt) throw new StaffOperationError(422,'This projection cannot be verified for conversation history. Use the browser view.');
+      if (op.evidence.requireReceipt || op.requiresHistory) throw new StaffOperationError(422,'This projection cannot be verified for conversation history. Use the browser view.');
     }
     const record = op?.kind === 'read' && op.recordLink ? (data == null ? null : op.recordLink(data)) : undefined;
     const links=op?.kind==='read' && op.sourceLinks ? op.sourceLinks(data,raw as Record<string,unknown>).slice(0,10) : undefined;

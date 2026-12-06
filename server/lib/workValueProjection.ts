@@ -10,6 +10,8 @@ export type WorkValueFilters = {
   dateTo?: string;
   search?: string;
   page: number;
+  sortBy?: 'value_desc';
+  limit?: number;
 };
 export type WorkValueRow = {
   id: string;
@@ -110,7 +112,8 @@ export function filterActiveWorkValueRows(rows: readonly WorkValueRow[], filters
     if (search && ![row.orderNumber, row.customerName, row.poNumber, row.jobLabel, row.lineDescription]
       .some((value) => value?.toLowerCase().includes(search))) return false;
     return true;
-  }).sort((a, b) => (dueDay(a.dueDate) ?? "9999-12-31").localeCompare(dueDay(b.dueDate) ?? "9999-12-31")
+  }).sort((a, b) => (filters.sortBy === 'value_desc' ? b.valueCents - a.valueCents : 0)
+    || (dueDay(a.dueDate) ?? "9999-12-31").localeCompare(dueDay(b.dueDate) ?? "9999-12-31")
     || (a.orderNumber ?? "").localeCompare(b.orderNumber ?? "", undefined, { numeric: true })
     || a.id.localeCompare(b.id));
 }

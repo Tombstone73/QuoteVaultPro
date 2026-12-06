@@ -1,4 +1,4 @@
-import {createHash} from 'node:crypto';
+import {createCipheriv, createDecipheriv, createHash, createHmac, randomBytes} from 'node:crypto';
 import {z} from 'zod';
 import type {StaffOperationActor} from './index';
 
@@ -67,6 +67,32 @@ export function fingerprint(value:unknown, maxBytes = 512_000) {
   const json=JSON.stringify(value, (_key,v)=>v && typeof v==='object' && !Array.isArray(v) ? Object.fromEntries(Object.keys(v).sort().map(k=>[k,v[k]])) : v);
   if (typeof json!=='string' || Buffer.byteLength(json)>maxBytes) throw new Error('Unverifiable projection');
   return createHash('sha256').update(json).digest('hex');
+}
+
+/** Exact replay for native reads whose validated filters include private text. */
+export function sealedReadEvidence<S extends z.ZodTypeAny>(operation: string, schema:S,
+  reload:(actor:StaffOperationActor,input:z.output<S>)=>Promise<unknown>):ReadEvidencePolicy {
+  const key = () => {
+    const secret = process.env.SESSION_SECRET;
+    if (!secret?.trim()) throw new Error('Read receipt sealing unavailable');
+    return createHmac('sha256', secret).update('native-read-receipt:v1').digest();
+  };
+  const binding = (actor: StaffOperationActor) => Buffer.from(JSON.stringify([operation,actor.organizationId,actor.userId]));
+  return {version:1,capture(result,input,actor) {
+    if (!actor) throw new Error('Read receipt requires an actor');
+    const iv = randomBytes(12), cipher = createCipheriv('aes-256-gcm',key(),iv);
+    cipher.setAAD(binding(actor));
+    const payload = JSON.stringify({input:schema.parse(input),digest:fingerprint(result)});
+    const data = Buffer.concat([cipher.update(payload,'utf8'),cipher.final()]);
+    return {view:4,rows:[],sealedPreview:Buffer.concat([iv,cipher.getAuthTag(),data]).toString('base64url')};
+  },async reauthorize(actor,{view,rows,sealedPreview}) {
+    if (view!==4 || rows.length || !sealedPreview) return false;
+    const data = Buffer.from(sealedPreview,'base64url');
+    const cipher = createDecipheriv('aes-256-gcm',key(),data.subarray(0,12));
+    cipher.setAAD(binding(actor)); cipher.setAuthTag(data.subarray(12,28));
+    const {input,digest}=z.object({input:schema,digest:hash}).strict().parse(JSON.parse(Buffer.concat([cipher.update(data.subarray(28)),cipher.final()]).toString('utf8')));
+    return fingerprint(await reload(actor,input))===digest;
+  }};
 }
 
 /** Native list owners supply the current scoped projection query. Never capture rows omitted by pagination as if they had been checked. */

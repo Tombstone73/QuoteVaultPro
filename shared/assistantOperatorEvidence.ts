@@ -2,7 +2,7 @@
  * API or an execution contract. Never put raw documents or plan tokens here. */
 export type NativeHistoryCheck =
   | { kind: 'blocked' } | {kind: 'catalog'; digest: string}
-  | {kind: 'catalogEntries'; entries: {id:string; digest:string}[]}
+  | {kind: 'catalogEntries'; entries: {id:string; digest:string}[]; includesSchemas?:true}
   | {kind:'nativeRead'; operation:string; receipt:unknown}
   | { kind: 'review'; operation: string; proposalId: string }
   | { kind: 'inspect'; operation: string; digest: string };

@@ -14,7 +14,7 @@ const discover = z.object({ query: z.string().max(120).optional(), offset: z.num
 const inspect = z.object({ operation: name }).strict();
 const dispatch = inspect.extend({ arguments: z.record(z.unknown()) });
 const doors = [
-  { name: 'application.discover', description: 'Find authorized reads and review-only preparations by domain, name or description. Omit query to browse; use nextOffset for more.', inputSchema: readInputJsonSchema(discover) },
+  { name: 'application.discover', description: 'Find authorized native reads and preparations with their input schemas. Use a targeted query and nextOffset for more; inspect only if you need deeper details or choices.', inputSchema: readInputJsonSchema(discover) },
   { name: 'application.inspect', description: 'Inspect one operation by exact name for business inputs, choices and review requirements. Inspection does not run it.', inputSchema: readInputJsonSchema(inspect) },
   { name: 'application.dispatch', description: 'Call an authorized read or prepare a review by exact operation name, with business arguments matching its inspected schema. Cannot execute GO.', inputSchema: readInputJsonSchema(dispatch) },
 ];
@@ -62,14 +62,10 @@ export function createCleanCapabilityGateway(options: {
         const parsed = discover.safeParse(args);
         if (!parsed.success) return rejected;
         const { query = '', offset = 0, limit = 20 } = parsed.data;
-        const { discovered, entries } = await listAuthorizedStaffOperations(actor, staff, query);
-        const total = entries.length;
-        const page = entries.slice(offset, offset + limit);
-        if (staff) {
-          const ids = new Set(page.map(match => match.name));
-          options.recordHistoryCheck?.(captureCatalogCheck(discovered.filter(op => ids.has(op.id))));
-        }
-        return success({ operations: page, total, nextOffset: offset + limit < total ? offset + limit : null });
+        const {page,total} = await staff?.discoverPage(actor,{query,offset,limit}) ?? {page:[],total:0};
+        if (staff) options.recordHistoryCheck?.(captureCatalogCheck(page,true));
+        const operations = page.map(op => ({name:op.id,kind:op.kind==='read'?'read':'preparation',description:op.description,inputSchema:op.inputSchema}));
+        return success({ operations, total, nextOffset: offset + limit < total ? offset + limit : null });
       }
       if (toolName !== 'application.inspect' && toolName !== 'application.dispatch') return rejected;
       if (staff && typeof args.operation === 'string' && staff.kindOf(args.operation)) {

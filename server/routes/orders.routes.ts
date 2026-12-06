@@ -7171,7 +7171,8 @@ export async function registerOrderRoutes(
         }
     });
 
-    const orderLineList=defineStaffRead({...orderLineReadScope,id:'orders.lineItems',description:'Read the ordered staff line list with effective prices, active product versions and accepted components.',input:z.object({orderId:z.string().min(1)}).strict(),transports:[{method:'GET',path:'/api/orders/:orderId/line-items'}],async read({organizationId},{orderId}){
+    const orderLineList=defineStaffRead({...orderLineReadScope,id:'orders.lineItems',description:'Read the ordered staff line list with effective prices, active product versions and accepted components.',input:z.object({orderId:z.string().min(1)}).strict(),transports:[{method:'GET',path:'/api/orders/:orderId/line-items'}],requiresHistory:true,pureReadFields:{orderId:'uuid'},
+        sourceLinks: (_data,{orderId})=>[{entityType:'order',entityId:String(orderId),label:'Order line items',href:`/orders/${encodeURIComponent(String(orderId))}`}],async read({organizationId},{orderId}){
             const [order] = await db
                 .select({ id: orders.id })
                 .from(orders)
@@ -7198,7 +7199,7 @@ export async function registerOrderRoutes(
                     eq(orderLineItemComponents.organizationId, organizationId),
                     eq(orderLineItemComponents.orderId, orderId),
                     eq(orderLineItemComponents.status, 'ACCEPTED')
-                ));
+                )).orderBy(orderLineItemComponents.id);
 
             const byLineItemId = new Map<string, any[]>();
             for (const c of components) {

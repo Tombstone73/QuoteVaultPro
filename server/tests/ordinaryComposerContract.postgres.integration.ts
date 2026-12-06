@@ -17,6 +17,7 @@ import { registerAiFoundationRoutes } from '../routes/aiFoundation.routes';
 import { registerAccountsReceivableReportRoutes } from '../routes/accountsReceivableReport.routes';
 import { registerProcurementRoutes } from '../routes/procurement.routes';
 import { registerOrderRoutes } from '../routes/orders.routes';
+import { registerSystemRoutes } from '../routes/system.routes';
 import { registerCatalogMigrationLabRoutes } from '../routes/catalogMigrationLab.routes';
 import { AssistantService } from '../services/assistant/assistantService';
 import type { AssistantOperatorDecisionProvider } from '../services/assistant/operatorRuntime';
@@ -47,6 +48,7 @@ beforeAll(async () => {
   registerAiFoundationRoutes(app, { ...guards, requireOrgOwnerAdmin: manager });
   registerAccountsReceivableReportRoutes(app, guards);
   registerProcurementRoutes(app, guards, async () => { throw Error('Unexpected email'); });
+  registerSystemRoutes(app, guards);
   await registerOrderRoutes(app, guards);
   const repository = new DrizzleAssistantRepository();
   const service = new AssistantService(repository, { getCapabilities: async () => ({ enabled: true, toolsEnabled: true, providerConfigured: true }) },
@@ -83,6 +85,68 @@ async function reviewed(url: string, message: string, operation: string, attachm
   await confirm().set(signed(other)).expect(409);
   return { confirm, planId:plan.id, snapshot: card.proposal.snapshot, assertReload };
 }
+
+test('ordinary chat discovers ranked order schemas and reopens a scoped answer for both value metrics', async () => {
+  // This suite runs without a deployment's session secret.
+  const priorSecret = process.env.SESSION_SECRET;
+  process.env.SESSION_SECRET = priorSecret || 'isolated-ranked-read-fixture';
+  try {
+  const [buyer] = await db.insert(s.customers).values({organizationId:org,companyName:'Ranking fixture'}).returning();
+  const [product] = await db.insert(s.products).values({organizationId:org,name:'Ranking fixture',description:'Print'}).returning();
+  const [pill] = await db.insert(s.orderStatusPills).values({organizationId:org,stateScope:'open',key:'in_production',name:'In Production'}).returning();
+  const orders = await db.insert(s.orders).values(Array.from({length:52},(_,i)=>({
+    organizationId:org,customerId:buyer.id,createdByUserId:actor,orderNumber:String(26000+i),jobNumber:26000+i,
+    statusPillId:pill.id,statusPillValue:'In Production',total:i===0?'999.00':i===1?'888.00':'2.00',
+    dueDate:new Date(i<50?'2030-01-01':'2030-01-02'),
+  }))).returning();
+  await db.insert(s.orderLineItems).values(orders.map((order,i)=>({orderId:order.id,productId:product.id,description:'Print',quantity:1,
+    unitPrice:i>=50?'100.00':'2.00',totalPrice:i>=50?'100.00':'2.00'})));
+  const ranking = {status:'in_production',customerId:buyer.id,sortBy:'value_desc',limit:2};
+  const stored = {statusPillId:pill.id,customerId:buyer.id,view:'summary',sortBy:'total',sortDir:'desc',page:1,pageSize:2};
+  const native = (await request(app).get('/api/dashboard/work-value').set(signed()).query(ranking).expect(200)).body.data;
+  expect(native.filtered.count).toBe(52);
+  expect(native.rows.map((r:{orderId:string})=>r.orderId)).toEqual(orders.slice(50).map(o=>o.id));
+  const defaultPage = (await request(app).get('/api/dashboard/work-value').set(signed()).query({status:ranking.status,customerId:buyer.id}).expect(200)).body.data;
+  expect(defaultPage.rows).toHaveLength(50);
+  expect(defaultPage.rows.map((r:{orderId:string})=>r.orderId)).not.toContain(orders[50].id);
+  const toolCall = (toolName:string,args:Record<string,unknown>) => ({kind:'call_tools' as const,calls:[{toolName,arguments:args}]});
+  decide = async ({observations})=>{
+    switch(observations.length) {
+      case 0: return toolCall('application.discover',{query:'work value',limit:5});
+      case 1:
+        expect(observations[0].result?.data).toMatchObject({operations:expect.arrayContaining([expect.objectContaining({name:'reports.dashboard.work_value',inputSchema:expect.objectContaining({properties:expect.objectContaining({sortBy:expect.objectContaining({const:'value_desc'}),limit:expect.objectContaining({type:'integer'})})})})])});
+        return dispatch('reports.dashboard.work_value',ranking);
+      case 2:
+        expect(observations[1].result?.data).toEqual(native);
+        expect(observations[1].result?.provenance?.sourceLinks.map(l=>l.entityId)).toEqual(orders.slice(50).map(o=>o.id));
+        return dispatch('orders.list',stored);
+      case 3:
+        expect((observations[2].result?.data as {items:{id:string;total:string}[]}).items.map(r=>[r.id,Number(r.total)])).toEqual([[orders[0].id,999],[orders[1].id,888]]);
+        return dispatch('orders.lineItems',{orderId:orders[50].id});
+      default:
+        expect((observations[3].result?.data as {totalPrice:string}[]).map(r=>Number(r.totalPrice))).toEqual([100]);
+        return {kind:'complete',response:'The top two by billable Work Value each have $100.00. Stored order totals rank differently.'};
+    }
+  };
+  const url = await conversation();
+  await request(app).post(`${url}/turns`).set(signed()).send({context,message:'Compare the top orders by the two metrics.',clientRequestId:randomUUID()}).expect(201);
+  const refreshed=await request(app).get(url).set(signed()).expect(200);
+  expect(refreshed.body.data.messages.at(-1).content).toContain('each have $100.00');
+  await request(app).get(url).set(signed(other)).expect(404);
+  const membership=and(eq(s.userOrganizations.organizationId,org),eq(s.userOrganizations.userId,actor));
+  await db.update(s.userOrganizations).set({role:'member'}).where(membership);
+  try {
+    await request(app).get('/api/dashboard/work-value').set(signed()).query(ranking).expect(403);
+    await expect(staffOperationsFor(app).readWithReceipt('reports.dashboard.work_value',{organizationId:org,userId:actor,organizationRole:'member',permissions:['assistant.internal_staff']},ranking)).rejects.toMatchObject({status:404});
+    await request(app).get(url).set(signed()).expect(403);
+  } finally { await db.update(s.userOrganizations).set({role:'admin'}).where(membership); }
+  await db.update(s.orderLineItems).set({totalPrice:'99.00'}).where(eq(s.orderLineItems.orderId,orders[50].id));
+  await request(app).get(url).set(signed()).expect(403);
+  } finally {
+    if (priorSecret === undefined) delete process.env.SESSION_SECRET;
+    else process.env.SESSION_SECRET = priorSecret;
+  }
+});
 
 test('ordinary composer reports the native filtered A/R balance, not just the current page', async () => {
   const [customer] = await db.insert(s.customers).values({organizationId:org,companyName:'Report fixture'}).returning();

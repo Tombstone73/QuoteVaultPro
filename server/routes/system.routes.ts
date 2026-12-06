@@ -75,6 +75,7 @@ export function registerSystemRoutes(
       const data = await operations.read('reports.dashboard.work_value', staffActorFromRequest(req), {
         status: one(req.query.status), duePreset: one(req.query.duePreset), customerId: one(req.query.customerId),
         dateFrom: one(req.query.dateFrom), dateTo: one(req.query.dateTo), search: one(req.query.search), page: Number(one(req.query.page) ?? 1),
+        sortBy: one(req.query.sortBy), limit: req.query.limit === undefined ? undefined : Number(one(req.query.limit)),
       });
       return res.json({ success: true, data });
     } catch (error) {

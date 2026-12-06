@@ -1051,7 +1051,7 @@ export class OrdersRepository {
                         : sql`coalesce(${customers.companyName}, nullif(trim(concat_ws(' ', ${customerContacts.firstName}, ${customerContacts.lastName})), '')) DESC NULLS LAST`;
                     break;
                 case 'total':
-                    orderByClause = dir === 'asc' ? sql`${orders.total}::numeric ASC` : sql`${orders.total}::numeric DESC`;
+                    orderByClause = dir === 'asc' ? sql`${orders.total}::numeric ASC NULLS LAST, ${orders.id} ASC` : sql`${orders.total}::numeric DESC NULLS LAST, ${orders.id} ASC`;
                     break;
                 case 'dueDate':
                     orderByClause = dir === 'asc' ? sql`${orders.dueDate} ASC NULLS LAST` : sql`${orders.dueDate} DESC NULLS LAST`;

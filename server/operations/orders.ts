@@ -74,18 +74,20 @@ export const orderListInput = z.object({ search: text, status: text, state: text
 
 export function orderListContract(read: (organizationId: string, input: z.infer<typeof orderListInput>, includeThumbnails?:boolean, onlyIds?:string[]) => Promise<unknown>) {
   const row=z.object({id:z.string(),orderNumber:z.string(),displayNumber:z.string().nullish(),state:z.string(),status:z.string().nullish(),statusPillValue:z.string().nullish(),dueDate:z.union([z.date(),z.string()]).nullish(),customerId:z.string().nullish(),customerName:z.string().nullish(),priority:z.string().nullish()});
-  const summary=(item:unknown)=>{const r=row.parse(item);return {...r,sourceLink:{entityType:'order',entityId:r.id,label:`Order ${r.displayNumber??r.orderNumber}`,href:`/orders/${encodeURIComponent(r.id)}`}};};
+  const rankedRow = row.extend({total:z.union([z.string(),z.number()]).nullish()});
+  const summary=(item:unknown, ranked:boolean)=>{const r=(ranked?rankedRow:row).parse(item);return {...r,sourceLink:{entityType:'order',entityId:r.id,label:`Order ${r.displayNumber??r.orderNumber}`,href:`/orders/${encodeURIComponent(r.id)}`}};};
   const fullEvidence=listReadEvidence((a,ids,view)=>read(a.organizationId,view===1?{page:1,pageSize:Math.max(1,ids.length)}:{},false,ids));
-  const summaryEvidence=listReadEvidence(async (a,ids)=>{
+  const evidenceForSummary=(ranked:boolean)=>listReadEvidence(async (a,ids)=>{
     const page=await read(a.organizationId,{page:1,pageSize:Math.max(1,ids.length)},false,ids) as {items:unknown[]};
-    return {items:page.items.map(summary)};
-  },data=>({view:2,rows:z.object({items:z.array(z.record(z.unknown())).max(20)}).parse(data).items}));
-  return defineStaffRead({ ...staff, id: 'orders.list', description: 'List staff orders with native filters and optional pagination; media URLs are issued only to the native UI.',
-    evidence:{version:1,capture:(data,input)=>(orderListInput.parse(input).view==='summary'?summaryEvidence:fullEvidence).capture(data,input),
-      reauthorize:(actor,receipt)=>(receipt.view===2?summaryEvidence:fullEvidence).reauthorize(actor,receipt)},
+    return {items:page.items.map(item=>summary(item,ranked))};
+  },data=>({view:ranked?4:2,rows:z.object({items:z.array(z.record(z.unknown())).max(20)}).parse(data).items}));
+  const summaryEvidence=evidenceForSummary(false), rankedEvidence=evidenceForSummary(true);
+  return defineStaffRead({ ...staff, id: 'orders.list', description: 'List staff orders with native filters and pagination. Use statusPillId for shop status, not lifecycle state. For stored order total (not billable Work Value), use view summary, sortBy total, sortDir desc and pageSize; the summary then includes the stored total.',
+    evidence:{version:1,capture(data,input){const args=orderListInput.parse(input);return (args.view==='summary'?(args.sortBy==='total'?rankedEvidence:summaryEvidence):fullEvidence).capture(data,input);},
+      reauthorize:(actor,receipt)=>(receipt.view===4?rankedEvidence:receipt.view===2?summaryEvidence:fullEvidence).reauthorize(actor,receipt)},
     transports: [{ method: 'GET', path: '/api/orders' }], input: orderListInput, async read(a,i){if(!i.view)return read(a.organizationId,i);
       const result=await read(a.organizationId,{...i,page:i.page??1,pageSize:Math.min(20,i.pageSize??20)},false) as {items:unknown[]};
-      return {...result,items:result.items.map(summary)};},
+      return {...result,items:result.items.map(item=>summary(item,i.sortBy==='total'))};},
     sourceLinks:(data,input)=>input.view?(data as {items:{sourceLink:{entityId:string;label:string;href:string}}[]}).items.map(r=>r.sourceLink):[]});
 }
 

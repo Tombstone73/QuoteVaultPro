@@ -80,7 +80,7 @@ test('targeted discovery checks only text matches, reauthorizing them before cou
   const gateway=createCleanCapabilityGateway({vision:false,staffOperations:registry});
   const staffContext={...context,actor:{...context.actor,organizationRole:'admin'}};
   const page=async () => (await gateway.execute({toolName:'application.discover',context:staffContext,arguments:{query:'DEMO/Receipts',limit:1}})).result?.data;
-  await expect(page()).resolves.toMatchObject({total:2,nextOffset:1,operations:[{name:'demo.alpha'}]});
+  await expect(page()).resolves.toMatchObject({total:2,nextOffset:1,operations:[{name:'demo.alpha',inputSchema:{type:'object',additionalProperties:false}}]});
   visible=false;
   await expect(page()).resolves.toEqual({total:0,nextOffset:null,operations:[]});
   member=false;
@@ -89,6 +89,20 @@ test('targeted discovery checks only text matches, reauthorizing them before cou
   expect(matching).toHaveBeenCalledTimes(2);
   expect(denied).toHaveBeenCalledTimes(2);
   expect(unrelated).not.toHaveBeenCalled();
+});
+
+test('answer-ready native reads cannot advertise themselves without a history policy or release an unreceipted result', async () => {
+  const {StaffOperationRegistry, defineStaffRead} = await import('../operations');
+  const {z} = await import('zod');
+  const registry = new StaffOperationRegistry();
+  const def = {id:'demo.verified',description:'Return a history-verifiable result',transports:[{method:'GET' as const,path:'/api/demo'}],
+    input:z.object({}).strict(),available:()=>true,authorize:()=>{},read:()=>({value:42}),requiresHistory:true};
+  expect(()=>registry.register(defineStaffRead(def))).toThrow('Missing history policy');
+  registry.register(defineStaffRead({...def,evidence:{version:1,capture(){throw Error('No receipt');},reauthorize:async()=>false}}));
+  const gateway = createCleanCapabilityGateway({vision:false,staffOperations:registry});
+  const denied = await gateway.execute({toolName:'application.dispatch',arguments:{operation:def.id,arguments:{}},context:{...context,actor:{...context.actor,organizationRole:'admin'}}});
+  expect(denied.status).toBe('rejected');
+  expect(denied.result).toBeUndefined();
 });
 
 test('exclusions are not dispatch addresses; old attachments are not active evidence', async () => {
