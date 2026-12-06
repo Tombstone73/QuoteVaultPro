@@ -24,6 +24,14 @@ for(const proof of configured){
   sites[0].configuredMount=proof;
 }
 summary.configuredDevScenarios=configured.length; // Neither standard-mount declarations nor unconditional closure.
+// Retain the standard-mount category on each row, but do not conflate an
+// intentionally disabled route with an unexplained lack of a binding.
+const absent=detail.filter(row=>row.category==='missing staff contract binding');
+summary.standardMountBindingFindings={
+  total:absent.length,
+  verifiedOnlyWhenConfigured:absent.filter(row=>row.configuredMount).length,
+  withoutConfiguredEvidence:absent.filter(row=>!row.configuredMount).map(row=>({transport:row.transport,at:row.at})),
+};
 summary.inventoryDigest=inventoryDigest;summary.sourceDigest=startDigest;summary.rawRouteFailures=compare(source,mounted).errors.length;summary.strictRouteFailures=errors.length;
 summary.platformAuthoritySites=mounted.platformAuthority.length;
 const bucket=category=>category==='resolve wrapper then prove native effect'?'wrapper':category==='source contains native registry call: target, validation, result or persistence not proven'?'registry-call':null;
