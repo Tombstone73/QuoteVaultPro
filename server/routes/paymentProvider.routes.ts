@@ -1,20 +1,17 @@
-import {epsBrowserStart,epsBrowserResult,hostedCapture} from '../operations/epsHostedCheckout';
+import { createHostedSession, recordHostedResult } from '../services/payments/devHostedCheckout';
 import type { Express } from "express";
 import { z } from "zod";
 import type { StripeReadinessSource } from '../services/stripeReadiness.service';
 import { paymentReadinessCheck } from '../operations/paymentReadiness';
-import { hasPaymentRecordPermission,registerEpsOperations } from '../operations/epsHostedCheckout';
 import {db} from '../db';
 import {currencyEvidenceRead,currencyEvidenceApply,registerMerchantEvidence,merchantCapture} from '../operations/epsMerchantEvidence';
 import { paymentSettingsReceipt } from '../operations/staffBatchReceipt';
 import { existingTenantContext, getRequestOrganizationId } from "../tenantContext";
 import { defineStaffProtected, defineStaffRead, staffActorFromRequest, staffOperationsFor, StaffOperationError } from '../operations';
 import {
-  createHostedSession,
   preparePaymentSettings,
   getLocalPaymentConfiguration,
   PaymentProviderError,
-  recordHostedResult,
   updatePaymentSettings,
 } from "../services/payments/paymentProvider.service";
 
@@ -27,6 +24,21 @@ function getActor(req: any) {
     userId: getUserId(req.user) || null,
     userName: `${req.user?.firstName || ""} ${req.user?.lastName || ""}`.trim() || req.user?.email || null,
   };
+}
+
+function hasPaymentRecordPermission(user: any): boolean {
+  const role = String(user?.role || user?.orgRole || "").trim().toLowerCase();
+  if (["owner", "admin", "manager", "staff", "employee"].includes(role)) return true;
+
+  const permissions = Array.isArray(user?.permissions) ? user.permissions.map((permission: unknown) => String(permission).toLowerCase()) : [];
+  if (permissions.includes("payments.record") || permissions.includes("payments:record") || permissions.includes("payment:record")) {
+    return true;
+  }
+
+  const paymentPermissions = user?.paymentPermissions || user?.payments;
+  if (paymentPermissions && typeof paymentPermissions === "object" && paymentPermissions.record === true) return true;
+
+  return false;
 }
 
 function requirePaymentRecordPermission(req: any, res: any, next: any) {
@@ -97,6 +109,34 @@ const paymentSettingsPatchSchema = z.object({
   epsSupportedModes: z.array(z.enum(["hosted_cnp", "token_cnp", "card_present", "ach", "gift_card"])).optional(),
 });
 
+const amountInvoiceSchema = z.object({
+  invoiceId: z.string().trim().min(1),
+  amountCents: z.coerce.number().int().positive(),
+  idempotencyKey: z.string().trim().optional().nullable(),
+});
+
+const hostedSessionSchema = amountInvoiceSchema.extend({
+  idempotencyKey: z.string().trim().max(160).optional().nullable(),
+});
+
+const recordHostedResultSchema = z.object({
+  paymentId: z.string().trim().min(1),
+  epsTransactionId: z.string().trim().max(160).optional().nullable(),
+  authCode: z.string().trim().max(100).optional().nullable(),
+  tokenLast4: z.string().trim().regex(/^\d{4}$/, "EPS card last four digits must contain exactly four digits.").optional().nullable(),
+  approvedAmountCents: z.coerce.number().int().min(0),
+  responseCode: z.string().trim().max(100).optional().nullable(),
+  responseMessage: z.string().trim().max(500).optional().nullable(),
+  internalNote: z.string().trim().max(2000).optional().nullable(),
+  result: z.enum(["approved", "failed", "canceled"]),
+  amountOverride: z.boolean().optional(),
+}).superRefine((value, context) => {
+  if (value.result !== "approved") return;
+  if (!value.epsTransactionId) context.addIssue({ code: z.ZodIssueCode.custom, path: ["epsTransactionId"], message: "EPS transaction id is required for an approved hosted payment." });
+  if (!value.authCode) context.addIssue({ code: z.ZodIssueCode.custom, path: ["authCode"], message: "EPS auth code is required for an approved hosted payment." });
+  if (!value.tokenLast4) context.addIssue({ code: z.ZodIssueCode.custom, path: ["tokenLast4"], message: "EPS card last four digits are required for an approved hosted payment." });
+});
+
 export function registerPaymentProviderRoutes(
   app: Express,
   middleware: {
@@ -108,22 +148,12 @@ export function registerPaymentProviderRoutes(
 ): void {
   const { isAuthenticated, tenantContext, isAdminOrOwner } = middleware;
   const operations = staffOperationsFor(app);
-  registerEpsOperations(operations);
   registerMerchantEvidence(operations);
   const evidenceError=(res:any,e:unknown)=>res.status(e instanceof StaffOperationError?e.status:e instanceof z.ZodError?400:500).json({error:e instanceof StaffOperationError?e.message:'Currency verification unavailable.'});
   app.get('/api/payment-settings/eps-merchant-currency',isAuthenticated,tenantContext,isAdminOrOwner,async(req,res)=>{try{return res.json(await operations.read(currencyEvidenceRead,staffActorFromRequest(req),{}));}catch(e){return evidenceError(res,e);}});
   app.get('/api/payment-settings/eps-merchant-currency/capture',isAuthenticated,existingTenantContext,isAdminOrOwner,async(req,res)=>{try{return res.json(await operations.read('payments.merchantCurrencyCapture',staffActorFromRequest(req),req.query));}catch(e){return evidenceError(res,e);}});
   app.post('/api/payment-settings/eps-merchant-currency/stage',isAuthenticated,existingTenantContext,isAdminOrOwner,operations.bindAttendedPost(merchantCapture));
   app.post('/api/payment-settings/eps-merchant-currency',isAuthenticated,tenantContext,isAdminOrOwner,async(req,res)=>{try{return res.json(await db.transaction(tx=>operations.execute(currencyEvidenceApply,staffActorFromRequest(req),req.body,tx)));}catch(e){return evidenceError(res,e);}});
-  const readEps=(name:string)=>(req:any,res:any)=>operations.read(name,staffActorFromRequest(req),req.body).then(data=>res.json({success:true,data})).catch(()=>res.status(409).json({success:false,error:'EPS review unavailable.'}));
-  const applyEps=(name:string)=>async(req:any,res:any)=>{try{const data=await operations.preview(name,staffActorFromRequest(req),req.body);return res.json({success:true,data});}catch{return res.status(409).json({success:false,error:'EPS review unavailable or changed.'});}};
-  app.post('/api/payments/eps/prepare',isAuthenticated,tenantContext,readEps('payments.prepareHostedEps'));
-  app.post('/api/payments/eps/start-reviewed',isAuthenticated,tenantContext,applyEps('payments.startHostedEps'));
-  app.post('/api/payments/eps/request-status',isAuthenticated,tenantContext,readEps('payments.hostedEpsStatus'));
-  app.post('/api/payments/eps/attestations',isAuthenticated,tenantContext,requirePaymentRecordPermission,readEps('payments.hostedAttestations'));
-  app.post('/api/payments/eps/apply-attestation',isAuthenticated,tenantContext,requirePaymentRecordPermission,applyEps('payments.applyHostedAttestation'));
-  app.get('/api/payments/eps/result-capture',isAuthenticated,existingTenantContext,requirePaymentRecordPermission,async(req,res)=>{try{return res.json(await operations.read('payments.hostedResultCapture',staffActorFromRequest(req),req.query));}catch(e){return evidenceError(res,e);}});
-  app.post('/api/payments/eps/stage-attestation',isAuthenticated,existingTenantContext,requirePaymentRecordPermission,operations.bindAttendedPost(hostedCapture));
   const localStatus = defineStaffRead({ id: 'payments.provider_configuration', description: 'Inspect local payment provider configuration. Does not check live Stripe readiness.',
     transports: [{ method: 'GET', path: '/api/payment-settings/configuration' }], input: z.object({}).strict(), available: () => true, authorize: () => {},
     read: a => getLocalPaymentConfiguration(a.organizationId),
@@ -169,9 +199,29 @@ export function registerPaymentProviderRoutes(
     }
   });
 
-  app.post("/api/payments/eps/hosted-session", isAuthenticated, tenantContext,operations.bindAttendedPost(epsBrowserStart));
+  app.post("/api/payments/eps/hosted-session", isAuthenticated, tenantContext, async (req: any, res) => {
+    const organizationId = getRequestOrganizationId(req);
+    if (!organizationId) return res.status(500).json({ success: false, error: "Missing organization context" });
+    try {
+      const body = hostedSessionSchema.parse(req.body || {});
+      const data = await createHostedSession({ ...body, organizationId, actor: getActor(req) });
+      return res.json({ success: true, data });
+    } catch (error: any) {
+      return sendPaymentError(res, error, { route: "POST /api/payments/eps/hosted-session", organizationId });
+    }
+  });
 
-  app.post("/api/payments/eps/record-hosted-result", isAuthenticated, tenantContext, requirePaymentRecordPermission,operations.bindAttendedPost(epsBrowserResult));
+  app.post("/api/payments/eps/record-hosted-result", isAuthenticated, tenantContext, requirePaymentRecordPermission, async (req: any, res) => {
+    const organizationId = getRequestOrganizationId(req);
+    if (!organizationId) return res.status(500).json({ success: false, error: "Missing organization context" });
+    try {
+      const body = recordHostedResultSchema.parse(req.body || {});
+      const data = await recordHostedResult({ ...body, organizationId, actor: getActor(req) });
+      return res.json({ success: true, data });
+    } catch (error: any) {
+      return sendPaymentError(res, error, { route: "POST /api/payments/eps/record-hosted-result", organizationId });
+    }
+  });
 
   app.post("/api/payments/eps/token-sale", isAuthenticated, tenantContext, async (req: any, res) => {
     return sendEpsPhase1Disabled(res, "token-sale");

@@ -15,7 +15,7 @@ function callbackCalls(file:string,path:string){
 test.each([
  ['groupedStripePayments','/api/invoices/customer-payment/stripe/create-intent','groupedBrowserStart'],['groupedStripePayments','/api/invoices/customer-payment/stripe/confirm','groupedBrowserConfirm'],['groupedStripePayments','/api/invoices/customer-payment/stripe/status','groupedBrowserStatus'],['groupedStripePayments','/api/invoices/customer-payment/stripe/validate','groupedBrowserValidate'],['groupedStripePayments','/api/invoices/customer-payment/stripe/recover','selectionRecoveryBrowser'],
  ['mvpInvoicing','/api/invoices/:id/payments/stripe/create-intent','invoiceBrowserStart'],['mvpInvoicing','/api/invoices/:id/payments/stripe/confirm','invoiceBrowserConfirm'],['mvpInvoicing','/api/invoices/:id/payments/stripe/validate','invoiceBrowserValidate'],
- ['paymentProvider','/api/payments/eps/hosted-session','epsBrowserStart'],['paymentProvider','/api/payments/eps/record-hosted-result','epsBrowserResult'],
+ ['paymentProvider','/api/payments/eps/hosted-session','createHostedSession'],['paymentProvider','/api/payments/eps/record-hosted-result','recordHostedResult'],
 ])('original %s %s callback calls %s',(file,path,service)=>expect(callbackCalls(`server/routes/${file}.routes.ts`,path)).toContain(service));
 
 test('mutating operation, HTTP mount, actor or private schema never reaches the attended writer',async()=>{

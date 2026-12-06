@@ -6,6 +6,7 @@ const createHostedSession = jest.fn<(...args: any[]) => Promise<any>>();
 const getPaymentSettings = jest.fn<(...args: any[]) => Promise<any>>();
 const recordHostedResult = jest.fn<(...args: any[]) => Promise<any>>();
 const updatePaymentSettings = jest.fn<(...args: any[]) => Promise<any>>();
+jest.unstable_mockModule('../services/payments/devHostedCheckout', () => ({ createHostedSession, recordHostedResult }));
 jest.unstable_mockModule('../operations/currentStaffMembership',()=>({hasCurrentStaffMembership:async()=>true}));
 jest.unstable_mockModule('../db',()=>({pool:{},hasQuoteAttachmentPagesTable:()=>true,hasPageCountStatusColumn:()=>true,probeDatabaseSchema:jest.fn(),db:{select:()=>({from:()=>({where:()=>({limit:async()=>[{role:'admin'}]})})}),transaction:async(run:(tx:object)=>unknown)=>run({})}}));
 
@@ -115,7 +116,7 @@ describe("EPS payment provider routes Phase 1", () => {
 
     const response = await request(buildApp())
       .post("/api/payments/eps/hosted-session")
-      .send({ invoiceId: "invoice_1", amountCents: 2500, idempotencyKey: "hosted-1",review:{customerId:'cust_1',contactId:null,currency:'USD'} });
+      .send({ invoiceId: "invoice_1", amountCents: 2500, idempotencyKey: "hosted-1" });
 
     expect(response.status).toBe(200);
     expect(response.body).toMatchObject({

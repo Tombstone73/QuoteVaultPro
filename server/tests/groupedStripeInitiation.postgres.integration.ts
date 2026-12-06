@@ -204,7 +204,13 @@ test('reviewed grouped checkout gates processor work on persisted GO and reconci
   const fake=jest.spyOn(EpsGatewayClient.prototype,'getHostedPtk').mockResolvedValue({...normalizeEpsResponse({}),ptk:'fake-browser-only',pending:true});
   const {encryptAiSecret}=await import('../services/ai/aiSecretsEncryption');process.env.AI_SETTINGS_ENCRYPTION_KEY='synthetic-eps-test-only';
   const {organizationPaymentSettings}=await import('@shared/schema');await db.insert(organizationPaymentSettings).values({organizationId,provider:'eps',epsEnabled:true,epsMode:'test',epsTestAccountNumber:'synthetic',epsTestEncryptedApiKey:encryptAiSecret('fake-eps-key').encrypted,epsSupportedModes:['hosted_cnp']});
-  const eps={requestId:randomUUID(),invoiceId:epsInvoiceId,customerId,contactId:null,currency:'USD',remainingCents:10000,amountCents:10000};
+  // Start before any staged merchant evidence exists, using the original DEV browser contract.
+  const eps={invoiceId:epsInvoiceId,amountCents:10000,idempotencyKey:`eps-hosted-${epsInvoiceId}-10000`};
+  const start=()=>request(app).post('/api/payments/eps/hosted-session').send(eps);
+  const {body:{data:started}}=await start().expect(200);const paymentId=started.payment.id;
+  expect(started.payment.status).toBe('pending');expect(started.hostedPaymentUrl).toEqual(expect.any(String));
+  expect((await start().expect(200)).body.data).toMatchObject({reused:true,payment:{id:paymentId},hostedPaymentUrl:started.hostedPaymentUrl});
+  expect(fake).toHaveBeenCalledTimes(1);
   const settingsPath='/api/payment-settings/eps-merchant-currency';const initial=await request(app).get(settingsPath).expect(200);
   expect(initial.body.test.currency).toBeNull();const mapping={mode:'test',source:'processor_statement',currency:'USD',snapshot:initial.body.test.snapshot,confirmed:true};
   await expect(ops.preview('payments.applyMerchantCurrencyEvidence',actor,mapping)).rejects.toThrow();
@@ -213,7 +219,8 @@ test('reviewed grouped checkout gates processor work on persisted GO and reconci
   for(const [id,role] of [[privUser,'admin'],[ordinaryId,'user']] as const){await db.insert(users).values({id,role});await db.insert(userOrganizations).values({organizationId,userId:id,role:role==='admin'?'admin':'member'});}
   const other={...actor,userId:privUser}, ordinary={...actor,userId:ordinaryId,organizationRole:'member'};
   const ids=(await ops.discover(actor)).map(o=>o.id),hidden=(await ops.discover(ordinary)).map(o=>o.id);
-  for(const id of ['payments.merchantCurrencyCapture','payments.hostedResultCapture']){expect(ids).toContain(id);expect(hidden).not.toContain(id);}
+  expect(ids).toContain('payments.merchantCurrencyCapture');expect(hidden).not.toContain('payments.merchantCurrencyCapture');
+  expect(ids).not.toContain('payments.hostedResultCapture');
   expect((await request(app).post(settingsPath+'/stage').send(mapping).expect(200)).body).toEqual(stagedMapping.body);
   expect((await request(app).get(settingsPath).expect(200)).body.test.revision).toBe(0);
   const merchantHandoff=await ops.read('payments.merchantCurrencyCapture',actor,{mode:'test'});
@@ -228,24 +235,12 @@ test('reviewed grouped checkout gates processor work on persisted GO and reconci
   await request(app).post(settingsPath).send(stagedMapping.body).expect(404);await request(app).post(settingsPath+'/stage').send(mapping).expect(409);
   await db.update(userOrganizations).set({role:'member'}).where(eq(userOrganizations.userId,userId));expect((await request(app).get(settingsPath)).status).not.toBe(200);expect((await request(app).post(settingsPath).send(stagedMapping.body)).status).not.toBe(200);
   await db.update(userOrganizations).set({role:'admin'}).where(eq(userOrganizations.userId,userId));
-  const ep=await dispatchNativeGoFixture(app,gateway,actor,'payments.startHostedEps',eps);expect(fake).not.toHaveBeenCalled();await ep.go().expect(200);await ep.go().expect(200);expect(fake).toHaveBeenCalledTimes(1);
-  const state=await ops.read('payments.hostedEpsStatus',actor,{requestId:eps.requestId}) as any;
-  expect(state[0].state).toBe('succeeded');const paymentId=state[0].paymentId;
   const evidence={paymentId,result:'approved',approvedAmountCents:9900,amountOverride:true,epsTransactionId:'fake-attest-id',authCode:'fake-auth-code',tokenLast4:'0192'};
-  const stageResult=()=>request(app).post('/api/payments/eps/stage-attestation').send(evidence);
-  const staged=await stageResult().expect(200);
-  const att={attestationId:staged.body.data.attestationId};const attPlan=await dispatchNativeGoFixture(app,gateway,actor,'payments.applyHostedAttestation',att);
-  expect((await stageResult().expect(200)).body).toEqual(staged.body);
-  await expect(ops.read('payments.hostedResultCapture',actor,evidence)).rejects.toMatchObject({status:400});
-  const hosted=await ops.read('payments.hostedResultCapture',actor,{paymentId});
-  expect(hosted).toMatchObject({attestations:[att],browserPath:`/invoices/${epsInvoiceId}`});
-  expect((await request(app).get('/api/payments/eps/result-capture').query({paymentId}).expect(200)).body).toEqual(hosted);
-  expect(await ops.read('payments.hostedResultCapture',other,{paymentId})).toMatchObject({attestations:[]});
-  await expect(ops.preview('payments.applyHostedAttestation',other,att)).rejects.toMatchObject({status:404});
+  await request(app).post('/api/payments/eps/stage-attestation').send(evidence).expect(404);
   expect(await db.select({id:payments.id,status:payments.status,amount:payments.amountCents}).from(payments).where(eq(payments.invoiceId,epsInvoiceId))).toEqual([{id:paymentId,status:'pending',amount:10000}]);
-  expect(JSON.stringify([staged.body,attPlan.plan,state])).not.toMatch(/fake-browser-only|fake-attest-id|fake-auth-code|0192/);
-  await attPlan.go().expect(200);await attPlan.go().expect(200);const [paid]=await db.select().from(payments).where(eq(payments.id,paymentId));expect(paid).toMatchObject({amountCents:9900,status:'captured'});
-  await stageResult().expect(409);await expect(ops.read('payments.hostedResultCapture',actor,{paymentId})).rejects.toMatchObject({status:409});
+  await request(app).post('/api/payments/eps/record-hosted-result').send(evidence).expect(200);
+  const [paid]=await db.select().from(payments).where(eq(payments.id,paymentId));expect(paid).toMatchObject({amountCents:9900,status:'captured'});
+  await request(app).post('/api/payments/eps/record-hosted-result').send(evidence).expect(409);
   fake.mockRestore();
 });
 

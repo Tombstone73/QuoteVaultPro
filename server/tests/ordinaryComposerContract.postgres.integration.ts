@@ -13,6 +13,7 @@ import { staffOperationsFor } from '../operations';
 import { registerAssistantRoutes } from '../routes/assistant.routes';
 import { registerAssistantExecutionRoutes } from '../routes/assistantExecution.routes';
 import { registerAiReportsRoutes } from '../routes/aiReports.routes';
+import { registerAccountsReceivableReportRoutes } from '../routes/accountsReceivableReport.routes';
 import { registerProcurementRoutes } from '../routes/procurement.routes';
 import { registerOrderRoutes } from '../routes/orders.routes';
 import { registerCatalogMigrationLabRoutes } from '../routes/catalogMigrationLab.routes';
@@ -42,6 +43,7 @@ beforeAll(async () => {
   await db.insert(s.userOrganizations).values([org, other].map(organizationId => ({ organizationId, userId: actor, role: 'admin' as const })));
   await db.insert(s.organizationAiSettings).values([org, other].map(orgId => ({ orgId, isEnabled: true, assistantEnabled: true })));
   registerAiReportsRoutes(app, guards);
+  registerAccountsReceivableReportRoutes(app, guards);
   registerProcurementRoutes(app, guards, async () => { throw Error('Unexpected email'); });
   await registerOrderRoutes(app, guards);
   const repository = new DrizzleAssistantRepository();
@@ -79,6 +81,23 @@ async function reviewed(url: string, message: string, operation: string, attachm
   await confirm().set(signed(other)).expect(409);
   return { confirm, planId:plan.id, snapshot: card.proposal.snapshot, assertReload };
 }
+
+test('ordinary composer reports the native filtered A/R balance, not just the current page', async () => {
+  const [customer] = await db.insert(s.customers).values({organizationId:org,companyName:'Report fixture'}).returning();
+  await db.insert(s.invoices).values([1250,750].map((cents,i)=>({organizationId:org,customerId:customer.id,invoiceNumber:14001+i,displayNumber:`AR-TRIAL-${i}`,createdByUserId:actor,accountingApprovedAt:new Date(),accountingApprovedVersion:1,invoiceVersion:1,status:'billed' as const,total:(cents/100).toFixed(2),totalCents:cents,balanceDue:(cents/100).toFixed(2),dueDate:new Date('2020-02-01')})));
+  const query={customerId:customer.id,overdue:'true',sortBy:'invoiceNumber',sortDir:'desc',page:1,pageSize:1};
+  const native=(await request(app).get('/api/reports/accounts-receivable').query(query).set(signed()).expect(200)).body.data;
+  expect(native).toMatchObject({totalCount:2,pageRows:[{invoiceNumber:'AR-TRIAL-1'}],summary:{totalOutstandingCents:2000}});
+  decide=async({observations})=>{
+    if(!observations.length) return dispatch('reports.accounts_receivable',query);
+    const report=observations[0].result?.data as typeof native;
+    expect(report.totalCount).toBe(native.totalCount);
+    expect(report.pageRows.map((r:{invoiceNumber:string})=>r.invoiceNumber)).toEqual(native.pageRows.map((r:{invoiceNumber:string})=>r.invoiceNumber));
+    return {kind:'complete',response:`${report.totalCount} overdue invoices; total $${(report.summary.totalOutstandingCents/100).toFixed(2)}.`};
+  };
+  const answer=await request(app).post(`${await conversation()}/turns`).set(signed()).send({context,message:'What is the overdue balance for this customer?',clientRequestId:randomUUID()}).expect(201);
+  expect(answer.body.data.message.content).toBe('2 overdue invoices; total $20.00.');
+});
 
 test('completed report review uses current row authority for conversation GET and continuation, not redacted receipt access', async () => {
   const title='Private pre-GO title', url=await conversation();

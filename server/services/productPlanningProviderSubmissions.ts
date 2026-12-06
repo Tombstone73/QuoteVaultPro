@@ -46,7 +46,7 @@ export function registerPlanningSubmissionStatus(registry:StaffOperationRegistry
     input:z.object({id:z.string().uuid().optional()}).strict(),available:planningAvailable,authorize:()=>{},
     transports:[{method:'GET',path:'/api/product-planning/provider-submissions'}],
     read: async (actor,{id}) => (await db.execute(sql`select id,operation,revision,state,created_at,claimed_at,finished_at from product_planning_provider_submissions
-      where organization_id=${actor.organizationId} and actor_user_id=${actor.userId} ${id ? sql`and id=${id}`:sql``} order by created_at desc,id limit 50`)).rows,
+      where organization_id=${actor.organizationId} and actor_user_id=${actor.userId} and operation like 'productPlanning.%' ${id ? sql`and id=${id}`:sql``} order by created_at desc,id limit 50`)).rows,
   }));
 }
 

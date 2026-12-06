@@ -631,6 +631,12 @@ export async function updatePaymentSettings(
   return assertNoApiKeyLeak(toSafePaymentSettings(row as OrganizationPaymentSettings));
 }
 
+// Shared mechanics only. Browser eligibility and reviewed checkout policy remain separate.
+export const devHostedCheckoutSupport = {
+  requireEpsSettings, assertAmountCanApply, existingPaymentResult, createEpsClient,
+  getActiveEpsAccount, asString, insertEpsPayment, audit,
+};
+
 export async function createHostedSession(input: {
   organizationId: string;
   invoiceId: string;
