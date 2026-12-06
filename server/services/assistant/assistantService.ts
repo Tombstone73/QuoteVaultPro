@@ -157,8 +157,13 @@ function operatorConversationHistory(messages: AssistantMessageRecord[]): AiConv
   // Keep a recent chronological suffix without rewriting persisted messages.
   // No age cutoff: reopening or pausing a conversation does not change its topic.
   for (let index = messages.length - 1; index >= 0 && history.length < 40; index--) {
-    const { role, content, attachments } = messages[index]!;
+    const message = messages[index]!;
+    const { role, attachments } = message;
     if (role !== "user" && role !== "assistant") continue;
+    // A native prepare saves the human review summary as assistant prose too.
+    // Replay the event, not its browser-only content (including for old cards).
+    const review = role === 'assistant' && message.cleanEvidence?.version === 2 && message.cleanEvidence.nativeChecks.find(check => check.kind === 'review');
+    const content = review ? `Prepared ${review.operation} for human review. This turn did not execute it.` : message.content;
     if (characters + content.length > 64_000) break;
     history.push({ role, content, ...(role === "user" && attachments?.length ? { attachmentIds: attachments.map(item => item.id) } : {}) });
     characters += content.length;

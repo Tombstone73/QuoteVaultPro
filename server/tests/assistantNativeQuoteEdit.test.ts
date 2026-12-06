@@ -220,7 +220,7 @@ describe("ordinary model-driven turns through the real Quote dispatcher", () => 
       getConversation: async (key) => key.organizationId === owner.organizationId && key.userId === owner.userId && key.conversationId === conversationId ? load() : null,
       createFoundationTurn: jest.fn<AssistantRepository["createFoundationTurn"]>(async input => {
         const conversation = load();
-        const common = { conversationId, turnId: "synthetic_turn", createdAt: now };
+        const common = { conversationId, turnId: `synthetic_turn_${conversation.messages.length}`, createdAt: now };
         const userMessage = { ...common, id: "synthetic_user_message", role: "user" as const, content: input.message };
         const {bindNativeReviewCards} = await import('../services/assistant/execution/nativeOperationReview');
         const assistantMessage = { ...common, id: "synthetic_response", role: "assistant" as const, content: input.response, structuredCards: bindNativeReviewCards(input.structuredCards ?? [],{...owner,...common}), cleanEvidence: input.cleanEvidence };
@@ -261,6 +261,41 @@ describe("ordinary model-driven turns through the real Quote dispatcher", () => 
     expect(rows(auditLogs)).toEqual([]);
     expect(updateQuote).not.toHaveBeenCalled();
     expect(priceLineItem).not.toHaveBeenCalled();
+  });
+
+  test('reloaded financial review stays with the human on every provider request', async () => {
+    const { CleanAssistantOperatorDecisionProvider } = await import('../services/assistant/operatorDecisionProvider');
+    const { readNativeReview } = await import('../services/assistant/execution/nativeOperationReview');
+    const requests: string[] = [];
+    const provider = new CleanAssistantOperatorDecisionProvider(owner.organizationId, {
+      generateJson: async (request: unknown) => {
+        requests.push(JSON.stringify(request));
+        return {rawText: JSON.stringify(requests.length === 1 ? dispatch('quotes.editor_save', edit) : {kind:'complete',response:'No changes made.'})};
+      },
+    } as any, {resolveProvider: async () => ({enabled:true,provider:'openai',endpoint:'https://provider.invalid',apiKey:'synthetic',model:'gpt-4o-mini'})} as any);
+    const {service} = await ordinaryService(input => provider.decide(input));
+    const send = (message: string) => service.createTurn(owner, conversationId, staff, {message,context,attachmentIds:[]});
+    const turn = await send('Prepare the quote change.');
+    const reload = async () => (await service.getConversation(owner, conversationId, staff)).messages.find(m => m.role === 'assistant' && m.turnId === turn.turnId)!;
+    const stored = await reload();
+    expect(stored).toEqual(JSON.parse(JSON.stringify(turn.assistantMessage)));
+    const card = stored.structuredCards?.find((c:any) => c.kind === 'action_proposal') as any;
+    const review = readNativeReview(card.plan, {...owner,conversationId,turnId:turn.turnId});
+    expect(review.snapshot.preview.details).toMatchObject({totalCentsAfter:2500});
+    expect(review.snapshot.preview.summary).toContain('25.00');
+    expect(stored.cleanEvidence).toMatchObject({nativeChecks:[{kind:'review',operation:'quotes.editor_save',proposalId:review.proposalId}], observations:[]});
+    const privateValues = ['25.00','totalCentsAfter',edit.header.label,edit.quoteId,review.proposalFingerprint,review.snapshot.revision];
+    for (const value of privateValues) expect(JSON.stringify(stored.cleanEvidence)).not.toContain(value);
+    await send('What happened?');
+    await send('Continue.');
+    expect(requests).toHaveLength(3);
+    for (const request of requests.slice(1)) {
+      expect(request).toContain('Prepare the quote change.');
+      expect(JSON.parse(request).conversationMessages[1]).toEqual({role:'assistant',content:'Prepared quotes.editor_save for human review. This turn did not execute it.'});
+      for (const value of [...privateValues,review.proposalId]) expect(request).not.toContain(value);
+    }
+    expect((await reload()).structuredCards).toEqual(stored.structuredCards);
+    expect(updateQuote).not.toHaveBeenCalled();
   });
 
   test("a valid foreign quote ID cannot disclose the other tenant's editor", async () => {
