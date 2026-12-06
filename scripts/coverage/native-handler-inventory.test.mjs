@@ -4,6 +4,18 @@ import {invokedIntent,factoryIntent} from './native-handler-inventory.mjs';
 
 const staff=['isAuthenticated','tenantContext'];
 const row=(method,guards,calls,literalCalls)=>({method,guards,handlerEvidence:{reference:'inline',calls,literalCalls}});
+test('bridge registration alone is not activation, and private delivery is not activation',()=>{
+  const file='server/routes/localBridge.routes.ts',native=['deps.isAuthenticated','deps.tenantContext','deps.requireOrgOwnerAdmin'];
+  const privateGuard=['deps.isAuthenticated','existingTenantContext','deps.requireOrgOwnerAdmin'];
+  const register='ops.execute(bridge.registerAgent.id)',activate='ops.execute(bridge.activateAgent.id)';
+  const variant=(guards,calls,literals)=>invokedIntent(file,row('POST',guards,calls,literals))?.variant;
+  assert.equal(variant(native,[],[register]),undefined);
+  assert.equal(variant(native,[],[register,activate]),'register_and_pair');
+  assert.equal(variant(native,[],[activate]),'issue_credential');
+  assert.equal(variant(privateGuard,['bridge.receiveBrowserCredential'],[]),'receive_credential');
+  assert.equal(variant(privateGuard,[],['capture(req)']),'capture');
+  assert.equal(variant(native,[],['capture(req)']),undefined);
+});
 test('private AI settings and connection captures require nonprovisioning guards and distinct capture handlers',()=>{
   const ai='server/routes/aiFoundation.routes.ts',chat='server/routes/chatGptConnection.routes.ts';
   const settings=row('POST',['isAuthenticated','existingTenantContext','requireOrgOwnerAdmin'],['captureAiSettings','staffActorFromRequest'],['captureAiSettings(req.body)']);

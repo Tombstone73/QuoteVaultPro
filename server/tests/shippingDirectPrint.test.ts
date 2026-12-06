@@ -82,7 +82,7 @@ const fakeDb: any = {
 };
 jest.unstable_mockModule("../db", () => ({ db: fakeDb }));
 jest.unstable_mockModule("../storage", () => ({ storage: { updatePrinterProfile } }));
-jest.unstable_mockModule("../tenantContext", () => ({ getRequestOrganizationId: (req: any) => req.organizationId }));
+jest.unstable_mockModule("../tenantContext", () => ({ getRequestOrganizationId: (req: any) => req.organizationId, existingTenantContext: (_req:any,_res:any,next:any)=>next() }));
 jest.unstable_mockModule("../services/shippingDocumentService", () => ({ getShippingDocumentSource: source }));
 jest.unstable_mockModule('../services/ups/upsLabels', () => ({ getUpsLabelHistory, readUpsPackageLabel }));
 jest.unstable_mockModule("../services/orderTravelerSourceService", () => ({ getOrderTravelerSource: async()=>({orderNumber:'fixture',lineItems:[]}) }));

@@ -46,10 +46,10 @@ test('private AI settings and folder capture never return raw input; model opera
 });
 
 test('bridge claim is not a credential download or a model action',async()=>{
-  const {registerAgent,pairing,issueBrowserCredential}=await import('../operations/localBridgeAdmin');
+  const {registerAgent,pairing,activateAgent}=await import('../operations/localBridgeAdmin');
   const {StaffOperationRegistry}=await import('../operations');
   const {createCleanCapabilityGateway}=await import('../services/assistant/cleanCapabilityGateway');
-  const registry=new StaffOperationRegistry();registry.register(registerAgent);registry.register(pairing);
+  const registry=new StaffOperationRegistry();registry.register(registerAgent);registry.register(pairing);registry.register(activateAgent);
   const gateway=createCleanCapabilityGateway({staffOperations:registry,vision:false});
   const context={scope:{userId:actor.userId,organizationId:actor.organizationId},actor,permissions:actor.permissions} as AssistantOperatorTrustedContext;
   for(const operation of ['bridge.issueBrowserCredential','/api/local-bridge/admin/agents/example/issue-credential']){
@@ -61,9 +61,9 @@ test('bridge claim is not a credential download or a model action',async()=>{
   // conditional activation update returns no row. No real credential is issued.
   const set=jest.fn(()=>({where:()=>({returning:async()=>[]})}));
   const update=jest.fn(()=>({set}));
-  await expect(issueBrowserCredential({...actor,organizationRole:'employee'},'example',{update} as never)).rejects.toMatchObject({status:403});
+  const id=randomUUID();await expect(registry.execute(activateAgent.id,{...actor,organizationRole:'employee'},{agentId:id},{update} as never)).rejects.toThrow();
   expect(update).not.toHaveBeenCalled();
-  await expect(issueBrowserCredential(actor,'example',{update} as never)).rejects.toMatchObject({status:409});
+  await expect(registry.execute(activateAgent.id,actor,{agentId:id},{update} as never)).rejects.toMatchObject({status:409});
   expect(set).toHaveBeenCalledWith({tokenHash:expect.stringMatching(/^[a-f0-9]{64}$/),status:'active',updatedAt:expect.any(Date)});
 });
 

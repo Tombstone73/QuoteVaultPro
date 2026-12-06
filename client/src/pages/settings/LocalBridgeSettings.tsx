@@ -77,6 +77,12 @@ export default function LocalBridgeSettings() {
       setCopyFeedback("Could not copy automatically. Select and copy the token manually.");
     }
   };
+  // Explicitly attended. Reloads and repeated GETs must never consume a credential.
+  const receive = useMutation({retry:false,mutationFn:async()=>{
+    const response=await apiRequest('POST','/api/local-bridge/admin/receive-credential',{});
+    const {data}=await response.json();setToken(data.token);setCopyFeedback(`Issued for ${data.agent.name} (${data.agent.id}).`);
+    window.history.replaceState(null,'','/settings/local-bridge');
+  }});
   return (
     <div className="space-y-6">
       <div>
@@ -106,6 +112,10 @@ export default function LocalBridgeSettings() {
         <p>Registered active identities: <b>{activeAgents.length}</b>. Last API contact is historical activity, not proof an agent is running or connected to Realtime.</p>
         <Input value={name} onChange={(event) => setName(event.target.value)} aria-label="New agent name" placeholder="e.g. Front counter Epson TM-L90" />
         <Button onClick={() => create.mutate()} disabled={create.isPending}>Create pairing token for another installation</Button>
+        {new URLSearchParams(window.location.search).get('reviewed')==='1' && <div>
+          <Button disabled={receive.isPending} onClick={()=>receive.mutate()}>Receive reviewed agent credential</Button>
+          {receive.isError && <p role="alert">Credential unavailable. If delivery was lost, revoke the activated identity and register a new one.</p>}
+        </div>}
         {token ? (
           <div className="break-all rounded border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-100" role="status" aria-live="polite">
             <div className="flex flex-wrap items-center gap-2">

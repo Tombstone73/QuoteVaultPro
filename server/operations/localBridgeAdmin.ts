@@ -7,6 +7,9 @@ import { supportsMultiQueueAgent } from '../lib/directPrintAgentCapabilities';
 import { canAgentServeQueue } from '../services/printAgentQueueMapping';
 import { defineStaffProtected, defineStaffRead, StaffOperationError, type StaffOperationActor as Actor, type StaffOperationTransaction as Tx } from './index';
 import { capturedSettingsInput, privateRevision, settingsCapture, settingsReceiptOwner } from './settingsCapture';
+import { defineBrowserHandoff } from './nativeBrowserDelivery';
+import { hasCurrentStaffMembership } from './currentStaffMembership';
+import type { Request } from 'express';
 
 const policy = { available: (a: Actor) => a.organizationRole === 'owner' || a.organizationRole === 'admin', authorize: () => {} };
 const endpoint = (method: 'GET'|'POST'|'DELETE', suffix: string) => [{ method, path: `/api/local-bridge/admin/${suffix}` }];
@@ -104,7 +107,38 @@ const unissued=(agentId:string)=>`unissued:${agentId}`;
 export const registerAgent=defineStaffProtected({...policy,id:'bridge.registerAgent',version:'1',description:'Register a new unpaired identity. Only the authenticated browser can issue its credential.',input:z.object({name:z.string().trim().min(1).max(255)}).strict(),transports:endpoint('POST','agents'),effects:['Create one pending identity for this organization. No credential, device action or job is produced.'],
   preview:async(a,i)=>({summary:'Register an unpaired agent',details:{name:i.name},revision:privateRevision([a.organizationId,i.name])}),
   async execute(a,i,tx){const id=randomUUID();await tx.insert(agents).values({id,organizationId:a.organizationId,name:i.name,status:'pending',tokenHash:unissued(id)});return {id,status:'pending',href:settings};}});
-export async function issueBrowserCredential(a:Actor,agentId:string,tx:Tx){if(!policy.available(a))throw new StaffOperationError(403,'Organization administrator required');
-  const token=randomBytes(32).toString('base64url');const [agent]=await tx.update(agents).set({tokenHash:createHash('sha256').update(token).digest('hex'),status:'active',updatedAt:new Date()}).where(and(eq(agents.id,agentId),eq(agents.organizationId,a.organizationId),eq(agents.status,'pending'),eq(agents.tokenHash,unissued(agentId)))).returning({id:agents.id,name:agents.name,status:agents.status});if(!agent)throw new StaffOperationError(409,'No unissued credential is available for this identity.');return {agent,token};}
+const activationId='bridge.activateAgent';
+export const credentialDeliveryPath='/api/local-bridge/admin/receive-credential';
+const delivery=defineBrowserHandoff(activationId,'/settings/local-bridge?reviewed=1',credentialDeliveryPath);
+const pendingFilter=(a:Actor,agentId:string)=>and(eq(agents.id,agentId),eq(agents.organizationId,a.organizationId),eq(agents.status,'pending'),eq(agents.tokenHash,unissued(agentId)));
+const credentialHash=(token:string)=>createHash('sha256').update(token).digest('hex');
+const agentFields={id:agents.id,name:agents.name,status:agents.status};
+async function currentAdmin(a:Actor,tx?:Tx){
+  if(!policy.available(a)||!await hasCurrentStaffMembership(a,tx))throw new StaffOperationError(403,'Current organization administrator required.');
+}
+export const activateAgent=defineStaffProtected({...policy,id:activationId,version:'1',
+  description:'Activate one pending registration. The credential is delivered only in the confirming browser.',
+  effects:['Activate the selected pending identity. Its credential can be received once; lost delivery requires revoking the identity and registering another.'],
+  transports:endpoint('POST','agents/:id/issue-credential'),input:z.object({agentId:z.string().uuid()}).strict(),
+  authorize:async(a,_i,tx)=>currentAdmin(a,tx),
+  async preview(a,{agentId},tx){
+    const query=(tx??db).select({id:agents.id,createdAt:agents.createdAt,updatedAt:agents.updatedAt}).from(agents).where(pendingFilter(a,agentId));
+    const [row]=await(tx?query.for('update'):query);if(!row)throw new StaffOperationError(409,'No unissued credential is available for this identity.');
+    return {summary:'Activate the reviewed pending agent',details:{agentId,before:'pending',after:'active',delivery:'attended browser only'},revision:privateRevision([a.organizationId,a.organizationRole,row])};
+  },
+  async execute(a,{agentId},tx){
+    const activate=async(token:string)=>{
+      const [agent]=await tx.update(agents).set({tokenHash:credentialHash(token),status:'active',updatedAt:new Date()}).where(pendingFilter(a,agentId)).returning(agentFields);
+      if(!agent)throw new StaffOperationError(409,'No unissued credential is available for this identity.');return {agent,token};
+    };
+    return a.confirmedReview ? delivery.issueCredential(a,tx,agentId,activate) : activate(randomBytes(32).toString('base64url'));
+  },
+});
+export async function receiveBrowserCredential(a:Actor,tx:Tx,req:Request){
+  await currentAdmin(a,tx);
+  const {target,credential}=await delivery.receiveCredential(tx,a,req);
+  const [agent]=await tx.select(agentFields).from(agents).where(and(eq(agents.id,target),eq(agents.organizationId,a.organizationId),eq(agents.status,'active'),eq(agents.tokenHash,credentialHash(credential)))).for('share');
+  if(!agent)throw new StaffOperationError(409,'The reviewed agent credential is no longer active.');return {agent,token:credential};
+}
 const packageHandoff=(kind:'agent-package'|'traveler-print-agent-package')=>defineStaffRead({...policy,id:kind==='agent-package'?'bridge.legacyPackage':'bridge.travelerPackage',description:`Open the authenticated ${kind} download in Local Bridge settings; does not download or install on behalf of staff.`,transports:endpoint('GET',kind),input:empty,read:()=>({href:settings,package:kind})});
 export const legacyPackage=packageHandoff('agent-package'), travelerPackage=packageHandoff('traveler-print-agent-package');

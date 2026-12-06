@@ -8,7 +8,7 @@ import path from "path";
 import fs from "fs";
 import archiver from "archiver";
 import * as bridge from '../operations/localBridgeAdmin';
-import { hasCurrentStaffMembership } from '../operations/currentStaffMembership';
+import { existingTenantContext } from '../tenantContext';
 import { staffOperationsFor, staffActorFromRequest, StaffOperationError } from '../operations';
 import type { Express, Request, RequestHandler } from "express";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
@@ -60,7 +60,7 @@ export function registerLocalBridgeRoutes(app: Express, deps: { isAuthenticated:
   const admin = [deps.isAuthenticated, deps.tenantContext, deps.requireOrgOwnerAdmin];
   const ops = staffOperationsFor(app);
   for (const op of [bridge.listAgents, bridge.previewReplacement, bridge.reassign, bridge.revoke, bridge.readDestination,
-    bridge.saveDestination, bridge.disableDestination, bridge.copyJobs, bridge.registerAgent, bridge.pairing, bridge.legacyPackage, bridge.travelerPackage]) ops.register(op);
+    bridge.saveDestination, bridge.disableDestination, bridge.copyJobs, bridge.registerAgent, bridge.activateAgent, bridge.pairing, bridge.legacyPackage, bridge.travelerPackage]) ops.register(op);
   const read = (req: Request, op: {id:string}, input:unknown = {}) => ops.read(op.id,staffActorFromRequest(req),input);
   const execute = (req: Request, op: {id:string}, input:unknown) => db.transaction(tx => ops.execute(op.id,staffActorFromRequest(req),input,tx));
   const json = (fn:(req:Request)=>Promise<unknown>):RequestHandler => async(req,res,next)=>{
@@ -69,10 +69,14 @@ export function registerLocalBridgeRoutes(app: Express, deps: { isAuthenticated:
   app.get('/api/local-bridge/admin/pairing-handoff', ...admin, json(req=>read(req,bridge.pairing)));
   app.post('/api/local-bridge/admin/agents', ...admin, (_req,res,next)=>{res.set('Cache-Control','no-store');next();},json(async req=>{
     const actor=staffActorFromRequest(req);
-    return db.transaction(async tx=>{const pending=await ops.execute(bridge.registerAgent.id,actor,{name:'Local Bridge',...req.body},tx) as {id:string};return bridge.issueBrowserCredential(actor,pending.id,tx);});
+    return db.transaction(async tx=>{const pending=await ops.execute(bridge.registerAgent.id,actor,{name:'Local Bridge',...req.body},tx) as {id:string};return ops.execute(bridge.activateAgent.id,actor,{agentId:pending.id},tx);});
   }));
   app.post('/api/local-bridge/admin/agents/:id/issue-credential', ...admin, (_req,res,next)=>{res.set('Cache-Control','no-store');next();},json(async req=>{
-    const actor=staffActorFromRequest(req);return db.transaction(async tx=>{if(!await hasCurrentStaffMembership(actor,tx))throw new StaffOperationError(403,'Current staff membership required');return bridge.issueBrowserCredential(actor,String(req.params.id),tx);});
+    const actor=staffActorFromRequest(req);return db.transaction(tx=>ops.execute(bridge.activateAgent.id,actor,{agentId:req.params.id},tx));
+  }));
+  app.post('/api/local-bridge/admin/receive-credential', deps.isAuthenticated, existingTenantContext, deps.requireOrgOwnerAdmin, (_req,res,next)=>{res.set('Cache-Control','no-store');next();},json(async req=>{
+    z.object({}).strict().parse(req.body??{});
+    return db.transaction(tx=>bridge.receiveBrowserCredential(staffActorFromRequest(req),tx,req));
   }));
   app.get('/api/local-bridge/admin/agents', ...admin,json(req=>read(req,bridge.listAgents)));
   app.get('/api/local-bridge/admin/agents/:id/replacement-preview', ...admin,json(req=>read(req,bridge.previewReplacement,{sourceId:req.params.id,targetAgentId:req.query.targetAgentId})));
@@ -81,7 +85,7 @@ export function registerLocalBridgeRoutes(app: Express, deps: { isAuthenticated:
   app.get('/api/local-bridge/admin/jobs', ...admin,json(req=>read(req,bridge.copyJobs)));
   app.get('/api/local-bridge/admin/destinations', ...admin,json(req=>read(req,bridge.readDestination,req.query)));
   const capture = (req:Request)=>bridge.folderCapture.capture(staffActorFromRequest(req),bridge.folderInput.parse(req.body));
-  app.post('/api/local-bridge/admin/destinations/capture', ...admin,json(async req=>capture(req)));
+  app.post('/api/local-bridge/admin/destinations/capture', deps.isAuthenticated, existingTenantContext, deps.requireOrgOwnerAdmin,json(async req=>capture(req)));
   app.post('/api/local-bridge/admin/destinations', ...admin,json(async req=>{
     const captured=capture(req);
     try {return await execute(req,bridge.saveDestination,captured);} finally {bridge.folderCapture.discard(captured.handle);}
