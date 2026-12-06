@@ -92,7 +92,7 @@ import { calculateQuoteOrderTotals, getOrganizationTaxSettings, type LineItemInp
 import { SupabaseStorageService, isSupabaseConfigured } from "../supabaseStorage";
 import { ensureCustomerForUser } from "../db/syncUsersToCustomers";
 import { registerManualFulfillmentStatus } from '../services/fulfillment/orderStaffActions';
-import { portalContext, tenantContext, getPortalCustomer } from "../tenantContext";
+import { existingTenantContext, portalContext, tenantContext, getPortalCustomer } from "../tenantContext";
 import { recomputeOrderBillingStatus } from "../services/orderBillingService";
 import { staffOperationsFor, staffActorFromRequest, StaffOperationError } from '../operations';
 import { quoteConversion, legacyQuoteConversion } from '../operations/quoteConversion';
@@ -2551,7 +2551,7 @@ export async function registerOrderRoutes(
     // Print-history logging for an order traveler. Order travelers are not tied
     // to a production job, so we use the existing generic `audit_logs` table
     // (no migration needed) rather than `production_events`.
-    app.post("/api/orders/:orderId/traveler-print", isAuthenticated, tenantContext, async (req: any, res) => {
+    app.post("/api/orders/:orderId/traveler-print", isAuthenticated, existingTenantContext, async (req: any, res) => {
         try {
             const { organizationId } = staffActorFromRequest(req);
             const orderId = String(req.params.orderId || "");

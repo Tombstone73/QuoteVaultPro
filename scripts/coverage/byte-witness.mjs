@@ -43,13 +43,14 @@ export const byteSites=[
   },'7830554973c38760f4a2850019a2461c6e156e48c68cdbd9b9ec5100d15ed1e5'],
 ];
 
-// Positive evidence of logging, not an exemption: its mounted tenantContext can write.
-export const travelerSite=['POST /api/orders/:orderId/traveler-print','Attended dialog audit',{
+export const travelerSite=['POST /api/orders/:orderId/traveler-print','Existing staff membership; after window.print(), the browser reports dialog opening. A scoped PRINT audit is not proof of physical output or a dispatchable print action.',{
   'server/routes/orders.routes.ts':[], 'server/routes.ts':['call:registerOrderRoutes','auth'],
-  'server/tenantContext.ts':['tenantContext','resolveTenantContext'],
+  'server/tenantContext.ts':['existingTenantContext','resolveTenantContext'],
+  'server/localAuth.ts':['isAuthenticated'], 'server/replitAuth.ts':['isAuthenticated'],
+  'server/operations/index.ts':['staffActorFromRequest'],
   'client/src/pages/order-traveler.tsx':['handlePrint','jsx:handlePrint'],
   'client/src/hooks/useProduction.ts':['logTravelerPrint'],
-},'2e2837cdafe3e424e3db7ebce845881f06655ed6a1a338d5656a59ae7a8d4410'];
+},'ddd063e89e4764fe9f8b083e425f77782239223fba4e0c2fd8e9589fe874bd63'];
 
 export function byteDigest(site,load) {
   const [transport,,files]=site, evidence=[];

@@ -84,15 +84,19 @@ test('provider effect under an OAuth callback is not ceremony, nor is a lookalik
   assert.match(i.remainder[0].disposition,/persist the organization sender connection/);
   assert.equal(i.remainder[1].disposition,'unresolved');
 });
-test('traveler log evidence is sensitive to UI and native effects, without excluding the writing guard',()=>{
+test('traveler telemetry exclusion fails closed on a provisioning guard, additional effect or changed print control',()=>{
   assert.equal(byteDigest(travelerSite,read),travelerSite[3]);
   for (const [path,file,from,to] of [
     ['/api/orders/:orderId/traveler-print','server/routes/orders.routes.ts','actionType: "PRINT"','actionType: "QUEUE_PRINT_JOB"'],
+    ['/api/orders/:orderId/traveler-print','server/routes/orders.routes.ts','traveler-print", isAuthenticated, existingTenantContext','traveler-print", isAuthenticated, tenantContext'],
+    ['/api/orders/:orderId/traveler-print','server/tenantContext.ts','existingTenantContext = resolveTenantContext(false)','existingTenantContext = resolveTenantContext(true)'],
+    ['/api/orders/:orderId/traveler-print','server/routes/orders.routes.ts','const userName = [req.user?.firstName','await enqueuePrintJob(orderId); const userName = [req.user?.firstName'],
     ['/api/orders/:orderId/traveler-print','client/src/pages/order-traveler.tsx','if (orderId) void logTravelerPrint(orderId);','await queuePrintOrder(orderId);'],
   ]) {
     const row={method:'POST',path,at:'server/routes/orders.routes.ts:1'},source=read(file),changed=source.replace(from,to);
     assert.notEqual(source,changed);
-    assert.equal(transferReviews([row],read).size,0);
+    assert.equal(transferReviews([row],read).size,1);
+    assert.equal(transferReviews([row],f=>f===file?changed:read(f)).size,0);
     assert.notEqual(byteDigest(travelerSite,f=>f===file?changed:read(f)),travelerSite[3]);
   }
 });

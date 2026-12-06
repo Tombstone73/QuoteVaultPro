@@ -1,6 +1,6 @@
 import {createHash} from 'node:crypto';
 import ts from 'typescript';
-import {byteSites,byteDigest} from './byte-witness.mjs';
+import {byteSites,byteDigest,travelerSite} from './byte-witness.mjs';
 
 const importPage='client/src/pages/settings/integrations.tsx';
 // Follow the rendered import controls, not an occurrence of a URL elsewhere on the page.
@@ -47,6 +47,7 @@ group('portal',['server/routes/developerPortalImpersonation.routes.ts','server/t
   ['POST /api/portal/invoices/:id/payments/stripe/diagnostics','Attended checkout emits bounded element/viewport events without awaiting or retrying. After payment and invoice visibility guards, stripeDiagnosticHandler writes application logs and returns 204. Not provider readiness, claim renewal, or a staff diagnostic query.'],
 ]);
 for(const site of byteSites)groups.push({files:Object.keys(site[2]),digest:site[3],rows:[[site[0],site[1]]],disposition:site[0].startsWith('GET ')?'source-pinned object byte delivery':'source-pinned attended transfer',site});
+groups.push({files:Object.keys(travelerSite[2]),digest:travelerSite[3],rows:[[travelerSite[0],travelerSite[1]]],disposition:'source-pinned traveler dialog telemetry',site:travelerSite});
 group('bulkFileRenamer', ['server/services/localRenameAuthorization.ts','server/operations/bulkFileRenamer.ts','client/src/pages/tools/BulkFileRenamerPage.tsx','local-file-renamer/bulk-file-renamer.py'], 'd0e2a743c82fea8b302889eb3c1425dd91d1e00d161c22cfb4703dc526c1624c', [
   ['POST /api/tools/bulk-file-renamer/authorize','Tools > Bulk File Renamer approves the plan in the staff browser. Python rechecks its signature, expiry, plan and tenant feature setting before local rename/undo. This endpoint returns a boolean, not approval or execution.'],
 ]);
