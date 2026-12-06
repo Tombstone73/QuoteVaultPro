@@ -17,7 +17,7 @@ export function formatTurnDuration(ms: number) {
 
 export function TurnElapsed({ timing }: { timing?: { elapsedMs: number; status: "success" | "failed" | "canceled" } }) {
   if (!timing) return null;
-  return <small className="block text-[11px] text-muted-foreground tabular-nums" title="Elapsed time in this browser">{timing.status === "success" ? "Worked for" : timing.status === "failed" ? "Failed after" : "Canceled after"} {formatTurnDuration(timing.elapsedMs)}</small>;
+  return <small className="block text-[11px] text-muted-foreground tabular-nums" title="Browser elapsed time, including the reply history check; not model generation time">{timing.status === "success" ? "Worked for" : timing.status === "failed" ? "Failed after" : "Canceled after"} {formatTurnDuration(timing.elapsedMs)}</small>;
 }
 
 export function resolveAssistantWorkingState(input: { turnPending: boolean; planPreparationPending: boolean; planExecutionPending: boolean }) {

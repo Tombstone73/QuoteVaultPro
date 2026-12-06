@@ -26,7 +26,7 @@ function clampBounds(bounds: AssistantLayoutPreferences["floatingBounds"]) {
   return clampFloatingBounds(bounds, floatingViewport());
 }
 
-type ActiveAssistantTurn = { id: string; controller: AbortController; conversationId: string; startedAt: number };
+type ActiveAssistantTurn = { id: string; controller: AbortController; conversationId: string; startedAt: number; loadingReply?: boolean };
 type TurnTiming = { elapsedMs: number; status: "success" | "failed" | "canceled" };
 type TurnNotice = { conversationId: string | null; message: string; timing?: { elapsedMs: number; status: "failed" | "canceled" } };
 
@@ -161,7 +161,14 @@ export function AssistantWorkspaceProvider({ children }: { children: React.React
       const detail = context.entityId && context.route === `/fulfillment/orders/${context.entityId}`
         ? queryClient.getQueryData<{ orderId: string; lineItems: Array<{ id: string }> }>(["fulfillment", "order", context.entityId]) : undefined;
       const turnContext = detail && detail.orderId === context.entityId ? { ...context, displayedFulfillmentLineIds: detail.lineItems.slice(0, 25).map(line => line.id) } : context.route === `/orders/${context.entityId}` ? { ...context, displayedOrderLineIds: Array.from(document.querySelectorAll<HTMLElement>("[data-order-line-id]")).filter(row => row.dataset.parentOrderId === context.entityId && row.getClientRects().length > 0).slice(0, 100).map(row => row.dataset.orderLineId!) } : context;
-      const response = await sendTurn.mutateAsync({ conversationId, message, context: turnContext, signal: controller.signal, clientRequestId: id, attachmentIds });
+      const response = await sendTurn.mutateAsync({ conversationId, message, context: turnContext, signal: controller.signal, clientRequestId: id, attachmentIds,
+        onSaved: () => {
+          if (activeTurnRef.current !== attempt || controller.signal.aborted) return;
+          attempt = { ...turn, loadingReply: true };
+          activeTurnRef.current = attempt;
+          setActiveTurn(attempt);
+        },
+      });
       if (activeTurnRef.current !== attempt || controller.signal.aborted) return;
       const elapsedMs = performance.now() - startedAt;
       const messageId = response.data.message?.id;
@@ -217,7 +224,7 @@ export function AssistantWorkspaceProvider({ children }: { children: React.React
     const currentTurn = activeTurnRef.current;
     if (visibleTurn && currentTurn && visibleTurn !== currentTurn) return;
     const turn = currentTurn ?? visibleTurn ?? activeTurn;
-    if (!turn || turn.controller.signal.aborted) return;
+    if (!turn || turn.loadingReply || turn.controller.signal.aborted) return;
     activeTurnRef.current = null;
     startingTurnRef.current = false;
     setActiveTurn(null);

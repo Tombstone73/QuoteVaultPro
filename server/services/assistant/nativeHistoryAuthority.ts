@@ -36,7 +36,8 @@ export async function verifyNativeHistory(checks: NativeHistoryCheck[], message:
     if (!staff || check.kind === 'blocked') throw new Error('History cannot be reauthorized');
     if (check.kind === 'nativeRead') await staff.verifyReadReceipt(check.operation,actor,check.receipt);
     else if (check.kind === 'catalogEntries') {
-      const visible = new Map((await staff.discover(actor)).map(op=>[op.id,fingerprint(op)]));
+      const page = await staff.discover(actor, check.entries.map(e => e.id));
+      const visible = new Map(page.map(op=>[op.id,fingerprint(op)]));
       if (!check.entries.every(e=>visible.get(e.id)===e.digest)) throw new Error('Historical capability no longer available');
     } else if (check.kind === 'catalog') {
       if (fingerprint(await staff.discover(actor)) !== check.digest) throw new Error('Visible catalog changed');

@@ -236,14 +236,17 @@ export class StaffOperationRegistry {
     return Array.from(this.operations.values(), op => ({ id: op.id, transports: op.transports.filter(t=>t.kind!=='attended-payment'||this.attendedPosts.get(t.path)===op.id).map(t=>({...t})) }));
   }
 
-  async discover(actor: StaffOperationActor) {
+  async discover(actor: StaffOperationActor, ids?: readonly string[]) {
     requireActor(actor);
     if (this.checkMembership && !await this.checkMembership(actor)) return [];
     const visible = [];
     // Some policies read current membership or feature settings. Share their
     // decision only within this enumeration, never across actors or requests.
     const decisions = new Map<Operation['available'], boolean>();
-    for (const op of Array.from(this.operations.values())) {
+    const candidates = ids === undefined ? Array.from(this.operations.values())
+      : Array.from(new Set(ids), id => this.operations.get(id));
+    for (const op of candidates) {
+      if (!op) continue;
       const policy = op.available;
       if (!decisions.has(policy)) decisions.set(policy, await policy(actor));
       if (decisions.get(policy)) visible.push(summary(op));

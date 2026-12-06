@@ -85,8 +85,8 @@ export function useAssistantConversation(conversationId: string | null, enabled:
     staleTime: 0,
     refetchOnWindowFocus: true,
     retry: false,
-    queryFn: async (): Promise<AssistantConversationDetail> => {
-      const response = await apiRequest("GET", `/api/assistant/conversations/${conversationId}`);
+    queryFn: async ({ signal }): Promise<AssistantConversationDetail> => {
+      const response = await apiRequest("GET", `/api/assistant/conversations/${conversationId}`, undefined, { signal });
       return unwrap<AssistantConversationDetail>(await response.json());
     },
   });
@@ -113,7 +113,14 @@ export function useCreateAssistantConversation() {
       const conversation = unwrap<AssistantConversationDetail>(await response.json());
       return conversation;
     },
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: conversationsKey }),
+    onSuccess: ({ messages: _messages, ...summary }) => {
+      const activeList = [...conversationsKey, "active"];
+      queryClient.setQueryData<AssistantConversationSummary[]>(activeList, (rows = []) => [
+        summary, ...rows.filter(row => row.id !== summary.id),
+      ]);
+      // Selection and the composer need the confirmed ID, not a refreshed sidebar.
+      void queryClient.invalidateQueries({ queryKey: activeList, exact: true });
+    },
   });
 }
 
@@ -185,13 +192,19 @@ export function useSendAssistantTurn() {
       signal?: AbortSignal;
       clientRequestId?: string;
       attachmentIds?: string[];
+      onSaved?: () => void;
     }) => {
       const response = await apiRequest("POST", `/api/assistant/conversations/${conversationId}/turns`, assistantTurnRequestBody(message, context, clientRequestId, attachmentIds), { signal });
       return response.json();
     },
-    onSettled: (_result, _error, variables) => {
-      queryClient.invalidateQueries({ queryKey: conversationsKey });
-      queryClient.invalidateQueries({ queryKey: [...conversationsKey, variables.conversationId] });
+    onSettled: async (result, _error, variables) => {
+      if (result) variables.onSaved?.();
+      // Do not invalidate the parent prefix: it includes detail and plans, and
+      // a second invalidation can cancel and restart their authorization reads.
+      void queryClient.invalidateQueries({ queryKey: [...conversationsKey, 'active'], exact: true });
+      void queryClient.invalidateQueries({ queryKey: [...conversationsKey, variables.conversationId, 'plans'], exact: true });
+      const history = queryClient.invalidateQueries({ queryKey: [...conversationsKey, variables.conversationId], exact: true });
+      if (result) await history; // Do not delay surfacing a failed POST.
     },
   });
 }
