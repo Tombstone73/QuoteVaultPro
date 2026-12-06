@@ -33,7 +33,7 @@ test('discovery history covers only the returned page, regardless of catalog siz
   registry.useMembershipCheck(membership);
   const available = jest.fn((i:number) => i!==25 || mayRead);
   const register = (i:number) => registry.register(defineStaffRead({id:`test.item${String(i).padStart(3,'0')}`,description:`Item ${i}`, transports:[{method:'GET',path:`/api/test/${i}`}],
-    input:z.object({}).strict(),available:()=>available(i),authorize:()=>{},read:async()=>i}));
+    input:z.object({}).strict(),available:()=>available(i),authorize:()=>{},read:async()=>i,pureReadFields:{}}));
   for(let i=0;i<110;i++) register(i);
   const checks: import('@shared/assistantOperatorEvidence').NativeHistoryCheck[]=[];
   const gateway=createCleanCapabilityGateway({vision:false,staffOperations:registry,recordHistoryCheck:check=>checks.push(check)});
@@ -75,7 +75,7 @@ test('targeted discovery checks only text matches, reauthorizing them before cou
   const matching = jest.fn(() => visible), denied = jest.fn(() => false), unrelated = jest.fn(() => true);
   for (const [id, available] of [['demo.alpha', matching], ['demo.beta', matching], ['demo.hidden', denied], ['other.gamma', unrelated]] as const) {
     registry.register(defineStaffRead({id,description:'Find receipts',transports:[{method:'GET',path:`/api/${id}`}],
-      input:z.object({}).strict(),available,authorize:()=>{},read:async()=>null}));
+      input:z.object({}).strict(),available,authorize:()=>{},read:async()=>null,pureReadFields:{}}));
   }
   const gateway=createCleanCapabilityGateway({vision:false,staffOperations:registry});
   const staffContext={...context,actor:{...context.actor,organizationRole:'admin'}};
@@ -91,6 +91,24 @@ test('targeted discovery checks only text matches, reauthorizing them before cou
   expect(unrelated).not.toHaveBeenCalled();
 });
 
+test('ordinary chat never offers or executes a native read lacking history support, even without an opt-in flag', async () => {
+  const {StaffOperationRegistry, defineStaffRead} = await import('../operations');
+  const {z} = await import('zod');
+  const registry = new StaffOperationRegistry();
+  const read = jest.fn(() => ({private:'never sent'}));
+  registry.register(defineStaffRead({id:'demo.unverified',description:'Read fixture',transports:[{method:'GET',path:'/api/demo'}],input:z.object({}).strict(),available:()=>true,authorize:()=>{},read}));
+  const checks:unknown[]=[];
+  const gateway=createCleanCapabilityGateway({vision:false,staffOperations:registry,recordHistoryCheck:check=>checks.push(check)});
+  const staffContext={...context,actor:{...context.actor,organizationRole:'admin'}};
+  const call=(toolName:string, args:Record<string,unknown>)=>gateway.execute({toolName,arguments:args,context:staffContext});
+  expect((await call('application.discover',{})).result?.data).toMatchObject({operations:[],total:0});
+  expect((await call('application.inspect',{operation:'demo.unverified'})).status).toBe('rejected');
+  expect((await call('application.dispatch',{operation:'demo.unverified',arguments:{}})).status).toBe('rejected');
+  expect(checks).not.toContainEqual({kind:'blocked'});
+  expect(read).not.toHaveBeenCalled();
+  await expect(registry.read('demo.unverified',{...context.scope,organizationRole:'admin',permissions:context.permissions},{})).resolves.toEqual({private:'never sent'});
+});
+
 test('answer-ready native reads cannot advertise themselves without a history policy or release an unreceipted result', async () => {
   const {StaffOperationRegistry, defineStaffRead} = await import('../operations');
   const {z} = await import('zod');
@@ -99,10 +117,12 @@ test('answer-ready native reads cannot advertise themselves without a history po
     input:z.object({}).strict(),available:()=>true,authorize:()=>{},read:()=>({value:42}),requiresHistory:true};
   expect(()=>registry.register(defineStaffRead(def))).toThrow('Missing history policy');
   registry.register(defineStaffRead({...def,evidence:{version:1,capture(){throw Error('No receipt');},reauthorize:async()=>false}}));
-  const gateway = createCleanCapabilityGateway({vision:false,staffOperations:registry});
+  const checks: unknown[] = [];
+  const gateway = createCleanCapabilityGateway({vision:false,staffOperations:registry,recordHistoryCheck:check=>checks.push(check)});
   const denied = await gateway.execute({toolName:'application.dispatch',arguments:{operation:def.id,arguments:{}},context:{...context,actor:{...context.actor,organizationRole:'admin'}}});
   expect(denied.status).toBe('rejected');
   expect(denied.result).toBeUndefined();
+  expect(checks).toEqual([]);
 });
 
 test('exclusions are not dispatch addresses; old attachments are not active evidence', async () => {

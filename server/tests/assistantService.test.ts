@@ -108,8 +108,8 @@ describe("AssistantService", () => {
     expect(capability.productionCommandsPermittedForUser).toEqual([]);
     expect(capability.preparationTools).toEqual(expect.arrayContaining(['quotes.prepare_create','quotes.editor_save']));
     expect(capability.registeredReadTools).toContain("quotes.inspect_configuration");
-    // The quote router owns the staff line calculator as well as configuration choices.
-    expect(capability.registeredReadTools).toContain("products.get_pricing");
+    // The line calculator is still mounted for native staff, but lacks a chat receipt.
+    expect(capability.registeredReadTools).not.toContain("products.get_pricing");
     expect(capability.composerHelperText).toContain("confirm with GO");
     expect(capability).toMatchObject({
       providerConfigured: true,

@@ -16,7 +16,8 @@ const base = { id: 'sample.show', description: 'View one staff record',
 // A native module: no gateway imports or separate registration hook.
 function mount(app: Express) {
   const registry = staffOperationsFor(app);
-  registry.register(defineStaffRead({ ...base, choices: a => ({ ids: [a.organizationId] }), read: (a,input) => ({ id: input.id, by: a.userId }) }));
+  registry.register(defineStaffRead({ ...base, choices: a => ({ ids: [a.organizationId] }), read: (a,input) => ({ id: input.id, by: a.userId }),
+    evidence: {version:1,capture:()=>({view:0,rows:[]}),reauthorize:async()=>true} }));
   app.get('/api/sample/:id', async (req, res, next) => {
     try { res.json(await registry.read(base.id, staffActorFromRequest(req), req.params)); } catch (err) { next(err); }
   });

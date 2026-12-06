@@ -250,14 +250,23 @@ export class StaffOperationRegistry {
     return this.authorizedCatalog(actor, ids, query);
   }
 
-  async discoverPage(actor: StaffOperationActor, options: { query?: string; ids?: readonly string[]; offset?: number; limit?: number }) {
-    const visible = await this.authorizedCatalog(actor, options.ids, options.query);
+  canUseInConversation(id: string) {
+    const op = this.operations.get(id);
+    return !!op && (op.kind === 'protected' || !!op.evidence);
+  }
+
+  async discoverConversation(actor: StaffOperationActor, query = '') {
+    return this.authorizedCatalog(actor, undefined, query, true);
+  }
+
+  async discoverPage(actor: StaffOperationActor, options: { query?: string; ids?: readonly string[]; offset?: number; limit?: number; conversation?: boolean }) {
+    const visible = await this.authorizedCatalog(actor, options.ids, options.query, options.conversation);
     const offset = options.offset ?? 0;
     const page = visible.slice(offset, options.limit === undefined ? undefined : offset + options.limit);
     return { total: visible.length, page: page.map(entry => ({...entry, inputSchema: operationInputSchema(this.operations.get(entry.id)!, actor)})) };
   }
 
-  private async authorizedCatalog(actor: StaffOperationActor, ids?: readonly string[], query = '') {
+  private async authorizedCatalog(actor: StaffOperationActor, ids?: readonly string[], query = '', conversation = false) {
     requireActor(actor);
     if (this.checkMembership && !await this.checkMembership(actor)) return [];
     const visible = [];
@@ -268,7 +277,7 @@ export class StaffOperationRegistry {
     const candidates = ids === undefined ? Array.from(this.operations.values())
       : Array.from(new Set(ids), id => this.operations.get(id));
     for (const op of candidates) {
-      if (!op) continue;
+      if (!op || (conversation && !this.canUseInConversation(op.id))) continue;
       // Match only static metadata here. Counts and pagination still use authorized results.
       if (terms.length) {
         const text = `${op.id} ${op.description}`.toLowerCase();
@@ -332,9 +341,10 @@ export class StaffOperationRegistry {
     return op.read(actor, await this.authorizedInput(op, actor, raw));
   }
 
-  async readWithReceipt(id:string, actor:StaffOperationActor, raw:unknown) {
+  async readWithReceipt(id:string, actor:StaffOperationActor, raw:unknown, conversation = false) {
     const op=await this.lookup(id,actor);
     if(op.kind!=='read') throw new StaffOperationError(400,'Operation is not a read');
+    if (conversation && !op.evidence) throw new StaffOperationUnavailable();
     if(op.dispatchInput){
       const validated=await op.dispatchInput(actor).safeParseAsync(raw);
       if(!validated.success) throw new StaffInputValidationError(validated.error);
@@ -346,8 +356,11 @@ export class StaffOperationRegistry {
       const projection=readProjectionSchema.parse(op.evidence.capture(data,raw,actor)), version=op.evidence.version;
       receipt=readReceiptSchema.parse({version,projection,binding:fingerprint([actor.organizationId,actor.userId,id,version,projection])});
     } catch {
+      // No result was released: a safe rejection must not taint the turn.
+      if (conversation) throw new StaffOperationUnavailable();
       if (op.evidence.requireReceipt || op.requiresHistory) throw new StaffOperationError(422,'This projection cannot be verified for conversation history. Use the browser view.');
     }
+    if (conversation && !receipt) throw new StaffOperationUnavailable();
     const record = op?.kind === 'read' && op.recordLink ? (data == null ? null : op.recordLink(data)) : undefined;
     const links=op?.kind==='read' && op.sourceLinks ? op.sourceLinks(data,raw as Record<string,unknown>).slice(0,10) : undefined;
     return {data,receipt,record,...(links?.length && {links})};
