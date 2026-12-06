@@ -96,7 +96,9 @@ async function state(actor: Actor, input: {purchaseOrderId?: string; paymentId?:
       purchaseUnitCost:line.unitCost, inventoryUnitCostAfter:line.materialId ? formatNormalizedMaterialCost(Number(line.unitCost)/Number(line.conversion)) : null};
   });
   const statusAfter = items.length ? (lines.every(l=>Math.round(received.get(l.id)!*100)>=Math.round(Number(l.quantityOrdered)*100))?'received':'partially_received') : null;
-  return {purchaseOrder: po && {id: po.id,number: po.poNumber,status: po.status,version: po.version,total: po.grandTotal}, vendor,order,materials:stock,payments,lines,receipt,affectedStock,statusAfter,paymentEffect,costEffect};
+  const replacedCost = costEffect && po?.actualCosts[costEffect.key];
+  return {purchaseOrder: po && {id: po.id,number: po.poNumber,status: po.status,version: po.version,total: po.grandTotal}, vendor,order,materials:stock,payments,lines,receipt,affectedStock,statusAfter,paymentEffect,costEffect,
+    privateCostMetadata: replacedCost ? [replacedCost.reason, replacedCost.reference] : undefined};
 }
 
 type PoDetail = NonNullable<Awaited<ReturnType<AccountingRepository['getPurchaseOrderWithLines']>>>;
@@ -209,7 +211,8 @@ export function registerPurchaseOrderOperations(app: Express) {
       }}:{}),
       preview: async (actor, data, tx) => {
         const snapshot = await state(actor,data,action,tx,true);
-        const details = JSON.parse(JSON.stringify({ ...snapshot, changes: data }));
+        const {privateCostMetadata: _private, ...visible} = snapshot;
+        const details = JSON.parse(JSON.stringify({ ...visible, changes: data }));
         return {summary: description, details, revision: createHash('sha256').update(JSON.stringify(snapshot)).digest('hex')};
       },
       execute: (actor,data,tx) => execute(new AccountingRepository(tx),actor,data,tx),

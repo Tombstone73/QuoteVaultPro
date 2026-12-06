@@ -33,6 +33,12 @@ it('reviews replacement cost, recalculated material unit costs, final payable an
     after:{entry:{total:'24.69',final:true},actualTotal:'25.69',actualProvisional:false,originalTotal:'19.00',version:8,
       ledger:{totalPaid:'5.00',balance:'20.69'},landedCosts:{lines:[{lineId:'line',amount:'1.00',purchaseUnitCost:'12.8450',inventoryUnitCost:'2.5690'}]}}});
   expect(JSON.stringify(result)).not.toContain('private-old-note');
+  for (const field of ['reason','reference']) {
+    const changed = await review('actual_cost',args,{...po,actualCosts:{...po.actualCosts,line:{...po.actualCosts.line,[field]:'private-amendment'}}});
+    expect(changed.revision).not.toBe(result.revision);
+    expect(changed.preview.details).toEqual(result.preview.details);
+    expect(JSON.stringify(changed)).not.toContain('private-amendment');
+  }
   expect((await review('actual_cost',args,{...po,actualCosts:{...po.actualCosts,line:{...po.actualCosts.line,total:'19.00'}}})).revision).not.toBe(result.revision);
   await expect(review('actual_cost',{body:{...args.body,quantity:'3'}})).rejects.toThrow(/match receiving/);
 });
