@@ -28,28 +28,61 @@ async function line(org: string, lineId: string, tx?: StaffOperationTransaction)
 }
 const slot = (actor: StaffOperationActor, lineId: string) => `prepress-source:${actor.organizationId}:${actor.userId}:${lineId}`;
 
-// Bytes enter through authenticated native transport only. Staging never changes the line or a production-file relationship.
-export async function stagePrepressOriginal(actor: StaffOperationActor, lineId: string, bytes: Buffer, filename: string, mimeType: string) {
+function validateOriginal(bytes: Buffer, filename: string, mimeType: string) {
   if (!bytes.length || bytes.length > 250 * 1024 * 1024 || !/^[^/\\:\x00-\x1f]{1,255}$/.test(filename) || !/^[\w.+-]+\/[\w.+-]+$/.test(mimeType)) throw new StaffOperationError(400, 'Invalid prepress original');
+  assertArtworkHeaderNotExecutable(filename,mimeType,bytes);
+  return createHash('sha256').update(bytes).digest('hex');
+}
+type StageSource = {fileRecordId:string; digest:string; filename:string; sizeBytes:number; attachmentId?:string; conversationId?:string};
+
+async function currentSlot(actor: StaffOperationActor,lineId:string,tx?:StaffOperationTransaction) {
+  if(tx) await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${slot(actor,lineId)}))`);
+  const [row]=await (tx??db).select({id:auditLogs.id}).from(auditLogs).where(and(eq(auditLogs.organizationId,actor.organizationId),eq(auditLogs.userId,actor.userId),eq(auditLogs.entityId,lineId),eq(auditLogs.entityType,stageType),sql`${auditLogs.newValues}->>'current' = 'true'`)).limit(1);
+  return row?.id??null;
+}
+async function persistPrepressStage(tx:StaffOperationTransaction,actor:StaffOperationActor,lineId:string,source:StageSource) {
+  await line(actor.organizationId,lineId,tx);
+  const previous=await currentSlot(actor,lineId,tx);
+  if(previous)await tx.update(auditLogs).set({newValues:sql`${auditLogs.newValues} || '{"current":false}'::jsonb`}).where(eq(auditLogs.id,previous));
+  const [receipt]=await tx.insert(auditLogs).values({organizationId:actor.organizationId,userId:actor.userId,entityType:stageType,entityId:lineId,actionType:'CREATE',description:'Staged a prepress original',newValues:{...source,current:true,expiresAt:new Date(Date.now()+3600_000).toISOString()}}).returning({sourceId:auditLogs.id});
+  return {sourceId:receipt.sourceId,filename:source.filename,sizeBytes:source.sizeBytes};
+}
+export async function stagePrepressOriginal(actor: StaffOperationActor, lineId: string, bytes: Buffer, filename: string, mimeType: string) {
+  const digest=validateOriginal(bytes,filename,mimeType);
   const target = await line(actor.organizationId, lineId);
-  const digest = createHash('sha256').update(bytes).digest('hex');
   const stored = await storageApplicationService.finalizeUpload({ organizationId: actor.organizationId, createdByUserId: actor.userId,
     resource: { organizationId: actor.organizationId, resourceType: 'order', resourceId: target.orderId, lineItemId: lineId }, source: { kind: 'buffer', buffer: bytes, originalFilename: filename, mimeType },
-    persistLink: async (tx, { fileRecord }) => {
-      await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${slot(actor, lineId)}))`);
-      // Rotate the slot, even when old and new originals have equal timestamps or contents.
-      await tx.update(auditLogs).set({ newValues: sql`${auditLogs.newValues} || '{"current":false}'::jsonb` }).where(and(eq(auditLogs.organizationId, actor.organizationId), eq(auditLogs.userId, actor.userId), eq(auditLogs.entityId, lineId), eq(auditLogs.entityType, stageType), sql`${auditLogs.newValues}->>'current' = 'true'`));
-      const [receipt] = await tx.insert(auditLogs).values({ organizationId: actor.organizationId, userId: actor.userId, entityType: stageType, entityId: lineId, actionType: 'CREATE', description: 'Staged a prepress original',
-        newValues: { current: true, fileRecordId: fileRecord.id, digest, expiresAt: new Date(Date.now() + 3600_000).toISOString() } }).returning({ sourceId: auditLogs.id });
-      return receipt as { sourceId: string };
-    } });
-  return { sourceId: stored.linkedRecord.sourceId, filename, sizeBytes: bytes.length };
+    persistLink:(tx,{fileRecord})=>persistPrepressStage(tx,actor,lineId,{fileRecordId:fileRecord.id,digest,filename,sizeBytes:bytes.length}) });
+  return stored.linkedRecord;
 }
+
+async function selectedOriginal(actor:StaffOperationActor,attachmentId:string,tx?:StaffOperationTransaction) {
+  if(!actor.sourceContext?.activeAttachmentIds.includes(attachmentId)) throw unavailable();
+  const raw=await readCurrentDocumentOriginal(actor,attachmentId,tx).catch(()=>{throw unavailable();});
+  if(!('fileRecordId' in raw)||typeof raw.fileRecordId!=='string') throw unavailable();
+  const digest=validateOriginal(raw.bytes,raw.fileName,raw.mimeType);
+  if(digest!==raw.sha256) throw unavailable();
+  return {fileRecordId:raw.fileRecordId,filename:raw.fileName,sizeBytes:raw.bytes.length,digest,attachmentId,conversationId:actor.sourceContext.conversationId};
+}
+const reviewedStage = new WeakMap<StaffOperationTransaction,{key:string;source:StageSource}>();
+const reviewKey=(actor:StaffOperationActor,lineId:string,attachmentId:string)=>JSON.stringify([actor.organizationId,actor.userId,lineId,actor.sourceContext?.conversationId,attachmentId]);
+export const stageOriginalOperation=defineStaffProtected({id:'prepress.stageOriginal',version:'1',description:'Stage the exact selected conversation original for a prepress line without attaching it or replacing production artwork.',
+  transports:[{method:'POST',path:'/api/prepress/line-item/:lineItemId/staged-original'}],input:z.object({lineItemId:id,attachmentId:sourceId}).strict(),available:()=>true,authorize:()=>{},
+  effects:['Rotate the staff member\'s staged original for the line and issue a one-hour handle.'],
+  async authorizeReceipt(actor,input,tx){await line(actor.organizationId,input.lineItemId,tx);},
+  async preview(actor,input,tx){const target=await line(actor.organizationId,input.lineItemId,tx);const source=await selectedOriginal(actor,input.attachmentId,tx);const previous=await currentSlot(actor,input.lineItemId,tx);
+    if(tx) reviewedStage.set(tx,{key:reviewKey(actor,input.lineItemId,input.attachmentId),source});
+    const details={lineItemId:target.lineItemId,orderId:target.orderId,filename:source.filename,sizeBytes:source.sizeBytes,attachmentId:input.attachmentId,replacesPriorStage:previous!==null};
+    return {details,summary:`Stage ${source.filename} for line ${input.lineItemId}`,revision:createHash('sha256').update(JSON.stringify([details,source,previous])).digest('hex')};},
+  async execute(actor,input,tx){const checked=reviewedStage.get(tx);reviewedStage.delete(tx);
+    if(!checked||checked.key!==reviewKey(actor,input.lineItemId,input.attachmentId)||!actor.sourceContext?.activeAttachmentIds.includes(input.attachmentId))throw unavailable();
+    return persistPrepressStage(tx,actor,input.lineItemId,checked.source);}
+});
 
 async function original(actor: StaffOperationActor, sourceId: string, lineId: string, tx?: StaffOperationTransaction) {
   const org = actor.organizationId, r = tx ?? db;
   let fileRecordId: string, digest: string;
-  if (actor.sourceContext?.activeAttachmentIds.length) {
+  if (actor.sourceContext?.activeAttachmentIds.includes(sourceId)) {
     const source = await readCurrentDocumentOriginal(actor, sourceId, tx);
     if (!('fileRecordId' in source) || typeof source.fileRecordId !== 'string') throw unavailable();
     assertArtworkHeaderNotExecutable(source.fileName, source.mimeType, source.bytes);
@@ -57,9 +90,14 @@ async function original(actor: StaffOperationActor, sourceId: string, lineId: st
   } else {
     if (tx) await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${slot(actor, lineId)}))`);
     const [stage] = await r.select({ data: auditLogs.newValues }).from(auditLogs).where(and(eq(auditLogs.organizationId, org), eq(auditLogs.userId, actor.userId), eq(auditLogs.entityId, lineId), eq(auditLogs.entityType, stageType), eq(auditLogs.id, sourceId), sql`${auditLogs.newValues}->>'current' = 'true' AND (${auditLogs.newValues}->>'expiresAt')::timestamptz > now()`)).limit(1);
-    const parsed = z.object({ fileRecordId: id, digest: z.string().regex(/^[a-f0-9]{64}$/) }).safeParse(stage?.data);
+    const parsed = z.object({ fileRecordId: id, digest: z.string().regex(/^[a-f0-9]{64}$/), attachmentId: z.string().uuid().optional(),conversationId:z.string().optional() }).safeParse(stage?.data);
     if (!parsed.success) throw unavailable();
     fileRecordId = parsed.data.fileRecordId; digest = parsed.data.digest;
+    if(parsed.data.attachmentId || actor.sourceContext?.activeAttachmentIds.length){
+      if(!parsed.data.attachmentId || actor.sourceContext?.conversationId!==parsed.data.conversationId)throw unavailable();
+      const selected=await selectedOriginal(actor,parsed.data.attachmentId,tx);
+      if(selected.fileRecordId!==fileRecordId || selected.digest!==digest)throw unavailable();
+    }
     const bytes = await readArtworkFileForOrganization({ organizationId: org, fileRecordId, variant: 'original' });
     if (!bytes || createHash('sha256').update(bytes.buffer).digest('hex') !== digest) throw unavailable();
   }

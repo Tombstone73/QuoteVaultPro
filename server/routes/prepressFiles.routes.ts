@@ -20,7 +20,7 @@ import { z } from 'zod';
 import { defineStaffProtected, defineStaffRead, staffActorFromRequest, staffOperationsFor, StaffOperationError, type StaffOperationTransaction } from '../operations';
 import type { Express } from "express";
 import { raw } from 'express';
-import { prepressOriginalOperation, stagePrepressOriginal } from '../operations/prepressOriginals';
+import { prepressOriginalOperation, stageOriginalOperation, stagePrepressOriginal } from '../operations/prepressOriginals';
 import { and, eq } from "drizzle-orm";
 import { lineItemFiles, localFileCopyJobs, orderAuditLog, orderLineItems, orders, productionJobs, productionRuns } from "@shared/schema";
 import { db } from "../db";
@@ -79,6 +79,7 @@ export function registerPrepressFileRoutes(
   });
   ops.register(prepressOriginalOperation(false));
   ops.register(prepressOriginalOperation(true));
+  ops.register(stageOriginalOperation);
   const listFiles = defineStaffRead({ id: 'prepress.listFiles', description: 'List active file links without repairing allocations, loading bytes or requesting previews.',
     transports: [{ method: 'GET', path: '/api/prepress/line-item/:lineItemId/file-handles' }], input: z.object({ lineItemId: z.string().regex(/^[\w-]{1,200}$/) }).strict(),
     available: () => true, authorize: () => {}, async read({ organizationId }, { lineItemId }) {
