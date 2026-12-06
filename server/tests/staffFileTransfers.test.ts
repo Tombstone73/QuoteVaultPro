@@ -10,7 +10,7 @@ import { staffOperationsFor } from '../operations';
 
 const auth:express.RequestHandler = (req,res,next) => {
   if (!req.headers['x-user']) { res.sendStatus(401); return; }
-  Object.assign(req,{user:{id:req.headers['x-user'],accountType:'INTERNAL_USER'},organizationId:'tenant',orgRole:req.headers['x-user']==='admin'?'admin':'employee'}); next();
+  Object.assign(req,{user:{id:req.headers['x-user'],accountType:'INTERNAL_USER'},organizationId:req.headers['x-fixture-org']??'tenant',orgRole:req.headers['x-user']==='admin'?'admin':'employee'}); next();
 };
 jest.unstable_mockModule('../tenantContext',()=>({ tenantContext:auth,existingTenantContext:auth,portalContext:auth,getRequestOrganizationId:(r:any)=>r.organizationId,getRequestOrganizationIdOrDefault:(r:any)=>r.organizationId,DEFAULT_ORGANIZATION_ID:'tenant',DEFAULT_ORGANIZATION_SLUG:'tenant' }));
 const app=express(); app.use(express.json());
@@ -116,17 +116,43 @@ test('signed asset link returns only fixture bytes, denies owner and variant sub
 });
 
 test('native selected originals require complete scoped membership; redemption rechecks the manifest',async()=>{
+  const {selectedOriginals}=await import('../operations/staffFileTransfers');
+  const policy=jest.spyOn(selectedOriginals,'read');
+  const project=jest.spyOn(selectedOriginals,'projectForDispatch');
+  const app=express(); app.use(express.json());
+  const {registerAttachmentRoutes}=await import('../routes/attachments.routes');
+  await registerAttachmentRoutes(app,{isAuthenticated:auth,tenantContext:auth,isAdmin:auth,platformIsAdmin:auth});
   const {db}=await import('../db');
   let files=[{id:'a',fileRecordId:'f',filename:'a.pdf',original:'a.pdf'}];
-  const q={from:()=>q,where:()=>q,orderBy:async()=>files,limit:async()=>[{id:'parent'}]};
+  let visible=true;
+  const q={from:()=>q,where:()=>q,orderBy:async()=>files,limit:async()=>visible?[{id:'parent'}]:[]};
   jest.spyOn(db,'select').mockReturnValue(q as any);
   const actor={organizationId:'tenant',userId:'owner',organizationRole:'employee',permissions:['assistant.internal_staff']};
   const ops=staffOperationsFor(app), input={parentType:'order',parentId:'parent',attachmentIds:['a']};
   await expect(ops.read('documents.selectedOriginals',actor,{...input,attachmentIds:['a','absent']})).rejects.toMatchObject({status:404});
   await expect(ops.read('documents.selectedOriginals',actor,{...input,key:'storage-key'})).rejects.toMatchObject({status:400});
-  const {data}=await ops.readWithReceipt('documents.selectedOriginals',actor,input);
-  const {authenticatedUrl}=data as {authenticatedUrl:string};
+  const {createCleanCapabilityGateway}=await import('../services/assistant/cleanCapabilityGateway');
+  policy.mockClear();
+  const writers=[jest.spyOn(db,'insert'),jest.spyOn(db,'update'),jest.spyOn(db,'delete'),jest.spyOn(db,'transaction')];
+  const chat=await createCleanCapabilityGateway({vision:false,staffOperations:ops}).execute({toolName:'application.dispatch',arguments:{operation:'documents.selectedOriginals',arguments:input},context:{scope:{organizationId:'tenant',userId:'owner'},actor:{userId:'owner',organizationRole:'employee'},permissions:actor.permissions,conversationId:'zip-fixture'} as any});
+  expect(chat.status).toBe('succeeded');
+  const {authenticatedUrl}=(chat.result as {data:{authenticatedUrl:string}}).data;
+  expect(chat.result).toMatchObject({data:{count:1,authenticatedUrl:expect.stringMatching(/^\/api\/attachments\/zip\/[\w-]+$/)}});
+  expect(policy).toHaveBeenCalledTimes(1);
+  expect(project).toHaveBeenCalledTimes(1);
+  const principal=expect.objectContaining({organizationId:'tenant',userId:'owner',organizationRole:'employee'});
+  expect(policy).toHaveBeenLastCalledWith(principal,input);
+  await request(app).get(authenticatedUrl).expect(401);
   await request(app).get(authenticatedUrl).set('x-user','other').expect(404);
+  await request(app).get(authenticatedUrl).set('x-user','owner').set('x-fixture-org','other-tenant').expect(404);
+  await request(app).get(authenticatedUrl+'=').set('x-user','owner').expect(404);
+  const handle=JSON.parse(Buffer.from(authenticatedUrl.split('/').pop()!,'base64url').toString());
+  const forged={...handle,scope:{...input,attachmentIds:['b']}};
+  await request(app).get('/api/attachments/zip/'+Buffer.from(JSON.stringify(forged)).toString('base64url')).set('x-user','owner').expect(404);
+  const clock=jest.spyOn(Date,'now').mockReturnValue(handle.expires);
+  try { await request(app).get(authenticatedUrl).set('x-user','owner').expect(404); } finally { clock.mockRestore(); }
+  await request(app).get(authenticatedUrl+'?parentId=other').set('x-user','owner').expect(400);
+  expect(policy).toHaveBeenCalledTimes(1);
   const {fileRecordRepository}=await import('../storage/fileRecord.repo');
   const {canonicalFileReadResolver}=await import('../services/storage/CanonicalFileReadResolver');
   const {storageProviderConfigRepository}=await import('../storage/storageProviderConfig.repo');
@@ -134,15 +160,23 @@ test('native selected originals require complete scoped membership; redemption r
   jest.spyOn(canonicalFileReadResolver,'resolveOriginal').mockResolvedValue({status:'available',localPathRef:'zip-member.txt',providerConfigId:'fixture-provider'} as any);
   jest.spyOn(storageProviderConfigRepository,'getByIdForOrganization').mockResolvedValue({providerType:'local_filesystem'} as any);
   await writeFile(path.join(root,'zip-member.txt'),'selected bytes');
-  for(const req of [request(app).post('/api/attachments/zip').send({...input,intent:'original'}),request(app).get(authenticatedUrl)]) {
+  for(const req of [request(app).post('/api/attachments/zip').send({...input,intent:'original'}),request(app).get(authenticatedUrl).expect('Cache-Control','private, no-store')]) {
+    policy.mockClear();
     const zip=await req.set('x-user','owner').buffer(true).parse((res,cb)=>{const chunks:Buffer[]=[];res.on('data',b=>chunks.push(b));res.on('end',()=>cb(null,Buffer.concat(chunks)));}).expect(200);
     const b=zip.body as Buffer, end=b.lastIndexOf(Buffer.from('504b0506','hex')), central=b.readUInt32LE(end+16);
     expect(b.readUInt16LE(end+10)).toBe(1);
     expect(b.subarray(central+46,central+46+b.readUInt16LE(central+28)).toString()).toBe('a.pdf');
     const start=30+b.readUInt16LE(26)+b.readUInt16LE(28);
     expect(inflateRawSync(b.subarray(start,start+b.readUInt32LE(central+20))).toString()).toBe('selected bytes');
+    expect(policy).toHaveBeenCalledTimes(1);
+    expect(policy).toHaveBeenCalledWith(principal,input);
   }
   files=[{...files[0],fileRecordId:'replacement'}];
   await request(app).get(authenticatedUrl).set('x-user','owner').expect(409);
+  visible=false;
+  await request(app).get(authenticatedUrl).set('x-user','owner').expect(404);
+  expect(project).toHaveBeenCalledTimes(1);
+  expect(canonicalFileReadResolver.resolveOriginal).toHaveBeenCalledTimes(2);
+  for(const write of writers)expect(write).not.toHaveBeenCalled();
   jest.restoreAllMocks();
 });

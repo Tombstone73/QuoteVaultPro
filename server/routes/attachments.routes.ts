@@ -2061,12 +2061,14 @@ export async function registerAttachmentRoutes(
     }
   });
 
-  app.get('/api/attachments/zip/:handle', isAuthenticated, tenantContext, async (req, res) => {
+  app.get('/api/attachments/zip/:handle', isAuthenticated, existingTenantContext, async (req, res) => {
     try {
       const actor = staffActorFromRequest(req);
       const { scope, revision } = decodeSelection(actor, req.params.handle);
+      if (Object.keys(req.query).length) throw new StaffOperationError(400, 'Selection overrides are not supported');
       const manifest = await staffOperationsFor(app).read(selectedOriginals.id, actor, scope) as ArchiveManifest;
       if (!validTransferDigest(revision, transferDigest(manifest.files))) throw new StaffOperationError(409, 'Attachment selection changed');
+      res.setHeader('Cache-Control', 'private, no-store');
       await sendScopedFileArchive({ ...manifest, organizationId: actor.organizationId, res });
     } catch (e) { if (!res.headersSent) res.status(e instanceof StaffOperationError ? e.status : 500).json({ error: 'Attachment selection unavailable' }); }
   });

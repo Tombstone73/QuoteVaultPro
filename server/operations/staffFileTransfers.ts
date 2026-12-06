@@ -23,7 +23,7 @@ export type ArchiveManifest = { files: Array<{ id:string; fileRecordId:string; f
 export type AssetManifest = { asset: Pick<typeof assets.$inferSelect, 'id'|'fileRecordId'|'fileName'|'mimeType'>; authenticatedUrl: string };
 
 export const selectedOriginals = defineStaffRead({ id: 'documents.selectedOriginals', description: 'Download the selected original attachments, or all attachments, of a single quote or order.', input: selection,
-  transports: [{ method: 'POST', path: '/api/attachments/zip' }], available, authorize: () => {},
+  transports: [{ method: 'POST', path: '/api/attachments/zip' }, { method: 'GET', path: '/api/attachments/zip/:handle' }], available, authorize: () => {},
   async read(actor, input) {
     const parent = input.parentType === 'order' ? orders : quotes;
     const [owner] = await db.select({ id: parent.id }).from(parent).where(and(eq(parent.id, input.parentId), eq(parent.organizationId, actor.organizationId))).limit(1);
@@ -55,9 +55,12 @@ function selectionSignature(actor: StaffOperationActor, scope: z.infer<typeof se
 }
 export function decodeSelection(actor: StaffOperationActor, handle: string) {
   try {
-    if (handle.length > 20000) throw unavailable();
+    if (handle.length > 20000 || !/^[A-Za-z0-9_-]+$/.test(handle)) throw unavailable();
+    const payload = Buffer.from(handle, 'base64url');
+    if (payload.toString('base64url') !== handle) throw unavailable();
     const digest = z.string().regex(/^[a-f0-9]{64}$/);
-    const parsed = z.object({ scope: selection, expires: z.number().int(), revision: digest, signature: digest }).strict().parse(JSON.parse(Buffer.from(handle, 'base64url').toString()));
+    const parsed = z.object({ scope: selection, expires: z.number().int(), revision: digest, signature: digest }).strict().parse(JSON.parse(payload.toString()));
+    if (JSON.stringify(parsed) !== payload.toString()) throw unavailable();
     if (parsed.expires <= Date.now() || !validTransferDigest(parsed.signature, selectionSignature(actor, parsed.scope, parsed.revision, parsed.expires))) throw unavailable();
     return parsed;
   } catch { throw unavailable(); }
