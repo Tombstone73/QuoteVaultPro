@@ -1,6 +1,6 @@
 import {randomUUID} from 'node:crypto';
 import {appendFileSync} from 'node:fs';
-import {beforeAll,afterAll,test,expect} from '@jest/globals';
+import {beforeAll,afterAll,test,expect,jest} from '@jest/globals';
 import {eq} from 'drizzle-orm';
 import request from 'supertest';
 import * as s from '@shared/schema';
@@ -36,7 +36,7 @@ test.each(cases)('original staff ignore and reviewed GO: %s',async(action,types)
   const [r,foreign]=await db.insert(s.inboundOrderRecords).values([org,outside].map(organizationId=>({organizationId,sourceType:'email' as const,rawPayloadJson:raw,status:'needs_review' as const,requiresHumanDecision:true}))).returning();
   const [file]=await db.insert(s.inboundOrderFiles).values({organizationId:org,inboundRecordId:r.id,sourceFilename:'fixture.pdf',checksum:'synthetic',providerAttachmentId:'fixture-only'}).returning();
   const {fingerprint,record:before}=await records.getEvidenceState(org,r.id);
-  const op=`inbound.${action}`,args={inboundRecordId:r.id,note,expectedEvidenceFingerprint:fingerprint},http=(id=r.id,fp=fingerprint)=>api.post(`/api/inbound-orders/${id}/ignore`).send({action,note,expectedEvidenceFingerprint:fp});
+  const op=`inbound.${action}`,args={inboundRecordId:r.id,note,expectedEvidenceFingerprint:fingerprint},http=(id=r.id,fp=fingerprint)=>api.post(`/api/inbound-orders/${id}/ignore`).send({action,note,expectedEvidenceFingerprint:fp,actorUserId:'untrusted',organizationId:outside,inboundRecordId:foreign.id});
   const rules=()=>db.select().from(s.inboundEmailIgnoreRules).where(eq(s.inboundEmailIgnoreRules.organizationId,org)).orderBy(s.inboundEmailIgnoreRules.ruleType);
   const events=()=>records.listEvents(org,r.id);
   const baseline=await events();
@@ -44,9 +44,10 @@ test.each(cases)('original staff ignore and reviewed GO: %s',async(action,types)
     expect((await db.select().from(s.inboundOrderRecords).where(eq(s.inboundOrderRecords.id,r.id)))[0]).toEqual(before);expect(await events()).toEqual(baseline);
     expect(await records.listFiles(org,r.id)).toEqual([file]);expect(await rules()).toEqual([]);
   };
-  await http(foreign.id).expect(404);
+  await http(foreign.id).expect(404,{message:'Inbound order record not found'});
   const gatewayForeign=(await w.dispatch(actor,op,{...args,inboundRecordId:foreign.id})).status;expect(gatewayForeign).not.toBe('succeeded');
-  await http(r.id,'stale').expect(409);
+  await http(r.id,'stale').expect(409,{message:'Refresh and review the current email evidence before resolving it.'});
+  await api.post(`/api/inbound-orders/${r.id}/ignore`).send({action:'unknown'}).expect(400).expect(res=>expect(res.body.message).toContain('action'));
   const gatewayStale=(await w.dispatch(actor,op,{...args,expectedEvidenceFingerprint:'stale'})).status;expect(gatewayStale).not.toBe('succeeded');
   expect((await db.select().from(s.inboundOrderRecords).where(eq(s.inboundOrderRecords.id,foreign.id)))[0]).toEqual(foreign);await unchanged();
   const values={sender_email_exact:'sender@example.invalid',sender_domain:'example.invalid',subject_exact:'Fixture order'};
@@ -62,7 +63,14 @@ test.each(cases)('original staff ignore and reviewed GO: %s',async(action,types)
     expect(event.metadataJson).toEqual({action,evidenceFingerprint:fingerprint,orderId:null,resolutionKind:'dismissed',ruleIds:applied.map(x=>x.id),rules:applied.map(x=>({id:x.id,ruleType:x.ruleType,ruleValue:x.ruleValue,created:true}))});
     return {rules:applied.map(x=>[x.ruleType,x.ruleValue]),event:event.eventType,status:record!.status};
   };
-  const browser=await http().expect(200);expect(browser.body.data.record.id).toBe(r.id);
+  const execute=jest.spyOn(registry,'execute');
+  execute.mockClear();
+  const browser=await http().expect(200);
+  expect(execute.mock.calls).toEqual([[op,expect.objectContaining({userId:user,organizationId:org,organizationRole:'owner'}),args,expect.anything()]]);
+  const mountedHttpOperation=execute.mock.calls[0][0];
+  expect(await execute.mock.results[0].value).toEqual({id:r.id,status:'ignored'});
+  expect(browser.body).toEqual((await api.get(`/api/inbound-orders/${r.id}`).expect(200)).body);
+  execute.mockRestore();
   const native=await verify();
   for(const e of await events())if(!baseline.some(b=>b.id===e.id))await db.delete(s.inboundOrderEvents).where(eq(s.inboundOrderEvents.id,e.id));
   await db.delete(s.inboundEmailIgnoreRules).where(eq(s.inboundEmailIgnoreRules.organizationId,org));
@@ -73,7 +81,7 @@ test.each(cases)('original staff ignore and reviewed GO: %s',async(action,types)
     const stale=await dispatchNativeGoFixture(app,gateway,actor,op,{...args,resolveConflict});
     const [trust]=await db.insert(s.inboundEmailTrustRules).values({organizationId:org,ruleType:'sender_email_exact',ruleValue:values.sender_email_exact,createdByUserId:user}).returning();
     const trustEnabled=async()=>(await db.select().from(s.inboundEmailTrustRules).where(eq(s.inboundEmailTrustRules.id,trust.id)))[0].enabled;
-    await http().expect(409);expect((await w.dispatch(actor,op,args)).status).not.toBe('succeeded');
+    await http().expect(409,{success:false,code:'INBOUND_RULE_CONFLICT',message:'This sender/domain is currently trusted. Ignoring it will disable the trust rule.',conflict:{conflictType:'ignore_conflicted_with_trust',conflictingRuleId:trust.id,conflictingRuleType:trust.ruleType,conflictingValue:trust.ruleValue,currentRuleLocation:'Trusted Inbound Senders',recommendedResolution:'Ignore and disable trust rule'}});expect((await w.dispatch(actor,op,args)).status).not.toBe('succeeded');
     const staleGo=await stale.go();expect(staleGo.status===409 || staleGo.body?.data?.result?.status==='rejected').toBe(true);
     expect(await trustEnabled()).toBe(true);await unchanged();
     await api.post(`/api/inbound-orders/${r.id}/ignore`).send({action,note,expectedEvidenceFingerprint:fingerprint,resolveConflict}).expect(200);
@@ -86,10 +94,16 @@ test.each(cases)('original staff ignore and reviewed GO: %s',async(action,types)
   }
   const plan=await dispatchNativeGoFixture(app,gateway,actor,op,resolved?{...args,resolveConflict}:args);await unchanged();
   const bad=await plan.go({confirmationToken:'invalid'});expect(bad.status).toBeGreaterThanOrEqual(400);await unchanged();
+  const confirmedExecute=jest.spyOn(registry,'execute');
   const go=await plan.go().expect(200);expect(go.body.data.result.status).toBe('succeeded');
+  expect(confirmedExecute.mock.calls).toHaveLength(1);
+  const [[mountedGoOperation,goActor,goInput]]=confirmedExecute.mock.calls;
+  expect(mountedGoOperation).toBe(mountedHttpOperation);expect(goActor).toMatchObject({userId:user,organizationId:org,confirmedReview:{operation:op}});
+  expect(goInput).toEqual(resolved?{...args,resolveConflict}:args);
   const reviewed=await verify();expect(reviewed).toEqual(native);
   if(resolved)expect((await db.select().from(s.inboundEmailTrustRules).where(eq(s.inboundEmailTrustRules.organizationId,org))).map(t=>t.enabled)).toEqual([false]);
   const committed=await events(),committedRules=await rules();await plan.go().expect(200);
+  expect(confirmedExecute.mock.calls).toHaveLength(1);confirmedExecute.mockRestore();
   expect(await events()).toEqual(committed);expect(await rules()).toEqual(committedRules);expect(await verify()).toEqual(native);
-  if(process.env.PH_IGNORE_OUTPUT)appendFileSync(process.env.PH_IGNORE_OUTPUT,JSON.stringify({semanticId:`intake.review_state.ignore.${action}`,transport:'POST /api/inbound-orders/:id/ignore',operation:op,native,reviewed,fileRowsPreserved:1,nativeForeign:404,nativeStale:409,gatewayForeign,gatewayStale,invalidConfirmation:bad.status,replayedWithoutMutation:true,...(resolved?{unreviewedTrustConflictDenied:true,reviewedTrustRuleDisabled:true}:{})})+'\n');
+  if(process.env.PH_IGNORE_OUTPUT)appendFileSync(process.env.PH_IGNORE_OUTPUT,JSON.stringify({semanticId:`intake.review_state.ignore.${action}`,transport:'POST /api/inbound-orders/:id/ignore',operation:op,mountedHttpOperation,mountedGoOperation,fullDetailMatchesGet:true,native,reviewed,fileRowsPreserved:1,nativeForeign:404,nativeStale:409,gatewayForeign,gatewayStale,invalidConfirmation:bad.status,replayedWithoutMutation:true,...(resolved?{unreviewedTrustConflictDenied:true,reviewedTrustRuleDisabled:true}:{})})+'\n');
 },90000);

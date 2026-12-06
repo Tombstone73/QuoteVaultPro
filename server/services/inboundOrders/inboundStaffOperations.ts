@@ -40,6 +40,14 @@ import { inboundAttachmentClassificationRuleMatchTypeSchema } from '@shared/sche
 import { staffBatchReceipt } from '../../operations/staffBatchReceipt';
 
 const prefix = '/api/inbound-orders';
+// The HTTP adapter returns the writer's full detail. The serialized GO receipt must not contain it.
+const ignoreDetails = new WeakMap<object, Awaited<ReturnType<InboundOrderService['applyIgnoreAction']>>>();
+export function takeInboundIgnoreDetail(receipt: unknown) {
+  const detail = receipt && typeof receipt === 'object' ? ignoreDetails.get(receipt) : undefined;
+  if (!detail) throw new Error('Missing inbound ignore result');
+  ignoreDetails.delete(receipt as object);
+  return detail;
+}
 const empty = z.object({}).strict();
 const record = z.object({inboundRecordId:z.string().trim().min(1).max(160)}).strict();
 const onTransaction=(tx:StaffOperationTransaction)=>new InboundOrderService(new InboundOrdersRepository(tx as unknown as typeof db), new OrdersRepository(tx));
@@ -260,7 +268,13 @@ export function registerInboundStaffOperations(app:Express, deps:{service:typeof
         }
         const details={recordId:row.id,from:row.status,reference:row.externalReference,action,note:i.note??null,...(persistent?{rules}:{}),attachments:attachments.map(f=>({id:f.id,filename:f.sourceFilename})),fingerprint};
         return {summary:`${remove?'Remove from queue':'Ignore'}: ${row.externalReference??row.id}${rules.length?' and apply '+rules.map(r=>`${r.ruleType}: ${r.ruleValue}`).join('; '):''}`,details,revision:revision([details,row.updatedAt,row.normalizedPayloadJson])};
-      },execute:async(a,i,tx)=>{const svc=onTransaction(tx),args={...i,organizationId:a.organizationId,actorUserId:a.userId};const d=remove?await svc.deleteQueueRecord(args):await svc.applyIgnoreAction({...args,action});return {id:d.record.id,status:d.record.status};}}));
+      },execute:async(a,i,tx)=>{
+        const svc=onTransaction(tx),args={...i,organizationId:a.organizationId,actorUserId:a.userId};
+        const detail=remove?await svc.deleteQueueRecord(args):await svc.applyIgnoreAction({...args,action});
+        const receipt={id:detail.record.id,status:detail.record.status};
+        if(!remove && !a.confirmedReview)ignoreDetails.set(receipt,detail);
+        return receipt;
+      }}));
   }
   registry.register(defineStaffProtected({...policy,id:'inbound.set_status',version:'1',description:'Change native Phase 1 review status; do not convert an Order or Quote.',transports:[{method:'PATCH',path:prefix+'/:id/status'}],input:inboundOrderStatusUpdateSchema.extend(record.shape).strict(),effects:['Update review status and staff event, and reconcile current evidence'],
     preview:async(a,i,tx)=>{const {row,fingerprint}=await recordedEvidence(a.organizationId,i.inboundRecordId,tx),to=normalizeInboundOrderStatusForStorage(i.status);

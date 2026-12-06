@@ -15,7 +15,7 @@ import { withOperationalEventScope } from '../services/operationalDependencyEven
 import { resolveInboundDownload } from '../services/inboundOrders/inboundDownload';
 import { mountInboundReviewWorkflows } from '../services/inboundOrders/inboundReviewWorkflows';
 import { mountInboundStagedWork } from '../services/inboundOrders/inboundStagedWork';
-import { registerInboundStaffOperations, inboundCustomerCreateFields } from '../services/inboundOrders/inboundStaffOperations';
+import { registerInboundStaffOperations, inboundCustomerCreateFields, takeInboundIgnoreDetail } from '../services/inboundOrders/inboundStaffOperations';
 import { inboundEmailProcessingRepository } from "../storage/inboundEmailProcessing.repo";
 import { InboundEvidenceConflictError } from "../services/inboundOrders/inboundEmailEvidenceFingerprint";
 import fsPromises from "fs/promises";
@@ -1803,16 +1803,14 @@ export function registerInboundOrderRoutes(
       const actorUserId = getUserId(req.user);
       if (!actorUserId) return res.status(401).json({ error: "User ID not found" });
 
-      const input = inboundOrderIgnoreActionSchema.parse(req.body ?? {});
-      const detail = await service.applyIgnoreAction({
-        organizationId,
-        inboundRecordId: String(req.params.id),
-        actorUserId,
-        action: input.action,
-        ...(input.expectedEvidenceFingerprint !== undefined ? { expectedEvidenceFingerprint: input.expectedEvidenceFingerprint } : {}),
-        note: input.note ?? null,
-        resolveConflict: input.resolveConflict,
-      });
+      const { action, ...input } = inboundOrderIgnoreActionSchema.parse(req.body ?? {});
+      const actor = staffActorFromRequest(req);
+      // The staff click is already confirmed. Execute the mounted writer, whose locked
+      // evidence and trust checks return the original domain errors to this adapter.
+      const detail = await withOperationalEventScope(() => db.transaction(async tx => {
+        const receipt = await operations.execute(`inbound.${action}`, actor, { ...input, inboundRecordId: String(req.params.id) }, tx);
+        return takeInboundIgnoreDetail(receipt);
+      }, { isolationLevel: 'serializable' }), { origin: 'staff' });
 
       res.json({ success: true, data: detail });
     } catch (error) {
@@ -1823,6 +1821,7 @@ export function registerInboundOrderRoutes(
       if (error instanceof InboundOrderTransitionError || error instanceof InboundEvidenceConflictError) {
         return res.status(error.statusCode).json({ message: error.message });
       }
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ message: error.message });
       console.error("Error ignoring inbound order record:", error);
       res.status(500).json({ message: "Failed to ignore inbound order record" });
     }

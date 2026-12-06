@@ -18,13 +18,14 @@ try {
   run('pg_ctl',['-D',data,'-l',path.join(scratch,'pg.log'),'-o',`-h 127.0.0.1 -p ${port}`,'-w','start']);started=true;
   run('createdb',['-h','127.0.0.1','-p',String(port),'-U','witness','ph_inbound_ignore_test']);
   const url=`postgresql://witness@127.0.0.1:${port}/ph_inbound_ignore_test`;
-  env.DATABASE_URL=url;run(process.execPath,['--import','tsx','--input-type=module','-e',`
-    import {generateDrizzleJson,generateMigration} from 'drizzle-kit/api';import * as schema from './shared/schema.ts';import pg from 'pg';
+  env.DATABASE_URL=url;run(process.execPath,['-r','esbuild-register','--input-type=module','-e',`
+    import {generateDrizzleJson,generateMigration} from 'drizzle-kit/api';import {createRequire} from 'node:module';import pg from 'pg';
+    const schema=createRequire(import.meta.url)('./shared/schema.ts');
     const ddl=await generateMigration(generateDrizzleJson({}),generateDrizzleJson(schema));
     ddl.sort((a,b)=>Number(a.startsWith('ALTER TABLE'))-Number(b.startsWith('ALTER TABLE')));
     const c=new pg.Client({connectionString:process.env.DATABASE_URL});await c.connect();try{for(const sql of ddl)await c.query(sql);
       await c.query('ALTER TABLE ai_idempotency_records ADD UNIQUE (org_id,actor_user_id,command_name,command_version,idempotency_key)');}finally{await c.end();}`]);
   delete env.DATABASE_URL;env.TEST_DATABASE_URL=url;
-  run(process.execPath,['node_modules/jest/bin/jest.js','--config','jest.local-postgres.config.js','--runInBand','--runTestsByPath','server/tests/inboundIgnoreDecisions.postgres.integration.ts']);
+  run(process.execPath,['node_modules/jest/bin/jest.js','--config','jest.local-postgres.config.js','--silent','--runInBand','--runTestsByPath','server/tests/inboundIgnoreDecisions.postgres.integration.ts']);
   writeFileSync(path.join(cwd,'scripts/coverage/inbound-ignore.evidence.jsonl'),readFileSync(env.PH_IGNORE_OUTPUT));
 } finally {if(started)run('pg_ctl',['-D',data,'-m','fast','-w','stop']);rmSync(scratch,{recursive:true,force:true,maxRetries:8,retryDelay:250});}
