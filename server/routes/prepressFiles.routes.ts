@@ -15,7 +15,7 @@
 
 import busboy from "busboy";
 import {removeFinal,retireFinal,previewRepair,repairFile} from '../operations/prepressFileActions';
-import {assignArt,promoteArt,artInput,stageProductionCopy} from '../operations/customerProductionArtwork';
+import {assignArt,promoteArt,artInput,stageProductionCopy,stageCopy} from '../operations/customerProductionArtwork';
 import { z } from 'zod';
 import { defineStaffProtected, defineStaffRead, staffActorFromRequest, staffOperationsFor, StaffOperationError, type StaffOperationTransaction } from '../operations';
 import type { Express } from "express";
@@ -73,6 +73,7 @@ export function registerPrepressFileRoutes(
   ops.register(previewRepair);
   ops.register(assignArt);
   ops.register(promoteArt);
+  ops.register(stageCopy);
   app.post('/api/prepress/line-item/:lineItemId/staged-production-copy',isAuthenticated,tenantContext,async(req:any,res)=>{
     if(!assertInternalUser(req,res))return;
     try{const i=artInput.safeParse({...req.body,lineItemId:req.params.lineItemId});if(!i.success)return res.status(400).json({error:'Invalid customer artwork selection'});return res.status(201).json({success:true,data:await stageProductionCopy(staffActorFromRequest(req),i.data)});}catch(e:any){return res.status(e?.statusCode??e?.status??500).json({error:'Could not prepare production copy'});}

@@ -331,6 +331,82 @@ test("combined proof generation reads back a durable multi-page original without
   expect(versions).toHaveLength(3);
 },120000);
 
+test.each(['single','combined','copy'] as const)('protected %s staging: mounted HTTP and saved GO produce scoped handles only after commit',async kind=>{
+  const {registerProofingRoutes}=await import('../routes/proofing.routes');
+  const {registerPrepressFileRoutes}=await import('../routes/prepressFiles.routes');
+  const {registerAssistantExecutionRoutes}=await import('../routes/assistantExecution.routes');
+  const {staffOperationsFor}=await import('../operations');
+  const {createCleanCapabilityGateway}=await import('../services/assistant/cleanCapabilityGateway');
+  const {dispatchNativeGoFixture}=await import('./helpers/nativeGoFixture');
+  const branch=express();branch.use(express.json());
+  const pass=(req:any,_res:any,next:any)=>{Object.assign(req,{organizationId:org,orgRole:'admin',user:{id:actor,role:'admin'}});next();};
+  const deps={isAuthenticated:pass,tenantContext:pass,isAdmin:pass,assertInternalUser:()=>true};
+  registerProofingRoutes(branch,deps);registerPrepressFileRoutes(branch,deps);registerAssistantExecutionRoutes(branch,deps);
+  await db.insert(schema.organizationAiSettings).values({orgId:org,mode:'printershero_managed',isEnabled:true,assistantEnabled:true}).onConflictDoNothing();
+  const f=await fixture(),lineItemId=f.line.id,ids=[lineItemId],staff={organizationId:org,userId:actor,organizationRole:'admin',permissions:['assistant.internal_staff']};
+  if(kind==='combined'){
+    const [second]=await db.insert(schema.orderLineItems).values({...f.line,id:randomUUID(),description:'Second staged line'}).returning();ids.push(second.id);
+    await db.insert(schema.lineItemArtwork).values({organizationId:org,orderId:f.order.id,lineItemId:second.id,fileRecordId:f.stored.fileRecord.id,role:'customer_source',side:'front',origin:'staff_upload',allocationQuantity:1});
+    await db.insert(schema.orderAttachments).values({...f.stored.linkedRecord,id:randomUUID(),orderLineItemId:second.id});
+  }
+  const single={mode:'generated',lineItemId},combined={lineItemIds:ids},copy={lineItemId,sourceId:f.stored.linkedRecord.id,sourceKind:'order_attachment',tag:'final_print',artworkSide:'front'};
+  const [operation,route,type]=kind==='single'?['proofing.stageSingleRender',`/api/proofing/line-item/${lineItemId}/staged-render`,'single_proof_render']:kind==='combined'?['proofing.stageCombinedRender','/api/proofing/combined/staged-render','combined_proof_render']:['prepress.stageProductionCopy',`/api/prepress/line-item/${lineItemId}/staged-production-copy`,'prepress_production_copy'];
+  const body=kind==='single'?single:kind==='combined'?combined:copy,input=kind==='single'?{selection:single}:body;
+  const registry=staffOperationsFor(branch),gateway=createCleanCapabilityGateway({vision:false,staffOperations:registry});
+  const review=()=>dispatchNativeGoFixture(branch,gateway,staff,operation,input);
+  const handles=()=>db.select().from(schema.auditLogs).where(and(eq(schema.auditLogs.organizationId,org),eq(schema.auditLogs.entityType,type)));
+  const files=()=>db.select({id:schema.fileRecords.id}).from(schema.fileRecords).where(eq(schema.fileRecords.organizationId,org));
+  const key=kind==='copy'?'copyId':'sourceId';
+  const native=await request(branch).post(route).send(body).expect(201);
+  expect((await handles()).find(r=>r.id===native.body.data[key])).toMatchObject({userId:actor,newValues:{used:false}});
+  const prior=await handles(),beforeFiles=await files();const stale=await review();
+  await db.update(schema.orderLineItems).set({quantity:2,updatedAt:new Date()}).where(eq(schema.orderLineItems.id,lineItemId));
+  await stale.go().expect(409);expect(await handles()).toEqual(prior);
+  await db.update(schema.orderLineItems).set({quantity:1,updatedAt:new Date()}).where(eq(schema.orderLineItems.id,lineItemId));
+  const rollback=await review(),name='qa_stage_'+randomUUID().replace(/-/g,'');
+  // Deferred rejection occurs at commit, after the operation registered its follow-up.
+  await pool.query(`CREATE FUNCTION ${name}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'Synthetic stage commit failure'; END $$`);
+  try{await pool.query(`CREATE CONSTRAINT TRIGGER ${name} AFTER INSERT ON audit_logs DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.id='${rollback.plan.id}') EXECUTE FUNCTION ${name}()`);
+    expect((await rollback.go()).status).toBeGreaterThanOrEqual(400);
+    await request(branch).get(`/api/proofing/staging-requests/${rollback.plan.id}`).expect(404);expect(await handles()).toEqual(prior);expect(await files()).toEqual(beforeFiles);
+  }finally{await pool.query(`DROP FUNCTION ${name}() CASCADE`);}
+  const previousInline=process.env.ARTIFACT_STAGE_INLINE;process.env.ARTIFACT_STAGE_INLINE='false';
+  const {recoverQueuedStages}=await import('../operations/stagingRequest');
+  const status=async(id:string)=>(await pool.query('select state from artifact_stage_submissions where id=$1',[id])).rows[0]?.state;
+  const settlePending=async()=>{const saved=await review();await saved.go().expect(200);expect(await status(saved.plan.id)).toBe('queued');return saved;};
+  let saved:Awaited<ReturnType<typeof review>>;
+  try{
+    const authority=await settlePending();
+    await db.update(schema.userOrganizations).set({isActive:false}).where(and(eq(schema.userOrganizations.organizationId,org),eq(schema.userOrganizations.userId,actor)));
+    try{await recoverQueuedStages();expect(await status(authority.plan.id)).toBe('blocked');}finally{await db.update(schema.userOrganizations).set({isActive:true}).where(and(eq(schema.userOrganizations.organizationId,org),eq(schema.userOrganizations.userId,actor)));}
+    const changed=await settlePending();await db.update(schema.orderLineItems).set({quantity:2,updatedAt:new Date()}).where(eq(schema.orderLineItems.id,lineItemId));
+    await recoverQueuedStages();expect(await status(changed.plan.id)).toBe('blocked');await db.update(schema.orderLineItems).set({quantity:1,updatedAt:new Date()}).where(eq(schema.orderLineItems.id,lineItemId));
+    expect(await files()).toEqual(beforeFiles);expect(await handles()).toEqual(prior);
+    const ambiguous=await settlePending();const verify=jest.spyOn(storageRegistry.getAdapter('local_filesystem'),'verifyObject').mockRejectedValueOnce(new Error('Unknown storage write outcome'));
+    try{await recoverQueuedStages();expect(await status(ambiguous.plan.id)).toBe('uncertain');await recoverQueuedStages();expect(verify).toHaveBeenCalledTimes(1);}finally{verify.mockRestore();}
+    saved=await settlePending();
+    if(kind==='single'){
+      const {execFile}=await import('node:child_process');const {promisify}=await import('node:util');
+      const childEnv={...process.env,PH_TEST_STAGE_RECOVERY_ID:saved.plan.id} as NodeJS.ProcessEnv;
+      // The child runs the same loopback identity check before setting its own application URLs.
+      for(const key of ['DATABASE_URL','MIGRATION_DATABASE_URL','DIRECT_DATABASE_URL'])delete childEnv[key];
+      await promisify(execFile)(process.execPath,['--experimental-vm-modules','node_modules/jest/bin/jest.js','--config','jest.local-postgres.config.js','--runInBand','--runTestsByPath','server/tests/stageRecoveryProcess.postgres.integration.ts','--silent','--forceExit'],{env:childEnv,timeout:90000});
+    }else await Promise.all([recoverQueuedStages(),recoverQueuedStages()]);
+    await saved.go().expect(200);
+  }finally{if(previousInline===undefined)delete process.env.ARTIFACT_STAGE_INLINE;else process.env.ARTIFACT_STAGE_INLINE=previousInline;}
+  const receipt=(await request(branch).get(`/api/proofing/staging-requests/${saved.plan.id}`).expect(200)).body.data;
+  expect(receipt).toEqual({requestId:saved.plan.id,operation,target:lineItemId,status:'ready',[key]:expect.any(String)});
+  await expect(registry.read('proofing.stagingResult',{...staff,userId:randomUUID()},{requestId:saved.plan.id})).rejects.toMatchObject({status:404});
+  const after=await handles();expect(after).toHaveLength(prior.length+1);expect(after.find(r=>r.id===receipt[key])).toMatchObject({organizationId:org,userId:actor,newValues:{used:false}});
+  expect(await files()).toHaveLength(beforeFiles.length+1);
+  expect(await db.select().from(schema.lineItemProofVersions).where(eq(schema.lineItemProofVersions.orderId,f.order.id))).toHaveLength(0);
+  expect(await db.select().from(schema.lineItemFiles).where(and(eq(schema.lineItemFiles.lineItemId,lineItemId),eq(schema.lineItemFiles.role,'final')))).toHaveLength(0);
+  const final=kind==='single'?'proofing.publishSingleDraft':kind==='combined'?'proofing.createCombinedDraft':'prepress.promoteCustomerArtwork';
+  const args=kind==='single'?{lineItemId,sourceId:receipt.sourceId}:kind==='combined'?{lineItemIds:ids,sourceId:receipt.sourceId}:{...copy,copyId:receipt.copyId};
+  const separate=await dispatchNativeGoFixture(branch,gateway,staff,final,args);await separate.go().expect(200);
+  expect((await handles()).find(r=>r.id===receipt[key])?.newValues).toMatchObject({used:true});
+},120000);
+
 test.each(['existing_attachment','generated','uploaded'] as const)('draft versions branch %s: native source identity, saved GO atomicity and replay',async mode=>{
   const {registerAssistantExecutionRoutes}=await import('../routes/assistantExecution.routes');
   const {staffOperationsFor}=await import('../operations');

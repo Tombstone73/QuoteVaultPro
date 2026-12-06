@@ -5,6 +5,7 @@ import { auditLogs, orderAttachments, orders } from '@shared/schema';
 import { proofArtifactSummarySchema } from '@shared/proofing';
 import { lockWorkflowLines } from '../services/workflowMutationLock';
 import { db } from '../db';
+import {queueStage} from './stagingRequest';
 import { createGeneratedCombinedProofVersion, currentCombinedProofMembers, renderCombinedProof, publishCombinedProof, listEligibleProofArtworkSources, resolveLineItemProofingTruth } from '../services/proofingService';
 import { defineStaffRead, defineStaffProtected, StaffOperationError, type StaffOperationTransaction } from './index';
 
@@ -40,6 +41,9 @@ export async function stageCombinedTx(tx:StaffOperationTransaction,a:Actor,i:z.i
     newValues:{artifact,fileRecordId,digest:manifest(members),expiresAt:Date.now()+3600000,used:false}}).returning({sourceId:auditLogs.id});
   return {sourceId:row.sourceId,lineItemIds:members.map(m=>m.snapshot.lineItemId),fileName:artifact.fileName};
 }
+export const stageCombined=defineStaffProtected({id:'proofing.stageCombinedRender',version:'1',input:selection,description:'Render selected proof lines from the same order into a private source. Read stagingResult using the confirmed plan ID.',transports:[{method:'POST',path:'/api/proofing/combined/staged-render'}],available:()=>true,authorize:async(a,i,tx)=>{for(const lineItemId of i.lineItemIds)await resolveLineItemProofingTruth(tx??db,{organizationId:a.organizationId,lineItemId});},effects:['Render one private combined PDF and prepare its reusable handle. No proof version, customer notification or approval.'],
+  async preview(a,i,tx){const members=await currentCombinedProofMembers(tx??db,{...i,organizationId:a.organizationId,actorUserId:a.userId});return {summary:`Stage a combined PDF for ${members.length} lines`,details:{orderId:members[0].snapshot.orderId,lineItemIds:members.map(m=>m.snapshot.lineItemId)},revision:manifest(members)};},
+  async execute(a,i,tx){const revision=manifest(await currentCombinedProofMembers(tx,{...i,organizationId:a.organizationId,actorUserId:a.userId}));return queueStage(tx,a,'proofing.stageCombinedRender',i.lineItemIds[0],revision,{ids:i.lineItemIds});}});
 async function loadStage(a:Actor,i:z.infer<typeof stagedInput>,tx?:StaffOperationTransaction) {
   const q=(tx??db).select({data:auditLogs.newValues}).from(auditLogs).where(and(eq(auditLogs.organizationId,a.organizationId),eq(auditLogs.userId,a.userId),eq(auditLogs.id,i.sourceId),eq(auditLogs.entityType,stageType))).limit(1);
   const [row]=await (tx?q.for('update'):q), stage=stageData.safeParse(row?.data);

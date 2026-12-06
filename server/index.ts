@@ -332,6 +332,10 @@ process.on('uncaughtException', (error) => {
         const timer = setInterval(() => { void tick(); }, 60_000);
         timer.unref(); void tick();
       }
+      if(isWorkerEnabled('ARTIFACT_STAGE_SUBMISSIONS',true)){
+        const tick=()=>import('./operations/stagingRequest').then(m=>m.recoverQueuedStages()).catch(()=>console.warn('[Staging] Queue recovery did not finish.'));
+        const timer=setInterval(()=>{void tick();},60_000);timer.unref();void tick();
+      }
 
       // QuickBooks Workers (only if credentials exist)
       const hasQbCreds = !!(process.env.QUICKBOOKS_CLIENT_ID && process.env.QUICKBOOKS_CLIENT_SECRET);

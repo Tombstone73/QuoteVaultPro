@@ -9,9 +9,10 @@ import { proofQueue, proofFile, proofResponse, proofDeliveryOperation, firstProo
 import { staffOperationsFor, staffActorFromRequest, StaffOperationError } from '../operations';
 import {cancelReview,cancelStaffProof} from '../operations/proofing';
 import {proofLine,eligibleArtwork,generatePreview} from '../operations/proofArtworkReview';
-import {publishSingle,renderInput,stageSingleDraft} from '../operations/singleProofDraft';
+import {publishSingle,renderInput,stageSingleDraft,stageSingle} from '../operations/singleProofDraft';
+import {stageReceipt} from '../operations/stagingRequest';
 import { manualApproval, bulkManualApproval, markNotRequired, earlyRelease } from '../operations/proofExceptions';
-import { combinedInput, combinedReview, combinedCreate, createCombinedTx, stageCombinedTx } from '../operations/combinedProofs';
+import { combinedInput, combinedReview, combinedCreate, createCombinedTx, stageCombinedTx, stageCombined } from '../operations/combinedProofs';
 /**
  * proofing.routes.ts — /api/proofing/* routes (internal staff)
  *
@@ -104,6 +105,13 @@ export function registerProofingRoutes(
   operations.register(proofResponse);
   operations.register(cancelReview);
   operations.register(publishSingle);
+  operations.register(stageSingle);
+  operations.register(stageCombined);
+  operations.register(stageReceipt);
+  app.get('/api/proofing/staging-requests/:requestId',isAuthenticated,tenantContext,async(req:any,res)=>{
+    if(!assertInternalUser(req,res))return;
+    try{return res.json({success:true,data:await operations.read(stageReceipt.id,staffActorFromRequest(req),req.params)});}catch(e:any){return res.status(e.status??500).json({error:'Staging request unavailable'});}
+  });
   operations.register(combinedReview);
   operations.register(combinedCreate);
   operations.register(manualApproval);

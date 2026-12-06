@@ -3848,6 +3848,16 @@ export const fileDerivatives = pgTable("file_derivatives", {
 export type FileDerivative = typeof fileDerivatives.$inferSelect;
 export type InsertFileDerivative = typeof fileDerivatives.$inferInsert;
 
+export const artifactStageSubmissions = pgTable('artifact_stage_submissions', {
+  id:varchar('id').primaryKey().references(():AnyPgColumn=>aiExecutionPlans.id),
+  organizationId:varchar('organization_id').notNull().references(()=>organizations.id),
+  actorUserId:varchar('actor_user_id').notNull().references(()=>users.id),actorRole:text('actor_role').notNull(),
+  operation:text('operation').notNull(),operationVersion:text('operation_version').notNull(),targetId:varchar('target_id').notNull(),
+  sourceRefs:jsonb('source_refs').notNull(),reviewedRevision:text('reviewed_revision').notNull(),
+  state:text('state').notNull().default('queued'),result:jsonb('result'),createdAt:timestamp('created_at',{withTimezone:true}).notNull().defaultNow(),
+  claimedAt:timestamp('claimed_at',{withTimezone:true}),finishedAt:timestamp('finished_at',{withTimezone:true}),
+},t=>[index('artifact_stage_queue_idx').on(t.createdAt,t.id).where(sql`${t.state}='queued'`),check('artifact_stage_submissions_state_check',sql`${t.state} in ('queued','claimed','blocked','uncertain','ready')`)]);
+
 export const storageJobs = pgTable("storage_jobs", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
   organizationId: varchar("organization_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
