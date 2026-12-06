@@ -92,6 +92,28 @@ test('six HTTP adapters and dispatch claim identical provider arguments; detaile
   await db.update(userOrganizations).set({role:'member',isActive:true}).where(eq(userOrganizations.userId,user));
 });
 afterAll(async()=>{await pool.end();});
+test('reload before the confirm response resolves the exact owned job while a competing worker checks the claim',async()=>{
+  const base='/api/integrations/quickbooks',selection={invoices:[{qbId:'reload',classification:'historical'}]};
+  await db.update(userOrganizations).set({role:'admin'}).where(eq(userOrganizations.userId,user));
+  const review=await request(app).post(`${base}/import/inspection`).set('x-staff','admin').send(selection).expect(200);
+  const receipt=`${base}/jobs/${review.body.jobId}/submission?by=review&view=browser`;
+  let signal!:()=>void,release!:()=>void;
+  const entered=new Promise<void>(r=>signal=r),gate=new Promise<void>(r=>release=r);
+  const normal=imported.getMockImplementation()!;
+  imported.mockClear().mockImplementationOnce(async(...args)=>{signal();await gate;return normal(...args);});
+  const submitted=request(app).post(`${base}/import/invoices`).set('x-staff','admin').send({...selection,reviewJobId:review.body.jobId,reviewDigest:digest}).then(r=>r);
+  try {
+    await entered;await app.locals.recoverQuickBooksSubmissions();
+    const pending=await request(app).get(receipt).set('x-staff','admin').expect(202);
+    expect(pending.body.data).toMatchObject({state:'claimed'});
+    await request(app).get(receipt).expect(401);
+    for(const actor of [{...a,userId:randomUUID()},{...a,organizationId:randomUUID()}]){
+      await expect(ops.read('quickbooks.submission_result',{...actor,organizationRole:'admin'},{id:review.body.jobId,byReview:true})).rejects.toThrow();
+    }
+    release();await submitted;const final=await request(app).get(receipt).set('x-staff','admin').expect(200);
+    expect(final.body).toMatchObject({state:'completed',jobId:pending.body.data.jobId,data:{created:1}});expect(imported).toHaveBeenCalledTimes(1);
+  }finally{release();await submitted;await db.update(userOrganizations).set({role:'member'}).where(eq(userOrganizations.userId,user));}
+});
 async function invoice(approved=true){const [v]=await db.insert(invoices).values({organizationId:org,customerId:customer,createdByUserId:user,invoiceNumber:Math.floor(Math.random()*1e9),status:'billed',total:'10',invoiceVersion:1,accountingApprovedVersion:approved?1:null,accountingApprovedAt:approved?new Date():null}).returning();return v;}
 async function go(op:string,id:string){const r=await withOperationalEventScope(()=>db.transaction(tx=>ops.execute(op,a,{id},tx))) as {jobId:string};return ops.read('quickbooks.submission_result',a,{id:r.jobId});}
 test('member can queue and explicitly sync approved invoice; retry keeps native fail-soft response and audit',async()=>{

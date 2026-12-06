@@ -19,6 +19,7 @@ const set=jest.fn((_value:unknown)=>({where:()=>({returning:async()=>[{payload:s
 const store = { select: () => ({ from: () => row }),insert:()=>({values:inserted}),update:()=>({set}) };
 const customerLookup=jest.fn(async (..._args:unknown[])=>({raw:privateValue}));
 const previewCustomers=jest.fn(async (_org:string)=>[{qbCustomerId:'qb-1',contactNeedsReview:true}]);
+const suspiciousContacts=jest.fn(async (_org:string)=>Array.from({length:103},(_,i)=>({contactId:`contact-${i}`,email:privateValue})));
 const queueRows=jest.fn(async (..._args:unknown[])=>({page:1,pageSize:25,totalCount:1,totalPages:1,items:[{id:'local',resourceType:'invoice',queueState:'queued',eligibility:'syncable',lastError:privateValue,paymentReference:privateValue}]}));
 const localQueue=jest.fn(async (..._args:unknown[])=>({requested:1,queued:1,skipped:0,rejected:0,results:[privateValue]}));
 jest.unstable_mockModule('../db', () => ({ hasQuoteAttachmentPagesTable: () => false, db: { ...store, transaction: (fn:(tx:typeof store)=>unknown) => fn(store) } }));
@@ -30,6 +31,7 @@ jest.unstable_mockModule('../quickbooksService', () => ({
   queueSyncJobsForOrganization: enqueue,
   fetchQBCustomerForInspection:customerLookup,
   fetchQBCustomersForPreview:previewCustomers,
+  findSuspiciousQBContacts:suspiciousContacts,
 }));
 jest.unstable_mockModule('../workers/syncProcessor', () => ({}));
 jest.unstable_mockModule('../services/quickbooksSyncQueueWorker', () => ({getQuickBooksSyncStabilityWindowMs:jest.fn(),enqueueSelectedQuickBooksSyncForOrg:localQueue,getQuickBooksSyncQueueCountsForOrg:jest.fn(),listQuickBooksSyncQueueItemsForOrg:queueRows,runSelectedQuickBooksSyncForOrg:jest.fn(),runQuickBooksSyncWorkerForOrg:jest.fn()}));
@@ -56,6 +58,19 @@ test('discovery excludes OAuth, hosted handoffs and internal worker; QuickBooks 
   await expect(ops.read('quickbooks.connect_handoff',employee,{})).rejects.toThrow('unavailable');
   expect(JSON.stringify(await ops.read('quickbooks.status', manager, {}))).not.toContain(privateValue);
   await expect(ops.read('quickbooks.status', employee, {})).rejects.toThrow('unavailable');
+});
+
+test('all suspicious contacts on the browser report are reachable without returning private contact fields',async()=>{
+  const app=express(),ops=await registry(app),id='quickbooks.suspicious_contacts';
+  const response=await request(app).get('/api/integrations/quickbooks/repair/suspicious-contacts').expect(200);
+  const first=await ops.read(id,manager,{}) as {contactIds:string[];nextOffset:number};
+  const last=await ops.read(id,manager,{offset:first.nextOffset}) as {contactIds:string[];nextOffset:null};
+  expect(first).toMatchObject({count:103,nextOffset:100});expect(last).toMatchObject({count:103,nextOffset:null});
+  expect([...first.contactIds,...last.contactIds]).toEqual(response.body.data.map((r:{contactId:string})=>r.contactId));
+  expect(JSON.stringify([first,last])).not.toContain(privateValue);
+  await expect(ops.read(id,manager,{offset:-1})).rejects.toMatchObject({status:400});
+  await expect(ops.read(id,employee,{})).rejects.toThrow('unavailable');
+  expect(suspiciousContacts.mock.calls).toEqual([['tenant-a'],['tenant-a'],['tenant-a']]);
 });
 
 test('native queue and dispatch use the same tenant source; only safe queue fields reach dispatch',async()=>{

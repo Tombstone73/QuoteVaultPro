@@ -79,12 +79,13 @@ const resultSchema=z.union([
   z.object({total:count,needsReview:count}),z.object({rows:z.array(z.object({qbInvoiceId:key,classification:z.enum(['open_ar','historical']),canImport:z.boolean()})).max(200)}),
   z.object({created:count,updated:count,skipped:count,excluded:count,failed:count,importedOpenAr:count,importedHistorical:count,stagedForReview:count.optional(),numberingConflicts:count.optional()}),z.object({skipped:count}),
 ]);
-export async function submissionResult(a:Actor,id:string) {
-  const [r]=await db.select({payload:jobs.payloadJson}).from(jobs).where(and(jobScope(a.organizationId),eq(jobs.id,id),
+export async function submissionResult(a:Actor,id:string,byReview=false) {
+  const [r]=await db.select({id:jobs.id,payload:jobs.payloadJson}).from(jobs).where(and(jobScope(a.organizationId),byReview
+    ? sql`${jobs.payloadJson}->>'operation'='import_invoices' and ${jobs.payloadJson}->>'reviewJobId'=${id}` : eq(jobs.id,id),
     sql`${jobs.payloadJson}->>'kind'='qb_staff_v1' and ${jobs.payloadJson}->>'actor'=${a.userId}`)).limit(1);
-  const payload=z.object({operation:z.string(),state:z.enum(['staged','claimed','completed','not_confirmed']),result:resultSchema.optional()}).safeParse(r?.payload);
+  const payload=z.object({operation:z.string(),state:z.enum(['staged','claimed','completed','not_confirmed','stale','failed','uncertain','abandoned']),result:resultSchema.optional()}).safeParse(r?.payload);
   if(!payload.success || !await (recordOps.has(payload.data.operation)?tenantStaff:payload.data.operation.startsWith('debug_')?dev:qbAdmin).available(a))throw new StaffOperationError(404,'Submission not found');
-  return {jobId:id,state:payload.data.state,result:payload.data.result};
+  return {jobId:r.id,state:payload.data.state==='not_confirmed'?'uncertain':payload.data.state,result:payload.data.result};
 }
 
 export async function nativeReply(a:Actor,id:string){
@@ -106,7 +107,7 @@ async function boundReview(a:Actor,i:z.infer<typeof inspect.confirmedImportInput
 
 export function registerQuickBooksControls(registry:StaffOperationRegistry, syncPolicy:(org:string,tx?:Tx)=>Promise<string>) {
   registry.register(defineStaffRead({id:'quickbooks.submission_result',description:'Inspect your staged QuickBooks work without repeating a provider request.',transports:route('GET','/jobs/:id/submission'),
-    input:z.object({id:key}).strict(),...tenantStaff,read:(a,i)=>submissionResult(a,i.id)}));
+    input:z.object({id:key,byReview:z.boolean().optional()}).strict(),...tenantStaff,read:(a,i)=>submissionResult(a,i.id,i.byReview)}));
   registry.register(defineStaffRead({...qbAdmin,id:'quickbooks.connect_handoff',description:'Start QuickBooks authorization in the authenticated browser only. No OAuth URL or state is returned to dispatch.',transports:route('GET','/auth-url'),input:empty,
     read:()=>({browserOnly:true,href:'/settings/integrations',instruction:'Open Integrations and select Connect QuickBooks in your signed-in browser.'})}));
   const targetId=z.object({id:key}).strict();
@@ -127,8 +128,13 @@ export function registerQuickBooksControls(registry:StaffOperationRegistry, sync
     input:z.object({status:z.enum(['pending','processing','synced','error','skipped']).optional(),limit:z.number().int().min(1).max(100).default(50)}).strict(),read:(a,i)=>listJobs(a.organizationId,i.status,i.limit)}));
   registry.register(defineStaffRead({...qbAdmin,id:'quickbooks.job',description:'Inspect a tenant sync job state.',transports:route('GET','/jobs/:id'),input:z.object({id:key}).strict(),read:(a,i)=>jobDetail(a.organizationId,i.id)}));
   registry.register(defineStaffRead({...qbAdmin,id:'quickbooks.worker_status',description:'Inspect worker scheduling state, without triggering work.',transports:route('GET','/worker/status'),input:empty,read:()=>worker.getWorkerStatus()}));
-  registry.register(defineStaffRead({...qbAdmin,id:'quickbooks.suspicious_contacts',description:'Identify locally imported contacts needing staff review.',transports:route('GET','/repair/suspicious-contacts'),input:empty,
-    read:async a=>{const rows=await qb.findSuspiciousQBContacts(a.organizationId);return {count:rows.length,contactIds:rows.slice(0,100).map(r=>r.contactId)};}}));
+  registry.register(defineStaffRead({...qbAdmin,id:'quickbooks.suspicious_contacts',description:'Identify locally imported contacts needing staff review. Pass nextOffset as offset to continue.',transports:route('GET','/repair/suspicious-contacts'),
+    input:z.object({offset:z.number().int().nonnegative().safe().default(0)}).strict(),
+    read:async(a,{offset})=>{
+      const rows=await qb.findSuspiciousQBContacts(a.organizationId);
+      const contactIds=rows.slice(offset,offset+100).map(r=>r.contactId);
+      return {count:rows.length,contactIds,nextOffset:offset+contactIds.length<rows.length?offset+contactIds.length:null};
+    }}));
   registry.register(defineStaffProtected({...qbAdmin,id:'quickbooks.enqueue_selected',description:'Queue selected local accounting records without contacting QuickBooks.',version:'1',transports:route('POST','/queue/enqueue-selected'),input:items,effects:['Mark eligible selected records pending for later sync'],
     preview:async(a,i,tx)=>({summary:'Queue selected accounting records',details:i,revision:await selectedRevision(a,i,tx)}),execute:async(a,i,tx)=>{
       const {requested,queued,skipped,rejected}=await queue.enqueueSelectedQuickBooksSyncForOrg({organizationId:a.organizationId,items:i.items},tx);return {requested,queued,skipped,rejected};}}));
@@ -158,9 +164,13 @@ export function registerQuickBooksControls(registry:StaffOperationRegistry, sync
       };
       const outcome=await handler(actor,p.request,p.revision,async(tx,data)=>{if(!await qbAdmin.available(actor,tx))throw new Error('Authorization changed');await boundReview(actor,inspect.confirmedImportInput.parse(p.request),tx);await finish(tx,inspect.importResult(data));}) as object;
       if(p.operation!=='import_invoices')await finish(db,outcome);
-    } catch {
+    } catch (error) {
       // If completion committed but its acknowledgement was lost, do not overwrite that receipt.
-      await db.update(jobs).set({status:'error',updatedAt:new Date(),payloadJson:sql`${marker} || '{"state":"not_confirmed"}'::jsonb`}).where(owned);
+      const operation=(claim.payload as {operation:string}).operation;
+      const stale=error instanceof Error && (['Stale submission','QuickBooks inspection selection changed','QuickBooks review changed; no invoices imported','Invoice numbering changed since review','Inspect this exact invoice selection before confirming.'].includes(error.message));
+      const readOnly=/^(inspect_|debug_|preview_)/.test(operation);
+      const state=stale?'stale':readOnly?'failed':'uncertain';
+      await db.update(jobs).set({status:'error',updatedAt:new Date(),payloadJson:sql`${marker} || ${JSON.stringify({state})}::jsonb`}).where(owned);
     }
   }
   function stage<S extends z.AnyZodObject>(name:string,path:string,input:S,description:string,resource:'customers'|'invoices',direction:'push'|'pull',run:(a:Actor,i:z.output<S>,complete:Complete)=>Promise<Record<string,unknown>>,developer=false,method:'POST'|'GET'='POST') {
@@ -232,7 +242,7 @@ export function registerQuickBooksControls(registry:StaffOperationRegistry, sync
   return async function recoverUnclaimedSubmissions() {
     // Imported accounting rows and their completed receipt commit together. Fence an
     // abandoned confirmed import: a late writer loses its final CAS and rolls back.
-    await db.update(jobs).set({status:'error',updatedAt:new Date(),payloadJson:sql`(${jobs.payloadJson} - 'request') || '{"state":"not_confirmed"}'::jsonb`}).where(and(eq(jobs.provider,'quickbooks'),eq(jobs.status,'processing'),sql`${jobs.payloadJson}->>'operation'='import_invoices' and ${jobs.payloadJson}->>'state'='claimed' and ${jobs.payloadJson} ? 'reviewJobId' and (${jobs.payloadJson}->>'claimedAt')::numeric < extract(epoch from clock_timestamp())-900`));
+    await db.update(jobs).set({status:'error',updatedAt:new Date(),payloadJson:sql`(${jobs.payloadJson} - 'request') || '{"state":"abandoned"}'::jsonb`}).where(and(eq(jobs.provider,'quickbooks'),eq(jobs.status,'processing'),sql`${jobs.payloadJson}->>'kind'='qb_staff_v1' and ${jobs.payloadJson}->>'operation' in ('import_invoices','inspect_import','preview_invoices','preview_customers','debug_invoice','debug_customer','debug_customer_search') and ${jobs.payloadJson}->>'state'='claimed' and coalesce((${jobs.payloadJson}->>'claimedAt')::numeric,extract(epoch from ${jobs.updatedAt})) < extract(epoch from clock_timestamp())-900`));
     const rows=await db.select({id:jobs.id,org:jobs.organizationId}).from(jobs)
       .where(and(eq(jobs.provider,'quickbooks'),eq(jobs.status,'processing'),staged)).orderBy(jobs.createdAt,jobs.id).limit(10);
     for(const row of rows)await deliver(row.org,row.id);

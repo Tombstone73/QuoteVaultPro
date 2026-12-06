@@ -80,7 +80,7 @@ if(process.env.QB_RECOVERY_CHILD==='1') {
   test('old claimed imports are fenced, not retried; repeated confirmation returns the original job',async()=>{
     const a=await actor(),id=await staged(a,'quickbooks.import_invoices',importArgs),p=await payload(id) as any;
     await db.update(jobs).set({payloadJson:{...p,state:'claimed',claimedAt:1}}).where(eq(jobs.id,id));
-    importInvoices.mockClear();await recover();expect(await payload(id)).toMatchObject({state:'not_confirmed'});
+    importInvoices.mockClear();await recover();expect(await payload(id)).toMatchObject({state:'abandoned'});
     const retry=await db.transaction(tx=>registry.execute('quickbooks.import_invoices',a,p.request,tx));
     expect(retry).toMatchObject({jobId:id});expect(importInvoices).not.toHaveBeenCalled();
   });
@@ -92,7 +92,7 @@ if(process.env.QB_RECOVERY_CHILD==='1') {
     const first=recover();
     try {await entered;expect(await payload(id)).toMatchObject({state:'claimed'});await Promise.all([mount()(),recover()]);}
     finally {release();await first;}
-    await recover();expect(importInvoices).toHaveBeenCalledTimes(1);expect(importInvoices.mock.calls[0].slice(0,5)).toEqual([a.organizationId,['72'],'auto',a.userId,{'72':'open_ar'}]);expect(await payload(id)).toMatchObject({state:'not_confirmed'});
+    await recover();expect(importInvoices).toHaveBeenCalledTimes(1);expect(importInvoices.mock.calls[0].slice(0,5)).toEqual([a.organizationId,['72'],'auto',a.userId,{'72':'open_ar'}]);expect(await payload(id)).toMatchObject({state:'uncertain'});
   });
   test('concurrent claimers send once and replay only the completed receipt',async()=>{
     const a=await actor(),id=await staged(a);lookup.mockClear();
@@ -104,13 +104,19 @@ if(process.env.QB_RECOVERY_CHILD==='1') {
     if(failure==='inactive')await db.update(userOrganizations).set({isActive:false}).where(eq(userOrganizations.userId,a.userId));
     if(failure==='developer revoked')await db.update(users).set({isPlatformDeveloper:false}).where(eq(users.id,a.userId));
     if(failure==='changed request')await db.update(jobs).set({payloadJson:{...(await payload(id) as object),request:{customerId:'456'}}}).where(eq(jobs.id,id));
-    await recover();expect(lookup).not.toHaveBeenCalled();expect(await payload(id)).toMatchObject({state:'not_confirmed'});
+    await recover();expect(lookup).not.toHaveBeenCalled();expect(await payload(id)).toMatchObject({state:'stale'});
   });
   test('active membership in another tenant cannot substitute for a demoted original tenant admin',async()=>{
     const a=await actor(),other=await actor(),id=await staged(a,'quickbooks.import_invoices',importArgs);
     await db.update(userOrganizations).set({role:'member'}).where(eq(userOrganizations.userId,a.userId));
     await db.insert(userOrganizations).values({userId:a.userId,organizationId:other.organizationId,role:'owner'});
     importInvoices.mockClear();await recover();expect(importInvoices).not.toHaveBeenCalled();
-    expect(await payload(id)).toMatchObject({state:'not_confirmed'});
+    expect(await payload(id)).toMatchObject({state:'stale'});
+  });
+  test.each([[op,args],['quickbooks.inspect_import',importArgs]] as const)('abandoned %s is terminal and never redelivered',async(name,input)=>{
+    const a=await actor(),id=await staged(a,name,input),p=await payload(id) as object;
+    await db.update(jobs).set({payloadJson:{...p,state:'claimed',claimedAt:1}}).where(eq(jobs.id,id));
+    lookup.mockClear();await recover();await recover();expect(lookup).not.toHaveBeenCalled();
+    expect(await registry.read('quickbooks.submission_result',a,{id})).toEqual({jobId:id,state:'abandoned',result:undefined});
   });
 }

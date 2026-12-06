@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { quickBooksRequest } from '@/lib/quickBooksReceipt';
+import { quickBooksRequest, receiptScope, useConfirmedImport } from '@/lib/quickBooksReceipt';
 import qbLogoUrl from '@/assets/integrations/qb-logo-01.png';
 import stripeLogoUrl from '@/assets/integrations/stripe-logo.png';
 import epsLogoUrl from '@/assets/integrations/enhanced-payment-systems-logo.png';
@@ -312,7 +312,8 @@ type QBInvoicePayloadInspection = {
 
 export default function SettingsIntegrations() {
   const { user } = useAuth();
-  const { isAdminOrOwner, isLoading: isLoadingOrganizationRole } = useActiveOrganizationRole({ enabled: Boolean(user) });
+  const { activeOrgId, isAdminOrOwner, isLoading: isLoadingOrganizationRole } = useActiveOrganizationRole({ enabled: Boolean(user) });
+  const confirmedImport=useConfirmedImport(isAdminOrOwner?receiptScope(activeOrgId,user?.id):null);
   const { toast } = useToast();
   const isPageVisible = usePageVisible();
   const queryClient = useQueryClient();
@@ -778,32 +779,8 @@ export default function SettingsIntegrations() {
       setImportReview({rows:inspection.data.rows,confirm:async()=>{
       setIsImportingInvoices(true);
       try {
-      const response = await quickBooksRequest('/api/integrations/quickbooks/import/invoices', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        body: JSON.stringify({
-          ...selection,reviewJobId:inspection.jobId,reviewDigest:inspection.data.digest,
-        }),
-      });
-      const data = await response.json().catch(() => ({}));
-      if (!response.ok || data?.success === false) {
-        throw new Error(data?.error || 'Import failed');
-      }
-      const r: QBInvoiceImportResult = data.data ?? { created: 0, updated: 0, skipped: 0, excluded: 0, failed: 0, importedOpenAr: 0, importedHistorical: 0, errors: [] };
-      const parts: string[] = [];
-      if (r.importedOpenAr > 0) parts.push(`${r.importedOpenAr} as Open A/R`);
-      if (r.importedHistorical > 0) parts.push(`${r.importedHistorical} as Historical`);
-      if (r.stagedForReview) parts.push(`${r.stagedForReview} staged for A/R review (not customer debt)`);
-      if (r.skipped > 0) parts.push(`${r.skipped} skipped`);
-      if (r.excluded > 0) parts.push(`${r.excluded} excluded`);
-      if (r.numberingConflicts) parts.push(`${r.numberingConflicts} numbering conflicts`);
-      if (r.failed > 0) parts.push(`${r.failed} failed`);
-      toast({
-        title: 'Invoice import complete',
-        description: parts.length > 0 ? parts.join(' · ') : `Created: ${r.created}, Updated: ${r.updated}`,
-      });
-      setImportReview(null);await handlePreviewInvoices();
+      setImportReview(null);
+      await confirmedImport.confirm(inspection.jobId,{...selection,reviewDigest:inspection.data.digest});
       }catch(error:any){toast({title:'Import not confirmed',description:error.message,variant:'destructive'});}finally{setIsImportingInvoices(false);}
       }});
     } catch (error: any) {
@@ -977,9 +954,14 @@ export default function SettingsIntegrations() {
 
   return (
     <div className="container mx-auto p-6 max-w-6xl">
+      {confirmedImport.notice && <div role="status" className="mb-4 rounded border p-3">
+        {confirmedImport.notice.text}
+        {confirmedImport.notice.check && <Button variant="outline" size="sm" onClick={confirmedImport.check}>Check import receipt</Button>}
+        {confirmedImport.notice.reconcile && <Button variant="outline" size="sm" onClick={confirmedImport.reconciled}>I reconciled this import</Button>}
+      </div>}
       <Dialog open={!!importReview} onOpenChange={open=>{if(!open&&!isImportingInvoices)setImportReview(null);}}><DialogContent className="max-w-4xl max-h-[80vh] overflow-auto"><DialogTitle>Confirm QuickBooks invoice import</DialogTitle>
         <p>Review source amounts and local accounting effects. No active customer debt will be created.</p>
-        {importReview?.rows.map(row=><div key={row.id} className="border-t py-2"><strong>{row.doc||row.id}</strong>: {row.currency} {row.total} total, {row.tax} tax, {row.balance} source balance. {row.classification}; numbering: {row.numbering}; A/R: {row.ar}. {row.warnings.join('; ')}</div>)}
+        {importReview?.rows.map(row=><section key={row.id} className="border-t py-2 break-words"><strong>{row.doc||'Unnumbered invoice'} (QuickBooks ID {row.id})</strong><p>{row.currency} {row.total} total, {row.tax} tax, {row.balance} source balance. {row.classification}; numbering: {row.numbering}; A/R: {row.ar}.</p><ul className="list-disc pl-5">{row.warnings.map((detail,index)=><li key={index}>{detail}</li>)}</ul></section>)}
         <Button disabled={isImportingInvoices} onClick={()=>void importReview?.confirm()}>Confirm reviewed import</Button></DialogContent></Dialog>
       <div className="mb-6">
         <Link href="/">

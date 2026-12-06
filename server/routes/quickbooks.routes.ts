@@ -52,6 +52,16 @@ async function syncPolicy(organizationId: string, tx?: StaffOperationTransaction
   return resolveQuickBooksPreferencesFromOrgPreferences((org?.settings as any)?.preferences ?? {}).syncPolicy;
 }
 
+function submissionStatus(res:import('express').Response, receipt:{state:string;jobId?:string}) {
+  const {state,jobId}=receipt;
+  if(state==='staged'||state==='claimed')return res.status(202).json({success:true,data:receipt});
+  const message=state==='stale'?'Review is stale. Inspect the current selection before confirming again.'
+    :state==='failed'?'Request failed. Check the connection and permissions before a new inspection.'
+    :state==='abandoned'?'The worker stopped reporting. Reconcile this job before starting another request.'
+    :'Outcome is uncertain. Do not resend; reconcile this job with accounting.';
+  return res.status(state==='failed'?502:409).json({success:false,state,jobId,error:`Job ${jobId}: ${message}`});
+}
+
 export function registerQuickBooksRoutes(
   app: Express,
   middleware: {
@@ -65,12 +75,11 @@ export function registerQuickBooksRoutes(
   const admin = qbAdmin;
   app.locals.recoverQuickBooksSubmissions=registerQuickBooksControls(operations,syncPolicy);
   app.get('/api/integrations/quickbooks/jobs/:id/submission', isAuthenticated, tenantContext, async (req:any,res)=>{
-    try {const actor=staffActorFromRequest(req),receipt=await operations.read('quickbooks.submission_result',actor,{id:req.params.id}) as {state:string};
+    try {const actor=staffActorFromRequest(req),receipt=await operations.read('quickbooks.submission_result',actor,{id:req.params.id,byReview:req.query.by==='review'}) as {state:string;jobId:string};
       res.set('Cache-Control','no-store');
       if(req.query.view==='browser'){
-        if(receipt.state==='completed'){const reply=await nativeReply(actor,req.params.id);if(reply)return res.status(reply.status).json({...reply.body,jobId:req.params.id});}
-        if(receipt.state==='not_confirmed')return res.status(409).json({success:false,error:'Submission not confirmed. Inspect or reconcile before a new attempt.'});
-        if(receipt.state!=='completed')return res.status(202).json({success:true,data:receipt});
+        if(receipt.state==='completed'){const reply=await nativeReply(actor,receipt.jobId);if(reply)return res.status(reply.status).json({...reply.body,state:'completed',jobId:receipt.jobId});}
+        if(receipt.state!=='completed')return submissionStatus(res,receipt);
       }
       res.json(receipt);}
     catch(error){res.status(error instanceof StaffOperationError?error.status:500).json({error:'Submission unavailable'});}
@@ -642,12 +651,11 @@ export function registerQuickBooksRoutes(
     try {
       const receipt=await executeNativeQuickBooks(app,req,name,input);
       res.set('Cache-Control','no-store');
-      if('browser' in receipt && receipt.browser)return res.status(receipt.browser.status).json({...receipt.browser.body,jobId:receipt.jobId});
+      if('browser' in receipt && receipt.browser)return res.status(receipt.browser.status).json({...receipt.browser.body,state:'completed',jobId:receipt.jobId});
       // Another worker may own the claim. Never fetch private details a second time.
       if(receipt.state==='completed')return res.json({success:true,data:receipt});
-      if(receipt.state==='staged'||receipt.state==='claimed')return res.status(202).json({success:true,data:receipt});
-      return res.status(502).json({success:false,error:'QuickBooks submission not confirmed'});
-    } catch(e){return res.status(e instanceof StaffOperationError?e.status:500).json({success:false,error:e instanceof StaffOperationError?e.message:'QuickBooks request failed'});}
+      return submissionStatus(res,receipt);
+    } catch(e){return res.status(e instanceof StaffOperationError?e.status:500).json({success:false,...(e instanceof StaffOperationError && e.status===409 && {state:'stale'}),error:e instanceof StaffOperationError?e.message:'QuickBooks request failed'});}
   }
 
   /**

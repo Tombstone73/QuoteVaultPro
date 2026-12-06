@@ -2076,7 +2076,8 @@ export async function findSuspiciousQBContacts(organizationId: string): Promise<
       eq(customerContacts.customerId, customers.id),
       eq(customers.organizationId, organizationId),
     ))
-    .where(eq(customerContacts.externalSource, 'quickbooks'));
+    .where(and(eq(customerContacts.organizationId, organizationId), eq(customerContacts.externalSource, 'quickbooks')))
+    .orderBy(customerContacts.id);
 
   return rows.filter(r => isSuspiciousContactName(r.firstName, r.lastName ?? ''));
 }
