@@ -1,0 +1,3 @@
+{"transport":"GET /api/ai/connections/chatgpt/status","mount":"configured DEV","httpStatus":200,"operation":"chatgpt.connection_status","result":"same public status; CSRF only in native response"}
+{"transport":"POST /api/ai/connections/chatgpt/revoke/input","mount":"configured DEV","httpStatus":200,"operation":null,"result":"private input delivery","deliveredFields":["handle"],"submissions":0,"revocations":0}
+{"transport":"POST /api/ai/connections/chatgpt/revoke","mount":"configured DEV","httpStatus":200,"operation":"chatgpt.revoke_connection","confirmedGoOperation":"chatgpt.revoke_connection","submissionsPerPath":[1,1],"revocationsPerPath":[1,1]}
