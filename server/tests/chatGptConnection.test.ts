@@ -36,6 +36,7 @@ jest.unstable_mockModule("../services/mcp/oryDevOAuth", () => ({
   safeOryRedirect: (value: string) => value === "https://ory-dev.example.com/oauth2/auth?resume=1" ? value : null,
 }));
 jest.unstable_mockModule("../tenantContext", () => ({ getRequestOrganizationId: () => "org_1",
+  existingTenantContext: (_req:any,_res:any,next:Function)=>next(),
   getUserOrganizations }));
 jest.unstable_mockModule("../services/bugReports/readSharedBugReport", () => ({
   mayReadBugReports: (role: string) => role === "admin" || role === "owner",

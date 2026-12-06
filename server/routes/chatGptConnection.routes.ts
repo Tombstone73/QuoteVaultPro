@@ -9,7 +9,7 @@ import { withOperationalEventScope } from '../services/operationalDependencyEven
 import { defineStaffProtected, defineStaffRead, staffOperationsFor, staffActorFromRequest, StaffOperationError, type StaffOperationActor } from '../operations';
 import { DEVELOPMENT_API_ORIGIN } from "@shared/deploymentOrigins";
 import { CHATGPT_OAUTH_ROOT, isOryChallenge, parseChatGptOAuthContinuation } from "@shared/chatGptOAuthHandoff";
-import { getRequestOrganizationId, getUserOrganizations } from "../tenantContext";
+import { existingTenantContext, getRequestOrganizationId, getUserOrganizations } from "../tenantContext";
 import { mayReadBugReports } from "../services/bugReports/readSharedBugReport";
 import { getOryDevConfig, type OryDevConfig } from "../services/mcp/oryDevConfig";
 import { oryDevApi, safeOryRedirect, trustedChatGptClient, validChatGptRequest } from "../services/mcp/oryDevOAuth";
@@ -235,5 +235,5 @@ export function registerChatGptConnectionRoutes(app: Express, tenantContext: Req
     }
   };
   app.post(`${ROOT}/revoke`, member, tenantContext, ownerAdmin, revokeHandler(false));
-  app.post(`${ROOT}/revoke/input`, member, tenantContext, ownerAdmin, revokeHandler(true));
+  app.post(`${ROOT}/revoke/input`, member, existingTenantContext, ownerAdmin, revokeHandler(true));
 }

@@ -221,8 +221,9 @@ DELETE variableForm:delete organization.variables.delete
 function extend(file,lines){const key='server/routes/'+file+'.routes.ts',before=families.get(key);register(file,lines);families.set(key,[...before,...families.get(key)]);}
 extend('quickbooks',`GET listJobs accounting.quickbooks.list_jobs @isAdminOrOwner
 GET jobDetail accounting.quickbooks.inspect_job @isAdminOrOwner`);
-extend('localBridge',`POST bridge.issueBrowserCredential printing.agents.issue_credential hasCurrentStaffMembership
-POST capture(req) storage.destinations.capture @deps.requireOrgOwnerAdmin`);
+extend('localBridge',`POST ops.execute(bridge.activateAgent.id) printing.agents.issue_credential @deps.requireOrgOwnerAdmin
+POST bridge.receiveBrowserCredential printing.agents.receive_credential @existingTenantContext @deps.requireOrgOwnerAdmin
+POST capture(req) storage.destinations.capture @existingTenantContext @deps.requireOrgOwnerAdmin`);
 extend('organization',`GET organizationOps.read(preferenceOps.read.id) organization.preferences.read
 PUT organizationOps.execute(preferenceOps.update.id) organization.preferences.update
 GET organizationOps.read(readListSettings.id) organization.list_settings.read
@@ -234,7 +235,6 @@ POST callback:reviewed(startGroupedCard) payments.grouped_review.preview_start
 POST callback:reviewed(reconcileGroupedCard) payments.grouped_review.preview_reconcile
 POST callback:reviewed(releaseGroupedCard) payments.grouped_review.preview_release
 POST callback:ops.read(selectionRecoveryStatus.id) payments.grouped_review.recovery_status`);
-extend('aiFoundation',`POST captureAiSettings(req.body) organization.ai.capture_settings @requireOrgOwnerAdmin`);
 // Additional factory cases require BOTH the handler body and the literal argument
 // at its source binding. Selector-to-ID table alone cannot classify a route.
 export function factoryIntent(file,row,load){
@@ -263,7 +263,8 @@ export function invokedIntent(file,row){
   for(const edge of row.wrapperFlow?.edges??[])if(edge.actor==='server/operations#staffActorFromRequest($request)'&&/^"[a-zA-Z_\d.]+"$/.test(edge.id))terms.add(JSON.parse(edge.id));
   const policies=row.guards.join(' ');
   const custom=(test,id,witness)=>{if(test){const i=id.lastIndexOf('.');return {id:id.slice(0,i),variant:id.slice(i+1),witness:[row.method,...witness,...row.guards.map(g=>'@'+g)]};}};
-  if(file==='server/routes/chatGptConnection.routes.ts'&&['member','ownerAdmin','tenantContext'].every(g=>row.guards.includes(g))){for(const [method,term,id] of [['GET','readStatus(req)','organization.connection.inspect'],['POST','revokeHandler(true)','organization.connection.stage_revocation'],['POST','revokeHandler(false)','organization.connection.revoke']])if(row.method===method&&terms.has(term))return custom(true,id,[term,'member and ownerAdmin session checks']);}
+  if(file==='server/routes/chatGptConnection.routes.ts'&&['member','ownerAdmin'].every(g=>row.guards.includes(g))){for(const [method,term,id,tenant] of [['GET','readStatus(req)','organization.connection.inspect','tenantContext'],['POST','revokeHandler(true)','organization.connection.stage_revocation','existingTenantContext'],['POST','revokeHandler(false)','organization.connection.revoke','tenantContext']])if(row.method===method&&terms.has(term)&&row.guards.includes(tenant))return custom(true,id,[term,'member and ownerAdmin session checks']);}
+  if(file==='server/routes/aiFoundation.routes.ts'&&row.method==='POST'&&['isAuthenticated','existingTenantContext','requireOrgOwnerAdmin'].every(g=>row.guards.includes(g))&&terms.has('captureAiSettings(req.body)')&&terms.has('staffActorFromRequest'))return custom(true,'organization.ai.capture_settings',['captureAiSettings(req.body)','staffActorFromRequest']);
   if(file==='server/routes/me.ts'&&row.method==='GET'&&terms.has('readMyOrgSelection(userId)')&&terms.has('req.isAuthenticated'))return custom(true,'organization.memberships.my_orgs',['readMyOrgSelection(userId)','req.isAuthenticated']);
   if(file==='server/operations/orderDocuments.ts'&&row.method==='GET'&&row.guards.includes('auth')&&row.guards.includes('tenant')&&terms.has('deliver:packing'))return custom(true,'orders.packing_slip.download',['deliver:packing']);
   if(file==='server/services/fulfillment/orderStaffActions.ts'&&row.method==='PATCH'&&terms.has('managers.available')&&terms.has('registry.execute(manualStatus.id)')&&row.guards.includes('tenantContext'))return custom(true,'fulfillment.manual_status.change_nonterminal',['managers.available','registry.execute(manualStatus.id)']);

@@ -61,6 +61,42 @@ async function capture() {
 const submit=(input:unknown)=>db.transaction(tx=>registry.execute(operation,actor,input,tx)) as Promise<{submissionId:string}>;
 const state=async(id:string)=>(await db.execute(sql`select state from chatgpt_revoke_submissions where id=${id}`)).rows[0]?.state;
 
+test('private capture neither provisions a tenant nor persists an implicit selection or business edit', async()=>{
+  const tenantless=randomUUID(); await db.insert(users).values({id:tenantless});
+  const savedOrg=async(id:string)=>(await db.select({org:users.lastActiveOrgId}).from(users).where(eq(users.id,id)))[0].org;
+  const membership=async(id:string)=>db.select().from(userOrganizations).where(eq(userOrganizations.userId,id));
+  const settings=()=>db.select().from(organizationAiSettings).where(eq(organizationAiSettings.orgId,org));
+  const submissions=async()=>Number((await db.execute(sql`select count(*) as n from chatgpt_revoke_submissions where organization_id=${org}`)).rows[0].n);
+  const input=()=>request(app).post('/api/ai/settings/input').send({assistantEnabled:false});
+  const revokeInput=(token:string)=>request(app).post(root+'/revoke/input').set('origin',origin).set('x-chatgpt-revoke-csrf',token).send({});
+  signedIn=tenantless;
+  for (const call of [input(),revokeInput('not-a-token')]) {
+    expect((await call.expect(409)).body.code).toBe('ORG_SELECTION_REQUIRED');
+    expect(await membership(tenantless)).toEqual([]); expect(await savedOrg(tenantless)).toBeNull();
+  }
+  expect(list).not.toHaveBeenCalled();
+  signedIn=peer;
+  const token=(await request(app).get(root+'/status').expect(200)).body.data.csrfToken;
+  // Exercise the sole-membership fallback, NOT the default or last-active branches.
+  await db.update(userOrganizations).set({isDefault:false}).where(eq(userOrganizations.userId,peer));
+  const before=await settings(), members=await membership(peer), count=await submissions();
+  expect(before[0].assistantEnabled).toBe(true); expect(await savedOrg(peer)).toBeNull();
+  try {
+    for(const call of [input(),revokeInput(token)]) {
+      const result=await call.expect(200); expect(Object.keys(result.body.data)).toEqual(['handle']);
+      expect(await savedOrg(peer)).toBeNull(); expect(await membership(peer)).toEqual(members);
+      expect(await settings()).toEqual(before); expect(await submissions()).toBe(count); expect(send).not.toHaveBeenCalled();
+    }
+    await revokeInput('not-a-token').expect(403); expect(await savedOrg(peer)).toBeNull();
+    // The ordinary write remains separate and keeps its original tenant resolver.
+    await request(app).patch('/api/ai/settings').send({assistantEnabled:false}).expect(200);
+    expect((await settings())[0].assistantEnabled).toBe(false); expect(await savedOrg(peer)).toBe(org);
+  } finally {
+    await db.update(organizationAiSettings).set({assistantEnabled:true}).where(eq(organizationAiSettings.orgId,org));
+    await db.update(userOrganizations).set({isDefault:true}).where(eq(userOrganizations.userId,peer));
+  }
+});
+
 test('canonical active membership permits native settings and revoked membership denies settings and connection reads', async()=>{
   await request(app).get('/api/ai/settings').expect(200);
   await db.update(userOrganizations).set({isActive:false}).where(eq(userOrganizations.userId,user));

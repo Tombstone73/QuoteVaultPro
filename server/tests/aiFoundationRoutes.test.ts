@@ -17,6 +17,7 @@ jest.unstable_mockModule("../db", () => ({
 }));
 
 jest.unstable_mockModule("../tenantContext", () => ({
+  existingTenantContext: (_req:any,_res:any,next:Function)=>next(),
   getRequestOrganizationId: (req: any) => req.organizationId,
 }));
 
@@ -50,6 +51,8 @@ function buildApp(options: { orgRole?: string; orgId?: string } = {}) {
   app.use(express.json());
   const isAuthenticated = (req: any, _res: any, next: any) => {
     req.user = { id: "user_1", email: "admin@example.test", role: "admin" };
+    req.organizationId = options.orgId ?? 'org_1';
+    req.orgRole = options.orgRole ?? 'admin';
     next();
   };
   const tenantContext = (req: any, _res: any, next: any) => {

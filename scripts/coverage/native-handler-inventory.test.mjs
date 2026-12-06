@@ -4,6 +4,17 @@ import {invokedIntent,factoryIntent} from './native-handler-inventory.mjs';
 
 const staff=['isAuthenticated','tenantContext'];
 const row=(method,guards,calls,literalCalls)=>({method,guards,handlerEvidence:{reference:'inline',calls,literalCalls}});
+test('private AI settings and connection captures require nonprovisioning guards and distinct capture handlers',()=>{
+  const ai='server/routes/aiFoundation.routes.ts',chat='server/routes/chatGptConnection.routes.ts';
+  const settings=row('POST',['isAuthenticated','existingTenantContext','requireOrgOwnerAdmin'],['captureAiSettings','staffActorFromRequest'],['captureAiSettings(req.body)']);
+  assert.equal(invokedIntent(ai,settings)?.variant,'capture_settings');
+  assert.equal(invokedIntent(ai,{...settings,guards:[...staff,'requireOrgOwnerAdmin']}),undefined);
+  const handler=(capture,tenant)=>row('POST',['member',tenant,'ownerAdmin'],['revokeHandler'],[`revokeHandler(${capture})`]);
+  assert.equal(invokedIntent(chat,handler(true,'existingTenantContext'))?.variant,'stage_revocation');
+  assert.equal(invokedIntent(chat,handler(false,'tenantContext'))?.variant,'revoke');
+  assert.equal(invokedIntent(chat,handler(true,'tenantContext')),undefined);
+  assert.equal(invokedIntent(chat,handler(false,'existingTenantContext')),undefined);
+});
 test('print intent requires an actual action, staff guard, verb, and idempotency-key extraction',()=>{
   const file='server/routes/printerProfiles.routes.ts',r=row('POST',staff,['printRequestKey','assertDirectPrintStaff'],['operations.execute:printing.ticket.queue']);
   assert.equal(invokedIntent(file,r).variant,'queue');

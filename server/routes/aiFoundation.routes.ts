@@ -1,5 +1,6 @@
 import type { Express, RequestHandler, Response } from 'express';
 import { db } from '../db';
+import { existingTenantContext } from '../tenantContext';
 import { staffActorFromRequest, staffOperationsFor, StaffOperationError } from '../operations';
 import { aiCapabilities, aiSettings, captureAiSettings, editAiSettings } from '../operations/aiAdministration';
 
@@ -21,7 +22,7 @@ export function registerAiFoundationRoutes(app: Express, middleware: {
       catch (error) { return fail(res, error); }
     });
   }
-  app.post('/api/ai/settings/input', isAuthenticated, tenantContext, requireOrgOwnerAdmin, async (req, res) => {
+  app.post('/api/ai/settings/input', isAuthenticated, existingTenantContext, requireOrgOwnerAdmin, async (req, res) => {
     try { return res.set('Cache-Control', 'private, no-store').json({ success: true, data: await captureAiSettings(staffActorFromRequest(req), req.body) }); }
     catch (error) { return fail(res, error); }
   });
