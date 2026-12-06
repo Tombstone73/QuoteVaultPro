@@ -28,6 +28,7 @@ const db = Object.assign(fixture,{ transaction:(fn:Function)=>fn(fixture) });
 jest.unstable_mockModule('../db',()=>({db}));
 jest.unstable_mockModule('../tenantContext',()=>({existingTenantContext:(_req:unknown,_res:unknown,next:()=>void)=>next(),getRequestOrganizationId:(req:{organizationId:string})=>req.organizationId}));
 const confidential='private-fixture-DO-NOT-RELEASE';
+jest.unstable_mockModule('../services/payments/devHostedCheckout', () => ({createHostedSession:jest.fn(),recordHostedResult:jest.fn()}));
 const statusLookup=jest.fn(async (_org:string,_store:unknown)=>({connected:true,serverMode:'test',readyForPayments:true,status:'ready_test',
   lastError:confidential,stripeAccountId:confidential}));
 const settingsLookup=jest.fn(async (_org:string,_store:unknown)=>({provider:'eps',stripeEnabled:false,epsEnabled:true,epsMode:'test',epsReady:true,
