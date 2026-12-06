@@ -57,11 +57,13 @@ export function nativeSiteWitness() {
       assert.equal(chat.status,'permission_denied');match(native,only(previews,'denied chat preview'),actor,operation,args);
       assert.equal(calls.length,0);assert.deepEqual(await state(),before,'chat denial wrote rows');return evidence(site,native,'denial');
     },
-    async inspect(http:()=>request.Test,actor:StaffOperationActor,operation:string,args:Args,oracle:(v:any)=>void) {
+    async inspect(http:()=>request.Test,actor:StaffOperationActor,operation:string,args:Args,oracle:(v:any)=>void,projection:'data'|'body'='data') {
       reset();const res=await http().expect(200), native=only(calls,'native read'), transport=only(routes,'native request');
-      assert.ok(res.body.data!=null,'missing response'); oracle(res.body.data);assert.deepEqual(res.body.data,native.result,'native response');
+      assert.equal(native.id,operation,'native target');assert.deepEqual(native.actor,identity(actor),'native actor');assert.deepEqual(native.input,json(args),'native arguments');
+      const payload=projection==='body'?res.body:res.body.data;
+      assert.ok(payload!=null,'missing response'); oracle(payload);assert.deepEqual(payload,native.result,'native response');
       reset();const chat=await dispatch(actor,operation,args); match(native,only(calls,'chat read'),actor,operation,args);
-      assert.equal(chat.status,'succeeded'); assert.deepEqual(json(chat.result?.data),res.body.data,'chat projection');
+      assert.equal(chat.status,'succeeded'); assert.deepEqual(json(chat.result?.data),payload,'chat projection');
       return evidence(transport,native,'read');
     },
     async change<T>(http:()=>request.Test,actor:StaffOperationActor,operation:string,args:Args, state:()=>Promise<T>, restore:()=>Promise<void>, oracle:(v:T)=>void, response?:(browser:any,result:any)=>void) {

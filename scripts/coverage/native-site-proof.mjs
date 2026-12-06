@@ -22,6 +22,9 @@ const cases=[
   ['production.job_status.create','POST /api/settings/job-statuses','jobs.statuses.create','owner','persisted-write',selector({},{},{key:'press_ready',label:'Ready for press',position:3,badgeVariant:'secondary',isDefault:false})],
   ['production.job_status.edit','PATCH /api/settings/job-statuses/:id','jobs.statuses.update','owner','persisted-write',selector({id:'$jobStatus'},{},{label:'Ready for finishing',position:2})],
   ['production.job_status.delete','DELETE /api/settings/job-statuses/:id','jobs.statuses.delete','owner','persisted-write',selector({id:'$jobStatus'})],
+  ['inventory.csv.list_imports','GET /api/admin/data/materials/imports','materials.listImports','owner','read',selector()],
+  ['inventory.csv.import_detail','GET /api/admin/data/materials/imports/:batchId','materials.getImport','owner','read',selector({batchId:'$importBatch'})],
+  ['imports.staged.inspect','GET /api/import/jobs/:id','importJobs.read','owner','read',selector({id:'$customerImportJob'})],
 ];
 function one(values,message){assert.equal(values.length,1,message);return values[0];}
 

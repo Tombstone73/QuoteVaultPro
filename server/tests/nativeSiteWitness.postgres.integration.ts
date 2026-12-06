@@ -15,6 +15,7 @@ import {registerMvpInvoicingRoutes} from '../routes/mvpInvoicing.routes';
 import {registerProcurementRoutes} from '../routes/procurement.routes';
 import {registerAssistantExecutionRoutes} from '../routes/assistantExecution.routes';
 import {nativeSiteWitness} from './helpers/nativeSiteWitness';
+import {materialImportBatches,materialImportRows,importJobs,importJobRows} from '@shared/schema';
 
 afterAll(()=>pool.end());
 test('paired native HTTP and independent chat observations survive only exact behavior',async()=>{
@@ -78,6 +79,10 @@ test('paired native HTTP and independent chat observations survive only exact be
   // Shapes from job-status-settings.tsx and useJobs.ts. Mount the real job and
   // GO routes and their actual route guards; replace only session deserialization.
   const j=nativeSiteWitness(),japi=request(j.app);
+  j.app.use(async(req,_res,next)=>{
+    if(req.get('X-Fixture-Hidden-Write')) await db.update(customers).set({companyName:included.companyName}).where(eq(customers.id,included.id));
+    next();
+  });
   j.app.use((req,_res,next)=>{Object.assign(req,{user:{id:req.get('X-Fixture-Peer')?peer:owner,accountType:'INTERNAL_USER'},isAuthenticated:()=>true});next();});
   const stack=j.app._router.stack,offset=stack.length;
   await j.mount(async()=>{await registerRoutes(j.app);});
@@ -102,5 +107,32 @@ test('paired native HTTP and independent chat observations survive only exact be
   const del=()=>japi.delete(`${statusPath}/${target}`);
   await japi.delete(`${statusPath}/${outside}`).expect(404);expect((await j.dispatch(staff,'jobs.statuses.delete',{id:outside})).status).not.toBe('succeeded');
   rows.push(await j.change(del,staff,'jobs.statuses.delete',{id:target},view,async()=>{await db.insert(jobStatuses).values({...original,...editFields,id:target});},v=>expect(v).toEqual([foreignRow,created]),(browser,result)=>{expect(browser).toEqual({success:true});expect(result).toBeNull();}));
+  // MaterialsImportExport.tsx: open history, then select a specific batch (not the newest).
+  const batches=await db.insert(materialImportBatches).values([org,org,otherOrg].map((organizationId,i)=>({organizationId,sourceFilename:`stock-${i}.csv`,createdAt:new Date(Date.UTC(2020,0,i+1))}))).returning();
+  const detailRows=await db.insert(materialImportRows).values(batches.map((batch,i)=>({batchId:batch.id,organizationId:batch.organizationId,rowNumber:2,rawJson:{sku:`fixture-${i}`}}))).returning();
+  const json=(v:unknown)=>JSON.parse(JSON.stringify(v)), batch=batches[0], batchArgs={batchId:batch.id};
+  j.bind(batch.id,'importBatch');
+  const historyPath='/api/admin/data/materials/imports', importDetail=()=>japi.get(`${historyPath}/${batch.id}`);
+  const detailOracle=(v:unknown)=>expect(v).toEqual(json({batch,rows:[detailRows[0]]}));
+  // settings/integrations.tsx: open validation results for the selected customer CSV job.
+  const jobs=await db.insert(importJobs).values([org,otherOrg].map(organizationId=>({organizationId,resource:'customers' as const,sourceFilename:'accounts.csv'}))).returning();
+  const jobRows=await db.insert(importJobRows).values(jobs.map((job,i)=>({organizationId:job.organizationId,jobId:job.id,rowNumber:2,rawJson:{'Company Name':`Account ${i}`}}))).returning();
+  j.bind(jobs[0].id,'customerImportJob');
+  // Disposable cluster only. Count DML statements (including no-op and rolled-back
+  // writes), not row deltas: a hidden write outside the selected batch must also fail.
+  await pool.query(`CREATE SEQUENCE witness_write_seq;
+    CREATE FUNCTION witness_note_write() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM nextval('witness_write_seq'); RETURN NULL; END $$;
+    DO $$ DECLARE t record; BEGIN FOR t IN SELECT tablename FROM pg_tables WHERE schemaname='public' LOOP
+      EXECUTE format('CREATE TRIGGER witness_write AFTER INSERT OR UPDATE OR DELETE OR TRUNCATE ON public.%I FOR EACH STATEMENT EXECUTE FUNCTION witness_note_write()', t.tablename);
+    END LOOP; END $$`);
+  const writePosition=async()=>(await pool.query('SELECT last_value, is_called FROM witness_write_seq')).rows;
+  async function pureRead<T>(work:()=>Promise<T>){const before=await writePosition();const result=await work();if(JSON.stringify(await writePosition())!==JSON.stringify(before))throw Error('unexpected database write during read');return result;}
+  rows.push(await pureRead(()=>j.inspect(()=>japi.get(historyPath),staff,'materials.listImports',{limit:20},v=>expect(v).toEqual(json([batches[1],batch])))));
+  rows.push(await pureRead(()=>j.inspect(importDetail,staff,'materials.getImport',batchArgs,detailOracle)));
+  await expect(j.inspect(importDetail,member,'materials.getImport',batchArgs,detailOracle)).rejects.toThrow('native actor');
+  await expect(j.inspect(importDetail,staff,'materials.getImport',{batchId:batches[1].id},detailOracle)).rejects.toThrow('native arguments');
+  await expect(pureRead(()=>j.inspect(()=>importDetail().set('X-Fixture-Hidden-Write','1'),staff,'materials.getImport',batchArgs,detailOracle))).rejects.toThrow('unexpected database write');
+  const job=jobs[0];
+  rows.push(await pureRead(()=>j.inspect(()=>japi.get(`/api/import/jobs/${job.id}`),staff,'importJobs.read',{jobId:job.id},v=>expect(v).toEqual(json({success:true,data:{job,rows:[jobRows[0]]}})),'body')));
   if(process.env.PH_NATIVE_SITE_OUTPUT)writeFileSync(process.env.PH_NATIVE_SITE_OUTPUT,JSON.stringify(rows,null,2)+'\n',{flag:'wx'});
 },90000);
