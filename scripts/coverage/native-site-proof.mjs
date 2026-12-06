@@ -22,6 +22,8 @@ const cases=[
   ['production.job_status.create','POST /api/settings/job-statuses','jobs.statuses.create','owner','persisted-write',selector({},{},{key:'press_ready',label:'Ready for press',position:3,badgeVariant:'secondary',isDefault:false})],
   ['production.job_status.edit','PATCH /api/settings/job-statuses/:id','jobs.statuses.update','owner','persisted-write',selector({id:'$jobStatus'},{},{label:'Ready for finishing',position:2})],
   ['production.job_status.delete','DELETE /api/settings/job-statuses/:id','jobs.statuses.delete','owner','persisted-write',selector({id:'$jobStatus'})],
+  ...['set_quantity','add_quantity','subtract_quantity'].map(adjustmentMode=>['inventory.stock.adjust','POST /api/materials/:id/adjust','inventory.adjust','owner','persisted-write',selector({id:'$stockItem'},{},{adjustmentMode,quantity:2.5,reason:'miscount',notes:'Cycle count'})]),
+  ['purchasing.orders.record_cost','POST /api/purchase-orders/:id/actual-costs','purchase_orders.actual_cost','owner','persisted-write',selector({id:'$costOrder'},{},{expectedVersion:0,charge:'freight',total:'12.35',final:true,reason:'Carrier statement',reference:'FRT-42',date:'2025-03-07'})],
   ['inventory.csv.list_imports','GET /api/admin/data/materials/imports','materials.listImports','owner','read',selector()],
   ['inventory.csv.import_detail','GET /api/admin/data/materials/imports/:batchId','materials.getImport','owner','read',selector({batchId:'$importBatch'})],
   ['imports.staged.inspect','GET /api/import/jobs/:id','importJobs.read','owner','read',selector({id:'$customerImportJob'})],
@@ -37,7 +39,7 @@ export function validateNativeSiteEnvelope(envelope,{inventory,inventoryDigest,m
   assert.equal(checkSemantic(inventory,null,'write').inventoryDigest,inventoryDigest,'inventory provenance');
   assert.equal(envelope.rows.length,cases.length,'missing or extra native observations');
   return cases.map(([semanticId,transport,operation,role,behavior,selector])=>{
-    const observed=one(envelope.rows.filter(w=>w.transport===transport&&w.operation===operation&&w.role===role&&w.behavior===behavior),'missing or duplicate scoped observation: '+operation);
+    const observed=one(envelope.rows.filter(w=>w.transport===transport&&w.operation===operation&&w.role===role&&w.behavior===behavior&&(operation!=='inventory.adjust'||w.selector.body.adjustmentMode===selector.body.adjustmentMode)),'missing or duplicate scoped observation: '+operation);
     const {at}=observed;assert.deepEqual(observed,{at,transport,operation,role,behavior,selector},'unexpected selector or extra witness fields');
     const branch=semanticId.startsWith('production.runs.transition.');
     const site=one(inventory.operations.flatMap(o=>o.native.filter(n=>n.at===at&&n.transport===transport&&(!branch||o.semanticId===semanticId)).map(n=>({o,n}))), 'ambiguous native inventory site');

@@ -9,7 +9,7 @@ export function nativeSiteSourceDigest(){
     'server/tests/setupLocalPostgres.ts','server/tests/nativeSiteWitness.postgres.integration.ts',
     'server/tests/chatGptRevoke.postgres.integration.ts','scripts/coverage/chatgpt-connection.evidence.jsonl',
     'client/src/components/settings/ChatGptExternalConnectionCard.tsx','client/src/lib/queryClient.ts',
-    ...['nativeSiteWitness.ts','productionTransitionWitness.ts','nativeGoFixture.ts','safeTestDatabase.ts','localPostgresDriver.mjs'].map(f=>'server/tests/helpers/'+f)];
+    ...['nativeSiteWitness.ts','productionTransitionWitness.ts','stockCostWitness.ts','nativeGoFixture.ts','safeTestDatabase.ts','localPostgresDriver.mjs'].map(f=>'server/tests/helpers/'+f)];
   function walk(dir){for(const e of readdirSync(fileURLToPath(new URL(dir+'/',root)),{withFileTypes:true})){
     const name=dir+'/'+e.name;if(e.isDirectory()){if(!['tests','node_modules','.cache'].includes(e.name))walk(name);}
     else if(/\.(?:ts|mjs|js|sql)$/.test(e.name))files.push(name);

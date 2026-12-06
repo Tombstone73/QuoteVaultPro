@@ -16,6 +16,7 @@ import {registerProcurementRoutes} from '../routes/procurement.routes';
 import {registerAssistantExecutionRoutes} from '../routes/assistantExecution.routes';
 import {nativeSiteWitness} from './helpers/nativeSiteWitness';
 import {runProductionTransitions} from './helpers/productionTransitionWitness';
+import {stockCostWitness} from './helpers/stockCostWitness';
 import {materialImportBatches,materialImportRows,importJobs,importJobRows} from '@shared/schema';
 
 afterAll(()=>pool.end());
@@ -92,6 +93,7 @@ test('paired native HTTP and independent chat observations survive only exact be
   rows.push(...await runProductionTransitions(j,staff));
   const statusPath='/api/settings/job-statuses',otherOrg=randomUUID(),target=randomUUID(),outside=randomUUID();
   await db.insert(organizations).values({id:otherOrg,name:'Out of scope',slug:otherOrg});
+  rows.push(...await stockCostWitness(j,staff,member,otherOrg,vendor.id));
   const form={key:'press_ready',label:'Ready for press',position:3,badgeVariant:'secondary',isDefault:false};
   const initial={key:'press_old',label:'Old label',position:1,badgeVariant:'default',isDefault:false};
   const foreign={...initial,key:'foreign_only',label:'Foreign stage'};

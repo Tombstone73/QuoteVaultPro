@@ -10,7 +10,7 @@ import { formatNormalizedMaterialCost } from '@shared/materialVendorCost';
 import { db } from '../../db';
 import { AccountingRepository } from '../../storage/accounting.repo';
 import { InventoryRepository } from '../../storage/inventory.repo';
-import { defineStaffRead, defineStaffProtected, staffOperationsFor, type StaffOperationActor, type StaffOperationTransaction, type StaffOperationTransport } from '../../operations';
+import { defineStaffRead, defineStaffProtected, StaffOperationError, staffOperationsFor, type StaffOperationActor, type StaffOperationTransaction, type StaffOperationTransport } from '../../operations';
 import { listVendorDocuments } from './vendorDocumentService';
 import { vendorSummarySchema, purchaseOrderSummarySchema, vendorSearchInputSchema, vendorSearchResultSchema, purchaseOrderSearchInputSchema, purchaseOrderSearchResultSchema } from '@shared/purchasingReadContracts';
 import {listReadEvidence,type ReadEvidencePolicy,type PureReadFields} from '../../operations/readEvidence';
@@ -195,6 +195,12 @@ export function registerPurchaseOrderOperations(app: Express) {
     registry.register(defineStaffProtected({id: 'purchase_orders.' + action, version: '1', transports:mounts[action],description, effects, input,
       available: actor => hasAdminOrOwnerOperationalRole(actor.organizationRole),
       authorize: async (actor, data, tx) => { await state(actor, data, action, tx); },
+      ...(action==='actual_cost'?{authorizeReceipt:async(actor:Actor,data:z.output<S>,tx?:Tx)=>{
+        // Confirmation advanced the version. Receipt access needs the current scoped PO,
+        // not the pre-write version; registry still checks membership and role first.
+        const [row]=await (tx??db).select({id:purchaseOrders.id}).from(purchaseOrders).where(and(eq(purchaseOrders.organizationId,actor.organizationId),eq(purchaseOrders.id,String(data.purchaseOrderId))));
+        if(!row)throw new StaffOperationError(404,'Purchase order not found.');
+      }}:{}),
       preview: async (actor, data, tx) => {
         const snapshot = await state(actor,data,action,tx);
         const details = JSON.parse(JSON.stringify({ ...snapshot, changes: data }));
