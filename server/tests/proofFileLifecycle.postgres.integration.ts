@@ -166,10 +166,10 @@ test('prepress HTTP and reviewed writes enforce session scope, pure GETs and ato
     if(rollback)throw Error('forced rollback'); return result;
   }));
   const f=await fixture(), other=await fixture(), lineItemId=f.line.id;
-  const session=(organizationId:string,orderId:string,lineId:string)=>db.insert(schema.prepressSessions).values({organizationId,orderId,lineItemId:lineId,status:'active',startedByUserId:actor,lockOwnerUserId:actor}).returning();
+  const session=(organizationId:string,orderId:string,lineId:string,status:'active'|'complete'='active')=>db.insert(schema.prepressSessions).values({organizationId,orderId,lineItemId:lineId,status,startedByUserId:actor,lockOwnerUserId:actor,completedAt:status==='complete'?new Date():null}).returning();
   const [valid]=await session(org,f.order.id,lineItemId);
   const foreign=randomUUID();await db.insert(schema.organizations).values({id:foreign,name:'Synthetic tenant',slug:foreign});
-  const invalid=[(await session(foreign,f.order.id,lineItemId))[0],(await session(org,other.order.id,lineItemId))[0],(await session(org,f.order.id,other.line.id))[0]];
+  const invalid=[(await session(foreign,f.order.id,lineItemId))[0],(await session(org,other.order.id,lineItemId,'complete'))[0],(await session(org,f.order.id,other.line.id))[0]];
   const stage=await stagePrepressOriginal(principal,lineItemId,Buffer.from('original'),'original.txt','text/plain');
   const upload=(sessionId:string)=>request(api).post('/api/prepress/files/upload').field('lineItemId',lineItemId).field('sessionId',sessionId).field('role','reference').attach('file',Buffer.from('original'),'original.txt');
   for(const bad of invalid){expect((await upload(bad.id)).status).toBe(404);await expect(go('prepress.uploadFile',{lineItemId,sessionId:bad.id,role:'reference',sourceId:stage.sourceId})).rejects.toMatchObject({status:404});}
