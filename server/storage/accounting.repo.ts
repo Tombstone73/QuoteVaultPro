@@ -39,6 +39,42 @@ type PurchaseOrderTransaction = Parameters<Parameters<typeof db.transaction>[0]>
 type PurchaseOrderExecutor = typeof db | PurchaseOrderTransaction;
 
 export type PurchaseOrderActor = { userId: string; userName?: string | null; ipAddress?: string; userAgent?: string };
+type Payment = typeof purchaseOrderPayments.$inferSelect;
+type Payable = Pick<PurchaseOrder,'status'|'actualTotal'|'actualProvisional'>;
+function ledger(po: Payable, paid: bigint) {
+    const totalPayable = po.actualProvisional || po.status === 'partially_received' || !canRecordPurchaseOrderPayment(po.status) ? null : po.actualTotal;
+    const balance = totalPayable === null ? null : scaledDecimal(totalPayable, 2) - paid;
+    return {currency:'USD' as const, totalPayable, totalPaid:formatScaledDecimal(paid, 2), balance:balance === null ? null : formatScaledDecimal(balance, 2),
+        status:balance === null ? null : balance <= BigInt(0) ? 'paid' as const : paid > BigInt(0) ? 'partially_paid' as const : 'unpaid' as const};
+}
+function requireMatchingPayment(previous: Payment, data: RecordPurchaseOrderPayment, userId: string) {
+    if (previous.recordedByUserId !== userId || previous.amount !== data.amount || previous.method !== data.method
+        || previous.paymentDate !== data.paymentDate || previous.reference !== data.reference || previous.notes !== data.notes)
+        throw poError('This request already recorded a different payment. Review Payment History.', 409);
+}
+function requireMatchingVoid(previous: Payment, reason: string, userId: string) {
+    if (previous.voidedByUserId !== userId || previous.voidReason !== reason)
+        throw poError('This vendor payment is already voided. Review Payment History.', 409);
+}
+export function previewPurchasePayment(po: Payable & {version:number}, rows: Payment[], userId:string, change:RecordPurchaseOrderPayment | {paymentId:string;reason:string}) {
+    const paid = rows.reduce((sum,row)=>row.voidedAt ? sum : sum + scaledDecimal(row.amount,2),BigInt(0));
+    let delta = BigInt(0), audit: string | null = null, paymentId: string | null = null;
+    if ('paymentId' in change) {
+        const row = rows.find(r=>r.id===change.paymentId);
+        if (!row) throw poError('Vendor payment not found.',404);
+        paymentId = row.id;
+        if (row.voidedAt) requireMatchingVoid(row,change.reason,userId);
+        else {delta = -scaledDecimal(row.amount,2); audit = 'PAYMENT_VOIDED';}
+    } else {
+        const row = rows.find(r=>r.requestId===change.requestId);
+        if (row) {requireMatchingPayment(row,change,userId); paymentId=row.id;}
+        else {
+            if (!canRecordPurchaseOrderPayment(po.status)) throw poError('Record payments on an issued purchase order.',409);
+            delta = scaledDecimal(change.amount,2); audit = 'PAYMENT_RECORDED';
+        }
+    }
+    return {paymentId, audit, before:{...ledger(po,paid),version:po.version}, after:{...ledger(po,paid+delta),version:po.version}};
+}
 function poError(message: string, statusCode = 400) {
     return Object.assign(new Error(message), { statusCode });
 }
@@ -684,14 +720,7 @@ export class AccountingRepository {
         if (!po) throw poError('Purchase order not found.', 404);
         const entries = rows.flatMap(row => row.payment ? [purchaseOrderPaymentEntry(row.payment)] : []);
         const paid = entries.reduce((sum, row) => row.voidedAt ? sum : sum + scaledDecimal(row.amount, 2), BigInt(0));
-        const totalPayable = po.actualProvisional || po.status === 'partially_received' || !canRecordPurchaseOrderPayment(po.status)
-            ? null : po.actualTotal;
-        const balance = totalPayable === null ? null : scaledDecimal(totalPayable, 2) - paid;
-        return {
-            currency: "USD", entries, totalPayable, totalPaid: formatScaledDecimal(paid, 2),
-            balance: balance === null ? null : formatScaledDecimal(balance, 2),
-            status: balance === null ? null : balance <= BigInt(0) ? "paid" : paid > BigInt(0) ? "partially_paid" : "unpaid",
-        };
+        return {...ledger(po,paid),entries};
     }
 
     async recordPurchaseOrderPayment(organizationId: string, id: string, data: RecordPurchaseOrderPayment, actor: PurchaseOrderActor) {
@@ -701,10 +730,7 @@ export class AccountingRepository {
             const scope = and(eq(purchaseOrderPayments.organizationId, organizationId), eq(purchaseOrderPayments.purchaseOrderId, id));
             const [previous] = await tx.select().from(purchaseOrderPayments).where(and(scope, eq(purchaseOrderPayments.requestId, data.requestId)));
             if (previous) {
-                if (previous.recordedByUserId !== actor.userId || previous.amount !== data.amount || previous.method !== data.method
-                    || previous.paymentDate !== data.paymentDate || previous.reference !== data.reference || previous.notes !== data.notes) {
-                    throw poError('This request already recorded a different payment. Review Payment History.', 409);
-                }
+                requireMatchingPayment(previous,data,actor.userId);
                 return purchaseOrderPaymentEntry(previous);
             }
             if (!canRecordPurchaseOrderPayment(po.status)) throw poError('Record payments on an issued purchase order.', 409);
@@ -727,8 +753,8 @@ export class AccountingRepository {
             const [record] = await tx.select().from(purchaseOrderPayments).where(scope);
             if (!record) throw poError('Vendor payment not found.', 404);
             if (record.voidedAt) {
-                if (record.voidedByUserId === actor.userId && record.voidReason === reason) return purchaseOrderPaymentEntry(record);
-                throw poError('This vendor payment is already voided. Review Payment History.', 409);
+                requireMatchingVoid(record,reason,actor.userId);
+                return purchaseOrderPaymentEntry(record);
             }
             const [corrected] = await tx.update(purchaseOrderPayments).set({
                 voidedAt: new Date(), voidedByUserId: actor.userId, voidedByName: actor.userName, voidReason: reason,
@@ -755,9 +781,8 @@ export class AccountingRepository {
         };
     }
 
-    async recordPurchaseOrderActualCost(organizationId: string, id: string, data: ActualPurchaseCostInput, actor: PurchaseOrderActor) {
-        return this.dbInstance.transaction(async tx => {
-            const po = await this.lockPurchaseOrder(tx, organizationId, id, data.expectedVersion);
+    private async planActualCost(tx: PurchaseOrderExecutor, po: PurchaseOrder, data: ActualPurchaseCostInput) {
+            const { organizationId, id } = po;
             if (!['issued', 'sent', 'partially_received', 'received', 'closed'].includes(po.status)) throw poError('Actual costs require an issued purchase order.', 409);
             const lines = await this.readLines(tx, id);
             const line = lines.find(item => item.id === data.lineId);
@@ -790,7 +815,29 @@ export class AccountingRepository {
             const legacy = po.revision === null && po.originalTotal === null
                 ? recoverPurchaseOrderIssuance(await this.readPurchaseOrderActivity(tx, organizationId, id, 'ISSUE'), organizationId, id) : null;
             const originalTotal = po.originalTotal ?? legacy?.snapshot.grandTotal ?? null;
-            const [updated] = await tx.update(purchaseOrders).set({ actualCosts, ...summary, originalTotal, version: po.version + 1, updatedAt: new Date() })
+            return {lines, line, otherCharge, key, actual, update:{actualCosts, ...summary, originalTotal, version:po.version + 1}};
+    }
+
+    async previewActualCost(po: PurchaseOrder, data: ActualPurchaseCostInput) {
+        const { lines, key, update } = await this.planActualCost(this.dbInstance, po, data);
+        const rows = await this.dbInstance.select({amount:purchaseOrderPayments.amount,voidedAt:purchaseOrderPayments.voidedAt}).from(purchaseOrderPayments)
+            .where(and(eq(purchaseOrderPayments.organizationId,po.organizationId),eq(purchaseOrderPayments.purchaseOrderId,po.id)));
+        const paid = rows.reduce((sum,row)=>row.voidedAt ? sum : sum + scaledDecimal(row.amount,2),BigInt(0));
+        const project = (row: PurchaseOrder) => {
+            const entry = row.actualCosts[key];
+            const landed = actualPurchaseLandedCosts(row, lines);
+            return {entry:entry ? {quantity:entry.quantity, unitCost:entry.unitCost, total:entry.total, final:entry.final, date:entry.date} : null,
+                actualTotal:row.actualTotal, actualProvisional:row.actualProvisional, originalTotal:row.originalTotal, version:row.version,
+                ledger:ledger(row,paid), landedCosts:landed && {...landed,lines:landed.lines.map(l=>({...l,lineId:lines[l.index].id}))}};
+        };
+        return {key, before:project(po), after:project({...po, ...update}), audit:'ACTUAL_COST'};
+    }
+
+    async recordPurchaseOrderActualCost(organizationId: string, id: string, data: ActualPurchaseCostInput, actor: PurchaseOrderActor) {
+        return this.dbInstance.transaction(async tx => {
+            const po = await this.lockPurchaseOrder(tx, organizationId, id, data.expectedVersion);
+            const {lines, line, otherCharge, key, actual, update} = await this.planActualCost(tx, po, data);
+            const [updated] = await tx.update(purchaseOrders).set({ ...update, updatedAt: new Date() })
                 .where(this.poScope(organizationId, id)).returning();
             await this.auditPurchaseOrder(tx, updated, actor, 'ACTUAL_COST', 'Adjusted actual cost for ' + (line?.description ?? otherCharge?.description ?? key),
                 po.actualCosts[key] ?? null, { ...actual, lineId: line?.id ?? null, scope: key, unplannedHeaderCharge: data.unplannedHeaderCharge === true });

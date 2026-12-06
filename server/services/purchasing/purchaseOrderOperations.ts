@@ -8,7 +8,7 @@ import { canRecordPurchaseOrderPayment, recordPurchaseOrderPaymentSchema, voidPu
 import { hasAdminOrOwnerOperationalRole } from '@shared/roleAccess';
 import { formatNormalizedMaterialCost } from '@shared/materialVendorCost';
 import { db } from '../../db';
-import { AccountingRepository } from '../../storage/accounting.repo';
+import { AccountingRepository, previewPurchasePayment } from '../../storage/accounting.repo';
 import { InventoryRepository } from '../../storage/inventory.repo';
 import { defineStaffRead, defineStaffProtected, StaffOperationError, staffOperationsFor, type StaffOperationActor, type StaffOperationTransaction, type StaffOperationTransport } from '../../operations';
 import { listVendorDocuments } from './vendorDocumentService';
@@ -44,7 +44,7 @@ function fail(message: string, statusCode = 409): never { throw Object.assign(ne
 
 // Bind only dependencies of this agreement, not a tenant-wide timestamp. Number allocation,
 // PDF capture, stock movement, payment recording and audit writes belong to execute only.
-async function state(actor: Actor, input: {purchaseOrderId?: string; paymentId?: string; body?: unknown}, action: string, tx?: Tx) {
+async function state(actor: Actor, input: {purchaseOrderId?: string; paymentId?: string; body?: unknown}, action: string, tx?: Tx, review = false) {
   const q = tx ?? db;
   const org = actor.organizationId;
   const body = input.body as Partial<z.output<typeof updatePurchaseOrderSchema>> | undefined;
@@ -63,8 +63,12 @@ async function state(actor: Actor, input: {purchaseOrderId?: string; paymentId?:
   const materialIds = Array.from(new Set(body?.lineItems?.flatMap(line => line.materialId ? [line.materialId] : []) ?? []));
   const stock = materialIds.length ? await q.select({id: materials.id, unit: materials.vendorCostUnit, conversion: materials.inventoryUnitsPerPurchaseUnit, minimum: materials.minimumPurchaseQuantity}).from(materials).where(and(eq(materials.organizationId,org),inArray(materials.id,materialIds))).orderBy(materials.id) : [];
   if (materialIds.length !== stock.length) fail('A selected material was not found in this organization.',400);
-  const payments = po && ['record_payment','void_payment'].includes(action) ? await q.select({id: purchaseOrderPayments.id, amount: purchaseOrderPayments.amount, voidedAt: purchaseOrderPayments.voidedAt}).from(purchaseOrderPayments).where(and(eq(purchaseOrderPayments.organizationId,org),eq(purchaseOrderPayments.purchaseOrderId,po.id))).orderBy(purchaseOrderPayments.id) : [];
+  const paymentRows = po && ['record_payment','void_payment'].includes(action) ? await q.select().from(purchaseOrderPayments).where(and(eq(purchaseOrderPayments.organizationId,org),eq(purchaseOrderPayments.purchaseOrderId,po.id))).orderBy(purchaseOrderPayments.id) : [];
+  const payments = paymentRows.map(({id,amount,voidedAt})=>({id,amount,voidedAt}));
   if (input.paymentId && !payments.some(p => p.id === input.paymentId)) fail('Payment not found.',404);
+  const paymentEffect = review && po && (action==='record_payment' || action==='void_payment') ? previewPurchasePayment(po,paymentRows,actor.userId,
+    action==='record_payment' ? recordPurchaseOrderPaymentSchema.parse(input.body) : {paymentId:input.paymentId!, ...voidPurchaseOrderPaymentSchema.parse(input.body)}) : undefined;
+  const costEffect = review && po && action==='actual_cost' ? await new AccountingRepository(q).previewActualCost(po,actualPurchaseCostSchema.parse(input.body)) : undefined;
   const lines = po && ['receive','issue','edit','delete','actual_cost','archive'].includes(action) ? await q.select({id:purchaseOrderLineItems.id,
     description:purchaseOrderLineItems.description,materialId:purchaseOrderLineItems.materialId,quantityOrdered:purchaseOrderLineItems.quantityOrdered,
     quantityReceived:purchaseOrderLineItems.quantityReceived,unitCost:purchaseOrderLineItems.unitCost,conversion:purchaseOrderLineItems.inventoryUnitsPerPurchaseUnit})
@@ -92,7 +96,7 @@ async function state(actor: Actor, input: {purchaseOrderId?: string; paymentId?:
       purchaseUnitCost:line.unitCost, inventoryUnitCostAfter:line.materialId ? formatNormalizedMaterialCost(Number(line.unitCost)/Number(line.conversion)) : null};
   });
   const statusAfter = items.length ? (lines.every(l=>Math.round(received.get(l.id)!*100)>=Math.round(Number(l.quantityOrdered)*100))?'received':'partially_received') : null;
-  return {purchaseOrder: po && {id: po.id,number: po.poNumber,status: po.status,version: po.version,total: po.grandTotal}, vendor,order,materials:stock,payments,lines,receipt,affectedStock,statusAfter};
+  return {purchaseOrder: po && {id: po.id,number: po.poNumber,status: po.status,version: po.version,total: po.grandTotal}, vendor,order,materials:stock,payments,lines,receipt,affectedStock,statusAfter,paymentEffect,costEffect};
 }
 
 type PoDetail = NonNullable<Awaited<ReturnType<AccountingRepository['getPurchaseOrderWithLines']>>>;
@@ -195,14 +199,16 @@ export function registerPurchaseOrderOperations(app: Express) {
     registry.register(defineStaffProtected({id: 'purchase_orders.' + action, version: '1', transports:mounts[action],description, effects, input,
       available: actor => hasAdminOrOwnerOperationalRole(actor.organizationRole),
       authorize: async (actor, data, tx) => { await state(actor, data, action, tx); },
-      ...(action==='actual_cost'?{authorizeReceipt:async(actor:Actor,data:z.output<S>,tx?:Tx)=>{
-        // Confirmation advanced the version. Receipt access needs the current scoped PO,
-        // not the pre-write version; registry still checks membership and role first.
-        const [row]=await (tx??db).select({id:purchaseOrders.id}).from(purchaseOrders).where(and(eq(purchaseOrders.organizationId,actor.organizationId),eq(purchaseOrders.id,String(data.purchaseOrderId))));
-        if(!row)throw new StaffOperationError(404,'Purchase order not found.');
+      ...(action!=='create'?{authorizeReceipt:async(actor:Actor,data:z.output<S>,tx?:Tx)=>{
+        // A completed transition cannot be authorized by its pre-write state.
+        // lookup() rechecks membership and admin/owner. Withhold history if the
+        // current tenant no longer owns the target, including after deletion.
+        if(typeof data.purchaseOrderId!=='string')throw new StaffOperationError(404,'Receipt unavailable');
+        const [row]=await (tx??db).select({id:purchaseOrders.id}).from(purchaseOrders).where(and(eq(purchaseOrders.organizationId,actor.organizationId),eq(purchaseOrders.id,data.purchaseOrderId))).limit(1);
+        if(!row)throw new StaffOperationError(404,'Receipt unavailable');
       }}:{}),
       preview: async (actor, data, tx) => {
-        const snapshot = await state(actor,data,action,tx);
+        const snapshot = await state(actor,data,action,tx,true);
         const details = JSON.parse(JSON.stringify({ ...snapshot, changes: data }));
         return {summary: description, details, revision: createHash('sha256').update(JSON.stringify(snapshot)).digest('hex')};
       },

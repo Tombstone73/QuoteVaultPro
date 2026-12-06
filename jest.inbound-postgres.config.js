@@ -31,6 +31,7 @@ export default {
     '**/tests/normalQuoteSave.postgres.integration.ts',
     '**/tests/customerPortalRoles.postgres.integration.ts',
     '**/tests/purchaseOrderWorkflow.postgres.integration.ts',
+    '**/tests/purchaseOrderReceipts.postgres.integration.ts',
     '**/tests/productIntakeMaterial.postgres.integration.ts',
     '**/tests/productStaffOperations.postgres.integration.ts',
     '**/tests/productionItemLabels.postgres.integration.ts',
