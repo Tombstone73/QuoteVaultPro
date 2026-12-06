@@ -18,6 +18,7 @@ import { registerAccountsReceivableReportRoutes } from '../routes/accountsReceiv
 import { registerProcurementRoutes } from '../routes/procurement.routes';
 import { registerOrderRoutes } from '../routes/orders.routes';
 import { registerSystemRoutes } from '../routes/system.routes';
+import { registerProductionJobsRoutes } from '../routes/productionJobs.routes';
 import { registerCatalogMigrationLabRoutes } from '../routes/catalogMigrationLab.routes';
 import { AssistantService } from '../services/assistant/assistantService';
 import type { AssistantOperatorDecisionProvider } from '../services/assistant/operatorRuntime';
@@ -49,6 +50,7 @@ beforeAll(async () => {
   registerAccountsReceivableReportRoutes(app, guards);
   registerProcurementRoutes(app, guards, async () => { throw Error('Unexpected email'); });
   registerSystemRoutes(app, guards);
+  registerProductionJobsRoutes(app, { ...guards, assertInternalUser: req => req.user?.accountType === 'INTERNAL_USER' });
   await registerOrderRoutes(app, guards);
   const repository = new DrizzleAssistantRepository();
   const service = new AssistantService(repository, { getCapabilities: async () => ({ enabled: true, toolsEnabled: true, providerConfigured: true }) },
@@ -142,6 +144,47 @@ test('ordinary chat discovers ranked order schemas and reopens a scoped answer f
   } finally { await db.update(s.userOrganizations).set({role:'admin'}).where(membership); }
   await db.update(s.orderLineItems).set({totalPrice:'99.00'}).where(eq(s.orderLineItems.orderId,orders[50].id));
   await request(app).get(url).set(signed()).expect(403);
+  } finally {
+    if (priorSecret === undefined) delete process.env.SESSION_SECRET;
+    else process.env.SESSION_SECRET = priorSecret;
+  }
+});
+
+test('saved answer survives the observed board-then-Work-Value tool sequence', async () => {
+  const priorSecret = process.env.SESSION_SECRET;
+  process.env.SESSION_SECRET = priorSecret || 'isolated-production-read-fixture';
+  try {
+    const [buyer] = await db.insert(s.customers).values({organizationId:org,companyName:'Production read fixture'}).returning();
+    const [product] = await db.insert(s.products).values({organizationId:org,name:'Production fixture',description:'Print'}).returning();
+    const orders = await db.insert(s.orders).values([300,200,100].map((total,i)=>({organizationId:org,customerId:buyer.id,createdByUserId:actor,orderNumber:String(51000+i),jobNumber:51000+i,statusPillValue:'In Production',total:String(total)}))).returning();
+    const lines = await db.insert(s.orderLineItems).values(orders.map((o,i)=>({orderId:o.id,productId:product.id,description:'Print',quantity:1,unitPrice:String(300-i*100),totalPrice:String(300-i*100),status:'in_production' as const}))).returning();
+    const jobs = await db.insert(s.productionJobs).values(orders.map((o,i)=>({organizationId:org,orderId:o.id,lineItemId:lines[i].id,stationKey:'roll',stepKey:'print',status:'in_progress' as const}))).returning();
+    const call=(toolName:string,args:Record<string,unknown>)=>({kind:'call_tools' as const,calls:[{toolName,arguments:args}]});
+    const find=(query:string)=>({toolName:'application.discover',arguments:{query,limit:3}});
+    const buying={status:'in_production',customerId:buyer.id,sortBy:'value_desc',limit:2};
+    const output='Orders 51000 ($300.00) and 51001 ($200.00), by billable Work Value.';
+    // Same tool order as the saved turn; arguments are synthetic, not a prescribed sequence.
+    decide=async({observations})=>{
+      switch(observations.length){
+        case 0:return {kind:'call_tools',calls:[find('production'),find('work value'),find('orders')]};
+        case 3:return call('application.inspect',{operation:'production.jobs.queue'});
+        case 4:return dispatch('production.jobs.queue',{customerId:buyer.id,format:'summary'});
+        case 5:
+          expect(observations.at(-1)?.result?.data).toMatchObject({jobs:expect.arrayContaining(jobs.map(j=>expect.objectContaining({id:j.id})))});
+          return {kind:'call_tools',calls:[find('work value'),find('finance')]};
+        case 7:return call('application.inspect',{operation:'reports.dashboard.work_value'});
+        case 8:return dispatch('reports.dashboard.work_value',buying);
+        default:
+          expect(observations.at(-1)?.result?.data).toMatchObject({rows:[{orderNumber:'51000',valueCents:30000},{orderNumber:'51001',valueCents:20000}]});
+          return {kind:'complete',response:output};
+      }
+    };
+    const url=await conversation();
+    await request(app).post(`${url}/turns`).set(signed()).send({context,message:'Compare production work values.',clientRequestId:randomUUID()}).expect(201);
+    expect((await request(app).get(url).set(signed()).expect(200)).body.data.messages.at(-1).content).toBe(output);
+    await request(app).get(url).set(signed(other)).expect(404);
+    await db.update(s.productionJobs).set({status:'paused'}).where(eq(s.productionJobs.id,jobs[0].id));
+    await request(app).get(url).set(signed()).expect(403);
   } finally {
     if (priorSecret === undefined) delete process.env.SESSION_SECRET;
     else process.env.SESSION_SECRET = priorSecret;

@@ -12,6 +12,7 @@ import { isDesignOwnershipJob, isPrepressOwnershipJob } from './productionOwners
 import { resolveProductionCompletionRoute } from './productionCompletionRouting';
 import { completeOrdinaryProductionInTransaction } from './reviewedProductionCompletion';
 import { previewStatusNotificationRecipients } from './orderStatusNotifications';
+import { sealedReadEvidence } from '../operations/readEvidence';
 
 const text = z.string().optional();
 export const productionQueueQuery = z.object({ status: text, view: text, station: text, search: text,
@@ -114,6 +115,8 @@ export function registerProductionJobOperations(registry: StaffOperationRegistry
   restore: (actor: StaffOperationActor, input: z.infer<typeof undo>, tx: StaffOperationTransaction) => Promise<unknown>) {
   registry.register(defineStaffRead({ ...policy, id: 'production.jobs.queue', description: 'Production board with native priority and due-date sorting. Summary rows include ordered quantity and standalone finished quantity. Run-member outcomes and order-wide remaining quantities belong to production runs and order reconciliation, not this board.',
     transports: [{ method: 'GET', path: base }], input: productionQueueQuery, read,
+    requiresHistory: true,
+    evidence: sealedReadEvidence('production.jobs.queue', productionQueueQuery, async (actor, query) => projectBoardDisplay(await read(actor, query))),
     projectForDispatch:(_actor,native)=>projectBoardDisplay(native),
     sourceLinks:data=>(data as ReturnType<typeof projectBoardDisplay>).jobs.map(r=>r.sourceLink) }));
   registry.register(defineStaffProtected({ ...policy, id: 'production.jobs.start', input: target, transports: [post('start')],
