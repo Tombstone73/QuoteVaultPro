@@ -1,5 +1,4 @@
 import {
-  assistantToolNameValues,
   type AssistantContextEnvelope,
   type AssistantCreateConversationRequest,
   type AssistantResponsePresentation,
@@ -175,12 +174,8 @@ export function toIso(value: Date | string): string {
   return value instanceof Date ? value.toISOString() : new Date(value).toISOString();
 }
 
-const registeredReadToolNames = new Set<string>([...assistantToolNameValues, "analysis.run", "web.search", "web.open"]);
 const MAX_TRUSTED_OPERATOR_OBSERVATIONS = 5;
 const MAX_TRUSTED_OPERATOR_OBSERVATION_BYTES = 16_000;
-function mayPersistTrustedObservation(toolName: string): boolean {
-  return !toolName.startsWith("analytics.");
-}
 
 import type { StaffOperationRegistry } from '../../operations';
 
@@ -412,17 +407,11 @@ export class AssistantService {
       }
       // Never retain raw native rows. A deliberately reduced projection can
       // continue only when the saved history will recheck its native receipt.
-      if (this.staffOperations?.kindOf(observation.toolName) && (!this.staffOperations.retainsProjection(observation.toolName) ||
+      if (!this.staffOperations?.retainsProjection(observation.toolName) ||
         !evidence.nativeChecks.some(c => c.kind === 'nativeRead' && c.operation === observation.toolName) ||
-        evidence.nativeChecks.some(c => c.kind === 'blocked'))) continue;
-      const review = observation.presentation?.cards.filter(card => "summary" in card)
-        .map(card => ({ title: card.title, summary: card.summary, sourceLinks: card.sourceLinks }));
-      if (review?.length) {
-        // Replay only staff-facing descriptions, never plan arguments, tokens or fingerprints.
-        evidence.observations.push({ toolName: observation.toolName, data: { review }, capturedAt: new Date().toISOString() });
-      }
+        evidence.nativeChecks.some(c => c.kind === 'blocked')) continue;
       if (!result?.provenance || observation.presentation?.cards.length || observation.status !== "succeeded" && observation.status !== "partial") continue;
-      if ((registeredReadToolNames.has(observation.toolName) || this.staffOperations?.retainsProjection(observation.toolName)) && mayPersistTrustedObservation(observation.toolName) && Buffer.byteLength(JSON.stringify(result.data) ?? "") <= MAX_TRUSTED_OPERATOR_OBSERVATION_BYTES) {
+      if (Buffer.byteLength(JSON.stringify(result.data) ?? "") <= MAX_TRUSTED_OPERATOR_OBSERVATION_BYTES) {
         evidence.observations.push({ toolName: observation.toolName, data: result.data, capturedAt: result.provenance.freshness.capturedAt });
       }
     }
