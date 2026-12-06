@@ -39,7 +39,7 @@ import { z } from "zod";
 import { and, eq } from "drizzle-orm";
 import { orders } from "@shared/schema";
 import { db } from "../db";
-import { getRequestOrganizationId } from "../tenantContext";
+import { existingTenantContext, getRequestOrganizationId } from "../tenantContext";
 import { registerManualFulfillmentStatus, shipmentEmail } from '../services/fulfillment/orderStaffActions';
 import {
   createShipmentSchema as createFulfillmentShipmentSchema,
@@ -109,7 +109,7 @@ export function registerFulfillmentRoutes(
   for(const op of [evidence.connect,evidence.disconnect,evidence.image,evidence.evidence,evidence.zip])operations.register(op);
   for(const form of Object.values(evidence.forms)){
     operations.register(form.op);
-    app.post(`${form.path}/capture`,isAuthenticated,tenantContext,...(form.adminOnly?[requireOrgOwnerAdmin]:[]),async(req:any,res:any)=>{
+    app.post(`${form.path}/capture`,isAuthenticated,existingTenantContext,...(form.adminOnly?[requireOrgOwnerAdmin]:[]),async(req:any,res:any)=>{
       try{res.set('Cache-Control','private, no-store');return res.json({success:true,data:await form.capture(staffActorFromRequest(req),req.params.shipmentId,req.params.purchaseId??'',req.body)});}catch(error){return upsFailure(res,error,'Could not capture UPS input.');}
     });
   }
@@ -925,8 +925,8 @@ export function registerFulfillmentRoutes(
     }
   });
 
-  app.get('/api/fulfillment/shipments/:shipmentId/ups-handoff', isAuthenticated, tenantContext, async (req: any, res) => {
-    try { return res.json({ success: true, data: await invoke(req, ups.handoff, { shipmentId: req.params.shipmentId }) }); }
+  app.get('/api/fulfillment/shipments/:shipmentId/ups-handoff', isAuthenticated, existingTenantContext, async (req: any, res) => {
+    try { return res.json({ success: true, data: await invoke(req, ups.handoff, { shipmentId: req.params.shipmentId, action:req.query.action }) }); }
     catch (error) { return upsFailure(res, error, 'Shipment unavailable.'); }
   });
   app.get('/api/fulfillment/shipments/:shipmentId/ups-rates', isAuthenticated, tenantContext, async (req: any, res) => {

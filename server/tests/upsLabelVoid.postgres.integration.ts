@@ -71,6 +71,30 @@ beforeEach(async () => {
 });
 afterAll(async () => { globalThis.fetch = originalFetch; await pool.end(); });
 
+test('five private UPS captures resolve only existing scope and never attest or persist a tenant preference',async()=>{
+  const base=`/api/fulfillment/shipments/${shipmentId}`,label=`${base}/ups-labels/${purchaseId}`;
+  const paths=[
+    ['payer',`${base}/ups-payer`,{mode:'company'},'ups.savePayer'],
+    ['mapping',`${label}/map-packages`,{operatorConfirmed:true,assignments:[1,2].map(()=>({labelId:randomUUID(),packageId:randomUUID()}))},'ups.mapPackages'],
+    ['retire',`${label}/retire-sample`,{reason:'Synthetic private sample evidence.'},'ups.retireSample'],
+    ['cancellation',`${label}/external-cancellation`,{reason:'Synthetic private cancellation evidence.'},'ups.reportExternalCancellation'],
+    ['adjustment',`${label}/carrier-adjustments`,{kind:'CONFIRMED_CREDIT',amountCents:27,currency:'USD',providerReference:'synthetic-private'},'ups.recordCarrierAdjustment'],
+  ] as const;
+  await db.update(userOrganizations).set({isDefault:false}).where(eq(userOrganizations.userId,actor));
+  const before=await purchase();
+  for(const [action,path,body,operation] of paths){
+    const setup=await request(app).get(`${base}/ups-handoff`).query({action}).expect(200);
+    expect(setup.body.data).toMatchObject({operation,submitted:false,href:`/fulfillment/shipments/${shipmentId}`,humanInput:expect.any(String),effectOnSubmission:expect.any(String)});
+    const response=await request(app).post(`${path}/capture`).send(body).expect(200).expect('Cache-Control','private, no-store');
+    expect(response.body.data).toEqual({handle:expect.any(String)});
+  }
+  expect((await db.select().from(users).where(eq(users.id,actor)))[0].lastActiveOrgId).toBeNull();expect(await purchase()).toEqual(before);
+  expect((await db.select().from(fulfillmentEvents).where(eq(fulfillmentEvents.organizationId,org)))).toHaveLength(0);
+  await db.delete(userOrganizations).where(eq(userOrganizations.userId,actor));
+  for(const [,path,body] of paths)expect((await request(app).post(`${path}/capture`).send(body).expect(409)).body.code).toBe('ORG_SELECTION_REQUIRED');
+  expect(await db.select().from(userOrganizations).where(eq(userOrganizations.userId,actor))).toHaveLength(0);expect(fetchMock).not.toHaveBeenCalled();expect(credentials).not.toHaveBeenCalled();
+});
+
 test('captured carrier adjustment is private, tenant-bound and records evidence exactly once on GO; label reads only release authenticated links',async()=>{
   const prepare=await mountReviews(), root=endpoint().replace(/\/void$/,''), identity={organizationId:org,userId:actor,organizationRole:'admin',permissions:[]};
   const form={kind:'CONFIRMED_CREDIT',amountCents:225,currency:'USD',providerReference:'PRIVATE-REFERENCE',note:'PRIVATE-NOTE'};

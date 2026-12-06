@@ -177,10 +177,23 @@ export const submissionStatus = defineStaffRead({...staff,id:'ups.submissionStat
     if(!row)throw new FulfillmentHttpError(404,'Submission not found.','NOT_FOUND');return row;
   }});
 
-export const handoff = defineStaffRead({ ...staff, id: 'ups.shipmentHandoff', description: 'Open the authenticated shipment page to capture private payer details, review an address candidate, visually match box labels or download label bytes. Carrier requests and billing are separate reviewed operations.',
-  transports: get(`${base}/ups-handoff`), input: shipment, read: async (a, i) => {
+const privateForms = {
+  payer: ['ups.savePayer','Enter the transportation payer details in the private shipment form.','Save the payer and expire outstanding shipment rates.'],
+  mapping: ['ups.mapPackages','Physically match every saved label to its box and confirm the assignments. Do not infer them from label order.','Record the confirmed box assignments and finalize label mapping.'],
+  retire: ['ups.retireSample','Inspect the placeholder tracking and supply the reason and any required sandbox evidence.','Retire the sample locally and clear sample tracking; no UPS void or credit.'],
+  cancellation: ['ups.reportExternalCancellation','Verify the cancellation with UPS yourself. For an unresolved void, supply every confirmed tracking identity and the UPS reference.','Record externally reported cancellation; no UPS request, fulfillment reversal, or credit.'],
+  adjustment: ['ups.recordCarrierAdjustment','Inspect the carrier statement and enter the actual reference, currency, and amount.','Record a carrier credit or adjustment in profitability; no refund or change to customer billing.'],
+} as const;
+export const handoff = defineStaffRead({ ...staff, id: 'ups.shipmentHandoff', description: 'Open the authenticated shipment form for private inputs or human evidence. Specify payer, mapping, retire, cancellation or adjustment to see what the human must verify and what the separate action records.',
+  transports: get(`${base}/ups-handoff`), input: shipment.extend({action:z.enum(['payer','mapping','retire','cancellation','adjustment']).optional()}).strict(), read: async (a, i) => {
     const [target] = await db.select({ id: shipments.id }).from(shipments).where(and(eq(shipments.organizationId, a.organizationId), eq(shipments.id, i.shipmentId))).limit(1);
     if (!target) throw new StaffOperationError(404, 'Shipment not found');
-    return { attended: true, href: fulfillmentShipmentDetailHref(target.id), adminRecovery: await admin.available(a),
+    const adminRecovery=await admin.available(a);
+    if(i.action){
+      if(i.action!=='payer' && i.action!=='mapping' && !adminRecovery)throw new StaffOperationError(403,'Organization owner or admin required.');
+      const [operation,humanInput,effectOnSubmission]=privateForms[i.action];
+      return {attended:true,href:fulfillmentShipmentDetailHref(target.id),operation,humanInput,effectOnSubmission,submitted:false};
+    }
+    return { attended: true, href: fulfillmentShipmentDetailHref(target.id), adminRecovery,
       instruction: 'No carrier request was sent. Review the shipment and confirm the intended action in the shipment page. For an uncertain purchase or void, inspect the recorded attempt before taking another action.' };
   } });
