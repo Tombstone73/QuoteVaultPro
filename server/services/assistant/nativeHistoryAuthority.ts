@@ -22,11 +22,16 @@ export function captureCatalogCheck(catalog: {id:string}[]): NativeHistoryCheck 
   try { return catalog.length > 100 ? {kind:'catalog',digest:fingerprint(catalog)} : {kind:'catalogEntries', entries:catalog.map(op=>({id:op.id,digest:fingerprint(op)}))}; } catch { return {kind:'blocked'}; }
 }
 
-export async function verifyNativeHistory(checks: NativeHistoryCheck[], message: AssistantMessageRecord, actor: StaffOperationActor, conversationId: string, staff?: StaffOperationRegistry) {
+export type ReviewExecutionLookup = (key: {organizationId:string; userId:string; conversationId:string; turnId:string; proposalId:string}) => Promise<{
+  action:string; commandVersion:string; status:string; sanitizedArguments:unknown;
+} | null>;
+
+export async function verifyNativeHistory(checks: NativeHistoryCheck[], message: AssistantMessageRecord, actor: StaffOperationActor, conversationId: string, staff?: StaffOperationRegistry, lookup?: ReviewExecutionLookup) {
   const parsed = z.array(checksSchema).max(maxNativeChecks).parse(checks);
   const nativeCards = (message.structuredCards ?? []).filter((c): c is {kind: string; plan: Record<string, unknown>} => typeof c === 'object' && c !== null && 'kind' in c && c.kind === 'action_proposal' && 'plan' in c &&
     typeof c.plan === 'object' && c.plan !== null && 'action' in c.plan && c.plan.action === nativeReviewAction);
-  if (parsed.filter(c => c.kind === 'review').length !== nativeCards.length) throw new Error('Incomplete native review evidence');
+  const reviewChecks = parsed.filter(c => c.kind === 'review');
+  if (reviewChecks.length !== nativeCards.length || new Set(reviewChecks.map(c => c.proposalId)).size !== reviewChecks.length) throw new Error('Incomplete native review evidence');
   for (const check of parsed) {
     if (!staff || check.kind === 'blocked') throw new Error('History cannot be reauthorized');
     if (check.kind === 'nativeRead') await staff.verifyReadReceipt(check.operation,actor,check.receipt);
@@ -40,9 +45,11 @@ export async function verifyNativeHistory(checks: NativeHistoryCheck[], message:
       if (cards.length !== 1 || !message.turnId) throw new Error('Missing saved review');
       const review = readNativeReview(cards[0].plan, {...actor, conversationId, turnId: message.turnId});
       if (review.proposalId !== check.proposalId || review.operation !== check.operation) throw new Error('Review changed');
-      // This card describes a proposal, not a completed receipt. Its target may
-      // not exist until GO. Native preview checks current authority, input and state.
-      if (fingerprint(await staff.preview(review.operation, actor, review.snapshot.input)) !== fingerprint(review.snapshot)) throw new Error('Review no longer visible');
+      const plan = await lookup?.({organizationId:actor.organizationId, userId:actor.userId, conversationId, turnId:message.turnId, proposalId:review.proposalId});
+      if (plan && (plan.action !== nativeReviewAction || plan.commandVersion !== review.snapshot.version || fingerprint(plan.sanitizedArguments) !== fingerprint(review))) throw new Error('Execution review mismatch');
+      if (plan?.status === 'succeeded' || plan?.status === 'partially_failed') {
+        await staff.authorizeCompletedReview(review.operation, actor, review.snapshot);
+      } else if (fingerprint(await staff.preview(review.operation, actor, review.snapshot.input)) !== fingerprint(review.snapshot)) throw new Error('Review no longer visible');
     } else if (fingerprint(await staff.inspect(check.operation,actor))!==check.digest) throw new Error('Historical operation changed');
   }
 }

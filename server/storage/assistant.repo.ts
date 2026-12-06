@@ -7,6 +7,7 @@ import {
   aiAuditEvents,
   aiContextSnapshots,
   aiConversations,
+  aiExecutionPlans,
   aiMessages,
   aiMessageAttachments,
   aiToolExecutions,
@@ -72,6 +73,13 @@ function conversationPredicate(scope: AssistantScope, conversationId: string) {
 // connecting sessions; a burst must not queue behind long provider calls.
 let activeReservationSessions = 0;
 export class DrizzleAssistantRepository implements AssistantRepository {
+  async getNativeReviewExecution(key: AssistantScope & {conversationId:string; turnId:string; proposalId:string}) {
+    const p = aiExecutionPlans;
+    const [plan] = await db.select({action:p.action, commandVersion:p.commandVersion, status:p.status, sanitizedArguments:p.sanitizedArguments}).from(p)
+      .where(and(eq(p.orgId,key.organizationId), eq(p.userId,key.userId), eq(p.conversationId,key.conversationId), eq(p.turnId,key.turnId), eq(p.id,key.proposalId))).limit(1);
+    return plan ?? null;
+  }
+
   async withTurnReservation<T>(input: AssistantScope & { conversationId: string }, run: (signal: AbortSignal) => Promise<T>): Promise<T | null> {
     if (activeReservationSessions >= 4) return null;
     const direct = process.env.DIRECT_DATABASE_URL;

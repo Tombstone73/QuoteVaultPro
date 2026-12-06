@@ -303,18 +303,34 @@ describe("AssistantService", () => {
     const {bindNativeReviewCards,makeNativeOperationCard} = await import('../services/assistant/execution/nativeOperationReview');
     const owner = {...scope,conversationId:'conversation',turnId:'turn'}, staff = {...scope,...actor,organizationRole:'member'};
     const snapshot = {version:'1', revision:'1', input:{}, effects:['Change draft'], preview:{summary:'Edit',details:{name:'private'}}};
-    const [card] = bindNativeReviewCards([makeNativeOperationCard('fixture.edit',snapshot)],owner);
+    const operation = 'fixture.edit';
+    const [card] = bindNativeReviewCards([makeNativeOperationCard(operation,snapshot)],owner);
     if (card.kind !== 'action_proposal') throw Error();
-    const checks = [{kind:'review' as const,operation:'fixture.edit',proposalId:String(card.plan!.proposalId)}];
+    const checks = [{kind:'review' as const,operation,proposalId:String(card.plan!.proposalId)}];
     const message = {turnId:'turn',structuredCards:[card]} as any;
-    const registry = {preview:jest.fn(async () => snapshot), authorizeReceipt:jest.fn(async () => {}), execute:jest.fn()};
+    const registry = {preview:jest.fn(async () => snapshot), authorizeCompletedReview:jest.fn(async () => {}), execute:jest.fn()};
     await verifyNativeHistory(checks,message,staff,owner.conversationId,registry as any);
     // A pending review must reauthorize the actual inputs and row in the
     // native preview; there need not be a successful execution receipt yet.
-    expect(registry.authorizeReceipt).not.toHaveBeenCalled();
+    expect(registry.authorizeCompletedReview).not.toHaveBeenCalled();
     registry.preview.mockRejectedValueOnce(new Error('no longer owner'));
     await expect(verifyNativeHistory(checks,message,staff,owner.conversationId,registry as any)).rejects.toThrow();
     await expect(verifyNativeHistory([],message,staff,owner.conversationId,registry as any)).rejects.toThrow();
+    registry.preview.mockResolvedValue({...snapshot,revision:'2'});
+    const plan = {action:'native.reviewed_operation',commandVersion:'1',status:'awaiting_confirmation',sanitizedArguments:card.plan};
+    const lookup = jest.fn(async () => plan);
+    const restore = () => verifyNativeHistory(checks,message,staff,owner.conversationId,registry as any,lookup);
+    await expect(restore()).rejects.toThrow();
+    expect(lookup).toHaveBeenCalledWith({...owner,proposalId:checks[0].proposalId});
+    registry.preview.mockClear();
+    plan.status='succeeded';
+    await restore();
+    expect(registry.authorizeCompletedReview).toHaveBeenCalledWith(operation,staff,snapshot);
+    registry.authorizeCompletedReview.mockRejectedValueOnce(new Error('access revoked'));
+    await expect(restore()).rejects.toThrow();
+    lookup.mockResolvedValueOnce({...plan,sanitizedArguments:{...card.plan,operation:'other'}});
+    await expect(restore()).rejects.toThrow();
+    expect(registry.preview).not.toHaveBeenCalled();
     expect(registry.execute).not.toHaveBeenCalled();
   });
 

@@ -77,8 +77,32 @@ async function reviewed(url: string, message: string, operation: string, attachm
     .expect(response => { for (const secret of secrets) expect(response.text).not.toContain(secret); });
   await confirm().expect(401);
   await confirm().set(signed(other)).expect(409);
-  return { confirm, snapshot: card.proposal.snapshot, assertReload };
+  return { confirm, planId:plan.id, snapshot: card.proposal.snapshot, assertReload };
 }
+
+test('completed report review uses current row authority for conversation GET and continuation, not redacted receipt access', async () => {
+  const title='Private pre-GO title', url=await conversation();
+  const [report]=await db.insert(s.aiReports).values({organizationId:org,ownerUserId:actor,title,dataSnapshotAt:new Date(),definitionJson:{
+    version:'v1',title,audience:'private',timezone:'UTC',dataSnapshotAt:new Date().toISOString(),filters:{},sources:[],
+    sections:[{kind:'kpi_grid',title:'Orders',items:[{label:'Count',value:'3'}]}],
+  }}).returning();
+  decide=async()=>dispatch('reports.saved_update',{reportId:report.id,title:'After GO'});
+  const review=await reviewed(url,'Rename the selected report','reports.saved_update');
+  await review.confirm().set(signed()).expect(200);
+  const receipt=()=>request(app).get(`/api/assistant/plans/${review.planId}`).set(signed());
+  const history=()=>request(app).get(url).set(signed());
+  const more=()=>request(app).post(`${url}/turns`).set(signed()).send({context,message:'Continue'});
+  expect((await receipt().expect(200)).text).not.toContain(title);
+  expect((await history().expect(200)).text).toContain(title);
+  decide=async()=>({kind:'complete',response:'Finished.'});
+  await more().expect(201);
+  await db.delete(s.aiReports).where(eq(s.aiReports.id,report.id));
+  await receipt().expect(200);
+  for(const response of [await history().expect(403),await more().expect(403)]) {
+    expect(response.body.error.code).toBe('history_forbidden');
+    expect(response.text).not.toContain(title);
+  }
+});
 
 test('composer contract: resolve and rename the owned saved report only after GO', async () => {
   const title = 'Weekly production', renamed = 'Weekly shop production';

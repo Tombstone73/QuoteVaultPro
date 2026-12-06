@@ -11,7 +11,7 @@ import {
 import type { AssistantOperatorEvidence } from "@shared/assistantOperatorEvidence";
 import { createHash } from "node:crypto";
 import { createCleanCapabilityGateway } from "./cleanCapabilityGateway";
-import { maxNativeChecks, verifyNativeHistory } from './nativeHistoryAuthority';
+import { maxNativeChecks, verifyNativeHistory, type ReviewExecutionLookup } from './nativeHistoryAuthority';
 import { CleanAssistantOperatorRuntime } from "./cleanOperatorRuntime";
 import { assistantTurnRequestSchema } from "@shared/assistantContracts";
 import type { AssistantToolExecutionAudit } from "./orchestration";
@@ -103,6 +103,7 @@ export interface AssistantTurnResult {
 
 export interface AssistantRepository {
   isHistoricalToolFreeTurn?(input: AssistantScope & {conversationId: string; turnId: string}): Promise<boolean>;
+  getNativeReviewExecution?: ReviewExecutionLookup;
   withTurnReservation?<T>(input: AssistantScope & { conversationId: string }, run: (signal: AbortSignal) => Promise<T>): Promise<T | null>;
   listConversations(scope: AssistantScope, status?: "active" | "archived"): Promise<AssistantConversationRecord[]>;
   createConversation(input: AssistantScope & { title?: string | null; operatorMode: "model_driven_v1" }): Promise<AssistantConversationRecord>;
@@ -361,7 +362,7 @@ export class AssistantService {
           sourceContext = {conversationId: conversation.id, activeAttachmentIds: ids};
         }
         await verifyNativeHistory(evidence.nativeChecks, message, {...actor, organizationId: conversation.organizationId, organizationRole: actor.organizationRole ?? null,
-          permissions: actor.permissions ?? [], sourceContext}, conversation.id, this.staffOperations);
+          permissions: actor.permissions ?? [], sourceContext}, conversation.id, this.staffOperations, this.repo.getNativeReviewExecution?.bind(this.repo));
       }
     } catch {
       throw new AssistantServiceError("ASSISTANT_READ_HISTORY_FORBIDDEN", "Your current access does not match this conversation. Start a new conversation.", 403);

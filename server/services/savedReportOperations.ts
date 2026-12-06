@@ -59,6 +59,7 @@ export function savedReportOperations(repository = new AssistantReportsRepositor
     transports: [{ method: 'GET', path: '/api/ai-reports' }], read: async (a, i) => (await repository.listForOwner(a.organizationId, a.userId, i.archived)).map(reportDto) });
   const get = defineStaffRead({ ...rowPolicy, id: 'reports.saved_get', description: 'Open a saved report.', input: target, pureReadFields:{reportId:'uuid'}, transports: [{ method: 'GET', path: '/api/ai-reports/:reportId' }], read: async (a, i) => reportDto(await access(a, i)) });
   const update = defineStaffProtected({ ...rowPolicy, authorizeReceipt: receipt, id: 'reports.saved_update', version: '1', description: 'Update saved report metadata.', input: metadata, effects: ['Update report metadata', 'Metadata and audience changes can affect existing public links'],
+    authorizeHistoricalReview: (actor, input) => rowPolicy.authorize(actor, input),
     transports: [{ method: 'PATCH', path: '/api/ai-reports/:reportId' }],
     preview: async (a, i, tx) => { const r = await access(a, i, tx); return { summary: `Update report: ${r.title}`, revision: revision(r), details: { ownerUserId: r.ownerUserId, before: { title: r.title, description: r.description, audience: r.audience }, changes: i, unrevokedShares: await affectedLinks(a, r.id, tx) } }; },
     execute: async (a, i, tx) => { const r = await repo(tx).updateMetadata({ ...i, organizationId: a.organizationId }); if (!r) throw missing(); return reportDto(r); } });

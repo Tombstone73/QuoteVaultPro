@@ -103,6 +103,9 @@ type Protected<S extends Schema> = Policy<S> & {
   /** Read access to the actor's receipt, NOT permission to repeat the write. Prefer current row ownership;
    * if the write deleted the row, use only server-reviewed ownership evidence and current grants. */
   authorizeReceipt?(actor: StaffOperationActor, input: z.output<S>, tx: StaffOperationTransaction | undefined, reviewedDetails: Readonly<Record<string, unknown>>): Result<void>;
+  /** Throw unless the actor can still see the full historical review, including its targets.
+   * Without an explicit policy, only an unchanged native preview may be released. */
+  authorizeHistoricalReview?(actor: StaffOperationActor, input: z.output<S>, reviewedDetails: Readonly<Record<string, unknown>>): Result<void>;
   version: string;
   effects: readonly string[];
   preview(actor: StaffOperationActor, input: z.output<S>, tx?: StaffOperationTransaction): Result<Preview & { revision: string }>;
@@ -262,7 +265,7 @@ export class StaffOperationRegistry {
     return { ...summary(op), inputSchema: zodToJsonSchema(schema ?? op.input), choices: await op.choices?.(actor) ?? {} };
   }
 
-  async authorizeReceipt(id: string, actor: StaffOperationActor, snapshot: StaffOperationPreview, tx?: StaffOperationTransaction) {
+  private async receiptAccess(id: string, actor: StaffOperationActor, snapshot: StaffOperationPreview, tx?: StaffOperationTransaction) {
     const op = await this.lookup(id, actor, tx);
     if (op.kind !== 'protected') throw new StaffOperationError(404, 'Receipt unavailable');
     const parsed = await op.input.safeParseAsync(snapshot.input);
@@ -270,6 +273,18 @@ export class StaffOperationRegistry {
     if (op.inputForActor && !(await op.inputForActor(actor).safeParseAsync(snapshot.input)).success) throw new StaffOperationError(404, 'Receipt unavailable');
     if (op.authorizeReceipt) await op.authorizeReceipt(actor, parsed.data, tx, snapshot.preview.details);
     else await op.authorize(actor, parsed.data, tx);
+    return {op, input:parsed.data};
+  }
+
+  async authorizeReceipt(id: string, actor: StaffOperationActor, snapshot: StaffOperationPreview, tx?: StaffOperationTransaction) {
+    await this.receiptAccess(id, actor, snapshot, tx);
+  }
+
+  async authorizeCompletedReview(id: string, actor: StaffOperationActor, snapshot: StaffOperationPreview) {
+    const {op,input} = await this.receiptAccess(id, actor, snapshot);
+    if (op.version !== snapshot.version) throw new StaffOperationError(403, 'Historical review unavailable');
+    if (op.authorizeHistoricalReview) await op.authorizeHistoricalReview(actor, input, snapshot.preview.details);
+    else if (fingerprint(await this.preview(id, actor, snapshot.input)) !== fingerprint(snapshot)) throw new StaffOperationError(403, 'Historical review unavailable');
   }
 
   private async authorizedInput(op: Operation, actor: StaffOperationActor, raw: unknown, tx?: StaffOperationTransaction) {

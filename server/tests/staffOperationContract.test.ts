@@ -61,6 +61,20 @@ test('shared availability is checked once per catalog but always rechecked at us
   expect(policy).toHaveBeenCalledTimes(5);
 });
 
+test('receipt access without an explicit historical review policy still requires the exact preview', async () => {
+  const registry = staffOperationsFor(express());
+  let revision = 'before';
+  const execute = jest.fn();
+  registry.register(defineStaffProtected({...base, version:'1', effects:['Edit'], authorizeReceipt:()=>{},
+    preview:()=>({revision,summary:'Edit',details:{}}), execute}));
+  const snapshot = await registry.preview(base.id,owner,{id:'north'});
+  await registry.authorizeCompletedReview(base.id,owner,snapshot);
+  revision = 'after';
+  await registry.authorizeReceipt(base.id,owner,snapshot);
+  await expect(registry.authorizeCompletedReview(base.id,owner,snapshot)).rejects.toMatchObject({status:403});
+  expect(execute).not.toHaveBeenCalled();
+});
+
 test('dispatch rejects a browser-only input before invoking the native reader', async () => {
   const registry = staffOperationsFor(express());
   const read = jest.fn(() => ({ id: 'north' }));
