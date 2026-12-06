@@ -1,6 +1,6 @@
 // Run via the check's isolated child process, never via server/index (which migrates and listens).
 import express from 'express';
-import {tenantContext} from '../../server/tenantContext';
+import {tenantContext,existingTenantContext} from '../../server/tenantContext';
 import {observedAttachmentStack} from './attachment-stack.mjs';
 import { registerRoutes } from '../../server/routes';
 import { registerEpsCallbackRoutes } from '../../server/routes/epsCallback.routes';
@@ -25,5 +25,5 @@ router.route=originalRoute;
 // actor, registry, or any registrar. No handler is invoked and no socket listens.
 if (process.argv.includes('--test-direct-mount')) app.post('/api/census-direct-mount-probe', (_req,res) => res.sendStatus(204));
 const registry=staffOperationsFor(app);
-const evidence = {contracts: registry.coverage().map(op=>({...op,kind:registry.kindOf(op.id)})), ...expressTransports(app),platformAuthority:await platformAuthority(app),selectors:await mountedSelectors(app),compositionTrace:await compositionTrace(app),httpReadParity:await httpReadParity(app),runtimeSites:runtimeSites.flatMap(s=>Object.keys(s.route.methods).map(method=>({transport:`${method.toUpperCase()} ${s.path}`,at:s.at,stack:observedAttachmentStack(s.route.stack,tenantContext)})))};
+const evidence = {contracts: registry.coverage().map(op=>({...op,kind:registry.kindOf(op.id)})), ...expressTransports(app),platformAuthority:await platformAuthority(app),selectors:await mountedSelectors(app),compositionTrace:await compositionTrace(app),httpReadParity:await httpReadParity(app),runtimeSites:runtimeSites.flatMap(s=>Object.keys(s.route.methods).map(method=>({transport:`${method.toUpperCase()} ${s.path}`,at:s.at,stack:observedAttachmentStack(s.route.stack,tenantContext,existingTenantContext)})))};
 process.stdout.write('CENSUS_RESULT ' + JSON.stringify(evidence) + '\n', () => process.exit(0)); // session store timers
