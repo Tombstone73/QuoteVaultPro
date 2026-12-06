@@ -238,7 +238,7 @@ describe("AssistantService", () => {
     })).toThrow();
   });
 
-  test('ordinary native read history, request replay, and model continuation follow current row ownership', async () => {
+  test.each([false,true])('ordinary read replay checks row ownership with native projection retention %s', async retainProjection => {
     const {StaffOperationRegistry, defineStaffRead, StaffOperationError} = await import('../operations');
     const {z} = await import('zod');
     const {randomUUID} = await import('node:crypto');
@@ -249,7 +249,7 @@ describe("AssistantService", () => {
     registry.register(defineStaffRead({id: 'fixture.report', description: 'Get report', transports: [{method:'GET',path:'/api/fixture/:reportId'}],
       input: z.object({reportId:z.string().uuid()}).strict(), available: () => true,
       authorize: (a,i) => { if (a.userId !== reportOwner || i.reportId !== reportId) throw new StaffOperationError(403, 'Denied'); },
-       evidence:listReadEvidence(async (a,ids)=>a.userId===reportOwner && ids.includes(reportId)?projected():[]),read: projected}));
+       retainProjection,evidence:listReadEvidence(async (a,ids)=>a.userId===reportOwner && ids.includes(reportId)?projected():[]),read: projected}));
     let saved: any;
     const conversation = makeConversation();
     const repo = makeRepo({listConversations: async () => [{...conversation, lastMessagePreview:'private report value'}],
@@ -265,8 +265,12 @@ describe("AssistantService", () => {
     const req = {message:'Read the report',context,clientRequestId:'req_native'};
     await service.createTurn(scope,conversation.id,member,req);
     expect(saved.assistantMessage.cleanEvidence.nativeChecks).toMatchObject([{kind:'nativeRead', operation:'fixture.report',receipt:{projection:{rows:[{ref:reportId}]}}}]);
-    expect(JSON.stringify(saved.assistantMessage.cleanEvidence)).not.toContain('private report value');
+    expect(saved.assistantMessage.cleanEvidence.observations).toEqual(retainProjection ? [expect.objectContaining({toolName:'fixture.report',data:projected()})] : []);
+    expect(JSON.stringify(saved.assistantMessage.cleanEvidence.nativeChecks)).not.toContain('private report value');
     await expect(service.getConversation(scope,conversation.id,member)).resolves.toBe(conversation);
+    decide.mockClear();
+    await service.createTurn(scope,conversation.id,member,{message:'Continue',context});
+    expect(decide.mock.calls[0][0].trustedObservations).toEqual(retainProjection ? [expect.objectContaining({toolName:'fixture.report',data:projected()})] : []);
     reportOwner = 'another-person'; decide.mockClear();
     const denied = {code:'ASSISTANT_READ_HISTORY_FORBIDDEN', statusCode:403};
     await expect(service.getConversation(scope,conversation.id,member)).rejects.toMatchObject(denied);
