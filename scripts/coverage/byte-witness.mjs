@@ -60,9 +60,11 @@ export function byteDigest(site,load) {
     const imports=new Map(),nodes=new Map();
     const add=(key,n)=>nodes.set(key,[...(nodes.get(key)??[]),n]);
     function visit(n) {
+      if(ts.isVariableDeclaration(n))add('variable:'+n.name.getText(sf),n);
       if(ts.isCallExpression(n)) {
         const callee=n.expression.getText(sf),arg=n.arguments[0];
         if(callee.startsWith('app.')&&arg&&ts.isStringLiteral(arg)) add(`${callee.slice(4).toUpperCase()} ${arg.text}`,n);
+        if(callee==='router.post'&&arg&&ts.isStringLiteral(arg))add(`router.post ${arg.text}`,n);
         add('call:'+callee,n);
       } else if((ts.isFunctionDeclaration(n)||ts.isMethodDeclaration(n)||ts.isVariableDeclaration(n)||ts.isPropertyDeclaration(n)||ts.isPropertyAssignment(n))&&n.name) add(n.name.getText(sf),n);
       else if(ts.isJsxAttribute(n)) {
@@ -78,7 +80,7 @@ export function byteDigest(site,load) {
       ts.forEachChild(n,visit);
     }
     visit(sf);
-    for(const key of [...(file===Object.keys(files)[0]?[transport]:[]),...selectors]) {
+    for(const key of [...(file===Object.keys(files)[0]?[site[4]??transport]:[]),...selectors]) {
       const matches=nodes.get(key)??[];
       if(matches.length!==1)throw Error(`${file}: ${key} resolves ${matches.length} times`);
       const node=matches[0],edges=new Set();

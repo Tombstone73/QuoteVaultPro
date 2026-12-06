@@ -1,5 +1,6 @@
 import {createHash} from 'node:crypto';
 import ts from 'typescript';
+import {attendedPrivateSites} from './attended-private-sites.mjs';
 import {byteSites,byteDigest,travelerSite} from './byte-witness.mjs';
 
 const importPage='client/src/pages/settings/integrations.tsx';
@@ -65,9 +66,8 @@ group('procurement',['server/services/purchasing/vendorDocumentStage.ts','client
 ]);
 
 // A fresh census supplies the source loader, including its in-memory mutation overrides.
-groups.push({files:['server/routes/me.ts','server/operations/organizationSelector.ts','server/operations/organizationDiscovery.ts','server/services/platformAuditLogService.ts','client/src/pages/SelectOrgPage.tsx','client/src/components/OrgSwitcher.tsx','client/src/lib/api/me.ts','client/src/lib/finishOrgSelection.ts','server/operations/nativeBrowserDelivery.ts','shared/nativeBrowserRoutes.ts'],
-  digest:'32753c20b6a4fd4d041cec8349c882a5271cdad59f76caa557e2131058d19f1c',disposition:'source-pinned attended organization scope selection',
-  rows:[['POST /api/me/active-org','Authenticated browser sets its user’s last active membership and audits the choice. GO opens the selector only; no tenant business write, change of authenticated identity, or switch dispatch credit.']]});
+for(const site of attendedPrivateSites) groups.push({files:Object.keys(site[2]),digest:site[3],rows:[[site[0],site[1]]],site,
+  disposition:site===attendedPrivateSites[0]?'source-pinned attended organization scope selection':site===attendedPrivateSites[1]?'source-pinned credential receipt redemption':'source-pinned private input capture'});
 // These are positive effect witnesses, never exclusions or shared-dispatch proof.
 const connectionEffects = [
   ['quickbooks','GET /api/integrations/quickbooks/callback','quickbooksService.exchangeCodeForTokens','persist the authoritative QuickBooks realm connection'],

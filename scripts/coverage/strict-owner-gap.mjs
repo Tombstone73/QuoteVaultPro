@@ -4,6 +4,8 @@ const nonStaff=new Set(['fixed refusal','machine-authenticated local agent','pro
 for(const reason of ['guarded deprecated production write; authorized request still refused','compatibility acknowledgement after scoped line lookup; no artwork finalized','local authentication configuration or sign-in redirect','host and timestamp object-serving probe','application environment health probe'])nonStaff.add(reason);
 nonStaff.add('source-pinned attended transfer');
 nonStaff.add('source-pinned attended organization scope selection');
+nonStaff.add('source-pinned credential receipt redemption');
+nonStaff.add('source-pinned private input capture');
 nonStaff.add('source-pinned customer checkout; staff preview denied');
 nonStaff.add('source-pinned object byte delivery');
 nonStaff.add('source-pinned staff checkout telemetry');
