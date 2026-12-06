@@ -157,7 +157,7 @@ test('reviewed grouped checkout gates processor work on persisted GO and reconci
   const {createCleanCapabilityGateway}=await import('../services/assistant/cleanCapabilityGateway');
   const {staffOperationsFor}=await import('../operations');
   const {dispatchNativeGoFixture}=await import('./helpers/nativeGoFixture');
-  await db.insert(userOrganizations).values({organizationId,userId,role:'admin'});
+  await db.insert(userOrganizations).values({organizationId,userId,role:'admin'}).onConflictDoNothing();
   await db.insert(organizationAiSettings).values({orgId:organizationId,isEnabled:true,assistantEnabled:true,mode:'printershero_managed'});
   const app=express();app.use(express.json());const actor={organizationId,userId,organizationRole:'admin',permissions:['assistant.internal_staff']};
   const auth:express.RequestHandler=(req,_res,next)=>{Object.assign(req,{organizationId,orgRole:'admin',user:{id:userId,role:'admin'}});next();};
