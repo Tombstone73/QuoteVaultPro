@@ -4,6 +4,7 @@ import test from 'node:test';
 import {fileURLToPath} from 'node:url';
 import {census} from './staff-surface.mjs';
 import {groups,transferReviews} from './transfer-review.mjs';
+import {byteDigest,byteSites,travelerSite} from './byte-witness.mjs';
 import {semanticInventory} from './semantic-inventory.mjs';
 import {reviewedExclusions} from './strict-owner-gap.mjs';
 import {checkoutCallers} from './checkout-callers.mjs';
@@ -83,16 +84,24 @@ test('provider effect under an OAuth callback is not ceremony, nor is a lookalik
   assert.match(i.remainder[0].disposition,/persist the organization sender connection/);
   assert.equal(i.remainder[1].disposition,'unresolved');
 });
-test('traveler telemetry loses exclusion if the UI or native effect changes',()=>{
+test('traveler log evidence is sensitive to UI and native effects, without excluding the writing guard',()=>{
+  assert.equal(byteDigest(travelerSite,read),travelerSite[3]);
   for (const [path,file,from,to] of [
     ['/api/orders/:orderId/traveler-print','server/routes/orders.routes.ts','actionType: "PRINT"','actionType: "QUEUE_PRINT_JOB"'],
     ['/api/orders/:orderId/traveler-print','client/src/pages/order-traveler.tsx','if (orderId) void logTravelerPrint(orderId);','await queuePrintOrder(orderId);'],
   ]) {
-    const row=routes.find(r=>r.path===path),source=read(file),changed=source.replace(from,to);
+    const row={method:'POST',path,at:'server/routes/orders.routes.ts:1'},source=read(file),changed=source.replace(from,to);
     assert.notEqual(source,changed);
-    assert.equal(transferReviews([row],read).size,1);
-    assert.equal(transferReviews([row],f=>f===file?changed:read(f)).size,0);
+    assert.equal(transferReviews([row],read).size,0);
+    assert.notEqual(byteDigest(travelerSite,f=>f===file?changed:read(f)),travelerSite[3]);
   }
+});
+test('unrelated registrar edits do not invalidate byte sites; staged prepress is never byte delivery',()=>{
+  const file='server/routes/attachments.routes.ts';
+  const changed=read(file).replace('/api/objects/acl','/api/unrelated-publication-control');
+  assert.notEqual(changed,read(file));
+  for(const site of byteSites)assert.equal(byteDigest(site,f=>f===file?changed:read(f)),site[3]);
+  assert.equal(transferReviews([{method:'POST',path:'/api/prepress/line-item/:lineItemId/staged-original',at:'server/routes/prepressFiles.routes.ts:1'}],read).size,0);
 });
 test('grouped checkout validation remains an open intent, including if it gains an initiation effect',()=>{
   const row={method:'POST',path:'/api/portal/payments/stripe/validate',at:'server/routes/portal.routes.ts:425',guards:['authorizeStaffPreviewPayment'],handlerEvidence:{calls:['portalPost(validatePortalGroupedStripePayment)'],literalCalls:[]}};
