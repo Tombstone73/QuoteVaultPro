@@ -331,6 +331,84 @@ test("combined proof generation reads back a durable multi-page original without
   expect(versions).toHaveLength(3);
 },120000);
 
+test.each(['existing_attachment','generated','uploaded'] as const)('draft versions branch %s: native source identity, saved GO atomicity and replay',async mode=>{
+  const {registerAssistantExecutionRoutes}=await import('../routes/assistantExecution.routes');
+  const {staffOperationsFor}=await import('../operations');
+  const {createCleanCapabilityGateway}=await import('../services/assistant/cleanCapabilityGateway');
+  const {dispatchNativeGoFixture}=await import('./helpers/nativeGoFixture');
+  const employee=randomUUID();
+  await db.insert(schema.users).values({id:employee,email:`${employee}@example.invalid`,role:'employee'});
+  await db.insert(schema.userOrganizations).values({userId:employee,organizationId:org,role:'member'});
+  const staff={organizationId:org,userId:employee,organizationRole:'member',permissions:['assistant.internal_staff']};
+  const branchApp=express();branchApp.use(express.json());
+  const pass=(req:any,_res:any,next:any)=>{Object.assign(req,{organizationId:org,orgRole:'member',user:{id:employee,role:'employee'}});next();};
+  const {registerProofingRoutes}=await import('../routes/proofing.routes');
+  registerProofingRoutes(branchApp,{isAuthenticated:pass,tenantContext:pass,isAdmin:(_req:any,res:any)=>res.sendStatus(403),assertInternalUser:(req:any)=>req.orgRole==='member'});
+  registerAssistantExecutionRoutes(branchApp,{isAuthenticated:pass,tenantContext:pass});
+  await db.insert(schema.organizationAiSettings).values({orgId:org,mode:'printershero_managed',isEnabled:true,assistantEnabled:true}).onConflictDoNothing();
+  const gateway=createCleanCapabilityGateway({vision:false,staffOperations:staffOperationsFor(branchApp)});
+  const other=await fixture();
+  for(const transport of ['staff','GO'] as const){
+    const f=await fixture(), lineItemId=f.line.id, route=`/api/proofing/line-item/${lineItemId}`;
+    const source=mode==='uploaded'?await manualPdf(f):f.stored;
+    const originalId=source.linkedRecord.id, recordId=source.fileRecord.id;
+    const eligible=(await request(branchApp).get(`${route}/eligible-artwork`).expect(200)).body.data.sources[0].id;
+    const choose=(id:string)=>mode==='generated'?{mode,artworkSourceIds:[id]}:mode==='uploaded'?{mode,proofFileId:id}:{mode,attachmentId:id};
+    const payload={...choose(mode==='generated'?eligible:originalId),internalNotes:'Private production note',customerMessage:'Please check placement'};
+    const rows=()=>db.select().from(schema.lineItemProofVersions).where(eq(schema.lineItemProofVersions.lineItemId,lineItemId));
+    const history=()=>db.select().from(schema.orderAuditLog).where(eq(schema.orderAuditLog.orderLineItemId,lineItemId));
+    const foreign=mode==='generated'?(await request(branchApp).get(`/api/proofing/line-item/${other.line.id}/eligible-artwork`).expect(200)).body.data.sources[0].id:other.stored.linkedRecord.id;
+    const rejected=await request(branchApp).post(`${route}/${transport==='staff'?'versions':'staged-render'}`).set('Idempotency-Key',randomUUID()).send(choose(foreign));
+    expect([400,404,409]).toContain(rejected.status);expect(await rows()).toHaveLength(0);
+
+    let replay:()=>PromiseLike<unknown>;
+    if(transport==='staff'){
+      const key=randomUUID(), post=()=>request(branchApp).post(`${route}/versions`).set('Idempotency-Key',key).send(payload);
+      const created=await post().expect(200);replay=async()=>expect((await post().expect(200)).body.data.proofVersion.id).toBe(created.body.data.proofVersion.id);
+    }else{
+      const stage=async()=>{const r=await request(branchApp).post(`${route}/staged-render`).send(payload).expect(201);const sourceId=r.body.data.sourceId as string;return {sourceId,review:await dispatchNativeGoFixture(branchApp,gateway,staff,'proofing.publishSingleDraft',{lineItemId,sourceId})};};
+      const stale=await stage();
+      if(mode==='generated')await db.update(schema.orderLineItems).set({width:'3'}).where(eq(schema.orderLineItems.id,lineItemId));
+      else await db.update(schema.orderAttachments).set({fileRecordId:other.stored.fileRecord.id}).where(eq(schema.orderAttachments.id,originalId));
+      expect((await stale.review.go()).status).toBe(409);expect(await rows()).toHaveLength(0);
+      if(mode!=='generated')await db.update(schema.orderAttachments).set({fileRecordId:recordId}).where(eq(schema.orderAttachments.id,originalId));
+      const {sourceId,review}=await stage();
+      // Fail the final handle-consumption write, after the version, native history and audit inserts.
+      const trigger='qa_draft_'+randomUUID().replace(/-/g,'');
+      const historyBefore=await history();
+      // nextval survives rollback: it distinguishes our late failure from an earlier denial.
+      await pool.query(`CREATE SEQUENCE ${trigger}_hits`);
+      try{
+        await pool.query(`CREATE FUNCTION ${trigger}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM nextval('${trigger}_hits'); RAISE EXCEPTION 'synthetic final handle failure'; END $$`);
+        await pool.query(`CREATE TRIGGER ${trigger} BEFORE UPDATE ON audit_logs FOR EACH ROW WHEN (OLD.id='${sourceId}') EXECUTE FUNCTION ${trigger}()`);
+        expect((await review.go()).status).toBeGreaterThanOrEqual(400);
+        expect((await pool.query(`SELECT is_called FROM ${trigger}_hits`)).rows[0].is_called).toBe(true);
+        expect(await rows()).toHaveLength(0);expect(await history()).toEqual(historyBefore);
+        expect((await db.select().from(schema.auditLogs).where(eq(schema.auditLogs.id,sourceId)))[0].newValues).toMatchObject({used:false});
+        expect((await pool.query('SELECT id FROM audit_logs WHERE organization_id=$1 AND entity_type=$2 AND new_values->>\'lineItemId\'=$3',[org,'line_item_proof_version',lineItemId])).rows).toHaveLength(0);
+      }finally{await pool.query(`DROP FUNCTION IF EXISTS ${trigger}() CASCADE`);await pool.query(`DROP SEQUENCE ${trigger}_hits`);}
+      const fresh=await dispatchNativeGoFixture(branchApp,gateway,staff,'proofing.publishSingleDraft',{lineItemId,sourceId});
+      await fresh.go().expect(200);replay=()=>fresh.go().expect(200);
+    }
+    const versions=await rows();expect(versions).toHaveLength(1);const [draft]=versions;
+    expect(draft).toMatchObject({organizationId:org,orderId:f.order.id,lineItemId,createdByUserId:employee,status:'draft',versionNumber:1,sentAt:null,internalNotes:payload.internalNotes,customerMessage:payload.customerMessage});
+    expect((await history()).find(e=>e.actionType==='proof_draft_created')?.metadata).toMatchObject({proofVersionId:draft.id,proofFileId:draft.proofFileId,manualSourceAttachmentId:mode==='generated'?null:originalId});
+    const [artifact]=await db.select().from(schema.orderAttachments).where(eq(schema.orderAttachments.id,draft.proofFileId));
+    expect(artifact).toMatchObject({orderId:f.order.id,orderLineItemId:lineItemId,role:'proof'});
+    if(mode==='existing_attachment'){expect(artifact.id).not.toBe(originalId);expect(artifact.fileRecordId).toBe(recordId);expect(artifact.mimeType).toBe('image/png');}
+    if(mode==='generated'){expect(artifact.id).not.toBe(originalId);expect(artifact.fileRecordId).not.toBe(recordId);expect(artifact.mimeType).toBe('application/pdf');}
+    if(mode==='uploaded'){expect(artifact.id).toBe(originalId);expect(artifact.fileRecordId).toBe(recordId);}
+    const [unchanged]=await db.select().from(schema.orderAttachments).where(eq(schema.orderAttachments.id,originalId));expect(unchanged).toMatchObject({fileRecordId:recordId,role:mode==='uploaded'?'proof':'artwork'});
+    const artifactBytes=await request(branchApp).get(`/api/proofing/versions/${draft.id}/file/content`).expect(200);
+    expect(Buffer.isBuffer(artifactBytes.body)).toBe(true);
+    if(mode==='existing_attachment')expect((await sharp(artifactBytes.body).metadata()).format).toBe('png');else expect((await PDFDocument.load(artifactBytes.body)).getPageCount()).toBeGreaterThan(0);
+    const audit=()=>db.select().from(schema.auditLogs).where(and(eq(schema.auditLogs.entityId,draft.id),eq(schema.auditLogs.organizationId,org)));
+    const events=await history(),a=await audit();expect(a).toHaveLength(1);expect(a[0]).toMatchObject({entityType:'line_item_proof_version',actionType:'CREATE',userId:employee,newValues:{mode,lineItemId,versionNumber:1,status:'draft',proofFileId:artifact.id}});
+    expect(events.map(e=>e.actionType).sort()).toEqual(['proof_draft_created',mode==='generated'?'proof_file_generated':'proof_file_uploaded'].sort());
+    await replay();expect(await rows()).toEqual(versions);expect(await audit()).toEqual(a);expect(await history()).toEqual(events);
+  }
+},120000);
+
 test('single proof and final artwork decisions share mounted HTTP, saved GO, reference guards and post-commit repair',async()=>{
   const {registerAssistantExecutionRoutes}=await import('../routes/assistantExecution.routes');
   const {staffOperationsFor}=await import('../operations');
