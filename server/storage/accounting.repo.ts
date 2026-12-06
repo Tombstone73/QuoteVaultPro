@@ -397,7 +397,7 @@ export class AccountingRepository {
         return vendor;
     }
 
-    private async prepareLine(tx: PurchaseOrderTransaction, organizationId: string, input: InsertPurchaseOrder['lineItems'][number], position: number, prior?: PurchaseOrderLineItem) {
+    private async prepareLine(tx: PurchaseOrderExecutor, organizationId: string, input: InsertPurchaseOrder['lineItems'][number], position: number, prior?: PurchaseOrderLineItem) {
         const materialId = input.materialId ?? null;
         let conversion = '1.000000';
         let purchaseUnit = prior?.materialId === materialId ? prior?.purchaseUnit ?? null : null;
@@ -461,10 +461,8 @@ export class AccountingRepository {
         }
     }
 
-    async createPurchaseOrderInTransaction(tx: PurchaseOrderTransaction, organizationId: string, data: InsertPurchaseOrder & { createdByUserId: string; expectedTaxProvisional?: boolean }, actor: PurchaseOrderActor) {
-        const vendor = await this.requireVendor(tx, organizationId, data.vendorId);
+    async prepareDraftValues(tx: PurchaseOrderExecutor, organizationId: string, data: InsertPurchaseOrder & { createdByUserId: string; expectedTaxProvisional?: boolean }, vendor:Pick<Vendor,'paymentTerms'>) {
         const relatedOrderId = await this.assertRelatedOrderIsLinkable(organizationId, data.relatedOrderId, tx);
-        const poNumber = await this.generateNextPoNumber(organizationId, tx);
         const lineValues = [];
         for (let position = 0; position < data.lineItems.length; position++) {
             const input = data.lineItems[position];
@@ -477,13 +475,21 @@ export class AccountingRepository {
             otherCharges: this.prepareOtherCharges(data.otherCharges ?? []),
             landedCostAllocation: data.landedCostAllocation ?? defaultPurchaseAllocation,
         };
-        const [created] = await tx.insert(purchaseOrders).values({
-            organizationId, poNumber, relatedOrderId, vendorId: data.vendorId, issueDate: data.issueDate,
+        const header = {
+            organizationId, relatedOrderId, vendorId: data.vendorId, issueDate: data.issueDate,
             expectedDate: data.expectedDate, notes: data.notes, createdByUserId: data.createdByUserId,
             paymentTerms: data.paymentTerms === undefined ? vendor.paymentTerms : data.paymentTerms,
             paymentMethod: data.paymentMethod, paymentInstructions: data.paymentInstructions,
             ...charges, ...this.checkedTotals(lineValues, charges),
-        }).returning();
+        };
+        return {header,lineValues,charges};
+    }
+
+    async createPurchaseOrderInTransaction(tx: PurchaseOrderTransaction, organizationId: string, data: InsertPurchaseOrder & { createdByUserId: string; expectedTaxProvisional?: boolean }, actor: PurchaseOrderActor) {
+        const vendor = await this.requireVendor(tx, organizationId, data.vendorId);
+        const {header,lineValues,charges}=await this.prepareDraftValues(tx,organizationId,data,vendor);
+        const poNumber = await this.generateNextPoNumber(organizationId, tx);
+        const [created] = await tx.insert(purchaseOrders).values({...header,poNumber}).returning();
         const lines = await tx.insert(purchaseOrderLineItems).values(lineValues.map(line => ({ ...line, purchaseOrderId: created.id }))).returning();
         await this.auditPurchaseOrder(tx, created, actor, 'CREATE', 'Created purchase order', null, { ...charges, lineCount: lines.length, total: created.grandTotal });
         return this.hydratePurchaseOrder(tx, created, lines);

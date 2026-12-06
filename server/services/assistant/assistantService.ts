@@ -9,6 +9,7 @@ import {
   type AssistantTurnRequest,
 } from "@shared/assistantContracts";
 import type { AssistantOperatorEvidence } from "@shared/assistantOperatorEvidence";
+import { summarizeSavedNativeProposal } from '@shared/nativeReviewPresentation';
 import { createHash } from "node:crypto";
 import { createCleanCapabilityGateway } from "./cleanCapabilityGateway";
 import { maxNativeChecks, verifyNativeHistory, type ReviewExecutionLookup } from './nativeHistoryAuthority';
@@ -388,10 +389,16 @@ export class AssistantService {
           }
           if (cards.length > 1) throw new Error('Ambiguous saved review');
           checks = reviews;
-          replacements.set(message.id,{...message, structuredCards:cards, content:cards.length ? 'Review the saved proposal below.' : 'The reply was saved, but its source access cannot be verified for display. You can ask again in this conversation.',
+          replacements.set(message.id,{...message, structuredCards:cards, content:'The reply was saved, but its source access cannot be verified for display. You can ask again in this conversation.',
             cleanEvidence:{...evidence, observations:[], nativeChecks:reviews}});
         }
         await verifyNativeHistory(checks, message, nativeActor, conversation.id, this.staffOperations, this.repo.getNativeReviewExecution?.bind(this.repo));
+        // Human-only projection after native reauthorization. Never rewrite the
+        // stored message or include these details in the next provider request.
+        const visible = replacements.get(message.id) ?? message;
+        const review = (visible.structuredCards as AssistantStructuredCard[] | undefined)?.find(card => card?.kind === 'action_proposal' && card.plan?.action === nativeReviewAction);
+        const prose = review?.kind === 'action_proposal' && summarizeSavedNativeProposal(review.plan);
+        if (prose && visible.content !== prose) replacements.set(message.id,{...visible,content:prose});
       }
     } catch {
       throw new AssistantServiceError("ASSISTANT_READ_HISTORY_FORBIDDEN", "Your current access does not match this conversation. Start a new conversation.", 403);

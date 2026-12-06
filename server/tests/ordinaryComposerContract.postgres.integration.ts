@@ -159,7 +159,8 @@ test.each([true, false])('blocked v2 history is recovered read-only (stored revi
     expect(messages).toHaveLength(2);
     expect(messages[0]).toMatchObject({ id: originals[0].id, role: 'user', content: 'Check the report.' });
     expect(messages[1]).toMatchObject({ id: row.id, role: 'assistant', content: withReview
-      ? 'Review the saved proposal below.' : 'The reply was saved, but its source access cannot be verified for display. You can ask again in this conversation.' });
+      ? message.content : 'The reply was saved, but its source access cannot be verified for display. You can ask again in this conversation.' });
+    if (withReview) expect(message.content).not.toBe('Review the saved proposal below.');
     expect(messages[1].structuredCards).toEqual(withReview ? message.structuredCards : []);
     if (i === 0) first = messages; else expect(messages).toEqual(first);
   }
@@ -271,6 +272,37 @@ test('composer contract: persisted quote reference stays link-only across reload
     expect((await state()).attachments).toEqual(written.attachments);
     expect(fetch).not.toHaveBeenCalled();
   } finally { fetch.mockRestore(); }
+});
+
+test('persisted v1 purchasing review is authorized for exact history only, never for direct old GO',async()=>{
+  const url=await conversation(), operation='purchase_orders.apply_vendor_document';
+  const [v]=await db.insert(s.vendors).values({organizationId:org,name:'Historical supplier'}).returning();
+  const fileName='order-original.txt',mimeType='text/plain',bytes=Buffer.from('Historical original '+randomUUID());
+  const staged=(await request(app).post('/api/purchase-orders/vendor-documents/stage').set(signed()).attach('file',bytes,{filename:fileName,contentType:mimeType}).expect(200)).body.data;
+  const data={vendorId:v.id,issueDate:'2026-11-07',lineItems:[{description:'Manual line',quantityOrdered:'2',unitCost:'3.45'}]};
+  const args={sourceId:staged.sourceId,vendorId:v.id,invoiceRef:randomUUID(),separateDraftConfirmed:true,documentType:'final',target:{kind:'draft',data}};
+  const source={attachmentId:staged.sourceId,sha256:createHash('sha256').update(bytes).digest('hex'),fileName,mimeType,sizeBytes:bytes.length};
+  const snapshot={version:'1',revision:source.sha256,input:args,effects:['vendor_document.attach_original','purchase_order.create_only_if_draft_target'],preview:{summary:'Create a tracking draft with this original. No issue, receipt or payment.',details:{source,vendor:{id:v.id,name:v.name,isActive:true,paymentTerms:v.paymentTerms},existing:null,identity:{status:'new'},materials:[],review:args}}};
+  // Model an earlier server producing its v1 snapshot. Persistence, fingerprint binding,
+  // planning and confirmation token issuance are real. No replay or execution mock survives.
+  decide=async()=>dispatch(operation,args);
+  const v1=jest.spyOn(staffOperationsFor(app),'preview').mockResolvedValue(snapshot);
+  const pending=await (async()=>{try{return await reviewed(url,'Prepare a tracking draft.',operation);}finally{v1.mockRestore();}})();
+  const messages=()=>db.select().from(s.aiMessages).where(eq(s.aiMessages.conversationId,url.split('/').at(-1)!)).orderBy(s.aiMessages.sequence);
+  const saved=await messages();
+  expect(saved.at(-1)?.structuredCards).toMatchObject([{plan:{snapshot,proposalFingerprint:expect.stringMatching(/^[a-f0-9]{64}$/)}}]);
+  const history=()=>request(app).get(url).set(signed());
+  expect((await history().expect(200)).body.data.messages.at(-1).structuredCards[0].proposal.snapshot).toEqual(snapshot);
+  await db.update(s.vendors).set({name:'New vendor name'}).where(eq(s.vendors.id,v.id));
+  await history().expect(403);
+  await db.update(s.vendors).set({name:v.name}).where(eq(s.vendors.id,v.id));
+  const candidate=await request(app).post('/api/purchase-orders/workflow').set(signed()).send(data).expect(200);
+  expect((await history().expect(200)).body.data.messages.at(-1).structuredCards[0].proposal.snapshot).toEqual(snapshot);
+  await pending.confirm().set(signed()).expect(409);
+  expect(await messages()).toEqual(saved);
+  expect(await db.select({id:s.purchaseOrders.id}).from(s.purchaseOrders).where(eq(s.purchaseOrders.vendorId,v.id))).toEqual([{id:candidate.body.data.id}]);
+  expect(await db.select().from(s.purchaseOrderVendorDocuments).where(eq(s.purchaseOrderVendorDocuments.vendorId,v.id))).toHaveLength(0);
+  await request(app).delete('/api/purchase-orders/'+candidate.body.data.id).set(signed()).expect(200);
 });
 
 test('composer contract: selected conversation original becomes a tracking draft, never receipt or payment', async () => {

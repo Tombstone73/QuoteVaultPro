@@ -3,7 +3,7 @@ import express from "express";
 import request from "supertest";
 import { getTableColumns, type SQL } from "drizzle-orm";
 import { PgDialect, type AnyPgTable } from "drizzle-orm/pg-core";
-import { assistantQuoteIntakeSessions, auditLogs, organizations, quoteLineItems, quotes } from "@shared/schema";
+import { aiAuditEvents, aiContextSnapshots, aiConversations, aiMessageAttachments, aiMessages, aiToolExecutions, aiTurns, assistantQuoteIntakeSessions, auditLogs, organizations, quoteLineItems, quotes } from "@shared/schema";
 import { assistantContextEnvelopeSchema } from "@shared/assistantContracts";
 import { resolveAssistantActorAuthority } from "../services/assistant/actorAuthorityResolver";
 import { ExecutionPlanningService } from "../services/assistant/execution/executionPlanningService";
@@ -11,7 +11,7 @@ import { createQuoteDraftUpdateExecutionCommand } from "../services/assistant/ex
 import { createQuoteDraftUpdateCommandDefinition } from "../services/assistant/execution/quoteDraftUpdateCommand";
 import type { ExecutionActorScope, ExecutionCommandResult, ExecutionConfirmationRecord, ExecutionPlanRecord, ExecutionPlanRepository } from "../services/assistant/execution/types";
 import type { AssistantOperatorTrustedContext } from "../services/assistant/operatorRuntime";
-import type { AssistantConversationDetailRecord, AssistantRepository } from "../services/assistant/assistantService";
+import type { AssistantRepository } from "../services/assistant/assistantService";
 import type { AssistantOperatorDecisionProvider } from "../services/assistant/operatorRuntime";
 
 // Unit/contract test, NOT a PostgreSQL rehearsal: only persistence is synthetic.
@@ -47,11 +47,18 @@ function matching(table: AnyPgTable, predicate: SQL): Row[] {
   }));
 }
 
+const turnInsertTables: AnyPgTable[] = [aiTurns, aiMessages, aiToolExecutions, aiAuditEvents, aiContextSnapshots];
 const fakeDb = {
-  select: () => ({ from: (table: AnyPgTable) => {
+  execute: async (statement: SQL) => { expect(dialect.sqlToQuery(statement).sql).toContain('pg_advisory_xact_lock'); },
+  select: (projection?: {sequence?: SQL}) => ({ from: (table: AnyPgTable) => {
     let selected: Row[] = [];
     const query = {
-      where: (predicate: SQL) => { selected = matching(table, predicate); return query; },
+      where: (predicate: SQL) => {
+        selected = table === aiMessageAttachments && !rows(table).length ? [] : matching(table, predicate);
+        if (table === aiMessages && projection?.sequence) selected = [{sequence: Math.max(0, ...selected.map(r => r.sequence))}];
+        return query;
+      },
+      orderBy: (order: SQL) => { expect(dialect.sqlToQuery(order).sql).toMatch(/"sequence" desc/i); selected.sort((a,b) => b.sequence - a.sequence); return query; },
       for: (mode: string) => { expect(mode).toBe("update"); locks.push(table); return query; },
       limit: (count: number) => { selected = selected.slice(0,count); return query; },
       then: (resolve: (value: Row[]) => unknown, reject: (error: unknown) => unknown) => Promise.resolve(clone(selected)).then(resolve, reject),
@@ -59,10 +66,10 @@ const fakeDb = {
     return query;
   } }),
   insert: (table: AnyPgTable) => ({ values: (values: Row) => {
-    if (table !== assistantQuoteIntakeSessions && table !== auditLogs) throw new Error("Unexpected insert");
+    if (table !== assistantQuoteIntakeSessions && table !== auditLogs && !turnInsertTables.includes(table)) throw new Error("Unexpected insert");
     let inserted: Row | undefined;
     const perform = () => {
-      inserted ??= { id: `synthetic_${rows(table).length + 1}`, status: "draft", ...clone(values) };
+      inserted ??= { id: `synthetic_${rows(table).length + 1}`, createdAt: now, status: "draft", ...clone(values) };
       if (!rows(table).includes(inserted)) rows(table).push(inserted);
       return [clone(inserted)];
     };
@@ -74,7 +81,7 @@ const fakeDb = {
   update: (table: AnyPgTable) => ({ set: (values: Row) => ({ where: (predicate: SQL) => {
     // A subsequent ordinary editor discount change uses the real aggregate
     // calculator. Permit only its exact persisted totals, not arbitrary writes.
-    if (table !== assistantQuoteIntakeSessions && !(table === quotes &&
+    if (table !== assistantQuoteIntakeSessions && table !== aiConversations && !(table === quotes &&
       Object.keys(values).sort().join(",") === "subtotal,taxAmount,taxableSubtotal,totalPrice")) {
       throw new Error("Unexpected direct update");
     }
@@ -209,25 +216,18 @@ describe("ordinary model-driven turns through the real Quote dispatcher", () => 
 
   async function ordinaryService(decide: AssistantOperatorDecisionProvider["decide"]) {
     const { AssistantService } = await import("../services/assistant/assistantService");
-    const initial = { ...owner, id: conversationId, title: "New chat", status: "active" as const, lastActivityAt: now, createdAt: now, updatedAt: now, messages: [] };
-    // Serialize at the storage boundary so reloading cannot read the provider's
-    // in-process card or the original response object by reference.
-    let saved: string;
-    const load = (): AssistantConversationDetailRecord => JSON.parse(saved);
+    const { DrizzleAssistantRepository } = await import('../storage/assistant.repo');
+    const persistence = new DrizzleAssistantRepository();
+    for (const table of [...turnInsertTables, aiConversations, aiMessageAttachments]) tables.set(table, []);
     const repo = {
-      createConversation: async input => { const conversation = { ...initial, ...input, title: input.title ?? initial.title }; saved = JSON.stringify(conversation); return conversation; },
+      createConversation: async input => {
+        const conversation = { ...input, id: conversationId, title: input.title ?? 'New chat', status: 'active' as const, lastActivityAt: now, createdAt: now, updatedAt: now };
+        rows(aiConversations).push({...conversation, orgId: owner.organizationId});
+        return conversation;
+      },
       withTurnReservation: (_key, run) => run(new AbortController().signal),
-      getConversation: async (key) => key.organizationId === owner.organizationId && key.userId === owner.userId && key.conversationId === conversationId ? load() : null,
-      createFoundationTurn: jest.fn<AssistantRepository["createFoundationTurn"]>(async input => {
-        const conversation = load();
-        const common = { conversationId, turnId: `synthetic_turn_${conversation.messages.length}`, createdAt: now };
-        const userMessage = { ...common, id: "synthetic_user_message", role: "user" as const, content: input.message };
-        const {bindNativeReviewCards} = await import('../services/assistant/execution/nativeOperationReview');
-        const assistantMessage = { ...common, id: "synthetic_response", role: "assistant" as const, content: input.response, structuredCards: bindNativeReviewCards(input.structuredCards ?? [],{...owner,...common}), cleanEvidence: input.cleanEvidence };
-        conversation.messages.push(userMessage, assistantMessage);
-        saved = JSON.stringify(conversation);
-        return { turnId: common.turnId, correlationId: input.correlationId, status: input.status ?? "responded", conversation, userMessage, assistantMessage };
-      }),
+      getConversation: persistence.getConversation.bind(persistence),
+      createFoundationTurn: jest.fn<AssistantRepository['createFoundationTurn']>(persistence.createFoundationTurn.bind(persistence)),
     } satisfies Pick<AssistantRepository, "createConversation" | "getConversation" | "createFoundationTurn" | "withTurnReservation">;
     const service = new AssistantService(repo as unknown as AssistantRepository,
       { getCapabilities: async () => ({ enabled: true, toolsEnabled: true, providerConfigured: true }) },
@@ -278,7 +278,12 @@ describe("ordinary model-driven turns through the real Quote dispatcher", () => 
     const turn = await send('Prepare the quote change.');
     const reload = async () => (await service.getConversation(owner, conversationId, staff)).messages.find(m => m.role === 'assistant' && m.turnId === turn.turnId)!;
     const stored = await reload();
-    expect(stored).toEqual(JSON.parse(JSON.stringify(turn.assistantMessage)));
+    expect(stored).toEqual(turn.assistantMessage);
+    const persisted = rows(aiMessages).find(m => m.id === stored.id)!;
+    expect(persisted.content).toMatch(/quote.*25\.00/i);
+    expect(persisted.content).toMatch(/GO/);
+    expect(persisted.content).not.toContain('quotes.editor_save');
+    expect(stored.content).toBe(persisted.content);
     const card = stored.structuredCards?.find((c:any) => c.kind === 'action_proposal') as any;
     const review = readNativeReview(card.plan, {...owner,conversationId,turnId:turn.turnId});
     expect(review.snapshot.preview.details).toMatchObject({totalCentsAfter:2500});
@@ -287,14 +292,33 @@ describe("ordinary model-driven turns through the real Quote dispatcher", () => 
     const privateValues = ['25.00','totalCentsAfter',edit.header.label,edit.quoteId,review.proposalFingerprint,review.snapshot.revision];
     for (const value of privateValues) expect(JSON.stringify(stored.cleanEvidence)).not.toContain(value);
     await send('What happened?');
+    // Older turns collapsed the evidence to a blocked marker. Neither the
+    // assistant prose nor the outer card copy is independently verifiable.
+    const unverified = 'Old assistant-only confidential note';
+    persisted.content = unverified;
+    persisted.operatorEvidence = {...persisted.operatorEvidence, nativeChecks:[{kind:'blocked'}]};
+    Object.assign(persisted.structuredCards[0], {title:unverified, summary:unverified});
+    const projected = await reload();
+    expect(projected.content).toBe(stored.content);
+    expect(JSON.stringify(projected)).not.toContain(unverified);
+    expect(persisted.content).toBe(unverified);
     await send('Continue.');
     expect(requests).toHaveLength(3);
     for (const request of requests.slice(1)) {
       expect(request).toContain('Prepare the quote change.');
       expect(JSON.parse(request).conversationMessages[1]).toEqual({role:'assistant',content:'Prepared quotes.editor_save for human review. This turn did not execute it.'});
-      for (const value of [...privateValues,review.proposalId]) expect(request).not.toContain(value);
+      for (const value of [...privateValues,review.proposalId,unverified,stored.content]) expect(request).not.toContain(value);
     }
-    expect((await reload()).structuredCards).toEqual(stored.structuredCards);
+    rows(quotes)[0].revision++;
+    await expect(reload()).rejects.toMatchObject({code:'ASSISTANT_READ_HISTORY_FORBIDDEN'});
+    await expect(send('Check again.')).rejects.toMatchObject({code:'ASSISTANT_READ_HISTORY_FORBIDDEN'});
+    expect(requests).toHaveLength(3);
+    // With no independently bound review left, even the human sees only a redaction.
+    persisted.structuredCards = [];
+    const redacted = await reload();
+    expect(redacted.content).toMatch(/source access cannot be verified/i);
+    expect(JSON.stringify(redacted)).not.toContain(unverified);
+    expect(redacted.structuredCards).toEqual([]);
     expect(updateQuote).not.toHaveBeenCalled();
   });
 

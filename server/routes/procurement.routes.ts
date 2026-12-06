@@ -214,6 +214,10 @@ export function registerProcurementRoutes(
     }
   });
 
+  app.get('/api/purchase-orders/material-options',isAuthenticated,tenantContext,async(req,res)=>{
+    try { const {search,limit,page}=req.query;res.json({success:true,data:await operations.read('purchase_orders.material_options',staffActorFromRequest(req),{search,limit:limit===undefined?undefined:Number(limit),page:page===undefined?undefined:Number(page)})}); }
+    catch(error){purchaseOrderFailure(res,error);}
+  });
   app.get('/api/purchase-orders/:id', isAuthenticated, tenantContext, async (req: any, res) => {
     try {
       const organizationId = getRequestOrganizationId(req);
@@ -247,15 +251,17 @@ export function registerProcurementRoutes(
       res.set('Cache-Control','private, no-store').json({success:true,data:await stageProcurementOriginal(actor,original)});
     } catch(error) {purchaseOrderFailure(res,error);}
   });
-  app.post('/api/purchase-orders/vendor-documents', isAuthenticated, tenantContext, isAdminOrOwner, async (req, res) => {
+  app.post(['/api/purchase-orders/vendor-documents','/api/purchase-orders/vendor-documents/separate'], isAuthenticated, tenantContext, isAdminOrOwner, async (req, res) => {
     try {
       const actor=staffActorFromRequest(req);
       const upload=req.is('multipart/form-data') ? await parseVendorDocumentUpload(req) : null;
       const data=await db.transaction(async tx=>{
-        if (!upload) return operations.execute('purchase_orders.apply_vendor_document',actor,req.body,tx);
+        const op=req.path.endsWith('/separate')?'purchase_orders.separate_vendor_draft':'purchase_orders.apply_vendor_document';
+        const human={humanChallenge:req.get('x-purchase-confirmation')};
+        if (!upload) return operations.execute(op,actor,req.body,tx,human);
         const {original,...review}=upload;
         const {sourceId}=await stageProcurementOriginal(actor,original,tx);
-        return operations.execute('purchase_orders.apply_vendor_document',actor,{sourceId,...JSON.parse(JSON.stringify(review))},tx);
+        return operations.execute(op,actor,{sourceId,...JSON.parse(JSON.stringify(review))},tx,human);
       });
       res.json({success:true,data});
     } catch (error) { purchaseOrderFailure(res, error); }

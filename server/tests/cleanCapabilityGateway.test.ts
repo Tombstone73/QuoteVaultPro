@@ -64,6 +64,33 @@ test('discovery history covers only the returned page, regardless of catalog siz
   await expect(verify()).rejects.toThrow('no longer available');
 });
 
+test('targeted discovery checks only text matches, reauthorizing them before counting or paging', async () => {
+  const {StaffOperationRegistry, defineStaffRead} = await import('../operations');
+  const {z} = await import('zod');
+  const registry = new StaffOperationRegistry();
+  let member = true;
+  const membership = jest.fn(async () => member);
+  registry.useMembershipCheck(membership);
+  let visible = true;
+  const matching = jest.fn(() => visible), denied = jest.fn(() => false), unrelated = jest.fn(() => true);
+  for (const [id, available] of [['demo.alpha', matching], ['demo.beta', matching], ['demo.hidden', denied], ['other.gamma', unrelated]] as const) {
+    registry.register(defineStaffRead({id,description:'Find receipts',transports:[{method:'GET',path:`/api/${id}`}],
+      input:z.object({}).strict(),available,authorize:()=>{},read:async()=>null}));
+  }
+  const gateway=createCleanCapabilityGateway({vision:false,staffOperations:registry});
+  const staffContext={...context,actor:{...context.actor,organizationRole:'admin'}};
+  const page=async () => (await gateway.execute({toolName:'application.discover',context:staffContext,arguments:{query:'DEMO/Receipts',limit:1}})).result?.data;
+  await expect(page()).resolves.toMatchObject({total:2,nextOffset:1,operations:[{name:'demo.alpha'}]});
+  visible=false;
+  await expect(page()).resolves.toEqual({total:0,nextOffset:null,operations:[]});
+  member=false;
+  await expect(page()).resolves.toEqual({total:0,nextOffset:null,operations:[]});
+  expect(membership).toHaveBeenCalledTimes(3);
+  expect(matching).toHaveBeenCalledTimes(2);
+  expect(denied).toHaveBeenCalledTimes(2);
+  expect(unrelated).not.toHaveBeenCalled();
+});
+
 test('exclusions are not dispatch addresses; old attachments are not active evidence', async () => {
   const gateway = createCleanCapabilityGateway({ vision: true });
   const ctx = { ...context, permissions: [...context.permissions, 'assistant.production.update_job_status'], activeAttachmentIds: ['new-document'] };

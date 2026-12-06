@@ -108,6 +108,8 @@ type Protected<S extends Schema> = Policy<S> & {
   authorizeHistoricalReview?(actor: StaffOperationActor, input: z.output<S>, reviewedDetails: Readonly<Record<string, unknown>>): Result<void>;
   version: string;
   effects: readonly string[];
+  /** Read-only reconstruction of a persisted preview; never used by preview, planning or execution. */
+  historicalPreviews?: Readonly<Record<string, {rebuild(actor:StaffOperationActor,input:z.output<S>):Result<Preview & {revision:string}>}['rebuild']>>;
   preview(actor: StaffOperationActor, input: z.output<S>, tx?: StaffOperationTransaction): Result<Preview & { revision: string }>;
   execute(actor: StaffOperationActor, input: z.output<S>, tx: StaffOperationTransaction): Result<unknown>;
 };
@@ -236,17 +238,23 @@ export class StaffOperationRegistry {
     return Array.from(this.operations.values(), op => ({ id: op.id, transports: op.transports.filter(t=>t.kind!=='attended-payment'||this.attendedPosts.get(t.path)===op.id).map(t=>({...t})) }));
   }
 
-  async discover(actor: StaffOperationActor, ids?: readonly string[]) {
+  async discover(actor: StaffOperationActor, ids?: readonly string[], query = '') {
     requireActor(actor);
     if (this.checkMembership && !await this.checkMembership(actor)) return [];
     const visible = [];
     // Some policies read current membership or feature settings. Share their
     // decision only within this enumeration, never across actors or requests.
     const decisions = new Map<Operation['available'], boolean>();
+    const terms = query.toLowerCase().split(/[\s./_-]+/).filter(Boolean);
     const candidates = ids === undefined ? Array.from(this.operations.values())
       : Array.from(new Set(ids), id => this.operations.get(id));
     for (const op of candidates) {
       if (!op) continue;
+      // Match only static metadata here. Counts and pagination still use authorized results.
+      if (terms.length) {
+        const text = `${op.id} ${op.description}`.toLowerCase();
+        if (!terms.every(term => text.includes(term))) continue;
+      }
       const policy = op.available;
       if (!decisions.has(policy)) decisions.set(policy, await policy(actor));
       if (decisions.get(policy)) visible.push(summary(op));
@@ -285,7 +293,7 @@ export class StaffOperationRegistry {
 
   async authorizeCompletedReview(id: string, actor: StaffOperationActor, snapshot: StaffOperationPreview) {
     const {op,input} = await this.receiptAccess(id, actor, snapshot);
-    if (op.version !== snapshot.version) throw new StaffOperationError(403, 'Historical review unavailable');
+    if (op.version !== snapshot.version) return this.authorizeSavedReview(id,actor,snapshot);
     if (op.authorizeHistoricalReview) await op.authorizeHistoricalReview(actor, input, snapshot.preview.details);
     else if (fingerprint(await this.preview(id, actor, snapshot.input)) !== fingerprint(snapshot)) throw new StaffOperationError(403, 'Historical review unavailable');
   }
@@ -338,10 +346,21 @@ export class StaffOperationRegistry {
     const op = await this.lookup(id, actor, tx);
     if (op.kind !== 'protected') throw new StaffOperationError(400, 'Operation is not protected');
     const input = await this.authorizedInput(op, actor, raw, tx);
-    const { revision, summary, details } = await op.preview(actor, input, tx);
+    return this.reviewSnapshot(op,input,op.version,await op.preview(actor,input,tx));
+  }
+
+  async authorizeSavedReview(id:string,actor:StaffOperationActor,snapshot:StaffOperationPreview):Promise<void> {
+    const op=await this.lookup(id,actor);
+    if(op.kind!=='protected') throw new StaffOperationError(403,'Historical review unavailable');
+    const input=await this.authorizedInput(op,actor,snapshot.input);
+    const format=snapshot.version===op.version ? op.preview : op.historicalPreviews && Object.hasOwn(op.historicalPreviews,snapshot.version) ? op.historicalPreviews[snapshot.version] : undefined;
+    if(!format || fingerprint(this.reviewSnapshot(op,input,snapshot.version,await format(actor,input)))!==fingerprint(snapshot)) throw new StaffOperationError(403,'Historical review unavailable');
+  }
+
+  private reviewSnapshot(op:Extract<Operation,{kind:'protected'}>,input:Record<string,unknown>,version:string,{revision,summary,details}:Preview & {revision:string}):StaffOperationPreview {
     if (!revision?.trim() || !summary?.trim() || !details || Array.isArray(details) || typeof details !== 'object') throw new Error('Invalid protected operation preview');
     const humanChallenge=resolveHumanChallenge(op,input);
-    return { version: op.version, revision, input: reviewRecord(input), preview: { summary, details: reviewRecord(details) }, effects: [...op.effects], ...(humanChallenge && {humanChallenge}) };
+    return { version, revision, input: reviewRecord(input), preview: { summary, details: reviewRecord(details) }, effects: [...op.effects], ...(humanChallenge && {humanChallenge}) };
   }
 
   /** For authenticated native routes and the confirmed review transaction only. */

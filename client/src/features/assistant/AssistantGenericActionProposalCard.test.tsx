@@ -1,4 +1,5 @@
 import { toGenericActionProposal } from "./AssistantGenericActionProposalCard";
+import { summarizeSavedNativeProposal } from '@shared/nativeReviewPresentation';
 
 const fingerprint = "a".repeat(64);
 
@@ -12,10 +13,42 @@ function proposal(action: string) {
 }
 
 describe("generic assistant action proposal adapter", () => {
+  test('legacy totals distinguish derived merchandise from unknown charges; duplicates never create a new PO', () => {
+    const input = {target:{kind:'draft',data:{taxTotal:'0',lineItems:[{description:'Film',quantityOrdered:'3',unitCost:'12.3456'}]}}};
+    const snapshot = {input, effects:['vendor_document.attach_original','purchase_order.create_only_if_draft_target'],
+      preview:{summary:'Create a tracking draft with this original. No issue, receipt or payment.',details:{vendor:{name:'Supply Co'},identity:{status:'new'}}}};
+    const plan = {action:'native.reviewed_operation',proposalFingerprint:fingerprint,operation:'purchase_orders.apply_vendor_document',snapshot};
+    const saved = JSON.stringify(plan);
+    const view = toGenericActionProposal({kind:'action_proposal',turnId:'turn',plan})!.review!;
+    expect(view.fields).toEqual(expect.arrayContaining([{label:'Tax',value:'$0.00'},{label:'PO total',value:'Not supplied'}]));
+    expect(view.lines[0].fields).toContainEqual({label:'Unit cost',value:'$12.3456'});
+    expect(view.lines[0].fields).toContainEqual({label:'Calculated line total',value:'$37.0368'});
+    const prose = summarizeSavedNativeProposal(plan)!;
+    for (const part of ['1 line (0 matched, 1 free-text)','Merchandise subtotal: $37.04 (calculated','Tax: $0.00; shipping: Not supplied; PO total: Not supplied','Selecting GO would attach the original vendor document and create a tracking draft purchase order']) expect(prose).toContain(part);
+    const complete = {...snapshot,input:{target:{...input.target,data:{...input.target.data,shippingTotal:'2.00',otherCharges:[{description:'Handling',amount:'3.00'}]}}}};
+    expect(summarizeSavedNativeProposal({...plan,snapshot:complete})).toContain('shipping: $2.00; Handling: $3.00; PO total: $42.04');
+    const broken = {...snapshot,input:{target:{...input.target,data:{...input.target.data,lineItems:[...input.target.data.lineItems,{quantityOrdered:'',unitCost:'6'}]}}}};
+    expect(summarizeSavedNativeProposal({...plan,snapshot:broken})).toContain('Merchandise subtotal: Not supplied');
+    expect(JSON.stringify(plan)).toBe(saved);
+    const duplicate = {...plan,snapshot:{...snapshot,preview:{...snapshot.preview,details:{...snapshot.preview.details,identity:{status:'duplicate'}}}}};
+    const reused = toGenericActionProposal({kind:'action_proposal',turnId:'turn',plan:duplicate})!.review!;
+    expect(reused.title).toBe('Use the existing document link'); expect(reused.lines).toHaveLength(0);
+    expect(reused.effects.join(' ')).not.toMatch(/create a tracking/i);
+    expect(summarizeSavedNativeProposal({...plan,proposalFingerprint:null})).toBeNull();
+  });
+  test('generic balance review shows signed changes and keeps only display-safe typed inputs inspectable', () => {
+    const input = {customerId:'internal-customer',amount:5,type:'credit',reason:'Artwork allowance',apiKey:'private-key',session:{name:'session-secret'}};
+    const plan = {action:'native.reviewed_operation',operation:'customers.adjust_balance',proposalFingerprint:fingerprint,snapshot:{input,effects:['Update the customer balance'],preview:{summary:'Adjust balance for River Graphics',details:{...input,before:'20.00',after:'25.00'}}}};
+    const view = toGenericActionProposal({kind:'action_proposal',turnId:'turn',plan})!.review!;
+    expect(view.fields).toContainEqual({label:'Amount',value:'5'});
+    expect(view.technical).toContainEqual({label:'Input / customerId',value:'internal-customer'});
+    expect(view.summary).toContain('20.00 → 25.00'); expect(view.summary).toContain('Selecting GO would update the customer balance');
+    expect(JSON.stringify(view)).not.toMatch(/private-key|session-secret|apiKey/);
+  });
   test('shows the same native record revision that GO revalidates', () => {
     const card = {kind:'action_proposal',turnId:'turn',plan:{action:'native.reviewed_operation',operation:'future.change',proposalFingerprint:fingerprint,
       snapshot:{version:'1',revision:'record-42',input:{},effects:['Change record'],preview:{summary:'Review change',details:{}}}}};
-    expect(toGenericActionProposal(card)?.parameters).toContainEqual({label:'Reviewed revision',value:'record-42'});
+    expect(toGenericActionProposal(card)?.review?.technical).toContainEqual({label:'Reviewed revision',value:'record-42'});
   });
   test.each(["purchasing.attach_vendor_document", "purchasing.create_draft_from_vendor_document"])('retains the reviewed target and all purchasing fields for %s', action => {
     const proposal = { action, proposalId:'task', vendorId:'vendor', ...(action === 'purchasing.attach_vendor_document' ? {purchaseOrderId:'po'} : {}), proposalFingerprint:fingerprint, turnId:'turn' };

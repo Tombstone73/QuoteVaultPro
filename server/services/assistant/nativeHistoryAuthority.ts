@@ -50,7 +50,7 @@ export async function verifyNativeHistory(checks: NativeHistoryCheck[], message:
       if (plan && (plan.action !== nativeReviewAction || plan.commandVersion !== review.snapshot.version || fingerprint(plan.sanitizedArguments) !== fingerprint(review))) throw new Error('Execution review mismatch');
       if (plan?.status === 'succeeded' || plan?.status === 'partially_failed') {
         await staff.authorizeCompletedReview(review.operation, actor, review.snapshot);
-      } else if (fingerprint(await staff.preview(review.operation, actor, review.snapshot.input)) !== fingerprint(review.snapshot)) throw new Error('Review no longer visible');
+      } else await staff.authorizeSavedReview(review.operation,actor,review.snapshot);
     } else if (fingerprint(await staff.inspect(check.operation,actor))!==check.digest) throw new Error('Historical operation changed');
   }
 }

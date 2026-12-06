@@ -1,6 +1,6 @@
 import type { Express } from 'express';
 import { createHash } from 'node:crypto';
-import { and, eq, inArray } from 'drizzle-orm';
+import { and, eq, ilike, inArray, or } from 'drizzle-orm';
 import { z } from 'zod';
 import { insertPurchaseOrderSchema, insertPurchaseOrderLineItemSchema, updatePurchaseOrderSchema, materials, orders, purchaseOrders, purchaseOrderLineItems, purchaseOrderPayments, purchaseOrderVendorDocuments, purchaseOrderRevisions, vendors } from '@shared/schema';
 import { actualPurchaseCostSchema, otherPurchaseChargeKey, purchaseQuantity, purchaseOtherChargeSchema, purchaseAllocationSchema, receivablePurchaseOrderStatuses } from '@shared/purchaseOrderWorkflow';
@@ -176,6 +176,13 @@ export function registerPurchaseOrderOperations(app: Express) {
   },false,snapshot(async(a,ids)=>(await repo.getPurchaseOrders(a.organizationId,undefined,ids)).map(poSummary)));
   read('purchase_orders.list','/api/purchase-orders','List purchase orders with staff filters. Open the authorized purchase order detail to view private payment instructions.',z.object({vendorId:id.optional(),status:z.string().optional(),search:z.string().optional(),startDate:z.string().optional(),endDate:z.string().optional()}).strict(),(a,i)=>repo.getPurchaseOrders(a.organizationId,i),false,undefined,rows=>rows.map(poHeader));
   read('purchase_orders.related_orders','/api/purchase-orders/related-orders/search','Find eligible related jobs and orders.',z.object({query:z.string().optional(),limit:z.number().optional(),recent:z.boolean().optional()}).strict(),(a,i)=>repo.searchPurchaseOrderRelatedOrders(a.organizationId,i));
+  const optionFields={id:materials.id,name:materials.name,sku:materials.sku,vendorSku:materials.vendorSku,color:materials.color,preferredVendorId:materials.preferredVendorId,purchaseUnit:materials.vendorCostUnit,inventoryUnit:materials.inventoryUnit,conversion:materials.inventoryUnitsPerPurchaseUnit,minimum:materials.minimumPurchaseQuantity};
+  read('purchase_orders.material_options','/api/purchase-orders/material-options','Search active PO line material choices by name, SKU, vendor SKU or color. Use the concrete material ID; a manual line has no materialId.',z.object({search:z.string().trim().max(255).optional(),limit:z.number().int().min(1).max(50).default(20),page:z.number().int().min(1).max(10000).default(1)}).strict(),async(a,{search,limit,page})=>{
+    const pattern='%'+(search??'').replace(/[\\%_]/g,'\\$&')+'%';
+    const rows=await db.select(optionFields).from(materials)
+      .where(and(eq(materials.organizationId,a.organizationId),eq(materials.isActive,true),search?or(ilike(materials.name,pattern),ilike(materials.sku,pattern),ilike(materials.vendorSku,pattern),ilike(materials.color,pattern)):undefined)).orderBy(materials.name,materials.id).offset((page-1)*limit).limit(limit+1);
+    return remembered({materials:rows.slice(0,limit),nextPage:rows.length>limit?page+1:null},rows);
+  },false,snapshot((a,ids)=>db.select(optionFields).from(materials).where(and(eq(materials.organizationId,a.organizationId),eq(materials.isActive,true),inArray(materials.id,ids)))));
   registry.register(defineStaffRead({id:'purchase_orders.detail',description:'Read a purchase order, its lines, revisions and timeline. Use the authenticated detail link for private payment instructions and raw audit snapshots.',input:target,transports:[{method:'GET',path:'/api/purchase-orders/:id'}],available:()=>true,authorize:()=>{},
     read:(a,i)=>repo.getPurchaseOrderWithLines(a.organizationId,i.purchaseOrderId),recordLink:data=>{const {id,poNumber}=data as {id:string;poNumber:string};return {entityId:id,label:poNumber,href:`/purchase-orders/${encodeURIComponent(id)}`};},
     projectForDispatch:(_,data)=>{

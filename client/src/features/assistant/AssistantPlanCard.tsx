@@ -1,4 +1,6 @@
 import * as React from "react";
+import { presentNativeReview, type NativeReviewPresentation } from '@shared/nativeReviewPresentation';
+import { NativeReviewDetails } from './NativeReviewDetails';
 import { nativeHumanChallengeSchema, type NativeHumanChallenge } from '@shared/nativeHumanChallenge';
 import { isPurchasingCommand, purchasingCommandNames, purchasingReviewSchema } from "@shared/purchasingAssistantCommands";
 import { getProductAllowRotation } from "@shared/pbv2/productPricingRotation";
@@ -78,7 +80,7 @@ export type AssistantPlanCardModel = {
   } | null;
   affectedEntities: Array<{ id: string; type: string; label: string; href: string | null }>;
   sideEffects: string[];
-  nativeReview?: {operation: string; input: Record<string, unknown>; details: Record<string, unknown>; revision: string | null; humanChallenge?: NativeHumanChallenge};
+  nativeReview?: {display: NativeReviewPresentation; humanChallenge?: NativeHumanChallenge};
   purchasingReview?: Array<{label:string; value:string}>;
   missingInformation: string[];
   undo: { available: boolean; label: string | null; expiresAt: string | null } | null;
@@ -517,10 +519,13 @@ export function toAssistantPlanCardModel(card: unknown): AssistantPlanCardModel 
   const native = asRecord(previewRecord?.nativeReview);
   const challenge = nativeHumanChallengeSchema.optional().safeParse(native?.humanChallenge);
   const operation = asText(native?.operation), input = asRecord(native?.input), details = asRecord(native?.details);
+  const sideEffects = toSideEffects(plan.sideEffects ?? previewRecord?.sideEffects ?? cardRecord.sideEffects);
+  const display = action === 'native.reviewed_operation' && operation && input && details && challenge.success
+    ? presentNativeReview(operation, {input, preview:{summary:previewRecord?.summary, details}, effects:sideEffects, revision:native?.revision}) : null;
   return {
     id,
-    nativeReview: action === 'native.reviewed_operation' && operation && input && details && challenge.success ? {operation, input, details, revision: asText(native?.revision), humanChallenge:challenge.data} : undefined,
-    title: asText(cardRecord.title) ?? asText(plan.title) ?? "Proposed action",
+    nativeReview: display && challenge.success ? {display, humanChallenge:challenge.data} : undefined,
+    title: action === 'native.reviewed_operation' ? display?.title ?? 'Review unavailable' : asText(cardRecord.title) ?? asText(plan.title) ?? "Proposed action",
     action,
     status: asText(plan.status) ?? asText(cardRecord.status) ?? "preview_ready",
     planVersion: asPositiveInteger(plan.planVersion) ?? asPositiveInteger(plan.version),
@@ -538,7 +543,7 @@ export function toAssistantPlanCardModel(card: unknown): AssistantPlanCardModel 
     productPricingChangeSet: toProductPricingChangeSet(action, previewRecord),
     productPricingRollback: toProductPricingRollback(action, previewRecord),
     affectedEntities: toAffectedEntities(plan.affectedEntities ?? plan.affectedRecords ?? previewRecord?.affectedEntities ?? cardRecord.affectedEntities),
-    sideEffects: toSideEffects(plan.sideEffects ?? previewRecord?.sideEffects ?? cardRecord.sideEffects),
+    sideEffects,
     purchasingReview: isPurchasingCommand(action) ? purchasingReviewSchema.safeParse(previewRecord?.purchasingReview).data : undefined,
     missingInformation: missing,
     undo: undo ? { available: undo.available === true, label: asText(undo.label), expiresAt: asText(undo.expiresAt) } : null,
@@ -827,11 +832,11 @@ export function AssistantPlanCard({
   const canConfirmGeneric = Boolean(onConfirm && genericPlan && (plan.action !== 'native.reviewed_operation' || (plan.nativeReview && plan.sideEffects.length)) && (!isPurchasingCommand(plan.action) || plan.purchasingReview?.length) && plan.planVersion && plan.confirmationAvailable && plan.confirmationToken && plan.status === "awaiting_confirmation" && !staleForContext && !plan.staleReason);
   return <section className="mt-2 rounded-md border border-primary/25 bg-background/80 p-3 text-xs" aria-label={`Execution plan: ${plan.title}`}>
     <div className="flex items-start justify-between gap-3">
-      <div><p className="font-semibold">{plan.title}</p>{plan.action ? <p className="mt-0.5 text-muted-foreground">Action: {actionLabel}</p> : null}</div>
+      <div><p className="font-semibold">{plan.title}</p>{plan.action && plan.action !== 'native.reviewed_operation' ? <p className="mt-0.5 text-muted-foreground">Action: {actionLabel}</p> : null}</div>
       <RiskIndicator level={plan.riskLevel} />
     </div>
-    <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-muted-foreground"><span>Status: {plan.status}</span><PlanExpiration expiresAt={plan.expiresAt} /></div>
-    {intakeExecuting ? <p role="status" className="mt-2">Production intake started. The final outcome is unknown. {plan.executionSummary ?? "No verified line receipts are available."}</p> : readinessCompleted ? <p role="status" className="mt-2">{plan.executionSummary ?? missingOutcome}</p> : plan.preview ? <p className="mt-2">{plan.preview}</p> : null}
+    <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-muted-foreground"><span>Status: {plan.status.replaceAll('_', ' ')}</span><PlanExpiration expiresAt={plan.expiresAt} /></div>
+    {intakeExecuting ? <p role="status" className="mt-2">Production intake started. The final outcome is unknown. {plan.executionSummary ?? "No verified line receipts are available."}</p> : readinessCompleted ? <p role="status" className="mt-2">{plan.executionSummary ?? missingOutcome}</p> : plan.preview && plan.action !== 'native.reviewed_operation' ? <p className="mt-2">{plan.preview}</p> : null}
     {plan.quoteInternalNote ? <QuoteInternalNotePreview note={plan.quoteInternalNote} /> : null}
     {plan.orderCreate ? <OrderCreatePreview order={plan.orderCreate} /> : null}
     {plan.productDraftCreate ? <ProductDraftCreatePreview draft={plan.productDraftCreate} /> : null}
@@ -853,8 +858,8 @@ export function AssistantPlanCard({
     {plan.missingInformation.length ? <div className="mt-2"><p className="font-medium">Information still needed</p><ul className="mt-1 list-disc space-y-0.5 pl-4">{plan.missingInformation.map((item) => <li key={item}>{item}</li>)}</ul></div> : null}
     {plan.affectedEntities.length ? <div className="mt-2"><p className="font-medium">Affected records</p><ul className="mt-1 space-y-1">{plan.affectedEntities.map((entity) => <li key={`${entity.type}-${entity.id}`}>{entity.href ? <a className="text-primary underline-offset-2 hover:underline" href={entity.href}>{entity.label}</a> : entity.label} <span className="text-muted-foreground">({entity.type})</span></li>)}</ul></div> : null}
     {plan.purchasingReview?.length ? <dl className="mt-2 space-y-1">{plan.purchasingReview.map((row,i) => <div key={i}><dt className="inline font-medium">{row.label}: </dt><dd className="inline">{row.value}</dd></div>)}</dl> : isPurchasingCommand(plan.action) && plan.status === "awaiting_confirmation" ? <p role="alert">The complete purchasing review is unavailable. Prepare a fresh review before GO.</p> : null}
-    {plan.nativeReview && <div className="mt-2"><p className="font-medium">{plan.nativeReview.operation}</p>{plan.nativeReview.revision && <p className="break-all">Reviewed revision: {plan.nativeReview.revision}</p>}{Object.entries({Input: plan.nativeReview.input, 'Reviewed details': plan.nativeReview.details}).map(([label, value]) => <div key={label}><p>{label}</p><pre className="whitespace-pre-wrap break-all">{JSON.stringify(value, null, 2)}</pre></div>)}</div>}
-    {plan.sideEffects.length ? <div className="mt-2"><p className="font-medium">Expected effects</p><ul className="mt-1 list-disc space-y-0.5 pl-4">{plan.sideEffects.map((item) => <li key={item}>{item}</li>)}</ul></div> : null}
+    {plan.nativeReview && <NativeReviewDetails review={plan.nativeReview.display}/>}
+    {plan.sideEffects.length && plan.action !== 'native.reviewed_operation' ? <div className="mt-2"><p className="font-medium">Expected effects</p><ul className="mt-1 list-disc space-y-0.5 pl-4">{plan.sideEffects.map((item) => <li key={item}>{item}</li>)}</ul></div> : null}
     {plan.undo ? <p className="mt-2 text-muted-foreground">Undo: {plan.undo.available ? (plan.undo.label || "May be available after execution") : "Not available for this plan"}{plan.undo.expiresAt ? ` (until ${new Date(plan.undo.expiresAt).toLocaleString()})` : ""}</p> : null}
     {plan.steps.length ? <div className="mt-2"><p className="flex items-center gap-1 font-medium"><ListChecks className="h-3.5 w-3.5" aria-hidden="true" />Execution status</p><ul className="mt-1 space-y-1">{plan.steps.map((step) => <li key={step.id}><span className="font-medium">{step.label}</span>: {step.status}{step.detail ? ` — ${step.detail}` : ""}</li>)}</ul></div> : null}
     {plan.partialFailureSummary ? <p className="mt-2 flex items-center gap-1 rounded border border-destructive/30 bg-destructive/5 p-2"><XCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />{plan.status === "partially_failed" ? "Partial failure" : "Execution issue"}: {plan.partialFailureSummary}</p> : null}

@@ -25,8 +25,8 @@ type AuthorizedOperations = {
 };
 
 /** Shared by the capability report and every discovery page, against the same app instance. */
-export async function listAuthorizedStaffOperations(actor: StaffOperationActor, staff?: StaffOperationRegistry): Promise<AuthorizedOperations> {
-  const discovered = actor.permissions.includes('assistant.internal_staff') && staff ? await staff.discover(actor) : [];
+export async function listAuthorizedStaffOperations(actor: StaffOperationActor, staff?: StaffOperationRegistry, query = ''): Promise<AuthorizedOperations> {
+  const discovered = actor.permissions.includes('assistant.internal_staff') && staff ? await staff.discover(actor, undefined, query) : [];
   return { discovered, entries: discovered.map(op => ({ name: op.id, kind: op.kind === 'protected' ? 'preparation' : 'read', description: op.description })) };
 }
 
@@ -62,11 +62,9 @@ export function createCleanCapabilityGateway(options: {
         const parsed = discover.safeParse(args);
         if (!parsed.success) return rejected;
         const { query = '', offset = 0, limit = 20 } = parsed.data;
-        const terms = query.toLowerCase().split(/[\s./_-]+/).filter(Boolean);
-        const { discovered, entries } = await listAuthorized(actor);
-        const matches = entries.filter(op => terms.every(t => `${op.name} ${op.description}`.toLowerCase().includes(t)));
-        const total = matches.length;
-        const page = matches.slice(offset, offset + limit);
+        const { discovered, entries } = await listAuthorizedStaffOperations(actor, staff, query);
+        const total = entries.length;
+        const page = entries.slice(offset, offset + limit);
         if (staff) {
           const ids = new Set(page.map(match => match.name));
           options.recordHistoryCheck?.(captureCatalogCheck(discovered.filter(op => ids.has(op.id))));

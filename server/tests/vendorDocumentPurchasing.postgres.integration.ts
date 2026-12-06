@@ -195,9 +195,10 @@ test("association preserves existing native PO agreement and original supplier e
 test("normal staff multipart upload links the original on the native PO, scoped list/download never exposes foreign evidence", async () => {
   const source = original(), invoiceRef = randomUUID();
   const [stock] = await db.select().from(schema.materials).where(eq(schema.materials.id, stockA));
-  const review = { vendorId: vendorA, invoiceRef, separateDraftConfirmed: true, documentType: "final", documentDate: "2026-12-01",
+  await native().post('/api/purchase-orders/workflow').send(draft()).expect(200);
+  const review = { vendorId: vendorA, invoiceRef, documentType: "final", documentDate: "2026-12-01",
     reviewedMaterials: [{ id: stockA, conversion: stock.inventoryUnitsPerPurchaseUnit, minimum: stock.minimumPurchaseQuantity, purchaseUnit: stock.vendorCostUnit, inventoryUnit: stock.inventoryUnit, preferredVendorId: stock.preferredVendorId }], target: { kind: "draft", data: draft() } };
-  const response = await native().post("/api/purchase-orders/vendor-documents").field("review", JSON.stringify(review)).attach("file", source.bytes, { filename: source.fileName, contentType: source.mimeType });
+  const response = await native().post("/api/purchase-orders/vendor-documents/separate").set('x-purchase-confirmation','CREATE SEPARATE DRAFT').field("review", JSON.stringify(review)).attach("file", source.bytes, { filename: source.fileName, contentType: source.mimeType });
   expect({ status: response.status, error: response.body.error }).toEqual({ status: 200, error: undefined });
   const { purchaseOrderId, documentId } = response.body.data;
   const list = await native().get(`/api/purchase-orders/${purchaseOrderId}/vendor-documents`);

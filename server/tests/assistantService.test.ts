@@ -308,21 +308,21 @@ describe("AssistantService", () => {
     if (card.kind !== 'action_proposal') throw Error();
     const checks = [{kind:'review' as const,operation,proposalId:String(card.plan!.proposalId)}];
     const message = {turnId:'turn',structuredCards:[card]} as any;
-    const registry = {preview:jest.fn(async () => snapshot), authorizeCompletedReview:jest.fn(async () => {}), execute:jest.fn()};
+    const registry = {authorizeSavedReview:jest.fn(async () => {}), authorizeCompletedReview:jest.fn(async () => {}), execute:jest.fn()};
     await verifyNativeHistory(checks,message,staff,owner.conversationId,registry as any);
     // A pending review must reauthorize the actual inputs and row in the
     // native preview; there need not be a successful execution receipt yet.
     expect(registry.authorizeCompletedReview).not.toHaveBeenCalled();
-    registry.preview.mockRejectedValueOnce(new Error('no longer owner'));
+    registry.authorizeSavedReview.mockRejectedValueOnce(new Error('no longer owner'));
     await expect(verifyNativeHistory(checks,message,staff,owner.conversationId,registry as any)).rejects.toThrow();
     await expect(verifyNativeHistory([],message,staff,owner.conversationId,registry as any)).rejects.toThrow();
-    registry.preview.mockResolvedValue({...snapshot,revision:'2'});
+    registry.authorizeSavedReview.mockRejectedValueOnce(new Error('snapshot changed'));
     const plan = {action:'native.reviewed_operation',commandVersion:'1',status:'awaiting_confirmation',sanitizedArguments:card.plan};
     const lookup = jest.fn(async () => plan);
     const restore = () => verifyNativeHistory(checks,message,staff,owner.conversationId,registry as any,lookup);
     await expect(restore()).rejects.toThrow();
     expect(lookup).toHaveBeenCalledWith({...owner,proposalId:checks[0].proposalId});
-    registry.preview.mockClear();
+    registry.authorizeSavedReview.mockClear();
     plan.status='succeeded';
     await restore();
     expect(registry.authorizeCompletedReview).toHaveBeenCalledWith(operation,staff,snapshot);
@@ -330,7 +330,7 @@ describe("AssistantService", () => {
     await expect(restore()).rejects.toThrow();
     lookup.mockResolvedValueOnce({...plan,sanitizedArguments:{...card.plan,operation:'other'}});
     await expect(restore()).rejects.toThrow();
-    expect(registry.preview).not.toHaveBeenCalled();
+    expect(registry.authorizeSavedReview).not.toHaveBeenCalled();
     expect(registry.execute).not.toHaveBeenCalled();
   });
 
@@ -373,10 +373,12 @@ describe("AssistantService", () => {
     const service=new AssistantService(makeRepo({getConversation:async()=>conversation}),resolver,undefined,undefined,registry);
     expect(checks.find(c=>c.kind==='nativeRead')?.receipt.projection.rows).toEqual([{ref:row.id,fingerprint:expect.any(String)}]);
     expect(JSON.stringify(checks)).not.toContain('Acme');
-    await expect(service.getConversation(scope,conversationId,member)).resolves.toBe(conversation);
+    const authorized = await service.getConversation(scope,conversationId,member);
+    expect(authorized.messages.at(-1)?.structuredCards).toEqual(cards);
+    expect(authorized.messages.at(-1)?.content).not.toBe('Review ready');
     rows.push(other);
     registry.register(defineStaffRead({...policy,id:'other.added',input:listInput,description:'Unrelated',transports:[{method:'GET',path:'/api/test/other'}],read:()=>[]}));
-    await expect(service.getConversation(scope,conversationId,member)).resolves.toBe(conversation);
+    await expect(service.getConversation(scope,conversationId,member)).resolves.toEqual(authorized);
     rows=[other];await expect(service.getConversation(scope,conversationId,member)).rejects.toMatchObject({statusCode:403});
     expect(writer).not.toHaveBeenCalled();
     jest.restoreAllMocks();

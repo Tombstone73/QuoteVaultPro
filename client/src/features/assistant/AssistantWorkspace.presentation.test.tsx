@@ -9,6 +9,7 @@ jest.mock("@/lib/queryClient", () => ({ ...jest.requireActual<typeof import("@/l
 jest.mock("./AssistantWorkspaceProvider", () => ({ useAssistantWorkspace: () => ({}) }));
 
 import { AssistantMessageContent, ResultCards, responsePresentationForCards } from "./AssistantWorkspace";
+import { summarizeSavedNativeProposal } from '@shared/nativeReviewPresentation';
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -35,6 +36,57 @@ function render(cards: any[], options: { diagnosticsEnabled?: boolean; correlati
 
 describe("Assistant workspace presentation", () => {
   afterEach(() => document.body.innerHTML = "");
+
+  const lines = [
+    {description:'54-inch vinyl', materialId:'internal-film', quantityOrdered:'2', unitCost:'25.7500', vendorSku:'VIN-54'},
+    {description:'Handling service', quantityOrdered:'1', unitCost:'0.0000'},
+  ];
+  const input = {vendorId:'internal-vendor', sourceId:'internal-file', invoiceRef:'SC-240',documentDate:'2026-11-28',documentType:'order_confirmation',target:{kind:'draft',data:{lineItems:lines,taxTotal:'0',expectedTaxProvisional:true}}};
+  const hash = 'f'.repeat(64);
+  const fixtures = [
+    {operation:'purchase_orders.review_vendor_document', input, summary:'Create a tracking draft with this original. No issue, receipt or payment.',
+      details:{source:{fileName:'Supplier confirmation.pdf',sha256:hash},vendor:{id:'internal-vendor',name:'Paper Supply'},identity:{status:'new'},review:input,
+        materials:[{id:'internal-film',name:'Printable vinyl',purchaseUnit:'roll',inventoryUnit:'ft',conversion:'150'}],
+        accounting:{subtotal:'51.50',grandTotal:'51.50',shippingTotal:null,taxTotal:'0.00',expectedTaxProvisional:true,otherCharges:[],lines:[
+          {...lines[0],materialName:'Printable vinyl',purchaseUnit:'roll',lineTotal:'51.5000'}, {...lines[1],materialId:null,purchaseUnit:null,lineTotal:'0.0000'}]}},
+      effects:['vendor_document.attach_original','purchase_order.create_only_if_draft_target'],
+      expected:['Create a draft purchase order','Paper Supply','Supplier confirmation.pdf','Order confirmation','SC-240','2026-11-28','New tracking draft','Matched: Printable vinyl','2 roll','150 ft per roll','Free text','Shipping: Not supplied','Expected tax (provisional): $0.00','PO total: $51.50','No purchase order will be issued']},
+    {operation:'orders.reopen',input:{orderId:'internal-order',reason:'Finish packing'},summary:'Reopen order SO-240', details:{orderId:'internal-order',number:'SO-240',from:'closed',to:'production_complete',reason:'Finish packing'},
+      effects:['Change the order lifecycle state and its corresponding legacy status','Record the reopening reason on the order timeline'],expected:['Reopen order SO-240','Finish packing','Record the reopening reason on the order timeline']},
+  ];
+  test.each(fixtures)('renders the saved $operation review on preparation and refresh without confirming', async f => {
+    const plan = {action:'native.reviewed_operation',operation:f.operation,proposalFingerprint:hash,snapshot:{version:'1',revision:hash,input:f.input,preview:{summary:f.summary,details:f.details},effects:f.effects}};
+    const card = {kind:'action_proposal',proposal:{...plan,turnId:'turn',snapshot:{...plan.snapshot,preview:{summary:'Untrusted outer copy',details:{}}}},title:'Untrusted outer title',summary:'Untrusted outer prose',sourceLinks:[],plan};
+    const onConfirmPlan = jest.fn(async () => undefined), onCreatePlan = jest.fn(async () => undefined);
+    const check = (host:HTMLElement) => {
+      const clone = host.cloneNode(true) as HTMLElement;
+      expect(host.querySelector('details')?.open).toBe(false);
+      clone.querySelectorAll('details').forEach(node=>node.remove());
+      for (const label of f.expected) expect(clone.textContent).toContain(label);
+      for (const value of [f.operation,'native.reviewed_operation','internal-','Untrusted outer',hash,'saved-token','{"']) expect(clone.textContent).not.toContain(value);
+      expect(onConfirmPlan).not.toHaveBeenCalled();
+    };
+    const summary = summarizeSavedNativeProposal(plan);
+    expect(summary).toContain(f.operation.startsWith('orders') ? 'SO-240' : '$51.50');
+    expect(summary).not.toMatch(/internal-|native\.reviewed|orders\.reopen|apply_vendor_document/);
+    const proposal = render([card], {onCreatePlan,onConfirmPlan});
+    await act(async()=>{}); check(proposal.container);
+    expect(onCreatePlan).toHaveBeenCalledWith('turn');
+    expect(proposal.container.querySelector('button[aria-label^="GO:"]')).toBeNull();
+    const prepared = {turnId:'turn',confirmationToken:'saved-token',plan:{id:'saved-plan',action:plan.action,status:'awaiting_confirmation',planVersion:2,riskLevel:'high',confirmationAvailable:true,preview:{summary:f.summary,nativeReview:{operation:f.operation,input:f.input,details:f.details,revision:hash},sideEffects:f.effects}}};
+    const plans = {turn:prepared};
+    act(()=>proposal.root.render(<ResultCards cards={[card] as any} context={context as any} onCancelPlan={async()=>{}} onConfirmPlan={onConfirmPlan} onCreatePlan={onCreatePlan} executionPlans={plans}/>));
+    check(proposal.container); act(()=>proposal.root.unmount());
+    const tokenless = render([card],{executionPlans:{turn:{...prepared,confirmationToken:null}},onCreatePlan,onConfirmPlan});
+    check(tokenless.container); expect(tokenless.container.querySelector('button[aria-label^="GO:"]')).toBeNull();
+    act(()=>tokenless.root.unmount());
+    const refreshed = render([JSON.parse(JSON.stringify(card))], {executionPlans:JSON.parse(JSON.stringify(plans)),onConfirmPlan,onCreatePlan});
+    check(refreshed.container);
+    await act(async()=>refreshed.container.querySelector<HTMLButtonElement>('button[aria-label^="GO:"]')!.click());
+    expect(onConfirmPlan).toHaveBeenCalledTimes(1);
+    expect(onConfirmPlan).toHaveBeenCalledWith({planId:'saved-plan',expectedPlanVersion:2,confirmationToken:'saved-token',context});
+    act(()=>refreshed.root.unmount());
+  });
 
   test("keeps an unverified transcription closed until staff open the original and fields, without GO", async () => {
     const summary = "After comparing every line, amount and missing field with the original, does this transcription match?";
@@ -125,7 +177,7 @@ describe("Assistant workspace presentation", () => {
     const plan = { id: "plan_qa", turnId: "turn_qa", action: "quotes.create_draft", status: "awaiting_confirmation", planVersion: 2, riskLevel: "high", confirmationAvailable: true, preview: { summary: "One QA draft Quote", sideEffects: [{ description: "Create one draft Quote" }] }, missingInformation: [], cancellationAvailable: true };
     const onCreatePlan = jest.fn(async () => undefined);
     const restored = render([proposal], { executionPlans: { turn_qa: { turnId: "turn_qa", plan, confirmationToken: null } }, onCreatePlan });
-    expect(restored.container.textContent).toContain("Status: awaiting_confirmation");
+    expect(restored.container.textContent).toContain("Status: awaiting confirmation");
     expect(restored.container.textContent).toContain("Resume GO review");
     expect(restored.container.textContent).not.toContain("Review draft quote plan");
     act(() => restored.container.querySelector("button")?.click());

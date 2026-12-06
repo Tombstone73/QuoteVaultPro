@@ -15,6 +15,7 @@ import {
 } from "@shared/schema";
 import type { AssistantContextEnvelope, AssistantStructuredCard } from "@shared/assistantContracts";
 import { bindNativeReviewCards } from '../services/assistant/execution/nativeOperationReview';
+import { summarizeSavedNativeProposal } from '@shared/nativeReviewPresentation';
 import type {
   AssistantConversationDetailRecord,
   AssistantConversationRecord,
@@ -335,6 +336,8 @@ export class DrizzleAssistantRepository implements AssistantRepository {
         })
         .returning();
       persistenceStage = "insert_assistant_message";
+      const cards = bindNativeReviewCards(input.structuredCards ?? [], { ...input, turnId: turn.id });
+      const review = cards.find(card => card.kind === 'action_proposal' && card.plan?.action === 'native.reviewed_operation');
       const [assistantMessage] = await tx
         .insert(aiMessages)
         .values({
@@ -344,8 +347,8 @@ export class DrizzleAssistantRepository implements AssistantRepository {
           actorUserId: input.actor.userId,
           role: "assistant",
           sequence: nextSequence + 1,
-          content: input.response,
-          structuredCards: bindNativeReviewCards(input.structuredCards ?? [], { ...input, turnId: turn.id }),
+          content: (review?.kind === 'action_proposal' && summarizeSavedNativeProposal(review.plan)) || input.response,
+          structuredCards: cards,
           operatorEvidence: input.cleanEvidence,
           provider: input.provider ?? null,
           model: input.model ?? null,

@@ -1,6 +1,8 @@
 import * as React from "react";
 import { AlertTriangle } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { presentNativeReview, type NativeReviewPresentation } from '@shared/nativeReviewPresentation';
+import { NativeReviewDetails } from './NativeReviewDetails';
 import { isPurchasingCommand, purchasingCommandNames } from "@shared/purchasingAssistantCommands";
 
 type UnknownRecord = Record<string, unknown>;
@@ -22,6 +24,7 @@ const genericActionCommands = new Set([
 ] as const);
 
 export type GenericActionProposal = {
+  review?: NativeReviewPresentation;
   turnId: string; command: string; humanAction: string; title: string; summary: string | null;
   sourceLinks: SourceLink[]; affectedEntities: Array<{ label: string; href: string | null }>;
   parameters: Array<{ label: string; value: string }>; riskLevel: string | null; warnings: string[];
@@ -55,15 +58,15 @@ function affected(value: UnknownRecord | null, sourceLinks: SourceLink[]) {
 
 export function toGenericActionProposal(card: unknown, supportingCards: unknown[] = []): GenericActionProposal | null {
   const cardRecord = record(card); if (!cardRecord || text(cardRecord.kind) !== "action_proposal") return null;
-  const proposal = record(cardRecord.proposal) ?? record(cardRecord.plan) ?? cardRecord;
-  const command = text(proposal.action); const turnId = text(proposal.turnId) ?? text(cardRecord.turnId);
+  const stored = record(cardRecord.plan), hydrated = record(cardRecord.proposal);
+  const proposal = stored?.action === 'native.reviewed_operation' ? stored : hydrated ?? stored ?? cardRecord;
+  const command = text(proposal.action); const turnId = text(proposal.turnId) ?? text(cardRecord.turnId) ?? text(hydrated?.turnId);
   if (command === 'native.reviewed_operation' && turnId && /^[a-f0-9]{64}$/.test(text(proposal.proposalFingerprint) ?? '')) {
     const operation = text(proposal.operation); const snapshot = record(proposal.snapshot);
     if (!operation || !snapshot || !record(snapshot.input) || !record(record(snapshot.preview)?.details)) return null;
-    const parameters = [{label: 'Input', value: JSON.stringify(snapshot.input)}, {label: 'Reviewed details', value: JSON.stringify(record(snapshot.preview)?.details)},
-      {label: 'Reviewed revision', value: String(snapshot.revision ?? '')},
-      ...(Array.isArray(snapshot.effects) ? snapshot.effects.filter((value): value is string => typeof value === 'string').map(value => ({label: 'Expected effect', value})) : [])];
-    return {turnId, command, humanAction: operation, title: operation, summary: text(record(snapshot.preview)?.summary), sourceLinks: [], affectedEntities: [], parameters, riskLevel: null, warnings: []};
+    const review = presentNativeReview(operation, snapshot);
+    if (!review) return null;
+    return {turnId, command, humanAction: review.title, title: review.title, summary: null, review, sourceLinks: [], affectedEntities: [], parameters: [], riskLevel: null, warnings: []};
   }
   if (!command || !turnId || !genericActionCommands.has(command as never)) return null;
   const sessionKey = command === "products.update_existing_product" ? "productId" : command.startsWith("materials.") ? "proposalFingerprint" : command.startsWith("customers.") || command.startsWith("contacts.") ? "crmIntakeSessionId" : command.startsWith("orders.") || command === "quotes.convert_to_order" ? "orderIntakeSessionId" : command.startsWith("production.") ? "productionIntakeSessionId" : command.startsWith("fulfillment.") ? "fulfillmentIntakeSessionId" : command.startsWith("billing.") ? "billingIntakeSessionId" : "paymentIntakeSessionId";
@@ -84,8 +87,9 @@ export function AssistantGenericActionProposalCard({ proposal, onCreatePlan, cre
     autoPrepareStarted.current = true;
     void onCreatePlan(proposal.turnId);
   }, [onCreatePlan, proposal.turnId]);
-  return <section className="mt-2 rounded-md border border-primary/25 bg-background/80 p-3 text-xs" aria-label={`Action proposal: ${proposal.command}`}>
-    <p className="font-semibold">{proposal.title}</p><p className="mt-1 text-muted-foreground">Command: {proposal.command}</p><p className="mt-1"><span className="font-medium">Action: </span>{proposal.humanAction}</p>
+  return <section className="mt-2 rounded-md border border-primary/25 bg-background/80 p-3 text-xs" aria-label={`Action proposal: ${proposal.title}`}>
+    <p className="font-semibold">{proposal.title}</p>
+    {proposal.review && <NativeReviewDetails review={proposal.review}/>}
     {proposal.summary ? <p className="mt-2 text-muted-foreground">{proposal.summary}</p> : null}{proposal.riskLevel ? <p className="mt-2"><span className="font-medium">Risk: </span>{proposal.riskLevel}</p> : null}
     {proposal.affectedEntities.length ? <div className="mt-2"><p className="font-medium">Affected records</p><ul className="mt-1 space-y-1">{proposal.affectedEntities.map((entity) => <li key={`${entity.label}-${entity.href ?? ""}`}>{entity.href ? <a className="text-primary underline-offset-2 hover:underline" href={entity.href}>{entity.label}</a> : entity.label}</li>)}</ul></div> : null}
     {proposal.parameters.length ? <dl className="mt-2 grid gap-1 sm:grid-cols-2">{proposal.parameters.map((parameter) => <div key={`${parameter.label}-${parameter.value}`}><dt className="inline font-medium">{parameter.label}: </dt><dd className="inline">{parameter.value}</dd></div>)}</dl> : null}
