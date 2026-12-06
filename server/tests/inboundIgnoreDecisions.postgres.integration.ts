@@ -1,0 +1,95 @@
+import {randomUUID} from 'node:crypto';
+import {appendFileSync} from 'node:fs';
+import {beforeAll,afterAll,test,expect} from '@jest/globals';
+import {eq} from 'drizzle-orm';
+import request from 'supertest';
+import * as s from '@shared/schema';
+import {resolveOrganizationRoleAuthority} from '@shared/organizationRoleAuthority';
+import {pool,db} from '../db';
+import {registerRoutes} from '../routes';
+import {staffOperationsFor} from '../operations';
+import {createCleanCapabilityGateway} from '../services/assistant/cleanCapabilityGateway';
+import {inboundOrdersRepository as records} from '../storage/inboundOrders.repo';
+import {nativeSiteWitness} from './helpers/nativeSiteWitness';
+import {dispatchNativeGoFixture} from './helpers/nativeGoFixture';
+
+const w=nativeSiteWitness(),app=w.app,api=request(app),registry=staffOperationsFor(app);
+const gateway=createCleanCapabilityGateway({vision:false,staffOperations:registry});
+let user:string;
+beforeAll(async()=>{
+  app.use((req,_res,next)=>{Object.assign(req,{user:{id:user,accountType:'INTERNAL_USER'},isAuthenticated:()=>true});next();});
+  const stack=app._router.stack,start=stack.length;
+  await registerRoutes(app);
+  // Keep production route handlers/guards; replace only session deserialization.
+  stack.splice(start,stack.length-start,...stack.slice(start).filter((l:any)=>l.route||l.handle?.stack));
+});
+afterAll(()=>pool.end());
+const cases:Array<[string,Array<'sender_email_exact'|'sender_domain'|'subject_exact'>]>=[['ignore_once',[]],['ignore_sender',['sender_email_exact']],['ignore_domain',['sender_domain']],['ignore_subject',['subject_exact']],['ignore_sender_subject',['sender_email_exact','subject_exact']]];
+test.each(cases)('original staff ignore and reviewed GO: %s',async(action,types)=>{
+  const org=randomUUID(),outside=randomUUID();user=randomUUID();
+  await db.insert(s.organizations).values([org,outside].map(id=>({id,slug:id,name:'Ignore fixture'})));
+  await db.insert(s.users).values({id:user,email:`${user}@example.invalid`});
+  await db.insert(s.userOrganizations).values({userId:user,organizationId:org,role:'owner',isDefault:true});
+  await db.insert(s.organizationAiSettings).values({orgId:org,isEnabled:true,assistantEnabled:true});
+  const actor={userId:user,organizationId:org,organizationRole:'owner',permissions:[...resolveOrganizationRoleAuthority('owner').grants]};
+  const raw={sender:{email:'Sender@Example.Invalid'},subject:'Fixture order'},note='Reviewed synthetic evidence';
+  const [r,foreign]=await db.insert(s.inboundOrderRecords).values([org,outside].map(organizationId=>({organizationId,sourceType:'email' as const,rawPayloadJson:raw,status:'needs_review' as const,requiresHumanDecision:true}))).returning();
+  const [file]=await db.insert(s.inboundOrderFiles).values({organizationId:org,inboundRecordId:r.id,sourceFilename:'fixture.pdf',checksum:'synthetic',providerAttachmentId:'fixture-only'}).returning();
+  const {fingerprint,record:before}=await records.getEvidenceState(org,r.id);
+  const op=`inbound.${action}`,args={inboundRecordId:r.id,note,expectedEvidenceFingerprint:fingerprint},http=(id=r.id,fp=fingerprint)=>api.post(`/api/inbound-orders/${id}/ignore`).send({action,note,expectedEvidenceFingerprint:fp});
+  const rules=()=>db.select().from(s.inboundEmailIgnoreRules).where(eq(s.inboundEmailIgnoreRules.organizationId,org)).orderBy(s.inboundEmailIgnoreRules.ruleType);
+  const events=()=>records.listEvents(org,r.id);
+  const baseline=await events();
+  const unchanged=async()=>{
+    expect((await db.select().from(s.inboundOrderRecords).where(eq(s.inboundOrderRecords.id,r.id)))[0]).toEqual(before);expect(await events()).toEqual(baseline);
+    expect(await records.listFiles(org,r.id)).toEqual([file]);expect(await rules()).toEqual([]);
+  };
+  await http(foreign.id).expect(404);
+  const gatewayForeign=(await w.dispatch(actor,op,{...args,inboundRecordId:foreign.id})).status;expect(gatewayForeign).not.toBe('succeeded');
+  await http(r.id,'stale').expect(409);
+  const gatewayStale=(await w.dispatch(actor,op,{...args,expectedEvidenceFingerprint:'stale'})).status;expect(gatewayStale).not.toBe('succeeded');
+  expect((await db.select().from(s.inboundOrderRecords).where(eq(s.inboundOrderRecords.id,foreign.id)))[0]).toEqual(foreign);await unchanged();
+  const values={sender_email_exact:'sender@example.invalid',sender_domain:'example.invalid',subject_exact:'Fixture order'};
+  const verify=async()=>{
+    const record=await records.getRecord(org,r.id),applied=await rules();
+    expect(record).toMatchObject({status:'ignored',reviewOutcome:'ignored',requiresHumanDecision:false,rawPayloadJson:raw});
+    expect(await records.listFiles(org,r.id)).toEqual([file]);
+    expect(applied.map(x=>[x.ruleType,x.ruleValue,x.enabled,x.createdByUserId,x.notes])).toEqual(types.map(t=>[t,values[t],true,user,note]));
+    const changed=(await events()).filter(e=>!baseline.some(b=>b.id===e.id));
+    expect(changed).toHaveLength(1);
+    const [event]=changed;
+    expect(event).toMatchObject({organizationId:org,inboundRecordId:r.id,actorType:'user',actorUserId:user,fromStatus:before.status,toStatus:'ignored',eventType:'review.ignored',message:note});
+    expect(event.metadataJson).toEqual({action,evidenceFingerprint:fingerprint,orderId:null,resolutionKind:'dismissed',ruleIds:applied.map(x=>x.id),rules:applied.map(x=>({id:x.id,ruleType:x.ruleType,ruleValue:x.ruleValue,created:true}))});
+    return {rules:applied.map(x=>[x.ruleType,x.ruleValue]),event:event.eventType,status:record!.status};
+  };
+  const browser=await http().expect(200);expect(browser.body.data.record.id).toBe(r.id);
+  const native=await verify();
+  for(const e of await events())if(!baseline.some(b=>b.id===e.id))await db.delete(s.inboundOrderEvents).where(eq(s.inboundOrderEvents.id,e.id));
+  await db.delete(s.inboundEmailIgnoreRules).where(eq(s.inboundEmailIgnoreRules.organizationId,org));
+  await db.update(s.inboundOrderRecords).set(before).where(eq(s.inboundOrderRecords.id,r.id));await unchanged();
+  const resolveConflict='disable_conflicting_rule' as const;
+  let resolved=false;
+  if(action==='ignore_sender'){
+    const stale=await dispatchNativeGoFixture(app,gateway,actor,op,{...args,resolveConflict});
+    const [trust]=await db.insert(s.inboundEmailTrustRules).values({organizationId:org,ruleType:'sender_email_exact',ruleValue:values.sender_email_exact,createdByUserId:user}).returning();
+    const trustEnabled=async()=>(await db.select().from(s.inboundEmailTrustRules).where(eq(s.inboundEmailTrustRules.id,trust.id)))[0].enabled;
+    await http().expect(409);expect((await w.dispatch(actor,op,args)).status).not.toBe('succeeded');
+    const staleGo=await stale.go();expect(staleGo.status===409 || staleGo.body?.data?.result?.status==='rejected').toBe(true);
+    expect(await trustEnabled()).toBe(true);await unchanged();
+    await api.post(`/api/inbound-orders/${r.id}/ignore`).send({action,note,expectedEvidenceFingerprint:fingerprint,resolveConflict}).expect(200);
+    expect(await trustEnabled()).toBe(false);expect(await verify()).toEqual(native);
+    for(const e of await events())if(!baseline.some(b=>b.id===e.id))await db.delete(s.inboundOrderEvents).where(eq(s.inboundOrderEvents.id,e.id));
+    await db.delete(s.inboundEmailIgnoreRules).where(eq(s.inboundEmailIgnoreRules.organizationId,org));
+    await db.update(s.inboundOrderRecords).set(before).where(eq(s.inboundOrderRecords.id,r.id));
+    await db.update(s.inboundEmailTrustRules).set({enabled:true}).where(eq(s.inboundEmailTrustRules.id,trust.id));
+    resolved=true;
+  }
+  const plan=await dispatchNativeGoFixture(app,gateway,actor,op,resolved?{...args,resolveConflict}:args);await unchanged();
+  const bad=await plan.go({confirmationToken:'invalid'});expect(bad.status).toBeGreaterThanOrEqual(400);await unchanged();
+  const go=await plan.go().expect(200);expect(go.body.data.result.status).toBe('succeeded');
+  const reviewed=await verify();expect(reviewed).toEqual(native);
+  if(resolved)expect((await db.select().from(s.inboundEmailTrustRules).where(eq(s.inboundEmailTrustRules.organizationId,org))).map(t=>t.enabled)).toEqual([false]);
+  const committed=await events(),committedRules=await rules();await plan.go().expect(200);
+  expect(await events()).toEqual(committed);expect(await rules()).toEqual(committedRules);expect(await verify()).toEqual(native);
+  if(process.env.PH_IGNORE_OUTPUT)appendFileSync(process.env.PH_IGNORE_OUTPUT,JSON.stringify({semanticId:`intake.review_state.ignore.${action}`,transport:'POST /api/inbound-orders/:id/ignore',operation:op,native,reviewed,fileRowsPreserved:1,nativeForeign:404,nativeStale:409,gatewayForeign,gatewayStale,invalidConfirmation:bad.status,replayedWithoutMutation:true,...(resolved?{unreviewedTrustConflictDenied:true,reviewedTrustRuleDisabled:true}:{})})+'\n');
+},90000);

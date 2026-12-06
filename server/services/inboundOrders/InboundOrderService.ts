@@ -1172,7 +1172,7 @@ function getInboundRecordSubject(record: InboundOrderRecord): string | null {
   ]) ?? record.externalReference ?? null;
 }
 
-function getIgnoreRuleRequestsForAction(
+export function getIgnoreRuleRequestsForAction(
   record: InboundOrderRecord,
   action: InboundOrderIgnoreAction,
 ): Array<{ ruleType: InboundEmailIgnoreRuleType; ruleValue: string }> {

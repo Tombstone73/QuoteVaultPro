@@ -16,7 +16,7 @@ import type { inboundEmailMailboxSettingsService } from '../inboundEmailMailboxS
 import { fingerprintInboundEmailEvidence } from './inboundEmailEvidenceFingerprint';
 import { inboundOrderListQuerySchema, manualInboundOrderCreateSchema, inboundOrderStatusUpdateSchema, normalizeInboundOrderStatusForStorage, inboundOrderManualDraftSchema } from '@shared/inboundOrdersApi';
 import { inboundIsPending } from '@shared/inboundAccountability';
-import { InboundOrderService, isUnsafeForArtworkClassification } from './InboundOrderService';
+import { InboundOrderService, isUnsafeForArtworkClassification, getIgnoreRuleRequestsForAction, inboundEmailRuleKindsConflict, normalizeInboundEmailIgnoreRuleValue } from './InboundOrderService';
 import { inboundAttachmentClassificationValues } from '@shared/inboundAttachmentClassification';
 import { InboundEmailProcessingRepository } from '../../storage/inboundEmailProcessing.repo';
 import { InboundOrdersRepository } from '../../storage/inboundOrders.repo';
@@ -35,7 +35,7 @@ import { inboundGmailAcknowledgements as ackJobs, type InboundOrderParseAttempt,
 import { eligibleForAutomaticInboundDraft } from '@shared/inboundEmailProcessing';
 import { InboundEmailMailboxSettingsService } from '../inboundEmailMailboxSettingsService';
 import { boundedStaffDocument } from '../../operations/boundedStaffDocument';
-import { inboundOrderReviewedLineItemSchema } from '@shared/inboundOrdersApi';
+import { inboundOrderReviewedLineItemSchema, inboundOrderIgnoreActionSchema } from '@shared/inboundOrdersApi';
 import { inboundAttachmentClassificationRuleMatchTypeSchema } from '@shared/schema';
 import { staffBatchReceipt } from '../../operations/staffBatchReceipt';
 
@@ -236,16 +236,31 @@ export function registerInboundStaffOperations(app:Express, deps:{service:typeof
       const details={recordId:row.id,action:i.action,snapshot:i.expectedSnapshotId,fingerprint,files:attachments.map(f=>({id:f.id,filename:f.sourceFilename,status:f.status}))};return {summary:'Prepare the manual inbound review draft',details,revision:revision([details,row.updatedAt])};},
     execute:(a,{inboundRecordId,...input},tx)=>onTransaction(tx).prepareManualReviewDraft({organizationId:a.organizationId,inboundRecordId,actorUserId:a.userId,input})}));
   const disposition=record.extend({expectedEvidenceFingerprint:z.string().trim().min(1).max(100).optional(),note:z.string().trim().max(2000).optional()});
-  for(const action of ['ignore_once','remove_from_queue'] as const){
-    registry.register(defineStaffProtected({...policy,id:`inbound.${action}`,version:'1',description:action==='ignore_once'?'Ignore this submission only, without adding a sender rule.':'Remove this submission from the queue without deleting the email or evidence.',
-      transports:action==='ignore_once'?[{method:'POST',path:prefix+'/:id/ignore'}]:[{method:'DELETE',path:prefix+'/:id'}],input:disposition,
-      effects:['Change the queue disposition, preserve source files and staff history, and reconcile eligible import jobs'],preview:async(a,i,tx)=>{
+  for(const action of [...inboundOrderIgnoreActionSchema.shape.action.options,'remove_from_queue'] as const){
+    const remove=action==='remove_from_queue', persistent=!remove && action!=='ignore_once';
+    registry.register(defineStaffProtected({...policy,id:`inbound.${action}`,version:'1',description:remove?'Remove this submission from the queue without deleting the email or evidence.':persistent?`Ignore the submission and apply ${action.slice(7).replaceAll('_',' and ')} rules to future inbound mail.`:'Ignore this submission only, without adding a sender rule.',
+      transports:remove?[{method:'DELETE',path:prefix+'/:id'}]:[{method:'POST',path:prefix+'/:id/ignore'}],input:remove?disposition:inboundOrderIgnoreActionSchema.omit({action:true}).extend(record.shape).strict(),
+      effects:['Change the queue disposition, preserve source files and staff history, and reconcile eligible import jobs',...(persistent?['Apply the reviewed rules to future mail and disable a conflicting trust rule only when explicitly selected']:[])],preview:async(a,i,tx)=>{
         const {row,attachments,fingerprint}=await recordedEvidence(a.organizationId,i.inboundRecordId,tx);
         if(!inboundIsPending(row)&&(row.createdQuoteId||row.createdOrderId||row.status==='submitted'))throw new StaffOperationError(409,'Converted record cannot be dismissed');
         if(row.sourceType==='email'&&(fingerprint!==i.expectedEvidenceFingerprint||row.normalizedPayloadJson?.evidenceFingerprint!==fingerprint))throw new StaffOperationError(409,'Refresh and review the current evidence');
-        const details={recordId:row.id,from:row.status,reference:row.externalReference,action,note:i.note??null,attachments:attachments.map(f=>({id:f.id,filename:f.sourceFilename})),fingerprint};
-        return {summary:`${action==='ignore_once'?'Ignore':'Remove from queue'}: ${row.externalReference??row.id}`,details,revision:revision([details,row.updatedAt,row.normalizedPayloadJson])};
-      },execute:async(a,i,tx)=>{const svc=onTransaction(tx),args={...i,organizationId:a.organizationId,actorUserId:a.userId};const d=action==='ignore_once'?await svc.applyIgnoreAction({...args,action}):await svc.deleteQueueRecord(args);return {id:d.record.id,status:d.record.status};}}));
+        const rules=[];
+        if(persistent){
+          const svc=tx?onTransaction(tx):deps.service, scope={organizationId:a.organizationId};
+          const [ignore,trust]=await Promise.all([svc.listEmailIgnoreRules(scope),svc.listEmailTrustRules(scope)]);
+          for(const {ruleType,ruleValue:raw} of getIgnoreRuleRequestsForAction(row,action)){
+            const ruleValue=normalizeInboundEmailIgnoreRuleValue(ruleType,raw);
+            const existing=ignore.find(r=>r.ruleType===ruleType && r.ruleValue===ruleValue);
+            if(existing && !existing.enabled)throw new StaffOperationError(409,'Edit the existing disabled ignore rule first');
+            const conflict=existing?undefined:trust.find(r=>r.enabled && inboundEmailRuleKindsConflict(ruleType,ruleValue,r.ruleType,r.ruleValue));
+            if(conflict && !('resolveConflict' in i && i.resolveConflict==='disable_conflicting_rule'))throw new StaffOperationError(409,'Review the conflicting trust rule before ignoring');
+            rules.push({ruleType,ruleValue,reuse:existing?.id??null,disableTrustRule:conflict?{id:conflict.id,ruleType:conflict.ruleType,ruleValue:conflict.ruleValue}:null});
+          }
+          if(!rules.length)throw new StaffOperationError(400,'No value was available for this ignore rule');
+        }
+        const details={recordId:row.id,from:row.status,reference:row.externalReference,action,note:i.note??null,...(persistent?{rules}:{}),attachments:attachments.map(f=>({id:f.id,filename:f.sourceFilename})),fingerprint};
+        return {summary:`${remove?'Remove from queue':'Ignore'}: ${row.externalReference??row.id}${rules.length?' and apply '+rules.map(r=>`${r.ruleType}: ${r.ruleValue}`).join('; '):''}`,details,revision:revision([details,row.updatedAt,row.normalizedPayloadJson])};
+      },execute:async(a,i,tx)=>{const svc=onTransaction(tx),args={...i,organizationId:a.organizationId,actorUserId:a.userId};const d=remove?await svc.deleteQueueRecord(args):await svc.applyIgnoreAction({...args,action});return {id:d.record.id,status:d.record.status};}}));
   }
   registry.register(defineStaffProtected({...policy,id:'inbound.set_status',version:'1',description:'Change native Phase 1 review status; do not convert an Order or Quote.',transports:[{method:'PATCH',path:prefix+'/:id/status'}],input:inboundOrderStatusUpdateSchema.extend(record.shape).strict(),effects:['Update review status and staff event, and reconcile current evidence'],
     preview:async(a,i,tx)=>{const {row,fingerprint}=await recordedEvidence(a.organizationId,i.inboundRecordId,tx),to=normalizeInboundOrderStatusForStorage(i.status);
