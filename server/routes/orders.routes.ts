@@ -216,7 +216,7 @@ import { storageApplicationService } from "../services/storage/StorageApplicatio
 import { canonicalFileReadResolver } from "../services/storage/CanonicalFileReadResolver";
 import { deleteStoredObjectKeysIfUnreferenced } from "../services/storage/storageReferenceGuard";
 import { fileDerivativeRepository } from "../storage/fileDerivative.repo";
-import { materialReorderReceiveSchema, registerInventoryOperations } from '../operations/inventory';
+import { materialReorderReceiveSchema, registerInventoryOperations, toPublicMaterial } from '../operations/inventory';
 import { boundedStaffDocument } from '../operations/boundedStaffDocument';
 import { InventoryRepository } from '../storage/inventory.repo';
 import { materialSourceInput, readMaterialCsv, stageMaterialCsv } from '../services/materialCsvSource';
@@ -282,20 +282,6 @@ function buildMaterialLinkWarning(ignoredProductIds: string[]) {
 
 // Retired material sell-price fields remain stored only as compatibility debt.
 // Material APIs deliberately do not expose or update them; PBV2 owns sell pricing.
-function toPublicMaterial(material: any) {
-    const {
-        unitOfMeasure: _migrationUnit,
-        sellPriceUnit: _retiredSellPriceUnit,
-        wholesalePriceUnit: _retiredWholesalePriceUnit,
-        wholesaleBaseRate: _retiredWholesaleBaseRate,
-        wholesaleMinCharge: _retiredWholesaleMinCharge,
-        retailBaseRate: _retiredRetailBaseRate,
-        retailMinCharge: _retiredRetailMinCharge,
-        ...publicMaterial
-    } = material;
-    return publicMaterial;
-}
-
 function toOperationalMaterialConfig(material: any) {
     return toPublicMaterial(material);
 }
@@ -1156,15 +1142,17 @@ async function snapshotCustomerData(
     customerId: string | null | undefined,
     contactId?: string | null,
     shippingMethod?: string | null,
-    shippingMode?: string | null
+    shippingMode?: string | null,
+    tx?: StaffOperationTransaction
 ): Promise<Record<string, any>> {
-    const [customer] = customerId ? await db.select().from(customers).where(and(
+    const executor = tx ?? db;
+    const [customer] = customerId ? await executor.select().from(customers).where(and(
         eq(customers.id, customerId), eq(customers.organizationId, organizationId)
     )).limit(1) : [];
 
     let contact = null;
     if (contactId) {
-        const [foundContact] = await db
+        const [foundContact] = await executor
             .select()
             .from(customerContacts as any)
             .where(and(eq((customerContacts as any).id, contactId), eq((customerContacts as any).organizationId, organizationId)))

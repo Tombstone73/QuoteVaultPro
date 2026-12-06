@@ -1134,7 +1134,7 @@ export async function createInvoiceFromOrderInTransaction(
       order,
       actorUserId: userId,
     }) : null;
-    const lineItems = supplemental ? [] : await tx.select().from(orderLineItems).where(scopedOrderLine(orderId, organizationId));
+    const lineItems = supplemental ? [] : await tx.select().from(orderLineItems).where(scopedOrderLine(orderId, organizationId)).orderBy(asc(orderLineItems.sortOrder), asc(orderLineItems.id));
 
     // New-style Orders carry a frozen Job Number. The first Invoice has no
     // suffix; later independent invoices use the next ordinal. The per-order
@@ -1389,13 +1389,13 @@ export async function synchronizeOrderBackedInvoiceFromOrderInTransaction(
     return { status: "not_editable" as const, invoiceId: invoice.id,
       reason: "This Invoice is locked and cannot be rewritten by a fulfillment method change." };
   }
-  const lineItems = await tx.select().from(orderLineItems).where(scopedOrderLine(order.id, input.organizationId));
+  const lineItems = await tx.select().from(orderLineItems).where(scopedOrderLine(order.id, input.organizationId)).orderBy(asc(orderLineItems.sortOrder), asc(orderLineItems.id));
   const snapshot = buildOrderInvoiceFinancialSnapshot(order, lineItems);
   // Replace the persisted live snapshot from the same billable projection
   // that produced the header. Do not leak retained operational history into
   // customer-facing Invoice rows.
   const desiredRows = buildInvoiceLineItemSnapshots(invoice.id, snapshot.billablePricedLineItems);
-  const existingRows = await tx.select().from(invoiceLineItems).where(scopedInvoiceLine(invoice.id, input.organizationId)).orderBy(asc(invoiceLineItems.sortOrder), asc(invoiceLineItems.id));
+  const existingRows = await tx.select().from(invoiceLineItems).where(scopedInvoiceLine(invoice.id, input.organizationId)).orderBy(asc(invoiceLineItems.sortOrder), asc(invoiceLineItems.orderLineItemId), asc(invoiceLineItems.id));
   const lineSnapshotsChanged = JSON.stringify(existingRows.map(invoiceSnapshotComparable)) !== JSON.stringify(desiredRows.map(invoiceSnapshotComparable));
   if (input.requireDiscountParity || input.requireShippingOnlyParity) {
     const [paymentRows, creditApplications, sourceCredits, refunds] = await Promise.all([

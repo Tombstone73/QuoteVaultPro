@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { and, eq, inArray } from 'drizzle-orm';
 import { z } from 'zod';
 import { insertPurchaseOrderSchema, insertPurchaseOrderLineItemSchema, updatePurchaseOrderSchema, materials, orders, purchaseOrders, purchaseOrderLineItems, purchaseOrderPayments, purchaseOrderVendorDocuments, purchaseOrderRevisions, vendors } from '@shared/schema';
-import { actualPurchaseCostSchema, purchaseQuantity, purchaseOtherChargeSchema, purchaseAllocationSchema, receivablePurchaseOrderStatuses } from '@shared/purchaseOrderWorkflow';
+import { actualPurchaseCostSchema, otherPurchaseChargeKey, purchaseQuantity, purchaseOtherChargeSchema, purchaseAllocationSchema, receivablePurchaseOrderStatuses } from '@shared/purchaseOrderWorkflow';
 import { canRecordPurchaseOrderPayment, recordPurchaseOrderPaymentSchema, voidPurchaseOrderPaymentSchema } from '@shared/purchaseOrderPayments';
 import { hasAdminOrOwnerOperationalRole } from '@shared/roleAccess';
 import { formatNormalizedMaterialCost } from '@shared/materialVendorCost';
@@ -95,6 +95,47 @@ async function state(actor: Actor, input: {purchaseOrderId?: string; paymentId?:
   return {purchaseOrder: po && {id: po.id,number: po.poNumber,status: po.status,version: po.version,total: po.grandTotal}, vendor,order,materials:stock,payments,lines,receipt,affectedStock,statusAfter};
 }
 
+type PoDetail = NonNullable<Awaited<ReturnType<AccountingRepository['getPurchaseOrderWithLines']>>>;
+type PoListRow = Awaited<ReturnType<AccountingRepository['getPurchaseOrders']>>[number];
+
+// Select scalar leaves only. Never copy a JSON object, including one in a legacy snapshot,
+// by selecting its parent key. Dates are serialized the same way as in native HTTP.
+function scalarFields(row:object, ...keys:string[]) {
+  return Object.fromEntries(keys.flatMap(key=>{
+    const value=(row as Record<string,unknown>)[key];
+    return value===null || typeof value==='string' || typeof value==='number' || typeof value==='boolean' || value instanceof Date ? [[key,value]] : [];
+  }));
+}
+const chargeView=(c:object)=>scalarFields(c,'id','description','amount','allocatable');
+function poHeader(p:PoListRow|PoDetail) {
+  return {...scalarFields(p,'id','poNumber','vendorId','relatedOrderId','status','issueDate','expectedDate','receivedDate','version','revision','itemSummary',
+    'subtotal','shippingTotal','taxTotal','grandTotal','originalTotal','actualTotal','actualProvisional','expectedTaxProvisional','paymentTerms','paymentMethod'),
+    vendor:p.vendor && scalarFields(p.vendor,'id','name'),relatedOrder:p.relatedOrder && scalarFields(p.relatedOrder,'id','orderNumber','displayNumber','jobNumber'),
+    otherCharges:p.otherCharges.map(chargeView)};
+}
+function detailView(p:PoDetail) {
+  const landed=(v:PoDetail['expectedLandedCosts']|PoDetail['actualLandedCosts'])=>v && ({...scalarFields(v,'error','eligibleTotal','allocatedTotal','unallocatedTotal','final'),
+    lines:v.lines.map(l=>scalarFields(l,'index','amount','purchaseUnitCost','inventoryUnitCost'))});
+  const costKeys=new Set(['freight','tax',...p.lineItems.map(l=>l.id),...p.otherCharges.map(c=>otherPurchaseChargeKey(c.id)),
+    ...(p.originalCharges?.otherCharges??[]).map(c=>otherPurchaseChargeKey(c.id))]);
+  return {...poHeader(p),...scalarFields(p,'notes'),
+    vendor:p.vendor && scalarFields(p.vendor,'id','name','email','salesRepName','salesRepEmail'),
+    relatedOrder:p.relatedOrder && scalarFields(p.relatedOrder,'id','orderNumber','displayNumber','jobNumber','customerName','status','state','primaryDescription','dueDate','createdAt','poNumber','label'),
+    lineItems:p.lineItems.map(l=>scalarFields(l,'id','materialId','description','vendorSku','quantityOrdered','quantityReceived','inventoryUnitsPerPurchaseUnit','purchaseUnit','manualLandedAmount','unitCost','lineTotal','notes')),
+    originalLines:p.originalLines && p.originalLines.map(l=>scalarFields(l,'id','quantityOrdered','unitCost','lineTotal')),
+    originalCharges:p.originalCharges && {...scalarFields(p.originalCharges,'shippingTotal','taxTotal','expectedTaxProvisional'),otherCharges:p.originalCharges.otherCharges.map(chargeView)},
+    actualCosts:Object.fromEntries(Object.entries(p.actualCosts).filter(([key])=>costKeys.has(key)).map(([key,c])=>[key,scalarFields(c,'quantity','unitCost','total','final')])),
+    landedCostAllocation:p.landedCostAllocation && scalarFields(p.landedCostAllocation,'method','includeFreight'),
+    expectedLandedCosts:landed(p.expectedLandedCosts),actualLandedCosts:landed(p.actualLandedCosts),
+    revisions:p.revisions.map(r=>scalarFields(r,'revision','source','reason','actorId','createdAt','total')),
+    timeline:p.timeline.map(event=>{
+      const next=event.newValues;
+      const revision=next && typeof next==='object' && 'revision' in next ? next.revision : undefined;
+      return {...scalarFields(event,'id','actionType','description','createdAt','userId','userName'),
+        ...(typeof revision==='number' && Number.isSafeInteger(revision) && {newValues:{revision}})};
+    })};
+}
+
 export function registerPurchaseOrderOperations(app: Express) {
   const registry = staffOperationsFor(app);
   const repo = new AccountingRepository();
@@ -127,19 +168,12 @@ export function registerPurchaseOrderOperations(app: Express) {
     const reduced=rows.map(poSummary);
     return remembered(purchaseOrderSearchResultSchema.parse({page,nextPage:rows.length>limit?page+1:null,purchaseOrders:reduced.slice(0,limit)}),reduced);
   },false,snapshot(async(a,ids)=>(await repo.getPurchaseOrders(a.organizationId,undefined,ids)).map(poSummary)));
-  read('purchase_orders.list','/api/purchase-orders','List purchase orders with staff filters. Payment instructions stay in the staff editor.',z.object({vendorId:id.optional(),status:z.string().optional(),search:z.string().optional(),startDate:z.string().optional(),endDate:z.string().optional()}).strict(),(a,i)=>repo.getPurchaseOrders(a.organizationId,i),false,undefined,rows=>rows.map(({paymentInstructions,...row})=>row));
+  read('purchase_orders.list','/api/purchase-orders','List purchase orders with staff filters. Open the authorized purchase order detail to view private payment instructions.',z.object({vendorId:id.optional(),status:z.string().optional(),search:z.string().optional(),startDate:z.string().optional(),endDate:z.string().optional()}).strict(),(a,i)=>repo.getPurchaseOrders(a.organizationId,i),false,undefined,rows=>rows.map(poHeader));
   read('purchase_orders.related_orders','/api/purchase-orders/related-orders/search','Find eligible related jobs and orders.',z.object({query:z.string().optional(),limit:z.number().optional(),recent:z.boolean().optional()}).strict(),(a,i)=>repo.searchPurchaseOrderRelatedOrders(a.organizationId,i));
-  registry.register(defineStaffRead({id:'purchase_orders.detail',description:'Read a purchase order, its lines, revisions and timeline. Private payment instructions and raw audit snapshots stay in the staff editor.',input:target,transports:[{method:'GET',path:'/api/purchase-orders/:id'}],available:()=>true,authorize:()=>{},
+  registry.register(defineStaffRead({id:'purchase_orders.detail',description:'Read a purchase order, its lines, revisions and timeline. Use the authenticated detail link for private payment instructions and raw audit snapshots.',input:target,transports:[{method:'GET',path:'/api/purchase-orders/:id'}],available:()=>true,authorize:()=>{},
     read:(a,i)=>repo.getPurchaseOrderWithLines(a.organizationId,i.purchaseOrderId),recordLink:data=>{const {id,poNumber}=data as {id:string;poNumber:string};return {entityId:id,label:poNumber,href:`/purchase-orders/${encodeURIComponent(id)}`};},
     projectForDispatch:(_,data)=>{
-    const po=data as Awaited<ReturnType<typeof repo.getPurchaseOrderWithLines>>;
-    if(!po) return null;
-    const {paymentInstructions,timeline,...detail}=po;
-    return {...detail,timeline:timeline.map(({id,actionType,description,createdAt,userId,userName,newValues})=>{
-      // Email acceptance is displayed by revision. Never relay the raw envelope or historical PO snapshots.
-      const revision=newValues && typeof newValues==='object' && 'revision' in newValues ? newValues.revision : undefined;
-      return {id,actionType,description,createdAt,userId,userName,...(typeof revision==='number' && Number.isSafeInteger(revision) && {newValues:{revision}})};
-    })};
+    return data ? detailView(data as PoDetail) : null;
   }}));
   read('purchase_orders.payments','/api/purchase-orders/:id/payments','Read recorded payment history and balance.',target,(a,i)=>repo.getPurchaseOrderPayments(a.organizationId,i.purchaseOrderId));
   read('purchase_orders.vendor_documents','/api/purchase-orders/:id/vendor-documents','List linked supplier documents and their references without original file bytes.',target,(a,i)=>listVendorDocuments(a.organizationId,i.purchaseOrderId),true);

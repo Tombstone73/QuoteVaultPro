@@ -110,6 +110,15 @@ test('real pricing and knowledge factories: registry calls through to tenant-sco
   assert.equal(observed.mock.calls[2].arguments[0],'knowledge.list');
 });
 
+test('upstream stock and quote reads preserve operational facts without retired prices or payer accounts',async()=>{
+  const {httpReadParity}=await import('./http-read-parity');
+  const {registerRoutes}=await import('../../server/routes');
+  const app=express();await registerRoutes(app);
+  for(const id of ['inventory.lowStock','quotes.admin_list']){
+    const [result]=await httpReadParity(app,id);assert.equal(result.passed,true,result.error);
+  }
+});
+
 test('paired HTTP proof rejects identical JSON from bypass and gateway-only projection drift',async(t)=>{
   const {httpReadParity}=await import('./http-read-parity');
   const {registerRoutes}=await import('../../server/routes');

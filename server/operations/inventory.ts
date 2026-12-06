@@ -10,6 +10,10 @@ import { buildManualInventoryAdjustment, transitionMaterialReorderRequest } from
 import { defineStaffProtected, defineStaffRead, StaffOperationError, type StaffOperationRegistry, type StaffOperationActor, type StaffOperationTransaction } from './index';
 
 const id = z.string().min(1);
+export function toPublicMaterial(material: any) {
+  const { unitOfMeasure, sellPriceUnit, wholesalePriceUnit, wholesaleBaseRate, wholesaleMinCharge, retailBaseRate, retailMinCharge, ...publicMaterial } = material;
+  return publicMaterial;
+}
 export const materialReorderReceiveSchema = z.object({ receivedQuantity: z.coerce.number().positive(), notes: z.string().trim().optional() });
 const materialTarget = z.object({ materialId: id }).strict();
 const admin = (actor: StaffOperationActor) => actor.organizationRole === 'admin' || actor.organizationRole === 'owner';
@@ -69,7 +73,7 @@ export function registerInventoryOperations(registry: StaffOperationRegistry) {
   registry.register(defineStaffRead({ id: 'inventory.orderUsage', description: 'Read materials used on an organization order', transports: [{ method: 'GET', path: '/api/orders/:id/material-usage' }],
     input: z.object({ orderId: id }).strict(), available: () => true, authorize: () => {}, read: (a, i) => usage(a.organizationId, i) }));
   registry.register(defineStaffRead({ id: 'inventory.lowStock', description: 'List low-stock material alerts', transports: [{ method: 'GET', path: '/api/materials/low-stock' }],
-    input: z.object({}).strict(), available: () => true, authorize: () => {}, read: actor => inventory.getMaterialLowStockAlerts(actor.organizationId) }));
+    input: z.object({}).strict(), available: () => true, authorize: () => {}, read: async actor => (await inventory.getMaterialLowStockAlerts(actor.organizationId)).map(toPublicMaterial) }));
   registry.register(defineStaffRead({ id: 'inventory.reorders', description: 'List material reorder requests', transports: [{ method: 'GET', path: '/api/material-reorder-requests' }],
     input: z.object({}).strict(), available: () => true, authorize: () => {}, read: actor => inventory.listMaterialReorderRequests(actor.organizationId) }));
   registry.register(defineStaffRead({ id: 'inventory.adjustments', description: 'Read the movement history for a material', transports: [{ method: 'GET', path: '/api/materials/:id/adjustments' }],

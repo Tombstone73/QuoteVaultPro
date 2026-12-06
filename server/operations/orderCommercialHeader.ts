@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 import { and, eq, sql } from 'drizzle-orm';
 import { z } from 'zod';
-import { customers, customerContacts, invoices, orders, orderAuditLog, users } from '@shared/schema';
+import { customers, customerContacts, invoices, orders, orderAuditLog, orderLineItems, users } from '@shared/schema';
+import { scopedOrderLine } from '../lib/financialRepairTenantScope';
 import { classifyTerminalOrderPatch } from '@shared/terminalOrderEditPolicy';
 import { isCanceledOrder } from '@shared/operationalState';
 import { hasAdminOrOwnerOperationalRole } from '@shared/roleAccess';
@@ -18,7 +19,7 @@ export const commercialFields=z.object({customerId:z.string().min(1).max(128).nu
 const inputSchema=z.object({orderId:z.string().min(1),changes:commercialFields}).strict();
 const restrictedInput=inputSchema.extend({changes:commercialFields.omit({discount:true,billingReadyPolicy:true})});
 type Input=z.infer<typeof inputSchema>;
-type Snapshot=(org:string,customer:string|null,contact:string|null,method?:string|null,mode?:string|null)=>Promise<Record<string,unknown>>;
+type Snapshot=(org:string,customer:string|null,contact:string|null,method?:string|null,mode?:string|null,tx?:StaffOperationTransaction)=>Promise<Record<string,unknown>>;
 
 async function checkTarget(actor:StaffOperationActor,{orderId,changes}:Input,tx?:StaffOperationTransaction){
   const q=(tx??db).select().from(orders).where(and(eq(orders.id,orderId),eq(orders.organizationId,actor.organizationId))).limit(1);
@@ -40,14 +41,22 @@ export function orderCommercialHeaderOperation(snapshotCustomer:Snapshot){
       if(!resolved.customerId&&!resolved.contactId)throw new StaffOperationError(400,'Select a customer or contact for this order');Object.assign(patch,resolved);
       // On a direct staff save, allow the canonical writer to return its full override context.
       if(review)ownerEffects=await reviewEditableInvoiceOwner(runner,organizationId,orderId,row,resolved);
-      if(resolved.customerId!==row.customerId||resolved.contactId!==row.contactId){try{snapshot=await snapshotCustomer(organizationId,resolved.customerId,resolved.contactId,row.shippingMethod,row.shippingMode);}catch{/* Native editor keeps existing snapshots on refresh failure. */}}
+      if(resolved.customerId!==row.customerId||resolved.contactId!==row.contactId){try{snapshot=await snapshotCustomer(organizationId,resolved.customerId,resolved.contactId,row.shippingMethod,row.shippingMode,tx);}catch{/* Native editor keeps existing snapshots on refresh failure. */}}
     }
     const write=mergeOrderHeaderWithCustomerSnapshot(patch,snapshot);
     const bills=await runner.select({id:invoices.id,number:invoices.invoiceNumber,version:invoices.invoiceVersion,status:invoices.status,total:invoices.total}).from(invoices).where(and(eq(invoices.organizationId,organizationId),eq(invoices.orderId,orderId))).orderBy(invoices.id);
     const financial=patch.customerId!==undefined||patch.discount!==undefined||patch.taxOverrideMode!==undefined||patch.taxRateOverride!==undefined||patch.taxOverrideReason!==undefined;
-    const totals=financial?await calculateEditableOrderFinancialSnapshot(runner,{organizationId,orderId,proposedHeader:{customerId:patch.customerId===undefined?row.customerId:patch.customerId,discount:String(patch.discount??row.discount),taxOverrideMode:patch.taxOverrideMode??row.taxOverrideMode,taxRateOverride:patch.taxRateOverride===undefined?row.taxRateOverride:patch.taxRateOverride===null?null:String(patch.taxRateOverride)}}):null;
+    const query=runner.select().from(orderLineItems).where(scopedOrderLine(orderId,organizationId)).orderBy(orderLineItems.sortOrder,orderLineItems.id);
+    const lines=financial?await(tx?query.for('update'):query):[];
+    const totals=financial?await calculateEditableOrderFinancialSnapshot(runner,{organizationId,orderId,projectedLines:lines,proposedHeader:{customerId:patch.customerId===undefined?row.customerId:patch.customerId,discount:String(patch.discount??row.discount),taxOverrideMode:patch.taxOverrideMode??row.taxOverrideMode,taxRateOverride:patch.taxRateOverride===undefined?row.taxRateOverride:patch.taxRateOverride===null?null:String(patch.taxRateOverride)}}):null;
+    const previousById=new Map(lines.map(line=>[line.id,line]));
+    const lineTaxes=totals?.billableLines.map((line,index)=>{
+      const previous=previousById.get(line.id!)!,next=totals.totals.lineItemsWithTax[index]!;
+      return {lineId:previous.id,previousTax:previous.taxAmount,previousTaxable:previous.isTaxableSnapshot,nextTax:next.taxAmount.toFixed(2),nextTaxable:next.isTaxableSnapshot};
+    });
     const details={orderId,number:row.displayNumber||row.orderNumber,previous:Object.fromEntries(Object.keys(patch).map(k=>[k,row[k as keyof typeof row]])),next:patch,previousTotal:row.total,projectedTotal:totals?.total??Number(row.total),projectedTax:totals?.totals.taxAmount??Number(row.taxAmount),ownerEffects,invoices:bills,snapshotFields:Object.keys(snapshot).sort()};
-    return {row,write,details,revision:createHash('sha256').update(JSON.stringify([details,row.updatedAt,snapshot])).digest('hex')};
+    const reviewed=lineTaxes?{...details,lineTaxes}:details;
+    return {row,write,details:reviewed,revision:createHash('sha256').update(JSON.stringify([reviewed,row.updatedAt,snapshot])).digest('hex')};
   }
   const pinned=new WeakMap<StaffOperationTransaction,{key:string;plan:Awaited<ReturnType<typeof prepare>>}>();
   return defineStaffProtected({id:'orders.editCommercialHeader',version:'1',description:'Change normal billing ownership, tax or discount together with order metadata. Accounting ownership exceptions use their separate review.',input:inputSchema,transports:[{method:'PATCH',path:'/api/orders/:id'}],available:()=>true,authorize:()=>{},authorizeReceipt:async(actor,input,tx)=>{await checkTarget(actor,input,tx);},effects:['Update header and refresh snapshots for a changed customer or contact','Recalculate affected order and eligible invoice amounts; retire obsolete payment sessions on invoice owner change','Audit changes and recompute readiness when a billing policy is submitted'],

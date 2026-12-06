@@ -35,7 +35,7 @@ export function projectQuoteRow<T>(row:T):T {
     if(typeof value==='string' && /(?:https?:\/\/|[?&](?:x-amz-|x-goog-|signature=|sig=|token=)|\/storage\/v1\/object\/sign\/|\/shared\/reports\/)/i.test(value))return null;
     if(Array.isArray(value))return value.map(clean);
     if(!value || typeof value!=='object' || Object.prototype.toString.call(value)==='[object Date]')return value;
-    return Object.fromEntries(Object.entries(value).map(([key,v])=>{
+    return Object.fromEntries(Object.entries(value).filter(([key])=>key!=='carrierAccountNumber').map(([key,v])=>{
       if(key==='user' && v && typeof v==='object')return [key,Object.fromEntries(Object.entries(v).filter(([k])=>['id','firstName','lastName','email'].includes(k)).map(([k,x])=>[k,clean(x)]))];
       return [key,key==='previewThumbnails'?[]:clean(v)];
     }));

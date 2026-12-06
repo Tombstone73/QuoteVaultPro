@@ -113,7 +113,7 @@ export async function calculateEditableOrderFinancialSnapshot(executor: any, inp
   )).limit(1);
   if (!stored) return null;
   const order={...stored,...input.proposedHeader};
-  const storedLines = input.projectedLines ?? await executor.select().from(orderLineItems).where(scopedOrderLine(input.orderId, input.organizationId));
+  const storedLines = input.projectedLines ?? await executor.select().from(orderLineItems).where(scopedOrderLine(input.orderId, input.organizationId)).orderBy(orderLineItems.sortOrder, orderLineItems.id);
   const lines = input.proposedLineTotal ? storedLines.map((line:typeof orderLineItems.$inferSelect) => line.id===input.proposedLineTotal!.lineItemId ? {...line,totalPrice:input.proposedLineTotal!.totalPrice,productId:input.proposedLineTotal!.productId??line.productId}:line) : storedLines;
   const { billableLines, totals } = await calculateTaxForLines(executor, {
     organizationId: input.organizationId,

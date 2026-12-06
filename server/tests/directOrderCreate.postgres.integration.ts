@@ -83,6 +83,9 @@ beforeAll(async () => {
   };
   const { registerOrderRoutes } = await import("../routes/orders.routes");
   await registerOrderRoutes(app, { isAuthenticated: middleware, tenantContext: middleware, isAdmin: middleware, isAdminOrOwner: middleware });
+  const {registerAssistantExecutionRoutes}=await import('../routes/assistantExecution.routes');
+  registerAssistantExecutionRoutes(app,{isAuthenticated:middleware,tenantContext:middleware});
+  await db.insert(schema.organizationAiSettings).values({orgId:org,isEnabled:true,assistantEnabled:true});
 }, 120_000);
 
 afterAll(async () => {
@@ -126,14 +129,11 @@ const byLabel = (label: string) => db.select().from(schema.orders)
 test('configured order saved review -> GO -> replay and native staff entry use the same priced lines and durable post-save effects', async () => {
   const {staffOperationsFor}=await import('../operations');
   const {createCleanCapabilityGateway}=await import('../services/assistant/cleanCapabilityGateway');
-  const {registerAssistantExecutionRoutes}=await import('../routes/assistantExecution.routes');
   const {dispatchNativeGoFixture}=await import('./helpers/nativeGoFixture');
   const {orderCreateEffects}=await import('../services/orders/orderCreateEffects');
   const {resolveOrganizationRoleAuthority}=await import('@shared/organizationRoleAuthority');
   const middleware:express.RequestHandler=(req,_res,next)=>{Object.assign(req,{organizationId:org,orgRole:'admin',actorOrgRole:'admin',user:{id:actor}});next();};
   (await import('../routes/jobs.routes')).registerJobsRoutes(app,{isAuthenticated:middleware,tenantContext:middleware,requireOrgOwnerAdmin:middleware,assertInternalUser:()=>true});
-  registerAssistantExecutionRoutes(app,{isAuthenticated:middleware,tenantContext:middleware});
-  await db.insert(schema.organizationAiSettings).values({orgId:org,isEnabled:true,assistantEnabled:true});
   const [p]=await db.insert(schema.products).values({organizationId:org,name:'Configured order sign',description:'Test',isActive:true,isTaxable:false,measurementMode:'quantity_only',pricingProfileKey:'qty_only',pricingMode:'quantity',requiresProductionJob:false}).returning();
   const [version]=await db.insert(schema.pbv2TreeVersions).values({organizationId:org,productId:p.id,status:'ACTIVE',schemaVersion:2,treeJson:{schemaVersion:2,rootNodeIds:['sides'],nodes:{sides:{id:'sides',kind:'question',label:'Sides',input:{type:'select',required:true,selectionKey:'sides'},choices:[{id:'single',value:'single',label:'Single'},{id:'double',value:'double',label:'Double'}]}},meta:{pricingV2:{base:{perPieceCents:400}}}}}).returning();
   await db.update(schema.products).set({pbv2ActiveTreeVersionId:version.id}).where(eq(schema.products.id,p.id));
@@ -596,7 +596,17 @@ test('dimension-priced replacement, routing and subsequent size revision agree t
     await expect(registry.preview('orders.editCommercialHeader',who,{...head,changes:{...mixed,upsPayer:{}}})).rejects.toMatchObject({status:400});
     await expect(withOperationalEventScope(()=>db.transaction(async tx=>{await registry.execute('orders.editCommercialHeader',who,head,tx);throw new Error('rollback header');}))).rejects.toThrow('rollback header');
     expect((await db.select().from(schema.invoices).where(eq(schema.invoices.orderId,order.id)))[0].customerId).toBe(buyer);
-    if(mode==='go'){const review=await dispatchNativeGoFixture(app,gateway,who,'orders.editCommercialHeader',head);await review.go().expect(200);await review.go().expect(200);}
+    if(mode==='go'){
+      const stale=await dispatchNativeGoFixture(app,gateway,who,'orders.editCommercialHeader',head);
+      // Same header, invoice and projected aggregate; a line tax value the writer replaces changed.
+      const lineId=headerOrder.lineItems[0].id;
+      await db.update(schema.orderLineItems).set({taxAmount:'7.89'}).where(eq(schema.orderLineItems.id,lineId));
+      await stale.go().expect(409);
+      expect((await db.select().from(schema.orderLineItems).where(eq(schema.orderLineItems.id,lineId)))[0].taxAmount).toBe('7.89');
+      expect((await db.select().from(schema.orders).where(eq(schema.orders.id,headerOrder.id)))[0].customerId).toBe(buyer);
+      await db.update(schema.orderLineItems).set({taxAmount:headerOrder.lineItems[0].taxAmount}).where(eq(schema.orderLineItems.id,lineId));
+      const review=await dispatchNativeGoFixture(app,gateway,who,'orders.editCommercialHeader',head);await review.go().expect(200);await review.go().expect(200);
+    }
     else await request(app).patch(`/api/orders/${headerOrder.id}`).send(mixed).expect(200);
     const [changed]=await db.select().from(schema.orders).where(eq(schema.orders.id,headerOrder.id));const [bill]=await db.select().from(schema.invoices).where(eq(schema.invoices.orderId,headerOrder.id));
     expect(changed).toMatchObject({customerId:newOwner.id,contactId:primary.id,discount:'3.00',taxOverrideMode:'exempt',poNumber:'QA-owner'});expect(bill.customerId).toBe(newOwner.id);expect(Number(bill.total)).toBe(Number(changed.total));
