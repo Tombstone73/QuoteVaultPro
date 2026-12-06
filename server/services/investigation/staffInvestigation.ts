@@ -86,7 +86,7 @@ export function registerInvestigationReads(ops:StaffOperationRegistry) {
     const core={type:r.type,resource:ref,current,displayNumber:text(row.displayNumber)};
     switch(r.type){
       case 'payment':return toPaymentInvestigationSnapshot(row as Parameters<typeof toPaymentInvestigationSnapshot>[0]);
-      case 'order':return {...core,orderNumber:text(row.orderNumber),state:text(row.state),legacyStatus:text(row.status),fulfillmentStatus:text(row.fulfillmentStatus),dueDate:row.dueDate};
+      case 'order':return {...core,orderNumber:text(row.orderNumber),state:text(row.state),statusPillValue:text(row.statusPillValue)??null,legacyStatus:text(row.status),fulfillmentStatus:text(row.fulfillmentStatus),dueDate:row.dueDate};
       case 'customer':return {...core,companyName:text(row.companyName),active:row.isActive??null};
       case 'contact':return {...core,fullName:ref.label,title:text(row.title)};
       case 'invoice':return {...core,invoiceNumber:text(row.invoiceNumber),status:text(row.status),total:text(row.total),quickbooksSyncStatus:text(row.quickbooksSyncStatus),emailStatus:text(row.emailStatus)};
