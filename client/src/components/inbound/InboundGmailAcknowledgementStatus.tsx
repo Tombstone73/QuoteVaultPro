@@ -1,16 +1,19 @@
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiRequest } from '@/lib/queryClient';
+import { useAutomaticPolling } from '@/hooks/useAutomaticPolling';
 import { InboundStatusDisclosure } from './InboundStatusDisclosure';
 import { Button } from '@/components/ui/button';
 import { gmailAcknowledgementLabels, type GmailAcknowledgementRollout, type GmailAcknowledgementView } from '@shared/inboundGmailAcknowledgement';
 
 const key=['/api/inbound-orders/gmail-acknowledgements'];
 export function InboundGmailAcknowledgementStatus({onOpenRecord}:{onOpenRecord:(id:string)=>void}) {
+  const { allowed: automaticPollingAllowed } = useAutomaticPolling();
   const client=useQueryClient();
   const [history, setHistory] = useState(false);
   const query=useQuery<{enabled:boolean;rollout?:GmailAcknowledgementRollout;counts?:{pending:number;failed:number};jobs:GmailAcknowledgementView[]}>({queryKey:[...key, history],
-    queryFn:async()=>(await apiRequest('GET',`${key[0]}${history ? '?history=true' : ''}`)).json(),placeholderData: previous => previous,refetchInterval:10_000});
+    queryFn:async()=>(await apiRequest('GET',`${key[0]}${history ? '?history=true' : ''}`)).json(),placeholderData: previous => previous,
+    refetchInterval: automaticPollingAllowed ? 10_000 : false});
   const retry=useMutation({mutationFn:async(id:string)=>(await apiRequest('POST',`${key[0]}/${encodeURIComponent(id)}/retry`,{})).json(),
     onSuccess:()=>client.invalidateQueries({queryKey:key})});
   if(!query.data && !query.isError)return null;

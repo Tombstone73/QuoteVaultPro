@@ -27,6 +27,23 @@ afterAll(() => {
 });
 
 describe("idle compute worker defaults", () => {
+  test("QuickBooks and Gmail background loops stay off without explicit production opt-in", async () => {
+    delete process.env.WORKER_QB_SYNC_ENABLED;
+    delete process.env.WORKER_QB_QUEUE_ENABLED;
+    delete process.env.QUICKBOOKS_WORKER_ENABLED;
+    delete process.env.QUICKBOOKS_SYNC_WORKER_ENABLED;
+    delete process.env.WORKER_INBOUND_EMAIL_DISCOVERY_ENABLED;
+    delete process.env.WORKER_INBOUND_EMAIL_IMPORTS_ENABLED;
+    const gates = await importFresh<typeof import("../workers/workerGates")>("../workers/workerGates");
+    expect(gates.isWorkerEnabled("QB_SYNC", false)).toBe(false);
+    expect(gates.isWorkerEnabled("QB_QUEUE", false)).toBe(false);
+    expect(gates.isWorkerEnabled("INBOUND_EMAIL_DISCOVERY", false)).toBe(false);
+    expect(gates.isWorkerEnabled("INBOUND_EMAIL_IMPORTS", false)).toBe(false);
+    process.env.WORKER_QB_SYNC_ENABLED = "true";
+    expect(gates.isWorkerEnabled("QB_SYNC", false)).toBe(true);
+    expect(gates.isWorkerEnabled("QB_QUEUE", false)).toBe(false);
+  });
+
   test("thumbnail fallback interval defaults to 6 hours in production", async () => {
     const worker = await importFresh<typeof import("../workers/thumbnailWorker")>("../workers/thumbnailWorker");
 

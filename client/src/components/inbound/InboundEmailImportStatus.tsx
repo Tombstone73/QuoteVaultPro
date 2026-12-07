@@ -1,19 +1,21 @@
 import { useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiRequest } from '@/lib/queryClient';
+import { useAutomaticPolling } from '@/hooks/useAutomaticPolling';
 import { Button } from '@/components/ui/button';
 import { InboundStatusDisclosure } from './InboundStatusDisclosure';
 import { inboundEmailImportLabels, type InboundEmailImportView } from '@shared/inboundEmailImport';
 
 const key = ['/api/inbound-orders/email-imports'];
 export function InboundEmailImportStatus({ onOpenRecord }: {onOpenRecord?: (recordId:string)=>void}) {
+  const { allowed: automaticPollingAllowed } = useAutomaticPolling();
   const client = useQueryClient();
   const [showHistory, setShowHistory] = useState(false);
   const query = useQuery<{ success: true; data: { enabled: boolean; jobs: InboundEmailImportView[] } }>({
     queryKey: showHistory ? [...key, { history: true }] : key,
     placeholderData: previousData => previousData,
     queryFn: async () => (await apiRequest('GET', `${key[0]}${showHistory ? '?history=true' : ''}`)).json(),
-    refetchInterval: current => current.state.data?.data.jobs.some(job=>['waiting','importing','retrying'].includes(job.status)) ? 5_000 : 30_000,
+    refetchInterval: current => current.state.data?.data.jobs.some(job=>['waiting','importing','retrying'].includes(job.status)) ? 5_000 : automaticPollingAllowed ? 30_000 : false,
   });
   const retry = useMutation({
     mutationFn: async (jobId: string) => (await apiRequest('POST', `${key[0]}/${encodeURIComponent(jobId)}/retry`, {})).json(),

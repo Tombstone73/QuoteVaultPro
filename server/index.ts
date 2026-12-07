@@ -337,12 +337,12 @@ process.on('uncaughtException', (error) => {
         const timer=setInterval(()=>{void tick();},60_000);timer.unref();void tick();
       }
 
-      // QuickBooks Workers (only if credentials exist)
+      // Optional automatic QuickBooks workers (manual sync does not need them).
       const hasQbCreds = !!(process.env.QUICKBOOKS_CLIENT_ID && process.env.QUICKBOOKS_CLIENT_SECRET);
       
       if (hasQbCreds) {
         // QB Sync Worker (accounting_sync_jobs processor)
-        const qbSyncEnabled = isWorkerEnabled('QB_SYNC', true);
+        const qbSyncEnabled = isWorkerEnabled('QB_SYNC', false);
         logWorkerStatus(
           'QuickBooks Sync',
           qbSyncEnabled,
@@ -354,7 +354,7 @@ process.on('uncaughtException', (error) => {
         }
 
         // QB Queue Worker (invoice/payment outbox sync)
-        const qbQueueEnabled = isWorkerEnabled('QB_QUEUE', true);
+        const qbQueueEnabled = isWorkerEnabled('QB_QUEUE', false);
         const qbQueueInterval = getWorkerIntervalOverride(
           'QB_QUEUE',
           60 * 60_000,

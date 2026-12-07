@@ -12,6 +12,7 @@ import { getWorkerIntervalOverride, logWorkerTick } from './workerGates';
 // Track if worker is running to prevent multiple instances
 let isRunning = false;
 let workerInterval: NodeJS.Timeout | null = null;
+let manualProcessing = Promise.resolve();
 
 // Configuration
 // Production: 60min, Non-production: 5min (gate keeps non-prod off unless explicitly enabled)
@@ -97,10 +98,10 @@ async function processSyncJob(job: any): Promise<void> {
 /**
  * Poll for pending sync jobs and process them
  */
-async function pollAndProcessJobs(organizationId?: string): Promise<void> {
+async function pollAndProcessJobs(organizationId?: string): Promise<number> {
   if (isRunning) {
     console.log('[Sync Worker] Already processing jobs, skipping poll');
-    return;
+    return 0;
   }
 
   const startTime = Date.now();
@@ -116,7 +117,7 @@ async function pollAndProcessJobs(organizationId?: string): Promise<void> {
       .limit(10); // Process up to 10 jobs per poll
 
     if (pendingJobs.length === 0) {
-      return;
+      return 0;
     }
 
     console.log(`[Sync Worker] Found ${pendingJobs.length} pending job(s)`);
@@ -131,8 +132,10 @@ async function pollAndProcessJobs(organizationId?: string): Promise<void> {
         // Continue with next job even if this one failed
       }
     }
+    return pendingJobs.length;
   } catch (error: any) {
     console.error('[Sync Worker] Error in poll cycle:', error);
+    return 0;
   } finally {
     isRunning = false;
     const duration = Date.now() - startTime;
@@ -201,5 +204,10 @@ export function getWorkerStatus(): {
 export async function triggerJobProcessing(organizationId: string): Promise<void> {
   if (!organizationId?.trim()) throw new Error('Organization required for manual sync');
   console.log('[Sync Worker] Manual trigger requested');
-  await pollAndProcessJobs(organizationId);
+  // Serialize explicit requests without leaving an idle polling loop running.
+  // A request can drain more than one batch of ten queued jobs.
+  manualProcessing = manualProcessing.catch(() => {}).then(async () => {
+    while (await pollAndProcessJobs(organizationId) === 10) { /* next bounded batch */ }
+  });
+  return manualProcessing;
 }
