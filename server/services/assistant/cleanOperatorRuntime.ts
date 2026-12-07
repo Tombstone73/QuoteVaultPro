@@ -22,6 +22,7 @@ export class CleanAssistantOperatorRuntime {
       configuredMaxSteps, stepsConsumed: 0, providerDecisionCount: 0, printersHeroToolDecisionCount: 0, continuationCount: 0, finalSynthesisUsed: false,
     };
     let safeWorkingSummary = input.initialWorkingSummary ?? null;
+    const operationCatalog = await this.gateway.initialCatalog?.(trustedContext) ?? [];
     const finish = (status: AssistantOperatorRunResult["status"], response: string, missingInformation: string[] = []): AssistantOperatorRunResult =>
       ({ status, response, missingInformation, observations, safeWorkingSummary, diagnostics });
 
@@ -41,6 +42,7 @@ export class CleanAssistantOperatorRuntime {
           pageContext: trustedContext.context, activeAttachmentIds: trustedContext.activeAttachmentIds,
           priorReplyUnavailable: trustedContext.priorReplyUnavailable,
           trustedObservations: trustedContext.task?.trustedObservations?.slice(-12),
+          operationCatalog: step === 1 ? operationCatalog : undefined,
           toolCatalog, observations: released.slice(), safeWorkingSummary,
           onTerminalFailure: failure => { diagnostics.decisionFailure = failure; },
         });

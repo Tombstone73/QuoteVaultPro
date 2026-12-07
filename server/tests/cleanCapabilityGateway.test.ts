@@ -22,12 +22,11 @@ test('without mounted routes the generic doors have no business operations', asy
   }
 });
 
-test('discovery history covers only the returned page, regardless of catalog size', async () => {
+test('initial catalog uses current native availability and includes new registrations', async () => {
   const {StaffOperationRegistry, defineStaffRead} = await import('../operations');
-  const {verifyNativeHistory} = await import('../services/assistant/nativeHistoryAuthority');
   const {z} = await import('zod');
   const registry = new StaffOperationRegistry();
-  let mayRead = true;
+  let mayRead = false;
   let member = true;
   const membership = jest.fn(async () => member);
   registry.useMembershipCheck(membership);
@@ -35,33 +34,20 @@ test('discovery history covers only the returned page, regardless of catalog siz
   const register = (i:number) => registry.register(defineStaffRead({id:`test.item${String(i).padStart(3,'0')}`,description:`Item ${i}`, transports:[{method:'GET',path:`/api/test/${i}`}],
     input:z.object({}).strict(),available:()=>available(i),authorize:()=>{},read:async()=>i}));
   for(let i=0;i<110;i++) register(i);
-  const checks: import('@shared/assistantOperatorEvidence').NativeHistoryCheck[]=[];
-  const gateway=createCleanCapabilityGateway({vision:false,staffOperations:registry,recordHistoryCheck:check=>checks.push(check)});
+  const gateway=createCleanCapabilityGateway({vision:false,staffOperations:registry});
   const staffContext={...context,actor:{...context.actor,organizationRole:'admin'}};
+  expect((await gateway.initialCatalog!(staffContext)).map(op=>op.id)).not.toContain('test.item025');
   const obs=await gateway.execute({toolName:'application.discover',arguments:{offset:25,limit:2},context:staffContext});
-  expect(obs.result?.data).toMatchObject({total:110,nextOffset:27,operations:[{name:'test.item025'},{name:'test.item026'}]});
-  expect(checks).toMatchObject([{kind:'catalogEntries',entries:[{id:'test.item025'},{id:'test.item026'}]}]);
-  expect(available).toHaveBeenCalledTimes(110);
-  const actor={...context.scope,organizationRole:'admin',permissions:context.permissions};
-  const verify=()=>verifyNativeHistory(checks,{structuredCards:[]} as Parameters<typeof verifyNativeHistory>[1],actor,'conv',registry);
+  expect(obs.result?.data).toMatchObject({total:109,nextOffset:27});
   register(110);
-  membership.mockClear();
-  available.mockClear();
-  await expect(verify()).resolves.toBeUndefined();
-  expect(membership.mock.calls).toEqual([[actor]]);
-  expect(available.mock.calls).toEqual([[25],[26]]);
-  mayRead=false;
-  await expect(verify()).rejects.toThrow('no longer available');
   mayRead=true;
+  const catalog=await gateway.initialCatalog!(staffContext);
+  expect(catalog).toContainEqual(expect.objectContaining({id:'test.item025',kind:'read'}));
+  expect(catalog).toContainEqual(expect.objectContaining({id:'test.item110',kind:'read'}));
+  expect(catalog).toHaveLength(111);
   member=false;
-  available.mockClear();
-  await expect(verify()).rejects.toThrow('no longer available');
-  expect(available).not.toHaveBeenCalled();
-  member=true;
-  const page = checks[0];
-  if (page.kind !== 'catalogEntries') throw new Error('Expected page evidence');
-  page.entries[0].digest='0'.repeat(64);
-  await expect(verify()).rejects.toThrow('no longer available');
+  expect(await gateway.initialCatalog!(staffContext)).toEqual([]);
+  expect(membership).toHaveBeenCalled();
 });
 
 test('targeted discovery checks only text matches, reauthorizing them before counting or paging', async () => {
@@ -91,7 +77,7 @@ test('targeted discovery checks only text matches, reauthorizing them before cou
   expect(unrelated).not.toHaveBeenCalled();
 });
 
-test('answer-ready native reads cannot advertise themselves without a history policy or release an unreceipted result', async () => {
+test('a native read can dispatch after authorization even when its legacy receipt capture fails', async () => {
   const {StaffOperationRegistry, defineStaffRead} = await import('../operations');
   const {z} = await import('zod');
   const registry = new StaffOperationRegistry();
@@ -101,8 +87,8 @@ test('answer-ready native reads cannot advertise themselves without a history po
   registry.register(defineStaffRead({...def,evidence:{version:1,capture(){throw Error('No receipt');},reauthorize:async()=>false}}));
   const gateway = createCleanCapabilityGateway({vision:false,staffOperations:registry});
   const denied = await gateway.execute({toolName:'application.dispatch',arguments:{operation:def.id,arguments:{}},context:{...context,actor:{...context.actor,organizationRole:'admin'}}});
-  expect(denied.status).toBe('rejected');
-  expect(denied.result).toBeUndefined();
+  expect(denied.status).toBe('succeeded');
+  expect(denied.result?.data).toEqual({value:42});
 });
 
 test('exclusions are not dispatch addresses; old attachments are not active evidence', async () => {

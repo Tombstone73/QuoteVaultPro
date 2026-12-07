@@ -50,6 +50,8 @@ export function createCleanCapabilityGateway(options: {
   };
   return {
     listAuthorized,
+    initialCatalog: async context => context.scope.userId === context.actor.userId && context.permissions.includes('assistant.internal_staff') && options.staffOperations
+      ? options.staffOperations.modelCatalog(staffActor(context)) : [],
     catalog: () => doors,
     async execute({ toolName, arguments: args, context }) {
       const rejected = { toolName, status: 'rejected' as const, warning: 'The operation is unavailable or the gateway arguments are invalid.' };

@@ -169,6 +169,16 @@ function operationInputSchema(op: Operation, actor: StaffOperationActor) {
   return zodToJsonSchema(schema ?? op.input);
 }
 
+function compactInput(schema: Record<string, unknown>): string {
+  const properties = schema.properties && typeof schema.properties === 'object' ? schema.properties as Record<string, Record<string, unknown>> : {};
+  const required = new Set(Array.isArray(schema.required) ? schema.required : []);
+  return Object.entries(properties).map(([key, field]) => {
+    const choices = Array.isArray(field.enum) && field.enum.length <= 8 ? `=${field.enum.join('|')}` : field.const !== undefined ? `=${String(field.const)}` : '';
+    const type = typeof field.type === 'string' ? field.type : field.anyOf ? 'choice' : 'object';
+    return `${key}${required.has(key) ? '' : '?'}:${type}${choices}`;
+  }).join(', ');
+}
+
 function summary(op: Operation) {
   return { id: op.id, kind: op.kind, description: op.description, effects: op.kind === 'protected' ? [...op.effects] : [] };
 }
@@ -278,6 +288,16 @@ export class StaffOperationRegistry {
 
   async discover(actor: StaffOperationActor, ids?: readonly string[], query = '') {
     return this.authorizedCatalog(actor, ids, query);
+  }
+
+  /** Request-scoped model index of the same native operations discover uses. */
+  async modelCatalog(actor: StaffOperationActor) {
+    const visible = await this.authorizedCatalog(actor);
+    return visible.map(entry => {
+      const op = this.operations.get(entry.id)!;
+      return { id: entry.id, kind: entry.kind === 'read' ? 'read' as const : 'preparation' as const,
+        description: entry.description.replace(/\s+/g,' ').trim().slice(0,160), input: compactInput(operationInputSchema(op,actor) as Record<string, unknown>) };
+    });
   }
 
   async discoverPage(actor: StaffOperationActor, options: { query?: string; ids?: readonly string[]; offset?: number; limit?: number }) {

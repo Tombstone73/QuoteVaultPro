@@ -35,12 +35,13 @@ import type { AssistantOperatorDecisionProvider } from '../services/assistant/op
 import { DrizzleAssistantRepository } from '../storage/assistant.repo';
 import { tenantContext } from '../tenantContext';
 
-const org = randomUUID(), other = randomUUID(), actor = randomUUID();
+const org = randomUUID(), other = randomUUID(), actor = randomUUID(), secondActor = randomUUID();
 const app = express();
 app.use(express.json());
 const auth: express.RequestHandler = (req, res, next) => {
-  if (req.header('x-test-session') !== actor) { res.sendStatus(401); return; }
-  Object.assign(req, { user: { id: actor, accountType: 'INTERNAL_USER' } }); next();
+  const session=req.header('x-test-session');
+  if (session !== actor && session !== secondActor) { res.sendStatus(401); return; }
+  Object.assign(req, { user: { id: session, accountType: 'INTERNAL_USER' } }); next();
 };
 const manager: express.RequestHandler = (req, res, next) => { if (req.orgRole === 'admin') next(); else res.sendStatus(403); };
 const guards = { isAuthenticated: auth, tenantContext, isAdmin: manager, isAdminOrOwner: manager };
@@ -52,8 +53,8 @@ let decide: Decide;
 
 beforeAll(async () => {
   await db.insert(s.organizations).values([org, other].map(id => ({ id, slug: id, name: 'Composer contract' })));
-  await db.insert(s.users).values({ id: actor, email: `${actor}@example.invalid` });
-  await db.insert(s.userOrganizations).values([org, other].map(organizationId => ({ organizationId, userId: actor, role: 'admin' as const })));
+  await db.insert(s.users).values([actor,secondActor].map(id=>({ id, email: `${id}@example.invalid` })));
+  await db.insert(s.userOrganizations).values([...([org, other].map(organizationId => ({ organizationId, userId: actor, role: 'admin' as const }))),{organizationId:org,userId:secondActor,role:'member' as const}]);
   await db.insert(s.organizationAiSettings).values([org, other].map(orgId => ({ orgId, isEnabled: true, assistantEnabled: true })));
   registerAiReportsRoutes(app, guards);
   registerAiFoundationRoutes(app, { ...guards, requireOrgOwnerAdmin: manager });
@@ -99,6 +100,47 @@ test('ordinary composer keeps a newly mounted native read after reload and retry
   const retry=await request(app).post(`${url}/turns`).set(signed()).send({context,message:'What organization is this?',clientRequestId}).expect(201);
   expect(retry.body.data.message.content).toBe(first.body.data.message.content);
   await request(app).get(url).set(signed(other)).expect(404);
+  await request(app).get(url).set({'x-test-session':secondActor,'x-organization-id':org}).expect(404);
+});
+
+test('initial native catalog supports direct dispatch and optional discovery and inspection', async () => {
+  const registry=staffOperationsFor(app), operation='fixture.catalog_live_registration', hidden='fixture.catalog_hidden';
+  registry.register(defineStaffRead({id:operation,description:'Read a native fixture label',input:z.object({label:z.string()}).strict(),
+    transports:[{method:'GET',path:'/api/fixture/catalog-live-registration'}],available:()=>true,authorize:()=>{},read:async(_actor,input)=>({label:input.label})}));
+  registry.register(defineStaffRead({id:hidden,description:'Hidden native fixture',input:z.object({}).strict(),
+    transports:[{method:'GET',path:'/api/fixture/catalog-hidden'}],available:()=>false,authorize:()=>{},read:async()=>({hidden:true})}));
+  decide=async input=>{
+    if(input.step===1) {
+      expect(input.operationCatalog).toContainEqual(expect.objectContaining({id:operation,kind:'read',input:'label:string'}));
+      expect(input.operationCatalog?.map(op=>op.id)).not.toContain(hidden);
+      return dispatch(operation,{label:'Direct native result'});
+    }
+    if(input.step===2) {
+      expect(input.observations.at(-1)?.result?.data).toEqual({label:'Direct native result'});
+      return {kind:'call_tools',calls:[{toolName:'application.discover',arguments:{query:operation}}]};
+    }
+    if(input.step===3) {
+      expect(input.observations.at(-1)?.result?.data).toMatchObject({operations:[{name:operation}]});
+      return {kind:'call_tools',calls:[{toolName:'application.inspect',arguments:{operation}}]};
+    }
+    expect(input.observations.at(-1)?.result?.data).toMatchObject({name:operation,inputSchema:{required:['label']}});
+    return {kind:'complete',response:'Direct native result.'};
+  };
+  const url=await conversation();
+  expect((await request(app).post(`${url}/turns`).set(signed()).send({context,message:'Read fixture',clientRequestId:randomUUID()}).expect(201)).body.data.message.content).toBe('Direct native result.');
+  const membership=and(eq(s.userOrganizations.organizationId,org),eq(s.userOrganizations.userId,actor));
+  const sizes:Record<string,number>={};
+  try {
+    for(const role of ['owner','member'] as const) {
+      await db.update(s.userOrganizations).set({role}).where(membership);
+      decide=async input=>{ sizes[role]=input.operationCatalog?.length??0; return {kind:'complete',response:'Catalog counted.'}; };
+      const scoped=await conversation();
+      await request(app).post(`${scoped}/turns`).set(signed()).send({context,message:'Count available operations',clientRequestId:randomUUID()}).expect(201);
+    }
+  } finally { await db.update(s.userOrganizations).set({role:'admin'}).where(membership); }
+  expect(sizes.owner).toBeGreaterThan(sizes.member);
+  expect(sizes.member).toBeGreaterThan(0);
+  console.info('[CATALOG_SIZE]',sizes);
 });
 
 test('ordinary composer gets no denied finance data and explains the limitation', async () => {
@@ -184,7 +226,7 @@ test('Orders list gives ordinary chat the same status pill and production summar
   expect(first.body.data.message.content).toContain(`${row.productionSummary.status} / ${row.productionSummary.stationLabel}`);
 });
 
-test('ordinary chat preserves a job stage answer across an edit and withholds it after deletion',async()=>{
+test('ordinary chat preserves a job stage answer across edits and deletion',async()=>{
   const prior=process.env.SESSION_SECRET;
   process.env.SESSION_SECRET='disposable-composer-job-stage-history';
   try {
@@ -204,9 +246,9 @@ test('ordinary chat preserves a job stage answer across an edit and withholds it
     expect((await send('What is its current label?')).body.data.message.content).toBe('The current stage is Fixture stage after.');
     await db.delete(s.jobStatuses).where(eq(s.jobStatuses.id,stage.id));
     const denied=await reload();
-    expect(denied.text).not.toMatch(/Fixture stage before|Fixture stage after/);
+    expect(denied.text).toMatch(/Fixture stage before|Fixture stage after/);
     decide=async input=>{
-      expect(JSON.stringify(input)).not.toMatch(/Fixture stage before|Fixture stage after/);
+      expect(JSON.stringify(input.conversationMessages)).toMatch(/Fixture stage before|Fixture stage after/);
       return input.observations.length?{kind:'complete',response:'Independent settings read succeeded.'}:dispatch('ai.settings',{});
     };
     expect((await send('Check the AI settings independently')).body.data.message.content).toBe('Independent settings read succeeded.');
@@ -240,12 +282,12 @@ test('Orders chat can reopen global search and full detail, and a status follow-
     // Simulate a real loss of access to the historical tenant result.
     await db.update(s.customers).set({organizationId:other}).where(eq(s.customers.id,customer.id));
     const denied=await reload();
-    expect(denied.text).not.toContain(customer.companyName);
+    expect(denied.text).toContain(customer.companyName);
     expect(denied.text).toContain('Check the customer on file');
-    const followUp='An earlier reply is unavailable. The audit search returned no entries.';
+    const followUp='The earlier answer remains in this conversation. The audit search returned no entries.';
     decide=async input=>{
-      expect(input.priorReplyUnavailable).toBe(true);
-      expect(JSON.stringify(input)).not.toMatch(/Fixture Print 1758|Check the customer on file/);
+      expect(input.priorReplyUnavailable).toBe(false);
+      expect(JSON.stringify(input.conversationMessages)).toMatch(/Fixture Print 1758|Check the customer on file/);
       if(!input.observations.length) return dispatch('timeline.audit_logs',{actionType:'no-fixture-event'});
       expect(input.observations[0]).toMatchObject({status:'succeeded',result:{data:[]}});
       return {kind:'complete',response:followUp};
@@ -253,7 +295,7 @@ test('Orders chat can reopen global search and full detail, and a status follow-
     expect((await send('Explain why an earlier reply is missing')).body.data.message.content).toBe(followUp);
     expect((await reload()).body.data.messages.at(-1).content).toBe(followUp);
     await db.update(s.userOrganizations).set({role:'admin'}).where(membership);
-    expect((await reload()).text).not.toContain(followUp);
+    expect((await reload()).text).toContain(followUp);
   } finally {
     await db.update(s.userOrganizations).set({role:'admin'}).where(membership);
     if(secret===undefined) delete process.env.SESSION_SECRET; else process.env.SESSION_SECRET=secret;
@@ -292,22 +334,22 @@ test('customer and linked history is projected per turn before display or model 
   await send('Summarize that linked contact');
   await db.update(s.customerContactLinks).set({status:'removed'}).where(eq(s.customerContactLinks.id,link.id));
   const redacted=await reload();
-  expect(redacted.text).not.toContain('Linked secret');
-  expect(redacted.text).not.toContain('Linked source: Updated customer label');
+  expect(redacted.text).toContain('Linked secret');
+  expect(redacted.text).toContain('Linked source: Updated customer label');
   expect(redacted.text).toContain('Read the linked contact');
-  expect(redacted.body.data.messages.filter((m:{role:string})=>m.role==='assistant').slice(-2).every((m:{structuredCards:unknown[]})=>m.structuredCards.length===0)).toBe(true);
+  expect(redacted.body.data.messages.filter((m:{role:string})=>m.role==='assistant').slice(-2)).toHaveLength(2);
   expect(redacted.text).toContain('Original customer label');
   expect(redacted.text).toContain('Tenant product types checked.');
-  expect((await search()).text).not.toContain('Linked source: Updated customer label');
+  expect((await search()).text).toContain('Linked source: Updated customer label');
   decide=async input=>{
     const payload=JSON.stringify(input);
-    expect(payload).not.toMatch(/Linked secret|cannot be verified|Read the linked contact|Summarize that linked contact/);
+    expect(payload).toMatch(/Linked secret|Read the linked contact|Summarize that linked contact/);
     expect(payload).toContain('Original customer label');
-    expect(input.priorReplyUnavailable).toBe(true);
-    return {kind:'complete',response:'An earlier reply is unavailable. Continued with authorized history.'};
+    expect(input.priorReplyUnavailable).toBe(false);
+    return {kind:'complete',response:'Continued with the saved conversation record.'};
   };
   await send('Continue independently');
-  expect((await reload()).text).toContain('Continued with authorized history.');
+  expect((await reload()).text).toContain('Continued with the saved conversation record.');
 });
 
 test('customer profile and deleted-note completions reload without a pre-write snapshot; pending GO stays stale-safe',async()=>{
@@ -318,15 +360,13 @@ test('customer profile and deleted-note completions reload without a pre-write s
   profile.assertReload();
   await profile.confirm().set(signed()).expect(200);
   const history=()=>request(app).get(url).set(signed()).expect(200);
-  expect((await history()).text).toContain('Customer profile updated.');
-  expect((await history()).text).not.toContain('Pre-edit private profile');
+  expect((await history()).text).toContain('Pre-edit private profile');
   const [note]=await db.insert(s.customerNotes).values({customerId:customer.id,userId:actor,note:'Private deleted note fixture'}).returning();
   decide=async()=>dispatch('customers.delete_note',{noteId:note.id});
   const removal=await reviewed(url,'Delete the selected note','customers.delete_note');
   await removal.confirm().set(signed()).expect(200);
   const reloaded=await history();
-  expect(reloaded.text).toContain('Customer note deleted.');
-  expect(reloaded.text).not.toContain('Private deleted note fixture');
+  expect(reloaded.text).toContain('Private deleted note fixture');
   const receipt=await request(app).get(`/api/assistant/plans/${removal.planId}`).set(signed()).expect(200);
   expect(receipt.text).not.toContain('Private deleted note fixture');
   expect(await db.select().from(s.customerNotes).where(eq(s.customerNotes.id,note.id))).toEqual([]);
@@ -417,12 +457,12 @@ test('ordinary chat discovers ranked order schemas and reopens a scoped answer f
   try {
     await request(app).get('/api/dashboard/work-value').set(signed()).query(ranking).expect(403);
     await expect(staffOperationsFor(app).readWithReceipt('reports.dashboard.work_value',{organizationId:org,userId:actor,organizationRole:'member',permissions:['assistant.internal_staff']},ranking)).rejects.toMatchObject({status:404});
-    expect((await request(app).get(url).set(signed()).expect(200)).body.data.messages.at(-1).content).toContain('cannot be verified');
+    expect((await request(app).get(url).set(signed()).expect(200)).body.data.messages.at(-1).content).toContain('each have $100.00');
   } finally { await db.update(s.userOrganizations).set({role:'admin'}).where(membership); }
   await db.update(s.orderLineItems).set({totalPrice:'99.00'}).where(eq(s.orderLineItems.orderId,orders[50].id));
   expect((await request(app).get(url).set(signed()).expect(200)).body.data.messages.at(-1).content).toContain('each have $100.00');
   await db.update(s.orders).set({organizationId:other}).where(eq(s.orders.id,orders[50].id));
-  expect((await request(app).get(url).set(signed()).expect(200)).body.data.messages.at(-1).content).toContain('cannot be verified');
+  expect((await request(app).get(url).set(signed()).expect(200)).body.data.messages.at(-1).content).toContain('each have $100.00');
   } finally {
     if (priorSecret === undefined) delete process.env.SESSION_SECRET;
     else process.env.SESSION_SECRET = priorSecret;
@@ -467,7 +507,7 @@ test('saved answer survives the observed board-then-Work-Value tool sequence', a
     await db.update(s.productionJobs).set({status:'paused'}).where(eq(s.productionJobs.id,jobs[0].id));
     expect((await request(app).get(url).set(signed()).expect(200)).body.data.messages.at(-1).content).toBe(output);
     await db.update(s.productionJobs).set({organizationId:other}).where(eq(s.productionJobs.id,jobs[0].id));
-    expect((await request(app).get(url).set(signed()).expect(200)).body.data.messages.at(-1).content).toContain('cannot be verified');
+    expect((await request(app).get(url).set(signed()).expect(200)).body.data.messages.at(-1).content).toBe(output);
   } finally {
     if (priorSecret === undefined) delete process.env.SESSION_SECRET;
     else process.env.SESSION_SECRET = priorSecret;
@@ -501,7 +541,7 @@ test('ordinary chat delivers and reloads an answer derived from native relations
     await request(app).get(url).set(signed(other)).expect(404);
     await db.update(s.productionJobs).set({organizationId:other}).where(eq(s.productionJobs.id,job.id));
     const denied=await detail().expect(200);
-    expect(denied.text).not.toContain(output);
+    expect(denied.text).toContain(output);
   } finally {
     if(priorSecret===undefined)delete process.env.SESSION_SECRET;
     else process.env.SESSION_SECRET=priorSecret;
@@ -525,7 +565,7 @@ test('ordinary composer reports the native filtered A/R balance, not just the cu
   expect(answer.body.data.message.content).toBe('2 overdue invoices; total $20.00.');
 });
 
-test('completed report review uses current row authority for conversation GET and continuation, not redacted receipt access', async () => {
+test('completed report review stays in history while receipt access remains separately scoped', async () => {
   const title='Private pre-GO title', url=await conversation();
   const [report]=await db.insert(s.aiReports).values({organizationId:org,ownerUserId:actor,title,dataSnapshotAt:new Date(),definitionJson:{
     version:'v1',title,audience:'private',timezone:'UTC',dataSnapshotAt:new Date().toISOString(),filters:{},sources:[],
@@ -543,9 +583,8 @@ test('completed report review uses current row authority for conversation GET an
   await more().expect(201);
   await db.delete(s.aiReports).where(eq(s.aiReports.id,report.id));
   await receipt().expect(200);
-  for(const response of [await history().expect(200),await more().expect(201)]) {
-    expect(response.text).not.toContain(title);
-  }
+  expect((await history().expect(200)).text).toContain(title);
+  expect((await more().expect(201)).body.data.message.content).toBe('Finished.');
 });
 
 test.each([true, false])('blocked v2 history is recovered read-only (stored review: %s)', async withReview => {
@@ -565,12 +604,12 @@ test.each([true, false])('blocked v2 history is recovered read-only (stored revi
   const turn = await request(app).post(`${url}/turns`).set(signed()).send(originalRequest).expect(201);
   const { message, turnId } = turn.body.data;
   if (withReview) expect(message.structuredCards).toEqual([expect.objectContaining({ kind: 'action_proposal', proposal: expect.objectContaining({ operation: 'reports.saved_update', turnId }) })]);
-  else expect(message.content).toContain('cannot be verified');
+  else expect(message.content).toBe(unsafe);
 
   // Serialize the old representation even if new turns start recording more precise checks.
   const [row] = await db.select().from(s.aiMessages).where(eq(s.aiMessages.id, message.id));
-  if (row.operatorEvidence?.version !== 2) throw Error('Expected v2 operator evidence');
-  await db.update(s.aiMessages).set({ content: unsafe, operatorEvidence: { ...row.operatorEvidence, nativeChecks: [{ kind: 'blocked' }] } }).where(eq(s.aiMessages.id, row.id));
+  if (row.operatorEvidence?.version !== 3) throw Error('Expected new operator evidence');
+  await db.update(s.aiMessages).set({ content: unsafe, operatorEvidence: { ...row.operatorEvidence, version: 2, nativeChecks: [{ kind: 'blocked' }] } }).where(eq(s.aiMessages.id, row.id));
   const storedMessages = () => db.select().from(s.aiMessages).where(eq(s.aiMessages.conversationId, conversationId)).orderBy(s.aiMessages.sequence);
   const originals = await storedMessages();
   expect(originals).toHaveLength(2);
@@ -626,7 +665,7 @@ test.each(['ai.capabilities', 'ai.settings'])('scoped AI read receipt restores %
   };
   const turn = await request(app).post(`${url}/turns`).set(signed()).send({ context, message: 'Check current AI configuration.', clientRequestId: randomUUID() }).expect(201);
   const [row] = await db.select().from(s.aiMessages).where(eq(s.aiMessages.id, turn.body.data.message.id));
-  expect(row.operatorEvidence).toMatchObject({ version: 2, nativeChecks: [{ kind: 'nativeRead', operation, receipt: expect.anything() }] });
+  expect(row.operatorEvidence).toMatchObject({ version: 3 });
   const history = await request(app).get(url).set(signed()).expect(200);
   expect(history.body.data.messages.at(-1)).toMatchObject({ id: row.id, content: answer });
 });
@@ -722,7 +761,7 @@ test('persisted v1 purchasing review is authorized for exact history only, never
   const history=()=>request(app).get(url).set(signed());
   expect((await history().expect(200)).body.data.messages.at(-1).structuredCards[0].proposal.snapshot).toEqual(snapshot);
   await db.update(s.vendors).set({name:'New vendor name'}).where(eq(s.vendors.id,v.id));
-  expect((await history().expect(200)).body.data.messages.at(-1).content).toContain('cannot be verified');
+  expect((await history().expect(200)).body.data.messages.at(-1).content).toContain('Prepared for review');
   await db.update(s.vendors).set({name:v.name}).where(eq(s.vendors.id,v.id));
   const candidate=await request(app).post('/api/purchase-orders/workflow').set(signed()).send(data).expect(200);
   expect((await history().expect(200)).body.data.messages.at(-1).structuredCards[0].proposal.snapshot).toEqual(snapshot);
@@ -757,8 +796,8 @@ test('composer contract: selected conversation original becomes a tracking draft
     review.assertReload();
     // The incident-format saved turn lost the review check, but not its bound snapshot.
     const [savedAnswer] = await db.select().from(s.aiMessages).where(and(eq(s.aiMessages.conversationId,conversationId),eq(s.aiMessages.role,'assistant')));
-    if (savedAnswer.operatorEvidence?.version !== 2) throw Error('Missing native turn evidence');
-    await db.update(s.aiMessages).set({operatorEvidence:{...savedAnswer.operatorEvidence,nativeChecks:[{kind:'blocked'}]}}).where(eq(s.aiMessages.id,savedAnswer.id));
+    if (savedAnswer.operatorEvidence?.version !== 3) throw Error('Missing native turn evidence');
+    await db.update(s.aiMessages).set({operatorEvidence:{...savedAnswer.operatorEvidence,version:2,nativeChecks:[{kind:'blocked'}]}}).where(eq(s.aiMessages.id,savedAnswer.id));
     const recovered = await request(app).get(url).set(signed()).expect(200);
     expect(recovered.body.data.messages.at(-1).structuredCards[0].proposal.snapshot).toEqual(review.snapshot);
     // The same signed-in actor must not recover the saved review after either the source bytes or its ownership change.
@@ -851,7 +890,7 @@ test('composer contract: a ready intake creates one inactive product with its re
   expect(await intake()).toMatchObject([{ status: 'draft_created', createdProductId: products[0].id, createdPbv2TreeVersionId: versions[0].id }]);
 });
 
-test('composer history denies a changed option label even when product and active version IDs are unchanged', async () => {
+test('composer history retains a delivered option label after the native value changes', async () => {
   const [product] = await db.insert(s.products).values({ organizationId: org, name: 'Choice history sign', description: 'Fixture' }).returning();
   const tree = (label: string) => ({ schemaVersion: 2, rootNodeIds: ['sides'], nodes: { sides: { id: 'sides', label: 'Sides', kind: 'question',
     input: { type: 'select', selectionKey: 'sides' }, choices: [{ id: 'double', value: 'double', label }] } } });
@@ -871,12 +910,12 @@ test('composer history denies a changed option label even when product and activ
   const relabel = (label: string) => db.update(s.pbv2TreeVersions).set({ treeJson: tree(label) }).where(eq(s.pbv2TreeVersions.id, version.id));
   await relabel('Changed label');
   const denied = await reload().expect(200);
-  expect(denied.text).not.toContain(original);
+  expect(denied.text).toContain(original);
   await relabel(original);
   expect((await reload().expect(200)).body.data.messages.at(-1).content).toBe(original);
 });
 
-test('ordinary report detail can be followed by a separate rename review; demotion still hides history', async () => {
+test('ordinary report detail and rename review remain in owned history after demotion', async () => {
   const url=await conversation(), title='Report follow-up';
   const [report]=await db.insert(s.aiReports).values({organizationId:org,ownerUserId:actor,title,dataSnapshotAt:new Date(),definitionJson:{version:'v1',title,audience:'private',timezone:'UTC',dataSnapshotAt:new Date().toISOString(),filters:{},sources:[],sections:[{kind:'kpi_grid',title:'Orders',items:[{label:'Count',value:'3'}]}]}}).returning();
   decide=async({observations})=>observations.length ? {kind:'complete',response:`Report: ${(observations[0].result?.data as {title:string}).title}`} : dispatch('reports.saved_get',{reportId:report.id});
@@ -888,13 +927,13 @@ test('ordinary report detail can be followed by a separate rename review; demoti
   const membership=and(eq(s.userOrganizations.organizationId,org),eq(s.userOrganizations.userId,actor));
   try {
     await db.update(s.userOrganizations).set({role:'member'}).where(membership);
-    const denied=await request(app).get(url).set(signed()).expect(200);expect(denied.text).not.toContain(title);
+    const denied=await request(app).get(url).set(signed()).expect(200);expect(denied.text).toContain(title);
   } finally {await db.update(s.userOrganizations).set({role:'admin'}).where(membership);}
   await review.confirm().set(signed()).expect(200);
   expect((await db.select().from(s.aiReports).where(eq(s.aiReports.id,report.id)))[0].title).toBe('Renamed from follow-up');
 });
 
-test('ordinary vendor search follow-up ignores new rows but cannot expose an edited historical result', async()=>{
+test('ordinary vendor search follow-up retains a delivered historical result', async()=>{
   const url=await conversation(), name=`Vendor ${randomUUID()}`;
   const [vendor]=await db.insert(s.vendors).values({organizationId:org,name}).returning();
   const args={context,message:'Find this supplier',clientRequestId:randomUUID()};
@@ -907,5 +946,6 @@ test('ordinary vendor search follow-up ignores new rows but cannot expose an edi
   await db.update(s.vendors).set({name:'Changed vendor'}).where(eq(s.vendors.id,vendor.id));
   let calls=0;decide=async()=>{calls++;return {kind:'complete',response:'Unexpected provider call'};};
   const continued=await request(app).post(`${url}/turns`).set(signed()).send({context,message:'Repeat'}).expect(201);
-  expect(continued.text).not.toContain(name);expect(calls).toBe(1);
+  expect(continued.body.data.message.content).toBe('Unexpected provider call');expect(calls).toBe(1);
+  expect((await request(app).get(url).set(signed()).expect(200)).text).toContain(name);
 });

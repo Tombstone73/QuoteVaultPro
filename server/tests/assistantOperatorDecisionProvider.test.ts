@@ -4,6 +4,20 @@ import { AiProviderResponseError } from "../services/ai/providers/AiProviderAdap
 process.env.DATABASE_URL ??= "postgresql://readonly:readonly@127.0.0.1:1/quotevault_test";
 
 describe("CleanAssistantOperatorDecisionProvider", () => {
+  test('initial provider request carries a sanitized native catalog before discovery', async () => {
+    const { CleanAssistantOperatorDecisionProvider } = await import('../services/assistant/operatorDecisionProvider');
+    const generateOperatorDecision = jest.fn(async (_request: unknown) => ({ rawText: JSON.stringify({kind:'complete',response:'Ready.'}), requestMetadata:{}, operatorContinuation:{items:[],functionCalls:[]} }));
+    const provider = new CleanAssistantOperatorDecisionProvider('fixture', {generateOperatorDecision} as any,
+      {resolveProvider:async()=>({enabled:true,provider:'openai_compatible',endpoint:'https://api.deepseek.com/chat/completions',apiKey:'synthetic',model:'deepseek-flash'})} as any);
+    const operationCatalog=[{id:'fixture.authorized',kind:'read' as const,description:'Read fixture',input:'id:string'}];
+    await provider.decide({goal:'Read fixture',taskId:'catalog',step:1,remainingSteps:3,toolCatalog:[{name:'application.dispatch',description:'Dispatch'}],operationCatalog,observations:[],safeWorkingSummary:null});
+    const wire=generateOperatorDecision.mock.calls[0][0] as {user:string;toolCatalog:{name:string}[]};
+    const initial=JSON.parse(wire.user);
+    expect(initial.nativeOperations).toEqual(operationCatalog);
+    expect(initial.observations).toEqual([]);
+    expect(wire.toolCatalog.map(tool=>tool.name)).toEqual(['application.dispatch']);
+    expect(wire.user).not.toContain('synthetic');
+  });
   test.each<[AiProviderResponseError["kind"], number | null, string]>([
     ["network_failure", null, "unknown"], ["internal_error", null, "unknown"], ["malformed_response_json", null, "parse_failed"],
     ["http_failure", 503, "received"], ["authentication_failure", 401, "received"], ["rate_limit", 429, "received"],

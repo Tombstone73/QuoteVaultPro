@@ -138,6 +138,7 @@ export type AssistantOperatorBusinessContext = {
 };
 
 export interface AssistantOperatorToolExecutor {
+  initialCatalog?(context: AssistantOperatorTrustedContext): Promise<readonly { id:string; kind:'read'|'preparation'; description:string; input:string }[]>;
   replayIdentity?(input: { toolName: string; arguments: Record<string, unknown> }): { kind: "preparation" | "tool"; name: string; arguments: Record<string, unknown> };
   verifiedTargetArguments?(input: { toolName: string; arguments: Record<string, unknown>; context: AssistantOperatorTrustedContext }): Record<string, unknown> | null;
   catalog(context?: AssistantOperatorTrustedContext): ReadonlyArray<{ name: string; description: string; inputSchema?: Record<string, unknown> }>;
@@ -182,6 +183,7 @@ export type OperatorDecisionFailure = {
 
 export interface AssistantOperatorDecisionProvider {
   decide(input: {
+    operationCatalog?: readonly { id:string; kind:'read'|'preparation'; description:string; input:string }[];
     priorReplyUnavailable?: boolean;
     activeAttachmentIds?: readonly string[];
     pageContext?: AssistantContextEnvelope;
