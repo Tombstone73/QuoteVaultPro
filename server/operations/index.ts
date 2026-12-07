@@ -114,6 +114,8 @@ type Protected<S extends Schema> = Policy<S> & {
   /** Read access to the actor's receipt, NOT permission to repeat the write. Prefer current row ownership;
    * if the write deleted the row, use only server-reviewed ownership evidence and current grants. */
   authorizeReceipt?(actor: StaffOperationActor, input: z.output<S>, tx: StaffOperationTransaction | undefined, reviewedDetails: Readonly<Record<string, unknown>>): Result<void>;
+  /** Fixed completion prose, independent of the pre-write review. */
+  completedReceipt?: string;
   /** Throw unless the actor can still see the full historical review, including its targets.
    * Without an explicit policy, only an unchanged native preview may be released. */
   authorizeHistoricalReview?(actor: StaffOperationActor, input: z.output<S>, reviewedDetails: Readonly<Record<string, unknown>>): Result<void>;
@@ -337,6 +339,13 @@ export class StaffOperationRegistry {
     if (op.version !== snapshot.version) return this.authorizeSavedReview(id,actor,snapshot);
     if (op.authorizeHistoricalReview) await op.authorizeHistoricalReview(actor, input, snapshot.preview.details);
     else if (fingerprint(await this.preview(id, actor, snapshot.input)) !== fingerprint(snapshot)) throw new StaffOperationError(403, 'Historical review unavailable');
+  }
+
+  async authorizeMinimalCompletion(id: string, actor: StaffOperationActor, snapshot: StaffOperationPreview) {
+    const op = await this.lookup(id, actor);
+    if (op.kind !== 'protected' || op.version !== snapshot.version || !op.completedReceipt || !op.authorizeReceipt) return;
+    await this.receiptAccess(id, actor, snapshot);
+    return op.completedReceipt;
   }
 
   private async authorizedInput(op: Operation, actor: StaffOperationActor, raw: unknown, tx?: StaffOperationTransaction) {

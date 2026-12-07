@@ -61,7 +61,7 @@ function makeRepo(overrides: Record<string, unknown> = {}) {
       correlationId: input.correlationId,
       conversation: makeConversation(),
       userMessage: { id: "message_user", conversationId: "conversation_1", turnId: "turn_1", role: "user", content: input.message, createdAt: new Date() },
-      assistantMessage: { id: "message_assistant", conversationId: "conversation_1", turnId: "turn_1", role: "assistant", content: input.response, createdAt: new Date() },
+      assistantMessage: { id: "message_assistant", conversationId: "conversation_1", turnId: "turn_1", role: "assistant", content: input.response, cleanEvidence:input.cleanEvidence, createdAt: new Date() },
     })),
     ...overrides,
   };
@@ -222,12 +222,12 @@ describe("AssistantService", () => {
     const existing = { turnId: "turn_saved", correlationId: "original_ref", status: "responded",
       conversation: makeConversation(),
       userMessage: { id: "user_saved", content: "What is ready to finalize?", role: "user" },
-      assistantMessage: { id: "answer_saved", content: "Saved answer", role: "assistant", cleanEvidence: { version: 2, nativeChecks: [], authority: (await import("node:crypto")).createHash("sha256").update(JSON.stringify([scope.organizationId, actor.userId, null, actor.permissions])).digest("hex") } } };
+      assistantMessage: { id: "answer_saved", turnId:"turn_saved", content: "Saved answer", role: "assistant", cleanEvidence: { version: 2, nativeChecks: [], authority: (await import("node:crypto")).createHash("sha256").update(JSON.stringify([scope.organizationId, actor.userId, null, actor.permissions])).digest("hex") } } };
     const repo = makeRepo({ getTurnByClientRequestId: jest.fn(async () => existing) });
     const service = new AssistantService(repo, resolver);
     const result = await service.createTurn(scope, "conversation_1", actor,
       { message: "What is ready to finalize?", context, clientRequestId: "request_saved" });
-    expect(result).toBe(existing);
+    expect(result).toMatchObject({turnId:existing.turnId,assistantMessage:existing.assistantMessage});
     expect(repo.createFoundationTurn).not.toHaveBeenCalled();
   });
 
@@ -255,8 +255,12 @@ describe("AssistantService", () => {
     const repo = makeRepo({listConversations: async () => [{...conversation, lastMessagePreview:'private report value'}],
       getConversation: async () => conversation, getTurnByClientRequestId: async () => saved,
       createFoundationTurn: async (input: any) => {
-        const userMessage = {role:'user',content:input.message}, assistantMessage = {role:'assistant',content:input.response,cleanEvidence:input.cleanEvidence};
-        (conversation.messages as unknown[]).push(userMessage, assistantMessage); return saved = {conversation,userMessage,assistantMessage};
+        const turnId=String(conversation.messages.length);
+        const userMessage = {id:`u${turnId}`,turnId,role:'user',content:input.message}, assistantMessage = {id:`a${turnId}`,turnId,role:'assistant',content:input.response,cleanEvidence:input.cleanEvidence};
+        (conversation.messages as unknown[]).push(userMessage, assistantMessage);
+        const result = {turnId,conversation,userMessage,assistantMessage};
+        if (input.clientRequestId === 'req_native') saved = result;
+        return result;
       }});
     const decide = jest.fn(async ({observations}: any) => observations.length ? {kind:'complete',response:'private report value'} :
       {kind:'call_tools',calls:[{toolName:'application.dispatch', arguments:{operation:'fixture.report', arguments:{reportId}}}]});
@@ -272,11 +276,10 @@ describe("AssistantService", () => {
     await service.createTurn(scope,conversation.id,member,{message:'Continue',context});
     expect(decide.mock.calls[0][0].trustedObservations).toEqual(retainProjection ? [expect.objectContaining({toolName:'fixture.report',data:projected()})] : []);
     reportOwner = 'another-person'; decide.mockClear();
-    const denied = {code:'ASSISTANT_READ_HISTORY_FORBIDDEN', statusCode:403};
-    await expect(service.getConversation(scope,conversation.id,member)).rejects.toMatchObject(denied);
-    await expect(service.createTurn(scope,conversation.id,member,req)).rejects.toMatchObject(denied);
-    await expect(service.createTurn(scope,conversation.id,member,{message:'Continue',context})).rejects.toMatchObject(denied);
-    expect(decide).not.toHaveBeenCalled(); expect((await service.listConversations(scope))[0].lastMessagePreview).toBeNull();
+    expect(JSON.stringify(await service.getConversation(scope,conversation.id,member))).not.toContain('private report value');
+    expect(JSON.stringify(await service.createTurn(scope,conversation.id,member,req))).not.toContain('private report value');
+    expect(decide).not.toHaveBeenCalled();
+    expect((await service.listConversations(scope))[0].lastMessagePreview).toBeNull();
   });
 
   test('older clean evidence needs durable proof that no tools ran', async () => {
@@ -286,7 +289,7 @@ describe("AssistantService", () => {
     const service = new AssistantService(makeRepo({getConversation:async () => conversation, isHistoricalToolFreeTurn:noTools}),resolver);
     await expect(service.getConversation(scope,conversation.id,actor)).resolves.toBe(conversation);
     noTools.mockResolvedValue(false);
-    await expect(service.getConversation(scope,conversation.id,actor)).rejects.toMatchObject({statusCode:403});
+    expect((await service.getConversation(scope,conversation.id,actor)).messages.at(-1)).toMatchObject({historyWithheld:true});
   });
 
   test('reads without native evidence cannot replay, even if the model supplies a plausible row id', async () => {
@@ -308,7 +311,7 @@ describe("AssistantService", () => {
     if (card.kind !== 'action_proposal') throw Error();
     const checks = [{kind:'review' as const,operation,proposalId:String(card.plan!.proposalId)}];
     const message = {turnId:'turn',structuredCards:[card]} as any;
-    const registry = {authorizeSavedReview:jest.fn(async () => {}), authorizeCompletedReview:jest.fn(async () => {}), execute:jest.fn()};
+    const registry = {authorizeSavedReview:jest.fn(async () => {}), authorizeCompletedReview:jest.fn(async () => {}), authorizeMinimalCompletion:jest.fn(async () => undefined), execute:jest.fn()};
     await verifyNativeHistory(checks,message,staff,owner.conversationId,registry as any);
     // A pending review must reauthorize the actual inputs and row in the
     // native preview; there need not be a successful execution receipt yet.
@@ -379,7 +382,7 @@ describe("AssistantService", () => {
     rows.push(other);
     registry.register(defineStaffRead({...policy,id:'other.added',input:listInput,description:'Unrelated',transports:[{method:'GET',path:'/api/test/other'}],read:()=>[]}));
     await expect(service.getConversation(scope,conversationId,member)).resolves.toEqual(authorized);
-    rows=[other];await expect(service.getConversation(scope,conversationId,member)).rejects.toMatchObject({statusCode:403});
+    rows=[other];expect((await service.getConversation(scope,conversationId,member)).messages.at(-1)).toMatchObject({historyWithheld:true,structuredCards:[]});
     expect(writer).not.toHaveBeenCalled();
     jest.restoreAllMocks();
   });

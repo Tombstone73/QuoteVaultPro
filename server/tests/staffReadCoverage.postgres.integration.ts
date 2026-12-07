@@ -28,6 +28,10 @@ test('normal staff route mounts preserve native read discovery independently of 
     const coverage = await staff.readHistoryCoverage(actor);
     expect(coverage.offered).toEqual(catalog);
     expect(coverage.missingPolicy).not.toContain('orders.status_pills.catalog');
+    for (const operation of ['customers.list','customers.detail','customers.contacts','customers.notes','customers.production_folder','catalog.product_types']) {
+      expect(catalog).toContain(operation);
+      expect(coverage.missingPolicy).not.toContain(operation);
+    }
     missingPolicies[role] = coverage.missingPolicy.length;
     expect(catalog).toEqual(expect.arrayContaining(['orders.list','orders.lineItems','orders.status_pills.catalog','production.jobs.queue']));
     if (role==='owner' || role==='admin') expect(catalog).toContain('reports.dashboard.work_value');

@@ -14,7 +14,8 @@ import { getCustomerCreditExposure, getCustomerCreditExposures } from '../servic
 import { canManageCustomerCommercialConfiguration } from '../services/customerCommercialConfigurationAccess';
 import { updateCustomersCommercialConfigurationInTransaction } from '../services/customerBulkCommercialConfiguration.service';
 import { canonicalCustomerContactOperations } from '../services/customers/canonicalCustomerContactOperations';
-import { defineStaffProtected, defineStaffRead, StaffOperationError, type StaffOperationTransaction } from './index';
+import { defineStaffProtected, defineStaffRead, StaffOperationError, type StaffOperationActor, type StaffOperationTransaction } from './index';
+import { fingerprint, parentScopedReadEvidence, type ReadEvidencePolicy } from './readEvidence';
 
 const text = z.string();
 const id = text.trim().min(1);
@@ -22,6 +23,29 @@ const target = z.object({ customerId: id }).strict();
 const staff = () => true; // Authentication and membership are enforced by the shared registry.
 const scoped = () => {}; // Reads query by actor organization and identifier together.
 const revision = (rows: unknown) => createHash('sha256').update(JSON.stringify(rows)).digest('hex');
+async function requireCustomer(actor: StaffOperationActor, customerId: string, tx?: StaffOperationTransaction) {
+  const query=(tx??db).select({id:customers.id}).from(customers).where(and(eq(customers.organizationId,actor.organizationId),eq(customers.id,customerId)));
+  if (!(await (tx ? query.for('share') : query)).length) throw new StaffOperationError(404,'Customer not found');
+}
+const customerParent = <T>(children: (data:T)=>readonly string[], visible: (actor:StaffOperationActor,id:string,refs:string[])=>Promise<readonly string[]>) =>
+  parentScopedReadEvidence((input:{customerId:string})=>input.customerId,children,async (a,id,refs)=>{await requireCustomer(a,id);return visible(a,id,refs);});
+const linkedContacts = (a:StaffOperationActor,id:string) => storage.getCustomerContacts(id).then(rows=>rows.filter(row=>row.organizationId===a.organizationId));
+const contactRefs = (rows:Awaited<ReturnType<typeof linkedContacts>>) => rows.flatMap(row=>[row.id,...(row.linkId?[row.linkId]:[])]);
+const customerListEvidence:ReadEvidencePolicy = {version:1,capture(result,input,actor) {
+  const i=customerList.input.parse(input);
+  const view=i.terms || i.creditLimit || (!i.view && canManageCustomerCommercialConfiguration(actor?.organizationRole)) ? 2 : 1;
+  const rows=(Array.isArray(result)?result:i.view?(result as {customers:unknown[]}).customers:(result as {data:{customers:unknown[]}}).data.customers) as {id:string;contacts?:unknown[]}[];
+  // Search can disclose a match through a contact even if only the company is returned.
+  // Full financial views can disclose balances from records not present in the result.
+  if (i.search || view===2 || rows.some(row=>row.contacts?.length)) throw new Error('Customer list requires additional linked disclosure evidence');
+  return {view,rows:rows.map(row=>({ref:row.id,fingerprint:fingerprint(['customer-list',view,row.id])}))};
+},async reauthorize(actor,{view,rows}) {
+  if (view!==1 && (view!==2 || !canManageCustomerCommercialConfiguration(actor.organizationRole))) return false;
+  const ids=rows.map(row=>row.ref);
+  const current=ids.length?await db.select({id:customers.id}).from(customers).where(and(eq(customers.organizationId,actor.organizationId),inArray(customers.id,ids))):[];
+  const visible=new Set(current.map(row=>row.id));
+  return rows.every(row=>visible.has(row.ref)&&row.fingerprint===fingerprint(['customer-list',view,row.ref]));
+}};
 
 export function projectCustomerForList(customer: Record<string, unknown>, commercial: boolean) {
   if (commercial) return customer;
@@ -39,6 +63,7 @@ export const customerList = defineStaffRead({
     terms: z.enum(CUSTOMER_TERMS_FILTERS).optional(), creditLimit: z.enum(CUSTOMER_CREDIT_LIMIT_FILTERS).optional(),
     page: z.number().int().optional(), pageSize: z.number().int().max(200).optional(), sortBy: text.optional(), sortDir: text.optional() }).strict(),
   available: staff,
+  evidence:customerListEvidence,
   authorize(actor, input) {
     const parsed = parseCustomerListCommercialFilters(actor.organizationRole, input);
     if (!parsed.ok) throw new StaffOperationError(parsed.status, parsed.message);
@@ -58,6 +83,10 @@ export const customerList = defineStaffRead({
 
 export const customerDetail = defineStaffRead({ id: 'customers.detail', description: 'Open a customer detail including credit exposure, or use view summary for the company profile and linked contacts without account balances.', input: target.extend({view:z.literal('summary').optional()}),
   transports: [{ method: 'GET', path: '/api/customers/:id' }],
+  evidence: customerParent((data:{contacts?:{id:string}[]})=>{
+    if (!data.contacts) throw new Error('Full credit projection requires a financial disclosure policy');
+    return data.contacts.map(contact=>contact.id);
+  },async (a,id)=>(await linkedContacts(a,id)).filter(row=>row.status==='active' && row.linkStatus==='active').map(row=>row.id)),
   available: staff, authorize: scoped, async read(actor, { customerId,view }) {
     const row = await storage.getCustomerById(actor.organizationId, customerId);
     if (!row) throw new StaffOperationError(404, 'Customer not found');
@@ -71,9 +100,10 @@ export const customerDetail = defineStaffRead({ id: 'customers.detail', descript
 
 export const customerContactsList = defineStaffRead({ id: 'customers.contacts', description: 'Read contacts linked to one customer.', input: target,
   transports: [{ method: 'GET', path: '/api/customers/:customerId/contacts' }],
+  evidence:customerParent(contactRefs,async (a,id)=>contactRefs(await linkedContacts(a,id))),
   available: staff, authorize: scoped, async read(actor, { customerId }) {
     if (!await storage.getCustomerById(actor.organizationId, customerId)) throw new StaffOperationError(404, 'Customer not found');
-    return storage.getCustomerContacts(customerId);
+    return linkedContacts(actor,customerId);
   } });
 
 export const customerCommercial = defineStaffProtected({ id: 'customers.configure_commercial', version: '1',
@@ -101,6 +131,7 @@ export const customerAccountCredit = defineStaffRead({ id: 'customers.account_cr
 export const customerNotesList = defineStaffRead({ id: 'customers.notes', description: 'Read notes on one customer.',
   transports: [{ method: 'GET', path: '/api/customers/:customerId/notes' }], available: staff, authorize: scoped,
   input: target.extend({ noteType: text.optional(), assignedTo: text.optional() }).strict(),
+  evidence:customerParent((rows:{id:string}[])=>rows.map(row=>row.id),async (a,id)=>(await storage.getCustomerNotesForOrganization(a.organizationId,id)??[]).map(row=>row.id)),
   async read(actor, { customerId, ...filters }) {
     const notes = await storage.getCustomerNotesForOrganization(actor.organizationId, customerId, filters);
     if (!notes) throw new StaffOperationError(404, 'Customer not found');
@@ -118,6 +149,11 @@ export const customerCreditHistory = defineStaffRead({ id: 'customers.credit_tra
 export const customerNoteDelete = defineStaffProtected({ id: 'customers.delete_note', description: 'Permanently delete one customer note.',
   transports: [{ method: 'DELETE', path: '/api/customer-notes/:id' }], available: staff, authorize: scoped, version: '1',
   input: z.object({ noteId: id }).strict(), effects: ['Permanently remove the reviewed customer note.'],
+  completedReceipt:'Customer note deleted.',
+  async authorizeReceipt(actor,{noteId},tx,details) {
+    if (details.noteId!==noteId) throw new StaffOperationError(404,'Receipt unavailable');
+    await requireCustomer(actor,id.parse(details.customerId),tx);
+  },
   async preview(actor, { noteId }, tx) {
     const query = (tx ?? db).select({ note: customerNotes, company: customers.companyName }).from(customerNotes)
       .innerJoin(customers, eq(customerNotes.customerId, customers.id)).where(and(eq(customers.organizationId, actor.organizationId), eq(customerNotes.id, noteId)));
@@ -161,6 +197,7 @@ export const contactDetail = defineStaffRead({ id: 'contacts.detail', descriptio
 
 export const customerFolder = defineStaffRead({ id: 'customers.production_folder', description: 'Read customer production folder reference.', input: target,
   transports: [{ method: 'GET', path: '/api/customers/:id/production-folder-reference' }], available: staff, authorize: scoped,
+  evidence:customerParent(()=>[],async()=>[]),
   async read(actor, { customerId }) {
     if (!await storage.getCustomerById(actor.organizationId, customerId)) throw new StaffOperationError(404, 'Customer not found');
     return { success: true, data: await customerProductionFolderReferenceRepository.getForCustomer(actor.organizationId, customerId) ?? {
@@ -217,6 +254,8 @@ export async function authorizeProfileReferences(actor:{organizationId:string},p
 export const customerProfile = defineStaffProtected({ id: 'customers.edit_profile', version: '2', description: 'Edit selected customer identity, address, assignment or notes fields.',
   transports: [{ method: 'PATCH', path: '/api/customers/:id' }],
   effects: ['Update customer profile and create its audit entry.'], input: target.extend({ patch: profileFields }).strict(), available: staff, authorize:(a,i,tx)=>authorizeProfileReferences(a,i.patch,tx),
+  completedReceipt:'Customer profile updated.',
+  authorizeReceipt:(a,i,tx)=>requireCustomer(a,i.customerId,tx),
   async preview(actor, { customerId, patch }, tx) {
     const query = (tx ?? db).select().from(customers).where(and(eq(customers.organizationId, actor.organizationId), eq(customers.id, customerId)));
     const [row] = await (tx ? query.for('update') : query);

@@ -7,6 +7,7 @@ import { db } from '../db';
 import { storage } from '../storage';
 import { normalizeGlobalVariableValueForRequest as checkedValue, assertAboveMaximum } from '../services/catalogNumberValidation';
 import { defineStaffProtected, defineStaffRead, StaffOperationError, type StaffOperationActor, type StaffOperationTransaction } from './index';
+import { tenantProjectionEvidence } from './readEvidence';
 
 export const settingsManager = (a: StaffOperationActor) => ['admin', 'owner'].includes(a.organizationRole ?? '');
 export const settingsRevision = (data: unknown) => createHash('sha256').update(JSON.stringify(data)).digest('hex');
@@ -29,6 +30,7 @@ async function priorProduct(a: StaffOperationActor, id: string, tx?: StaffOperat
 const productPath = '/api/product-types';
 export const productTypeOperations = {
   list: defineStaffRead({ ...read, id: 'catalog.product_types', description: 'List tenant product types and production routing defaults.', transports: [{ method: 'GET', path: productPath }], input: empty,
+    evidence:tenantProjectionEvidence(),
     read: a => db.select(productColumns).from(productTypes).where(eq(productTypes.organizationId, a.organizationId)).orderBy(productTypes.sortOrder, productTypes.name, productTypes.id) }),
   create: defineStaffProtected({ ...manage, id: 'catalog.create_product_type', description: 'Create a product type.', transports: [{ method: 'POST', path: productPath }], input: product, effects: ['Create a catalog product type'],
     preview: (_a, i) => ({ summary: `Create product type: ${i.name}`, revision: 'new', details: { after: i } }),

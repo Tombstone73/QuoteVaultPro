@@ -32,6 +32,21 @@ export async function verifyNativeHistory(checks: NativeHistoryCheck[], message:
     typeof c.plan === 'object' && c.plan !== null && 'action' in c.plan && c.plan.action === nativeReviewAction);
   const reviewChecks = parsed.filter(c => c.kind === 'review');
   if (reviewChecks.length !== nativeCards.length || new Set(reviewChecks.map(c => c.proposalId)).size !== reviewChecks.length) throw new Error('Incomplete native review evidence');
+  let solePlan: Awaited<ReturnType<ReviewExecutionLookup>> | undefined;
+  // A minimal receipt contains no source or review details. Check it before
+  // other disclosure, so a former source cannot invalidate the outcome itself.
+  if (reviewChecks.length === 1 && staff && lookup && message.turnId) {
+    const [check] = reviewChecks;
+    const [card] = nativeCards;
+    const review = readNativeReview(card.plan, {...actor, conversationId, turnId:message.turnId});
+    if (review.proposalId !== check.proposalId || review.operation !== check.operation) throw new Error('Review changed');
+    solePlan = await lookup({organizationId:actor.organizationId,userId:actor.userId,conversationId,turnId:message.turnId,proposalId:review.proposalId});
+    if (solePlan && (solePlan.action !== nativeReviewAction || solePlan.commandVersion !== review.snapshot.version || fingerprint(solePlan.sanitizedArguments) !== fingerprint(review))) throw new Error('Execution review mismatch');
+    if (solePlan?.status === 'succeeded') {
+      const completion = await staff.authorizeMinimalCompletion(review.operation,actor,review.snapshot);
+      if (completion) return completion;
+    }
+  }
   for (const check of parsed) {
     if (!staff || check.kind === 'blocked') throw new Error('History cannot be reauthorized');
     if (check.kind === 'nativeRead') await staff.verifyReadReceipt(check.operation,actor,check.receipt);
@@ -47,7 +62,7 @@ export async function verifyNativeHistory(checks: NativeHistoryCheck[], message:
       if (cards.length !== 1 || !message.turnId) throw new Error('Missing saved review');
       const review = readNativeReview(cards[0].plan, {...actor, conversationId, turnId: message.turnId});
       if (review.proposalId !== check.proposalId || review.operation !== check.operation) throw new Error('Review changed');
-      const plan = await lookup?.({organizationId:actor.organizationId, userId:actor.userId, conversationId, turnId:message.turnId, proposalId:review.proposalId});
+      const plan = solePlan === undefined ? await lookup?.({organizationId:actor.organizationId, userId:actor.userId, conversationId, turnId:message.turnId, proposalId:review.proposalId}) : solePlan;
       if (plan && (plan.action !== nativeReviewAction || plan.commandVersion !== review.snapshot.version || fingerprint(plan.sanitizedArguments) !== fingerprint(review))) throw new Error('Execution review mismatch');
       if (plan?.status === 'succeeded' || plan?.status === 'partially_failed') {
         await staff.authorizeCompletedReview(review.operation, actor, review.snapshot);

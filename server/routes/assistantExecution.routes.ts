@@ -464,6 +464,7 @@ export function registerAssistantExecutionRoutes(app: Express, middleware: { isA
     } catch (error) { return safeError(res, error); }
   });
   app.get("/api/assistant/plans/:planId", ...guarded, async (req, res) => {
+    res.set('Cache-Control', 'private, no-store');
     try { return res.json({ success: true, data: await restoredPlan(req) }); }
     catch (error) { if (error instanceof ExecutionPlanError && error.code === "PLAN_NOT_FOUND") { try { return res.json({ success: true, data: compositePlanDto(await compositeService.getPlan(scope(req), req.params.planId)) }); } catch (compositeError) { return safeError(res, compositeError); } } return safeError(res, error); }
   });

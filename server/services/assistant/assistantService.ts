@@ -75,6 +75,7 @@ export interface AssistantConversationRecord {
 }
 
 export interface AssistantMessageRecord {
+  historyWithheld?: true;
   cleanEvidence?: AssistantOperatorEvidence;
   id: string;
   conversationId: string;
@@ -153,13 +154,14 @@ export interface AssistantCapabilityResolver {
 function hasPermission(actor: AssistantActor | undefined, permission: string): boolean {
   return Boolean(actor?.permissions?.includes(permission));
 }
-function operatorConversationHistory(messages: AssistantMessageRecord[]): AiConversationMessage[] {
+function operatorConversationHistory(messages: AssistantMessageRecord[], dependencies?: Set<string>): AiConversationMessage[] {
   const history: AiConversationMessage[] = [];
   let characters = 0;
   // Keep a recent chronological suffix without rewriting persisted messages.
   // No age cutoff: reopening or pausing a conversation does not change its topic.
   for (let index = messages.length - 1; index >= 0 && history.length < 40; index--) {
     const message = messages[index]!;
+    if (message.historyWithheld) continue;
     const { role, attachments } = message;
     if (role !== "user" && role !== "assistant") continue;
     // A native prepare saves the human review summary as assistant prose too.
@@ -167,6 +169,11 @@ function operatorConversationHistory(messages: AssistantMessageRecord[]): AiConv
     const review = role === 'assistant' && message.cleanEvidence?.version === 2 && message.cleanEvidence.nativeChecks.find(check => check.kind === 'review');
     const content = review ? `Prepared ${review.operation} for human review. This turn did not execute it.` : message.content;
     if (characters + content.length > 64_000) break;
+    if (role === 'assistant') dependencies?.add(message.id);
+    if (role === 'user' && dependencies && message.turnId) {
+      const answer = messages.find(candidate => candidate.role === 'assistant' && candidate.turnId === message.turnId);
+      if (answer) dependencies.add(answer.id);
+    }
     history.push({ role, content, ...(role === "user" && attachments?.length ? { attachmentIds: attachments.map(item => item.id) } : {}) });
     characters += content.length;
   }
@@ -296,7 +303,8 @@ export class AssistantService {
         if (projected !== existing.conversation) {
           const answer = projected.messages.find(m => m.id === existing.assistantMessage.id && m.role === 'assistant' && m.turnId === existing.turnId);
           if (!answer) throw new AssistantServiceError('ASSISTANT_READ_HISTORY_FORBIDDEN', 'Unable to verify the saved turn.', 403);
-          return {...existing, conversation:projected, assistantMessage:answer};
+          return {...existing, conversation:projected, assistantMessage:answer,
+            userMessage:projected.messages.find(m=>m.id===existing.userMessage.id) ?? existing.userMessage};
         }
         return existing;
       }
@@ -335,26 +343,35 @@ export class AssistantService {
     throw new AssistantServiceError("ASSISTANT_TURN_BUSY", "A turn is in progress. Retry after it finishes.", 409);
   }
 
-  private async cleanHistoryAuthority(conversation: AssistantConversationDetailRecord, actor: AssistantActor, replay?: AssistantMessageRecord) {
+  private async cleanHistoryAuthority(conversation: AssistantConversationDetailRecord, actor: AssistantActor, replay?: AssistantMessageRecord): Promise<AssistantConversationDetailRecord> {
     // Prose on later turns can repeat facts from earlier, more privileged reads.
     // A change of effective grants or role starts a new evidence lineage.
     const authority = createHash("sha256").update(JSON.stringify([conversation.organizationId, actor.userId,
       actor.organizationRole ?? null, Array.from(new Set(actor.permissions)).sort()])).digest("hex");
+    if (!hasPermission(actor, 'assistant.internal_staff') || actor.userId !== conversation.userId) {
+      throw new AssistantServiceError('ASSISTANT_READ_HISTORY_FORBIDDEN', 'Your current access does not permit reading this history.', 403);
+    }
     const replacements = new Map<string, AssistantMessageRecord>();
-    try {
-      // getConversation returns a bounded suffix. A missing ancestor can have influenced any later reply.
-      if (!hasPermission(actor, 'assistant.internal_staff') || actor.userId !== conversation.userId || conversation.messages.length >= 500) throw new Error();
-      let count = 0;
-      let withholdProse = false;
-      for (const message of [...conversation.messages, ...(replay && !conversation.messages.some(m => m.id === replay.id) ? [replay] : [])]) {
-        if (message.role !== 'assistant') continue;
+    const authorized = new Set<string>();
+    const withheld = new Set<string>();
+    const messages = [...conversation.messages, ...(replay && !conversation.messages.some(m => m.id === replay.id) ? [replay] : [])];
+    for (const message of messages) {
+      if (message.role !== 'assistant') continue;
+      try {
         const evidence = message.cleanEvidence;
         if (!evidence || evidence.authority !== authority) throw new Error();
         if (evidence.version === 1 && message.turnId && !message.structuredCards?.length && evidence.observations?.length === 0 &&
-          await this.repo.isHistoricalToolFreeTurn?.({organizationId: conversation.organizationId, userId: actor.userId, conversationId: conversation.id, turnId: message.turnId})) continue;
+          !withheld.size && conversation.messages.length < 500 &&
+          await this.repo.isHistoricalToolFreeTurn?.({organizationId: conversation.organizationId, userId: actor.userId, conversationId: conversation.id, turnId: message.turnId})) {
+          authorized.add(message.id);
+          continue;
+        }
         if (evidence.version !== 2 || !Array.isArray(evidence.nativeChecks)) throw new Error();
-        count += evidence.nativeChecks.length;
-        if (count > 64) throw new Error();
+        // Older turns did not record the ancestors supplied to the provider.
+        const dependencies = evidence.historyDependencies;
+        const inheritedDenial = dependencies !== undefined
+          ? !Array.isArray(dependencies) || dependencies.length > 500 || dependencies.some(id => !authorized.has(id))
+          : withheld.size > 0 || conversation.messages.length >= 500;
         let sourceContext;
         if (evidence.nativeChecks.length) {
           const ids = evidence.attachmentIds;
@@ -374,8 +391,7 @@ export class AssistantService {
         let checks = evidence.nativeChecks;
         // A missing receipt blocks the model's prose, not an independently bound PH review.
         // Older turns collapsed *all* checks into this one marker, including the review ID.
-        if (evidence.projectedHistory) withholdProse = false;
-        if (checks.some(c => c.kind === 'blocked')) withholdProse = true;
+        const withholdProse = inheritedDenial || checks.some(c => c.kind === 'blocked');
         if (withholdProse) {
           const cards: AssistantStructuredCard[] = [];
           const reviews: typeof checks = [];
@@ -385,36 +401,47 @@ export class AssistantService {
             if (!message.turnId || message.conversationId !== conversation.id) throw new Error('Unbound review');
             const plan = readNativeReview(card.plan,{...nativeActor,conversationId:conversation.id,turnId:message.turnId});
             reviews.push({kind:'review',operation:plan.operation,proposalId:plan.proposalId});
-            cards.push({kind:'action_proposal',title:plan.operation,summary:plan.snapshot.preview.summary,sourceLinks:[],plan});
+            if (!inheritedDenial) cards.push({kind:'action_proposal',title:plan.operation,summary:plan.snapshot.preview.summary,sourceLinks:[],plan});
           }
           if (cards.length > 1) throw new Error('Ambiguous saved review');
           checks = reviews;
-          replacements.set(message.id,{...message, structuredCards:cards, content:'The reply was saved, but its source access cannot be verified for display. You can ask again in this conversation.',
-            cleanEvidence:{...evidence, observations:[], nativeChecks:reviews}});
+          replacements.set(message.id,{...message, historyWithheld:true, structuredCards:cards, attachments:[], content:'The reply was saved, but its source access cannot be verified for display. You can ask again in this conversation.', cleanEvidence:undefined});
         }
-        await verifyNativeHistory(checks, message, nativeActor, conversation.id, this.staffOperations, this.repo.getNativeReviewExecution?.bind(this.repo));
+        const completion = await verifyNativeHistory(checks, message, nativeActor, conversation.id, this.staffOperations, this.repo.getNativeReviewExecution?.bind(this.repo));
+        if (withholdProse) withheld.add(message.turnId ?? message.id);
+        if (completion) {
+          // A completion receipt is not a saved preview and never enters model continuity.
+          replacements.set(message.id, {...message, historyWithheld:true, content:completion, structuredCards:[], attachments:[], cleanEvidence:undefined});
+          withheld.add(message.turnId ?? message.id);
+          continue;
+        }
         // Human-only projection after native reauthorization. Never rewrite the
         // stored message or include these details in the next provider request.
         const visible = replacements.get(message.id) ?? message;
         const review = (visible.structuredCards as AssistantStructuredCard[] | undefined)?.find(card => card?.kind === 'action_proposal' && card.plan?.action === nativeReviewAction);
         const prose = review?.kind === 'action_proposal' && summarizeSavedNativeProposal(review.plan);
         if (prose && visible.content !== prose) replacements.set(message.id,{...visible,content:prose});
+        if (!withholdProse) authorized.add(message.id);
+      } catch {
+        withheld.add(message.turnId ?? message.id);
+        replacements.set(message.id,{...message, historyWithheld:true, structuredCards:[], attachments:[], cleanEvidence:undefined,
+          content:'The reply was saved, but its source access cannot be verified for display. You can ask again in this conversation.'});
       }
-    } catch {
-      throw new AssistantServiceError("ASSISTANT_READ_HISTORY_FORBIDDEN", "Your current access does not match this conversation. Start a new conversation.", 403);
     }
-    return replacements.size ? {...conversation,messages:conversation.messages.map(m=>replacements.get(m.id) ?? m)} : conversation;
+    return replacements.size || messages.length !== conversation.messages.length ? {...conversation,...(withheld.has(messages.find(m=>m.role==='user')?.turnId ?? '') && { title:'Conversation' }),messages:messages.map(m=>replacements.get(m.id) ?? (m.role==='user' && m.turnId && withheld.has(m.turnId)
+      ? {...m,historyWithheld:true as const,content:'Message withheld with its reply.',structuredCards:[],attachments:[],cleanEvidence:undefined} : m))} : conversation;
   }
 
   private async createModelDrivenTurn(input: { scope: AssistantScope; conversationId: string; actor: AssistantActor; request: AssistantTurnRequest; correlationId: string; signal?: AbortSignal }, conversation: AssistantConversationDetailRecord, toolsEnabled: boolean) {
     const { scope, actor, request, conversationId, correlationId, signal } = input;
     const authority = createHash('sha256').update(JSON.stringify([scope.organizationId, actor.userId, actor.organizationRole ?? null, Array.from(new Set(actor.permissions)).sort()])).digest('hex');
-    const documents = activeDocumentContext(operatorConversationHistory(conversation.messages), request.attachmentIds);
+    const dependencies = new Set<string>();
+    const documents = activeDocumentContext(operatorConversationHistory(conversation.messages, dependencies), request.attachmentIds);
     const lastEvidence = conversation.messages.filter(message => message.role === "assistant").at(-1)?.cleanEvidence;
     // The bounded prose suffix may no longer contain the upload turn.
     const attachmentIds = request.attachmentIds.length ? request.attachmentIds : lastEvidence?.attachmentIds ?? documents.activeAttachmentIds;
     if (!request.attachmentIds.length && attachmentIds.length) await getAssistantImageRows({ ...scope, conversationId }, attachmentIds);
-    const evidence: AssistantOperatorEvidence = { version: 2, projectedHistory: true, nativeChecks: [], authority, attachmentIds, observations: [] };
+    const evidence: AssistantOperatorEvidence = { version: 2, projectedHistory: true, nativeChecks: [], authority, attachmentIds, observations: [], historyDependencies:[] };
     const config = toolsEnabled ? await this.operatorProviderResolver.resolveProvider({ orgId: scope.organizationId, feature: "assistant" }).catch(() => null) : null;
     const resolved = { provider: config?.provider ?? null, model: config?.model ?? null, evidence };
     if (!config?.enabled) return this.persistOperatorResponse(input, { response: ASSISTANT_UNAVAILABLE_REPLY, status: "failed", errorCode: "operator_unavailable", cards: [{kind: "provider_unavailable", title: "Provider unavailable", summary: ASSISTANT_UNAVAILABLE_REPLY, sourceLinks: [], toolStatus: "failed"}], audits: [] }, resolved);
@@ -428,7 +455,10 @@ export class AssistantService {
     const runtime = new CleanAssistantOperatorRuntime(this.operatorDecisionProvider(scope.organizationId, { resolveProvider: async () => config }), gateway);
     const sourceKey = (ids: readonly string[]) => JSON.stringify([...ids].sort());
     const sourceChanged = lastEvidence && sourceKey(attachmentIds) !== sourceKey(lastEvidence.attachmentIds);
-    const trustedObservations = sourceChanged ? [] : conversation.messages.flatMap(message => message.cleanEvidence && sourceKey(message.cleanEvidence.attachmentIds) === sourceKey(attachmentIds) ? message.cleanEvidence.observations : []).slice(-MAX_TRUSTED_OPERATOR_OBSERVATIONS);
+    const carried = sourceChanged ? [] : conversation.messages.flatMap(message => message.cleanEvidence && sourceKey(message.cleanEvidence.attachmentIds) === sourceKey(attachmentIds)
+      ? message.cleanEvidence.observations.map(observation=>({id:message.id,observation})) : []).slice(-MAX_TRUSTED_OPERATOR_OBSERVATIONS);
+    evidence.historyDependencies = sourceChanged ? [] : Array.from(new Set([...Array.from(dependencies),...carried.map(item=>item.id)]));
+    const trustedObservations = carried.map(item=>item.observation);
     const run = await runtime.run({ goal: request.message, taskId: correlationId, signal,
       conversationMessages: sourceChanged ? [] : documents.history, initialWorkingSummary: null,
       trustedContext: { scope, conversationId, actor, permissions: actor.permissions ?? [], context: request.context,
@@ -504,7 +534,11 @@ export class AssistantService {
       })),
     });
     if (!persisted) throw this.notFound();
-    return persisted;
+    const conversation = await this.cleanHistoryAuthority(persisted.conversation, input.actor, persisted.assistantMessage);
+    const assistantMessage = conversation.messages.find(message => message.id === persisted.assistantMessage.id);
+    if (!assistantMessage) throw this.notFound();
+    return {...persisted, conversation, assistantMessage,
+      userMessage:conversation.messages.find(m=>m.id===persisted.userMessage.id) ?? persisted.userMessage};
   }
 
   private notFound(): AssistantServiceError {

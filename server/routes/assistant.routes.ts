@@ -279,6 +279,7 @@ export function registerAssistantRoutes(
   });
 
   app.get("/api/assistant/conversations/:conversationId", ...guarded, async (req, res) => {
+    res.set('Cache-Control','private, no-store');
     try {
       const scope = resolveScope(req);
       const conversation = await service.getConversation(scope, req.params.conversationId, buildActor(req, scope.userId));
@@ -363,7 +364,7 @@ export function registerAssistantRoutes(
         data,
         { signal: controller.signal, correlationId },
       ));
-      return res.status(201).json({
+      return res.set('Cache-Control','private, no-store').status(201).json({
         success: true,
         data: {
           turnId: result.turnId,

@@ -48,6 +48,21 @@ export function scopedReadEvidence(
     }};
 }
 
+/** A bounded native parent projection. Match membership of disclosed children,
+ * not their mutable values or the order of the current result. */
+export function parentScopedReadEvidence<T, I>(parent: (input: I) => string,
+  children: (result: T) => readonly string[], visible: (actor: StaffOperationActor, parentId: string, ids: string[]) => Promise<readonly string[]>): ReadEvidencePolicy {
+  const entry = (ref: string, kind: string) => ({ref, fingerprint:fingerprint(['parent-scope:v1',kind,ref])});
+  return {version:1,capture(result,input) {
+    return {view:1,rows:[entry(parent(input as I),'parent'),...Array.from(new Set(children(result as T)),id=>entry(id,'child'))]};
+  },async reauthorize(actor,{view,rows:[root,...rows]}) {
+    if(view!==1 || !root || root.fingerprint!==entry(root.ref,'parent').fingerprint || rows.some(row=>row.fingerprint!==entry(row.ref,'child').fingerprint)) return false;
+    const ids=rows.map(row=>row.ref);
+    const allowed=new Set(await visible(actor,root.ref,ids));
+    return ids.every(id=>allowed.has(id));
+  }};
+}
+
 /** A domain declaration of purity and nonsecret selectors; never derive this from a GET verb or field name. */
 export type PureReadFields = Readonly<Record<string,'uuid'|'date'|readonly string[]>>;
 export function pureReadEvidence(fields:PureReadFields,reload:(actor:StaffOperationActor,input:Record<string,unknown>)=>Promise<unknown>):ReadEvidencePolicy {
