@@ -1,4 +1,5 @@
 import * as React from "react";
+import MarkdownIt from "markdown-it";
 import { Bot, Expand, Maximize2, Minus, PanelBottom, PanelLeft, PanelRight, RefreshCw, Send, Square } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
@@ -805,11 +806,15 @@ export function AssistantComposer({
       onAddImages={addImages} onRemoveImage={onRemoveImage} onRetryImage={onRetryImage} fileError={fileError} />
   </div>;
 }
-/** Assistant content is trusted text from the server, not raw HTML. Preserve
- * intentional provider line breaks while leaving the existing text-only
- * rendering boundary intact. */
+const assistantMarkdown = new MarkdownIt({ html: false, breaks: true, linkify: false });
+assistantMarkdown.renderer.rules.image = (tokens, index, options, _env, renderer) =>
+  assistantMarkdown.utils.escapeHtml(renderer.renderInlineAsText(tokens[index].children ?? [], options, _env));
+
 export function AssistantMessageContent({ content }: { content: string }) {
-  return <div data-testid="assistant-message-content" className="whitespace-pre-wrap break-words text-[15px] leading-7 text-foreground sm:text-base">{content}</div>;
+  // Only render parser output: raw HTML and auto-loading images are disabled.
+  return <div data-testid="assistant-message-content"
+    className="break-words text-[15px] leading-7 text-foreground sm:text-base [&_a]:underline [&_ol]:list-decimal [&_ol]:ps-6 [&_ul]:list-disc [&_ul]:ps-6 [&_p+p]:mt-2 [&_pre]:overflow-x-auto"
+    dangerouslySetInnerHTML={{ __html: assistantMarkdown.render(content) }} />;
 }
 
 function ConversationContent() {

@@ -211,8 +211,8 @@ describe("Assistant workspace presentation", () => {
     act(() => root.unmount());
   });
 
-  test("renders intentional multi-record line breaks without interpreting assistant text as HTML", () => {
-    const content = "**QT-910322**\nCustomer: Test customer\n\n**QT-910321**\nCustomer: 55 Twin Lane";
+  test("renders intentional line breaks and safe Markdown without interpreting raw HTML", () => {
+    const content = "**QT-910322**\nCustomer: Test customer\n\n[Quote](/quotes/fixture)\n[Unsafe](jAvAsCrIpT&#58;alert(1))\n![Remote](https://example.invalid/image.png)\n<img src=x onerror=alert(1)>";
     const container = document.createElement("div");
     document.body.appendChild(container);
     const root = createRoot(container);
@@ -220,9 +220,11 @@ describe("Assistant workspace presentation", () => {
 
     const message = container.querySelector("[data-testid='assistant-message-content']") as HTMLDivElement;
     expect(message).not.toBeNull();
-    expect(message.className).toContain("whitespace-pre-wrap");
-    expect(message.textContent).toBe(content);
-    expect(message.innerHTML).not.toContain("<strong>");
+    expect(message.querySelector("strong")?.textContent).toBe("QT-910322");
+    expect(message.querySelector("br")).not.toBeNull();
+    expect([...message.querySelectorAll("a")].map(link => link.getAttribute("href"))).toEqual(["/quotes/fixture"]);
+    expect(message.querySelector("img, [onerror]")).toBeNull();
+    expect(message.textContent).toContain("<img src=x onerror=alert(1)>");
     act(() => root.unmount());
   });
 

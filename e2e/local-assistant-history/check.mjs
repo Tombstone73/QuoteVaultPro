@@ -7,9 +7,14 @@ const server = await startFixture(0, '/e2e/local-assistant-history/fixture.tsx')
 const origin = `http://127.0.0.1:${server.httpServer.address().port}`;
 const chrome = 'C:/Program Files/Google/Chrome/Application/chrome.exe';
 const chat = { id: 'fixture-chat', title: 'Fixture chat', status: 'active', updatedAt: '2026-01-01T00:00:00Z' };
-const question = 'Synthetic browser question', unverified = 'POST-only answer', answer = 'Detail-authorized answer';
+const question = 'What are the two largest orders that are open?', unverified = 'POST-only answer';
+const answer = 'The two largest open orders are:\n\n1. **Order #20538** \u2014 **$21,875.00** \u2014 In Production\n2. **Order #20579** \u2014 **$1,378.00** \u2014 In Production';
+const answerHeading = 'The two largest open orders are:';
 const message = (id, role, content) => ({ id, role, content, structuredCards: [], createdAt: chat.updatedAt });
 const initial = message('previous', 'assistant', 'Previous authorized message');
+const saved = { ...message('a1', 'assistant', answer), structuredCards: [{ kind: 'partial_result', toolStatus: 'succeeded',
+  sourceLinks: [{ label: 'View order #20538', href: '/orders/fixture-20538' }, { label: 'View order #20579', href: '/orders/fixture-20579' }],
+}] };
 const base = '/api/assistant/conversations', detail = `${base}/${chat.id}`;
 
 let browser;
@@ -42,7 +47,7 @@ try {
         heldSince ??= performance.now();
         await hold;
         if (outcome === 'denied') return route.fulfill({ status: 403, json: { success: false, error: { code: 'forbidden', message: 'Fixture read denied' } } });
-        return ok({ ...chat, messages: [initial, message('u1', 'user', question), message('a1', 'assistant', answer)] });
+        return ok({ ...chat, messages: [initial, message('u1', 'user', question), saved] });
       }
       errors.push(`Unexpected API: ${call}`);
       return route.abort();
@@ -73,26 +78,51 @@ try {
         catch (error) { progressSamples.push(false); failures.push(`${outcome} sample ${sample + 1}: ${error.message}`); }
         await expect(page.getByText(initial.content)).toHaveCount(0);
         await expect(page.getByText(unverified)).toHaveCount(0);
-        await expect(page.getByText(answer)).toHaveCount(0);
+        await expect(page.getByText(answerHeading)).toHaveCount(0);
         if (!sample) await new Promise(resolve => setTimeout(resolve, 1500));
       }
       const heldMs = Math.round(performance.now() - heldSince);
       release();
+      const checkUnverifiedNotRendered = async () => {
+        await expect(page.getByText(unverified)).toHaveCount(0);
+        assert.equal(await page.evaluate(() => window.postAnswerRendered), false, 'Unverified POST answer reached the DOM');
+      };
       if (outcome === 'authorized') {
-        await expect(page.getByText(answer, { exact: true })).toBeVisible();
-        await expect(page.getByText(answer, { exact: true })).toHaveCount(1);
+        const checkAnswer = async () => {
+          const reply = page.getByTestId('assistant-message-content').filter({ hasText: answerHeading });
+          await expect(reply).toHaveCount(1);
+          const list = reply.locator('ol');
+          await expect(list).toBeVisible();
+          await expect(list).toHaveCSS('list-style-type', 'decimal');
+          await expect(list.locator('li')).toHaveCount(2);
+          await expect(list.locator('strong')).toHaveText(['Order #20538', '$21,875.00', 'Order #20579', '$1,378.00']);
+          await expect(reply).not.toContainText('**');
+          await expect(page.getByRole('link', { name: 'View order #20538' })).toHaveAttribute('href', '/orders/fixture-20538');
+          await expect(page.getByRole('link', { name: 'View order #20579' })).toHaveAttribute('href', '/orders/fixture-20579');
+        };
+        await checkAnswer();
+        await checkUnverifiedNotRendered();
+        assert.equal(postDetailCount, 1, 'One saved turn should cause exactly one authorized history read');
+        const cdp = await page.context().newCDPSession(page);
+        const reloaded = page.waitForEvent('load');
+        await cdp.send('Page.reload', { ignoreCache: true });
+        await reloaded;
+        await page.getByRole('button', { name: 'Open PrintersHero assistant' }).click();
+        await checkAnswer();
+        await page.getByRole('link', { name: 'View order #20538' }).click();
+        await expect(page).toHaveURL(`${origin}/orders/fixture-20538`);
       } else {
         await expect(page.getByText(/Chat history is unavailable/)).toBeVisible();
         await expect(page.getByRole('button', { name: 'Retry history' })).toBeVisible();
         await expect(page.getByText(initial.content)).toHaveCount(0);
-        await expect(page.getByText(answer)).toHaveCount(0);
+        await expect(page.getByText(answerHeading)).toHaveCount(0);
+        await checkUnverifiedNotRendered();
       }
       await expect(progress).toHaveCount(0);
       await expect(checking).toHaveCount(0);
       await expect(page.getByText(unverified)).toHaveCount(0);
-      assert.equal(await page.evaluate(() => window.postAnswerRendered), false, 'Unverified POST answer reached the DOM');
       assert.deepEqual(posts.map(p => p.message), [question]);
-      assert.equal(postDetailCount, 1, 'One saved turn should cause exactly one authorized history read');
+      assert.equal(postDetailCount, outcome === 'authorized' ? 2 : 1, 'Only saved-reply and hard-refresh authorization reads are expected');
       assert.deepEqual(errors, []);
       console.log(JSON.stringify({ outcome, browser: browser.version(), heldMs, progressSamples, postDetailCount, posts: posts.length }));
     } finally { release(); await page.close(); }
