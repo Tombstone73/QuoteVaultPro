@@ -47,6 +47,10 @@ export function createCleanCapabilityGateway(options: {
   recordHistoryCheck?: (check: NativeHistoryCheck) => void;
 }): AssistantOperatorToolExecutor & { listAuthorized(actor: StaffOperationActor): Promise<AuthorizedOperations> } {
   const listAuthorized = (actor: StaffOperationActor) => listAuthorizedStaffOperations(actor, options.staffOperations);
+  const guidance = (id: string) => {
+    const inputGuidance = options.staffOperations?.inputGuidanceForAuthorizedDescriptor(id);
+    return inputGuidance ? {inputGuidance} : {};
+  };
   return {
     listAuthorized,
     catalog: () => doors,
@@ -64,7 +68,8 @@ export function createCleanCapabilityGateway(options: {
         const { query = '', offset = 0, limit = 20 } = parsed.data;
         const {page,total} = await staff?.discoverPage(actor,{query,offset,limit}) ?? {page:[],total:0};
         if (staff) options.recordHistoryCheck?.(captureCatalogCheck(page,true));
-        const operations = page.map(op => ({name:op.id,kind:op.kind==='read'?'read':'preparation',description:op.description,inputSchema:op.inputSchema}));
+        const operations = page.map(op => ({name:op.id,kind:op.kind==='read'?'read':'preparation',description:op.description,inputSchema:op.inputSchema,
+          ...guidance(op.id)}));
         return success({ operations, total, nextOffset: offset + limit < total ? offset + limit : null });
       }
       if (toolName !== 'application.inspect' && toolName !== 'application.dispatch') return rejected;
@@ -75,7 +80,8 @@ export function createCleanCapabilityGateway(options: {
             if (!inspect.safeParse(args).success) return rejected;
              const spec = await staff.inspect(id, actor);
              options.recordHistoryCheck?.(captureInspectCheck(id,spec));
-             return success({...spec, name: id, kind: spec.kind === 'protected' ? 'preparation' : 'read', confirmation: spec.kind === 'protected' ? 'GO after review' : 'not_required'});
+              return success({...spec, name: id, kind: spec.kind === 'protected' ? 'preparation' : 'read', confirmation: spec.kind === 'protected' ? 'GO after review' : 'not_required',
+                ...guidance(id)});
           }
           const parsed = dispatch.safeParse(args);
           if (!parsed.success) return rejected;
@@ -102,7 +108,7 @@ export function createCleanCapabilityGateway(options: {
          } catch (err) {
            if (err instanceof StaffOperationUnavailable) return rejected;
           if (err instanceof StaffInputValidationError) return { toolName: id, status: 'rejected', warning: err.message,
-            validationIssuePaths: err.issues.map(issue => issue.path), validationIssueCodes: err.issues.map(issue => issue.code) };
+            validationIssuePaths: err.issues.map(issue => issue.path), validationIssueCodes: err.issues.map(issue => issue.code), inputIssues: err.issues };
           // Unlike structural validation, domain errors can describe protected row state.
           options.recordHistoryCheck?.({kind: 'blocked'});
           if (err instanceof StaffOperationError) return {toolName: id, status: err.status === 403 ? 'permission_denied' : 'rejected', warning: err.message};

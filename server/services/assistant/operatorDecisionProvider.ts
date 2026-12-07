@@ -99,7 +99,7 @@ export class CleanAssistantOperatorDecisionProvider implements AssistantOperator
       remainingSteps: input.remainingSteps,
       finalSynthesis: Boolean(input.finalSynthesis),
       tools: nativeFunctions ? undefined : input.toolCatalog,
-      observations: observations.map((observation, i) => ({ toolName: observation.toolName, status: observation.status, ...payloads[i], warning: observation.warning ?? null, failureCategory: observation.failureCategory ?? null, failureCode: observation.failureCode ?? null, failingStep: observation.failingStep ?? null, validationSchema: observation.validationSchema ?? null, validationIssuePaths: observation.validationIssuePaths ?? [], validationIssueCodes: observation.validationIssueCodes ?? [], operationType: observation.operationType ?? null })),
+      observations: observations.map((observation, i) => ({ toolName: observation.toolName, status: observation.status, ...payloads[i], warning: observation.warning ?? null, failureCategory: observation.failureCategory ?? null, failureCode: observation.failureCode ?? null, failingStep: observation.failingStep ?? null, validationSchema: observation.validationSchema ?? null, validationIssuePaths: observation.validationIssuePaths ?? [], validationIssueCodes: observation.validationIssueCodes ?? [], inputIssues: this.transportedObservations.has(observation) ? undefined : observation.inputIssues, operationType: observation.operationType ?? null })),
       });
     };
     if (nativeFunctions) {
@@ -224,7 +224,7 @@ export class CleanAssistantOperatorDecisionProvider implements AssistantOperator
       const index = available.findIndex((observation) => (observation.gatewayToolName ?? observation.toolName) === call.toolName);
       const observation = index >= 0 ? available.splice(index, 1)[0] : null;
       if (observation) this.transportedObservations.add(observation);
-      const output = JSON.stringify(observation ? { status: observation.status, data: providerEvidence(observation.result?.data), warning: observation.warning ?? null, failureCode: observation.failureCode, validationIssuePaths: observation.validationIssuePaths } : { status: "failed", warning: "The requested function did not produce an observation." });
+      const output = JSON.stringify(observation ? { status: observation.status, data: providerEvidence(observation.result?.data), warning: observation.warning ?? null, failureCode: observation.failureCode, validationIssuePaths: observation.validationIssuePaths, inputIssues: observation.inputIssues } : { status: "failed", warning: "The requested function did not produce an observation." });
       this.responseContinuation.push(chat ? { role: "tool", tool_call_id: call.callId, content: output } : { type: "function_call_output", call_id: call.callId, output });
     }
     this.pendingFunctionCalls = [];

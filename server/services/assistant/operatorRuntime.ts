@@ -99,6 +99,7 @@ export type AssistantOperatorObservation = {
   failingStep?: string;
   validationSchema?: string;
   validationIssuePaths?: string[];
+  inputIssues?: { path: string; code: string; reason?: string }[];
   validationIssueCodes?: string[];
   operationType?: string;
   /** Trusted handler determined that staff input, not another model step, is needed. */

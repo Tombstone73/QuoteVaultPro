@@ -17,7 +17,10 @@ const input = z.object({sourceId:id, vendorId:id,invoiceRef:z.string().trim().mi
   separateDraftConfirmed:z.boolean().optional(),reviewedMaterials:z.array(reviewedPurchaseMaterialSchema).max(500).optional(),
   target:z.discriminatedUnion('kind',[
     z.object({kind:z.literal('existing'),purchaseOrderId:id,expectedVersion:z.number().int().nonnegative()}).strict(),
-    z.object({kind:z.literal('draft'),data:purchaseDraftWire.extend({expectedTaxProvisional:z.literal(true).optional()}).refine(v=>vendorDocumentDraftSchema.safeParse(v).success)}).strict(),
+    z.object({kind:z.literal('draft'),data:purchaseDraftWire.extend({expectedTaxProvisional:z.literal(true).optional()}).superRefine((v,ctx)=>{
+      const parsed=vendorDocumentDraftSchema.safeParse(v);
+      if(!parsed.success) for(const issue of parsed.error.issues) ctx.addIssue(issue);
+    })}).strict(),
   ])}).strict();
 type Original=VendorDocumentInput['original'];
 type Actor=StaffOperationActor;
@@ -72,6 +75,7 @@ export function registerVendorDocumentOperation(registry:StaffOperationRegistry,
     const mode=separate?'separate':'review';
     const preview=async(a:Actor,i:z.output<typeof input>,tx?:Tx,legacy=false)=>{const {details,save}=await prepare(a,i,separate,tx,legacy);if(tx&&!legacy)checked.set(tx,{key:mode+cacheKey(a,i),save});return {summary:(details.identity.status==='duplicate'?'Return the existing document link':i.target.kind==='draft'?'Create a tracking draft with this original':'Attach this original to the selected purchase order')+'. No issue, receipt or payment.',details,revision:details.source.sha256};};
     registry.register(defineStaffProtected({id:separate?'purchase_orders.separate_vendor_draft':'purchase_orders.apply_vendor_document',version:separate?'1':'2',description:separate?'Create a separate tracking draft despite existing POs for the vendor. Requires human confirmation.':'Review an original vendor document for a tracking draft or an existing PO. Omit materialId for a free-text line.',
+     inputGuidance:{'target.data.lineItems[].quantityOrdered':'Positive decimal quantity with up to two fractional digits.'},
     ...(!separate && {historicalPreviews:{'1':(a:Actor,i:z.output<typeof input>)=>preview(a,i,undefined,true)}}),
     ...(separate && {humanChallenge:{kind:'type_phrase' as const,phrase:'CREATE SEPARATE DRAFT'}}),input:separate?input.omit({separateDraftConfirmed:true}):input,transports:[{method:'POST',path:'/api/purchase-orders/vendor-documents'+(separate?'/separate':'')}],effects:['vendor_document.attach_original','purchase_order.create_only_if_draft_target'],
      choices:async(a:Actor)=>{

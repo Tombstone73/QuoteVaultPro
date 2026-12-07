@@ -41,10 +41,17 @@ export class StaffOperationUnavailable extends StaffOperationError {
 }
 
 export class StaffInputValidationError extends StaffOperationError {
-  readonly issues: { path: string; code: string }[];
+  readonly issues: { path: string; code: string; reason?: string }[];
   constructor(error: z.ZodError) {
     super(400, 'The submitted fields do not match the operation contract.');
-    this.issues = error.issues.slice(0, 30).map(issue => ({ path: issue.path.join('.').slice(0, 256), code: issue.code }));
+    this.issues = error.issues.slice(0, 30).map(issue => {
+      // Zod messages may contain the rejected value. Only expose structural
+      // metadata and explicitly marked, schema-authored guidance.
+      const reason = issue.code === 'invalid_type' ? `Expected ${issue.expected}.`
+        : issue.code === 'invalid_enum_value' ? `Use one of: ${issue.options.join(', ')}.`
+        : issue.code === 'custom' && typeof issue.params?.staffInputGuidance === 'string' ? issue.params.staffInputGuidance : undefined;
+      return { path: issue.path.join('.').slice(0, 256), code: issue.code, ...(reason && { reason: reason.slice(0, 256) }) };
+    });
   }
 }
 
@@ -74,6 +81,8 @@ type Schema = z.ZodType<Record<string, unknown>, z.ZodTypeDef, any>;
 type Policy<S extends Schema> = {
   id: string;
   description: string;
+  /** Static guidance for callers; does not change the authorization contract. */
+  inputGuidance?: Readonly<Record<string, string>>;
   transports: readonly StaffOperationTransport[];
   input: S;
   available(this: void, actor: StaffOperationActor, tx?: StaffOperationTransaction): Result<boolean>;
@@ -301,6 +310,11 @@ export class StaffOperationRegistry {
   async inspect(id: string, actor: StaffOperationActor) {
     const op = await this.lookup(id, actor);
     return { ...summary(op), inputSchema: operationInputSchema(op, actor), choices: await op.choices?.(actor) ?? {} };
+  }
+
+  /** Only attach to descriptors already released by authorized discovery or inspection. */
+  inputGuidanceForAuthorizedDescriptor(id: string) {
+    return this.operations.get(id)?.inputGuidance;
   }
 
   private async receiptAccess(id: string, actor: StaffOperationActor, snapshot: StaffOperationPreview, tx?: StaffOperationTransaction) {

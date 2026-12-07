@@ -25,7 +25,9 @@ export function decimalInput(precision: number, scale: number) {
     .pipe(z.string().regex(pattern, "Enter a nonnegative decimal within the allowed precision."));
 }
 
-export const purchaseQuantity = decimalInput(10, 2).refine(value => /[1-9]/.test(value), "Quantity must be positive.");
+export const purchaseQuantity = decimalInput(10, 2).refine(value => /[1-9]/.test(value), {
+  message: "Quantity must be positive.", params: { staffInputGuidance: "Quantity must be positive." },
+});
 export const purchaseUnitCost = decimalInput(10, 4);
 export const purchaseChargeAmount = decimalInput(10, 2);
 const chargeDetails = {
