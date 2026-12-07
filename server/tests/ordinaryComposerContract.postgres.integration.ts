@@ -26,6 +26,7 @@ import { registerSearchRoutes } from '../routes/search.routes';
 import { registerTimelineRoutes } from '../routes/timeline.routes';
 import { registerCustomerRoutes } from '../routes/customers.routes';
 import { registerCustomerRelationsRoutes } from '../routes/customerRelations.routes';
+import { registerCustomerStatementRoutes } from '../routes/customerStatements.routes';
 import { registerJobsRoutes } from '../routes/jobs.routes';
 import { registerCatalogSettingsRoutes } from '../routes/catalogSettings.routes';
 import { registerCatalogMigrationLabRoutes } from '../routes/catalogMigrationLab.routes';
@@ -65,6 +66,7 @@ beforeAll(async () => {
   registerSearchRoutes(app, guards);
   registerTimelineRoutes(app, {...guards,isOwner:(req:express.Request,res:express.Response,next:express.NextFunction)=>req.orgRole==='owner'?next():res.sendStatus(403)});
   registerCustomerRoutes(app, guards);
+  registerCustomerStatementRoutes(app, guards);
   registerCustomerRelationsRoutes(app, guards);
   registerJobsRoutes(app, {...guards,requireOrgOwnerAdmin:manager,assertInternalUser:req=>req.user?.accountType==='INTERNAL_USER'});
   registerCatalogSettingsRoutes(app, {...guards,requireOrgOwnerAdmin:manager});
@@ -76,7 +78,7 @@ beforeAll(async () => {
 });
 afterAll(() => pool.end());
 
-test('ordinary composer first display uses a newly mounted native read, while refresh needs history evidence', async () => {
+test('ordinary composer keeps a newly mounted native read after reload and retry', async () => {
   const operation='fixture.native_first_display';
   staffOperationsFor(app).register(defineStaffRead({id:operation,description:'Read current organization label',
     input:z.object({}).strict(),transports:[{method:'GET',path:'/api/fixture/native-first-display'}],
@@ -93,13 +95,13 @@ test('ordinary composer first display uses a newly mounted native read, while re
   expect(first.body.data.message.content).toContain('Composer contract');
   expect(first.body.data.message.historyWithheld).toBeUndefined();
   const refreshed=await request(app).get(url).set(signed()).expect(200);
-  expect(refreshed.body.data.messages.at(-1).content).toContain('cannot be verified');
+  expect(refreshed.body.data.messages.at(-1).content).toBe(first.body.data.message.content);
   const retry=await request(app).post(`${url}/turns`).set(signed()).send({context,message:'What organization is this?',clientRequestId}).expect(201);
-  expect(retry.body.data.message.content).toContain('cannot be verified');
+  expect(retry.body.data.message.content).toBe(first.body.data.message.content);
   await request(app).get(url).set(signed(other)).expect(404);
 });
 
-test('ordinary composer cannot disclose a denied finance read through an allowed lookup', async () => {
+test('ordinary composer gets no denied finance data and explains the limitation', async () => {
   const denied='fixture.denied_receivables', allowed='fixture.allowed_customer';
   staffOperationsFor(app).register(defineStaffRead({id:denied,description:'Restricted balance',input:z.object({}).strict(),
     transports:[{method:'GET',path:'/api/fixture/denied-receivables'}],available:()=>true,
@@ -107,15 +109,61 @@ test('ordinary composer cannot disclose a denied finance read through an allowed
   staffOperationsFor(app).register(defineStaffRead({id:allowed,description:'Customer label',input:z.object({}).strict(),
     transports:[{method:'GET',path:'/api/fixture/allowed-customer'}],available:()=>true,authorize:()=>{},read:async()=>({name:'Allowed customer'})}));
   decide=async({observations})=>observations.length
-    ? {kind:'complete',response:'Allowed customer owes $100 past due.'}
+    ? (expect(observations[0]).toMatchObject({status:'permission_denied'}),
+      expect(JSON.stringify(observations)).not.toContain('pastDueCents'),
+      {kind:'complete',response:'I can identify Allowed customer, but I cannot access their receivables.'})
     : {kind:'call_tools',calls:[
       {toolName:'application.dispatch',arguments:{operation:denied,arguments:{}}},
       {toolName:'application.dispatch',arguments:{operation:allowed,arguments:{}}},
     ]};
   const url=await conversation();
   const first=await request(app).post(`${url}/turns`).set(signed()).send({context,message:'Are they current?',clientRequestId:randomUUID()}).expect(201);
-  expect(first.body.data.message.content).toContain('cannot be verified');
+  expect(first.body.data.message.content).toContain('cannot access their receivables');
   expect(first.body.data.message.content).not.toContain('$100');
+});
+
+test('ordinary composer keeps an Active customer and overdue statement answer as owned history', async () => {
+  const [customer]=await db.insert(s.customers).values({organizationId:org,companyName:'Brainstorm Print fixture',status:'active'}).returning();
+  await db.insert(s.invoices).values({organizationId:org,customerId:customer.id,invoiceNumber:88001,
+    displayNumber:'AR-BRAINSTORM-FIXTURE',createdByUserId:actor,accountingApprovedAt:new Date(),
+    accountingApprovedVersion:1,invoiceVersion:1,status:'billed',total:'31.58',totalCents:3158,
+    balanceDue:'31.58',dueDate:new Date('2020-02-01')});
+  const native=(await request(app).get(`/api/customers/${customer.id}/current-statement`).set(signed()).expect(200)).body.data;
+  expect(native.summary.amountDueCents).toBeGreaterThan(0);
+  expect(native.openItems.some((item:{agingBucket:string})=>item.agingBucket!=='current')).toBe(true);
+  const url=await conversation();
+  decide=async({observations})=>observations.length
+    ? (expect(observations[0].result?.data).toMatchObject({customers:[expect.objectContaining({id:customer.id,status:'active'})]}),
+      {kind:'complete',response:'Brainstorm Print fixture account status is Active.'})
+    : dispatch('customers.list',{view:'summary',search:'Brainstorm Print fixture'});
+  const send=(message:string)=>request(app).post(`${url}/turns`).set(signed()).send({context,message,clientRequestId:randomUUID()}).expect(201);
+  const first=await send("What's the account status for Brainstorm Print fixture?");
+  expect(first.body.data.message.content).toContain('Active');
+  let calls=0;
+  decide=async({observations,conversationMessages})=>{
+    expect(JSON.stringify(conversationMessages)).toContain('Brainstorm Print fixture account status is Active.');
+    if (calls++===0) return dispatch('statements.current',{customerId:47});
+    if (calls===2) {
+      expect(observations[0]).toMatchObject({status:'rejected'});
+      expect(observations[0].result).toBeUndefined();
+      return dispatch('statements.current',{customerId:customer.id});
+    }
+    expect(observations.at(-1)?.result?.data).toMatchObject({summary:native.summary});
+    return {kind:'complete',response:`They have $${(native.summary.amountDueCents/100).toFixed(2)} outstanding, including past-due invoices. The Active customer status does not mean current on payments.`};
+  };
+  const second=await send('Are they current on what they owe?');
+  const answer=second.body.data.message.content;
+  expect(answer).toContain('past-due');
+  expect((await request(app).get(url).set(signed()).expect(200)).body.data.messages.at(-1).content).toBe(answer);
+  await db.update(s.invoices).set({balanceDue:'0.00'}).where(eq(s.invoices.customerId,customer.id));
+  await db.update(s.customers).set({organizationId:other}).where(eq(s.customers.id,customer.id));
+  expect((await request(app).get(url).set(signed()).expect(200)).body.data.messages.at(-1).content).toBe(answer);
+  await request(app).get(url).set(signed(other)).expect(404);
+  decide=async({observations,conversationMessages})=>{
+    expect(JSON.stringify(conversationMessages)).toContain(answer);
+    return observations.length?{kind:'complete',response:'I cannot access a current statement for that customer now.'}:dispatch('statements.current',{customerId:customer.id});
+  };
+  expect((await send("What are today's figures?")).body.data.message.content).toContain('cannot access');
 });
 
 test('Orders list gives ordinary chat the same status pill and production summary as native HTTP', async () => {
@@ -474,7 +522,7 @@ test('ordinary composer reports the native filtered A/R balance, not just the cu
     return {kind:'complete',response:`${report.totalCount} overdue invoices; total $${(report.summary.totalOutstandingCents/100).toFixed(2)}.`};
   };
   const answer=await request(app).post(`${await conversation()}/turns`).set(signed()).send({context,message:'What is the overdue balance for this customer?',clientRequestId:randomUUID()}).expect(201);
-  expect(answer.body.data.message.content).toContain('cannot be verified');
+  expect(answer.body.data.message.content).toBe('2 overdue invoices; total $20.00.');
 });
 
 test('completed report review uses current row authority for conversation GET and continuation, not redacted receipt access', async () => {

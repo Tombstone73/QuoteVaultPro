@@ -374,7 +374,11 @@ export class StaffOperationRegistry {
     return op.read(actor, await this.authorizedInput(op, actor, raw));
   }
 
-  async readWithReceipt(id:string, actor:StaffOperationActor, raw:unknown) {
+  async readForDispatch(id:string, actor:StaffOperationActor, raw:unknown) {
+    return this.readWithReceipt(id,actor,raw,false);
+  }
+
+  async readWithReceipt(id:string, actor:StaffOperationActor, raw:unknown, captureReceipt=true) {
     const op=await this.lookup(id,actor);
     if(op.kind!=='read') throw new StaffOperationError(400,'Operation is not a read');
     if(op.dispatchInput){
@@ -385,7 +389,7 @@ export class StaffOperationRegistry {
     const native=await op.read(actor,input);
     const data=op.projectForDispatch ? op.projectForDispatch(actor,native) : native;
     let receipt:ReadReceipt|null=null;
-    if (op?.kind==='read' && op.evidence) try {
+    if (captureReceipt && op?.kind==='read' && op.evidence) try {
       const projection=readProjectionSchema.parse(op.evidence.capture(data,input,actor)), version=op.evidence.version;
       receipt=readReceiptSchema.parse({version,projection,binding:fingerprint([actor.organizationId,actor.userId,id,version,projection])});
     } catch {

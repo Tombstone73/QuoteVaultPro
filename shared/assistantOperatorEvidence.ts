@@ -7,7 +7,7 @@ export type NativeHistoryCheck =
   | { kind: 'review'; operation: string; proposalId: string }
   | { kind: 'inspect'; operation: string; digest: string };
 
-export type AssistantOperatorEvidence = ({ version: 1 } | {version: 2; nativeChecks: NativeHistoryCheck[]}) & {
+export type AssistantOperatorEvidence = ({ version: 1 } | {version: 2; nativeChecks: NativeHistoryCheck[] } | {version: 3 }) & {
   /** This turn's provider received only the authorized/redacted conversation projection. */
   projectedHistory?: true;
   /** Prior authorized turns eligible to supply continuity to this response. */

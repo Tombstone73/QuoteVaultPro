@@ -4,8 +4,6 @@ import type { AssistantOperatorToolExecutor, AssistantOperatorTrustedContext } f
 import { readInputJsonSchema } from './readToolDescriptor';
 import { StaffInputValidationError, StaffOperationError, StaffOperationUnavailable, type StaffOperationActor, type StaffOperationRegistry } from '../../operations';
 import { makeNativeOperationCard } from './execution/nativeOperationReview';
-import type { NativeHistoryCheck } from '@shared/assistantOperatorEvidence';
-import { captureCatalogCheck, captureInspectCheck } from './nativeHistoryAuthority';
 import { releasedObservation } from './operatorAnalysisWorkspace';
 import { documentImages, type WithDocumentImages } from '../ai/documentImages';
 
@@ -44,7 +42,6 @@ function staffActor(context: AssistantOperatorTrustedContext): StaffOperationAct
 export function createCleanCapabilityGateway(options: {
   vision: boolean; writeAudit?: (event: AssistantToolExecutionAudit) => void | Promise<void>;
   staffOperations?: StaffOperationRegistry;
-  recordHistoryCheck?: (check: NativeHistoryCheck, freshNativeRead?: boolean) => void;
 }): AssistantOperatorToolExecutor & { listAuthorized(actor: StaffOperationActor): Promise<AuthorizedOperations> } {
   const listAuthorized = (actor: StaffOperationActor) => listAuthorizedStaffOperations(actor, options.staffOperations);
   const guidance = (id: string) => {
@@ -67,7 +64,6 @@ export function createCleanCapabilityGateway(options: {
         if (!parsed.success) return rejected;
         const { query = '', offset = 0, limit = 20 } = parsed.data;
         const {page,total} = await staff?.discoverPage(actor,{query,offset,limit}) ?? {page:[],total:0};
-        if (staff) options.recordHistoryCheck?.(captureCatalogCheck(page,true));
         const operations = page.map(op => ({name:op.id,kind:op.kind==='read'?'read':'preparation',description:op.description,inputSchema:op.inputSchema,
           ...guidance(op.id)}));
         return success({ operations, total, nextOffset: offset + limit < total ? offset + limit : null });
@@ -79,18 +75,13 @@ export function createCleanCapabilityGateway(options: {
           if (toolName === 'application.inspect') {
             if (!inspect.safeParse(args).success) return rejected;
              const spec = await staff.inspect(id, actor);
-             options.recordHistoryCheck?.(captureInspectCheck(id,spec));
               return success({...spec, name: id, kind: spec.kind === 'protected' ? 'preparation' : 'read', confirmation: spec.kind === 'protected' ? 'GO after review' : 'not_required',
                 ...guidance(id)});
           }
           const parsed = dispatch.safeParse(args);
           if (!parsed.success) return rejected;
           if (staff.kindOf(id) === 'read') {
-             const {data,receipt,record,links} = await staff.readWithReceipt(id,actor,parsed.data.arguments);
-              if (!receipt) console.warn('[ASSISTANT_HISTORY] Native read lacks verifiable evidence', {operation:id,correlationId:context.correlationId});
-              // The read already passed the native registry's membership,
-              // input, and row authorization. Only its durable replay proof is absent.
-              options.recordHistoryCheck?.(receipt ? {kind:'nativeRead',operation:id,receipt} : {kind:'blocked'}, !receipt);
+             const {data,record,links} = await staff.readForDispatch(id,actor,parsed.data.arguments);
              if (record !== undefined) {
                if (record === null) return { toolName: id, status: 'not_found', result: { status: 'not_found', data: null } };
                return { toolName: id, status: 'succeeded', result: { status: 'succeeded', data, provenance: {
@@ -104,15 +95,11 @@ export function createCleanCapabilityGateway(options: {
           }
           const preview = await staff.preview(id, actor, parsed.data.arguments);
           const card = makeNativeOperationCard(id, preview);
-          options.recordHistoryCheck?.(card.kind === 'action_proposal' && typeof card.plan?.proposalId === 'string'
-            ? {kind: 'review', operation: id, proposalId: card.plan.proposalId} : {kind: 'blocked'});
           return { toolName: id, status: 'succeeded', presentation: { cards: [card] } };
          } catch (err) {
            if (err instanceof StaffOperationUnavailable) return rejected;
           if (err instanceof StaffInputValidationError) return { toolName: id, status: 'rejected', warning: err.message,
             validationIssuePaths: err.issues.map(issue => issue.path), validationIssueCodes: err.issues.map(issue => issue.code), inputIssues: err.issues };
-          // Unlike structural validation, domain errors can describe protected row state.
-          options.recordHistoryCheck?.({kind: 'blocked'});
           if (err instanceof StaffOperationError) return {toolName: id, status: err.status === 403 ? 'permission_denied' : 'rejected', warning: err.message};
           return {toolName: id, status: 'failed', warning: 'PrintersHero could not complete this request. Check the inputs or try again.'};
         }

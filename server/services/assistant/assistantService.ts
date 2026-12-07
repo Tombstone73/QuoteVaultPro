@@ -11,9 +11,8 @@ import {
 import type { AssistantOperatorEvidence } from "@shared/assistantOperatorEvidence";
 import { summarizeSavedNativeProposal } from '@shared/nativeReviewPresentation';
 import { createHash } from "node:crypto";
-import { fingerprint } from '../../operations/readEvidence';
 import { createCleanCapabilityGateway } from "./cleanCapabilityGateway";
-import { maxNativeChecks, verifyNativeHistory, type ReviewExecutionLookup } from './nativeHistoryAuthority';
+import { verifyNativeHistory, type ReviewExecutionLookup } from './nativeHistoryAuthority';
 import { nativeReviewAction, readNativeReview } from './execution/nativeOperationReview';
 import { CleanAssistantOperatorRuntime } from "./cleanOperatorRuntime";
 import { assistantTurnRequestSchema } from "@shared/assistantContracts";
@@ -185,9 +184,6 @@ export function toIso(value: Date | string): string {
   return value instanceof Date ? value.toISOString() : new Date(value).toISOString();
 }
 
-const MAX_TRUSTED_OPERATOR_OBSERVATIONS = 5;
-const MAX_TRUSTED_OPERATOR_OBSERVATION_BYTES = 16_000;
-
 import type { StaffOperationRegistry } from '../../operations';
 
 export class AssistantService {
@@ -349,7 +345,7 @@ export class AssistantService {
     // A change of effective grants or role starts a new evidence lineage.
     const authority = createHash("sha256").update(JSON.stringify([conversation.organizationId, actor.userId,
       actor.organizationRole ?? null, Array.from(new Set(actor.permissions)).sort()])).digest("hex");
-    if (!hasPermission(actor, 'assistant.internal_staff') || actor.userId !== conversation.userId) {
+    if (actor.userId !== conversation.userId) {
       throw new AssistantServiceError('ASSISTANT_READ_HISTORY_FORBIDDEN', 'Your current access does not permit reading this history.', 403);
     }
     const replacements = new Map<string, AssistantMessageRecord>();
@@ -360,7 +356,15 @@ export class AssistantService {
       if (message.role !== 'assistant') continue;
       try {
         const evidence = message.cleanEvidence;
-        if (!evidence || evidence.authority !== authority) throw new Error();
+        if (!evidence) throw new Error();
+        // A v3 answer was saved only after the signed-in owner's native turn
+        // completed. It is their conversation record; fresh operations and GO
+        // continue to use current PH authorization at their own boundaries.
+        if (evidence.version === 3) {
+          authorized.add(message.id);
+          continue;
+        }
+        if (!hasPermission(actor, 'assistant.internal_staff') || evidence.authority !== authority) throw new Error();
         if (evidence.version === 1 && message.turnId && !message.structuredCards?.length && evidence.observations?.length === 0 &&
           !withheld.size && conversation.messages.length < 500 &&
           await this.repo.isHistoricalToolFreeTurn?.({organizationId: conversation.organizationId, userId: actor.userId, conversationId: conversation.id, turnId: message.turnId})) {
@@ -443,35 +447,23 @@ export class AssistantService {
     // The bounded prose suffix may no longer contain the upload turn.
     const attachmentIds = request.attachmentIds.length ? request.attachmentIds : lastEvidence?.attachmentIds ?? documents.activeAttachmentIds;
     if (!request.attachmentIds.length && attachmentIds.length) await getAssistantImageRows({ ...scope, conversationId }, attachmentIds);
-    const evidence: AssistantOperatorEvidence = { version: 2, projectedHistory: true, nativeChecks: [], authority, attachmentIds, observations: [], historyDependencies:[] };
+    const evidence: AssistantOperatorEvidence = { version: 3, projectedHistory: true, authority, attachmentIds, observations: [], historyDependencies:[] };
     const config = toolsEnabled ? await this.operatorProviderResolver.resolveProvider({ orgId: scope.organizationId, feature: "assistant" }).catch(() => null) : null;
     const resolved = { provider: config?.provider ?? null, model: config?.model ?? null, evidence };
     if (!config?.enabled) return this.persistOperatorResponse(input, { response: ASSISTANT_UNAVAILABLE_REPLY, status: "failed", errorCode: "operator_unavailable", cards: [{kind: "provider_unavailable", title: "Provider unavailable", summary: ASSISTANT_UNAVAILABLE_REPLY, sourceLinks: [], toolStatus: "failed"}], audits: [] }, resolved);
     const audits: AssistantToolExecutionAudit[] = [];
-    let freshReadWithoutReceipt = false;
-    let freshSourceDenied = false;
     const gateway = createCleanCapabilityGateway({ vision: resolveAiProviderCapabilities(config).vision, staffOperations: this.staffOperations, writeAudit: audit => { audits.push(audit); },
-      recordHistoryCheck: (check, freshNativeRead) => {
-        if (freshNativeRead) freshReadWithoutReceipt = true;
-        else if (check.kind === 'blocked') freshSourceDenied = true;
-        if (evidence.nativeChecks.some(c => c.kind === 'blocked')) return;
-        if (evidence.nativeChecks.length >= maxNativeChecks) freshSourceDenied = true;
-        if (check.kind === 'blocked' || evidence.nativeChecks.length >= maxNativeChecks) evidence.nativeChecks = [{kind: 'blocked'}];
-        else evidence.nativeChecks.push(check);
-      } });
+    });
     const runtime = new CleanAssistantOperatorRuntime(this.operatorDecisionProvider(scope.organizationId, { resolveProvider: async () => config }), gateway);
     const sourceKey = (ids: readonly string[]) => JSON.stringify([...ids].sort());
     const sourceChanged = lastEvidence && sourceKey(attachmentIds) !== sourceKey(lastEvidence.attachmentIds);
-    const carried = sourceChanged ? [] : conversation.messages.flatMap(message => message.cleanEvidence && sourceKey(message.cleanEvidence.attachmentIds) === sourceKey(attachmentIds)
-      ? message.cleanEvidence.observations.map(observation=>({id:message.id,observation})) : []).slice(-MAX_TRUSTED_OPERATOR_OBSERVATIONS);
-    evidence.historyDependencies = sourceChanged ? [] : Array.from(new Set([...Array.from(dependencies),...carried.map(item=>item.id)]));
-    const trustedObservations = carried.map(item=>item.observation);
+    evidence.historyDependencies = sourceChanged ? [] : Array.from(dependencies);
     const run = await runtime.run({ goal: request.message, taskId: correlationId, signal,
       conversationMessages: sourceChanged ? [] : documents.history, initialWorkingSummary: null,
        trustedContext: { scope, conversationId, actor, permissions: actor.permissions ?? [], context: request.context,
         priorReplyUnavailable: conversation.messages.some(message=>message.role==='assistant' && message.historyWithheld),
         correlationId, goal: request.message, activeAttachmentIds: attachmentIds,
-        task: { id: conversationId, domain: null, canonicalProductIntentProposalId: null, entityReferences: [], trustedObservations } } });
+        task: { id: conversationId, domain: null, canonicalProductIntentProposalId: null, entityReferences: [] } } });
     signal?.throwIfAborted();
     const cards = run.observations.flatMap(observation => observation.presentation?.cards ?? []);
     for (const observation of run.observations) {
@@ -480,36 +472,12 @@ export class AssistantService {
       if (links?.length && !observation.presentation?.cards.length && (observation.status==='succeeded' || observation.status==='partial')) {
         cards.push({kind:'partial_result',title:observation.toolName,summary:'Sources used in this response.',sourceLinks:links});
       }
-      // Never retain raw native rows. A deliberately reduced projection can
-      // continue only when the saved history will recheck its native receipt.
-      if (!this.staffOperations?.retainsProjection(observation.toolName) ||
-        !evidence.nativeChecks.some(c => c.kind === 'nativeRead' && c.operation === observation.toolName) ||
-        evidence.nativeChecks.some(c => c.kind === 'blocked')) continue;
-      if (!result?.provenance || observation.presentation?.cards.length || observation.status !== "succeeded" && observation.status !== "partial") continue;
-      if (Buffer.byteLength(JSON.stringify(result.data) ?? "") <= MAX_TRUSTED_OPERATOR_OBSERVATION_BYTES) {
-        evidence.observations.push({ toolName: observation.toolName, data: result.data, capturedAt: result.provenance.freshness.capturedAt });
-      }
     }
-    evidence.observations = evidence.observations.slice(-MAX_TRUSTED_OPERATOR_OBSERVATIONS);
     const failed = run.status === "failed" || run.status === "step_limit";
     if (failed) cards.push({ kind: "tool_warning", title: "Operator did not finish", summary: run.response.slice(0, 2000), sourceLinks: [], toolStatus: "failed" });
     recordOperatorCompletion(!failed);
-    // A fresh response may use a native read whose *history* receipt is absent.
-    // All earlier prose has already been projected through cleanHistoryAuthority;
-    // attachment rows and page context are bound to this request. No failed or
-    // denied tool result may authorize fresh disclosure.
-    const freshDisplay = !failed && freshReadWithoutReceipt && !freshSourceDenied &&
-      evidence.historyDependencies.every(id => conversation.messages.some(m => m.id === id && !m.historyWithheld)) &&
-      // A rejected input with no result or presentation disclosed no native
-      // source. Native domain denials already set freshSourceDenied above.
-      run.observations.every(o => o.status === 'succeeded' || o.status === 'partial' || o.status === 'not_found' ||
-        (o.status === 'rejected' && !o.result && !o.presentation))
-      ? {source: createHash('sha256').update(JSON.stringify([documents.history,attachmentIds,request.context])).digest('hex'),
-          response: fingerprint([scope.organizationId,actor.userId,conversationId,correlationId,
-            createHash('sha256').update(JSON.stringify([documents.history,attachmentIds,request.context])).digest('hex'),
-            request.message,request.context,request.attachmentIds,run.response,cards,evidence],2_000_000)} : null;
     const saved = await this.persistOperatorResponse(input, { response: run.response, status: failed ? "failed" : "responded",
-      errorCode: failed ? run.diagnostics.terminalFailure ?? run.status : null, audits, cards }, { ...resolved, observations: run.observations }, freshDisplay);
+      errorCode: failed ? run.diagnostics.terminalFailure ?? run.status : null, audits, cards }, { ...resolved, observations: run.observations });
     console.info("[ASSISTANT_OPERATOR_RUNTIME] Model-driven turn saved.", { conversationId, turnId: saved.turnId, correlationId,
       provider: resolved.provider, model: resolved.model, outcome: run.status, ...run.diagnostics,
       calls: run.observations.map(o => ({ step: o.step, gateway: o.gatewayToolName, tool: o.diagnosticToolName ?? o.toolName, status: o.status, code: o.failureCode })),
@@ -521,7 +489,6 @@ export class AssistantService {
     input: { scope: AssistantScope; conversationId: string; actor: AssistantActor; request: AssistantTurnRequest; correlationId: string; signal?: AbortSignal },
     result: { response: string; status: "responded" | "failed"; errorCode: string | null; cards: AssistantStructuredCard[]; audits: AssistantToolExecutionAudit[] },
     clean: { provider: string | null; model: string | null; evidence: AssistantOperatorEvidence; observations?: readonly AssistantOperatorObservation[] },
-    freshDisplay: {source:string;response:string} | null = null,
   ): Promise<AssistantTurnResult> {
     input.signal?.throwIfAborted();
     // Defense in depth: a known raw control decision is never a presentable
@@ -560,23 +527,6 @@ export class AssistantService {
     const conversation = await this.cleanHistoryAuthority(persisted.conversation, input.actor, persisted.assistantMessage);
     const assistantMessage = conversation.messages.find(message => message.id === persisted.assistantMessage.id);
     if (!assistantMessage) throw this.notFound();
-    // This proof exists only on the newly executed request path. A retry loads
-    // the saved turn and must pass the ordinary historical visibility gate.
-    if (freshDisplay && assistantMessage.historyWithheld &&
-      persisted.conversation.id === input.conversationId && persisted.conversation.organizationId === input.scope.organizationId &&
-      persisted.conversation.userId === input.actor.userId && input.scope.userId === input.actor.userId &&
-      persisted.userMessage.turnId === persisted.turnId && persisted.userMessage.content === input.request.message &&
-      JSON.stringify((persisted.userMessage.attachments ?? []).map(a=>a.id).sort()) === JSON.stringify([...input.request.attachmentIds].sort()) &&
-      persisted.assistantMessage.turnId === persisted.turnId && persisted.assistantMessage.conversationId === input.conversationId &&
-      persisted.assistantMessage.content === result.response && JSON.stringify(persisted.assistantMessage.structuredCards ?? []) === JSON.stringify(result.cards) &&
-      fingerprint(persisted.assistantMessage.cleanEvidence) === fingerprint(clean.evidence) &&
-      /^[a-f0-9]{64}$/.test(freshDisplay.source) &&
-      freshDisplay.response === fingerprint([input.scope.organizationId,input.actor.userId,input.conversationId,input.correlationId,freshDisplay.source,
-        input.request.message,input.request.context,input.request.attachmentIds,persisted.assistantMessage.content,persisted.assistantMessage.structuredCards ?? [],persisted.assistantMessage.cleanEvidence],2_000_000)) {
-      const messages=conversation.messages.map(m=>m.id===assistantMessage.id?persisted.assistantMessage:m);
-      return {...persisted,conversation:{...conversation,messages},assistantMessage:persisted.assistantMessage,
-        userMessage:conversation.messages.find(m=>m.id===persisted.userMessage.id) ?? persisted.userMessage};
-    }
     return {...persisted, conversation, assistantMessage,
       userMessage:conversation.messages.find(m=>m.id===persisted.userMessage.id) ?? persisted.userMessage};
   }
