@@ -10,6 +10,7 @@ import LocalBridgeSettings from "@/pages/settings/LocalBridgeSettings";
 import EmailSettings from "@/pages/settings/email";
 import UsersSettings from "@/pages/settings/users";
 import { queryClient } from "./lib/queryClient";
+import { useAutomaticPolling } from "@/hooks/useAutomaticPolling";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { useAuth } from "@/hooks/useAuth";
@@ -502,9 +503,29 @@ function SessionExpiredRedirector() {
   return null;
 }
 
+function IdleWakeRefresh() {
+  const { wakeVersion } = useAutomaticPolling();
+  const seenWake = useRef(wakeVersion);
+  useEffect(() => {
+    if (seenWake.current === wakeVersion) return;
+    seenWake.current = wakeVersion;
+    // Only visible, mounted views are refreshed. React Query retains all other
+    // cached state, including unsaved editor and workspace state.
+    for (const queryKey of [
+      ["/api/operational-summary"],
+      ["/api/quotes/pending-approvals"],
+      ["/api/proofing/queue"],
+    ]) {
+      void queryClient.refetchQueries({ queryKey, type: "active" });
+    }
+  }, [wakeVersion]);
+  return null;
+}
+
 function App() {
   return (
     <QueryClientProvider client={queryClient}>
+      <IdleWakeRefresh />
       <ThemeProvider>
         <TooltipProvider>
           <NavigationGuardProvider>

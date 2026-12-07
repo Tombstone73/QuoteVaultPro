@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { apiUrl } from "@/lib/apiConfig";
 import { apiFetch, apiRequest } from "@/lib/queryClient";
+import { useAutomaticPolling } from "@/hooks/useAutomaticPolling";
 import { Link } from "react-router-dom";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 
@@ -25,11 +26,12 @@ type ReplacementPreview = { sourceId: string; targetId: string; outstandingPrint
   profiles: Array<AgentProfile & { targetHasQueue: boolean }> };
 
 export default function LocalBridgeSettings() {
+  const { allowed: automaticPollingAllowed } = useAutomaticPolling();
   const queryClient = useQueryClient();
   const [name, setName] = useState("Shop workstation");
   const [token, setToken] = useState<string | null>(null);
   const [copyFeedback, setCopyFeedback] = useState<string | null>(null);
-  const agents = useQuery({ queryKey: ["/api/local-bridge/admin/agents"], queryFn: () => readJson<{ data: AgentInfo[] }>("/api/local-bridge/admin/agents"), refetchInterval: 15_000 });
+  const agents = useQuery({ queryKey: ["/api/local-bridge/admin/agents"], queryFn: () => readJson<{ data: AgentInfo[] }>("/api/local-bridge/admin/agents"), refetchInterval: automaticPollingAllowed ? 15_000 : false });
   const jobs = useQuery({ queryKey: ["/api/local-bridge/admin/jobs"], queryFn: () => readJson<any>("/api/local-bridge/admin/jobs") });
   const [replacementSourceId, setReplacementSourceId] = useState<string | null>(null);
   const [replacementTargetId, setReplacementTargetId] = useState("");

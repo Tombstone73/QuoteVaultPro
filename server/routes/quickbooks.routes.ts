@@ -432,6 +432,7 @@ export function registerQuickBooksRoutes(
       }
 
       await quickbooksService.queueSyncJobsForOrganization(organizationId, 'pull', resources);
+      void syncWorker.triggerJobProcessing(organizationId).catch(error => console.error('[QB Pull Sync] Processing failed:', error));
 
       res.json({
         success: true,
@@ -466,7 +467,7 @@ export function registerQuickBooksRoutes(
       if (qbSyncPolicy === 'queue_only') {
         return res.status(409).json({
           success: false,
-          error: 'QuickBooks push is disabled by syncPolicy=queue_only. Use the QuickBooks Sync Queue (scheduled worker / Sync now) or per-item Sync buttons.',
+          error: 'QuickBooks push is disabled by syncPolicy=queue_only. Use the QuickBooks Sync Queue (Sync now) or per-item Sync buttons.',
           syncPolicy: qbSyncPolicy,
         });
       }
@@ -486,6 +487,7 @@ export function registerQuickBooksRoutes(
       }
 
       await quickbooksService.queueSyncJobsForOrganization(organizationId, 'push', resources);
+      void syncWorker.triggerJobProcessing(organizationId).catch(error => console.error('[QB Push Sync] Processing failed:', error));
 
       res.json({
         success: true,
@@ -593,7 +595,7 @@ export function registerQuickBooksRoutes(
       }
 
       // Otherwise, trigger the legacy job processor (non-blocking)
-      syncWorker.triggerJobProcessing().catch((error) => {
+      syncWorker.triggerJobProcessing(organizationId).catch((error) => {
         console.error('[QB Manual Trigger] Error:', error);
       });
 

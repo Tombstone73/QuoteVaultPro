@@ -1,5 +1,6 @@
 import { useQuery } from '@tanstack/react-query';
 import { apiRequest } from '@/lib/queryClient';
+import { useAutomaticPolling } from '@/hooks/useAutomaticPolling';
 import { Switch } from '@/components/ui/switch';
 import { Badge } from '@/components/ui/badge';
 import type { InboundEmailMailboxView } from '@shared/inboundEmailMailboxes';
@@ -8,10 +9,11 @@ import type { GmailAcknowledgementOverview } from '@shared/inboundGmailAcknowled
 export function GmailAcknowledgementMailboxControl({ mailbox, disabled, onChange }: {
   mailbox: InboundEmailMailboxView; disabled: boolean; onChange: (enabled: boolean) => void;
 }) {
+  const { allowed: automaticPollingAllowed } = useAutomaticPolling();
   const overview = useQuery<GmailAcknowledgementOverview>({
     queryKey: ['/api/inbound-orders/gmail-acknowledgements/overview'],
     queryFn: async () => (await apiRequest('GET', '/api/inbound-orders/gmail-acknowledgements/overview')).json(),
-    enabled: mailbox.provider === 'gmail', refetchInterval: 15_000, retry: false,
+    enabled: mailbox.provider === 'gmail', refetchInterval: automaticPollingAllowed ? 15_000 : false, retry: false,
   });
   if (mailbox.provider !== 'gmail') return null;
   const rollout = overview.data?.rollout;

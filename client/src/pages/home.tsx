@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { usePageVisible } from "@/hooks/usePageVisible";
+import { useAutomaticPolling } from "@/hooks/useAutomaticPolling";
 import { Link, useNavigate } from "react-router-dom";
 import { ROUTES } from "@/config/routes";
 import { useAuth } from "@/hooks/useAuth";
@@ -36,6 +37,7 @@ export default function Home() {
   });
 
   const isPageVisible = usePageVisible();
+  const { allowed: automaticPollingAllowed } = useAutomaticPolling();
 
   // Check if user is owner
   const isOwner = user?.role === "owner";
@@ -60,7 +62,7 @@ export default function Home() {
     enabled: showApprovalsCard,
     staleTime: 60_000,
     refetchOnWindowFocus: false,
-    refetchInterval: () => (isPageVisible ? 120_000 : false),
+    refetchInterval: () => (isPageVisible && automaticPollingAllowed ? 120_000 : false),
   });
 
   const pendingApprovalsCount = approvalsData?.count || 0;

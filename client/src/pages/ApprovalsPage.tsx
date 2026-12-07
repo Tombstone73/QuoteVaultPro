@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { usePageVisible } from "@/hooks/usePageVisible";
+import { useAutomaticPolling } from "@/hooks/useAutomaticPolling";
 import { useNavigate } from "react-router-dom";
 import { useActiveOrganizationRole } from "@/hooks/useActiveOrganizationRole";
 import { useOrgPreferences } from "@/hooks/useOrgPreferences";
@@ -46,6 +47,7 @@ export default function ApprovalsPage() {
   const { preferences } = useOrgPreferences();
   const queryClient = useQueryClient();
   const isPageVisible = usePageVisible();
+  const { allowed: automaticPollingAllowed } = useAutomaticPolling();
   const [approvingId, setApprovingId] = useState<string | null>(null);
   const [approveAndSendingId, setApproveAndSendingId] = useState<string | null>(null);
 
@@ -72,7 +74,7 @@ export default function ApprovalsPage() {
     enabled: !isRoleLoading && isApprover && requireApproval,
     staleTime: 60_000,
     refetchOnWindowFocus: false,
-    refetchInterval: () => (isPageVisible ? 120_000 : false),
+    refetchInterval: () => (isPageVisible && automaticPollingAllowed ? 120_000 : false),
   });
 
   const approveMutation = useMutation({

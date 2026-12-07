@@ -4,6 +4,9 @@ import path from "path";
 import runtimeErrorOverlay from "@replit/vite-plugin-runtime-error-modal";
 
 export default defineConfig({
+  define: {
+    __APP_IDLE_TIMEOUT_MS__: JSON.stringify(process.env.VITE_APP_IDLE_TIMEOUT_MS ?? ""),
+  },
   plugins: [
     react(),
     runtimeErrorOverlay(),
