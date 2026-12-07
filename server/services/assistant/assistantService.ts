@@ -500,7 +500,10 @@ export class AssistantService {
     // denied tool result may authorize fresh disclosure.
     const freshDisplay = !failed && freshReadWithoutReceipt && !freshSourceDenied &&
       evidence.historyDependencies.every(id => conversation.messages.some(m => m.id === id && !m.historyWithheld)) &&
-      run.observations.every(o => o.status === 'succeeded' || o.status === 'partial' || o.status === 'not_found')
+      // A rejected input with no result or presentation disclosed no native
+      // source. Native domain denials already set freshSourceDenied above.
+      run.observations.every(o => o.status === 'succeeded' || o.status === 'partial' || o.status === 'not_found' ||
+        (o.status === 'rejected' && !o.result && !o.presentation))
       ? {source: createHash('sha256').update(JSON.stringify([documents.history,attachmentIds,request.context])).digest('hex'),
           response: fingerprint([scope.organizationId,actor.userId,conversationId,correlationId,
             createHash('sha256').update(JSON.stringify([documents.history,attachmentIds,request.context])).digest('hex'),

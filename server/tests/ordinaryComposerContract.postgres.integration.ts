@@ -10,7 +10,7 @@ import { and, eq } from 'drizzle-orm';
 import * as s from '@shared/schema';
 import { db, pool } from '../db';
 import { staffOperationsFor } from '../operations';
-import { defineStaffRead } from '../operations';
+import { defineStaffRead, StaffOperationError } from '../operations';
 import { z } from 'zod';
 import { registerAssistantRoutes } from '../routes/assistant.routes';
 import { registerAssistantExecutionRoutes } from '../routes/assistantExecution.routes';
@@ -84,7 +84,10 @@ test('ordinary composer first display uses a newly mounted native read, while re
     read:async a=>({name:(await db.select({name:s.organizations.name}).from(s.organizations).where(eq(s.organizations.id,a.organizationId)))[0]?.name})}));
   decide=async({observations})=>observations.length
     ? {kind:'complete',response:'The current organization is Composer contract.'}
-    : dispatch(operation,{});
+    : {kind:'call_tools',calls:[
+      {toolName:'application.dispatch',arguments:{operation,arguments:{unexpected:true}}},
+      {toolName:'application.dispatch',arguments:{operation,arguments:{}}},
+    ]};
   const url=await conversation(),clientRequestId=randomUUID();
   const first=await request(app).post(`${url}/turns`).set(signed()).send({context,message:'What organization is this?',clientRequestId}).expect(201);
   expect(first.body.data.message.content).toContain('Composer contract');
@@ -94,6 +97,25 @@ test('ordinary composer first display uses a newly mounted native read, while re
   const retry=await request(app).post(`${url}/turns`).set(signed()).send({context,message:'What organization is this?',clientRequestId}).expect(201);
   expect(retry.body.data.message.content).toContain('cannot be verified');
   await request(app).get(url).set(signed(other)).expect(404);
+});
+
+test('ordinary composer cannot disclose a denied finance read through an allowed lookup', async () => {
+  const denied='fixture.denied_receivables', allowed='fixture.allowed_customer';
+  staffOperationsFor(app).register(defineStaffRead({id:denied,description:'Restricted balance',input:z.object({}).strict(),
+    transports:[{method:'GET',path:'/api/fixture/denied-receivables'}],available:()=>true,
+    authorize:()=>{throw new StaffOperationError(403,'Finance access denied');},read:async()=>({pastDueCents:10000})}));
+  staffOperationsFor(app).register(defineStaffRead({id:allowed,description:'Customer label',input:z.object({}).strict(),
+    transports:[{method:'GET',path:'/api/fixture/allowed-customer'}],available:()=>true,authorize:()=>{},read:async()=>({name:'Allowed customer'})}));
+  decide=async({observations})=>observations.length
+    ? {kind:'complete',response:'Allowed customer owes $100 past due.'}
+    : {kind:'call_tools',calls:[
+      {toolName:'application.dispatch',arguments:{operation:denied,arguments:{}}},
+      {toolName:'application.dispatch',arguments:{operation:allowed,arguments:{}}},
+    ]};
+  const url=await conversation();
+  const first=await request(app).post(`${url}/turns`).set(signed()).send({context,message:'Are they current?',clientRequestId:randomUUID()}).expect(201);
+  expect(first.body.data.message.content).toContain('cannot be verified');
+  expect(first.body.data.message.content).not.toContain('$100');
 });
 
 test('Orders list gives ordinary chat the same status pill and production summary as native HTTP', async () => {

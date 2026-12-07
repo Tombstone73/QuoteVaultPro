@@ -321,7 +321,10 @@ describe("AssistantService", () => {
       }});
     const decide=jest.fn(async({observations}:any)=>observations.length
       ? {kind:'complete',response:'authorized current fact'}
-      : {kind:'call_tools',calls:[{toolName:'application.dispatch',arguments:{operation:'fixture.native_now',arguments:{}}}]});
+      : {kind:'call_tools',calls:[
+        {toolName:'application.dispatch',arguments:{operation:'fixture.native_now',arguments:{unexpected:true}}},
+        {toolName:'application.dispatch',arguments:{operation:'fixture.native_now',arguments:{}}},
+      ]});
     resolver.getCapabilities.mockResolvedValue({enabled:true,toolsEnabled:true,providerConfigured:true});
     const service=new AssistantService(repo,resolver,()=>({decide}),
       {resolveProvider:async()=>({enabled:true,provider:'openai',model:'synthetic'})},registry);
@@ -332,6 +335,37 @@ describe("AssistantService", () => {
     expect((await service.getConversation(scope,conversation.id,member)).messages.at(-1)?.historyWithheld).toBe(true);
     expect((await service.createTurn(scope,conversation.id,member,req)).assistantMessage.historyWithheld).toBe(true);
     expect(decide).toHaveBeenCalledTimes(2);
+  });
+
+  test('a native permission denial cannot be laundered by a later successful read', async () => {
+    const {StaffOperationRegistry,defineStaffRead,StaffOperationError}=await import('../operations');
+    const {z}=await import('zod');
+    const registry=new StaffOperationRegistry(), member={...actor,organizationRole:'member'};
+    registry.register(defineStaffRead({id:'fixture.denied_finance',description:'Protected finance fact',input:z.object({}).strict(),
+      transports:[{method:'GET',path:'/api/denied-finance'}],available:()=>true,
+      authorize:()=>{throw new StaffOperationError(403,'Finance access denied');},read:async()=>({balance:100})}));
+    registry.register(defineStaffRead({id:'fixture.allowed_fact',description:'Allowed fact',input:z.object({}).strict(),
+      transports:[{method:'GET',path:'/api/allowed-fact'}],available:()=>true,authorize:()=>{},read:async()=>({name:'Customer'})}));
+    const conversation=makeConversation();
+    const repo=makeRepo({getConversation:async()=>conversation,createFoundationTurn:async(input:any)=>{
+      const turnId='denied-turn';
+      const userMessage={id:'denied-user',conversationId:conversation.id,turnId,role:'user',content:input.message,attachments:[]};
+      const assistantMessage={id:'denied-answer',conversationId:conversation.id,turnId,role:'assistant',content:input.response,
+        structuredCards:input.structuredCards,cleanEvidence:input.cleanEvidence};
+      (conversation.messages as unknown[]).push(userMessage,assistantMessage);
+      return {turnId,correlationId:input.correlationId,status:'responded' as const,conversation,userMessage,assistantMessage};
+    }});
+    const decide=async({observations}:any)=>observations.length?{kind:'complete',response:'Sensitive balance is 100'}
+      :{kind:'call_tools',calls:[
+        {toolName:'application.dispatch',arguments:{operation:'fixture.denied_finance',arguments:{}}},
+        {toolName:'application.dispatch',arguments:{operation:'fixture.allowed_fact',arguments:{}}},
+      ]};
+    resolver.getCapabilities.mockResolvedValue({enabled:true,toolsEnabled:true,providerConfigured:true});
+    const service=new AssistantService(repo,resolver,()=>({decide}),
+      {resolveProvider:async()=>({enabled:true,provider:'openai',model:'synthetic'})},registry);
+    const first=await service.createTurn(scope,conversation.id,member,{message:'What is owed?',context});
+    expect(first.assistantMessage.historyWithheld).toBe(true);
+    expect(first.assistantMessage.content).toContain('cannot be verified');
   });
 
   test.each(['actor','tenant','turn','response'] as const)('fresh native read cannot authorize a changed %s', async changed => {

@@ -15,6 +15,16 @@ import type {
 const capabilitiesKey = ["/api/assistant/capabilities"] as const;
 const conversationsKey = ["/api/assistant/conversations"] as const;
 
+export function retainFirstDisplayAfterHistory(detail: AssistantConversationDetail | undefined, conversationId: string,
+  turn: {status?:string;correlationId?:string;usage?:{conversationId?:string};message?:AssistantConversationDetail['messages'][number]}) {
+  if (!detail || detail.id !== conversationId || turn.status !== 'responded' || turn.usage?.conversationId !== conversationId ||
+    turn.message?.role !== 'assistant' || !turn.correlationId || turn.message.correlationId !== turn.correlationId ||
+    !detail.messages.some(message => message.role === 'user' && message.correlationId === turn.correlationId) ||
+    !detail.messages.some(message => message.role === 'assistant' && message.id === turn.message!.id && message.correlationId === turn.correlationId)) return detail;
+  return {...detail,messages:detail.messages.map(message => message.role === 'assistant' && message.id === turn.message!.id
+    ? turn.message! : message)};
+}
+
 export function assistantTurnFailureMessage(error: unknown): string {
   if (error instanceof ApiRequestError) {
     const reference = error.correlationId ? ` Reference: ${error.correlationId}.` : "";
@@ -204,7 +214,15 @@ export function useSendAssistantTurn() {
       void queryClient.invalidateQueries({ queryKey: [...conversationsKey, 'active'], exact: true });
       void queryClient.invalidateQueries({ queryKey: [...conversationsKey, variables.conversationId, 'plans'], exact: true });
       const history = queryClient.invalidateQueries({ queryKey: [...conversationsKey, variables.conversationId], exact: true });
-      if (result) await history; // Do not delay surfacing a failed POST.
+      if (result) {
+        await history; // Do not delay surfacing a failed POST.
+        // The POST may contain a server-authorized first display that a later
+        // history GET cannot replay. Keep only that exact turn in this mounted
+        // query cache; a new fetch, navigation, or reload rechecks history.
+        const turn = result.data;
+        if (turn) queryClient.setQueryData<AssistantConversationDetail>([...conversationsKey, variables.conversationId], detail =>
+          retainFirstDisplayAfterHistory(detail,variables.conversationId,turn));
+      }
     },
   });
 }
