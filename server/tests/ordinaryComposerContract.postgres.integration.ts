@@ -10,6 +10,8 @@ import { and, eq } from 'drizzle-orm';
 import * as s from '@shared/schema';
 import { db, pool } from '../db';
 import { staffOperationsFor } from '../operations';
+import { defineStaffRead } from '../operations';
+import { z } from 'zod';
 import { registerAssistantRoutes } from '../routes/assistant.routes';
 import { registerAssistantExecutionRoutes } from '../routes/assistantExecution.routes';
 import { registerAiReportsRoutes } from '../routes/aiReports.routes';
@@ -73,6 +75,44 @@ beforeAll(async () => {
   registerAssistantExecutionRoutes(app, guards);
 });
 afterAll(() => pool.end());
+
+test('ordinary composer first display uses a newly mounted native read, while refresh needs history evidence', async () => {
+  const operation='fixture.native_first_display';
+  staffOperationsFor(app).register(defineStaffRead({id:operation,description:'Read current organization label',
+    input:z.object({}).strict(),transports:[{method:'GET',path:'/api/fixture/native-first-display'}],
+    available:()=>true,authorize:()=>{},
+    read:async a=>({name:(await db.select({name:s.organizations.name}).from(s.organizations).where(eq(s.organizations.id,a.organizationId)))[0]?.name})}));
+  decide=async({observations})=>observations.length
+    ? {kind:'complete',response:'The current organization is Composer contract.'}
+    : dispatch(operation,{});
+  const url=await conversation(),clientRequestId=randomUUID();
+  const first=await request(app).post(`${url}/turns`).set(signed()).send({context,message:'What organization is this?',clientRequestId}).expect(201);
+  expect(first.body.data.message.content).toContain('Composer contract');
+  expect(first.body.data.message.historyWithheld).toBeUndefined();
+  const refreshed=await request(app).get(url).set(signed()).expect(200);
+  expect(refreshed.body.data.messages.at(-1).content).toContain('cannot be verified');
+  const retry=await request(app).post(`${url}/turns`).set(signed()).send({context,message:'What organization is this?',clientRequestId}).expect(201);
+  expect(retry.body.data.message.content).toContain('cannot be verified');
+  await request(app).get(url).set(signed(other)).expect(404);
+});
+
+test('Orders list gives ordinary chat the same status pill and production summary as native HTTP', async () => {
+  const [customer]=await db.insert(s.customers).values({organizationId:org,companyName:'Status contract buyer'}).returning();
+  const orderNumber=String(70000+Math.floor(Math.random()*10000));
+  const [order]=await db.insert(s.orders).values({organizationId:org,customerId:customer.id,createdByUserId:actor,orderNumber,statusPillValue:'New'}).returning();
+  const args={search:orderNumber,page:1,pageSize:25};
+  const native=await request(app).get('/api/orders').set(signed()).query(args).expect(200);
+  const row=native.body.items.find((item:any)=>item.id===order.id);
+  expect(row).toMatchObject({statusPillValue:'New',productionSummary:{status:expect.any(String),stationLabel:expect.any(String)}});
+  decide=async({observations})=>observations.length
+    ? (expect(observations.at(-1)?.result?.data).toMatchObject({items:[expect.objectContaining({id:order.id,
+        statusPillValue:row.statusPillValue,productionSummary:row.productionSummary})]}),
+      {kind:'complete',response:`Order ${orderNumber} is ${row.statusPillValue}; production is ${row.productionSummary.status} / ${row.productionSummary.stationLabel}.`})
+    : dispatch('orders.list',args);
+  const url=await conversation();
+  const first=await request(app).post(`${url}/turns`).set(signed()).send({context,message:'Give the current order and production status.',clientRequestId:randomUUID()}).expect(201);
+  expect(first.body.data.message.content).toContain(`${row.productionSummary.status} / ${row.productionSummary.stationLabel}`);
+});
 
 test('ordinary chat preserves a job stage answer across an edit and withholds it after deletion',async()=>{
   const prior=process.env.SESSION_SECRET;

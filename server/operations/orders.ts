@@ -82,7 +82,7 @@ export function orderListContract(read: (organizationId: string, input: z.infer<
     return {items:page.items.map(item=>summary(item,ranked))};
   },data=>({view:ranked?4:2,rows:z.object({items:z.array(z.record(z.unknown())).max(20)}).parse(data).items}),true);
   const summaryEvidence=evidenceForSummary(false), rankedEvidence=evidenceForSummary(true);
-  return defineStaffRead({ ...staff, id: 'orders.list', description: 'List staff orders with native filters and pagination. Use statusPillId for shop status, not lifecycle state. For stored order total (not billable Work Value), use view summary, sortBy total, sortDir desc and pageSize; the summary then includes the stored total.',
+  return defineStaffRead({ ...staff, id: 'orders.list', description: 'List staff orders with native filters and pagination. Full rows include statusPillValue (shop order status) and productionSummary (production state, counts, and assigned station); summary view omits productionSummary. Use statusPillId for shop status, not lifecycle state. For stored order total (not billable Work Value), use view summary, sortBy total, sortDir desc and pageSize; the summary then includes the stored total.',
     inputGuidance:{state:'Lifecycle bucket; use open for the native Open Orders queue. Shop status is a separate filter.',pageSize:'Maximum rows per page; the summary view caps this at 20.'},
     evidence:{version:1,capture(data,input){const args=orderListInput.parse(input);return (args.view==='summary'?(args.sortBy==='total'?rankedEvidence:summaryEvidence):fullEvidence).capture(data,input);},
       reauthorize:(actor,receipt)=>(receipt.view===4?rankedEvidence:receipt.view===2?summaryEvidence:fullEvidence).reauthorize(actor,receipt)},

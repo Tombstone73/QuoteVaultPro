@@ -11,6 +11,7 @@ import {
 import type { AssistantOperatorEvidence } from "@shared/assistantOperatorEvidence";
 import { summarizeSavedNativeProposal } from '@shared/nativeReviewPresentation';
 import { createHash } from "node:crypto";
+import { fingerprint } from '../../operations/readEvidence';
 import { createCleanCapabilityGateway } from "./cleanCapabilityGateway";
 import { maxNativeChecks, verifyNativeHistory, type ReviewExecutionLookup } from './nativeHistoryAuthority';
 import { nativeReviewAction, readNativeReview } from './execution/nativeOperationReview';
@@ -447,9 +448,14 @@ export class AssistantService {
     const resolved = { provider: config?.provider ?? null, model: config?.model ?? null, evidence };
     if (!config?.enabled) return this.persistOperatorResponse(input, { response: ASSISTANT_UNAVAILABLE_REPLY, status: "failed", errorCode: "operator_unavailable", cards: [{kind: "provider_unavailable", title: "Provider unavailable", summary: ASSISTANT_UNAVAILABLE_REPLY, sourceLinks: [], toolStatus: "failed"}], audits: [] }, resolved);
     const audits: AssistantToolExecutionAudit[] = [];
+    let freshReadWithoutReceipt = false;
+    let freshSourceDenied = false;
     const gateway = createCleanCapabilityGateway({ vision: resolveAiProviderCapabilities(config).vision, staffOperations: this.staffOperations, writeAudit: audit => { audits.push(audit); },
-      recordHistoryCheck: check => {
+      recordHistoryCheck: (check, freshNativeRead) => {
+        if (freshNativeRead) freshReadWithoutReceipt = true;
+        else if (check.kind === 'blocked') freshSourceDenied = true;
         if (evidence.nativeChecks.some(c => c.kind === 'blocked')) return;
+        if (evidence.nativeChecks.length >= maxNativeChecks) freshSourceDenied = true;
         if (check.kind === 'blocked' || evidence.nativeChecks.length >= maxNativeChecks) evidence.nativeChecks = [{kind: 'blocked'}];
         else evidence.nativeChecks.push(check);
       } });
@@ -488,8 +494,19 @@ export class AssistantService {
     const failed = run.status === "failed" || run.status === "step_limit";
     if (failed) cards.push({ kind: "tool_warning", title: "Operator did not finish", summary: run.response.slice(0, 2000), sourceLinks: [], toolStatus: "failed" });
     recordOperatorCompletion(!failed);
+    // A fresh response may use a native read whose *history* receipt is absent.
+    // All earlier prose has already been projected through cleanHistoryAuthority;
+    // attachment rows and page context are bound to this request. No failed or
+    // denied tool result may authorize fresh disclosure.
+    const freshDisplay = !failed && freshReadWithoutReceipt && !freshSourceDenied &&
+      evidence.historyDependencies.every(id => conversation.messages.some(m => m.id === id && !m.historyWithheld)) &&
+      run.observations.every(o => o.status === 'succeeded' || o.status === 'partial' || o.status === 'not_found')
+      ? {source: createHash('sha256').update(JSON.stringify([documents.history,attachmentIds,request.context])).digest('hex'),
+          response: fingerprint([scope.organizationId,actor.userId,conversationId,correlationId,
+            createHash('sha256').update(JSON.stringify([documents.history,attachmentIds,request.context])).digest('hex'),
+            request.message,request.context,request.attachmentIds,run.response,cards,evidence],2_000_000)} : null;
     const saved = await this.persistOperatorResponse(input, { response: run.response, status: failed ? "failed" : "responded",
-      errorCode: failed ? run.diagnostics.terminalFailure ?? run.status : null, audits, cards }, { ...resolved, observations: run.observations });
+      errorCode: failed ? run.diagnostics.terminalFailure ?? run.status : null, audits, cards }, { ...resolved, observations: run.observations }, freshDisplay);
     console.info("[ASSISTANT_OPERATOR_RUNTIME] Model-driven turn saved.", { conversationId, turnId: saved.turnId, correlationId,
       provider: resolved.provider, model: resolved.model, outcome: run.status, ...run.diagnostics,
       calls: run.observations.map(o => ({ step: o.step, gateway: o.gatewayToolName, tool: o.diagnosticToolName ?? o.toolName, status: o.status, code: o.failureCode })),
@@ -501,6 +518,7 @@ export class AssistantService {
     input: { scope: AssistantScope; conversationId: string; actor: AssistantActor; request: AssistantTurnRequest; correlationId: string; signal?: AbortSignal },
     result: { response: string; status: "responded" | "failed"; errorCode: string | null; cards: AssistantStructuredCard[]; audits: AssistantToolExecutionAudit[] },
     clean: { provider: string | null; model: string | null; evidence: AssistantOperatorEvidence; observations?: readonly AssistantOperatorObservation[] },
+    freshDisplay: {source:string;response:string} | null = null,
   ): Promise<AssistantTurnResult> {
     input.signal?.throwIfAborted();
     // Defense in depth: a known raw control decision is never a presentable
@@ -539,6 +557,23 @@ export class AssistantService {
     const conversation = await this.cleanHistoryAuthority(persisted.conversation, input.actor, persisted.assistantMessage);
     const assistantMessage = conversation.messages.find(message => message.id === persisted.assistantMessage.id);
     if (!assistantMessage) throw this.notFound();
+    // This proof exists only on the newly executed request path. A retry loads
+    // the saved turn and must pass the ordinary historical visibility gate.
+    if (freshDisplay && assistantMessage.historyWithheld &&
+      persisted.conversation.id === input.conversationId && persisted.conversation.organizationId === input.scope.organizationId &&
+      persisted.conversation.userId === input.actor.userId && input.scope.userId === input.actor.userId &&
+      persisted.userMessage.turnId === persisted.turnId && persisted.userMessage.content === input.request.message &&
+      JSON.stringify((persisted.userMessage.attachments ?? []).map(a=>a.id).sort()) === JSON.stringify([...input.request.attachmentIds].sort()) &&
+      persisted.assistantMessage.turnId === persisted.turnId && persisted.assistantMessage.conversationId === input.conversationId &&
+      persisted.assistantMessage.content === result.response && JSON.stringify(persisted.assistantMessage.structuredCards ?? []) === JSON.stringify(result.cards) &&
+      fingerprint(persisted.assistantMessage.cleanEvidence) === fingerprint(clean.evidence) &&
+      /^[a-f0-9]{64}$/.test(freshDisplay.source) &&
+      freshDisplay.response === fingerprint([input.scope.organizationId,input.actor.userId,input.conversationId,input.correlationId,freshDisplay.source,
+        input.request.message,input.request.context,input.request.attachmentIds,persisted.assistantMessage.content,persisted.assistantMessage.structuredCards ?? [],persisted.assistantMessage.cleanEvidence],2_000_000)) {
+      const messages=conversation.messages.map(m=>m.id===assistantMessage.id?persisted.assistantMessage:m);
+      return {...persisted,conversation:{...conversation,messages},assistantMessage:persisted.assistantMessage,
+        userMessage:conversation.messages.find(m=>m.id===persisted.userMessage.id) ?? persisted.userMessage};
+    }
     return {...persisted, conversation, assistantMessage,
       userMessage:conversation.messages.find(m=>m.id===persisted.userMessage.id) ?? persisted.userMessage};
   }

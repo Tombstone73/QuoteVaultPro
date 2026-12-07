@@ -301,6 +301,71 @@ describe("AssistantService", () => {
     expect(result.receipt).toBeNull();await expect(registry.verifyReadReceipt('fixture.no_receipt',staff,result.receipt)).rejects.toThrow();
   });
 
+  test('a normal native read is visible only on its creating response, never on reload or retry', async () => {
+    const {StaffOperationRegistry,defineStaffRead}=await import('../operations');
+    const {z}=await import('zod');
+    const registry=new StaffOperationRegistry();
+    const member={...actor,organizationRole:'member'};
+    registry.register(defineStaffRead({id:'fixture.native_now',description:'Native staff fact',
+      input:z.object({}).strict(),transports:[{method:'GET',path:'/api/native-now'}],
+      available:()=>true,authorize:()=>{},read:async()=>({fact:'authorized current fact'})}));
+    const conversation=makeConversation(); let saved:any;
+    const repo=makeRepo({getConversation:async()=>conversation,getTurnByClientRequestId:async()=>saved,
+      createFoundationTurn:async(input:any)=>{
+        const turnId='fresh-turn';
+        const userMessage={id:'fresh-user',conversationId:conversation.id,turnId,role:'user',content:input.message,attachments:[]};
+        const assistantMessage={id:'fresh-answer',conversationId:conversation.id,turnId,role:'assistant',content:input.response,
+          structuredCards:input.structuredCards,cleanEvidence:input.cleanEvidence};
+        (conversation.messages as unknown[]).push(userMessage,assistantMessage);
+        return saved={turnId,correlationId:input.correlationId,status:'responded',conversation,userMessage,assistantMessage};
+      }});
+    const decide=jest.fn(async({observations}:any)=>observations.length
+      ? {kind:'complete',response:'authorized current fact'}
+      : {kind:'call_tools',calls:[{toolName:'application.dispatch',arguments:{operation:'fixture.native_now',arguments:{}}}]});
+    resolver.getCapabilities.mockResolvedValue({enabled:true,toolsEnabled:true,providerConfigured:true});
+    const service=new AssistantService(repo,resolver,()=>({decide}),
+      {resolveProvider:async()=>({enabled:true,provider:'openai',model:'synthetic'})},registry);
+    const req={message:'Read the native fact',context,clientRequestId:'fresh-request'};
+    const first=await service.createTurn(scope,conversation.id,member,req);
+    expect(first.assistantMessage.content).toBe('authorized current fact');
+    expect(first.assistantMessage.historyWithheld).toBeUndefined();
+    expect((await service.getConversation(scope,conversation.id,member)).messages.at(-1)?.historyWithheld).toBe(true);
+    expect((await service.createTurn(scope,conversation.id,member,req)).assistantMessage.historyWithheld).toBe(true);
+    expect(decide).toHaveBeenCalledTimes(2);
+  });
+
+  test.each(['actor','tenant','turn','response'] as const)('fresh native read cannot authorize a changed %s', async changed => {
+    const {StaffOperationRegistry,defineStaffRead}=await import('../operations');
+    const {z}=await import('zod');
+    const registry=new StaffOperationRegistry(), member={...actor,organizationRole:'member'};
+    registry.register(defineStaffRead({id:'fixture.bound_read',description:'Native fact',input:z.object({}).strict(),
+      transports:[{method:'GET',path:'/api/bound-read'}],available:()=>true,authorize:()=>{},read:async()=>({fact:'private fact'})}));
+    const conversation=makeConversation();
+    const repo=makeRepo({getConversation:async()=>conversation,createFoundationTurn:async(input:any)=>{
+      const turnId='bound-turn';
+      const userMessage={id:'bound-user',conversationId:conversation.id,turnId,role:'user',content:input.message,attachments:[]};
+      const assistantMessage={id:'bound-answer',conversationId:conversation.id,turnId,role:'assistant',content:input.response,
+        structuredCards:input.structuredCards,cleanEvidence:input.cleanEvidence};
+      (conversation.messages as unknown[]).push(userMessage,assistantMessage);
+      return {turnId,correlationId:input.correlationId,status:'responded' as const,
+        conversation:changed==='tenant'?{...conversation,organizationId:'other-tenant'}:changed==='actor'?{...conversation,userId:'other-actor'}:conversation,
+        userMessage,assistantMessage:changed==='turn'?{...assistantMessage,turnId:'other-turn'}
+          :changed==='response'?{...assistantMessage,content:'different response'}:assistantMessage};
+    }});
+    const decide=async({observations}:any)=>observations.length?{kind:'complete',response:'private fact'}
+      :{kind:'call_tools',calls:[{toolName:'application.dispatch',arguments:{operation:'fixture.bound_read',arguments:{}}}]};
+    resolver.getCapabilities.mockResolvedValue({enabled:true,toolsEnabled:true,providerConfigured:true});
+    const service=new AssistantService(repo,resolver,()=>({decide}),
+      {resolveProvider:async()=>({enabled:true,provider:'openai',model:'synthetic'})},registry);
+    if(changed==='actor') {
+      await expect(service.createTurn(scope,conversation.id,member,{message:'Read fact',context}))
+        .rejects.toMatchObject({code:'ASSISTANT_READ_HISTORY_FORBIDDEN'});
+      return;
+    }
+    const answer=await service.createTurn(scope,conversation.id,member,{message:'Read fact',context});
+    expect(answer.assistantMessage.historyWithheld).toBe(true);
+  });
+
   test('saved native approval history checks bound review and current row access without calling the writer', async () => {
     const {verifyNativeHistory} = await import('../services/assistant/nativeHistoryAuthority');
     const {bindNativeReviewCards,makeNativeOperationCard} = await import('../services/assistant/execution/nativeOperationReview');

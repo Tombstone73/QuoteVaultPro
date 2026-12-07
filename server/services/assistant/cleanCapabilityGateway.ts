@@ -44,7 +44,7 @@ function staffActor(context: AssistantOperatorTrustedContext): StaffOperationAct
 export function createCleanCapabilityGateway(options: {
   vision: boolean; writeAudit?: (event: AssistantToolExecutionAudit) => void | Promise<void>;
   staffOperations?: StaffOperationRegistry;
-  recordHistoryCheck?: (check: NativeHistoryCheck) => void;
+  recordHistoryCheck?: (check: NativeHistoryCheck, freshNativeRead?: boolean) => void;
 }): AssistantOperatorToolExecutor & { listAuthorized(actor: StaffOperationActor): Promise<AuthorizedOperations> } {
   const listAuthorized = (actor: StaffOperationActor) => listAuthorizedStaffOperations(actor, options.staffOperations);
   const guidance = (id: string) => {
@@ -88,7 +88,9 @@ export function createCleanCapabilityGateway(options: {
           if (staff.kindOf(id) === 'read') {
              const {data,receipt,record,links} = await staff.readWithReceipt(id,actor,parsed.data.arguments);
               if (!receipt) console.warn('[ASSISTANT_HISTORY] Native read lacks verifiable evidence', {operation:id,correlationId:context.correlationId});
-              options.recordHistoryCheck?.(receipt ? {kind:'nativeRead',operation:id,receipt} : {kind:'blocked'});
+              // The read already passed the native registry's membership,
+              // input, and row authorization. Only its durable replay proof is absent.
+              options.recordHistoryCheck?.(receipt ? {kind:'nativeRead',operation:id,receipt} : {kind:'blocked'}, !receipt);
              if (record !== undefined) {
                if (record === null) return { toolName: id, status: 'not_found', result: { status: 'not_found', data: null } };
                return { toolName: id, status: 'succeeded', result: { status: 'succeeded', data, provenance: {
