@@ -21,6 +21,7 @@ import { registerSystemRoutes } from '../routes/system.routes';
 import { registerProductionJobsRoutes } from '../routes/productionJobs.routes';
 import { registerFulfillmentRoutes } from '../routes/fulfillment.routes';
 import { registerSearchRoutes } from '../routes/search.routes';
+import { registerTimelineRoutes } from '../routes/timeline.routes';
 import { registerCustomerRoutes } from '../routes/customers.routes';
 import { registerCustomerRelationsRoutes } from '../routes/customerRelations.routes';
 import { registerCatalogSettingsRoutes } from '../routes/catalogSettings.routes';
@@ -59,6 +60,7 @@ beforeAll(async () => {
   await registerOrderRoutes(app, guards);
   registerFulfillmentRoutes(app, {...guards, requireOrgOwnerAdmin:manager});
   registerSearchRoutes(app, guards);
+  registerTimelineRoutes(app, {...guards,isOwner:(req:express.Request,res:express.Response,next:express.NextFunction)=>req.orgRole==='owner'?next():res.sendStatus(403)});
   registerCustomerRoutes(app, guards);
   registerCustomerRelationsRoutes(app, guards);
   registerCatalogSettingsRoutes(app, {...guards,requireOrgOwnerAdmin:manager});
@@ -69,6 +71,52 @@ beforeAll(async () => {
   registerAssistantExecutionRoutes(app, guards);
 });
 afterAll(() => pool.end());
+
+test('Orders chat can reopen global search and full detail, and a status follow-up can independently reopen an empty owner audit read', async()=>{
+  const secret=process.env.SESSION_SECRET;
+  process.env.SESSION_SECRET='disposable-global-search-receipt';
+  const membership=and(eq(s.userOrganizations.organizationId,org),eq(s.userOrganizations.userId,actor));
+  try {
+    await db.update(s.userOrganizations).set({role:'owner'}).where(membership);
+    const [customer]=await db.insert(s.customers).values({organizationId:org,companyName:'Fixture Print 1758',status:'active'}).returning();
+    const url=await conversation();
+    const send=(message:string)=>request(app).post(`${url}/turns`).set(signed()).send({context:{...context,route:'/orders',pageTitle:'Orders'},message,clientRequestId:randomUUID()}).expect(201);
+    const reload=()=>request(app).get(url).set(signed()).expect(200);
+    const answer='Fixture Print 1758 is active.';
+    decide=async({observations,pageContext})=>{
+      expect(pageContext?.route).toBe('/orders');
+      if(!observations.length) return dispatch('search.global',{query:customer.companyName});
+      if(observations.length===1){
+        expect(observations[0].result?.data).toMatchObject({customers:[{id:customer.id,title:customer.companyName}]});
+        return dispatch('customers.detail',{customerId:customer.id});
+      }
+      expect(observations[1].result?.data).toMatchObject({companyName:customer.companyName,status:'active',creditTransactions:[]});
+      return {kind:'complete',response:answer};
+    };
+    expect((await send('Check the customer on file')).body.data.message.content).toBe(answer);
+    expect((await reload()).body.data.messages.at(-1).content).toBe(answer);
+    // Simulate a real loss of access to the historical tenant result.
+    await db.update(s.customers).set({organizationId:other}).where(eq(s.customers.id,customer.id));
+    const denied=await reload();
+    expect(denied.text).not.toContain(customer.companyName);
+    expect(denied.text).toContain('Check the customer on file');
+    const followUp='An earlier reply is unavailable. The audit search returned no entries.';
+    decide=async input=>{
+      expect(input.priorReplyUnavailable).toBe(true);
+      expect(JSON.stringify(input)).not.toMatch(/Fixture Print 1758|Check the customer on file/);
+      if(!input.observations.length) return dispatch('timeline.audit_logs',{actionType:'no-fixture-event'});
+      expect(input.observations[0]).toMatchObject({status:'succeeded',result:{data:[]}});
+      return {kind:'complete',response:followUp};
+    };
+    expect((await send('Explain why an earlier reply is missing')).body.data.message.content).toBe(followUp);
+    expect((await reload()).body.data.messages.at(-1).content).toBe(followUp);
+    await db.update(s.userOrganizations).set({role:'admin'}).where(membership);
+    expect((await reload()).text).not.toContain(followUp);
+  } finally {
+    await db.update(s.userOrganizations).set({role:'admin'}).where(membership);
+    if(secret===undefined) delete process.env.SESSION_SECRET; else process.env.SESSION_SECRET=secret;
+  }
+});
 
 test('customer and linked history is projected per turn before display or model continuation', async () => {
   const [customer]=await db.insert(s.customers).values({organizationId:org,companyName:'Original customer label'}).returning();

@@ -17,6 +17,7 @@ import { db } from "../db";
 import { storage } from "../storage";
 import { z } from 'zod';
 import { defineStaffRead, staffActorFromRequest, staffOperationsFor, StaffOperationError } from '../operations';
+import { scopedReadEvidence, tenantProjectionEvidence } from '../operations/readEvidence';
 import {
   quotes,
   orders,
@@ -838,6 +839,8 @@ export function registerTimelineRoutes(
   // ---------------------------------------------------------------------------
   const audit=defineStaffRead({id:'timeline.audit_logs',description:'Inspect the organization owner audit log by action, entity, user or date.',
     transports:[{method:'GET',path:'/api/audit-logs'}],available:a=>a.organizationRole==='owner',authorize:()=>{},
+    evidence:scopedReadEvidence(tenantProjectionEvidence(), rows=>(rows as {id:string}[]).map(row=>row.id), async (actor,ids)=>
+      ids.length ? (await db.select({id:auditLogs.id}).from(auditLogs).where(and(eq(auditLogs.organizationId,actor.organizationId),inArray(auditLogs.id,ids)))).map(row=>row.id) : []),
     input:z.object({userId:z.string().optional(),actionType:z.string().optional(),entityType:z.string().optional(),startDate:z.string().optional(),endDate:z.string().optional(),limit:z.number().int().optional()}).strict(),
     read:(a,{startDate,endDate,...filters})=>storage.getAuditLogs(a.organizationId,{...filters,...(startDate && {startDate:new Date(startDate)}),...(endDate && {endDate:new Date(endDate)})}),
     projectForDispatch:(_a,rows)=>(rows as any[]).map(({id,createdAt,actionType,entityType,entityId})=>({id,createdAt,actionType,entityType,entityId})),

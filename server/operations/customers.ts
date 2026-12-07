@@ -16,7 +16,7 @@ import { canManageCustomerCommercialConfiguration } from '../services/customerCo
 import { updateCustomersCommercialConfigurationInTransaction } from '../services/customerBulkCommercialConfiguration.service';
 import { canonicalCustomerContactOperations } from '../services/customers/canonicalCustomerContactOperations';
 import { defineStaffProtected, defineStaffRead, StaffOperationError, type StaffOperationActor, type StaffOperationTransaction } from './index';
-import { fingerprint, parentScopedReadEvidence, type ReadEvidencePolicy } from './readEvidence';
+import { fingerprint, parentScopedReadEvidence, sealedReadEvidence, type ReadEvidencePolicy } from './readEvidence';
 
 const text = z.string();
 const id = text.trim().min(1);
@@ -110,12 +110,10 @@ export const customerList = defineStaffRead({
   sourceLinks:(data,input)=>input.view?(data as {customers:{sourceLink:{entityId:string;label:string;href:string}}[]}).customers.map(r=>r.sourceLink):[],
 });
 
-export const customerDetail = defineStaffRead({ id: 'customers.detail', description: 'Open a customer detail including credit exposure, or use view summary for the company profile and linked contacts without account balances.', input: target.extend({view:z.literal('summary').optional()}),
+const customerDetailInput=target.extend({view:z.literal('summary').optional()});
+export const customerDetail = defineStaffRead({ id: 'customers.detail', description: 'Open a customer detail including credit exposure, or use view summary for the company profile and linked contacts without account balances.', input: customerDetailInput,
   transports: [{ method: 'GET', path: '/api/customers/:id' }],
-  evidence: customerParent((data:{contacts?:{id:string}[]})=>{
-    if (!data.contacts) throw new Error('Full credit projection requires a financial disclosure policy');
-    return data.contacts.map(contact=>contact.id);
-  },async (a,id)=>(await linkedContacts(a,id)).filter(row=>row.status==='active' && row.linkStatus==='active').map(row=>row.id)),
+  evidence: customerDetailEvidence(),
   available: staff, authorize: scoped, async read(actor, { customerId,view }) {
     const row = await storage.getCustomerById(actor.organizationId, customerId);
     if (!row) throw new StaffOperationError(404, 'Customer not found');
@@ -126,6 +124,17 @@ export const customerDetail = defineStaffRead({ id: 'customers.detail', descript
     }
     return { ...row, ...await getCustomerCreditExposure(actor.organizationId, row) };
   },sourceLinks:(data,i)=>i.view?[(data as {sourceLink:{entityId:string;label:string;href:string}}).sourceLink]:[] });
+
+function customerDetailEvidence():ReadEvidencePolicy {
+  const summary=customerParent((data:{contacts:{id:string}[]})=>data.contacts.map(contact=>contact.id),
+    async (a,id)=>(await linkedContacts(a,id)).filter(row=>row.status==='active' && row.linkStatus==='active').map(row=>row.id));
+  const full=sealedReadEvidence('customers.detail',customerDetailInput,async (actor,input)=>customerDetail.read(actor,input));
+  return {version:1,capture(data,input,actor) {
+    return (customerDetailInput.parse(input).view ? summary : full).capture(data,input,actor);
+  },reauthorize(actor,projection) {
+    return (projection.view===4 ? full : summary).reauthorize(actor,projection);
+  }};
+}
 
 export const customerContactsList = defineStaffRead({ id: 'customers.contacts', description: 'Read contacts linked to one customer.', input: target,
   transports: [{ method: 'GET', path: '/api/customers/:customerId/contacts' }],

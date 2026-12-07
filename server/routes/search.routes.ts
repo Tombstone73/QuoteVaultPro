@@ -17,6 +17,8 @@ import { invoices } from "@shared/schema";
 import { storage } from "../storage";
 import { z } from 'zod';
 import { defineStaffRead, staffActorFromRequest, StaffOperationError, staffOperationsFor } from '../operations';
+import { sealedReadEvidence } from '../operations/readEvidence';
+import type { StaffOperationActor } from '../operations';
 import { registerInvestigationReads } from '../services/investigation/staffInvestigation';
 import { documentNumberMatchesSearch, resolveDocumentDisplayNumber } from "@shared/documentNumbering";
 
@@ -30,9 +32,8 @@ export function registerSearchRoutes(
   const { isAuthenticated, tenantContext } = middleware;
 
   const operations = staffOperationsFor(app);
-  operations.register(defineStaffRead({ id: 'search.global', description: 'Search the native header across customers, contacts, orders, quotes, invoices and order job numbers. Up to five links per group; a link is not detail access or membership in the ordinary list.',
-    input: z.object({query:z.string().max(160)}).strict(), transports:[{method:'GET',path:'/api/search'}], available:()=>true, authorize:()=>{},
-    async read({organizationId}, {query}) {
+  const input = z.object({query:z.string().max(160)}).strict();
+  async function read({organizationId}:StaffOperationActor, {query}:z.output<typeof input>) {
       if (!query || query.length < 2) {
         return { customers: [], contacts: [], orders: [], quotes: [], invoices: [], jobs: [] };
       }
@@ -167,7 +168,11 @@ export function registerSearchRoutes(
         jobs: jobsFromOrders,
       };
 
-    },
+  }
+  operations.register(defineStaffRead({ id: 'search.global', description: 'Search the native header across customers, contacts, orders, quotes, invoices and order job numbers. Up to five links per group; a link is not detail access or membership in the ordinary list.',
+    input, transports:[{method:'GET',path:'/api/search'}], available:()=>true, authorize:()=>{}, read,
+    // Mixed results include linked labels and rank. Recheck the exact native projection.
+    evidence:sealedReadEvidence('search.global',input,read),
   }));
   registerInvestigationReads(operations);
   app.get("/api/search", isAuthenticated, tenantContext, async (req: any, res) => {
