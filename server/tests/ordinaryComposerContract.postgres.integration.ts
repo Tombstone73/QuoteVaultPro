@@ -84,24 +84,37 @@ test('customer and linked history is projected per turn before display or model 
   expect((await send('Read the customer name')).body.data.message.structuredCards[0].sourceLinks[0].href).toContain(customer.id);
   await db.update(s.customers).set({companyName:'Updated customer label'}).where(eq(s.customers.id,customer.id));
   expect((await reload()).text).toContain('Original customer label');
-  decide=async({observations})=>observations.length?{kind:'complete',response:`Linked source: ${(observations[0].result?.data as {contacts:{firstName:string}[]}).contacts[0].firstName}`}
-    :dispatch('customers.detail',{view:'summary',customerId:customer.id});
+  const ordersContext={...context,route:'/orders',pageTitle:'Orders'};
+  decide=async({observations,pageContext})=>{
+    expect(pageContext).toMatchObject({route:'/orders',pageTitle:'Orders'});
+    return observations.length?{kind:'complete',response:`Linked source: ${(observations[0].result?.data as {customers:{companyName:string}[]}).customers[0].companyName}, status active.`}
+      :dispatch('customers.list',{view:'summary',search:contact.firstName});
+  };
   const retryId=randomUUID();
-  expect((await send('Read the linked contact',retryId)).body.data.message.content).toContain('Linked secret');
-  decide=async()=>({kind:'complete',response:'Derived from Linked secret'});
+  const search=()=>request(app).post(`${url}/turns`).set(signed()).send({context:ordersContext,message:'Read the linked contact',clientRequestId:retryId}).expect(201);
+  expect((await search()).body.data.message.content).toContain('Linked source: Updated customer label');
+  expect((await reload()).text).toContain('Linked source: Updated customer label');
+  decide=async({conversationMessages,priorReplyUnavailable})=>{
+    expect(JSON.stringify(conversationMessages)).toContain('Linked source: Updated customer label');
+    expect(priorReplyUnavailable).toBe(false);
+    return {kind:'complete',response:'Derived from Linked secret'};
+  };
   await send('Summarize that linked contact');
   await db.update(s.customerContactLinks).set({status:'removed'}).where(eq(s.customerContactLinks.id,link.id));
   const redacted=await reload();
   expect(redacted.text).not.toContain('Linked secret');
+  expect(redacted.text).not.toContain('Linked source: Updated customer label');
+  expect(redacted.text).toContain('Read the linked contact');
   expect(redacted.body.data.messages.filter((m:{role:string})=>m.role==='assistant').slice(-2).every((m:{structuredCards:unknown[]})=>m.structuredCards.length===0)).toBe(true);
   expect(redacted.text).toContain('Original customer label');
   expect(redacted.text).toContain('Tenant product types checked.');
-  expect((await send('Read the linked contact',retryId)).text).not.toContain('Linked secret');
+  expect((await search()).text).not.toContain('Linked source: Updated customer label');
   decide=async input=>{
     const payload=JSON.stringify(input);
     expect(payload).not.toMatch(/Linked secret|cannot be verified|Read the linked contact|Summarize that linked contact/);
     expect(payload).toContain('Original customer label');
-    return {kind:'complete',response:'Continued with authorized history.'};
+    expect(input.priorReplyUnavailable).toBe(true);
+    return {kind:'complete',response:'An earlier reply is unavailable. Continued with authorized history.'};
   };
   await send('Continue independently');
   expect((await reload()).text).toContain('Continued with authorized history.');
@@ -377,7 +390,7 @@ test.each([true, false])('blocked v2 history is recovered read-only (stored revi
     for (const fragment of ['Unverified private lookup', secret]) expect(history.text).not.toContain(fragment);
     const messages = history.body.data.messages;
     expect(messages).toHaveLength(2);
-    expect(messages[0]).toMatchObject({ id: originals[0].id, role: 'user', content: 'Message withheld with its reply.' });
+    expect(messages[0]).toMatchObject({ id: originals[0].id, role: 'user', content: 'Check the report.' });
     expect(messages[1]).toMatchObject({ id: row.id, role: 'assistant', content: withReview
       ? message.content : 'The reply was saved, but its source access cannot be verified for display. You can ask again in this conversation.' });
     if (withReview) expect(message.content).not.toBe('Review the saved proposal below.');
@@ -385,7 +398,12 @@ test.each([true, false])('blocked v2 history is recovered read-only (stored revi
     if (i === 0) first = messages; else expect(messages).toEqual(first);
   }
   let decisions = 0;
-  decide = async input => { decisions++; expect(JSON.stringify(input)).not.toContain(secret); return {kind:'complete',response:'Fresh safe answer.'}; };
+  decide = async input => {
+    decisions++;
+    expect(JSON.stringify(input)).not.toMatch(new RegExp(`${secret}|Check the report`));
+    expect(input.priorReplyUnavailable).toBe(true);
+    return {kind:'complete',response:'Fresh safe answer. An earlier reply is unavailable.'};
+  };
   const replay = await request(app).post(`${url}/turns`).set(signed()).send(originalRequest).expect(201);
   expect(replay.body.data.turnId).toBe(turnId);
   expect(replay.body.data.message.structuredCards).toEqual(withReview ? message.structuredCards : []);
@@ -404,7 +422,7 @@ test.each([true, false])('blocked v2 history is recovered read-only (stored revi
   expect(await db.select().from(s.aiReports).where(eq(s.aiReports.id, report.id))).toEqual([report]);
   await request(app).post(`${url}/turns`).set(signed()).send({ context, message:'Ask a new question.', clientRequestId:randomUUID() }).expect(201);
   expect(decisions).toBe(1);
-  expect((await request(app).get(url).set(signed()).expect(200)).body.data.messages.at(-1).content).toBe('Fresh safe answer.');
+  expect((await request(app).get(url).set(signed()).expect(200)).body.data.messages.at(-1).content).toBe('Fresh safe answer. An earlier reply is unavailable.');
   // Other cases in this suite enumerate every saved report in the fixture org.
   await db.delete(s.aiReports).where(eq(s.aiReports.id, report.id));
 });

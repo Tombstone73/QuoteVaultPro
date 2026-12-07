@@ -39,6 +39,7 @@ export class CleanAssistantOperatorRuntime {
           goal: input.goal, taskId, correlationId: trustedContext.correlationId, signal, step, remainingSteps: Math.max(0, configuredMaxSteps - step), finalSynthesis,
           conversationMessages: input.conversationMessages, currentImages: input.currentImages,
           pageContext: trustedContext.context, activeAttachmentIds: trustedContext.activeAttachmentIds,
+          priorReplyUnavailable: trustedContext.priorReplyUnavailable,
           trustedObservations: trustedContext.task?.trustedObservations?.slice(-12),
           toolCatalog, observations: released.slice(), safeWorkingSummary,
           onTerminalFailure: failure => { diagnostics.decisionFailure = failure; },

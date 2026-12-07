@@ -110,6 +110,22 @@ describe("CleanAssistantOperatorDecisionProvider", () => {
     expect(generateOperatorDecision).toHaveBeenCalledTimes(2);
   });
 
+  test("DeepSeek receives generic unavailable-history status without a synthetic prior message", async () => {
+    const { CleanAssistantOperatorDecisionProvider } = await import('../services/assistant/operatorDecisionProvider');
+    const { OpenAiCompatibleBugReviewProvider } = await import('../services/ai/providers/configuredProvider');
+    const wire = jest.spyOn(global, 'fetch').mockResolvedValue(new Response(JSON.stringify({status:'completed',output:[{type:'output_text',text:'An earlier reply is unavailable.'}]})));
+    try {
+      const provider = new CleanAssistantOperatorDecisionProvider('fixture', new OpenAiCompatibleBugReviewProvider(), {
+        resolveProvider: async () => ({enabled:true,provider:'openai_compatible',endpoint:'https://api.deepseek.com',model:'deepseek-v4-flash',apiKey:'fixture'}),
+      } as any);
+      await expect(provider.decide({taskId:'fixture',goal:'Continue.',step:1,remainingSteps:2,safeWorkingSummary:null,observations:[],toolCatalog:[],
+        priorReplyUnavailable:true,conversationMessages:[{role:'assistant',content:'An independent answer.'}]})).resolves.toMatchObject({response:'An earlier reply is unavailable.'});
+      const body=JSON.parse(String(wire.mock.calls[0][1]?.body));
+      expect(JSON.stringify(body.input)).toContain('An independent answer.');
+      expect(body.input.find((item: {role?:string})=>item.role==='user').content).toEqual(expect.stringContaining('priorReplyUnavailable'));
+    } finally { wire.mockRestore(); }
+  });
+
   test("pairs rejection details and a blocked replay with their separate native call IDs", async () => {
     const { CleanAssistantOperatorDecisionProvider } = await import("../services/assistant/operatorDecisionProvider");
     const toolName = "application.prepare_change";

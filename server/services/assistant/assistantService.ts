@@ -429,7 +429,8 @@ export class AssistantService {
       }
     }
     return replacements.size || messages.length !== conversation.messages.length ? {...conversation,...(withheld.has(messages.find(m=>m.role==='user')?.turnId ?? '') && { title:'Conversation' }),messages:messages.map(m=>replacements.get(m.id) ?? (m.role==='user' && m.turnId && withheld.has(m.turnId)
-      ? {...m,historyWithheld:true as const,content:'Message withheld with its reply.',structuredCards:[],attachments:[],cleanEvidence:undefined} : m))} : conversation;
+      // The owner can see their own submitted text, but it is not model continuity.
+      ? {...m,historyWithheld:true as const,structuredCards:[],attachments:[],cleanEvidence:undefined} : m))} : conversation;
   }
 
   private async createModelDrivenTurn(input: { scope: AssistantScope; conversationId: string; actor: AssistantActor; request: AssistantTurnRequest; correlationId: string; signal?: AbortSignal }, conversation: AssistantConversationDetailRecord, toolsEnabled: boolean) {
@@ -461,7 +462,8 @@ export class AssistantService {
     const trustedObservations = carried.map(item=>item.observation);
     const run = await runtime.run({ goal: request.message, taskId: correlationId, signal,
       conversationMessages: sourceChanged ? [] : documents.history, initialWorkingSummary: null,
-      trustedContext: { scope, conversationId, actor, permissions: actor.permissions ?? [], context: request.context,
+       trustedContext: { scope, conversationId, actor, permissions: actor.permissions ?? [], context: request.context,
+        priorReplyUnavailable: conversation.messages.some(message=>message.role==='assistant' && message.historyWithheld),
         correlationId, goal: request.message, activeAttachmentIds: attachmentIds,
         task: { id: conversationId, domain: null, canonicalProductIntentProposalId: null, entityReferences: [], trustedObservations } } });
     signal?.throwIfAborted();

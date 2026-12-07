@@ -1256,6 +1256,8 @@ export class CustomersRepository {
             sortBy?: string;
             sortDir?: string;
         },
+        /** Server-only evidence for the exact population behind search counts. */
+        onSearchScope?: (scope: { customers: string[]; links: {linkId:string; customerId:string; contactId:string}[] }) => void,
     ): Promise<{
         items: (Customer & { contacts?: CustomerContact[] })[];
         total: number;
@@ -1296,7 +1298,7 @@ export class CustomersRepository {
 
             // Contacts matching by name or email → resolve to customer IDs
             const byContact = await this.dbInstance
-                .select({ customerId: customerContactLinks.customerId })
+                .select({ customerId: customerContactLinks.customerId, linkId: customerContactLinks.id, contactId: customerContacts.id })
                 .from(customerContactLinks)
                 .innerJoin(customerContacts, and(eq(customerContactLinks.contactId, customerContacts.id),eq(customerContactLinks.organizationId,customerContacts.organizationId)))
                 .where(and(
@@ -1331,6 +1333,19 @@ export class CustomersRepository {
             }
 
             matchingIds = Array.from(seenIds);
+            if (onSearchScope) {
+                // Even a direct match can be ranked using linked contacts. Bind
+                // those relationships across the population, not just the page.
+                const rankedLinks = !opts.sortBy && opts.search.trim() && matchingIds.length
+                    ? await this.dbInstance.select({ customerId: customerContactLinks.customerId, linkId: customerContactLinks.id, contactId: customerContacts.id })
+                        .from(customerContactLinks)
+                        .innerJoin(customerContacts, and(eq(customerContactLinks.contactId, customerContacts.id),eq(customerContactLinks.organizationId,customerContacts.organizationId)))
+                        .where(and(eq(customerContactLinks.organizationId,organizationId),eq(customerContactLinks.status,'active'),eq(customerContacts.status,'active'),inArray(customerContactLinks.customerId,matchingIds),
+                            or(ilike(sql`concat_ws(' ', ${customerContacts.firstName}, ${customerContacts.lastName})`, `%${opts.search.trim()}%`),ilike(customerContacts.email, `%${opts.search.trim()}%`))))
+                    : [];
+                const links = new Map([...byContact,...rankedLinks].flatMap(row=>row.customerId && seenIds.has(row.customerId) ? [[row.linkId,{...row,customerId:row.customerId}] as const] : []));
+                onSearchScope({customers:matchingIds,links:Array.from(links.values())});
+            }
         } else {
             const filterConds = buildFilterConditions();
             const rows = await this.dbInstance

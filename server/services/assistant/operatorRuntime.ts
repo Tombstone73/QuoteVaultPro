@@ -145,6 +145,7 @@ export interface AssistantOperatorToolExecutor {
 }
 
 export interface AssistantOperatorTrustedContext {
+  priorReplyUnavailable?: boolean;
   activeAttachmentIds?: readonly string[];
   /** Scoped staff text from the interrupted request, for preparing (never executing) the same operation. */
   recoveredStaffInstruction?: { operation: string; attachmentId: string; message: string };
@@ -181,6 +182,7 @@ export type OperatorDecisionFailure = {
 
 export interface AssistantOperatorDecisionProvider {
   decide(input: {
+    priorReplyUnavailable?: boolean;
     activeAttachmentIds?: readonly string[];
     pageContext?: AssistantContextEnvelope;
     correlationId?: string;

@@ -10,6 +10,7 @@ import { getCustomerAccountCreditSummary } from '../services/billing/customerAcc
 import { customerProductionFolderReferenceRepository } from '../storage/customerProductionFolderReference.repo';
 import { db } from '../db';
 import { storage } from '../storage';
+import { CustomersRepository } from '../storage/customers.repo';
 import { getCustomerCreditExposure, getCustomerCreditExposures } from '../services/customerCreditExposureService';
 import { canManageCustomerCommercialConfiguration } from '../services/customerCommercialConfigurationAccess';
 import { updateCustomersCommercialConfigurationInTransaction } from '../services/customerBulkCommercialConfiguration.service';
@@ -31,15 +32,35 @@ const customerParent = <T>(children: (data:T)=>readonly string[], visible: (acto
   parentScopedReadEvidence((input:{customerId:string})=>input.customerId,children,async (a,id,refs)=>{await requireCustomer(a,id);return visible(a,id,refs);});
 const linkedContacts = (a:StaffOperationActor,id:string) => storage.getCustomerContacts(id).then(rows=>rows.filter(row=>row.organizationId===a.organizationId));
 const contactRefs = (rows:Awaited<ReturnType<typeof linkedContacts>>) => rows.flatMap(row=>[row.id,...(row.linkId?[row.linkId]:[])]);
+type SearchScope = Parameters<NonNullable<Parameters<typeof storage.getCustomersPaged>[2]>>[0];
+const searchScopes = new WeakMap<object,SearchScope>();
+const searchCustomer = (ref:string) => ({ref,fingerprint:fingerprint(['customer-search', 'customer', ref])});
+const searchLink = ({linkId,customerId,contactId}:SearchScope['links'][number]) => ({ref:linkId,fingerprint:fingerprint(['customer-search','link',linkId,customerId,contactId])});
 const customerListEvidence:ReadEvidencePolicy = {version:1,capture(result,input,actor) {
   const i=customerList.input.parse(input);
   const view=i.terms || i.creditLimit || (!i.view && canManageCustomerCommercialConfiguration(actor?.organizationRole)) ? 2 : 1;
   const rows=(Array.isArray(result)?result:i.view?(result as {customers:unknown[]}).customers:(result as {data:{customers:unknown[]}}).data.customers) as {id:string;contacts?:unknown[]}[];
   // Search can disclose a match through a contact even if only the company is returned.
   // Full financial views can disclose balances from records not present in the result.
+  if (i.search && i.view && view===1 && result && typeof result==='object') {
+    const scope=searchScopes.get(result);
+    if (scope && rows.every(row=>scope.customers.includes(row.id))) return {view:3,rows:[...scope.customers.map(searchCustomer),...scope.links.map(searchLink)]};
+  }
   if (i.search || view===2 || rows.some(row=>row.contacts?.length)) throw new Error('Customer list requires additional linked disclosure evidence');
   return {view,rows:rows.map(row=>({ref:row.id,fingerprint:fingerprint(['customer-list',view,row.id])}))};
 },async reauthorize(actor,{view,rows}) {
+  if (view===3) {
+    const customersInSearch=rows.filter(row=>row.fingerprint===searchCustomer(row.ref).fingerprint).map(row=>row.ref);
+    const linked=rows.filter(row=>row.fingerprint!==searchCustomer(row.ref).fingerprint);
+    const [current,links]=await Promise.all([
+      customersInSearch.length?db.select({id:customers.id}).from(customers).where(and(eq(customers.organizationId,actor.organizationId),inArray(customers.id,customersInSearch))):[],
+      linked.length?db.select({linkId:customerContactLinks.id,customerId:customerContactLinks.customerId,contactId:customerContacts.id}).from(customerContactLinks)
+        .innerJoin(customerContacts,and(eq(customerContacts.id,customerContactLinks.contactId),eq(customerContacts.organizationId,customerContactLinks.organizationId)))
+        .where(and(eq(customerContactLinks.organizationId,actor.organizationId),eq(customerContactLinks.status,'active'),eq(customerContacts.status,'active'),inArray(customerContactLinks.id,linked.map(row=>row.ref)),inArray(customerContactLinks.customerId,customersInSearch))):[],
+    ]);
+    const allowed=new Set(links.flatMap(row=>row.customerId?[searchLink({...row,customerId:row.customerId}).fingerprint]:[]));
+    return current.length===customersInSearch.length && linked.every(row=>allowed.has(row.fingerprint));
+  }
   if (view!==1 && (view!==2 || !canManageCustomerCommercialConfiguration(actor.organizationRole))) return false;
   const ids=rows.map(row=>row.ref);
   const current=ids.length?await db.select({id:customers.id}).from(customers).where(and(eq(customers.organizationId,actor.organizationId),inArray(customers.id,ids))):[];
@@ -70,10 +91,18 @@ export const customerList = defineStaffRead({
   },
   async read(actor, input) {
     const org = actor.organizationId;
-    const page = input.view || input.page !== undefined || input.pageSize !== undefined ? await storage.getCustomersPaged(org, input.view ? {...input,page:Math.max(1,input.page??1),pageSize:Math.min(20,Math.max(1,input.pageSize??20))}:input) : undefined;
+    let searchScope:SearchScope|undefined;
+    const pagedInput = input.view ? {...input,page:Math.max(1,input.page??1),pageSize:Math.min(20,Math.max(1,input.pageSize??20))}:input;
+    const page = input.view && input.search && (!input.sortBy || ['name','companyName','status'].includes(input.sortBy))
+      ? await db.transaction(tx=>new CustomersRepository(tx).getCustomersPaged(org,pagedInput,scope=>{searchScope=scope;}),{isolationLevel:'repeatable read',accessMode:'read only'})
+      : input.view || input.page !== undefined || input.pageSize !== undefined ? await storage.getCustomersPaged(org,pagedInput) : undefined;
     const rows = page?.items ?? (await storage.getAllCustomers(org, input)).slice(0, 500);
     const commercial = canManageCustomerCommercialConfiguration(actor.organizationRole);
-    if (input.view && page) return {page:page.page,pageSize:page.pageSize,total:page.total,totalPages:page.totalPages,customers:rows.map(({id,companyName,status,customerType,email,phone})=>({id,companyName,status,customerType,email,phone,sourceLink:{entityType:'customer',entityId:id,label:companyName,href:`/customers/${encodeURIComponent(id)}`}}))};
+    if (input.view && page) {
+      const result={page:page.page,pageSize:page.pageSize,total:page.total,totalPages:page.totalPages,customers:rows.map(({id,companyName,status,customerType,email,phone})=>({id,companyName,status,customerType,email,phone,sourceLink:{entityType:'customer',entityId:id,label:companyName,href:`/customers/${encodeURIComponent(id)}`}}))};
+      if(searchScope) searchScopes.set(result,searchScope);
+      return result;
+    }
     const exposures = commercial ? await getCustomerCreditExposures(org, rows) : new Map();
     const items = rows.map(row => projectCustomerForList({ ...row, ...exposures.get(row.id) }, commercial));
     return page ? { success: true, data: { customers: items, pagination: { page: page.page, pageSize: page.pageSize, total: page.total, totalPages: page.totalPages } } } : items;
