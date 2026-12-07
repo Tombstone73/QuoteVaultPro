@@ -19,6 +19,8 @@ import { registerProcurementRoutes } from '../routes/procurement.routes';
 import { registerOrderRoutes } from '../routes/orders.routes';
 import { registerSystemRoutes } from '../routes/system.routes';
 import { registerProductionJobsRoutes } from '../routes/productionJobs.routes';
+import { registerFulfillmentRoutes } from '../routes/fulfillment.routes';
+import { registerSearchRoutes } from '../routes/search.routes';
 import { registerCatalogMigrationLabRoutes } from '../routes/catalogMigrationLab.routes';
 import { AssistantService } from '../services/assistant/assistantService';
 import type { AssistantOperatorDecisionProvider } from '../services/assistant/operatorRuntime';
@@ -52,6 +54,8 @@ beforeAll(async () => {
   registerSystemRoutes(app, guards);
   registerProductionJobsRoutes(app, { ...guards, assertInternalUser: req => req.user?.accountType === 'INTERNAL_USER' });
   await registerOrderRoutes(app, guards);
+  registerFulfillmentRoutes(app, {...guards, requireOrgOwnerAdmin:manager});
+  registerSearchRoutes(app, guards);
   const repository = new DrizzleAssistantRepository();
   const service = new AssistantService(repository, { getCapabilities: async () => ({ enabled: true, toolsEnabled: true, providerConfigured: true }) },
     () => ({ decide: input => decide(input) }), { resolveProvider: async () => ({ enabled: true, model: 'scripted', provider: 'openai' }) } as never, staffOperationsFor(app));
@@ -194,6 +198,40 @@ test('saved answer survives the observed board-then-Work-Value tool sequence', a
   } finally {
     if (priorSecret === undefined) delete process.env.SESSION_SECRET;
     else process.env.SESSION_SECRET = priorSecret;
+  }
+});
+
+test('ordinary chat delivers and reloads an answer derived from native relationship reads', async () => {
+  const priorSecret=process.env.SESSION_SECRET;
+  process.env.SESSION_SECRET='isolated-relationship-read-fixture';
+  try {
+    const [buyer]=await db.insert(s.customers).values({organizationId:org,companyName:'Relationship fixture'}).returning();
+    const [product]=await db.insert(s.products).values({organizationId:org,name:'Relationship fixture',description:'Print'}).returning();
+    const [order]=await db.insert(s.orders).values({organizationId:org,customerId:buyer.id,createdByUserId:actor,orderNumber:'52001',jobNumber:52001,total:'125.00'}).returning();
+    const [line]=await db.insert(s.orderLineItems).values({orderId:order.id,productId:product.id,description:'Print',quantity:1,unitPrice:'125.00',totalPrice:'125.00'}).returning();
+    const [job]=await db.insert(s.productionJobs).values({organizationId:org,orderId:order.id,lineItemId:line.id,stationKey:'roll',stepKey:'print',status:'in_progress'}).returning();
+    const output='Order 52001 has a linked production job and a stored total of $125.00.';
+    decide=async({observations})=>{
+      if(!observations.length) return dispatch('investigation.related',{resource:{type:'order',id:order.id},relationships:['has_production_job']});
+      if(observations.length===1){
+        expect(observations[0].result?.data).toMatchObject({edges:[{to:{id:job.id}}]});
+        return dispatch('orders.list',{customerId:buyer.id,view:'summary',sortBy:'total',sortDir:'desc'});
+      }
+      expect(observations[1].result?.data).toMatchObject({items:[{orderNumber:'52001',total:'125.00'}]});
+      return {kind:'complete',response:output};
+    };
+    const url=await conversation();
+    const posted=await request(app).post(`${url}/turns`).set(signed()).send({context,message:'Check the linked production job and stored order total.',clientRequestId:randomUUID()}).expect(201);
+    expect(posted.body.data.message.content).toBe(output);
+    const detail=()=>request(app).get(url).set(signed());
+    expect((await detail().expect(200)).body.data.messages.at(-1).content).toBe(output);
+    await request(app).get(url).set(signed(other)).expect(404);
+    await db.update(s.productionJobs).set({organizationId:other}).where(eq(s.productionJobs.id,job.id));
+    const denied=await detail().expect(403);
+    expect(denied.text).not.toContain(output);
+  } finally {
+    if(priorSecret===undefined)delete process.env.SESSION_SECRET;
+    else process.env.SESSION_SECRET=priorSecret;
   }
 });
 

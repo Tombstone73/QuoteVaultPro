@@ -4,7 +4,7 @@ import { toPaymentInvestigationSnapshot } from './paymentInvestigationRead';
 import { investigationResourceTypeValues, investigationRelationshipValues } from '@shared/investigationContracts';
 import { inWorkspace, workspaceEvidence, type EvidenceEdge, type EvidenceRef } from './workspaceEvidence';
 import type { FulfillmentDetailDto } from '../fulfillment/types';
-import { fingerprint, type ReadEvidencePolicy } from '../../operations/readEvidence';
+import { fingerprint, sealedReadEvidence, type ReadEvidencePolicy } from '../../operations/readEvidence';
 import { lineItemArtworkRepository } from '../../storage/lineItemArtwork.repo';
 import { pickupActivityOwner } from './investigationService';
 import { resolveProductionItemLocation } from '../productionItemLocation';
@@ -123,9 +123,8 @@ export function registerInvestigationReads(ops:StaffOperationRegistry) {
     input:z.object({resource}).strict(), evidence,recordLink(data){const ref=(data as {snapshot:{resource:EvidenceRef}}).snapshot.resource;return {label:ref.label,href:ref.href,entityId:ref.id};},
     async read(a,{resource:r}) {return {snapshot:await getSnapshot(a,r)};},
   }));
-  ops.registerComposedRead(defineStaffRead({...policy(1), id:'investigation.related',description:'Follow bounded native links between orders, lines and production jobs (has_production_job). For persisted job status inspect its snapshot. Receipt-to-invoice edges are not individual collections.',
-    input:z.object({resource,relationships:z.enum(investigationRelationshipValues).array().min(1).max(5).optional(),depth:z.number().int().min(1).max(2).default(1),limit:limit.default(12)}).strict(),
-    async read(a,i) {
+  const relatedInput=z.object({resource,relationships:z.enum(investigationRelationshipValues).array().min(1).max(5).optional(),depth:z.number().int().min(1).max(2).default(1),limit:limit.default(12)}).strict();
+  async function readRelated(a:StaffOperationActor,i:z.output<typeof relatedInput>) {
       const root=await detail(a,i.resource),queue=[{node:root,level:1}],edges:Array<EvidenceEdge & {depth:number}>=[],seen=new Set([`${root.ref.type}:${root.ref.id}`]);
       const permits=(rel:EvidenceEdge['relationship'])=>!i.relationships||i.relationships.includes(rel);
       while(queue.length && edges.length<i.limit){const {node:{row,raw,ref},level}=queue.shift()!;
@@ -155,7 +154,12 @@ export function registerInvestigationReads(ops:StaffOperationRegistry) {
         }
       }
       return {root:root.ref,edges,returnedDepth:i.depth,truncated:edges.length===i.limit,exhaustive:false};
-    },
+  }
+  ops.registerComposedRead(defineStaffRead({...policy(1), id:'investigation.related',description:'Follow bounded native links between orders, lines and production jobs (has_production_job). For persisted job status inspect its snapshot. Receipt-to-invoice edges are not individual collections.',
+    input:relatedInput, read:readRelated,
+    // Recheck the same bounded projection under current native authority at every hop.
+    // A visible root is not proof that the historical targets or labels remain visible.
+    evidence:sealedReadEvidence('investigation.related',relatedInput,readRelated),
   }));
   const documents=z.enum(['order','quote','invoice']);
   ops.registerComposedRead(defineStaffRead({ ...policy(1),id:'investigation.history',description:'Recorded native timeline or workspace events; current state is not a recorded event.',

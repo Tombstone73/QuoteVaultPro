@@ -1,6 +1,12 @@
-import { expect, jest, test } from '@jest/globals';
+import { afterEach, expect, jest, test } from '@jest/globals';
 import express from 'express';
 import { staffOperationsFor } from '../operations';
+
+const sessionSecret = process.env.SESSION_SECRET;
+afterEach(() => {
+  if (sessionSecret === undefined) delete process.env.SESSION_SECRET;
+  else process.env.SESSION_SECRET = sessionSecret;
+});
 
 jest.unstable_mockModule('../db',()=>({db:{select:()=>({from:()=>({where:()=>({orderBy:async()=>[],limit:async()=>[]})})})},pool:{},hasQuoteAttachmentPagesTable:()=>false,hasPageCountStatusColumn:()=>false}));
 jest.unstable_mockModule('../services/shipmentTrackingService',()=>({loadOrderTrackingSummaries:async()=>new Map(),projectOrderShipmentTracking:async(_org:string,rows:unknown[])=>rows,loadShipmentTrackingSources:async()=>[]}));
@@ -53,6 +59,7 @@ test('ordinary investigation uses the same native header/list/detail, not interc
 });
 
 test('linked native workspace evidence has exact job state, no file capability, and does not confer protected financial document access',async()=>{
+  process.env.SESSION_SECRET = 'isolated-investigation-receipt-fixture';
   const {registerFulfillmentRoutes}=await import('../routes/fulfillment.routes');
   const {registerProcurementRoutes}=await import('../routes/procurement.routes');
   const {registerSearchRoutes}=await import('../routes/search.routes');
@@ -76,11 +83,18 @@ test('linked native workspace evidence has exact job state, no file capability, 
   const durableJobId='ba743eb2-7a06-4b02-a10b-6ed1190533bd';
   w.productionSummary.push({...w.productionSummary[0],id:durableJobId});
   const actor={organizationId:'org',userId:'staff',organizationRole:'member',permissions:['assistant.internal_staff']};
+  const related=await native.readWithReceipt('investigation.related',actor,{resource:{type:'order_line',id:'line',orderId},relationships:['has_production_job']});
+  expect(related.receipt?.projection).toMatchObject({rows:[],sealedPreview:expect.any(String)});
+  await expect(native.verifyReadReceipt('investigation.related',actor,related.receipt)).resolves.toBeUndefined();
+  await expect(native.verifyReadReceipt('investigation.related',{...actor,organizationId:'other'},related.receipt)).rejects.toMatchObject({status:403});
   const captured=await native.readWithReceipt('investigation.get',actor,{resource:{type:'production_job',id:durableJobId,orderId}});
   expect(captured.receipt).not.toBeNull();
   await expect(native.verifyReadReceipt('investigation.get',actor,captured.receipt)).resolves.toBeUndefined();
   w.productionSummary[1].status='paused';
   await expect(native.verifyReadReceipt('investigation.get',actor,captured.receipt)).rejects.toMatchObject({status:403});
+  w.productionSummary.splice(0,1);
+  await expect(native.verifyReadReceipt('investigation.related',actor,related.receipt)).rejects.toMatchObject({status:403});
+  w.productionSummary.unshift({id:'job',lineItemId:'line',status:'in_progress',stationKey:'flatbed',stepKey:'print'});
   expect((await call('investigation.get',{resource:{type:'production_job',id:'job',orderId}},'other')).result?.data).toBeUndefined();
   const artwork=await call('investigation.get',{resource:{type:'artwork',id:'art',orderId}});
   expect(artwork.result?.data).toMatchObject({snapshot:{filename:'banner.pdf'}});expect(JSON.stringify(artwork)).not.toContain('hidden-storage');
