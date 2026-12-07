@@ -262,6 +262,16 @@ export class StaffOperationRegistry {
     })};
   }
 
+  /** Diagnostics from the mounted catalog; this does not filter discovery. */
+  async protectedHistoryCoverage(actor: StaffOperationActor) {
+    const offered=(await this.discover(actor)).filter(op=>op.kind==='protected').map(op=>op.id);
+    const protectedOp=(id:string)=>this.operations.get(id) as Extract<Operation,{kind:'protected'}>;
+    return {offered,
+      withoutReceiptAuthority:offered.filter(id=>!protectedOp(id).authorizeReceipt),
+      withoutMinimalCompletion:offered.filter(id=>!protectedOp(id).authorizeReceipt||!protectedOp(id).completedReceipt),
+      completedReviewUsesPreview:offered.filter(id=>!protectedOp(id).authorizeHistoricalReview)};
+  }
+
   coverage() {
     return Array.from(this.operations.values(), op => ({ id: op.id, transports: op.transports.filter(t=>t.kind!=='attended-payment'||this.attendedPosts.get(t.path)===op.id).map(t=>({...t})) }));
   }

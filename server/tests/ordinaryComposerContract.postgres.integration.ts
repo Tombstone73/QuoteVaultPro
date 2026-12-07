@@ -24,6 +24,7 @@ import { registerSearchRoutes } from '../routes/search.routes';
 import { registerTimelineRoutes } from '../routes/timeline.routes';
 import { registerCustomerRoutes } from '../routes/customers.routes';
 import { registerCustomerRelationsRoutes } from '../routes/customerRelations.routes';
+import { registerJobsRoutes } from '../routes/jobs.routes';
 import { registerCatalogSettingsRoutes } from '../routes/catalogSettings.routes';
 import { registerCatalogMigrationLabRoutes } from '../routes/catalogMigrationLab.routes';
 import { AssistantService } from '../services/assistant/assistantService';
@@ -63,6 +64,7 @@ beforeAll(async () => {
   registerTimelineRoutes(app, {...guards,isOwner:(req:express.Request,res:express.Response,next:express.NextFunction)=>req.orgRole==='owner'?next():res.sendStatus(403)});
   registerCustomerRoutes(app, guards);
   registerCustomerRelationsRoutes(app, guards);
+  registerJobsRoutes(app, {...guards,requireOrgOwnerAdmin:manager,assertInternalUser:req=>req.user?.accountType==='INTERNAL_USER'});
   registerCatalogSettingsRoutes(app, {...guards,requireOrgOwnerAdmin:manager});
   const repository = new DrizzleAssistantRepository();
   const service = new AssistantService(repository, { getCapabilities: async () => ({ enabled: true, toolsEnabled: true, providerConfigured: true }) },
@@ -71,6 +73,36 @@ beforeAll(async () => {
   registerAssistantExecutionRoutes(app, guards);
 });
 afterAll(() => pool.end());
+
+test('ordinary chat preserves a job stage answer across an edit and withholds it after deletion',async()=>{
+  const prior=process.env.SESSION_SECRET;
+  process.env.SESSION_SECRET='disposable-composer-job-stage-history';
+  try {
+    const [stage]=await db.insert(s.jobStatuses).values({organizationId:org,key:randomUUID(),label:'Fixture stage before',position:4}).returning();
+    const url=await conversation();
+    const send=(message:string)=>request(app).post(`${url}/turns`).set(signed()).send({context,message,clientRequestId:randomUUID()}).expect(201);
+    const reload=()=>request(app).get(url).set(signed()).expect(200);
+    decide=async({observations})=>observations.length?{kind:'complete',response:'The stage is Fixture stage before.'}:dispatch('jobs.statuses.list',{});
+    expect((await send('Which job stage is in the fixture?')).body.data.message.content).toBe('The stage is Fixture stage before.');
+    expect((await reload()).text).toContain('The stage is Fixture stage before.');
+    await db.update(s.jobStatuses).set({label:'Fixture stage after'}).where(eq(s.jobStatuses.id,stage.id));
+    expect((await reload()).text).toContain('The stage is Fixture stage before.');
+    decide=async({observations,conversationMessages})=>{
+      expect(JSON.stringify(conversationMessages)).toContain('The stage is Fixture stage before.');
+      return observations.length?{kind:'complete',response:'The current stage is Fixture stage after.'}:dispatch('jobs.statuses.list',{});
+    };
+    expect((await send('What is its current label?')).body.data.message.content).toBe('The current stage is Fixture stage after.');
+    await db.delete(s.jobStatuses).where(eq(s.jobStatuses.id,stage.id));
+    const denied=await reload();
+    expect(denied.text).not.toMatch(/Fixture stage before|Fixture stage after/);
+    decide=async input=>{
+      expect(JSON.stringify(input)).not.toMatch(/Fixture stage before|Fixture stage after/);
+      return input.observations.length?{kind:'complete',response:'Independent settings read succeeded.'}:dispatch('ai.settings',{});
+    };
+    expect((await send('Check the AI settings independently')).body.data.message.content).toBe('Independent settings read succeeded.');
+    expect((await reload()).text).toContain('Independent settings read succeeded.');
+  } finally {if(prior===undefined) delete process.env.SESSION_SECRET; else process.env.SESSION_SECRET=prior;}
+});
 
 test('Orders chat can reopen global search and full detail, and a status follow-up can independently reopen an empty owner audit read', async()=>{
   const secret=process.env.SESSION_SECRET;

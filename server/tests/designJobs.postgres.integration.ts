@@ -12,6 +12,7 @@ import {
   orders,
   orderLineItems,
   jobs,
+  jobStatuses,
   jobNotes,
   auditLogs,
   orderAuditLog,
@@ -229,4 +230,29 @@ test("real job assignment, job note and configuration reviews reject stale or fo
     .send({ label: "Finishing" })
     .expect(200);
   expect((await status.go()).status).not.toBe(200);
+});
+
+test('job stage history retains edited values and completed edit or deletion receipts',async()=>{
+  const previous=process.env.SESSION_SECRET;
+  process.env.SESSION_SECRET='disposable-job-stage-history-only';
+  try {
+    const [row]=await db.insert(jobStatuses).values({organizationId,key:randomUUID(),label:'Before',position:7}).returning();
+    const original=(await registry.readWithReceipt('jobs.statuses.list',actor,{})).receipt;
+    expect(original).not.toBeNull();
+    await db.update(jobStatuses).set({label:'After'}).where(eq(jobStatuses.id,row.id));
+    await expect(registry.verifyReadReceipt('jobs.statuses.list',actor,original)).resolves.toBeUndefined();
+    const edit=await review('jobs.statuses.update',{id:row.id,label:'Edited'});
+    const editSnapshot=await registry.preview('jobs.statuses.update',actor,{id:row.id,label:'Edited'});
+    await confirmTwice(edit);
+    await expect(registry.authorizeSavedReview('jobs.statuses.update',actor,editSnapshot)).rejects.toThrow();
+    await expect(registry.authorizeCompletedReview('jobs.statuses.update',actor,editSnapshot)).resolves.toBeUndefined();
+    expect(await registry.authorizeMinimalCompletion('jobs.statuses.update',actor,editSnapshot)).toBe('Completed the job stage edit.');
+    const deletion=await review('jobs.statuses.delete',{id:row.id});
+    const deleteSnapshot=await registry.preview('jobs.statuses.delete',actor,{id:row.id});
+    await confirmTwice(deletion);
+    await expect(registry.authorizeSavedReview('jobs.statuses.delete',actor,deleteSnapshot)).rejects.toThrow();
+    await expect(registry.authorizeCompletedReview('jobs.statuses.delete',actor,deleteSnapshot)).resolves.toBeUndefined();
+    expect(await registry.authorizeMinimalCompletion('jobs.statuses.delete',actor,deleteSnapshot)).toBe('Completed the job stage deletion.');
+    await expect(registry.verifyReadReceipt('jobs.statuses.list',actor,original)).rejects.toThrow();
+  } finally {if(previous===undefined) delete process.env.SESSION_SECRET; else process.env.SESSION_SECRET=previous;}
 });

@@ -3,6 +3,7 @@ import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import { jobs, orders, orderLineItems, materials, userOrganizations, jobStatuses } from "@shared/schema";
 import { db } from "../db";
+import { nativeReplayEvidence } from "./readEvidence";
 import { JobsRepository } from "../storage/jobs.repo";
 import {
   defineStaffProtected,
@@ -46,6 +47,7 @@ const statuses = defineStaffRead({
   description: "List the organization’s configurable job stages.",
   input: z.object({}).strict(),
   transports: [{ method: "GET", path: statusPath }],
+  evidence: nativeReplayEvidence('jobs.statuses.list', (a) => repo().getJobStatuses(a.organizationId)),
   read: (a) => repo().getJobStatuses(a.organizationId),
 });
 const create = defineStaffProtected({
@@ -78,8 +80,13 @@ const patchStatus = defineStaffProtected({
     .extend({ id })
     .refine((v) => Object.keys(v).length > 1),
   transports: [{ method: "PATCH", path: statusPath + "/:id" }],
+  completedReceipt: 'Completed the job stage edit.',
   async authorizeReceipt(a, { id }, tx) {
     await statusRow(a.organizationId, id, tx);
+  },
+  authorizeHistoricalReview(a, { id }, details) {
+    const current=details.current as {id?:unknown;organizationId?:unknown} | undefined;
+    if(current?.id!==id || current.organizationId!==a.organizationId) throw new StaffOperationError(404,'Historical job stage unavailable');
   },
   async preview(a, { id, ...input }, tx) {
     const row = await statusRow(a.organizationId, id, tx);
@@ -102,6 +109,7 @@ const remove = defineStaffProtected({
   effects: ["Delete this status configuration; existing job status keys are not rewritten"],
   input: byId,
   transports: [{ method: "DELETE", path: statusPath + "/:id" }],
+  completedReceipt: 'Completed the job stage deletion.',
   async preview(a, { id }, tx) {
     const row = await statusRow(a.organizationId, id, tx);
     const used = await (tx ?? db)
@@ -118,6 +126,9 @@ const remove = defineStaffProtected({
   authorizeReceipt(a, { id }, _tx, details) {
     if (details.organizationId !== a.organizationId || details.id !== id)
       throw new StaffOperationError(404, "Job status unavailable");
+  },
+  authorizeHistoricalReview(a, { id }, details) {
+    if(details.organizationId!==a.organizationId || details.id!==id) throw new StaffOperationError(404,'Historical job stage unavailable');
   },
   async execute(a, { id }, tx) {
     await statusRow(a.organizationId, id, tx);

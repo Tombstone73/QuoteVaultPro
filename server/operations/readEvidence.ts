@@ -18,6 +18,40 @@ export interface ReadEvidencePolicy {
   reauthorize(actor:StaffOperationActor, projection:ReadProjection):Promise<boolean>;
 }
 
+/** Compare what a native read disclosed, rather than the mutable business
+ * values. A changed field or linked row must be reviewed by the native read
+ * again, while an edit to an existing value does not erase its history. */
+function disclosureFingerprint(value: unknown): string {
+  let visited = 0;
+  const shape = (item: unknown, depth: number): unknown => {
+    if (++visited > 20_000 || depth > 32) throw new Error('Read disclosure is too large');
+    if (Array.isArray(item)) return item.map(child => shape(child,depth+1))
+      .sort((a,b)=>JSON.stringify(a).localeCompare(JSON.stringify(b)));
+    if (item && typeof item === 'object') {
+      const fields = Object.entries(item).sort(([a],[b])=>a.localeCompare(b));
+      return fields.map(([key,child])=>[key,
+        /(?:^id$|_id$|Id$)/.test(key) && (typeof child === 'string' || typeof child === 'number')
+          ? ['identity',child] : shape(child,depth+1)]);
+    }
+    return 'value';
+  };
+  return fingerprint(shape(value,0));
+}
+
+/** Opt in only after the native read's row, linked-record and field visibility
+ * has been reviewed. Store sealed inputs and a disclosure fingerprint, then
+ * run that native read for every historical release. */
+export function nativeReplayEvidence(operation: string,
+  reload: (actor: StaffOperationActor, input: unknown) => Promise<unknown>): ReadEvidencePolicy {
+  const exact = sealedReadEvidence(operation,z.unknown(),
+    async (actor,input)=>disclosureFingerprint(await reload(actor,input)));
+  return {version:1,requireReceipt:true,
+    capture(result,raw,actor) {
+      return exact.capture(disclosureFingerprint(result),raw,actor);
+    },
+    reauthorize:exact.reauthorize};
+}
+
 /** Only for a fixed projection whose entire disclosure is governed by the
  * operation's current membership and availability policy, with no row ACL. */
 export function tenantProjectionEvidence(version = 1): ReadEvidencePolicy {
