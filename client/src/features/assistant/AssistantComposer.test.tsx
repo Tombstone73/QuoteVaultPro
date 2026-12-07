@@ -37,6 +37,26 @@ function renderComposer(initialValue = "", onRequestSend = jest.fn()) {
 describe("Assistant composer", () => {
   afterEach(() => { document.body.innerHTML = ""; });
 
+  test("file-only Send and Enter submit an empty message with the ready attachment reference", () => {
+    const container=document.createElement("div");
+    document.body.appendChild(container);
+    const root=createRoot(container), send=jest.fn();
+    const attachment={id:"uploaded_pdf",fileName:"document.pdf",mimeType:"application/pdf" as const,sizeBytes:512};
+    const images=[{key:"pdf",file:new File(["%PDF-"],"document.pdf",{type:"application/pdf"}),previewUrl:"",conversationId:"conversation_1",
+      attachment,state:"ready" as const,progress:100,error:null}];
+    act(()=>root.render(<form onSubmit={event=>{event.preventDefault();send("",[attachment.id]);}}>
+      <AssistantComposer value="" onChange={()=>undefined} onRequestSend={()=>send("",[attachment.id])} disabled={false} placeholder="Ask" images={images}/>
+    </form>));
+    const button=container.querySelector<HTMLButtonElement>('button[aria-label="Send message"]')!;
+    expect(button.disabled).toBe(false);
+    act(()=>button.click());
+    act(()=>Simulate.keyDown(container.querySelector("textarea")!,{key:"Enter",shiftKey:false} as any));
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send).toHaveBeenNthCalledWith(1,"",["uploaded_pdf"]);
+    expect(send).toHaveBeenNthCalledWith(2,"",["uploaded_pdf"]);
+    act(()=>root.unmount());
+  });
+
   test("retains a 100-line Order beyond the former paste limit, including whitespace and attachment references", () => {
     const message = syntheticLongOrder(100), view = renderComposer(message);
     const textarea = view.container.querySelector("textarea")!;

@@ -125,9 +125,35 @@ test("the initial provider request contains the selected PDF result and inspecti
       initialCalls:[{toolName:"application.dispatch",arguments:{operation:"attachments.inspect",arguments:{attachmentId:"selected-file"}}}]});
     expect(result.status).toBe("completed");
     const request=JSON.parse(String(wire.mock.calls[0][1]?.body));
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(request)).toContain("When a user sends a document, inspect its contents before replying.");
     expect(JSON.stringify(request)).toContain("One readable line");
     expect(JSON.stringify(request)).toContain("selected.pdf");
     expect(JSON.stringify(request)).toContain("unreadable or absent amount is not zero");
     expect(JSON.stringify(request)).not.toContain("other-file");
+  } finally {wire.mockRestore();}
+});
+
+test("ordinary file-only turn receives document guidance, attachment ID, and native inspection access", async () => {
+  const {CleanAssistantOperatorRuntime}=await import("../services/assistant/cleanOperatorRuntime");
+  const {CleanAssistantOperatorDecisionProvider}=await import("../services/assistant/operatorDecisionProvider");
+  const attachmentId="file-only-attachment";
+  const wire=jest.spyOn(globalThis,"fetch")
+    .mockResolvedValueOnce(Response.json({status:"completed",output:[{type:"function_call",call_id:"inspect-1",name:"ph_0_application_dispatch",
+      arguments:JSON.stringify({operation:"attachments.inspect",arguments:{attachmentId}})}]}))
+    .mockResolvedValueOnce(Response.json({status:"completed",output:[{type:"output_text",text:"The document contains one readable item."}]}));
+  try {
+    const provider=new CleanAssistantOperatorDecisionProvider("fixture",undefined,{resolveProvider:async()=>({enabled:true,apiKey:"fixture",provider:"openai_compatible",endpoint:"https://api.deepseek.com",model:"deepseek-flash"})} as any);
+    const execute=jest.fn<AssistantOperatorToolExecutor["execute"]>().mockResolvedValue({toolName:"attachments.inspect",status:"succeeded",
+      result:{status:"succeeded",data:{fileName:"uploaded.pdf",text:"One readable item"}}});
+    const gateway={catalog,execute,initialCatalog:async()=>[{id:"attachments.inspect",kind:"read" as const,description:"Inspect a private attachment",input:"attachmentId: string"}]};
+    const result=await new CleanAssistantOperatorRuntime(provider,gateway).run({...input,goal:"",trustedContext:{...input.trustedContext,goal:"",activeAttachmentIds:[attachmentId]}});
+    expect(result).toMatchObject({status:"completed",response:"The document contains one readable item."});
+    expect(execute).toHaveBeenCalledWith(expect.objectContaining({toolName:"application.dispatch",arguments:{operation:"attachments.inspect",arguments:{attachmentId}}}));
+    const first=JSON.stringify(JSON.parse(String(wire.mock.calls[0][1]?.body)));
+    expect(first).toContain("When a user sends a document, inspect its contents before replying.");
+    expect(first).toContain(attachmentId);
+    expect(first).toContain("attachments.inspect");
+    expect(JSON.stringify(JSON.parse(String(wire.mock.calls[1][1]?.body)))).toContain("One readable item");
   } finally {wire.mockRestore();}
 });
