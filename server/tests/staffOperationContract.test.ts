@@ -3,6 +3,7 @@ import request from 'supertest';
 import { jest } from '@jest/globals';
 import type { AssistantOperatorTrustedContext } from '../services/assistant/operatorRuntime';
 import { z } from 'zod';
+import { scopedReadEvidence } from '../operations/readEvidence';
 import { defineStaffProtected, defineStaffRead, staffActorFromRequest, staffOperationsFor,
   type StaffOperationActor, type StaffOperationTransaction } from '../operations';
 
@@ -16,8 +17,7 @@ const base = { id: 'sample.show', description: 'View one staff record',
 // A native module: no gateway imports or separate registration hook.
 function mount(app: Express) {
   const registry = staffOperationsFor(app);
-  registry.register(defineStaffRead({ ...base, choices: a => ({ ids: [a.organizationId] }), read: (a,input) => ({ id: input.id, by: a.userId }),
-    evidence: {version:1,capture:()=>({view:0,rows:[]}),reauthorize:async()=>true} }));
+  registry.register(defineStaffRead({ ...base, choices: a => ({ ids: [a.organizationId] }), read: (a,input) => ({ id: input.id, by: a.userId }) }));
   app.get('/api/sample/:id', async (req, res, next) => {
     try { res.json(await registry.read(base.id, staffActorFromRequest(req), req.params)); } catch (err) { next(err); }
   });
@@ -34,6 +34,9 @@ test('a late native route is discoverable and callable through the existing gate
     permissions: ['assistant.internal_staff'], conversationId: 'conv', correlationId: 'turn', goal: 'Inspect sample', context: { route: '/' } } as AssistantOperatorTrustedContext;
   const discovery = await gateway.execute({ toolName: 'application.discover', arguments: { query: base.id }, context });
   expect(discovery.result?.data).toMatchObject({ operations: [{ name: base.id }] });
+  const registry=staffOperationsFor(app);
+  expect(await registry.readHistoryCoverage(owner)).toEqual({offered:[base.id],missingPolicy:[base.id]});
+  expect(await registry.readHistoryCoverage(member)).toEqual({offered:[],missingPolicy:[]});
   const inspected = await gateway.execute({toolName:'application.inspect', arguments:{operation:base.id}, context});
   expect(inspected.result?.data).toMatchObject({name:base.id,inputSchema:{additionalProperties:false},choices:{ids:['north']}});
   const observation = await gateway.execute({ toolName: 'application.dispatch', arguments: { operation: base.id, arguments: { id: 'north' } }, context });
@@ -60,6 +63,35 @@ test('shared availability is checked once per catalog but always rechecked at us
   await expect(registry.read('sample.second',owner,{id:'north'})).rejects.toMatchObject({status:404});
   expect(await registry.discover(owner)).toEqual([]);
   expect(policy).toHaveBeenCalledTimes(5);
+});
+
+test('a new native read can reauthorize historical disclosure without an assistant registration', async () => {
+  const { createCleanCapabilityGateway } = await import('../services/assistant/cleanCapabilityGateway');
+  const { verifyNativeHistory } = await import('../services/assistant/nativeHistoryAuthority');
+  const app=express(), registry=staffOperationsFor(app);
+  const rowId='fed90ee8-2e10-4ac8-8047-ef29c43b6355';
+  const actor={...owner,permissions:['assistant.internal_staff']};
+  let membership=true, rowOwner=actor.userId, amount=15;
+  registry.useMembershipCheck(async a=>membership && a.organizationId===actor.organizationId && a.userId===actor.userId);
+  registry.register(defineStaffRead({...base,id:'sample.scoped',input:z.object({}).strict(),authorize:()=>{},
+    read:a=>a.userId===rowOwner?[{id:rowId,amount}]:[],
+    evidence:scopedReadEvidence({version:1,capture(){throw new Error('No legacy receipt');},reauthorize:async()=>false},
+      result=>z.array(z.object({id:z.string().uuid()})).parse(result).map(row=>row.id),
+      async a=>a.userId===rowOwner?[rowId]:[])}));
+  const checks: import('@shared/assistantOperatorEvidence').NativeHistoryCheck[]=[];
+  const gateway=createCleanCapabilityGateway({vision:false,staffOperations:registry,recordHistoryCheck:check=>checks.push(check)});
+  const result=await gateway.execute({toolName:'application.dispatch',arguments:{operation:'sample.scoped',arguments:{}},
+    context:{scope:actor,actor,permissions:actor.permissions,conversationId:'fixture',correlationId:'turn',goal:'Read',context:{route:'/'}} as AssistantOperatorTrustedContext});
+  expect(result.result?.data).toEqual([{id:rowId,amount:15}]);
+  expect(checks).toHaveLength(1);
+  const verify=(viewer=actor)=>verifyNativeHistory(checks,{structuredCards:[]} as Parameters<typeof verifyNativeHistory>[1],viewer,'fixture',registry);
+  amount=20;
+  await expect(verify()).resolves.toBeUndefined();
+  await expect(verify({...actor,organizationId:'south'})).rejects.toThrow();
+  rowOwner='other';
+  await expect(verify()).rejects.toThrow();
+  rowOwner=actor.userId; membership=false;
+  await expect(verify()).rejects.toThrow();
 });
 
 test('receipt access without an explicit historical review policy still requires the exact preview', async () => {

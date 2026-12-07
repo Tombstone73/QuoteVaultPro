@@ -1,7 +1,10 @@
 import { z } from 'zod';
 import { canReadWorkValue } from '@shared/workValueAccess';
 import { defineStaffRead } from './index';
-import { sealedReadEvidence } from './readEvidence';
+import { sealedReadEvidence, scopedReadEvidence } from './readEvidence';
+import { db } from '../db';
+import { invoices, orders } from '@shared/schema';
+import { and, eq, inArray } from 'drizzle-orm';
 import type { ReadEvidencePolicy } from './readEvidence';
 import { getDashboardSummary, getLowInventoryDashboardItems } from '../services/dashboardSummaryService';
 import { getWorkValuePage } from '../services/workValueService';
@@ -55,7 +58,19 @@ export const workValue = defineStaffRead({
   available: actor => canReadWorkValue(actor.organizationRole),
   transports: [{ method: 'GET', path: '/api/dashboard/work-value' }],
   input: workValueInput, requiresHistory: true,
-  evidence: sealedReadEvidence('reports.dashboard.work_value',workValueInput,readWorkValue),
+  // Totals cover the tenant finance scope; retain the separately disclosed row
+  // identities so a change of rank is not mistaken for a loss of access.
+  evidence: scopedReadEvidence(sealedReadEvidence('reports.dashboard.work_value',workValueInput,readWorkValue),
+    result => (result as Awaited<ReturnType<typeof readWorkValue>>).rows.flatMap(row => row.kind==='invoice'
+      ? [row.id,...(row.orderId?[row.orderId]:[])] : row.orderId?[row.orderId]:[]),
+    async (actor,ids) => {
+      if (!ids.length) return [];
+      const [orderRows,invoiceRows]=await Promise.all([
+        db.select({id:orders.id}).from(orders).where(and(eq(orders.organizationId,actor.organizationId),inArray(orders.id,ids))),
+        db.select({id:invoices.id}).from(invoices).where(and(eq(invoices.organizationId,actor.organizationId),inArray(invoices.id,ids))),
+      ]);
+      return [...orderRows,...invoiceRows].map(row=>row.id);
+    }),
   read: readWorkValue,
   sourceLinks: data => (data as Awaited<ReturnType<typeof readWorkValue>>).rows.flatMap(row => row.kind === 'order' && row.orderId ? [{entityType:'order',entityId:row.orderId,label:`Order ${row.orderNumber ?? ''}`.trim(),href:`/orders/${encodeURIComponent(row.orderId)}`}] : []),
 });

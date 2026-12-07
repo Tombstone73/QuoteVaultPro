@@ -18,6 +18,36 @@ export interface ReadEvidencePolicy {
   reauthorize(actor:StaffOperationActor, projection:ReadProjection):Promise<boolean>;
 }
 
+/** Only for a fixed projection whose entire disclosure is governed by the
+ * operation's current membership and availability policy, with no row ACL. */
+export function tenantProjectionEvidence(version = 1): ReadEvidencePolicy {
+  return {version,capture:()=>({view:254,rows:[]}),
+    reauthorize:async (_actor,receipt)=>receipt.view===254 && receipt.rows.length===0};
+}
+
+/** The native owner supplies the identities disclosed by a fixed projection
+ * and a current visibility query, not a comparison of historical values.
+ * The registry separately rechecks membership, grants and operation availability. */
+export function scopedReadEvidence(
+  legacy: ReadEvidencePolicy,
+  disclosed: (result: unknown, input: unknown) => readonly string[],
+  visible: (actor: StaffOperationActor, refs: string[]) => Promise<readonly string[]>,
+  scopeVersion = 1,
+): ReadEvidencePolicy {
+  const scopeFingerprint = (ref: string) => fingerprint(['native-visibility',scopeVersion,ref]);
+  return {version:legacy.version, requireReceipt:legacy.requireReceipt,
+    capture(result,input) {
+      return {view:255,rows:Array.from(new Set(disclosed(result,input)),ref=>({ref,fingerprint:scopeFingerprint(ref)}))};
+    },
+    async reauthorize(actor, receipt) {
+      if (receipt.view !== 255) return legacy.reauthorize(actor,receipt);
+      const refs=receipt.rows.map(row=>row.ref);
+      if (receipt.rows.some(row=>row.fingerprint!==scopeFingerprint(row.ref))) return false;
+      const allowed=new Set(await visible(actor,refs));
+      return refs.every(id=>allowed.has(id));
+    }};
+}
+
 /** A domain declaration of purity and nonsecret selectors; never derive this from a GET verb or field name. */
 export type PureReadFields = Readonly<Record<string,'uuid'|'date'|readonly string[]>>;
 export function pureReadEvidence(fields:PureReadFields,reload:(actor:StaffOperationActor,input:Record<string,unknown>)=>Promise<unknown>):ReadEvidencePolicy {
@@ -96,15 +126,16 @@ export function sealedReadEvidence<S extends z.ZodTypeAny>(operation: string, sc
 }
 
 /** Native list owners supply the current scoped projection query. Never capture rows omitted by pagination as if they had been checked. */
-export function listReadEvidence(load:(actor:StaffOperationActor, ids:string[], view:number)=>Promise<unknown>, project = completeList):ReadEvidencePolicy {
+export function listReadEvidence(load:(actor:StaffOperationActor, ids:string[], view:number)=>Promise<unknown>, project = completeList, historicalRowAccess = false):ReadEvidencePolicy {
   return {version:1,capture(result) {
     const {rows,view}=project(result);
     if (rows.length>200) throw new Error('Receipt too large');
-    return {view, rows:rows.map(row=>({ref:z.string().uuid().parse(row.id),fingerprint:fingerprint(row)}))};
+    return {view, rows:rows.map(row=>({ref:z.string().uuid().parse(row.id),fingerprint:fingerprint(historicalRowAccess ? ['scoped-row:v1',row.id] : row)}))};
   },async reauthorize(actor,receipt) {
     const current=project(await load(actor,receipt.rows.map(row=>row.ref),receipt.view));
     const byId=new Map(current.rows.map(row=>[row.id,fingerprint(row)]));
-    return receipt.view===current.view && receipt.rows.every(row=>byId.get(row.ref)===row.fingerprint);
+    return receipt.view===current.view && receipt.rows.every(row=>byId.has(row.ref) &&
+      (byId.get(row.ref)===row.fingerprint || historicalRowAccess && fingerprint(['scoped-row:v1',row.ref])===row.fingerprint));
   }};
 }
 function completeList(value:unknown):{rows:Record<string,unknown>[];view:number} {

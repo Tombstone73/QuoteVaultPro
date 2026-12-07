@@ -96,7 +96,7 @@ import { existingTenantContext, portalContext, tenantContext, getPortalCustomer 
 import { recomputeOrderBillingStatus } from "../services/orderBillingService";
 import { staffOperationsFor, staffActorFromRequest, StaffOperationError } from '../operations';
 import { quoteConversion, legacyQuoteConversion } from '../operations/quoteConversion';
-import { fingerprint as artifactFingerprint } from '../operations/readEvidence';
+import { fingerprint as artifactFingerprint, pureReadEvidence, scopedReadEvidence } from '../operations/readEvidence';
 import { updateOrderArtifact, updateOrderVisibility } from '../operations/orderArtifactMetadata';
 import { attachOriginal, attachOrderLink, linkOrderOriginal, scopedOrderKey } from '../operations/orderAttachmentOriginal';
 import { removeOrderArtifact } from '../operations/orderArtifactRemoval';
@@ -7171,8 +7171,7 @@ export async function registerOrderRoutes(
         }
     });
 
-    const orderLineList=defineStaffRead({...orderLineReadScope,id:'orders.lineItems',description:'Read the ordered staff line list with effective prices, active product versions and accepted components.',input:z.object({orderId:z.string().min(1)}).strict(),transports:[{method:'GET',path:'/api/orders/:orderId/line-items'}],requiresHistory:true,pureReadFields:{orderId:'uuid'},
-        sourceLinks: (_data,{orderId})=>[{entityType:'order',entityId:String(orderId),label:'Order line items',href:`/orders/${encodeURIComponent(String(orderId))}`}],async read({organizationId},{orderId}){
+    async function readStaffOrderLines({organizationId}:StaffOperationActor,{orderId}:{orderId:string}){
             const [order] = await db
                 .select({ id: orders.id })
                 .from(orders)
@@ -7214,7 +7213,18 @@ export async function registerOrderRoutes(
                 pbv2ActiveTreeVersionId: productTreeById.get(String((li as any).productId || '')) ?? null,
                 components: byLineItemId.get(String(li.id)) ?? [],
             }));
-    }});
+    }
+    const orderLineList=defineStaffRead({...orderLineReadScope,id:'orders.lineItems',description:'Read the ordered staff line list with effective prices, active product versions and accepted components.',input:z.object({orderId:z.string().uuid()}).strict(),transports:[{method:'GET',path:'/api/orders/:orderId/line-items'}],requiresHistory:true,
+        evidence:scopedReadEvidence(pureReadEvidence({orderId:'uuid'},(a,i)=>readStaffOrderLines(a,{orderId:String(i.orderId)})),
+            (result,input)=>[z.object({orderId:z.string().uuid()}).parse(input).orderId,...z.array(z.object({id:z.string().uuid()})).parse(result).map(row=>row.id)],
+            async (a,ids)=>{
+                const [orderId,...lineIds]=ids;
+                const [parent]=await db.select({id:orders.id}).from(orders).where(and(eq(orders.organizationId,a.organizationId),eq(orders.id,orderId)));
+                if(!parent)return [];
+                const lines=lineIds.length ? await db.select({id:orderLineItems.id}).from(orderLineItems).where(and(eq(orderLineItems.orderId,orderId),inArray(orderLineItems.id,lineIds))) : [];
+                return [parent.id,...lines.map(row=>row.id)];
+            }),
+        sourceLinks: (_data,{orderId})=>[{entityType:'order',entityId:orderId,label:'Order line items',href:`/orders/${encodeURIComponent(orderId)}`}],read:readStaffOrderLines});
     staffOps.register(orderLineList);
     app.get("/api/orders/:orderId/line-items", isAuthenticated, tenantContext, async(req:any,res)=>{
         try {res.json(await staffOps.read(orderLineList.id,staffActorFromRequest(req),{orderId:req.params.orderId}));

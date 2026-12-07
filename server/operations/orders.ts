@@ -80,7 +80,7 @@ export function orderListContract(read: (organizationId: string, input: z.infer<
   const evidenceForSummary=(ranked:boolean)=>listReadEvidence(async (a,ids)=>{
     const page=await read(a.organizationId,{page:1,pageSize:Math.max(1,ids.length)},false,ids) as {items:unknown[]};
     return {items:page.items.map(item=>summary(item,ranked))};
-  },data=>({view:ranked?4:2,rows:z.object({items:z.array(z.record(z.unknown())).max(20)}).parse(data).items}));
+  },data=>({view:ranked?4:2,rows:z.object({items:z.array(z.record(z.unknown())).max(20)}).parse(data).items}),true);
   const summaryEvidence=evidenceForSummary(false), rankedEvidence=evidenceForSummary(true);
   return defineStaffRead({ ...staff, id: 'orders.list', description: 'List staff orders with native filters and pagination. Use statusPillId for shop status, not lifecycle state. For stored order total (not billable Work Value), use view summary, sortBy total, sortDir desc and pageSize; the summary then includes the stored total.',
     evidence:{version:1,capture(data,input){const args=orderListInput.parse(input);return (args.view==='summary'?(args.sortBy==='total'?rankedEvidence:summaryEvidence):fullEvidence).capture(data,input);},

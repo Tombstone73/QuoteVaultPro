@@ -12,7 +12,7 @@ import { isDesignOwnershipJob, isPrepressOwnershipJob } from './productionOwners
 import { resolveProductionCompletionRoute } from './productionCompletionRouting';
 import { completeOrdinaryProductionInTransaction } from './reviewedProductionCompletion';
 import { previewStatusNotificationRecipients } from './orderStatusNotifications';
-import { sealedReadEvidence } from '../operations/readEvidence';
+import { sealedReadEvidence, scopedReadEvidence } from '../operations/readEvidence';
 
 const text = z.string().optional();
 export const productionQueueQuery = z.object({ status: text, view: text, station: text, search: text,
@@ -116,7 +116,16 @@ export function registerProductionJobOperations(registry: StaffOperationRegistry
   registry.register(defineStaffRead({ ...policy, id: 'production.jobs.queue', description: 'Production board with native priority and due-date sorting. Summary rows include ordered quantity and standalone finished quantity. Run-member outcomes and order-wide remaining quantities belong to production runs and order reconciliation, not this board.',
     transports: [{ method: 'GET', path: base }], input: productionQueueQuery, read,
     requiresHistory: true,
-    evidence: sealedReadEvidence('production.jobs.queue', productionQueueQuery, async (actor, query) => projectBoardDisplay(await read(actor, query))),
+    evidence: scopedReadEvidence(sealedReadEvidence('production.jobs.queue', productionQueueQuery, async (actor, query) => projectBoardDisplay(await read(actor, query))),
+      result => (result as ReturnType<typeof projectBoardDisplay>).jobs.flatMap(job => [job.id, job.orderId]),
+      async (actor, ids) => {
+        if (!ids.length) return [];
+        const [jobs, orderRows] = await Promise.all([
+          db.select({id:productionJobs.id}).from(productionJobs).where(and(eq(productionJobs.organizationId,actor.organizationId),inArray(productionJobs.id,ids))),
+          db.select({id:orders.id}).from(orders).where(and(eq(orders.organizationId,actor.organizationId),inArray(orders.id,ids))),
+        ]);
+        return [...jobs,...orderRows].map(row=>row.id);
+      }),
     projectForDispatch:(_actor,native)=>projectBoardDisplay(native),
     sourceLinks:data=>(data as ReturnType<typeof projectBoardDisplay>).jobs.map(r=>r.sourceLink) }));
   registry.register(defineStaffProtected({ ...policy, id: 'production.jobs.start', input: target, transports: [post('start')],

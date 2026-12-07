@@ -4,7 +4,7 @@ import { db } from '../db';
 import { getRequestOrganizationId } from '../tenantContext';
 import { boundedStaffDocument } from '../operations/boundedStaffDocument';
 import { defineStaffRead, defineStaffProtected, staffOperationsFor, staffActorFromRequest, StaffOperationError, type StaffOperationActor, type StaffOperationTransaction } from '../operations';
-import { fingerprint } from '../operations/readEvidence';
+import { fingerprint, tenantProjectionEvidence } from '../operations/readEvidence';
 import { withOperationalEventScope } from '../services/operationalDependencyEvents';
 import { listStatusPills, createStatusPill, updateStatusPill, deleteStatusPill, setDefaultPill, seedDefaultPillsForOrg } from '../services/orderStatusPillService';
 
@@ -17,7 +17,8 @@ const target=z.object({pillId:z.string().min(1)}).strict();
 const admin=(a:StaffOperationActor)=>['admin','owner'].includes(a.organizationRole??'');
 const authorize=()=>{};
 const catalog=defineStaffRead({id:'orders.status_pills.catalog',description:'List active order status labels available to staff.',input:z.object({stateScope:state.optional()}).strict(),available:()=>true,authorize,
-  transports:[{method:'GET',path:'/api/order-status-pills'},{method:'GET',path}],pureReadFields:{stateScope:state.options},choices:()=>({stateScope:state.options}),
+  evidence:tenantProjectionEvidence(),
+  transports:[{method:'GET',path:'/api/order-status-pills'},{method:'GET',path}],choices:()=>({stateScope:state.options}),
   read:async(a,{stateScope})=>(await listStatusPills(a.organizationId,stateScope,true)).map(({notificationRules,...pill})=>pill)});
 const settings=defineStaffRead({id:'orders.status_pills.settings',description:'Inspect all status pills, including inactive pills and notification configuration.',available:admin,authorize,input:z.object({}).strict(),transports:[{method:'GET',path:settingsPath}],
   read:a=>listStatusPills(a.organizationId,undefined,false)});

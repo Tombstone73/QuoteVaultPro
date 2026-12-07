@@ -143,6 +143,8 @@ test('ordinary chat discovers ranked order schemas and reopens a scoped answer f
     await request(app).get(url).set(signed()).expect(403);
   } finally { await db.update(s.userOrganizations).set({role:'admin'}).where(membership); }
   await db.update(s.orderLineItems).set({totalPrice:'99.00'}).where(eq(s.orderLineItems.orderId,orders[50].id));
+  expect((await request(app).get(url).set(signed()).expect(200)).body.data.messages.at(-1).content).toContain('each have $100.00');
+  await db.update(s.orders).set({organizationId:other}).where(eq(s.orders.id,orders[50].id));
   await request(app).get(url).set(signed()).expect(403);
   } finally {
     if (priorSecret === undefined) delete process.env.SESSION_SECRET;
@@ -171,9 +173,11 @@ test('saved answer survives the observed board-then-Work-Value tool sequence', a
         case 4:return dispatch('production.jobs.queue',{customerId:buyer.id,format:'summary'});
         case 5:
           expect(observations.at(-1)?.result?.data).toMatchObject({jobs:expect.arrayContaining(jobs.map(j=>expect.objectContaining({id:j.id})))});
+          return dispatch('orders.status_pills.catalog',{stateScope:'open'});
+        case 6:
           return {kind:'call_tools',calls:[find('work value'),find('finance')]};
-        case 7:return call('application.inspect',{operation:'reports.dashboard.work_value'});
-        case 8:return dispatch('reports.dashboard.work_value',buying);
+        case 8:return call('application.inspect',{operation:'reports.dashboard.work_value'});
+        case 9:return dispatch('reports.dashboard.work_value',buying);
         default:
           expect(observations.at(-1)?.result?.data).toMatchObject({rows:[{orderNumber:'51000',valueCents:30000},{orderNumber:'51001',valueCents:20000}]});
           return {kind:'complete',response:output};
@@ -184,6 +188,8 @@ test('saved answer survives the observed board-then-Work-Value tool sequence', a
     expect((await request(app).get(url).set(signed()).expect(200)).body.data.messages.at(-1).content).toBe(output);
     await request(app).get(url).set(signed(other)).expect(404);
     await db.update(s.productionJobs).set({status:'paused'}).where(eq(s.productionJobs.id,jobs[0].id));
+    expect((await request(app).get(url).set(signed()).expect(200)).body.data.messages.at(-1).content).toBe(output);
+    await db.update(s.productionJobs).set({organizationId:other}).where(eq(s.productionJobs.id,jobs[0].id));
     await request(app).get(url).set(signed()).expect(403);
   } finally {
     if (priorSecret === undefined) delete process.env.SESSION_SECRET;

@@ -26,7 +26,7 @@ type AuthorizedOperations = {
 
 /** Shared by the capability report and every discovery page, against the same app instance. */
 export async function listAuthorizedStaffOperations(actor: StaffOperationActor, staff?: StaffOperationRegistry, query = ''): Promise<AuthorizedOperations> {
-  const discovered = actor.permissions.includes('assistant.internal_staff') && staff ? await staff.discoverConversation(actor, query) : [];
+  const discovered = actor.permissions.includes('assistant.internal_staff') && staff ? await staff.discover(actor, undefined, query) : [];
   return { discovered, entries: discovered.map(op => ({ name: op.id, kind: op.kind === 'protected' ? 'preparation' : 'read', description: op.description })) };
 }
 
@@ -62,13 +62,13 @@ export function createCleanCapabilityGateway(options: {
         const parsed = discover.safeParse(args);
         if (!parsed.success) return rejected;
         const { query = '', offset = 0, limit = 20 } = parsed.data;
-        const {page,total} = await staff?.discoverPage(actor,{query,offset,limit,conversation:true}) ?? {page:[],total:0};
+        const {page,total} = await staff?.discoverPage(actor,{query,offset,limit}) ?? {page:[],total:0};
         if (staff) options.recordHistoryCheck?.(captureCatalogCheck(page,true));
         const operations = page.map(op => ({name:op.id,kind:op.kind==='read'?'read':'preparation',description:op.description,inputSchema:op.inputSchema}));
         return success({ operations, total, nextOffset: offset + limit < total ? offset + limit : null });
       }
       if (toolName !== 'application.inspect' && toolName !== 'application.dispatch') return rejected;
-      if (staff && typeof args.operation === 'string' && staff.canUseInConversation(args.operation)) {
+      if (staff && typeof args.operation === 'string' && staff.kindOf(args.operation)) {
         const id = args.operation;
         try {
           if (toolName === 'application.inspect') {
@@ -80,9 +80,9 @@ export function createCleanCapabilityGateway(options: {
           const parsed = dispatch.safeParse(args);
           if (!parsed.success) return rejected;
           if (staff.kindOf(id) === 'read') {
-              const {data,receipt,record,links} = await staff.readWithReceipt(id,actor,parsed.data.arguments,true);
-              if (!receipt) return rejected;
-              options.recordHistoryCheck?.({kind:'nativeRead',operation:id,receipt});
+             const {data,receipt,record,links} = await staff.readWithReceipt(id,actor,parsed.data.arguments);
+              if (!receipt) console.warn('[ASSISTANT_HISTORY] Native read lacks verifiable evidence', {operation:id,correlationId:context.correlationId});
+              options.recordHistoryCheck?.(receipt ? {kind:'nativeRead',operation:id,receipt} : {kind:'blocked'});
              if (record !== undefined) {
                if (record === null) return { toolName: id, status: 'not_found', result: { status: 'not_found', data: null } };
                return { toolName: id, status: 'succeeded', result: { status: 'succeeded', data, provenance: {
