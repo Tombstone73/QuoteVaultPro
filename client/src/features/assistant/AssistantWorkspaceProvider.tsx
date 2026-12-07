@@ -6,6 +6,7 @@ import { assistantTurnFailureMessage, useAssistantCapabilities, useCreateAssista
 import { ApiRequestError, queryClient } from "@/lib/queryClient";
 import type { AssistantMessage } from "@shared/assistantContracts";
 import { ASSISTANT_MESSAGE_MAX_CONTENT_CHARS, ASSISTANT_MESSAGE_TOO_LONG_MESSAGE } from "@shared/assistantContracts";
+import type { AssistantTurnRequest } from "@shared/assistantContracts";
 import { useAssistantDraftImages, type AssistantDraftImage } from "./useAssistantDraftImages";
 import type { AssistantCapabilities, AssistantContextEnvelope, AssistantLayoutPreferences, AssistantPresentation } from "./types";
 import { buildSafeAssistantContext, getAssistantPreferenceKey, isAssistantShortcut, resolveAssistantPresentation, shouldEnableAssistantForRoute } from "./assistantWorkspaceCore";
@@ -61,7 +62,7 @@ type WorkspaceContextValue = {
   removeDraftImage: (key: string) => Promise<void>;
   retryDraftImage: (key: string) => Promise<void>;
   clearDraftImages: () => void;
-  sendOrdinaryTurn: (message: string, clearDraftOnSuccess: boolean, attachmentIds?: string[]) => Promise<void>;
+  sendOrdinaryTurn: (message: string, clearDraftOnSuccess: boolean, attachmentIds?: string[], attachmentAction?: AssistantTurnRequest['attachmentAction']) => Promise<void>;
   stopTurn: (visibleTurn?: ActiveAssistantTurn | null) => void;
   clearOptimisticMessage: () => void;
   executionPlans: Record<string, { turnId: string; plan: unknown; confirmationToken: string | null }>;
@@ -117,7 +118,7 @@ export function AssistantWorkspaceProvider({ children }: { children: React.React
   const [optimisticConversationId, setOptimisticConversationId] = React.useState<string | null>(null);
   const activeTurnRef = React.useRef<ActiveAssistantTurn | null>(null);
   const startingTurnRef = React.useRef(false);
-  const retryTurnRef = React.useRef<{ conversationId: string; message: string; imageIds: string; clientRequestId: string } | null>(null);
+  const retryTurnRef = React.useRef<{ conversationId: string; message: string; imageIds: string; actionId: string; clientRequestId: string } | null>(null);
   const [activeTurn, setActiveTurn] = React.useState<ActiveAssistantTurn | null>(null);
   const [turnNotice, setTurnNotice] = React.useState<TurnNotice | null>(null);
   const [turnTimings, setTurnTimings] = React.useState<Record<string, TurnTiming>>({});
@@ -128,7 +129,7 @@ export function AssistantWorkspaceProvider({ children }: { children: React.React
     setOptimisticConversationId(null);
   }, []);
 
-  const sendOrdinaryTurn = async (message: string, clearDraftOnSuccess: boolean, attachmentIds: string[] = []) => {
+  const sendOrdinaryTurn = async (message: string, clearDraftOnSuccess: boolean, attachmentIds: string[] = [], attachmentAction?: AssistantTurnRequest['attachmentAction']) => {
     if (activeTurnRef.current || startingTurnRef.current) return;
     if (message.length > ASSISTANT_MESSAGE_MAX_CONTENT_CHARS) {
       setDraft(current => current || message);
@@ -146,9 +147,10 @@ export function AssistantWorkspaceProvider({ children }: { children: React.React
       }
       const prior = retryTurnRef.current;
       const imageIds = [...attachmentIds].sort().join(",");
-      const id = prior?.conversationId === conversationId && prior.message === message && prior.imageIds === imageIds
+      const actionId = attachmentAction?.attachmentId ?? '';
+      const id = prior?.conversationId === conversationId && prior.message === message && prior.imageIds === imageIds && prior.actionId === actionId
         ? prior.clientRequestId : crypto.randomUUID();
-      retryTurnRef.current = { conversationId, message, imageIds, clientRequestId: id };
+      retryTurnRef.current = { conversationId, message, imageIds, actionId, clientRequestId: id };
       const controller = new AbortController();
       const turn = { id, controller, conversationId, startedAt };
       attempt = turn;
@@ -161,7 +163,7 @@ export function AssistantWorkspaceProvider({ children }: { children: React.React
       const detail = context.entityId && context.route === `/fulfillment/orders/${context.entityId}`
         ? queryClient.getQueryData<{ orderId: string; lineItems: Array<{ id: string }> }>(["fulfillment", "order", context.entityId]) : undefined;
       const turnContext = detail && detail.orderId === context.entityId ? { ...context, displayedFulfillmentLineIds: detail.lineItems.slice(0, 25).map(line => line.id) } : context.route === `/orders/${context.entityId}` ? { ...context, displayedOrderLineIds: Array.from(document.querySelectorAll<HTMLElement>("[data-order-line-id]")).filter(row => row.dataset.parentOrderId === context.entityId && row.getClientRects().length > 0).slice(0, 100).map(row => row.dataset.orderLineId!) } : context;
-      const response = await sendTurn.mutateAsync({ conversationId, message, context: turnContext, signal: controller.signal, clientRequestId: id, attachmentIds,
+      const response = await sendTurn.mutateAsync({ conversationId, message, context: turnContext, signal: controller.signal, clientRequestId: id, attachmentIds, attachmentAction,
         onSaved: () => {
           if (activeTurnRef.current !== attempt || controller.signal.aborted) return;
           attempt = { ...turn, loadingReply: true };

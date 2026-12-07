@@ -82,6 +82,7 @@ export function createCleanCapabilityGateway(options: {
           }
           const parsed = dispatch.safeParse(args);
           if (!parsed.success) return rejected;
+          if (context.readOnly && staff.kindOf(id) !== 'read') return {toolName:id,status:'rejected',warning:'This turn is limited to reading the selected attachment.'};
           if (staff.kindOf(id) === 'read') {
              const {data,record,links} = await staff.readForDispatch(id,actor,parsed.data.arguments);
              if (record !== undefined) {

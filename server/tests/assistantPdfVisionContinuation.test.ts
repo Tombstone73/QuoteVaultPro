@@ -6,6 +6,7 @@ import { OpenAiCompatibleBugReviewProvider } from "../services/ai/providers/conf
 import { resolveAiProviderCapabilities } from "../services/ai/providers/providerCapabilities";
 import { extractAssistantAttachment } from "../services/assistantAttachmentExtraction";
 import { renderAssistantPdfPages } from "../services/assistantPdfVision";
+import { AssistantImageError } from "../services/assistantImageValidation";
 import { StaffOperationRegistry } from '../operations';
 import { attachmentEvidence } from '../services/documents/attachmentEvidence';
 
@@ -21,6 +22,20 @@ const config = (vision: boolean) => ({ enabled: true, feature: "assistant", mode
   provider: vision ? "openai" : "openai_compatible", model: vision ? "gpt-4o-mini" : "deepseek-v4-flash",
   endpoint: vision ? "https://api.openai.com/v1" : "https://api.deepseek.com/chat/completions", apiKey: "fixture-only" } as const);
 const text = "Invoice FIX-42 from Fixture Paper Company. Two cartons of sample paper total USD 100.00.";
+
+test("native inspection reports a specific inaccessible-file limit without releasing content", async () => {
+  const { createCleanCapabilityGateway } = await import("../services/assistant/cleanCapabilityGateway");
+  readFile.mockReset().mockRejectedValue(new AssistantImageError(404,"File is unavailable."));
+  const staffOperations=new StaffOperationRegistry();
+  attachmentEvidence().forEach(operation=>staffOperations.register(operation));
+  const gateway=createCleanCapabilityGateway({vision:false,staffOperations});
+  const observation=await gateway.execute({toolName:"application.dispatch",arguments:{operation:"attachments.inspect",arguments:{attachmentId}},context:{
+    goal:"Inspect the selected attachment",conversationId,scope,correlationId:"failed-read",actor:{userId:scope.userId,email:null,organizationRole:"employee"},
+    permissions:["assistant.internal_staff"],activeAttachmentIds:[attachmentId],context:assistantContextEnvelopeSchema.parse({contextVersion:"v1",route:"/assistant",pageTitle:"Assistant",capturedAt:"2026-12-01T00:00:00Z",unsavedChanges:false}),
+  }});
+  expect(observation).toMatchObject({toolName:"attachments.inspect",status:"rejected",warning:"File is unavailable."});
+  expect(observation.result).toBeUndefined();
+});
 
 test("DeepSeek-v4-flash rejects a direct native image request before HTTP", async () => {
   const wire = jest.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected HTTP"));

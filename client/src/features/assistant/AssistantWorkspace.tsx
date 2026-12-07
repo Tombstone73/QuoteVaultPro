@@ -751,13 +751,14 @@ function PresentationControls() {
 
 export function AssistantComposer({
   value, onChange, onRequestSend, onStop, turnPending = false, disabled, placeholder,
-  images = [], onAddImages, onRemoveImage, onRetryImage,
+  images = [], onAddImages, onRemoveImage, onRetryImage, onInspectImage,
 }: {
   value: string; onChange: (value: string) => void; onRequestSend: () => void;
   onStop?: () => void; turnPending?: boolean; disabled: boolean; placeholder: string;
   images?: AssistantDraftImage[];
   onAddImages?: (files: FileList | readonly File[]) => string | null;
   onRemoveImage?: (key: string) => void; onRetryImage?: (key: string) => void;
+  onInspectImage?: (attachmentId:string)=>void;
 }) {
   const [fileError, setFileError] = React.useState<string | null>(null);
   const addImages = (files: FileList | readonly File[]) => {
@@ -803,7 +804,7 @@ export function AssistantComposer({
     </div>
     {messageTooLong ? <p id={sizeErrorId} role="alert" className="mt-2 text-sm text-red-700 dark:text-red-300">{ASSISTANT_MESSAGE_TOO_LONG_MESSAGE} Your full draft and attachments are retained.</p> : null}
     <AssistantComposerInputs value={value} onChange={onChange} disabled={disabled} images={images}
-      onAddImages={addImages} onRemoveImage={onRemoveImage} onRetryImage={onRetryImage} fileError={fileError} />
+      onAddImages={addImages} onRemoveImage={onRemoveImage} onRetryImage={onRetryImage} onInspectImage={onInspectImage} fileError={fileError} />
   </div>;
 }
 const assistantMarkdown = new MarkdownIt({ html: false, breaks: true, linkify: false });
@@ -872,6 +873,11 @@ function ConversationContent() {
     const attachmentIds = draftImages.filter(image => image.state === "ready" && image.attachment).map(image => image.attachment!.id);
     if ((!message.trim() && !attachmentIds.length) || message.length > ASSISTANT_MESSAGE_MAX_CONTENT_CHARS || draftImages.some(image => image.state !== "ready") || activeTurn || !toolsEnabled) return;
     await sendOrdinaryTurn(message, true, attachmentIds);
+  };
+  const inspectSelectedAttachment = (attachmentId:string, pending=false) => {
+    if (activeTurn || !toolsEnabled) return;
+    const attachmentIds = pending ? draftImages.filter(image=>image.state==='ready' && image.attachment).map(image=>image.attachment!.id) : [];
+    void sendOrdinaryTurn('Inspect the selected attachment and summarize what is readable.',pending,attachmentIds,{kind:'inspect',attachmentId});
   };
 
   const submit = (event: React.FormEvent) => {
@@ -990,7 +996,7 @@ function ConversationContent() {
                 </div>
               ) : messages.map((message, index) => {
                 const previousUserMessage = [...messages.slice(0, index)].reverse().find((candidate) => candidate.role === "user")?.content;
-                if (message.role === "user") return <article key={message.id} className="ml-auto max-w-[85%]"><div className="break-words rounded-2xl rounded-br-md bg-primary px-4 py-2.5 text-[15px] leading-6 text-primary-foreground shadow-sm">{message.content || "File attached"}{activeConversationId && message.attachments?.length ? <AssistantImagePreviews conversationId={activeConversationId} attachments={message.attachments} /> : null}</div><time className="mt-1 block text-right text-[11px] text-muted-foreground">{new Date(message.createdAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</time></article>;
+                if (message.role === "user") return <article key={message.id} className="ml-auto max-w-[85%]"><div className="break-words rounded-2xl rounded-br-md bg-primary px-4 py-2.5 text-[15px] leading-6 text-primary-foreground shadow-sm">{message.content || "File attached"}{activeConversationId && message.attachments?.length ? <AssistantImagePreviews conversationId={activeConversationId} attachments={message.attachments} onInspect={id=>inspectSelectedAttachment(id)} /> : null}</div><time className="mt-1 block text-right text-[11px] text-muted-foreground">{new Date(message.createdAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</time></article>;
                 const clarifications = message.structuredCards?.map(clarificationView).filter(view => view !== null) ?? [];
                 const reviewFirst = clarifications.length > 0;
                 const narrative = <AssistantMessageContent content={message.content} />;
@@ -1006,7 +1012,7 @@ function ConversationContent() {
         </div>
         <form className="relative max-h-[65%] shrink-0 overflow-y-auto overscroll-contain border-t bg-background/95 p-3 sm:px-4" onSubmit={(event) => void submit(event)} data-testid="assistant-composer">
           <label className="sr-only" htmlFor="assistant-message">Message the assistant</label>
-          <AssistantComposer value={draft} onChange={setDraft} onRequestSend={() => void submitCurrentDraft()} onStop={() => stopTurn(activeTurn)} turnPending={Boolean(activeTurn && !activeTurn.loadingReply)} disabled={Boolean(activeTurn) || !toolsEnabled || createConversation.isPending} placeholder={toolsEnabled ? "Ask about this workspace" : "Business questions unavailable"} images={draftImages} onAddImages={createConversation.isPending ? undefined : addDraftImages} onRemoveImage={key => { void removeDraftImage(key); }} onRetryImage={key => { void retryDraftImage(key); }} />
+          <AssistantComposer value={draft} onChange={setDraft} onRequestSend={() => void submitCurrentDraft()} onInspectImage={id=>inspectSelectedAttachment(id,true)} onStop={() => stopTurn(activeTurn)} turnPending={Boolean(activeTurn && !activeTurn.loadingReply)} disabled={Boolean(activeTurn) || !toolsEnabled || createConversation.isPending} placeholder={toolsEnabled ? "Ask about this workspace" : "Business questions unavailable"} images={draftImages} onAddImages={createConversation.isPending ? undefined : addDraftImages} onRemoveImage={key => { void removeDraftImage(key); }} onRetryImage={key => { void retryDraftImage(key); }} />
           <p className={cn("mt-2 text-xs leading-5 text-muted-foreground", composerHelper.compact && "truncate")} title={composerHelper.compact ? composerHelper.fullText : undefined} aria-label={composerHelper.compact ? composerHelper.fullText : undefined}>{composerHelper.text}</p>
         </form>
       </section>

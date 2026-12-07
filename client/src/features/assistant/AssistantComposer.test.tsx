@@ -48,6 +48,8 @@ describe("Assistant composer", () => {
     const context = { contextVersion: "v1" as const, route: "/orders", pageTitle: "Orders", selectedRecordIds: [], activeFilters: [], capturedAt: "2026-11-04T00:00:00.000Z", unsavedChanges: false };
     const refs = ["a", "b", "c", "d"];
     expect(assistantTurnRequestBody(message, context, "request_1", refs)).toMatchObject({ message, attachmentIds: refs, clientRequestId: "request_1" });
+    expect(assistantTurnRequestBody("Inspect the selected attachment and summarize what is readable.", context, "request_2", refs,
+      {kind:"inspect",attachmentId:"b"})).toMatchObject({attachmentIds:refs,attachmentAction:{kind:"inspect",attachmentId:"b"}});
     act(() => view.root.unmount());
   });
 

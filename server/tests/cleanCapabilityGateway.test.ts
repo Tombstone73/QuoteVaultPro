@@ -91,6 +91,22 @@ test('a native read can dispatch after authorization even when its legacy receip
   expect(denied.result?.data).toEqual({value:42});
 });
 
+test('an explicit inspection turn can read but cannot prepare a purchasing change', async () => {
+  const {StaffOperationRegistry,defineStaffRead,defineStaffProtected}=await import('../operations');
+  const {z}=await import('zod');
+  const registry=new StaffOperationRegistry();
+  const input=z.object({}).strict();
+  const base={description:'Fixture',transports:[{method:'GET' as const,path:'/api/fixture'}],input,available:()=>true,authorize:()=>{}};
+  registry.register(defineStaffRead({...base,id:'fixture.inspect',read:()=>({text:'Known value'})}));
+  const preview=jest.fn(()=>({summary:'Would create a PO',details:{},revision:'1'}));
+  registry.register(defineStaffProtected({...base,id:'fixture.prepare_po',version:'1',effects:['purchase_order.create'],preview,execute:()=>null}));
+  const gateway=createCleanCapabilityGateway({vision:false,staffOperations:registry});
+  const scoped={...context,readOnly:true,actor:{...context.actor,organizationRole:'admin'}};
+  expect(await gateway.execute({toolName:'application.dispatch',arguments:{operation:'fixture.inspect',arguments:{}},context:scoped})).toMatchObject({status:'succeeded',result:{data:{text:'Known value'}}});
+  expect(await gateway.execute({toolName:'application.dispatch',arguments:{operation:'fixture.prepare_po',arguments:{}},context:scoped})).toMatchObject({status:'rejected'});
+  expect(preview).not.toHaveBeenCalled();
+});
+
 test('exclusions are not dispatch addresses; old attachments are not active evidence', async () => {
   const gateway = createCleanCapabilityGateway({ vision: true });
   const ctx = { ...context, permissions: [...context.permissions, 'assistant.production.update_job_status'], activeAttachmentIds: ['new-document'] };

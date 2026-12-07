@@ -1249,6 +1249,7 @@ export type AssistantBulkArchiveConversationsRequest = z.infer<typeof assistantB
 export const assistantTurnRequestSchema = z.object({
   message: z.string().max(ASSISTANT_MESSAGE_MAX_CONTENT_CHARS, ASSISTANT_MESSAGE_TOO_LONG_MESSAGE),
   attachmentIds: z.array(assistantSafeIdentifierSchema).max(4).default([]),
+  attachmentAction: z.object({ kind: z.literal('inspect'), attachmentId: assistantSafeIdentifierSchema }).strict().optional(),
   context: assistantContextEnvelopeSchema,
   clientRequestId: assistantSafeIdentifierSchema.optional(),
 }).strict().refine(value => value.message.trim().length > 0 || value.attachmentIds.length > 0, {

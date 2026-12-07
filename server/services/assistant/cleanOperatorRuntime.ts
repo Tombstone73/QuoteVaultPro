@@ -26,6 +26,17 @@ export class CleanAssistantOperatorRuntime {
     const finish = (status: AssistantOperatorRunResult["status"], response: string, missingInformation: string[] = []): AssistantOperatorRunResult =>
       ({ status, response, missingInformation, observations, safeWorkingSummary, diagnostics });
 
+    // A server-validated UI action may supply an authorized native read before
+    // the first provider decision. The gateway remains the execution boundary.
+    for (const call of input.initialCalls ?? []) {
+      signal?.throwIfAborted();
+      const execution = await this.gateway.execute({ ...call, context: trustedContext });
+      const observation = { ...execution, step: 0, diagnosticToolName: execution.toolName, gatewayToolName: call.toolName, durationMs: 0 };
+      observations.push(observation);
+      const { presentation: _cards, pendingQuestion: _question, ...evidence } = observation;
+      released.push(evidence);
+    }
+
     for (let step = 1; ; step++) {
       signal?.throwIfAborted();
       const finalSynthesis = step > configuredMaxSteps;
@@ -41,6 +52,7 @@ export class CleanAssistantOperatorRuntime {
           conversationMessages: input.conversationMessages, currentImages: input.currentImages,
           pageContext: trustedContext.context, activeAttachmentIds: trustedContext.activeAttachmentIds,
           priorReplyUnavailable: trustedContext.priorReplyUnavailable,
+          readOnly: trustedContext.readOnly,
           trustedObservations: trustedContext.task?.trustedObservations?.slice(-12),
           operationCatalog: step === 1 ? operationCatalog : undefined,
           toolCatalog, observations: released.slice(), safeWorkingSummary,

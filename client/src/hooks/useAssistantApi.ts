@@ -5,6 +5,7 @@ import { apiRequest, ApiRequestError } from "@/lib/queryClient";
 import { invalidateFulfillment } from "./useFulfillment";
 import { ASSISTANT_MESSAGE_MAX_CONTENT_CHARS, ASSISTANT_MESSAGE_TOO_LONG_MESSAGE } from "@shared/assistantContracts";
 import type { AssistantExecutionPlan } from "@shared/assistantContracts";
+import type { AssistantTurnRequest } from "@shared/assistantContracts";
 import type {
   AssistantCapabilities,
   AssistantContextEnvelope,
@@ -185,16 +186,17 @@ export function useArchiveAssistantConversations() {
 export function useSendAssistantTurn() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: async ({ conversationId, message, context, signal, clientRequestId, attachmentIds }: {
+    mutationFn: async ({ conversationId, message, context, signal, clientRequestId, attachmentIds, attachmentAction }: {
       conversationId: string;
       message: string;
       context: AssistantContextEnvelope;
       signal?: AbortSignal;
       clientRequestId?: string;
       attachmentIds?: string[];
+      attachmentAction?: AssistantTurnRequest['attachmentAction'];
       onSaved?: () => void;
     }) => {
-      const response = await apiRequest("POST", `/api/assistant/conversations/${conversationId}/turns`, assistantTurnRequestBody(message, context, clientRequestId, attachmentIds), { signal });
+      const response = await apiRequest("POST", `/api/assistant/conversations/${conversationId}/turns`, assistantTurnRequestBody(message, context, clientRequestId, attachmentIds, attachmentAction), { signal });
       return response.json();
     },
     onSettled: async (result, _error, variables) => {
@@ -211,9 +213,9 @@ export function useSendAssistantTurn() {
 
 /** The assistant turn body deliberately keeps all internal whitespace intact;
  * Markdown tables and CSV-style messages depend on their original newlines. */
-export function assistantTurnRequestBody(message: string, context: AssistantContextEnvelope, clientRequestId?: string, attachmentIds: string[] = []) {
+export function assistantTurnRequestBody(message: string, context: AssistantContextEnvelope, clientRequestId?: string, attachmentIds: string[] = [], attachmentAction?: AssistantTurnRequest['attachmentAction']) {
   if (message.length > ASSISTANT_MESSAGE_MAX_CONTENT_CHARS) throw new ApiRequestError(ASSISTANT_MESSAGE_TOO_LONG_MESSAGE, 400, "message_too_long", null);
-  return { message, context, attachmentIds, ...(clientRequestId ? { clientRequestId } : {}) };
+  return { message, context, attachmentIds, ...(attachmentAction && {attachmentAction}), ...(clientRequestId ? { clientRequestId } : {}) };
 }
 
 /**

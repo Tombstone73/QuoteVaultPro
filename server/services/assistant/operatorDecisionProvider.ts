@@ -93,6 +93,7 @@ export class CleanAssistantOperatorDecisionProvider implements AssistantOperator
       }).reverse();
       return JSON.stringify({
       goal: input.goal,
+      ...(input.readOnly && {turnScope:'Inspect the selected attachment. Report only substantiated content and specific reading limits. Use an authorized page view if extraction misses content and vision is available. Finish the inspection without preparing a transaction, assigning accounting defaults, or asking transaction questions. An unreadable or absent amount is not zero.'}),
       ...(input.step === 1 && {nativeOperations:input.operationCatalog ?? []}),
       ...(input.priorReplyUnavailable && {priorReplyUnavailable:true}),
       activeAttachmentIds: input.activeAttachmentIds ?? [], pageContext: input.pageContext, trustedObservations,
@@ -111,7 +112,7 @@ export class CleanAssistantOperatorDecisionProvider implements AssistantOperator
         signal: input.signal,
         orgId: this.organizationId, feature: "assistant", promptVersion: "ai-operator-clean-v1", timeoutUseCase: "assistant_operator_decision", timeoutMs: operatorTimeoutMs,
         providerConfig: config, system, user: user(), conversationMessages, currentImages, toolCatalog: input.finalSynthesis ? [] : input.toolCatalog, responseContinuation: this.responseContinuation,
-        allowClarification: !input.finalSynthesis,
+        allowClarification: !input.finalSynthesis && !input.readOnly,
         operatorRequestSequence: ++this.responseRequestSequence,
         repairAttempt,
         });
@@ -154,7 +155,7 @@ export class CleanAssistantOperatorDecisionProvider implements AssistantOperator
       const nativeDecisionValid = decision?.kind === "call_tools"
         ? !input.finalSynthesis && decision.calls.length === this.pendingFunctionCalls.length && decision.calls.every((call, i) =>
           this.pendingFunctionCalls[i]?.toolName === call.toolName && input.toolCatalog.some(tool => tool.name === call.toolName))
-        : !this.pendingFunctionCalls.length && (decision?.kind === "complete" || (decision?.kind === "ask_user" && response.operatorClarification === true && !input.finalSynthesis));
+        : !this.pendingFunctionCalls.length && (decision?.kind === "complete" || (decision?.kind === "ask_user" && response.operatorClarification === true && !input.finalSynthesis && !input.readOnly));
       if (!decision || !nativeDecisionValid) {
         input.onTerminalFailure?.({ kind: "invalid_operator_decision", responseState: "contract_failed" });
         this.resetTranscript();

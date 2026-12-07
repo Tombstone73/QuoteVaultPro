@@ -122,6 +122,22 @@ test("oversized Order is retained without starting a turn or dropping attachment
   } finally { await act(async () => root.unmount()); }
 });
 
+test("ordinary turn forwards the chosen attachment action with both pending attachment references", async () => {
+  Object.defineProperty(globalThis.crypto, "randomUUID", { configurable: true, value: jest.fn(() => "request_inspect") });
+  mockSendTurn.mockReset().mockResolvedValue(turnResponse("inspection_reply"));
+  let workspace!: ReturnType<typeof useAssistantWorkspace>;
+  function Harness() { workspace=useAssistantWorkspace(); return null; }
+  const root=createRoot(document.createElement("div"));
+  try {
+    await act(async()=>root.render(<AssistantWorkspaceProvider><Harness/></AssistantWorkspaceProvider>));
+    await act(async()=>workspace.sendOrdinaryTurn("Inspect the selected attachment and summarize what is readable.",true,["file_1","file_2"],{kind:"inspect",attachmentId:"file_2"}));
+    expect(mockSendTurn).toHaveBeenCalledWith(expect.objectContaining({
+      message:"Inspect the selected attachment and summarize what is readable.",attachmentIds:["file_1","file_2"],
+      attachmentAction:{kind:"inspect",attachmentId:"file_2"},
+    }));
+  } finally {await act(async()=>root.unmount());}
+});
+
 test("minimizing preserves a turn, Stop recovers immediately, and a late old reply cannot clear the next turn", async () => {
   Object.defineProperty(globalThis.crypto, "randomUUID", { configurable: true, value: jest.fn(() => `request_${Math.random()}`) });
   const first = deferred();

@@ -146,6 +146,7 @@ export interface AssistantOperatorToolExecutor {
 }
 
 export interface AssistantOperatorTrustedContext {
+  readOnly?: boolean;
   priorReplyUnavailable?: boolean;
   activeAttachmentIds?: readonly string[];
   /** Scoped staff text from the interrupted request, for preparing (never executing) the same operation. */
@@ -183,6 +184,7 @@ export type OperatorDecisionFailure = {
 
 export interface AssistantOperatorDecisionProvider {
   decide(input: {
+    readOnly?: boolean;
     operationCatalog?: readonly { id:string; kind:'read'|'preparation'; description:string; input:string }[];
     priorReplyUnavailable?: boolean;
     activeAttachmentIds?: readonly string[];
@@ -229,4 +231,4 @@ export type AssistantOperatorRunResult = {
   };
 };
 
-export type AssistantOperatorRunInput = { goal: string; taskId: string; trustedContext: AssistantOperatorTrustedContext; initialWorkingSummary?: string | null; conversationMessages?: readonly AiConversationMessage[]; currentImages?: readonly { mimeType: string; dataUrl: string }[]; signal?: AbortSignal };
+export type AssistantOperatorRunInput = { goal: string; taskId: string; trustedContext: AssistantOperatorTrustedContext; initialCalls?: readonly {toolName:string;arguments:Record<string,unknown>}[]; initialWorkingSummary?: string | null; conversationMessages?: readonly AiConversationMessage[]; currentImages?: readonly { mimeType: string; dataUrl: string }[]; signal?: AbortSignal };

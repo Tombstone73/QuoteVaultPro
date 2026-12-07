@@ -294,6 +294,7 @@ export class AssistantService {
         if (existing.conversation.operatorMode !== "model_driven_v1") throw this.newChatRequired();
         const projected = await this.cleanHistoryAuthority(existing.conversation, actor, existing.assistantMessage);
         if (existing.userMessage.content !== request.message ||
+          JSON.stringify(existing.assistantMessage.cleanEvidence?.attachmentAction ?? null) !== JSON.stringify(request.attachmentAction ?? null) ||
           JSON.stringify((existing.userMessage.attachments ?? []).map(item => item.id).sort()) !== JSON.stringify([...request.attachmentIds].sort())) {
           throw new AssistantServiceError("ASSISTANT_REQUEST_ID_CONFLICT", "This request ID belongs to a different message. Refresh the conversation.", 409);
         }
@@ -444,10 +445,12 @@ export class AssistantService {
     const dependencies = new Set<string>();
     const documents = activeDocumentContext(operatorConversationHistory(conversation.messages, dependencies), request.attachmentIds);
     const lastEvidence = conversation.messages.filter(message => message.role === "assistant").at(-1)?.cleanEvidence;
+    const selectedAttachmentId = request.attachmentAction?.kind === 'inspect' ? request.attachmentAction.attachmentId : null;
+    if (selectedAttachmentId) await getAssistantImageRows({ ...scope, conversationId }, [selectedAttachmentId]);
     // The bounded prose suffix may no longer contain the upload turn.
-    const attachmentIds = request.attachmentIds.length ? request.attachmentIds : lastEvidence?.attachmentIds ?? documents.activeAttachmentIds;
+    const attachmentIds = selectedAttachmentId ? [selectedAttachmentId] : request.attachmentIds.length ? request.attachmentIds : lastEvidence?.attachmentIds ?? documents.activeAttachmentIds;
     if (!request.attachmentIds.length && attachmentIds.length) await getAssistantImageRows({ ...scope, conversationId }, attachmentIds);
-    const evidence: AssistantOperatorEvidence = { version: 3, projectedHistory: true, authority, attachmentIds, observations: [], historyDependencies:[] };
+    const evidence: AssistantOperatorEvidence = { version: 3, projectedHistory: true, authority, attachmentIds, ...(request.attachmentAction && {attachmentAction:request.attachmentAction}), observations: [], historyDependencies:[] };
     const config = toolsEnabled ? await this.operatorProviderResolver.resolveProvider({ orgId: scope.organizationId, feature: "assistant" }).catch(() => null) : null;
     const resolved = { provider: config?.provider ?? null, model: config?.model ?? null, evidence };
     if (!config?.enabled) return this.persistOperatorResponse(input, { response: ASSISTANT_UNAVAILABLE_REPLY, status: "failed", errorCode: "operator_unavailable", cards: [{kind: "provider_unavailable", title: "Provider unavailable", summary: ASSISTANT_UNAVAILABLE_REPLY, sourceLinks: [], toolStatus: "failed"}], audits: [] }, resolved);
@@ -459,8 +462,9 @@ export class AssistantService {
     const sourceChanged = lastEvidence && sourceKey(attachmentIds) !== sourceKey(lastEvidence.attachmentIds);
     evidence.historyDependencies = sourceChanged ? [] : Array.from(dependencies);
     const run = await runtime.run({ goal: request.message, taskId: correlationId, signal,
+      ...(selectedAttachmentId && {initialCalls:[{toolName:'application.dispatch',arguments:{operation:'attachments.inspect',arguments:{attachmentId:selectedAttachmentId}}}]}),
       conversationMessages: sourceChanged ? [] : documents.history, initialWorkingSummary: null,
-       trustedContext: { scope, conversationId, actor, permissions: actor.permissions ?? [], context: request.context,
+       trustedContext: { scope, conversationId, actor, permissions: actor.permissions ?? [], context: request.context, readOnly: Boolean(selectedAttachmentId),
         priorReplyUnavailable: conversation.messages.some(message=>message.role==='assistant' && message.historyWithheld),
         correlationId, goal: request.message, activeAttachmentIds: attachmentIds,
         task: { id: conversationId, domain: null, canonicalProductIntentProposalId: null, entityReferences: [] } } });

@@ -58,3 +58,38 @@ test("pending conversation creation disables image selection without clearing th
   expect(addImages).not.toHaveBeenCalled();
   await act(async () => root.unmount());
 });
+
+test("inspection click selects one of two ready PDFs and does not submit the form", async () => {
+  const onInspect = jest.fn<(id:string)=>void>();
+  const submit = jest.fn();
+  const files = ["first.pdf", "selected.pdf"].map((name, index) => ({
+    key: name, file: new File(["%PDF-"], name, {type:"application/pdf"}), previewUrl:"", conversationId:"conversation_1",
+    attachment:{id:`file_${index+1}`,fileName:name,mimeType:"application/pdf" as const,sizeBytes:5},
+    state:"ready" as const, progress:100, error:null,
+  }));
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  await act(async () => root.render(<form onSubmit={event=>{event.preventDefault();submit();}}><AssistantComposerInputs value="" onChange={()=>undefined} disabled={false} images={files} onInspectImage={onInspect}/></form>));
+  const buttons = Array.from(container.querySelectorAll<HTMLButtonElement>("button")).filter(button=>button.textContent?.includes("Inspect attachment"));
+  expect(buttons).toHaveLength(2);
+  await act(async () => buttons[1].click());
+  expect(onInspect).toHaveBeenCalledWith("file_2");
+  expect(submit).not.toHaveBeenCalled();
+  await act(async () => root.unmount());
+});
+
+test("saved attachment inspection identifies the selected PDF without downloading it", async () => {
+  load.mockClear();
+  const onInspect = jest.fn<(id:string)=>void>();
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  await act(async () => root.render(<AssistantImagePreviews conversationId="conversation_1" attachments={[
+    {id:"file_1",fileName:"other.pdf",mimeType:"application/pdf",sizeBytes:5},
+    {id:"file_2",fileName:"selected.pdf",mimeType:"application/pdf",sizeBytes:5},
+  ]} onInspect={onInspect}/>));
+  const buttons = Array.from(container.querySelectorAll<HTMLButtonElement>("button")).filter(button=>button.textContent?.includes("Inspect attachment"));
+  await act(async () => buttons[1].click());
+  expect(onInspect).toHaveBeenCalledWith("file_2");
+  expect(load).not.toHaveBeenCalled();
+  await act(async () => root.unmount());
+});

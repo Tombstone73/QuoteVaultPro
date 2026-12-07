@@ -29,7 +29,7 @@ test('normal attachment route mount owns both chat reads and native views, with 
   for(const vision of [true,false]) {
     const gateway=createCleanCapabilityGateway({vision,staffOperations:registry});
     const inspect=await gateway.execute({toolName:'application.inspect',arguments:{operation:'attachments.inspect'},context});
-    expect('pages' in (inspect.result?.data as any).inputSchema.properties).toBe(vision);
+    expect('pages' in (inspect.result?.data as any).inputSchema.properties).toBe(true);
     const read=(operation:string,args:Record<string,unknown>)=>gateway.execute({toolName:'application.dispatch',arguments:{operation,arguments:{attachmentId:id,...args}},context});
     expect((await read('attachments.inspect',{rowLimit:1})).result?.data).toEqual(native.body.data);
     expect(JSON.parse(JSON.stringify((await read('attachments.compare_records',{target:'customers_by_name',matchColumn:'Customer'})).result?.data))).toEqual(comparison.body.data);
