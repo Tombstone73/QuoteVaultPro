@@ -8,7 +8,8 @@ import { apiFetchBlob } from "@/lib/queryClient";
 jest.mock("@/lib/queryClient", () => ({ ...jest.requireActual<typeof import("@/lib/queryClient")>("@/lib/queryClient"), apiFetchBlob: jest.fn() }));
 jest.mock("./AssistantWorkspaceProvider", () => ({ useAssistantWorkspace: () => ({}) }));
 
-import { AssistantMessageContent, ResultCards, responsePresentationForCards } from "./AssistantWorkspace";
+import { AssistantMessageContent, AssistantReplySources, ResultCards, responsePresentationForCards } from "./AssistantWorkspace";
+import { TurnElapsed } from "./AssistantWorkingIndicator";
 import { summarizeSavedNativeProposal } from '@shared/nativeReviewPresentation';
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -33,9 +34,61 @@ function render(cards: any[], options: { diagnosticsEnabled?: boolean; correlati
   return { container, root };
 }
 
+function renderSavedReply(cards: any[]) {
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  act(() => root.render(<article><AssistantMessageContent content="Jobs are overdue. [Open order](/orders/order_1)" />
+    <ResultCards cards={cards} context={context as any} onCancelPlan={async () => {}} onConfirmPlan={async () => {}} onCreatePlan={async () => {}} executionPlans={{}} />
+    <div><time>7:37 PM</time><TurnElapsed timing={{ elapsedMs: 48000, status: "success" }} /><AssistantReplySources cards={cards} /></div>
+  </article>));
+  return { container, root };
+}
+
 
 describe("Assistant workspace presentation", () => {
   afterEach(() => document.body.innerHTML = "");
+
+  test("collapses repeated source groups into one reply toggle and keeps distinct jobs", () => {
+    const cards = [
+      {kind:"partial_result",title:"First read",summary:"Sources used in this response.",sourceLinks:[{label:"View order",href:"/orders/order_1"},{label:"View job",href:"/production/jobs/job_1"}]},
+      {kind:"partial_result",title:"Second read",summary:"Sources used in this response.",sourceLinks:[{label:"View order",href:"/orders/order_1"},{label:"View job",href:"/production/jobs/job_2"}]},
+    ];
+    const {container,root} = renderSavedReply(cards);
+    const toggle = container.querySelector<HTMLButtonElement>('button[aria-expanded="false"]')!;
+    expect(toggle.textContent).toBe("Sources (3)");
+    expect(container.textContent).not.toContain("Sources used in this response.");
+    expect(container.querySelectorAll('a[href^="/production/jobs/"]')).toHaveLength(0);
+    expect(container.querySelector('a[href="/orders/order_1"]')).not.toBeNull(); // Answer link stays visible.
+    act(() => { toggle.focus(); toggle.click(); });
+    expect(document.activeElement).toBe(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(container.querySelectorAll('a[href="/orders/order_1"]')).toHaveLength(2); // Answer plus one source.
+    expect(container.querySelectorAll('a[href^="/production/jobs/"]')).toHaveLength(2);
+    act(() => root.unmount());
+  });
+
+  test("omits Sources for a reply without source metadata", () => {
+    const {container,root} = renderSavedReply([]);
+    expect(container.querySelector('button[aria-expanded]')).toBeNull();
+    expect(container.textContent).toContain("7:37 PM");
+    act(() => root.unmount());
+  });
+
+  test("reopened replies start collapsed and expand independently", () => {
+    const savedCards = [{kind:"source",sources:[{label:"View job",href:"/production/jobs/job_1"}]}];
+    const first = renderSavedReply(savedCards);
+    act(() => first.container.querySelector<HTMLButtonElement>('button[aria-expanded]')!.click());
+    expect(first.container.querySelector('a[href="/production/jobs/job_1"]')).not.toBeNull();
+    act(() => first.root.unmount());
+    const reopened = renderSavedReply(JSON.parse(JSON.stringify(savedCards)));
+    expect(reopened.container.querySelector('button[aria-expanded="false"]')).not.toBeNull();
+    expect(reopened.container.querySelector('a[href="/production/jobs/job_1"]')).toBeNull();
+    const second = renderSavedReply([{kind:"source",sources:[{label:"View order",href:"/orders/order_2"}]}]);
+    act(() => reopened.container.querySelector<HTMLButtonElement>('button[aria-expanded]')!.click());
+    expect(second.container.querySelector('button[aria-expanded="false"]')).not.toBeNull();
+    act(() => { reopened.root.unmount(); second.root.unmount(); });
+  });
 
   test("does not repeat a saved operator failure beneath its narrative", () => {
     const message = "The AI provider did not return a usable response.";
@@ -239,7 +292,7 @@ describe("Assistant workspace presentation", () => {
     const { container, root } = render([
       { kind: "current_context", title: "navigation.get_current_context", summary: "You're viewing Order ORD-20003 for T3 Signs.", sourceLinks: [{ label: "View order", href: "/orders/order_1" }] },
     ], { presentation: "conversational" });
-    expect(container.textContent).toContain("View order");
+    expect(container.textContent).not.toContain("View order");
     expect(container.textContent).not.toContain("navigation.get_current_context");
     expect(container.textContent).not.toContain("Response presentation");
     act(() => root.unmount());
@@ -263,6 +316,7 @@ describe("Assistant workspace presentation", () => {
     ];
     const { container, root } = render(cards, { presentation: "collection" });
     expect(responsePresentationForCards("collection")).toBe("collection");
+    toggleLookups(container);
     expect(container.textContent).toContain("Order ORD-20003");
     expect(container.textContent).not.toContain("search.global");
     act(() => root.unmount());
@@ -408,7 +462,7 @@ describe("Assistant workspace presentation", () => {
     expect(container.textContent).toContain("Order history could not be loaded.");
     expect(container.textContent).not.toContain("Found five orders.");
     expect(container.textContent).not.toContain("sanitized technical diagnostic");
-    expect(Array.from(container.querySelectorAll("a"), a => a.getAttribute("href"))).toEqual(["/orders/order_1", "/orders/order_0", "/orders/order_2"]);
+    expect(container.querySelectorAll("a")).toHaveLength(0);
     act(() => Array.from(container.querySelectorAll("button")).find(b => b.textContent === "Try again")!.click());
     expect(onRetry).toHaveBeenCalledTimes(1);
     toggleLookups(container);
@@ -438,7 +492,7 @@ describe("Assistant workspace presentation", () => {
     expect(container.textContent).toContain("Line 2 · ACM sign");
     expect(container.textContent).toContain("Ordered: 2 prints · Completed: 1 prints · Remaining: 1 prints");
     expect(container.textContent).toContain("Print progress unavailable · No canonical completed-print source");
-    expect(container.querySelectorAll('a[href="/orders/order-1"]')).toHaveLength(2); // shortcut and grouped detail
+    expect(container.querySelectorAll('a[href="/orders/order-1"]')).toHaveLength(1); // grouped answer link
     expect(container.querySelectorAll('a[href^="/production/jobs/"]')).toHaveLength(5);
     act(() => root.unmount());
   });

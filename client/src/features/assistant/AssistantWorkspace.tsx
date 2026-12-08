@@ -109,11 +109,42 @@ export function responsePresentationForCards(presentation: AssistantResponsePres
     : "conversational";
 }
 
-function SourceActions({ sources }: { sources: Array<{ href: string; label: string }> }) {
-  const uniqueSources = Array.from(new Map(sources.map((source) => [source.href, source])).values());
-  if (!uniqueSources.length) return null;
-  return <div className="mt-3 flex flex-wrap gap-x-3 gap-y-1 text-sm">
-    {uniqueSources.map((source) => <a key={`${source.href}-${source.label}`} className="font-medium text-primary underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" href={source.href}>{source.label}</a>)}
+/** Source metadata belongs to the reply, even when several operations return
+ * the same record. Walk only presented card details, never proposal internals. */
+function replySourceLinks(cards: AssistantStructuredCard[]): AssistantSourceLink[] {
+  const found: Array<AssistantSourceLink | null> = [];
+  const visitDetails = (value: unknown, depth: number) => {
+    if (depth > 8) return;
+    if (Array.isArray(value)) { value.forEach(item => visitDetails(item, depth + 1)); return; }
+    if (!isRecord(value)) return;
+    for (const [key, item] of Object.entries(value)) {
+      if (key === "sourceLinks" || key === "sources") {
+        if (Array.isArray(item)) found.push(...item.map(sourceLink));
+      } else if (key === "sourceLink" || key.endsWith("SourceLink")) {
+        found.push(sourceLink(item));
+      } else {
+        visitDetails(item, depth + 1);
+      }
+    }
+  };
+  for (const card of cards) {
+    if (card.kind === "source") found.push(...card.sources.map(sourceLink));
+    if ("sourceLinks" in card) found.push(...card.sourceLinks.map(sourceLink));
+    if ("details" in card) visitDetails(card.details, 0);
+  }
+  return uniqueLinks(found).filter(link => /^\/(?![\\/])/.test(link.href));
+}
+
+export function AssistantReplySources({ cards }: { cards: AssistantStructuredCard[] }) {
+  const [expanded, setExpanded] = React.useState(false);
+  const listId = React.useId();
+  const sources = replySourceLinks(cards);
+  if (!sources.length) return null;
+  const labelCounts = new Map<string, number>();
+  sources.forEach(source => labelCounts.set(source.label, (labelCounts.get(source.label) ?? 0) + 1));
+  return <div className="text-[11px] text-muted-foreground">
+    <button type="button" className="font-medium text-primary underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" aria-expanded={expanded} aria-controls={expanded ? listId : undefined} onClick={() => setExpanded(value => !value)}>Sources ({sources.length})</button>
+    {expanded ? <ul id={listId} className="mt-1 space-y-0.5 text-xs">{sources.map(source => <li key={source.href}><a href={source.href} className="text-primary underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">{source.label}{(labelCounts.get(source.label) ?? 0) > 1 ? <span className="ml-1 text-muted-foreground">{source.href}</span> : null}</a></li>)}</ul> : null}
   </div>;
 }
 
@@ -147,8 +178,8 @@ function formatSquareFeet(value: unknown): string | null {
   return squareFeet === null ? null : `${new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 }).format(squareFeet)} finished sq ft`;
 }
 
-function OperationalOrderSummaryDetails({ details, sources }: { details: unknown; sources: Array<{ href: string; label: string }> }) {
-  if (!isRecord(details) || !isRecord(details.operational)) return <SourceActions sources={sources} />;
+function OperationalOrderSummaryDetails({ details }: { details: unknown }) {
+  if (!isRecord(details) || !isRecord(details.operational)) return null;
   const operational = details.operational;
   const lineItems = Array.isArray(operational.lineItems) ? operational.lineItems.filter(isRecord) : [];
   const production = isRecord(operational.production) ? operational.production : null;
@@ -177,16 +208,15 @@ function OperationalOrderSummaryDetails({ details, sources }: { details: unknown
       return <div key={`${sequence}-${label}-${index}`} className="px-3 py-2.5 text-sm"><p className="font-medium">Line {sequence} · {label}</p><p className="mt-0.5 text-xs text-muted-foreground">{[product, pieces === null ? null : `${new Intl.NumberFormat().format(pieces)} ordered pieces`, size, formatSquareFeet(line.finishedSquareFeet), sidedness === "unavailable" ? "Sidedness unavailable" : sidedness ? formatAssistantDisplayValue(sidedness) : null, stationsForLine.length ? stationsForLine.join(", ") : null].filter(Boolean).join(" · ")}</p></div>;
     })}</div></section> : null}
     {production ? <section className="rounded-lg border border-border/60 bg-card/30 px-3 py-2.5 text-sm"><p className="font-medium">Production</p><p className="mt-0.5 text-xs text-muted-foreground">{[`${numericValue(production.totalJobs) ?? 0} jobs`, `${numericValue(production.queuedJobs) ?? 0} queued`, `${numericValue(production.inProductionJobs) ?? 0} in production`, `${numericValue(production.completedJobs) ?? 0} completed`].join(" · ")}</p>{stations.length ? <p className="mt-1 text-xs text-muted-foreground">{stations.map((station) => `${text(station.stationLabel) ?? "Station"}: ${numericValue(station.jobCount) ?? 0}`).join(" · ")}</p> : null}{printProgressWarning ? <p className="mt-1 text-xs text-muted-foreground">{printProgressWarning}</p> : null}</section> : null}
-    <SourceActions sources={sources} />
   </div>;
 }
 
-function CustomerProductSalesDetails({ details, sources }: { details: unknown; sources: Array<{ href: string; label: string }> }) {
-  if (!isRecord(details)) return <SourceActions sources={sources} />;
+function CustomerProductSalesDetails({ details }: { details: unknown }) {
+  if (!isRecord(details)) return null;
   const rows = Array.isArray(details.rows) ? details.rows.filter(isRecord) : [];
-  if (!rows.length) return <SourceActions sources={sources} />;
+  if (!rows.length) return null;
   const money = (value: unknown) => typeof value === "number" ? new Intl.NumberFormat(undefined, { style: "currency", currency: "USD" }).format(value / 100) : "—";
-  return <div className="mt-3 space-y-2"><div className="overflow-x-auto rounded-lg border border-border/60 bg-card/30"><table className="w-full text-left text-sm"><thead className="border-b text-xs text-muted-foreground"><tr><th className="px-3 py-2">Product</th><th className="px-3 py-2 text-right">Revenue</th><th className="px-3 py-2 text-right">Qty.</th><th className="px-3 py-2 text-right">Invoices</th></tr></thead><tbody>{rows.slice(0, 25).map((row, index) => <tr key={`${text(row.label) ?? "product"}-${index}`} className="border-b last:border-0"><td className="px-3 py-2 font-medium">{text(row.label) ?? "Unnamed product"}</td><td className="px-3 py-2 text-right tabular-nums">{money(row.revenueCents)}</td><td className="px-3 py-2 text-right tabular-nums">{typeof row.quantity === "number" ? row.quantity : "—"}</td><td className="px-3 py-2 text-right tabular-nums">{typeof row.invoiceCount === "number" ? row.invoiceCount : "—"}</td></tr>)}</tbody></table></div>{Array.isArray(details.warnings) ? <p className="text-xs text-muted-foreground">{details.warnings.filter((warning): warning is string => typeof warning === "string").join(" ")}</p> : null}<SourceActions sources={sources} /></div>;
+  return <div className="mt-3 space-y-2"><div className="overflow-x-auto rounded-lg border border-border/60 bg-card/30"><table className="w-full text-left text-sm"><thead className="border-b text-xs text-muted-foreground"><tr><th className="px-3 py-2">Product</th><th className="px-3 py-2 text-right">Revenue</th><th className="px-3 py-2 text-right">Qty.</th><th className="px-3 py-2 text-right">Invoices</th></tr></thead><tbody>{rows.slice(0, 25).map((row, index) => <tr key={`${text(row.label) ?? "product"}-${index}`} className="border-b last:border-0"><td className="px-3 py-2 font-medium">{text(row.label) ?? "Unnamed product"}</td><td className="px-3 py-2 text-right tabular-nums">{money(row.revenueCents)}</td><td className="px-3 py-2 text-right tabular-nums">{typeof row.quantity === "number" ? row.quantity : "—"}</td><td className="px-3 py-2 text-right tabular-nums">{typeof row.invoiceCount === "number" ? row.invoiceCount : "—"}</td></tr>)}</tbody></table></div>{Array.isArray(details.warnings) ? <p className="text-xs text-muted-foreground">{details.warnings.filter((warning): warning is string => typeof warning === "string").join(" ")}</p> : null}</div>;
 }
 
 /** Dedicated UI for a paused analytical report. The card treats every value
@@ -302,8 +332,8 @@ function uniqueLinks(links: Array<AssistantSourceLink | null>): AssistantSourceL
   return Array.from(unique.values());
 }
 
-function ProductionReportingDetails({ details, sources }: { details: unknown; sources: Array<{ href: string; label: string }> }) {
-  if (!isRecord(details)) return <SourceActions sources={sources} />;
+function ProductionReportingDetails({ details }: { details: unknown }) {
+  if (!isRecord(details)) return null;
   const stations = Array.isArray(details.stations) ? details.stations.filter(isRecord) : [];
   const categories = Array.isArray(details.categories) ? details.categories.filter(isRecord) : [];
   const urgentJobs = Array.isArray(details.urgentJobs) ? details.urgentJobs.filter(isRecord) : Array.isArray(details.attentionItems) ? details.attentionItems.filter(isRecord) : [];
@@ -331,11 +361,6 @@ function ProductionReportingDetails({ details, sources }: { details: unknown; so
     groups.set(key, group);
   });
   const orderGroups = Array.from(groups.values());
-  const linkedHrefs = new Set(orderGroups.flatMap((group) => group.items.flatMap((item) => [
-    sourceLink(item.orderSourceLink)?.href,
-    sourceLink(item.productionJobSourceLink)?.href,
-    sourceLink(item.sourceLink)?.href,
-  ].filter((href): href is string => Boolean(href)))));
   return <div className="mt-3 space-y-3">
     {metrics.length ? <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">{metrics.slice(0, 12).map((metric) => <div key={metric.label} className="rounded-lg border border-border/70 bg-card/40 px-3 py-2"><p className="text-lg font-semibold tabular-nums">{metric.value}</p><p className="text-xs leading-4 text-muted-foreground">{metric.label}</p><p className="text-[11px] text-muted-foreground">{metric.detail}</p></div>)}</div> : null}
     {categories.length ? <div className="grid grid-cols-2 gap-2">{categories.map((category) => {
@@ -373,7 +398,6 @@ function ProductionReportingDetails({ details, sources }: { details: unknown; so
         })}</div>
       </section>;
     })}</div> : null}
-    <SourceActions sources={sources.filter((source) => !linkedHrefs.has(source.href))} />
   </div>;
 }
 
@@ -453,8 +477,9 @@ export function ResultCards({
   const genericConfirmationsInFlight = React.useRef(new Map<string, Promise<unknown>>());
   const presentation = responsePresentationForCards(serverPresentation);
   // Defense in depth for turns persisted before the response-contract fix.
-  const visibleCards = cards.filter((card) => (card as { kind: string }).kind !== "response_presentation"
-    && !(card.kind === "tool_warning" && card.title === "Operator did not finish" && card.summary === narrativeContent));
+  const visibleCards = cards.filter((card) => (card as { kind: string }).kind !== "response_presentation" && card.kind !== "source"
+    && !(card.kind === "tool_warning" && card.title === "Operator did not finish" && card.summary === narrativeContent)
+    && !(card.kind === "partial_result" && card.sourceLinks.length > 0 && card.summary === "Sources used in this response."));
   const cardList = React.useRef<HTMLDivElement>(null);
   const latestCanonicalRevision = new Map<string, { revision: number; fingerprint: string }>();
   for (const card of visibleCards) {
@@ -465,13 +490,6 @@ export function ResultCards({
   }
   if (!visibleCards.length && !responseState?.retryable) return null;
   const lookups = visibleCards.filter(isLookupCard);
-  // Later reads typically narrow an initial search to the record used in the answer.
-  const sources = uniqueLinks([...lookups].reverse().flatMap<AssistantSourceLink | null>(card => {
-    if (card.kind === "source") return card.sources;
-    if (!("sourceLinks" in card)) return [];
-    if (card.sourceLinks.length || card.kind !== "search_results" || !Array.isArray(card.details?.matches)) return card.sourceLinks;
-    return card.details.matches.map(match => isRecord(match) ? sourceLink(match.sourceLink) : null);
-  })).filter(link => /^\/(?![\\/])/.test(link.href)).slice(0, 3);
   const diagnosticCards = visibleCards.filter((card: any) => ["tool_warning", "provider_unavailable", "permission_denied", "not_found", "partial_result"].includes(card.kind)
     || (card.kind === "product_validation_errors" && Array.isArray(card.details?.errors) && card.details.errors.some((value: unknown) => typeof value === "string" && /\b(?:pic|pso)-[0-9a-f-]{36}\b/i.test(value))));
   const createGenericPlan = async (turnId: string) => {
@@ -617,10 +635,10 @@ export function ResultCards({
     if (plan) return <AssistantPlanCard key={`plan-${plan.id}-${index}`} card={card} context={context} onCancel={onCancelPlan} onConfirm={onConfirmPlan} cancelling={cancellingPlanId === plan.id} confirming={confirmingPlanId === plan.id} />;
     if (card.kind === "notice") return <p key={index} className="text-sm">{card.body}</p>;
     if (card.kind === "tool_status") return <p key={index} className="text-sm">{card.detail || `Lookup: ${card.status.replace(/_/g, " ")}`}</p>;
-    if (card.kind === "source") return <SourceActions key={index} sources={card.sources} />;
+    if (card.kind === "source") return null;
     if (diagnosticCards.includes(card) || (lookupKinds.has(card.kind) && card.toolStatus && card.toolStatus !== "succeeded")) {
       if (card.kind === "tool_warning" && card.title === "Technical diagnostic available" && card.details?.diagnosticReference && !card.toolStatus) return null;
-      return <div key={index} className="text-sm"><p>{card.summary}</p><SourceActions sources={card.sourceLinks} /></div>;
+      return <div key={index} className="text-sm"><p>{card.summary}</p></div>;
     }
     if (card.kind === "customer_resolution") return <CustomerResolutionSelectionCard key={`${card.kind}-${index}`} card={card} />;
     if (card.kind === "quote_intake_summary") {
@@ -665,22 +683,20 @@ export function ResultCards({
       </section>;
     }
     if (card.kind === "order_option_selection") return <OrderOptionSelectionCard key={`${card.kind}-${index}`} card={card} />;
-    if (["production_queue_summary", "station_comparison", "attention_summary", "urgent_job_list"].includes(card.kind)) return <ProductionReportingDetails key={`${card.kind}-${index}`} details={card.details} sources={card.sourceLinks} />;
-    if (card.kind === "customer_product_sales") return <CustomerProductSalesDetails key={`${card.kind}-${index}`} details={card.details} sources={card.sourceLinks} />;
-    if (card.kind === "order_summary") return <OperationalOrderSummaryDetails key={`${card.kind}-${index}`} details={card.details} sources={card.sourceLinks} />;
+    if (["production_queue_summary", "station_comparison", "attention_summary", "urgent_job_list"].includes(card.kind)) return <ProductionReportingDetails key={`${card.kind}-${index}`} details={card.details} />;
+    if (card.kind === "customer_product_sales") return <CustomerProductSalesDetails key={`${card.kind}-${index}`} details={card.details} />;
+    if (card.kind === "order_summary") return <OperationalOrderSummaryDetails key={`${card.kind}-${index}`} details={card.details} />;
     if (card.kind === "search_results") return <CollectionRows key={`${card.kind}-${index}`} details={card.details} sources={card.sourceLinks} />;
     if (card.kind === "operational_metrics") return <AnalyticalDetails key={`${card.kind}-${index}`} details={card.details} />;
-    if (["conversational", "record_summary"].includes(presentation) && ["current_context", "customer_summary", "order_summary", "product_summary"].includes(card.kind)) return <SourceActions key={`${card.kind}-${index}`} sources={card.sourceLinks} />;
+    if (["conversational", "record_summary"].includes(presentation) && ["current_context", "customer_summary", "order_summary", "product_summary"].includes(card.kind)) return null;
     return <section key={`${card.kind}-${index}`} className="rounded-xl border border-border/70 bg-card/45 px-3 py-3 text-sm shadow-sm">
       <p className="font-medium text-foreground">{card.title}</p>
       {clarification?.question ? <><p>{clarification.question}</p><details><summary className="cursor-pointer font-medium">Review all requested information</summary><ul className="list-disc pl-5">{clarification.missing.map((item, i) => <li key={i}>{item}</li>)}</ul><p>{card.summary}</p></details></> : !isLookupCard(card) && <p>{card.summary}</p>}
-      <SourceActions sources={card.sourceLinks} />
       {card.freshness ? <p className="mt-2 text-xs text-muted-foreground">Updated {new Date(card.freshness).toLocaleString()}</p> : null}
     </section>;
   };
   return <div ref={cardList} className="mt-3 space-y-3">
   {visibleCards.map((card, index) => isLookupCard(card) ? null : renderCard(card, index))}
-  <SourceActions sources={sources} />
   {lookups.length > 0 && <div>
     <Button type="button" variant="ghost" size="sm" className="h-7 px-1 text-xs text-muted-foreground" aria-expanded={lookupsOpen} onClick={() => setLookupsOpen(!lookupsOpen)}>{lookupsOpen ? "Hide lookup details" : "Show lookup details"} ({lookups.length})</Button>
     {lookupsOpen && <div className="mt-2 space-y-3 border-l pl-3 text-sm">{lookups.map((card, index) => <div key={index}>
@@ -1005,7 +1021,7 @@ function ConversationContent() {
                 const narrative = <AssistantMessageContent content={message.content} />;
                 const content = clarifications.some(view => view.incomplete || (view.purchasing && message.content === view.question)) ? null : reviewFirst && message.content ? <details className="mt-2 text-sm"><summary className="cursor-pointer font-medium">Full assistant response</summary>{narrative}</details> : narrative;
                 return <article key={message.id} className="max-w-3xl">{!reviewFirst && content}<ResultCards cards={message.structuredCards ?? []} presentation={message.presentation} responseState={message.responseState} context={context} conversationId={activeConversationId} narrativeContent={message.content}
-                  onCancelPlan={(planId, expectedPlanVersion) => cancelPlan.mutateAsync({ planId, expectedPlanVersion })} onConfirmPlan={confirmQuoteNotePlan} onCreatePlan={createPlanFromProposal} historical={index !== messages.length - 1} executionPlans={restoredExecutionPlans} cancellingPlanId={cancelPlan.isPending ? cancelPlan.variables.planId : undefined} confirmingPlanId={confirmPlan.isPending ? confirmPlan.variables.planId : undefined} diagnosticsEnabled={Boolean(capabilities?.diagnosticsEnabled)} correlationId={message.correlationId} onRetry={previousUserMessage ? () => void retry(previousUserMessage) : undefined} />{reviewFirst && content}<time className="mt-2 block text-[11px] text-muted-foreground">{new Date(message.createdAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</time><TurnElapsed timing={turnTimings?.[`${activeConversationId}:${message.id}`]} /></article>;
+                  onCancelPlan={(planId, expectedPlanVersion) => cancelPlan.mutateAsync({ planId, expectedPlanVersion })} onConfirmPlan={confirmQuoteNotePlan} onCreatePlan={createPlanFromProposal} historical={index !== messages.length - 1} executionPlans={restoredExecutionPlans} cancellingPlanId={cancelPlan.isPending ? cancelPlan.variables.planId : undefined} confirmingPlanId={confirmPlan.isPending ? confirmPlan.variables.planId : undefined} diagnosticsEnabled={Boolean(capabilities?.diagnosticsEnabled)} correlationId={message.correlationId} onRetry={previousUserMessage ? () => void retry(previousUserMessage) : undefined} />{reviewFirst && content}<div className="mt-2 flex flex-wrap items-start gap-x-2 gap-y-1"><time className="text-[11px] text-muted-foreground">{new Date(message.createdAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</time><TurnElapsed timing={turnTimings?.[`${activeConversationId}:${message.id}`]} /><AssistantReplySources cards={message.structuredCards ?? []} /></div></article>;
               })}
               <AssistantWorkingIndicator active={assistantWorking.active} label={visibleTurn?.loadingReply ? 'Loading saved reply…' : assistantWorking.label} startedAt={visibleTurn?.startedAt} />
               {visibleTurnNotice ? <p role="status" className="rounded-md border border-destructive/30 bg-destructive/5 p-3 text-sm text-destructive">{visibleTurnNotice}<TurnElapsed timing={turnNotice?.timing} /></p> : null}
