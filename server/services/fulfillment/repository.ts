@@ -813,6 +813,7 @@ export class ShipmentRepo {
   }
 
   async markShipped(orgId: string, shipmentId: string, actorUserId?: string | null, options: { clientRequestId?: string; requireProductionComplete?: boolean; expectedUpdatedAt?: string } = {}) {
+    let notificationDueAt: Date | null = null;
     const ship = () => this.dbInstance.transaction(async (tx) => {
       await tx.execute(sql`
         SELECT ${shipments.id}
@@ -1009,7 +1010,8 @@ export class ShipmentRepo {
       await consumePhysicalReadyQuantities(tx, orgId, draftByLineItem);
       for (const orderId of affectedOrderIds) {
         await this.syncShipOrderFulfillmentStatus(tx, orgId, orderId);
-        await new FulfillmentDashboardRepo(tx as any).reconcileOperationalCompletion(orgId, orderId, tx as any, actorUserId);
+        const completion = await new FulfillmentDashboardRepo(tx as any).reconcileOperationalCompletion(orgId, orderId, tx as any, actorUserId);
+        if ('notificationDueAt' in completion && completion.notificationDueAt) notificationDueAt = completion.notificationDueAt;
       }
 
       return { ok: true as const, shipment: updated, repackSourceId: shipment.repackSourceId };
@@ -1017,7 +1019,15 @@ export class ShipmentRepo {
     // PostgreSQL rolls back a deadlock victim's entire transaction. Retry only
     // that confirmed failure, never validation or an ambiguous commit error.
     for (let attempt = 1; ; attempt += 1) {
-      try { return await ship(); }
+      notificationDueAt = null;
+      try {
+        const result = await ship();
+        if (notificationDueAt) {
+          const { wakeBulkInvoiceEmailQueueWorker } = await import('../invoiceBulkEmailQueue.service');
+          wakeBulkInvoiceEmailQueueWorker();
+        }
+        return result;
+      }
       catch (error) {
         let databaseError: any = error;
         const seen = new Set<unknown>();
@@ -1573,7 +1583,8 @@ export class PickupRepo {
     requireProductionComplete?: boolean;
     expectedReadyByLine?: Record<string, number>;
   }, actorUserId?: string | null) {
-    return this.dbInstance.transaction(async (tx) => {
+    let notificationDueAt: Date | null = null;
+    const result = await this.dbInstance.transaction(async (tx) => {
       const [ticket] = await tx.select().from(pickupTickets).where(and(
         eq(pickupTickets.id, ticketId), eq(pickupTickets.organizationId, orgId),
       )).limit(1);
@@ -1699,9 +1710,15 @@ export class PickupRepo {
       await tx.insert(fulfillmentEvents).values({ organizationId: orgId, actorUserId: safeActorUserId, entityType: 'PICKUP_TICKET', entityId: ticketId,
         eventType: 'PICKUP_HANDOFF_RECORDED', payloadJson: { handoffId: handoff.id, itemCount: requested.size, terminal: allFulfilled, ...(travelerContext ? { travelerContext: { ...travelerContext, pickupHandoffId: handoff.id } } : {}) } });
       await consumePhysicalReadyQuantities(tx, orgId, requested);
-      await new FulfillmentDashboardRepo(tx as any).reconcileOperationalCompletion(orgId, ticket.orderId, tx as any, actorUserId);
+      const completion = await new FulfillmentDashboardRepo(tx as any).reconcileOperationalCompletion(orgId, ticket.orderId, tx as any, actorUserId);
+      if ('notificationDueAt' in completion) notificationDueAt = completion.notificationDueAt ?? null;
       return { ok: true as const, ticket: updatedTicket, handoff, terminal: allFulfilled };
     });
+    if (notificationDueAt) {
+      const { wakeBulkInvoiceEmailQueueWorker } = await import('../invoiceBulkEmailQueue.service');
+      wakeBulkInvoiceEmailQueueWorker();
+    }
+    return result;
   }
 
   async markPickedUp(orgId: string, ticketId: string, actorUserId?: string | null) {
@@ -2049,10 +2066,10 @@ export class FulfillmentDashboardRepo {
           source: 'canonical_fulfillment_quantities', financialStateChanged: false },
       });
     }
-    await synchronizeCompletedProductionBulletInTransaction(executor, {
+    const completion = await synchronizeCompletedProductionBulletInTransaction(executor, {
       organizationId: orgId, orderId, actorUserId, reason: 'Canonical fulfillment completed the Order', source: 'fulfillment_completion',
     });
-    return { complete: true as const, order: { ...order, ...patch } };
+    return { complete: true as const, order: { ...order, ...patch }, notificationDueAt: 'notificationDueAt' in completion ? completion.notificationDueAt ?? null : null };
   }
 
   /**

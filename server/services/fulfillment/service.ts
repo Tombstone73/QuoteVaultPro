@@ -311,6 +311,7 @@ export class FulfillmentService {
     ].filter(Boolean).join(' ');
 
     const now = new Date();
+    let notificationDueAt: Date | null = null;
     const reconciliation = await this.dbInstance.transaction(async (tx) => {
       await lockOrderProductionOverrideLines(tx, orgId, input.orderId);
       const [lockedOrder] = await tx
@@ -351,10 +352,11 @@ export class FulfillmentService {
       // Recheck under the parent/line locks: concurrent retries must not append
       // another event or audit after the first transaction consumes the work.
       if (result.allocations.length === 0 && !result.completedFulfillmentJobIds?.length && parentComplete) {
-        await synchronizeCompletedProductionBulletInTransaction(tx, {
+        const completion = await synchronizeCompletedProductionBulletInTransaction(tx, {
           organizationId: orgId, orderId: input.orderId, actorUserId: input.actorUserId,
           actorUserName: input.actorUserName, reason: 'Close Job Override completed the Order', source: 'close_job_override',
         });
+        if ('notificationDueAt' in completion) notificationDueAt = completion.notificationDueAt ?? null;
         return { ...result, alreadyCompleted: true };
       }
       const safeActorUserId = await resolveExistingActorUserId(tx, input.actorUserId);
@@ -416,12 +418,18 @@ export class FulfillmentService {
           billingAutomationSuppressed: true,
         },
       } as any);
-      await synchronizeCompletedProductionBulletInTransaction(tx, {
+      const completion = await synchronizeCompletedProductionBulletInTransaction(tx, {
         organizationId: orgId, orderId: input.orderId, actorUserId: input.actorUserId,
         actorUserName: input.actorUserName, reason: 'Close Job Override completed the Order', source: 'close_job_override',
       });
+      if ('notificationDueAt' in completion) notificationDueAt = completion.notificationDueAt ?? null;
       return { ...result, alreadyCompleted: false };
     });
+
+    if (notificationDueAt) {
+      const { wakeBulkInvoiceEmailQueueWorker } = await import('../invoiceBulkEmailQueue.service');
+      wakeBulkInvoiceEmailQueueWorker();
+    }
 
     await this.reconcileOrderAutoCloseAfterFulfillment(orgId, input.orderId, input.actorUserId, 'historical_fulfillment_reconciliation', {
       sourceInvoiceId: input.sourceInvoiceId ?? null,

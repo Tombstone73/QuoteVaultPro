@@ -22,7 +22,7 @@ import { assertStripeServerConfig } from "./lib/stripe";
 import { getQuickBooksSyncStabilityWindowMs, listQuickBooksConnectedOrganizationIds, runQuickBooksSyncWorkerForOrg } from "./services/quickbooksSyncQueueWorker";
 import { isWorkerEnabled, logWorkerStatus, getWorkerIntervalOverride, logWorkerTick } from "./workers/workerGates";
 import { runInvoiceReminderJob } from "./invoiceReminderJob";
-import { runBulkInvoiceEmailQueueWorker } from "./services/invoiceBulkEmailQueue.service";
+import { startBulkInvoiceEmailQueueWorker } from "./services/invoiceBulkEmailQueue.service";
 import { reconcilePendingStripeObservations } from "./services/stripePaymentReconciliationService";
 import { runMigrations } from "./runMigrations";
 import { getAllowedCorsOrigins, getRuntimeConfigLogLine } from "./lib/appRuntimeConfig";
@@ -390,35 +390,24 @@ process.on('uncaughtException', (error) => {
       // in production by default, but remains off in non-production unless an
       // operator explicitly enables WORKER_BULK_INVOICE_EMAILS_ENABLED.
       const bulkInvoiceEmailEnabled = isWorkerEnabled('BULK_INVOICE_EMAILS', true);
-      const bulkInvoiceEmailInterval = getWorkerIntervalOverride(
+      const bulkInvoiceEmailActiveInterval = getWorkerIntervalOverride(
         'BULK_INVOICE_EMAILS',
         60_000,
         60_000,
       );
+      const bulkInvoiceEmailRecoveryInterval = Math.max(5 * 60_000, getWorkerIntervalOverride(
+        'BULK_INVOICE_EMAIL_RECOVERY',
+        30 * 60_000,
+        30 * 60_000,
+      ));
       logWorkerStatus(
         'Bulk Invoice Email',
         bulkInvoiceEmailEnabled,
-        bulkInvoiceEmailEnabled ? bulkInvoiceEmailInterval : undefined,
+        bulkInvoiceEmailEnabled ? bulkInvoiceEmailRecoveryInterval : undefined,
+        bulkInvoiceEmailEnabled ? `recovery; active spacing ${Math.round(bulkInvoiceEmailActiveInterval / 1000)}s; enqueue wakeups enabled` : undefined,
       );
       if (bulkInvoiceEmailEnabled) {
-        const runBulkInvoiceEmailTick = async () => {
-          const tickStart = Date.now();
-          try {
-            const summary = await runBulkInvoiceEmailQueueWorker();
-            if (summary.processed > 0) {
-              console.log(`[BulkInvoiceEmailTick] processed=${summary.processed} sent=${summary.sent} failed=${summary.failed}`);
-            }
-            logWorkerTick('bulk_invoice_emails', Date.now() - tickStart, summary.processed);
-          } catch (error) {
-            console.error('[BulkInvoiceEmailTick] Unexpected error:', error);
-          }
-        };
-        const bulkInvoiceEmailTimer = setInterval(runBulkInvoiceEmailTick, bulkInvoiceEmailInterval);
-        bulkInvoiceEmailTimer.unref?.();
-        // Do not leave a just-queued invoice waiting for the first polling
-        // interval after a deploy or restart. The worker itself prevents
-        // overlapping ticks and only processes durably-claimed jobs.
-        void runBulkInvoiceEmailTick();
+        startBulkInvoiceEmailQueueWorker(bulkInvoiceEmailRecoveryInterval, bulkInvoiceEmailActiveInterval);
       }
 
       const trackingEnabled = isWorkerEnabled('SHIPMENT_TRACKING', false);
@@ -492,19 +481,35 @@ process.on('uncaughtException', (error) => {
       const paymentReconciliationEnabled = isWorkerEnabled('PAYMENT_RECONCILIATION', true);
       const paymentReconciliationInterval = getWorkerIntervalOverride(
         'PAYMENT_RECONCILIATION',
-        60 * 1000,
-        5 * 60 * 1000,
+        30 * 60 * 1000,
+        30 * 60 * 1000,
       );
       logWorkerStatus('Payment Reconciliation', paymentReconciliationEnabled, paymentReconciliationEnabled ? paymentReconciliationInterval : undefined);
       if (paymentReconciliationEnabled) {
+        let paymentReconciliationRunning = false;
         const runPaymentReconciliation = async () => {
+          if (paymentReconciliationRunning) return;
+          paymentReconciliationRunning = true;
           const tickStart = Date.now();
           try {
-            const summary = await reconcilePendingStripeObservations();
-            if (summary.processed || summary.failed) console.log(`[PaymentReconciliationTick] processed=${summary.processed} failed=${summary.failed}`);
-            logWorkerTick('payment_reconciliation', Date.now() - tickStart, summary.processed + summary.failed);
+            let processed = 0;
+            let failed = 0;
+            const failedEventIds: string[] = [];
+            // Drain a recovered backlog without turning an empty queue into a
+            // short-interval poll. Persistent failures remain for the next sweep.
+            for (let batch = 0; batch < 20; batch += 1) {
+              const summary = await reconcilePendingStripeObservations(50, failedEventIds);
+              processed += summary.processed;
+              failed += summary.failed;
+              failedEventIds.push(...summary.failedEventIds);
+              if (summary.scanned < 50) break;
+            }
+            if (processed || failed) console.log(`[PaymentReconciliationTick] processed=${processed} failed=${failed}`);
+            logWorkerTick('payment_reconciliation', Date.now() - tickStart, processed + failed);
           } catch (error) {
             console.error('[PaymentReconciliationTick] Unexpected error:', error);
+          } finally {
+            paymentReconciliationRunning = false;
           }
         };
         void runPaymentReconciliation();

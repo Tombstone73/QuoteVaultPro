@@ -93,7 +93,7 @@ describe("idle compute worker defaults", () => {
     const settingsSource = fs.readFileSync(path.join(process.cwd(), "client/src/pages/settings/integrations.tsx"), "utf8");
 
     expect(routeSource).toContain("app.post('/api/integrations/quickbooks/flush'");
-    expect(routeSource).toContain("ignoreStabilityWindow: force");
+    expect(routeSource).toContain("ignoreStabilityWindow: false");
     expect(settingsSource).toContain("fetch('/api/integrations/quickbooks/flush'");
     expect(settingsSource).toContain("Sync now");
   });

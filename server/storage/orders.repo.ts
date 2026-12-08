@@ -1711,6 +1711,7 @@ export class OrdersRepository {
             return serializeOrderBusinessDate(value);
         };
 
+        let notificationDueAt: Date | null = null;
         const created = await this.dbInstance.transaction(async (tx) => {
             const deadlineFields = await normalizeDeadlineFields(organizationId, data, null, tx);
             const inheritedJobNumber = Number(data.jobNumber);
@@ -1806,7 +1807,7 @@ export class OrdersRepository {
                     changedByUserId: data.createdByUserId, reason: "Initial order status",
                 }).returning({ id: orderStatusEvents.id });
                 const { scheduleOrderStatusNotifications } = await import("../services/orderStatusNotifications");
-                await scheduleOrderStatusNotifications(tx, organizationId, order.id, event.id);
+                notificationDueAt = await scheduleOrderStatusNotifications(tx, organizationId, order.id, event.id);
             }
 
             // If this order is being created from a quote, carry forward quote-level (non-line-item) attachments.
@@ -2039,6 +2040,11 @@ export class OrdersRepository {
             if (isDocumentNumberUniqueViolation(error)) throw toDocumentNumberConflictError(error);
             throw error;
         });
+
+        if (notificationDueAt) {
+            const { wakeBulkInvoiceEmailQueueWorker } = await import("../services/invoiceBulkEmailQueue.service");
+            wakeBulkInvoiceEmailQueueWorker();
+        }
 
         // Auto-create legacy job records only when the caller did not explicitly
         // defer production intake. Deferred orders retain their canonical line

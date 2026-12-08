@@ -63,22 +63,22 @@ function allowed(pill: typeof orderStatusPills.$inferSelect, kind: StatusNotific
 }
 
 /** Called only by live transition writers, inside the transaction that persisted the status event. */
-export async function scheduleOrderStatusNotifications(tx: Transaction, organizationId: string, orderId: string, eventId: string) {
+export async function scheduleOrderStatusNotifications(tx: Transaction, organizationId: string, orderId: string, eventId: string): Promise<Date | null> {
   const [order] = await tx.select().from(orders).where(orderScope(organizationId, orderId)).for("update");
-  if (!order?.statusPillId || order.statusNotificationEventId === eventId) return;
+  if (!order?.statusPillId || order.statusNotificationEventId === eventId) return null;
   const [event] = await tx.update(orderStatusEvents).set({ notificationEvaluated: true }).where(and(
     eq(orderStatusEvents.organizationId, organizationId), eq(orderStatusEvents.orderId, orderId),
     eq(orderStatusEvents.id, eventId), eq(orderStatusEvents.toStatusPillId, order.statusPillId),
     eq(orderStatusEvents.eventType, "status_pill_changed"),
     eq(orderStatusEvents.notificationEvaluated, false),
   )).returning();
-  if (!event || event.fromStatusPillId === event.toStatusPillId) return;
+  if (!event || event.fromStatusPillId === event.toStatusPillId) return null;
   const [pill] = await tx.select().from(orderStatusPills).where(and(
     eq(orderStatusPills.organizationId, organizationId), eq(orderStatusPills.id, order.statusPillId),
   )).for("share");
-  if (!pill) return;
+  if (!pill) return null;
   const parsed = statusNotificationRulesSchema.safeParse(pill.notificationRules);
-  if (!parsed.success) return;
+  if (!parsed.success) return null;
   const campaignKey = `order-status:${eventId}`;
   const jobs: Omit<typeof invoiceEmailDeliveryJobs.$inferInsert, "campaignId">[] = [];
   for (const kind of statusNotificationKinds) {
@@ -99,15 +99,16 @@ export async function scheduleOrderStatusNotifications(tx: Transaction, organiza
       });
     }
   }
-  if (!jobs.length) return;
+  if (!jobs.length) return null;
   const [campaign] = await tx.insert(invoiceEmailCampaigns).values({
     organizationId, idempotencyKey: campaignKey, requestedInvoiceIds: [],
     selectedInvoiceCount: 0, skippedInvoiceCount: 0, recipientGroupCount: jobs.length,
     metadata: { source: "order_status" },
   }).onConflictDoNothing().returning({ id: invoiceEmailCampaigns.id });
-  if (!campaign) return;
+  if (!campaign) return null;
   await tx.insert(invoiceEmailDeliveryJobs).values(jobs.map(job => ({ ...job, campaignId: campaign.id })));
   await tx.update(orders).set({ statusNotificationEventId: eventId }).where(orderScope(organizationId, orderId));
+  return new Date(Math.min(...jobs.map(job => job.availableAt!.getTime())));
 }
 
 export async function updateOrderStatusNotificationRules(organizationId: string, pillId: string, rules: StatusNotificationRules) {

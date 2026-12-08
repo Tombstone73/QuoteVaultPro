@@ -137,16 +137,16 @@ export async function synchronizeCompletedProductionBulletInTransaction(executor
     reason: input.reason, metadata: { productionBulletSource: input.source, canonicalProductionObligations: evidence.productionObligations },
     stateScope: evidence.state as 'production_complete' | 'closed',
   })).returning({ id: orderStatusEvents.id });
-  if (!input.historicalOnly && input.source !== 'explicit_reconciliation') {
-    await scheduleOrderStatusNotifications(executor, input.organizationId, input.orderId, event.id);
-  }
+  const notificationDueAt = !input.historicalOnly && input.source !== 'explicit_reconciliation'
+    ? await scheduleOrderStatusNotifications(executor, input.organizationId, input.orderId, event.id)
+    : null;
   await executor.insert(orderAuditLog).values({
     orderId: input.orderId, userId: input.actorUserId ?? null, userName: input.actorUserName || 'System',
     actionType: 'status_pill_changed', fromStatus: evidence.currentPillValue || '(none)', toStatus: target.name,
     note: `Production bullet synchronized to ${target.name} after canonical completion.`,
     metadata: { source: input.source, eventId: event.id, previousPillKey: evidence.currentPillKey, productionObligations: evidence.productionObligations },
   });
-  return { changed: true, evidence, eventId: event.id, statusPillId: target.id };
+  return { changed: true, evidence, eventId: event.id, statusPillId: target.id, notificationDueAt };
 }
 
 /** Explicit historical repair. One named Order per call; no startup or bulk apply path. */

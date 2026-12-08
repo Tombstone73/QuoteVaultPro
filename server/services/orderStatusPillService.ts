@@ -491,9 +491,14 @@ export async function assignOrderStatusPill(args: {
       }))
       .returning({ id: orderStatusEvents.id });
     if (!event) throw new Error('Failed to record status pill change event');
-    await scheduleOrderStatusNotifications(tx, organizationId, orderId, event.id);
-    return { ...context, eventId: event.id, blocked: false };
+    const notificationDueAt = await scheduleOrderStatusNotifications(tx, organizationId, orderId, event.id);
+    return { ...context, eventId: event.id, blocked: false, notificationDueAt };
   });
+
+  if ('notificationDueAt' in change && change.notificationDueAt) {
+    const { wakeBulkInvoiceEmailQueueWorker } = await import('./invoiceBulkEmailQueue.service');
+    wakeBulkInvoiceEmailQueueWorker();
+  }
 
   const { previousPill, targetPill, currentState, previousPillValue, nextPillValue, shouldScheduleProductionJobs } = change;
   if (change.blocked) return { eventId: null, statusPill: previousPill ?? null, openCountChanged: false };

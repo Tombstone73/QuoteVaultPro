@@ -21,6 +21,7 @@ export async function reconcileOrderAutoClose(input: {
   source: string;
   metadata?: Record<string, unknown>;
 }): Promise<OrderAutoCloseResult> {
+  let notificationDueAt: Date | null = null;
   const result = await db.transaction(async (tx) => {
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`order-auto-close:${input.organizationId}:${input.orderId}`}))`);
     const [order] = await tx.select({
@@ -42,6 +43,7 @@ export async function reconcileOrderAutoClose(input: {
       const repository = new FulfillmentDashboardRepo(tx as any);
       const operational = await repository.reconcileOperationalCompletion(input.organizationId, input.orderId, tx as any, input.actorUserId);
       if (!operational.complete) return { action: 'not_eligible', reason: 'OPERATIONAL_COMPLETION_REQUIRED' } as const;
+      notificationDueAt = operational.notificationDueAt ?? null;
       Object.assign(order, operational.order);
     }
 
@@ -107,6 +109,11 @@ export async function reconcileOrderAutoClose(input: {
     } as any);
     return decision;
   });
+
+  if (notificationDueAt) {
+    const { wakeBulkInvoiceEmailQueueWorker } = await import('./invoiceBulkEmailQueue.service');
+    wakeBulkInvoiceEmailQueueWorker();
+  }
 
   if (result.action === "closed") {
     const { applyWorkflowStatusPillFailSoft } = await import("./workflowStatusPillService");
