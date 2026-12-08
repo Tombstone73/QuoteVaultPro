@@ -1338,7 +1338,7 @@ export class QuotesRepository {
             updateData.overridePriceCents = null;
         } else if (hasExplicitPriceOverride) {
             const overridePatch = buildQuoteLineItemPriceOverridePersistencePatch({
-                existingLineItem: currentLineItem as any,
+                existingLineItem: { ...currentLineItem, specsJson: updateData.specsJson ?? currentLineItem.specsJson },
                 incomingUpdate: lineItem as any,
             });
             updateData.specsJson = overridePatch.specsJson;

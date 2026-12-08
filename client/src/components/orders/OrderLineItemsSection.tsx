@@ -1,3 +1,4 @@
+import { customLineTitle } from "@shared/lineItemTitle";
 import { useWorkspaceDom } from "@/contexts/WorkspaceContext";
 import { productionItemLink, prepressItemLink } from "@shared/productionItemLocation";
 import { LineCreateSubmitGuard } from "@/lib/lineCreateIntent";
@@ -1104,6 +1105,16 @@ export const OrderLineItemsSection = forwardRef<OrderLineItemsSectionHandle, Ord
     };
   }, [activeLineItems]);
 
+  const [pendingTitles, setPendingTitles] = useState<Record<string, string>>({});
+  const [duplicateId, setDuplicateId] = useState<string | null>(null);
+  const titlesDirty = Object.keys(pendingTitles).length > 0;
+  const setLineTitle = (item: OrderLineItem, value: string) => {
+    setPendingTitles(current => {
+      const next = { ...current, [item.id]: value.trim() };
+      if (next[item.id] === customLineTitle(item.specsJson)) delete next[item.id];
+      return next;
+    });
+  };
   const [orderedKeys, setOrderedKeys] = useState<string[]>([]);
 
   useEffect(() => {
@@ -2202,8 +2213,8 @@ export const OrderLineItemsSection = forwardRef<OrderLineItemsSectionHandle, Ord
   // Surface unsaved line item state to the parent order editor so it can guard
   // navigation and block Save Order until the open line item is saved.
   useEffect(() => {
-    onDirtyStateChange?.(isDirty);
-  }, [isDirty, onDirtyStateChange]);
+    onDirtyStateChange?.(isDirty || titlesDirty);
+  }, [isDirty, titlesDirty, onDirtyStateChange]);
 
   useEffect(() => {
     return () => onDirtyStateChange?.(false);
@@ -2813,10 +2824,34 @@ export const OrderLineItemsSection = forwardRef<OrderLineItemsSectionHandle, Ord
     }
   };
 
+  // Collapsed rows may have pending names as well as the open row's configuration.
+  const saveLineChanges = async (onlyId?: string) => {
+    if (isDirty && expandedItem && (!onlyId || onlyId === expandedItem.id)) {
+      const result = await saveExpandedLineItem({ silent: !onlyId });
+      if (!result.saved) return result;
+    }
+    try {
+      for (const [id, customTitle] of Object.entries(pendingTitles)) {
+        if (onlyId && id !== onlyId) continue;
+        const saved = await updateLineItemSilent.mutateAsync({ id, data: { customTitle } });
+        if (saved.updatedAt) workflowEditVersionRef.current[id] = saved.updatedAt;
+        setPendingTitles(current => {
+          if (current[id] !== customTitle) return current;
+          const next = { ...current };
+          delete next[id];
+          return next;
+        });
+      }
+      return { saved: true };
+    } catch (error) {
+      return { saved: false, error: error instanceof Error ? error.message : "Could not save the line name." };
+    }
+  };
+
   // Button handler — fire-and-forget targeted save of the open line item.
   const handleSaveItem = () => {
     const lineItemId = expandedItem?.id;
-    void saveExpandedLineItem().then((result) => {
+    void saveLineChanges(lineItemId).then((result) => {
       if (lineItemId && !result.saved && result.error && result.error !== "Complete required product options before saving.") {
         setRoutingSaveError({ lineItemId, message: result.error });
       }
@@ -2852,17 +2887,22 @@ export const OrderLineItemsSection = forwardRef<OrderLineItemsSectionHandle, Ord
   // Imperative API for the parent's Save Order orchestration. Recreated each
   // render so it always closes over the latest draft state / dirty flag.
   useImperativeHandle(ref, () => ({
-    saveDirtyLineItem: async () => {
-      if (!isDirty || !expandedItem) return { saved: true };
-      return saveExpandedLineItem({ silent: true });
-    },
+    saveDirtyLineItem: () => saveLineChanges(),
     getDirtyDiagnostics: () => lineItemDirtyDiagnostics,
   }));
 
   const handleDuplicateItem = async (item: OrderLineItem) => lineCreateGuard.current.run(async () => {
     try {
       const payload = buildOrderLineItemDuplicatePayload(item);
-      await createLineItem.mutateAsync(payload);
+      const created = await createLineItem.mutateAsync({
+        ...payload,
+        ...(Object.hasOwn(pendingTitles, item.id) ? {
+          specsJson: { ...(payload.specsJson as Record<string, unknown>), customTitle: pendingTitles[item.id] },
+        } : {}),
+        ...(item.parentLineItemId ? { parentLineItemId: item.parentLineItemId } : {}),
+      });
+      const copyId = created?.data?.id ?? created?.id;
+      if (copyId) { setDuplicateId(copyId); setExpandedId(copyId); }
       if (onAfterLineItemsChange) {
         await onAfterLineItemsChange();
       }
@@ -2877,6 +2917,11 @@ export const OrderLineItemsSection = forwardRef<OrderLineItemsSectionHandle, Ord
     try {
       await deleteLineItem.mutateAsync(itemId);
       deleted = true;
+      setPendingTitles(current => {
+        const next = { ...current };
+        delete next[itemId];
+        return next;
+      });
       setSelectedForProduction((current) => {
         if (!current.has(itemId)) return current;
         const next = new Set(current);
@@ -3555,6 +3600,9 @@ export const OrderLineItemsSection = forwardRef<OrderLineItemsSectionHandle, Ord
                                   setExpandedId(itemKey);
                                 }}
                                 title={productName}
+                                customTitle={pendingTitles[item.id] ?? customLineTitle(item.specsJson)}
+                                onTitleChange={readOnly ? undefined : value => setLineTitle(item, value)}
+                                revealHeading={item.id === duplicateId}
                                 lineLabel={`Line ${lineNumber}`}
                                 sizeLabel={formatLineItemMeasurementLabel(productForPolicy, item.width, item.height)}
                                 qtyLabel={`Qty ${item.quantity || 0}`}
@@ -4443,7 +4491,7 @@ export const OrderLineItemsSection = forwardRef<OrderLineItemsSectionHandle, Ord
                                 compactExpandedLayout={true}
                                 fulfillmentOnly={fulfillmentOnly}
                                 serviceFee={serviceFee}
-                                isDirty={isExpanded && expandedItem && expandedItem.id === item.id ? isDirty : false}
+                                isDirty={isExpanded && (isDirty || Object.hasOwn(pendingTitles, item.id))}
                                 isSaving={savingItemId === item.id}
                                 isSaved={!isDirty && (savedItemId === item.id || designBriefSavedAt === item.id)}
                                 onSave={readOnly ? undefined : handleSaveItem}

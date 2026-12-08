@@ -7438,6 +7438,19 @@ export async function registerOrderRoutes(
             const schedule=shouldAutoScheduleCreatedOrderLineItem({duplicateSourceLineItemId,isServiceFee:routing.isServiceFee,sendToProductionDefault:ptRow?.sendToProductionDefault===true,workflowState:routing.workflowState});
             const details={orderId:order.id,productId:productForMeasurement.id,productName:productForMeasurement.name,description:lineItemData.description,quantity:lineItemData.quantity,physicalDimensions,treeVersion:productTree.id,price:effectivePricing,routing,design:persistedDesignSnapshot,autoSchedule:schedule,request:body};
             return {details,async apply(tx:StaffOperationTransaction){
+              if (duplicateSourceLineItemId) {
+                const siblings = await tx.select({ id: orderLineItems.id, sortOrder: orderLineItems.sortOrder })
+                  .from(orderLineItems).where(eq(orderLineItems.orderId, String(lineItemData.orderId)))
+                  .orderBy(asc(orderLineItems.sortOrder), asc(orderLineItems.createdAt), asc(orderLineItems.id)).for("update");
+                const sourceIndex = siblings.findIndex(line => line.id === duplicateSourceLineItemId);
+                if (sourceIndex < 0) throw new Error("Duplicate source is no longer available.");
+                lineItemData.sortOrder = sourceIndex + 1;
+                for (let index = 0; index < siblings.length; index++) {
+                  const line = siblings[index];
+                  const sortOrder = index <= sourceIndex ? index : index + 1;
+                  if (line.sortOrder !== sortOrder) await tx.update(orderLineItems).set({ sortOrder }).where(eq(orderLineItems.id, line.id));
+                }
+              }
               const createdLineItem = await new OrdersRepository(tx).createOrderLineItem({
                 ...lineItemData,
                 ...(pricingResult.pbv2TreeVersionId
@@ -8250,7 +8263,7 @@ export async function registerOrderRoutes(
     async function prepareLineEdit(organizationId:string,userId:string,lineItemId:string,body:Record<string,any>,executor?:StaffOperationTransaction){
             const runner=executor??db;
             const parsed = updateOrderLineItemSchema.parse({ ...body,id:lineItemId });
-            const { pbv2ExplicitSelections, pbv2Env, expectedUpdatedAt, ...lineItemData } = parsed as any;
+            const { pbv2ExplicitSelections, pbv2Env, expectedUpdatedAt, customTitle, ...lineItemData } = parsed as any;
             const {
                 id,
                 workflowState: _ignoredWorkflowState,
@@ -8560,11 +8573,11 @@ export async function registerOrderRoutes(
             // The line write and financial fan-out are one commercial
             // boundary.  Do not let the browser, a refresh, or a later PDF/QB
             // action repair an Invoice after an Order edit has committed.
-            return {organizationId,userId,lineItemId,updateData,expectedUpdatedAt,ownership,oldLineItem,activeJob,isActiveOperationalEdit,isCompletedLineItem,historicalDependencyTypes,submittedFields,hasRoutingChange,shouldReconcileProofGateRemoval,retireUnstartedPrepress,routingTargetState,requestUnstartedPrepress,proofApprovalManualOverride,oldLineItemWorkflowState,productIdChanged};
+            return {organizationId,userId,lineItemId,updateData,customTitle,expectedUpdatedAt,ownership,oldLineItem,activeJob,isActiveOperationalEdit,isCompletedLineItem,historicalDependencyTypes,submittedFields,hasRoutingChange,shouldReconcileProofGateRemoval,retireUnstartedPrepress,routingTargetState,requestUnstartedPrepress,proofApprovalManualOverride,oldLineItemWorkflowState,productIdChanged};
     }
     type PreparedLineEdit=Awaited<ReturnType<typeof prepareLineEdit>>;
     async function writeLineEdit(tx:StaffOperationTransaction,plan:PreparedLineEdit,userName:string|null){
-        const {organizationId,userId,lineItemId,updateData,expectedUpdatedAt,oldLineItem,activeJob,hasRoutingChange,shouldReconcileProofGateRemoval,retireUnstartedPrepress,routingTargetState,requestUnstartedPrepress,proofApprovalManualOverride,oldLineItemWorkflowState}=plan;
+        const {organizationId,userId,lineItemId,updateData,customTitle,expectedUpdatedAt,oldLineItem,activeJob,hasRoutingChange,shouldReconcileProofGateRemoval,retireUnstartedPrepress,routingTargetState,requestUnstartedPrepress,proofApprovalManualOverride,oldLineItemWorkflowState}=plan;
                 let prepressReturnWorkflow: Awaited<ReturnType<typeof canonicalPrepressOperations.requestUnstartedLineInTransaction>> | undefined;
                 let withdrawalWorkflow: Awaited<ReturnType<typeof transitionLineItemWorkflowState>> | undefined;
                 if (hasRoutingChange || expectedUpdatedAt) {
@@ -8579,6 +8592,16 @@ export async function registerOrderRoutes(
                             statusCode: 409, code: "ROUTING_STALE_STATE",
                         });
                     }
+                }
+                // Merge a title-only patch against the stored JSON in the line write.
+                // Other editor metadata and price snapshots can change independently.
+                if (customTitle !== undefined) {
+                    const specs = updateData.specsJson === undefined
+                        ? sql`coalesce(${orderLineItems.specsJson}, '{}'::jsonb)`
+                        : sql`${JSON.stringify(updateData.specsJson ?? {})}::jsonb`;
+                    updateData.specsJson = customTitle
+                        ? sql`jsonb_set(${specs}, '{customTitle}', to_jsonb(${customTitle}::text))`
+                        : sql`(${specs} - 'customTitle')`;
                 }
                 // Keep the optimistic version distinct even when two saves occur in one millisecond.
                 const returnCurrentLine = async () => {

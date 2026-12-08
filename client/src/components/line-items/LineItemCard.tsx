@@ -1,5 +1,5 @@
 import { useWorkspaceFieldId } from "@/contexts/WorkspaceContext";
-import { type FocusEvent, type InputHTMLAttributes, ReactNode, useEffect, useMemo, useState } from "react";
+import { useRef, type FocusEvent, type InputHTMLAttributes, ReactNode, useEffect, useMemo, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -17,7 +17,7 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/component
 import { Input } from "@/components/ui/input";
 import { Separator } from "@/components/ui/separator";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
-import { Bug, ChevronRight, CircleHelp, Copy, GripVertical, History, Loader2, Minus, Plus, Save, Check, Trash2, Undo2 } from "lucide-react";
+import { Bug, ChevronRight, CircleHelp, Pencil, Copy, GripVertical, History, Loader2, Minus, Plus, Save, Check, Trash2, Undo2 } from "lucide-react";
 import { cn } from "@/lib/utils";
 
 /**
@@ -42,7 +42,11 @@ export type LineItemCardProps = {
   onToggleExpand: () => void;
 
   // Collapsed view data
-  title: string; // Product name
+  title: string; // Default heading
+  customTitle?: string;
+  onTitleChange?: (value: string) => void;
+  revealHeading?: boolean;
+  catalogName?: string;
   lineLabel?: string;
   sizeLabel: string; // e.g., "24\" × 36\""
   qtyLabel: string; // e.g., "Qty 100"
@@ -247,7 +251,7 @@ export function LineItemCard({
   contentId,
   isExpanded,
   onToggleExpand,
-  title,
+  title, customTitle = "", onTitleChange, revealHeading, catalogName,
   lineLabel,
   sizeLabel,
   qtyLabel,
@@ -342,6 +346,12 @@ export function LineItemCard({
   commercialPricingEditable = false,
 }: LineItemCardProps) {
   const fieldId = useWorkspaceFieldId();
+  const headingRef = useRef<HTMLDivElement>(null);
+  const [titleInput, setTitleInput] = useState<string | null>(null);
+  const originalTitle = useRef("");
+  useEffect(() => {
+    if (revealHeading) headingRef.current?.scrollIntoView?.({ block: "nearest" });
+  }, [revealHeading]);
   const nonProductionItem = fulfillmentOnly || serviceFee;
   const hasNote = Boolean(descriptionPreview) && showNoteLabel;
   const hasOverride = Boolean(priceOverride != null);
@@ -947,6 +957,7 @@ export function LineItemCard({
   return (
     <div
       id={fieldId(`line-item-${id}`)}
+      data-line-key={itemKey}
       ref={topAnchorRef}
       tabIndex={-1}
       className={cn("relative rounded-lg border border-border/40 bg-background/30 focus:outline-none", isExpanded && "bg-background/40 border-border/60", containerClassName)}
@@ -984,9 +995,32 @@ export function LineItemCard({
           <div className="flex items-center gap-2 min-w-0">
             {thumbnail}
             <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-1.5 mb-0.5">
+              <div ref={headingRef} className="flex items-center gap-1.5 mb-0.5">
                 {lineLabel ? <span className="shrink-0 text-xs font-semibold text-muted-foreground">{lineLabel}</span> : null}
-                <span className="text-sm font-semibold truncate">{title}</span>
+                {!readOnly && onTitleChange ? (
+                  <span className="min-w-0" onClick={event => event.stopPropagation()} onPointerDown={event => event.stopPropagation()}>
+                    {titleInput === null ? (
+                      <button type="button" className="inline-flex max-w-full items-center gap-1 text-sm font-semibold"
+                        aria-label={`Edit line name: ${customTitle || title}`}
+                        onClick={() => { originalTitle.current = customTitle; setTitleInput(customTitle || title); }}>
+                        <span className="truncate">{customTitle || title}</span><Pencil className="h-3 w-3 shrink-0 text-muted-foreground" />
+                      </button>
+                    ) : (
+                      <input autoFocus data-line-title-input aria-label="Line item name" maxLength={255} className="w-full rounded border bg-background px-1 text-sm font-semibold"
+                        value={titleInput} onChange={event => {
+                          setTitleInput(event.target.value);
+                          onTitleChange(event.target.value);
+                        }} onBlur={() => setTitleInput(null)} onKeyDown={event => {
+                          if (event.nativeEvent.isComposing || !["Enter", "Escape"].includes(event.key)) return;
+                          event.preventDefault();
+                          event.stopPropagation();
+                          if (event.key === "Escape") onTitleChange(originalTitle.current);
+                          setTitleInput(null);
+                          requestAnimationFrame(() => headingRef.current?.querySelector("button")?.focus({ preventScroll: true }));
+                        }} />
+                    )}
+                  </span>
+                ) : <span className="text-sm font-semibold truncate">{customTitle || title}</span>}
                 {badges?.draft && (
                   <Badge variant="secondary" className="text-[10px] py-0 px-1.5 shrink-0">
                     Draft
@@ -1094,6 +1128,7 @@ export function LineItemCard({
       {/* Expanded Editor - When Expanded (edit mode OR view mode) */}
       {isExpanded && (
         <div id={contentId ? fieldId(contentId) : undefined} className="px-3 pb-3">
+          {customTitle && <p className="text-xs text-muted-foreground">Catalog product: {catalogName || title}</p>}
           <div className={cn("rounded-md border border-border/40 bg-muted/20 p-3", !compactExpandedLayout && "min-h-[400px]")}>
             {!compactExpandedLayout && lineLabel ? <div className="mb-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">{lineLabel}</div> : null}
             {!compactExpandedLayout ? commercialControls : null}

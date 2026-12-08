@@ -1,3 +1,4 @@
+import { customLineTitle, withLineTitle } from "@shared/lineItemTitle";
 import { useWorkspaceDom } from "@/contexts/WorkspaceContext";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -69,7 +70,7 @@ type LineItemsSectionProps = {
   onCreateDraftLineItem: (productId: string) => Promise<QuoteLineItemDraft | null>;
   onUpdateLineItem: (itemKey: string, updates: Partial<QuoteLineItemDraft>) => void;
   onSaveLineItem?: (itemKey: string, overrides?: Partial<QuoteLineItemDraft>) => Promise<boolean>;
-  onDuplicateLineItem: (itemKey: string) => void;
+  onDuplicateLineItem: (itemKey: string) => string | void;
   onRemoveLineItem: (itemKey: string) => void;
   onReorderLineItems?: (orderedKeys: string[]) => Promise<{ ok: boolean }>;
   ensureQuoteId?: () => Promise<string>;
@@ -332,6 +333,7 @@ export function LineItemsSection({
   detailPresentation = false,
 }: LineItemsSectionProps) {
   const workspace = useWorkspaceDom();
+  const [duplicateKey, setDuplicateKey] = useState<string | null>(null);
   const queryClient = useQueryClient();
   const { preferences: orgPreferences } = useOrgPreferences();
   const count = lineItems.filter((li) => li.status !== "canceled").length;
@@ -591,6 +593,7 @@ export function LineItemsSection({
         quantity: number;
         notes: string;
         description: string;
+        customTitle: string;
         requiresProofApproval: boolean;
         selectedOptions: any[];
         optionSelectionsJson: any;
@@ -618,6 +621,7 @@ export function LineItemsSection({
 
         // Blur whatever Radix focused (the "Add Product" trigger or similar)
         const active = document.activeElement as HTMLElement | null;
+        if (active?.matches("[data-line-title-input]")) return;
         if (active && active !== document.body && workspace.querySelector(":focus")) {
           active.blur();
         }
@@ -748,6 +752,7 @@ export function LineItemsSection({
       quantity: expandedItem.quantity,
       notes: (expandedItem.specsJson as any)?.notes || expandedItem.notes || "",
       description: expandedItem.description || "",
+      customTitle: customLineTitle(expandedItem.specsJson),
       requiresProofApproval: typeof (expandedItem as any).requiresProofApproval === "boolean"
         ? (expandedItem as any).requiresProofApproval
         : (expandedProduct as any)?.requiresProofApproval === true,
@@ -835,6 +840,7 @@ export function LineItemsSection({
       qtyNum !== saved.quantity ||
       currentNotes !== savedNotes ||
       description !== saved.description ||
+      customLineTitle(expandedItem.specsJson) !== saved.customTitle ||
       requiresProofApproval !== saved.requiresProofApproval ||
       currentOptions !== savedOptions ||
       currentV2 !== savedV2 ||
@@ -882,6 +888,7 @@ export function LineItemsSection({
           quantity: qtyNum,
           notes: notes || "",
           description: description || "",
+          customTitle: customLineTitle(expandedItem.specsJson),
           requiresProofApproval,
           selectedOptions: expandedItem.selectedOptions || [],
           optionSelectionsJson: (expandedItem as any)?.optionSelectionsJson ?? null,
@@ -1374,6 +1381,10 @@ export function LineItemsSection({
                             isExpanded={isExpanded}
                             onToggleExpand={() => onExpandedKeyChange(isExpanded ? null : itemKey)}
                             title={item.productName}
+                            catalogName={product?.name}
+                            customTitle={customLineTitle(item.specsJson)}
+                            revealHeading={duplicateKey === itemKey}
+                            onTitleChange={readOnly ? undefined : value => onUpdateLineItem(itemKey, { specsJson: withLineTitle(item.specsJson, value) })}
                             lineLabel={createTarget === "order" || detailPresentation ? `Line ${itemIndex + 1}` : undefined}
                             artworkSummary={createTarget === "order" && item.pendingOrderAttachments?.length ? `${item.pendingOrderAttachments.length} staged` : undefined}
                             artworkSummaryKind={createTarget === "order" ? "file" : undefined}
@@ -1776,7 +1787,10 @@ export function LineItemsSection({
                             isSaving={savingItemKey === itemKey}
                             isSaved={!isDirty && savedItemKey === itemKey}
                             onSave={onSaveLineItem ? handleSaveItem : undefined}
-                            onDuplicate={() => onDuplicateLineItem(itemKey)}
+                            onDuplicate={() => {
+                              const copyKey = onDuplicateLineItem(itemKey);
+                              if (copyKey) { setDuplicateKey(copyKey); onExpandedKeyChange(copyKey); }
+                            }}
                             onRemove={() => onRemoveLineItem(itemKey)}
                             relationshipActionsSlot={!quoteId || !item.id ? undefined : item.parentLineItemId ? (
                               <>

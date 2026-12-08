@@ -1,3 +1,4 @@
+import { customLineTitle } from "@shared/lineItemTitle";
 import { editorSemanticEqual, editorNumberEqual } from '@/lib/editorSemanticState';
 import { useWorkspaceParams as useParams, useWorkspaceNavigate as useNavigate, useWorkspaceLocation as useLocation } from "@/contexts/WorkspaceContext";
 import { deadlineIntentEqual, type OrderDeadlineState } from "@shared/orderDeadline";
@@ -25,7 +26,7 @@ import {
     reconcileLineItemListSafely,
     resolveLineItemDisplayPriceCents,
 } from "@/components/orders/orderLineItemEditState";
-import { buildQuoteLineItemSavePayload, hasExplicitLineItemPriceOverride } from "./quoteLineItemSavePayload";
+import { buildQuoteLineItemSavePayload, buildQuoteLineUpdate, hasExplicitLineItemPriceOverride } from "./quoteLineItemSavePayload";
 import { cloneQuoteLineItemDraft, createQuoteLineItemTempId } from "./quoteLineItemClone";
 import { productRequiresEnteredDimensions } from "@shared/productMeasurementMode";
 import { getProductWorkflowDefaults } from "@shared/productWorkflowIntent";
@@ -387,6 +388,7 @@ export function useQuoteEditorState({ contactOnlyOrder = false }: { contactOnlyO
             const current = lineItems.find(li => getStableLineItemKey(li) === id);
             const saved = snap.lineItems.find(li => getStableLineItemKey(li) === id);
             if (!current || !saved) return true;
+            if (customLineTitle(current.specsJson) !== customLineTitle(saved.specsJson)) return true;
             if (!editorNumberEqual(current.linePrice, saved.linePrice)) return true;
             if (!editorNumberEqual(current.width, saved.width)) return true;
             if (!editorNumberEqual(current.height, saved.height)) return true;
@@ -1767,23 +1769,24 @@ export function useQuoteEditorState({ contactOnlyOrder = false }: { contactOnlyO
     // ============================================================================
 
     const handleDuplicateLineItem = (itemId: string) => {
-        if (!lineItems.some((item) => getStableLineItemKey(item) === itemId)) return;
+        const sourceIndex = lineItems.findIndex(item => getStableLineItemKey(item) === itemId);
+        const source = lineItems[sourceIndex];
+        if (!source) return;
+        const duplicate = cloneQuoteLineItemDraft(source, sourceIndex + 1);
         setLineItems((currentLineItems) => {
-            const sourceIndex = currentLineItems.findIndex((item) => getStableLineItemKey(item) === itemId);
-            const source = sourceIndex >= 0 ? currentLineItems[sourceIndex] : undefined;
-            if (!source) return currentLineItems;
-
-            const duplicate = cloneQuoteLineItemDraft(source, sourceIndex + 1);
+            const index = currentLineItems.findIndex(item => getStableLineItemKey(item) === itemId);
+            if (index < 0) return currentLineItems;
             return [
-                ...currentLineItems.slice(0, sourceIndex + 1),
+                ...currentLineItems.slice(0, index + 1),
                 duplicate,
-                ...currentLineItems.slice(sourceIndex + 1),
+                ...currentLineItems.slice(index + 1),
             ].map((lineItem, index) => ({ ...lineItem, displayOrder: index }));
         });
         toast({
             title: "Line Item Duplicated",
             description: "Item duplicated successfully. Artwork remains on the original line.",
         });
+        return getStableLineItemKey(duplicate);
     };
 
     // ============================================================================
@@ -2052,7 +2055,8 @@ export function useQuoteEditorState({ contactOnlyOrder = false }: { contactOnlyO
                 // Tags live in the Quote list note. The server compares its persisted value
                 // inside the same transaction, including an intentionally cleared list.
                 header.tags = tags;
-                const hasCommercialIntent = deletedIds.length > 0 || changedLines.length > 0 || newLines.length > 0 ||
+                const lineUpdates = changedLines.map(li => ({ id: li.id!, data: buildQuoteLineUpdate(li, savedById.get(li.id!)) }));
+                const hasCommercialIntent = deletedIds.length > 0 || lineUpdates.some(line => !("customTitle" in line.data)) || newLines.length > 0 ||
                     ["customerId", "contactId", "shippingMethod", "shippingCents", "discountAmount"].some((field) => field in header) ||
                     quoteTaxExempt !== snapshot?.quoteTaxExempt || quoteTaxRateOverride !== snapshot?.quoteTaxRateOverride;
                 if (hasCommercialIntent && Number(currentQuote.taxRate ?? 0) !== effectiveTaxRate) header.taxRate = effectiveTaxRate;
@@ -2061,7 +2065,7 @@ export function useQuoteEditorState({ contactOnlyOrder = false }: { contactOnlyO
                     header,
                     lines: {
                         delete: deletedIds,
-                        update: changedLines.map((li) => ({ id: li.id!, data: buildQuoteLineItemSavePayload(li) })),
+                        update: lineUpdates,
                         create: newLines.map((li) => ({ clientKey: getStableLineItemKey(li), data: buildQuoteLineItemSavePayload(li) })),
                     },
                 };
@@ -2416,7 +2420,15 @@ export function useQuoteEditorState({ contactOnlyOrder = false }: { contactOnlyO
 
             if (item.id) {
                 // Update existing line item
-                await apiRequest("PATCH", `/api/quotes/${quoteId}/line-items/${item.id}`, payload);
+                const previous = savedSnapshotRef.current?.lineItems.find(line => line.id === item.id);
+                const data = buildQuoteLineUpdate(item, previous, overrides);
+                if ("customTitle" in data) {
+                    await apiRequest("PATCH", `/api/quotes/${quoteId}/editor-save`, {
+                        expectedRevision: before.revision, header: {}, lines: { create: [], delete: [], update: [{ id: item.id, data }] },
+                    });
+                } else {
+                    await apiRequest("PATCH", `/api/quotes/${quoteId}/line-items/${item.id}`, data);
+                }
                 await confirmOwnLineWrite(quoteId, before, item.id);
                 // Update local state to mark as saved
                 setLineItems((prev) =>

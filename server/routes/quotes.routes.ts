@@ -69,7 +69,7 @@ import { resolvePbv2RuntimeDimensions } from "@shared/pbv2/fixedDimensions";
 import { dimensionsForProductPricing } from "@shared/productMeasurementMode";
 import { getProductWorkflowDefaults } from "@shared/productWorkflowIntent";
 import { buildProofApprovalManualOverrideAuditEvent } from "@shared/proofApprovalLock";
-import { eq, desc, and, inArray, ne, sql } from "drizzle-orm";
+import { eq, asc, desc, and, inArray, ne, sql } from "drizzle-orm";
 import { storage } from "../storage";
 import { persistQuoteLineOrder } from "../storage/quoteLineOrder.repo";
 import { inboundOrdersRepository, InboundOrdersRepository } from "../storage/inboundOrders.repo";
@@ -105,6 +105,7 @@ import {
   haveLineItemPricingDriversChanged,
   LineItemPriceOverrideValidationError,
 } from "../lib/lineItemPricingPersistence";
+import { withLineTitle } from "@shared/lineItemTitle";
 import { generateQuotePdfBytes, QuotePdfEligibilityError } from "../lib/quotePdf";
 import { getQuotePdfArtworkThumbnails } from "../services/quotePdfArtwork";
 import { skipsRequiredPrintOptionValidation } from "@shared/productPricingValidation";
@@ -484,7 +485,9 @@ export const quoteEditorSaveBodySchema = z.object({
   expectedRevision: z.number().int().positive(), header: quoteEditorHeaderSchema,
   lines: z.object({
     create: z.array(z.object({ clientKey: z.string().min(1), data: quoteEditorLineSchema })).default([]),
-    update: z.array(z.object({ id: z.string().min(1), data: quoteEditorLineSchema })).default([]),
+    update: z.array(z.object({ id: z.string().min(1), data: z.union([
+      z.object({ customTitle: z.string().trim().max(255) }).strict(), quoteEditorLineSchema,
+    ]) })).default([]),
     delete: z.array(z.string().min(1)).default([]),
   }).strict(),
 }).strict();
@@ -556,6 +559,12 @@ export async function saveQuoteEditor(input: { organizationId: string; actorUser
       for (const item of lines.update) {
         const previous = byId.get(item.id)!;
         const incoming = item.data;
+        if ("customTitle" in incoming) {
+          await tx.update(quoteLineItems).set({ specsJson: withLineTitle(previous.specsJson, incoming.customTitle) })
+            .where(and(eq(quoteLineItems.quoteId, quoteId), eq(quoteLineItems.id, item.id)));
+          changed = true;
+          continue;
+        }
         const pricingChanged = haveLineItemPricingDriversChanged({ existingLineItem: previous, incomingUpdate: incoming, pbv2ExplicitSelections: (incoming.optionSelectionsJson as any)?.selected });
         const update: Record<string, unknown> = {
           productId: incoming.productId, productName: incoming.productName,
@@ -563,6 +572,7 @@ export async function saveQuoteEditor(input: { organizationId: string; actorUser
           productType: incoming.productType, width: incoming.width, height: incoming.height,
           quantity: incoming.quantity, optionSelectionsJson: incoming.optionSelectionsJson,
           specsJson: incoming.specsJson,
+          ...(lines.create.length ? { displayOrder: incoming.displayOrder } : {}),
           description: incoming.description, productionNotes: incoming.productionNotes,
           status: incoming.status, requiresDesign: incoming.requiresDesign,
           requiresPrepress: incoming.requiresPrepress, requiresProofApproval: incoming.requiresProofApproval,
@@ -1405,7 +1415,7 @@ export function registerQuoteRoutes(
   const editLine=quoteEditorLineSchema.extend({specsJson:objectDoc.nullable().optional(),optionSelectionsJson:doc.optional(),priceOverride:doc.optional()}).omit({overrideByUserId:true}).strict();
   const editorForm=quoteEditorSaveBodySchema.extend({ header:quoteEditorHeaderSchema.extend({deadlineJson:deadlineDoc}).strict(),lines:z.object({
     create:z.array(z.object({clientKey:z.string().min(1),data:editLine}).strict()).default([]),
-    update:z.array(z.object({id:z.string().min(1),data:editLine}).strict()).default([]),delete:z.array(z.string().min(1)).default([]),
+    update:z.array(z.object({id:z.string().min(1),data:z.union([z.object({customTitle:z.string().trim().max(255)}).strict(),editLine])}).strict()).default([]),delete:z.array(z.string().min(1)).default([]),
   }).strict() });
   const formEdit=defineStaffProtected({id:'quotes.editor_form',version:'1',input:z.object({quoteId:z.string().min(1),form:editorForm}).strict(),
     transports:[{method:'PATCH',path:'/api/quotes/:id/editor-save'}],available:a=>['owner','admin','manager','employee'].includes(a.organizationRole??''),
@@ -1420,7 +1430,7 @@ export function registerQuoteRoutes(
       const current=await ex.select().from(quoteLineItems).where(eq(quoteLineItems.quoteId,q.id)).orderBy(quoteLineItems.id);
       const before=new Map(current.map(l=>[l.id,l])); const touched=[...i.form.lines.update.map(l=>l.id),...i.form.lines.delete];
       if(new Set(touched).size!==touched.length || touched.some(id=>!before.has(id)))throw new StaffOperationError(409,'A selected quote line is unavailable.');
-      const changedLines=[...i.form.lines.create.map(l=>l.data),...i.form.lines.update.filter(l=>haveLineItemPricingDriversChanged({existingLineItem:before.get(l.id)!,incomingUpdate:l.data,pbv2ExplicitSelections:(l.data.optionSelectionsJson as any)?.selected})).map(l=>l.data)];
+      const changedLines=[...i.form.lines.create.map(l=>l.data),...i.form.lines.update.flatMap(l=>"customTitle" in l.data || !haveLineItemPricingDriversChanged({existingLineItem:before.get(l.id)!,incomingUpdate:l.data,pbv2ExplicitSelections:(l.data.optionSelectionsJson as any)?.selected}) ? [] : [l.data])];
       const priced=await Promise.all(changedLines.map(async l=>{const product=await storage.getProductById(a.organizationId,l.productId);if(!product)throw new StaffOperationError(404,'Product unavailable.');const dimensions=dimensionsForProductPricing(product,l.width,l.height);
         const result=await (await import('../services/pricing/PricingService')).priceLineItem({organizationId:a.organizationId,productId:l.productId,quantity:l.quantity,...dimensions,pbv2ExplicitSelections:(l.optionSelectionsJson as any)?.selected??{}});
         return {productId:l.productId,treeVersion:result.pbv2TreeVersionId,calculatedCents:result.lineTotalCents};}));
@@ -1450,7 +1460,7 @@ export function registerQuoteRoutes(
     const quoteId = String(req.params.id);
     try {
       const form=parsed.data;
-      for(const item of [...form.lines.update,...form.lines.create])delete item.data.overrideByUserId;
+      for(const item of [...form.lines.update,...form.lines.create])if ("overrideByUserId" in item.data) delete item.data.overrideByUserId;
       const result = await db.transaction(tx=>operations.execute(formEdit.id,staffActorFromRequest(req),{quoteId,form},tx));
       return res.json(result);
     } catch (error) {
@@ -1861,7 +1871,7 @@ export function registerQuoteRoutes(
   // Quote Line Item CRUD
   // ────────────────────────────────────────────────────────────────────────────
 
-  const addFields=editLine.partial().extend({quantity:z.union([z.number(),z.string()]),productId:z.string().min(1),width:numeric,height:numeric,parentLineItemId:text}).strict();
+  const addFields=editLine.partial().extend({quantity:z.union([z.number(),z.string()]),productId:z.string().min(1),width:numeric,height:numeric,parentLineItemId:text,duplicateSourceLineItemId:z.string().min(1).optional()}).strict();
   async function prepareLineAdd(a:ReturnType<typeof quoteRequestActor>,id:string,lineItem:any,executor?:StaffOperationTransaction){
       const {organizationId,userId}=a;
       const quote=await lineScope(a,id,executor);
@@ -1944,6 +1954,7 @@ export function registerQuoteRoutes(
           pricingMethod: pricingResult.breakdown.pricingMethod,
         },
         displayOrder: lineItem.displayOrder || 0,
+        isTaxableSnapshot: productForMeasurement.isTaxable ?? true,
         isTemporary: false,
         description: lineItem.description ?? null,
         productionNotes: lineItem.productionNotes ?? null,
@@ -1956,6 +1967,19 @@ export function registerQuoteRoutes(
       };
 
       return {quote,validatedLineItem,async apply(tx:StaffOperationTransaction){
+        if (lineItem.duplicateSourceLineItemId) {
+          const siblings = await tx.select({ id: quoteLineItems.id, displayOrder: quoteLineItems.displayOrder })
+            .from(quoteLineItems).where(eq(quoteLineItems.quoteId, id))
+            .orderBy(asc(quoteLineItems.displayOrder), asc(quoteLineItems.id)).for("update");
+          const sourceIndex = siblings.findIndex(line => line.id === lineItem.duplicateSourceLineItemId);
+          if (sourceIndex < 0) throw Object.assign(new Error("Duplicate source is no longer on this quote."), { statusCode: 409 });
+          validatedLineItem.displayOrder = sourceIndex + 1;
+          for (let index = 0; index < siblings.length; index++) {
+            const line = siblings[index];
+            const displayOrder = index <= sourceIndex ? index : index + 1;
+            if (line.displayOrder !== displayOrder) await tx.update(quoteLineItems).set({ displayOrder }).where(eq(quoteLineItems.id, line.id));
+          }
+        }
         let proofManuallyOverridden = false;
         const createdLineItem = await new QuotesRepository(tx).addLineItem(id, validatedLineItem, {
           automaticProofDefault: workflowDefaults.requiresProofApproval,

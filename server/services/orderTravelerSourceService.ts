@@ -1,3 +1,4 @@
+import { customLineTitle } from "@shared/lineItemTitle";
 import { readPickupTravelerStatus, loadSavedPickupTraveler } from "./pickupTravelerLifecycle";
 import { and, eq, inArray } from "drizzle-orm";
 import { db } from "../db";
@@ -122,7 +123,7 @@ export async function getOrderTravelerSource(
       return {
         orderLineItemId: lineItem.id,
         pickupProgress: pickupPrintContext?.progressSnapshot?.lines.find(item => item.orderLineItemId === lineItem.id) ?? null,
-        description: lineItem.description ?? "",
+        description: customLineTitle(lineItem.specsJson) || lineItem.description || "",
         quantity: requestedPickupQuantityByLine?.get(lineItem.id) ?? (Number(lineItem.quantity) || 0),
         size: lineItem.width && lineItem.height ? `${lineItem.width} × ${lineItem.height}` : null,
         material: configuration.material,

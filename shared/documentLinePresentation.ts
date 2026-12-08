@@ -1,3 +1,4 @@
+import { customLineTitle } from "./lineItemTitle";
 import { resolveSavedLineItemOptions } from "./lineItemOptionSelections";
 
 export type DocumentSourceLine = {
@@ -87,7 +88,7 @@ export function presentDocumentLine<T extends DocumentSourceLine>(
 ): DocumentLinePresentation<T> {
   const specs = record(line.specsJson);
   const longDescription = text(record(specs?.lineItemNotes)?.descLong);
-  const name = text(line.productName) || text(line.product?.name) || text(line.name) || text(line.description) || "Line item";
+  const name = customLineTitle(specs) || text(line.productName) || text(line.product?.name) || text(line.name) || text(line.description) || "Line item";
   const description = text(line.description);
   const descriptionParts = [description, longDescription].filter((value, index, values) =>
     value && value !== name && !bogusZeroSize(value) && values.indexOf(value) === index);

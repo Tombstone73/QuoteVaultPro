@@ -4543,6 +4543,7 @@ export type OrderLineItemComponent = typeof orderLineItemComponents.$inferSelect
 export type InsertOrderLineItemComponent = typeof orderLineItemComponents.$inferInsert;
 
 export const updateOrderLineItemSchema = insertOrderLineItemSchema.partial().extend({
+  customTitle: z.string().trim().max(255).optional(),
   expectedUpdatedAt: z.string().datetime({ offset: true }).optional(),
   id: z.string(),
 });
