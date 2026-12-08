@@ -6,6 +6,7 @@ import { fileExists } from "../utils/fileStorage";
 import { canonicalDerivativeReadResolver } from "../services/storage/CanonicalDerivativeReadResolver";
 import { canonicalFileReadResolver } from "../services/storage/CanonicalFileReadResolver";
 import { getWorkerIntervalOverride, isWorkerEnabled as isGateWorkerEnabled, logWorkerTick } from "./workerGates";
+import { startAlignedInterval } from "../services/alignedInterval";
 
 type AttachmentType = "quote" | "order";
 
@@ -23,14 +24,14 @@ type PendingAttachmentRow = {
 
 // Upload/import paths trigger generation immediately. The timer is only a slow
 // fallback sweep for missed/stuck work.
-export const THUMBNAIL_FALLBACK_INTERVAL_PROD_MS = 6 * 60 * 60 * 1000;
-export const THUMBNAIL_FALLBACK_INTERVAL_NON_PROD_MS = 6 * 60 * 60 * 1000;
+export const THUMBNAIL_FALLBACK_INTERVAL_PROD_MS = 24 * 60 * 60 * 1000;
+export const THUMBNAIL_FALLBACK_INTERVAL_NON_PROD_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_BATCH_SIZE = 10;
 // A crashed worker may leave a row pending. A fresh claim waits long enough
 // for normal rendering and storage writes to finish before trying again.
 export const THUMBNAIL_PENDING_RETRY_MS = 30 * 60 * 1000;
 
-let workerTimer: NodeJS.Timeout | null = null;
+let stopFallback: (() => void) | null = null;
 let isPolling = false;
 let isDrainingTriggeredPolls = false;
 type RecoveryBinding = {organizationId:string;fileRecordId:string};
@@ -545,17 +546,8 @@ async function drainTriggeredThumbnailQueue(): Promise<void> {
   }
 }
 
-function scheduleNextPoll(): void {
-  const delay = getThumbnailFallbackIntervalMs();
-  workerTimer = setTimeout(async () => {
-    await pollOnce();
-    scheduleNextPoll();
-  }, delay);
-  workerTimer.unref?.();
-}
-
 export function startThumbnailWorker(): void {
-  if (workerTimer) {
+  if (stopFallback) {
     console.log("[Thumbnail Worker] Worker already running");
     return;
   }
@@ -566,17 +558,16 @@ export function startThumbnailWorker(): void {
   }
 
   const intervalMs = getThumbnailFallbackIntervalMs();
-  console.log(`[Thumbnail Worker] Starting worker (upload/import triggers enabled, fallback sweep interval: ${intervalMs}ms)`);
-
-  scheduleNextPoll();
+  console.log("[Thumbnail Worker] Starting worker (upload/import triggers enabled, fallback sweep interval: " + intervalMs + "ms)");
+  stopFallback = startAlignedInterval(intervalMs, () => pollOnce(),
+    error => console.error("[Thumbnail Worker] Fallback sweep failed:", error));
 }
 
 export function stopThumbnailWorker(): void {
-  if (workerTimer) {
-    clearTimeout(workerTimer);
-    workerTimer = null;
-    console.log("[Thumbnail Worker] Worker stopped");
-  }
+  if (!stopFallback) return;
+  stopFallback();
+  stopFallback = null;
+  console.log("[Thumbnail Worker] Worker stopped");
 }
 
 export function triggerThumbnailGenerationForAttachment(args: {

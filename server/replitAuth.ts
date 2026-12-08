@@ -6,6 +6,7 @@ import session from "express-session";
 import type { Express, RequestHandler } from "express";
 import memoize from "memoizee";
 import connectPg from "connect-pg-simple";
+import { startDailySessionPruning } from "./services/sessionPruning";
 import { storage } from "./storage";
 import { getSessionCookieConfig } from "./lib/appRuntimeConfig";
 
@@ -27,8 +28,11 @@ export function getSession() {
     createTableIfMissing: false,
     ttl: sessionTtl,
     tableName: "sessions",
+    pruneSessionInterval: false,
   });
   
+  startDailySessionPruning(sessionStore);
+
   const cookieConfig = getSessionCookieConfig(sessionTtl);
   
   console.log('[Session] Replit auth cookie config:', {
