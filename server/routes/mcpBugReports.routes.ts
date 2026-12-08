@@ -13,7 +13,9 @@ type AssistantReadBridge = ReturnType<typeof import("../services/mcp/assistantRe
 
 const BUG_REPORT_SCOPE = "bug_reports:read";
 const BUSINESS_READ_SCOPE = "business:read";
-const ALLOWED_TOKEN_SCOPES = new Set([BUG_REPORT_SCOPE, BUSINESS_READ_SCOPE, "offline_access", "openid", "email", "profile"]);
+const OFFLINE_ACCESS = "offline_access";
+const CONNECTOR_SCOPES = [BUG_REPORT_SCOPE, BUSINESS_READ_SCOPE, OFFLINE_ACCESS];
+const ALLOWED_TOKEN_SCOPES = new Set([...CONNECTOR_SCOPES, "openid", "email", "profile"]);
 export type McpConfig = {
   resource: string;
   issuer: string;
@@ -47,13 +49,14 @@ export function getMcpDevConfig(env: NodeJS.ProcessEnv = process.env): McpConfig
 }
 
 function authChallenge(resource: string, scope: string, error: string) {
-  return `Bearer resource_metadata="${new URL("/.well-known/oauth-protected-resource/mcp", resource).href}", scope="${scope}", error="${error}", error_description="Connect ChatGPT to PrintersHero DEV to continue"`;
+  return `Bearer resource_metadata="${new URL("/.well-known/oauth-protected-resource/mcp", resource).href}", scope="${scope} ${OFFLINE_ACCESS}", error="${error}", error_description="Connect ChatGPT to PrintersHero DEV to continue"`;
 }
 function scopeRequired(resource: string, scope: string) {
   return { isError: true, content: [{ type: "text" as const, text: "Additional read authorization is required." }],
     _meta: { "mcp/www_authenticate": [authChallenge(resource, scope, "insufficient_scope")] } };
 }
 function unauthorized(req: Request, res: import("express").Response, resource: string, error = "invalid_token") {
+  console.info("[MCP auth]", error);
   const requestedScope = req.body?.params?.name === "titanos_get_bug_report" ? BUG_REPORT_SCOPE : BUSINESS_READ_SCOPE;
   const challenge = authChallenge(resource, requestedScope, error);
   res.set("WWW-Authenticate", challenge);
@@ -65,6 +68,19 @@ function unauthorized(req: Request, res: import("express").Response, resource: s
   return res.status(401).json({ error });
 }
 
+// JOSE also throws for JWKS transport and provider errors. Only bearer validation
+// errors should tell an OAuth client to obtain another access token.
+const bearerValidationErrors = new Set([
+  "ERR_JWT_EXPIRED", "ERR_JWT_CLAIM_VALIDATION_FAILED", "ERR_JWT_INVALID",
+  "ERR_JWS_INVALID", "ERR_JWS_SIGNATURE_VERIFICATION_FAILED", "ERR_JWKS_NO_MATCHING_KEY",
+  "ERR_JOSE_ALG_NOT_ALLOWED", "ERR_JOSE_NOT_SUPPORTED",
+]);
+
+function authUnavailable(res: import("express").Response, stage: string, status?: number) {
+  console.warn("[MCP auth] unavailable", stage, status ?? "");
+  return res.status(503).json({ error: "authorization_service_unavailable" });
+}
+
 export function registerMcpBugReportRoutes(app: Express, tenantContext: RequestHandler): void {
   const config = getMcpDevConfig();
   // Route is absent until a DEV OAuth issuer, audience, JWKS and revocation check are configured.
@@ -74,13 +90,9 @@ export function registerMcpBugReportRoutes(app: Express, tenantContext: RequestH
   const readBridge = () => readBridgePromise ??= import("../services/mcp/assistantReadBridge")
     .then((module) => module.createMcpAssistantReadBridge(undefined, staffOperationsFor(app)))
     .catch((error) => { readBridgePromise = undefined; throw error; });
-  app.get("/.well-known/oauth-protected-resource/mcp", (_req, res) => {
+  app.get(["/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-protected-resource"], (_req, res) => {
     res.set("Cache-Control", "no-store").json({ resource: config.resource,
-      authorization_servers: [config.issuer], scopes_supported: [BUG_REPORT_SCOPE, BUSINESS_READ_SCOPE], bearer_methods_supported: ["header"] });
-  });
-  app.get("/.well-known/oauth-protected-resource", (_req, res) => {
-    res.set("Cache-Control", "no-store").json({ resource: config.resource,
-      authorization_servers: [config.issuer], scopes_supported: [BUG_REPORT_SCOPE, BUSINESS_READ_SCOPE], bearer_methods_supported: ["header"] });
+      authorization_servers: [config.issuer], scopes_supported: CONNECTOR_SCOPES, bearer_methods_supported: ["header"] });
   });
 
   const bearerAuth: RequestHandler = async (req, res, next) => {
@@ -88,6 +100,7 @@ export function registerMcpBugReportRoutes(app: Express, tenantContext: RequestH
     if (req.headers.cookie || req.headers["x-organization-id"]) return unauthorized(req, res, config.resource);
     const match = /^Bearer ([A-Za-z0-9._~+\/-]+={0,2})$/.exec(req.get("authorization") ?? "");
     if (!match) return unauthorized(req, res, config.resource);
+    let stage = "jwks";
     try {
       const { payload } = await jwtVerify(match[1], keySet, { issuer: config.issuer, audience: config.resource, algorithms: ["RS256", "ES256"] });
       const signedExtra = payload.ext && typeof payload.ext === "object" && !Array.isArray(payload.ext)
@@ -107,13 +120,15 @@ export function registerMcpBugReportRoutes(app: Express, tenantContext: RequestH
       }
       // Ory Network's admin introspection uses a project API key, not public-client Basic auth.
       // Check every call so provider revocation takes effect without a local token cache.
+      stage = "introspection";
       const check = await fetch(config.introspection, { method: "POST",
         headers: { Authorization: `Bearer ${config.oryApiKey}`,
           "Content-Type": "application/x-www-form-urlencoded" },
         body: new URLSearchParams({ token: match[1] }),
         signal: AbortSignal.timeout(5000) });
-      if (!check.ok) return unauthorized(req, res, config.resource);
+      if (!check.ok) return authUnavailable(res, stage, check.status);
       const active = await check.json() as Record<string, unknown>;
+      if (typeof active?.active !== "boolean") return authUnavailable(res, stage);
       const extra = active.ext && typeof active.ext === "object" && !Array.isArray(active.ext)
         ? active.ext as Record<string, unknown> : null;
       const audiences = Array.isArray(active.aud) ? active.aud : typeof active.aud === "string" ? [active.aud] : [];
@@ -125,14 +140,24 @@ export function registerMcpBugReportRoutes(app: Express, tenantContext: RequestH
           active.exp !== payload.exp || active.exp <= Date.now() / 1000 ||
           activeScopes.length !== scopes.length || activeScopes.some((scope) => !scopes.includes(scope)) ||
           !activeScopes.some((scope) => scope === BUG_REPORT_SCOPE || scope === BUSINESS_READ_SCOPE)) return unauthorized(req, res, config.resource);
+      stage = "staff_lookup";
       const user = await storage.getUser(userId);
-      if (!user || user.accountType === "PORTAL_CUSTOMER" || user.mustSetPassword) return unauthorized(req, res, config.resource);
+      if (!user || user.accountType === "PORTAL_CUSTOMER" || user.mustSetPassword) {
+        console.info("[MCP auth] staff_access_denied");
+        return res.status(403).json({ error: "forbidden" });
+      }
+      console.info("[MCP auth] bearer_accepted");
       req.user = user as typeof req.user;
       res.locals.mcpScopes = activeScopes;
       req.headers["x-organization-id"] = orgId; // Canonical tenantContext rechecks current membership and org state.
       return next();
-    } catch {
-      return unauthorized(req, res, config.resource);
+    } catch (error) {
+      const code = error instanceof Error && "code" in error ? error.code : undefined;
+      if (stage === "jwks" && typeof code === "string" && bearerValidationErrors.has(code)) {
+        if (code === "ERR_JWT_EXPIRED") console.info("[MCP auth] access_expired");
+        return unauthorized(req, res, config.resource);
+      }
+      return authUnavailable(res, stage);
     }
   };
 
@@ -223,8 +248,8 @@ export function registerMcpBugReportRoutes(app: Express, tenantContext: RequestH
     try {
       await server.connect(transport);
       await transport.handleRequest(req, res, req.body);
-    } catch (error) {
-      console.error("[MCP] Request failed", error);
+    } catch {
+      console.error("[MCP] Request failed");
       if (!res.headersSent) res.status(500).json({ error: "mcp_error" });
     } finally {
       await transport.close();

@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, jest } from "@jest/globals";
 import express from "express";
+import { randomUUID } from "node:crypto";
 import request from "supertest";
 import { createServer, type Server } from "node:http";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -23,6 +24,8 @@ let jwks: { keys: Record<string, unknown>[] };
 let active = true;
 let introspectedOrg = "org_1";
 let expiresAt: number;
+let scope: string;
+let grantTokens: Map<string, number> | undefined;
 let app: express.Express;
 let server: Server;
 let baseUrl: string;
@@ -42,8 +45,11 @@ beforeAll(async () => {
     if (String(input) === `${issuer}/admin/oauth2/introspect`) {
       expect(init?.method).toBe("POST");
       expect((init?.headers as Record<string, string>)?.Authorization).toBe("Bearer test-only-project-key");
+      const token = (init?.body as URLSearchParams).get("token") ?? "";
+      const exp = grantTokens ? grantTokens.get(token) : expiresAt;
+      if (exp === undefined) return Response.json({ active: false });
       return new Response(JSON.stringify({ active, sub: "user_1",
-      client_id: "chatgpt-test", aud: [resource], scope: "bug_reports:read", exp: expiresAt,
+      client_id: "chatgpt-test", aud: [resource], scope, exp,
       ext: { ph_user_id: "user_1", ph_org_id: introspectedOrg } }), { status: 200 });
     }
     return originalFetch(input, init);
@@ -65,6 +71,8 @@ afterAll(async () => { globalThis.fetch = originalFetch; if (server) await new P
 beforeEach(() => {
   jest.clearAllMocks();
   active = true;
+  scope = "bug_reports:read";
+  grantTokens = undefined;
   introspectedOrg = "org_1";
   expiresAt = Math.floor(Date.now() / 1000) + 300;
   getUser.mockResolvedValue({ id: "user_1", accountType: "INTERNAL_USER", mustSetPassword: false });
@@ -73,11 +81,11 @@ beforeEach(() => {
 });
 
 async function signedToken(overrides: { signingKey?: typeof privateKey; issuer?: string; audience?: string | string[];
-  expiresAt?: number; nestedClaims?: boolean } = {}) {
+  expiresAt?: number; nestedClaims?: boolean; jti?: string } = {}) {
   const phClaims = overrides.nestedClaims
     ? { ext: { ph_user_id: "user_1", ph_org_id: "org_1" } }
     : { ph_user_id: "user_1", ph_org_id: "org_1" };
-  return new SignJWT({ ...phClaims, client_id: "chatgpt-test", scope: "bug_reports:read" })
+  return new SignJWT({ ...phClaims, jti: overrides.jti, client_id: "chatgpt-test", scope })
     .setProtectedHeader({ alg: "RS256", kid: "dev-key" }).setIssuer(overrides.issuer ?? issuer)
     .setAudience(overrides.audience ?? resource).setSubject("user_1")
     .setExpirationTime(overrides.expiresAt ?? expiresAt).sign(overrides.signingKey ?? privateKey);
@@ -97,6 +105,65 @@ describe("MCP real JWT verification", () => {
       expect(readSharedBugReport).toHaveBeenCalledWith("org_1", { referenceNumber: "F-0020" });
     } finally { await client.close(); }
   });
+
+  it("reads across expiry and two rotating refresh exchanges on the same test grant", async () => {
+    const issuerApp = express();
+    issuerApp.use(express.urlencoded({ extended: false }));
+    const challenge = await request(app).post("/mcp").send({ jsonrpc: "2.0", id: 1, method: "tools/call",
+      params: { name: "titanos_get_bug_report" } });
+    const requested = /scope="([^"]+)"/.exec(challenge.headers["www-authenticate"])?.[1];
+    expect(requested).toBe("bug_reports:read offline_access");
+    scope = requested!;
+    const code = randomUUID();
+    let codeAvailable = true;
+    let refreshToken: string | undefined;
+    const issued = new Map<string, number>();
+    grantTokens = issued;
+    issuerApp.post("/token", async (req, res) => {
+      const initial = req.body.grant_type === "authorization_code";
+      const validCode = initial && codeAvailable && req.body.code === code;
+      const validRefresh = req.body.grant_type === "refresh_token" && refreshToken && req.body.refresh_token === refreshToken;
+      if (!validCode && !validRefresh) {
+        return res.status(400).json({ error: "invalid_grant" });
+      }
+      codeAvailable = false;
+      const exp = Math.floor(Date.now() / 1000) + (initial ? 3 : 300);
+      const access = await signedToken({ expiresAt: exp, nestedClaims: true, jti: randomUUID() });
+      issued.set(access, exp);
+      refreshToken = scope.split(" ").includes("offline_access") ? randomUUID() : undefined;
+      return res.json({ access_token: access, refresh_token: refreshToken, token_type: "Bearer" });
+    });
+    const client = new Client({ name: "renewal-test", version: "1" });
+    let access: string;
+    const call = () => client.callTool({ name: "titanos_get_bug_report", arguments: { reference: "F-0020" } });
+    const exchange = (params: Record<string, string>) => request(issuerApp).post("/token").type("form").send(params);
+    try {
+      let tokens = (await exchange({ grant_type: "authorization_code", code }).expect(200)).body;
+      access = tokens.access_token;
+      await client.connect(new StreamableHTTPClientTransport(new URL(`${baseUrl}/mcp`), {
+        fetch: (input, init) => {
+          const headers = new Headers(init?.headers);
+          headers.set("Authorization", `Bearer ${access}`);
+          return globalThis.fetch(input, { ...init, headers });
+        },
+      }));
+      expect((await call()).isError).not.toBe(true);
+      await new Promise(resolve => setTimeout(resolve, Math.max(0, issued.get(access)! * 1000 - Date.now()) + 20));
+      expect((await call())._meta?.["mcp/www_authenticate"]).toEqual([expect.stringContaining("invalid_token")]);
+      for (let rotation = 0; rotation < 2; rotation++) {
+        const previous = tokens.refresh_token;
+        tokens = (await exchange({ grant_type: "refresh_token", refresh_token: previous }).expect(200)).body;
+        expect(typeof tokens.refresh_token).toBe("string");
+        expect(tokens.refresh_token !== previous).toBe(true);
+        access = tokens.access_token;
+        expect((await call()).isError).not.toBe(true);
+      }
+      expect(readSharedBugReport).toHaveBeenCalledTimes(3);
+      await exchange({ grant_type: "authorization_code", code }).expect(400);
+    } finally {
+      await client.close();
+    }
+  }, 15000);
 
   it("rejects forged, expired, wrong-issuer, wrong-audience, and revoked tokens", async () => {
     for (const options of [

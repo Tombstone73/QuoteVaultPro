@@ -111,7 +111,7 @@ app.use((req, res, next) => {
   const path = req.path.replace(/^(\/api\/shared\/reports)\/[^/]+.*$/i, '$1/[redacted]');
   const sensitive = /\/\[redacted\]$/.test(path) || /^\/api\/ai-reports\/[^/]+\/shares\/?$/i.test(path) || /^\/api\/assistant\/plans\/[^/]+\/confirmations?\/?$/i.test(path)
     || /^\/api\/invoices\/(?:customer-payment|[^/]+\/payments)\/stripe\/runtime-config\/?$/i.test(path)
-    || /^\/api\/ai\/(?:settings(?:\/input)?|connections\/chatgpt\/(?:status|revoke(?:\/input)?))\/?$/i.test(path);
+    || /^\/api\/ai\/(?:settings(?:\/input)?|connections\/chatgpt\/(?:oauth\/(?:login|consent)|status|revoke(?:\/input)?))\/?$/i.test(path);
   let capturedJsonResponse: Record<string, any> | undefined = undefined;
 
   const originalResJson = res.json;

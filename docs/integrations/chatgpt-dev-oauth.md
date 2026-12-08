@@ -43,6 +43,12 @@ Remove the obsolete `MCP_DEV_INTROSPECTION_CLIENT_ID` and `MCP_DEV_INTROSPECTION
 4. Configure JWT access tokens. Ory may put PH consent values `ph_user_id` and `ph_org_id` inside the signed JWT `ext` object or promote them to top-level signed claims; PH accepts either only when they agree with each other and with introspection `ext`. Introspection must also return matching `sub`, `client_id`, `aud`, `scope`, and `exp`. Verify the real payload; the API remains closed if Ory's actual claim shape differs. The JWT `sub` must equal the PH user ID.
 5. The Settings revoke action uses Ory consent request IDs to revoke only the employee's matching organization grants. Verify the project's access and refresh token chains become inactive after revocation.
 
+## Renewable DEV connection
+
+The saved connector must request `offline_access` alongside its existing read scopes in its OAuth **Base scopes**. Both protected-resource discovery URLs and the MCP bearer challenge advertise it. PH passes the requested scopes to Ory when the employee approves consent. An existing online-only grant needs a fresh authorization to acquire offline access.
+
+On December 8, Ory's retained DEV consents at 16:35 and 19:22 UTC both omitted `offline_access` from the requested and granted scopes. The project configured one-hour access tokens and 720-hour refresh tokens. To verify the next connection, correlate PH's `[MCP consent] accepted` offline-access flag with Ory's refresh-token issuance and exchange events. After access expiry, a successful tool read should produce `[MCP auth] bearer_accepted` without a new consent. PH records no token values.
+
 ## Remaining provider-backed acceptance
 
 The project API key and employee test session are not available in this repository. With approved DEV access, run a real authorization-code + PKCE S256 exchange; inspect the issued token and admin introspection response; retrieve an F-0020-style report; then verify revocation, refresh rejection, cross-organization denial, removed-member denial, portal-user denial, and forged/expired/wrong-issuer/wrong-audience rejection. Check the actual ChatGPT connection after its configuration is submitted. Local cryptographic and HTTP tests do not establish this provider-backed result.
