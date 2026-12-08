@@ -141,6 +141,7 @@ export function registerChatGptConnectionRoutes(app: Express, tenantContext: Req
               id_token: { email: (req.user as { email?: string }).email, email_verified: false } },
           } })
         : await ory.rejectOAuth2ConsentRequest({ consentChallenge: challenge, rejectOAuth2Request: { error: "access_denied" } });
+      if (req.body.approve) console.info("[MCP consent] accepted", { offlineAccess: valid.scopes.includes("offline_access") });
       const destination = safeOryRedirect(response.data.redirect_to, config);
       if (!destination) return res.status(502).json({ error: "invalid_provider_redirect" });
       return res.json({ success: true, redirectTo: destination });

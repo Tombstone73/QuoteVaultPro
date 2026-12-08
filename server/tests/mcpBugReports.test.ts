@@ -104,8 +104,12 @@ describe("DEV MCP resource server", () => {
 
   it("advertises protected resource metadata but rejects sessions and missing bearer tokens", async () => {
     const metadata = await request(app).get("/.well-known/oauth-protected-resource/mcp");
+    expect(metadata.body.scopes_supported).toEqual(["bug_reports:read", "business:read", "offline_access"]);
+    expect((await request(app).get("/.well-known/oauth-protected-resource")).body).toEqual(metadata.body);
     expect(metadata.body.authorization_servers).toEqual(["https://identity.example.com"]);
-    expect((await request(app).post("/mcp").send({})).status).toBe(401);
+    const missing = await request(app).post("/mcp").send({});
+    expect(missing.status).toBe(401);
+    expect(missing.headers["www-authenticate"]).toContain('scope="business:read offline_access"');
     expect((await request(app).post("/mcp").set("Cookie", "connect.sid=abc").set("Authorization", `Bearer ${token}`).send({})).status).toBe(401);
     expect(readSharedBugReport).not.toHaveBeenCalled();
   });
@@ -191,6 +195,18 @@ describe("DEV MCP resource server", () => {
     expect(readSharedBugReport).not.toHaveBeenCalled();
   });
 
+  it.each(["jwks", "introspection", "staff lookup"])("fails closed without prompting reconnect on %s outage", async (stage) => {
+    if (stage === "jwks") jwtVerify.mockRejectedValue(new Error("upstream unavailable"));
+    if (stage === "introspection") globalThis.fetch = async () => new Response(null, { status: 503 });
+    if (stage === "staff lookup") getUser.mockRejectedValue(new Error("upstream unavailable"));
+    const response = await request(app).post("/mcp").set("Authorization", `Bearer ${token}`)
+      .send({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "titanos_read", arguments: {} } });
+    expect(response.status).toBe(503);
+    expect(response.headers["www-authenticate"]).toBeUndefined();
+    expect(response.body).toEqual({ error: "authorization_service_unavailable" });
+    expect(invokeRead).not.toHaveBeenCalled();
+  });
+
   it("rejects expired or incorrectly scoped tokens before report reads", async () => {
     jwtVerify.mockResolvedValue({ payload: { sub: "user_1", ph_user_id: "user_1", ph_org_id: "org_1", aud: audience, client_id: "chatgpt-test",
       scope: "bug_reports:read", exp: Math.floor(Date.now() / 1000) - 1 } });
@@ -198,14 +214,14 @@ describe("DEV MCP resource server", () => {
     jwtVerify.mockResolvedValue({ payload: { sub: "user_1", ph_user_id: "user_1", ph_org_id: "org_1", aud: audience, client_id: "chatgpt-test",
       scope: "other:read", exp: Math.floor(Date.now() / 1000) + 300 } });
     expect((await request(app).post("/mcp").set("Authorization", `Bearer ${token}`).send({})).status).toBe(401);
-    jwtVerify.mockRejectedValue(new Error("Invalid audience or signature"));
+    jwtVerify.mockRejectedValue(Object.assign(new Error(), { code: "ERR_JWT_CLAIM_VALIDATION_FAILED" }));
     expect((await request(app).post("/mcp").set("Authorization", `Bearer ${token}`).send({})).status).toBe(401);
     expect(readSharedBugReport).not.toHaveBeenCalled();
   });
 
   it("rejects a portal identity even with a valid bearer token", async () => {
     getUser.mockResolvedValue({ id: "user_1", accountType: "PORTAL_CUSTOMER", mustSetPassword: false });
-    expect((await request(app).post("/mcp").set("Authorization", `Bearer ${token}`).send({})).status).toBe(401);
+    expect((await request(app).post("/mcp").set("Authorization", `Bearer ${token}`).send({})).status).toBe(403);
     expect(readSharedBugReport).not.toHaveBeenCalled();
   });
 

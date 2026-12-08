@@ -202,8 +202,9 @@ describe("PH ChatGPT OAuth login and consent bridge", () => {
       .send({ consentChallenge: challenge, approve: true })).status).toBe(403);
   });
 
-  it("grants business read only through explicit employee consent for the DEV resource", async () => {
-    requestedScopes = ["bug_reports:read", "business:read", "offline_access"];
+  it.each([true, false])("grants the approved business read scopes when offline access was requested: %s", async (offline) => {
+    requestedScopes = ["bug_reports:read", "business:read"];
+    if (offline) requestedScopes.push("offline_access");
     const path = `/api/ai/connections/chatgpt/oauth/consent?consent_challenge=${encodeURIComponent(challenge)}`;
     const details = await request(app).get(path).set("Accept", "application/json");
     expect(details.body.data.scopes).toEqual(requestedScopes);
