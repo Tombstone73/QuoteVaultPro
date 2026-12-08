@@ -1,4 +1,4 @@
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, notInArray, sql } from "drizzle-orm";
 import { db } from "../db";
 import { integrationConnections, invoices, payments, paymentWebhookEvents, stripePaymentAttempts, stripeRefundRequests } from "../../shared/schema";
 import { resolveStripePaymentLineage } from "./stripePaymentLineage.service";
@@ -580,24 +580,28 @@ export async function retryByEvent(eventId: string, transaction?: StaffOperation
  * Local-only recovery sweep. It processes observations already captured in
  * PostgreSQL and never asks Stripe to create, confirm, refund, or retry money.
  */
-export async function reconcilePendingStripeObservations(limit = 50): Promise<{ processed: number; failed: number }> {
+export async function reconcilePendingStripeObservations(limit = 50, excludedEventIds: string[] = []): Promise<{ processed: number; failed: number; scanned: number; failedEventIds: string[] }> {
+  const batchLimit = Math.max(1, Math.min(200, Math.floor(limit)));
   const rows = await db.select({ eventId: paymentWebhookEvents.eventId })
     .from(paymentWebhookEvents)
     .where(and(
       eq(paymentWebhookEvents.provider, "stripe"),
       inArray(paymentWebhookEvents.status, ["received", "error"]),
+      ...(excludedEventIds.length ? [notInArray(paymentWebhookEvents.eventId, excludedEventIds)] : []),
     ))
     .orderBy(paymentWebhookEvents.receivedAt)
-    .limit(Math.max(1, Math.min(200, Math.floor(limit))));
+    .limit(batchLimit);
   let processed = 0;
   let failed = 0;
+  const failedEventIds: string[] = [];
   for (const row of rows) {
     try {
       await retryByEvent(row.eventId);
       processed++;
     } catch {
       failed++;
+      failedEventIds.push(row.eventId);
     }
   }
-  return { processed, failed };
+  return { processed, failed, scanned: rows.length, failedEventIds };
 }

@@ -140,8 +140,11 @@ describe("bulk invoice email delivery queue contract", () => {
     expect(route).toContain("useTemplates: !input.deliveryJobId");
   });
 
-  test("starts a healthy worker immediately and exposes durable queue state without treating it as Last Sent", () => {
-    expect(server).toContain("void runBulkInvoiceEmailTick()");
+  test("starts durable recovery and wakes new work after commit without an empty one-minute sweep", () => {
+    expect(server).toContain("startBulkInvoiceEmailQueueWorker(bulkInvoiceEmailRecoveryInterval, bulkInvoiceEmailActiveInterval)");
+    expect(server).not.toContain("setInterval(runBulkInvoiceEmailTick, bulkInvoiceEmailInterval)");
+    expect(queue).toContain("if (campaign.queued > 0) wakeAfterCommittedEmailEnqueue(runner)");
+    expect(queue).toContain("if (result.queued > 0) wakeAfterCommittedEmailEnqueue(connection)");
     expect(queue).toContain("getInvoiceEmailDeliveryStates");
     expect(queue).toContain("invoiceEmailDeliveryJobs.failureReason");
     expect(presentation).toContain("Durable queue states are delivery-operation history");

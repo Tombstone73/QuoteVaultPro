@@ -1630,6 +1630,7 @@ export async function registerMvpInvoicingRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ success: false, error: "Missing organization context" });
       const result = await db.transaction(tx=>operations.execute(resolveInvoiceQueue.id,staffActorFromRequest(req),{jobId:req.params.jobId,retryThroughQueue:req.body?.retryThroughQueue===true},tx)) as Awaited<ReturnType<typeof resolveInvoiceEmailDeliveryNeedsReview>>;
+      if (result.replacementJob && !result.replayed) (await import('../services/invoiceBulkEmailQueue.service')).wakeBulkInvoiceEmailQueueWorker();
       return res.json({ success: true, data: result, message: result.replayed ? "Delivery review was already resolved" : result.replacementJob ? "Verified-not-sent review recorded and replacement delivery queued" : "Verified-not-sent review recorded; delivery is no longer blocked" });
     } catch (error: any) {
       return res.status(Number(error?.statusCode || error.status || 500)).json({ success: false, error: error?.message || "Unable to resolve invoice email delivery" });
@@ -2107,6 +2108,7 @@ export async function registerMvpInvoicingRoutes(
       const { id } = req.params;
       const { toEmail, recipientEmails, allowUnapproved, subject, message } = req.body || {};
       const result = await db.transaction(tx=>operations.execute('invoices.queueEmail',staffActorFromRequest(req),{invoiceId:id,toEmail:toEmail??undefined,recipientEmails:recipientEmails??undefined,allowUnapproved:allowUnapproved===true,subject:subject??undefined,message:message??undefined,requestKey:req.get('Idempotency-Key')||undefined},tx)) as Awaited<ReturnType<typeof enqueueInteractiveInvoiceEmailCampaign>>;
+      if (result.queued) (await import('../services/invoiceBulkEmailQueue.service')).wakeBulkInvoiceEmailQueueWorker();
       const needsReview = result.blocked.some((job) => job.status === "needs_review");
       if (result.queued === 0 && needsReview) {
         return res.status(409).json({
@@ -2240,6 +2242,7 @@ export async function registerMvpInvoicingRoutes(
         return res.json({ success: true, data: preview, message: `${preview.eligible} invoice emails are ready to queue` });
       }
       const queued=await db.transaction(tx=>operations.execute('invoices.queueBatchEmail',actor,{invoiceIds,allowUnapproved:req.body?.allowUnapproved===true,requestKey:req.get('Idempotency-Key')||undefined},tx)) as Awaited<ReturnType<typeof enqueueBulkInvoiceEmailCampaign>>;
+      if (queued.queued) (await import('../services/invoiceBulkEmailQueue.service')).wakeBulkInvoiceEmailQueueWorker();
       return res.json({
         success: true,
         data: queued,
@@ -2451,6 +2454,7 @@ export async function registerMvpInvoicingRoutes(
       console.log(`[InvoiceReminders] Manual run triggered by user ${getUserId(req.user)} for org ${organizationId}`);
 
       const summary = await db.transaction(tx=>operations.execute(queueReminderRun.id,staffActorFromRequest(req),{},tx));
+      if ((summary as { queued?: number }).queued) (await import('../services/invoiceBulkEmailQueue.service')).wakeBulkInvoiceEmailQueueWorker();
       return res.status(202).json({ success: true, data: summary });
     } catch (error: any) {
       console.error("Error running reminder job:", error);
@@ -2477,6 +2481,7 @@ export async function registerMvpInvoicingRoutes(
       console.log(`[SendReminder] User ${userId} sending manual reminder for invoice ${invoiceId} org ${organizationId}`);
 
       const data=await db.transaction(tx=>operations.execute(queueReminder.id,staffActorFromRequest(req),{invoiceId},tx));
+      if ((data as { queued?: number }).queued) (await import('../services/invoiceBulkEmailQueue.service')).wakeBulkInvoiceEmailQueueWorker();
       return res.status(202).json({success:true,data,message:'Reminder queued for delivery'});
     } catch (error: any) {
       console.error("[SendReminder] Unexpected error:", error);
