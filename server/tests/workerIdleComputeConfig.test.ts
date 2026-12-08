@@ -16,6 +16,8 @@ beforeEach(() => {
   delete process.env.WORKER_THUMBNAILS_INTERVAL_MS;
   delete process.env.THUMBNAIL_WORKER_FALLBACK_INTERVAL_MS;
   delete process.env.WORKER_QB_SYNC_INTERVAL_MS;
+  delete process.env.WORKER_BULK_INVOICE_EMAIL_RECOVERY_INTERVAL_MS;
+  delete process.env.WORKER_PAYMENT_RECONCILIATION_INTERVAL_MS;
   delete process.env.QUICKBOOKS_SYNC_INTERVAL_MS;
   delete process.env.QUICKBOOKS_SYNC_STABILITY_WINDOW_MS;
   delete process.env.QB_SYNC_SETTLE_WINDOW_MINUTES;
@@ -44,12 +46,23 @@ describe("idle compute worker defaults", () => {
     expect(gates.isWorkerEnabled("QB_QUEUE", false)).toBe(false);
   });
 
-  test("thumbnail fallback interval defaults to 6 hours in production", async () => {
+  test("thumbnail and asset-preview fallback intervals default to daily", async () => {
     const worker = await importFresh<typeof import("../workers/thumbnailWorker")>("../workers/thumbnailWorker");
 
-    expect(worker.getThumbnailFallbackIntervalMs()).toBe(6 * 60 * 60 * 1000);
+    expect(worker.getThumbnailFallbackIntervalMs()).toBe(24 * 60 * 60 * 1000);
+    const previews = await importFresh<typeof import("../workers/assetPreviewWorker")>("../workers/assetPreviewWorker");
+    expect(previews.getAssetPreviewFallbackIntervalMs()).toBe(24 * 60 * 60 * 1000);
   });
 
+  test("exceptional recovery defaults to four hours and respects explicit overrides", async () => {
+    const config = await importFresh<typeof import("../services/idleRecoveryConfig")>("../services/idleRecoveryConfig");
+    expect(config.getInvoiceEmailRecoveryIntervalMs()).toBe(4 * 60 * 60 * 1000);
+    expect(config.getStripePaymentRecoveryIntervalMs()).toBe(4 * 60 * 60 * 1000);
+    process.env.WORKER_BULK_INVOICE_EMAIL_RECOVERY_INTERVAL_MS = String(8 * 60 * 60 * 1000);
+    process.env.WORKER_PAYMENT_RECONCILIATION_INTERVAL_MS = String(8 * 60 * 60 * 1000);
+    expect(config.getInvoiceEmailRecoveryIntervalMs()).toBe(8 * 60 * 60 * 1000);
+    expect(config.getStripePaymentRecoveryIntervalMs()).toBe(8 * 60 * 60 * 1000);
+  });
   test("QuickBooks sync interval defaults to 60 minutes in production", async () => {
     const worker = await importFresh<typeof import("../workers/syncProcessor")>("../workers/syncProcessor");
 

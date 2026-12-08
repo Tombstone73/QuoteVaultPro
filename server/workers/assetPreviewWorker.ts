@@ -1,8 +1,9 @@
 import { assetPreviewGenerator } from '../services/assets/AssetPreviewGenerator';
 import { getWorkerIntervalOverride, isWorkerEnabled, logWorkerTick } from './workerGates';
+import { startAlignedInterval } from '../services/alignedInterval';
 
-export const ASSET_PREVIEW_FALLBACK_INTERVAL_PROD_MS = 6 * 60 * 60 * 1000;
-export const ASSET_PREVIEW_FALLBACK_INTERVAL_NON_PROD_MS = 6 * 60 * 60 * 1000;
+export const ASSET_PREVIEW_FALLBACK_INTERVAL_PROD_MS = 24 * 60 * 60 * 1000;
+export const ASSET_PREVIEW_FALLBACK_INTERVAL_NON_PROD_MS = 24 * 60 * 60 * 1000;
 
 /**
  * Asset Preview Worker
@@ -10,14 +11,14 @@ export const ASSET_PREVIEW_FALLBACK_INTERVAL_NON_PROD_MS = 6 * 60 * 60 * 1000;
  * Background job that polls for assets with previewStatus='pending'
  * and generates thumbnail + preview images for them.
  * 
- * Production default fallback sweep: 6 hours.
- * Non-production default fallback sweep: 6 hours (gate keeps it off unless explicitly enabled).
+ * Production default fallback sweep: 24 hours.
+ * Non-production default fallback sweep: 24 hours (gate keeps it off unless explicitly enabled).
  * 
  * Phase 1: Runs alongside existing thumbnailWorker.
  * Phase 2: Will replace thumbnailWorker entirely.
  */
 export class AssetPreviewWorker {
-  private interval: NodeJS.Timeout | null = null;
+  private stopFallback: (() => void) | null = null;
   private isRunning = false;
   
   private getFallbackInterval(): number {
@@ -25,7 +26,7 @@ export class AssetPreviewWorker {
   }
 
   start(): void {
-    if (this.interval) {
+    if (this.stopFallback) {
       console.log('[AssetPreviewWorker] Already running');
       return;
     }
@@ -34,16 +35,14 @@ export class AssetPreviewWorker {
     const intervalSeconds = Math.round(intervalMs / 1000);
     console.log(`[AssetPreviewWorker] Starting worker (event triggers enabled, fallback sweep every ${intervalSeconds}s)`);
 
-    this.interval = setInterval(() => {
-      this.processQueue();
-    }, intervalMs);
-    this.interval.unref?.();
+    this.stopFallback = startAlignedInterval(intervalMs, () => this.processQueue(),
+      error => console.error("[AssetPreviewWorker] Fallback sweep failed:", error));
   }
 
   stop(): void {
-    if (this.interval) {
-      clearInterval(this.interval);
-      this.interval = null;
+    if (this.stopFallback) {
+      this.stopFallback();
+      this.stopFallback = null;
       console.log('[AssetPreviewWorker] Stopped');
     }
   }

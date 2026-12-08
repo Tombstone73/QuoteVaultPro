@@ -2,6 +2,7 @@ import passport from "passport";
 import session from "express-session";
 import type { Express, RequestHandler } from "express";
 import connectPg from "connect-pg-simple";
+import { startDailySessionPruning } from "./services/sessionPruning";
 import { Strategy as LocalStrategy } from "passport-local";
 import bcrypt from "bcryptjs";
 import { storage } from "./storage";
@@ -62,9 +63,12 @@ export function getSession() {
     createTableIfMissing: false,
     ttl: sessionTtl,
     tableName: "sessions",
+    pruneSessionInterval: false,
     disableTouch: true,  // prevent UPDATE on every session read; sessions expire by original TTL
   });
   
+  startDailySessionPruning(sessionStore);
+
   const cookieConfig = getSessionCookieConfig(sessionTtl);
   
   // Diagnostic logging (non-sensitive)

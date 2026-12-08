@@ -93,8 +93,14 @@ export async function runLineCreateRequest<T extends { id: string }>(scope: Line
 }
 
 export async function cleanupLineCreateRequests(database = db) {
-  // Bounded batches; no FK or cascading operation touches canonical lines.
-  await database.execute(sql`delete from line_create_requests where id in (
-    select id from line_create_requests where expires_at < now() order by expires_at limit 1000
-  )`);
+  // Preserve the prior hourly capacity (24 x 1000 per day) inside one
+  // maintenance window. Stop after the first partial or empty batch.
+  for (let batch = 0; batch < 24; batch += 1) {
+    const result = await database.execute(sql`with deleted as (
+      delete from line_create_requests where id in (
+        select id from line_create_requests where expires_at < now() order by expires_at limit 1000
+      ) returning 1
+    ) select count(*)::int as deleted from deleted`);
+    if (Number((result.rows ?? [])[0]?.deleted ?? 0) < 1000) break;
+  }
 }
