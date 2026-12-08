@@ -773,9 +773,11 @@ test('persisted v1 purchasing review is authorized for exact history only, never
   await request(app).delete('/api/purchase-orders/'+candidate.body.data.id).set(signed()).expect(200);
 });
 
-test('composer contract: selected conversation original becomes a tracking draft, never receipt or payment', async () => {
+test('composer contract: selected conversation original becomes a mixed draft; free-text receipt leaves material stock alone', async () => {
   const url = await conversation(), conversationId = url.split('/').at(-1)!;
   const [vendor] = await db.insert(s.vendors).values({ organizationId: org, name: 'Contract supplier' }).returning();
+  const [linkedMaterial] = await db.insert(s.materials).values({organizationId:org,name:'Catalog sheet',sku:randomUUID(),type:'sheet',
+    materialForm:'sheet',inventoryUnit:'sheet',consumptionUnit:'sheet',vendorCostUnit:'sheet',inventoryUnitsPerPurchaseUnit:'1',costPerUnit:'4',stockQuantity:'0'}).returning();
   const sourceId = randomUUID(), fileId = randomUUID(), invoiceRef = randomUUID();
   const bytes = Buffer.from(`Private supplier original ${randomUUID()}`), sha256 = createHash('sha256').update(bytes).digest('hex');
   const root = await mkdtemp(path.join(tmpdir(), 'ph-composer-')), prior = process.env.FILE_STORAGE_ROOT;
@@ -789,7 +791,10 @@ test('composer contract: selected conversation original becomes a tracking draft
     await db.insert(s.aiMessageAttachments).values({ id: sourceId, orgId: org, conversationId, uploadedByUserId: actor, fileRecordId: fileId, originalFilename: 'vendor.txt', mimeType: 'text/plain', sizeBytes: bytes.length });
     decide = async ({ activeAttachmentIds }) => dispatch('purchase_orders.apply_vendor_document', {
       sourceId: activeAttachmentIds?.[0], vendorId: vendor.id, invoiceRef, separateDraftConfirmed: true, documentType: 'final',
-      target: { kind: 'draft', data: { vendorId: vendor.id, issueDate: '2026-12-05', lineItems: [{ description: 'Frames', quantityOrdered: '2', unitCost: '10' }] } },
+      target: { kind: 'draft', data: { vendorId: vendor.id, issueDate: '2026-12-05', lineItems: [
+        { description: 'Frames', quantityOrdered: '2', unitCost: '10' },
+        { materialId:linkedMaterial.id,description:'Catalog sheet',quantityOrdered:'1',unitCost:'4' },
+      ] } },
     });
     const review = await reviewed(url, `Track this original for supplier ${vendor.id} as a draft only.`, 'purchase_orders.apply_vendor_document', [sourceId], [bytes.toString(), bytes.toString('base64'), JSON.stringify([...bytes]), storageKey]);
     expect(review.snapshot.input).toMatchObject({ sourceId, vendorId: vendor.id, invoiceRef });
@@ -825,11 +830,21 @@ test('composer contract: selected conversation original becomes a tracking draft
     const documents = await docs(); expect(documents).toHaveLength(1);
     expect(documents[0]).toMatchObject({ attachmentId: sourceId, purchaseOrderId: saved[0].id, originalBytes: bytes, sha256 });
     const po = `/api/purchase-orders/${saved[0].id}`;
-    expect((await request(app).get(po).set(signed()).expect(200)).body.data.lineItems).toMatchObject([{ quantityReceived: '0.00' }]);
+    const draftPo=(await request(app).get(po).set(signed()).expect(200)).body.data;
+    expect(draftPo.lineItems).toMatchObject([{materialId:null,purchaseUnit:null,quantityReceived:'0.00'},
+      {materialId:linkedMaterial.id,purchaseUnit:'sheet',quantityReceived:'0.00'}]);
+    expect(Number((await db.select().from(s.materials).where(eq(s.materials.id,linkedMaterial.id)))[0].stockQuantity)).toBe(0);
     expect((await request(app).get(`${po}/payments`).set(signed()).expect(200)).body.data.entries).toEqual([]);
     const original = `${po}/vendor-documents/${documents[0].id}/original`;
     await request(app).get(original).set(signed(other)).expect(404);
     expect((await request(app).get(original).set(signed()).expect(200)).body).toEqual(bytes);
+    const issued=(await request(app).post(`${po}/issue`).set(signed()).send({expectedVersion:draftPo.version}).expect(200)).body.data;
+    const receipt={expectedVersion:issued.version,items:[{lineItemId:draftPo.lineItems[0].id,quantityToReceive:'2',receivedDate:'2026-12-05T12:00:00.000Z'}]};
+    const received=(await request(app).post(`${po}/receipts`).set(signed()).send(receipt).expect(200)).body.data;
+    expect(received.lineItems[0]).toMatchObject({materialId:null,quantityReceived:'2.00'});
+    expect(received.lineItems[1]).toMatchObject({materialId:linkedMaterial.id,quantityReceived:'0.00'});
+    await request(app).post(`${po}/receipts`).set(signed()).send(receipt).expect(409);
+    expect((await db.select().from(s.inventoryAdjustments).where(eq(s.inventoryAdjustments.organizationId,org))).filter(row=>row.reason===`PO receipt ${draftPo.poNumber}`)).toHaveLength(0);
     review.assertReload();
   } finally {
     if (prior === undefined) delete process.env.FILE_STORAGE_ROOT; else process.env.FILE_STORAGE_ROOT = prior;
@@ -843,7 +858,7 @@ test('existing chat prepares a newly attached confirmation after a rejected argu
   await request(app).post(`${url}/turns`).set(signed()).send({context,message:'Tell me about vinyl materials.',clientRequestId:randomUUID()}).expect(201);
   const [vendor] = await db.insert(s.vendors).values({organizationId:org,name:'Fixture Supply'}).returning();
   const [material] = await db.insert(s.materials).values({organizationId:org,name:'Clear fixture sheet',sku:randomUUID(),vendorSku:'UB8412W',type:'sheet',
-    inventoryUnit:'each',costPerUnit:'86.89',vendorCostUnit:'sheet',inventoryUnitsPerPurchaseUnit:'1',stockQuantity:'0',preferredVendorId:vendor.id}).returning();
+    materialForm:'sheet',inventoryUnit:'sheet',consumptionUnit:'sheet',costPerUnit:'86.89',vendorCostUnit:'sheet',inventoryUnitsPerPurchaseUnit:'1',stockQuantity:'0',preferredVendorId:vendor.id}).returning();
   const pdf=await PDFDocument.create(),page=pdf.addPage(),font=await pdf.embedFont(StandardFonts.Helvetica);
   page.drawText('Order Confirmation #36381989\nFixture Supply\nUB8412W Clear fixture sheet 3 @ $86.89 = $260.67\nShipping $0.00\nTax not supplied', {x:40,y:700,font,size:12});
   const bytes=Buffer.from(await pdf.save()),sha256=createHash('sha256').update(bytes).digest('hex');
@@ -867,21 +882,22 @@ test('existing chat prepares a newly attached confirmation after a rejected argu
       if(step===3) {
         expect(input.observations.at(-1)?.result?.data).toMatchObject({materials:[expect.objectContaining({id:material.id,vendorSku:'UB8412W'})]});
         return dispatch('purchase_orders.apply_vendor_document',{sourceId,vendorId:vendor.id,invoiceRef:'36381989',documentType:'order_confirmation',documentDate:null,
-          target:{kind:'draft',data:{vendorId:vendor.id,issueDate:'2026-12-08',paymentMethod:'card from source',taxTotal:null,shippingTotal:'0.00',
-            lineItems:[{materialId:material.id,description:'Clear fixture sheet',vendorSku:'UB8412W',quantityOrdered:'3',unitCost:'86.89'}]}}});
+          target:{kind:'draft',data:{vendorId:vendor.id,issueDate:'2026-12-03',paymentMethod:'card from source',taxTotal:null,shippingTotal:'0.00',
+            lineItems:[{description:'Clear fixture sheet',vendorSku:'UB8412W',quantityOrdered:'3',unitCost:'86.89'}]}}});
       }
       expect(input.observations.at(-1)).toMatchObject({status:'rejected',inputIssues:expect.arrayContaining([expect.objectContaining({path:'target.data.taxTotal'})])});
       return dispatch('purchase_orders.apply_vendor_document',{sourceId,vendorId:vendor.id,invoiceRef:'36381989',documentType:'order_confirmation',documentDate:null,
-        target:{kind:'draft',data:{vendorId:vendor.id,issueDate:'2026-12-08',shippingTotal:'0.00',
-          lineItems:[{materialId:material.id,description:'Clear fixture sheet',vendorSku:'UB8412W',quantityOrdered:'3',unitCost:'86.89'}]}}});
+        target:{kind:'draft',data:{vendorId:vendor.id,issueDate:'2026-12-03',shippingTotal:'0.00',
+          lineItems:[{description:'Clear fixture sheet',vendorSku:'UB8412W',quantityOrdered:'3',unitCost:'86.89'}]}}});
     };
-    const turn=await request(app).post(`${url}/turns`).set(signed()).send({context,message:'I need this PO added',attachmentIds:[sourceId],clientRequestId:randomUUID()}).expect(201);
+    const turn=await request(app).post(`${url}/turns`).set(signed()).send({context,message:'I need this PO added with a December 3 PO date',attachmentIds:[sourceId],clientRequestId:randomUUID()}).expect(201);
     const card=turn.body.data.message.structuredCards.find((item:{kind:string})=>item.kind==='action_proposal');
     if(!card) throw new Error(JSON.stringify({step,content:turn.body.data.message.content,cards:turn.body.data.message.structuredCards}));
     expect({step,content:turn.body.data.message.content,proposal:card?.proposal}).toMatchObject({step:4,proposal:{operation:'purchase_orders.apply_vendor_document'}});
     const snapshot=card.proposal.snapshot;
     expect(snapshot.input).toMatchObject({sourceId,vendorId:vendor.id,invoiceRef:'36381989',documentDate:null,
-      target:{data:{lineItems:[{materialId:material.id,quantityOrdered:'3',unitCost:'86.89'}]}}});
+      target:{data:{lineItems:[{quantityOrdered:'3',unitCost:'86.89'}]}}});
+    expect(snapshot.input.target.data.lineItems[0].materialId).toBeUndefined();
     expect(snapshot.input.target.data.taxTotal).toBeUndefined();
     expect(snapshot.input.target.data.paymentMethod).toBeUndefined();
     expect(snapshot.preview.details.accounting).toMatchObject({subtotal:'260.67',shippingTotal:'0.00',taxTotal:null,savedTaxTotal:'0'});
@@ -890,6 +906,35 @@ test('existing chat prepares a newly attached confirmation after a rejected argu
     const reopened=(await request(app).get(url).set(signed()).expect(200)).body.data.messages.at(-1);
     expect(reopened.structuredCards).toContainEqual(card);
     expect(reopened.content).toContain('Tax: Not supplied');
+    const originalPlan=(await request(app).post(`${url}/plans`).set(signed()).send({context,turnId:turn.body.data.turnId}).expect(201)).body.data;
+    const selection={context,turnId:turn.body.data.turnId,lineIndex:0,materialId:material.id};
+    await request(app).post(`${url}/purchase-review/material`).set(signed(other)).send(selection).expect(409);
+    await request(app).post(`${url}/purchase-review/material`).set({'x-test-session':secondActor,'x-organization-id':org}).send(selection).expect(409);
+    const [foreignMaterial]=await db.insert(s.materials).values({organizationId:other,name:'Foreign sheet',sku:randomUUID(),type:'sheet',materialForm:'sheet',inventoryUnit:'sheet',consumptionUnit:'sheet',vendorCostUnit:'sheet',inventoryUnitsPerPurchaseUnit:'1',costPerUnit:'1'}).returning();
+    await request(app).post(`${url}/purchase-review/material`).set(signed()).send({...selection,materialId:foreignMaterial.id}).expect(409);
+    const [unitless]=await db.insert(s.materials).values({organizationId:org,name:'Unitless sheet',sku:randomUUID(),type:'sheet',materialForm:'sheet',inventoryUnit:'sheet',consumptionUnit:'sheet',inventoryUnitsPerPurchaseUnit:'1',costPerUnit:'1'}).returning();
+    const missingUnit=await request(app).post(`${url}/purchase-review/material`).set(signed()).send({...selection,materialId:unitless.id}).expect(409);
+    expect(missingUnit.body.error.message).toContain('no configured purchase unit');
+    const revised=(await request(app).post(`${url}/purchase-review/material`).set(signed()).send(selection).expect(201)).body.data;
+    expect(revised.plan.preview.nativeReview).toMatchObject({input:{sourceId,target:{data:{lineItems:[{materialId:material.id,quantityOrdered:'3',unitCost:'86.89'}]}}},
+      details:{accounting:{lines:[{materialId:material.id,purchaseUnit:'sheet'}]}}});
+    await request(app).post(`/api/assistant/plans/${originalPlan.plan.id}/confirmations`).set(signed()).send({context,expectedPlanVersion:originalPlan.plan.planVersion,confirmationToken:originalPlan.confirmationToken}).expect(409);
+    const refreshed=(await request(app).get(url).set(signed()).expect(200)).body.data.messages;
+    expect(refreshed.find((message:{structuredCards?:Array<{plan?:{proposalId?:string}}>})=>message.structuredCards?.some(saved=>saved.plan?.proposalId===card.proposal.proposalId)).structuredCards[0].plan.snapshot.input.target.data.lineItems[0].materialId).toBeUndefined();
+    expect(refreshed.at(-1).structuredCards[0].plan.supersedesProposalId).toBe(card.proposal.proposalId);
+    const confirmed=await request(app).post(`/api/assistant/plans/${revised.plan.id}/confirmations`).set(signed()).send({context,expectedPlanVersion:revised.plan.planVersion,confirmationToken:revised.confirmationToken}).expect(200);
+    expect(confirmed.body.data.plan.status).toBe('succeeded');
+    await request(app).post(`/api/assistant/plans/${revised.plan.id}/confirmations`).set(signed()).send({context,expectedPlanVersion:revised.plan.planVersion,confirmationToken:revised.confirmationToken}).expect(200);
+    const docs=await db.select().from(s.purchaseOrderVendorDocuments).where(eq(s.purchaseOrderVendorDocuments.attachmentId,sourceId));
+    expect(docs).toHaveLength(1);expect(docs[0]).toMatchObject({originalBytes:bytes,invoiceRef:'36381989'});
+    const po=(await request(app).get(`/api/purchase-orders/${docs[0].purchaseOrderId}`).set(signed()).expect(200)).body.data;
+    expect(po).toMatchObject({status:'draft',vendorId:vendor.id,issueDate:expect.stringContaining('2026-12-03'),taxTotal:'0.00',lineItems:[{materialId:material.id,purchaseUnit:'sheet',quantityOrdered:'3.00',quantityReceived:'0.00',unitCost:'86.8900'}]});
+    expect(Number((await db.select().from(s.materials).where(eq(s.materials.id,material.id)))[0].stockQuantity)).toBe(0);
+    const issued=(await request(app).post(`/api/purchase-orders/${po.id}/issue`).set(signed()).send({expectedVersion:po.version}).expect(200)).body.data;
+    const receipt={expectedVersion:issued.version,items:[{lineItemId:po.lineItems[0].id,quantityToReceive:'3',receivedDate:'2026-12-05T12:00:00.000Z'}]};
+    await request(app).post(`/api/purchase-orders/${po.id}/receipts`).set(signed()).send(receipt).expect(200);
+    await request(app).post(`/api/purchase-orders/${po.id}/receipts`).set(signed()).send(receipt).expect(409);
+    expect(Number((await db.select().from(s.materials).where(eq(s.materials.id,material.id)))[0].stockQuantity)).toBe(3);
   } finally {
     if(prior===undefined) delete process.env.FILE_STORAGE_ROOT; else process.env.FILE_STORAGE_ROOT=prior;
     await rm(root,{recursive:true,force:true});

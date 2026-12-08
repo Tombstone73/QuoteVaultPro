@@ -13,12 +13,14 @@ type Field = ReturnType<typeof row>;
 export interface NativeReviewPresentation {
   title: string; fields: Field[]; lines: {name: string; fields: Field[]}[]; effects: string[];
   technical: Field[]; summary: string;
+  unlinkedLines: {index:number; name:string; vendorSku:string|null}[];
 }
 
 export function presentNativeReview(operation: string, snapshot: unknown): NativeReviewPresentation | null {
   const saved = record(snapshot), preview = record(saved?.preview), details = record(preview?.details), input = record(saved?.input);
   if (!input || !details || !operation) return null;
   const fields: Field[] = [], lines: NativeReviewPresentation['lines'] = [];
+  const unlinkedLines: NativeReviewPresentation['unlinkedLines'] = [];
   const technical = [row('Operation', operation)];
   const revision = text(saved?.revision);
   // Some older revisions serialize rows rather than storing a digest.
@@ -40,8 +42,10 @@ export function presentNativeReview(operation: string, snapshot: unknown): Nativ
     if (body?.notes) fields.push(row('Vendor reference / notes', readable(body.notes) || 'See technical details'));
     const savedLines = Array.isArray(body?.lineItems) ? body.lineItems : [];
     const calculated: {lineTotal:string}[] = [];
-    for (const item of savedLines) {
+    for (let index=0; index<savedLines.length; index++) {
+      const item=savedLines[index];
       const line = record(item); if (!line) continue;
+      if (!line.materialId) unlinkedLines.push({index,name:readable(line.description) || `Purchase line ${index+1}`,vendorSku:text(line.vendorSku) || null});
       const material = materials.find(m => m?.id === line.materialId);
       const qty = purchaseQuantity.safeParse(line.quantityOrdered), cost = purchaseUnitCost.safeParse(line.unitCost);
       const extension = qty.success && cost.success ? purchaseLineTotal(qty.data,cost.data) : null;
@@ -110,9 +114,13 @@ export function presentNativeReview(operation: string, snapshot: unknown): Nativ
       const savedLines = Array.isArray(accounting?.lines) ? accounting.lines : Array.isArray(draft.lineItems) ? draft.lineItems : [];
       const calculated: {lineTotal:string}[] = [];
       let freeTextCount = 0;
-      for (const item of savedLines) {
+      for (let index=0; index<savedLines.length; index++) {
+        const item=savedLines[index];
         const line = record(item); if (!line) continue;
-        if (!line.materialId) freeTextCount++;
+        if (!line.materialId) {
+          freeTextCount++;
+          unlinkedLines.push({index,name:readable(line.description) || `Purchase line ${index+1}`,vendorSku:text(line.vendorSku) || null});
+        }
         let extension = line.lineTotal;
         if (!accounting) {
           const qty = purchaseQuantity.safeParse(line.quantityOrdered), cost = purchaseUnitCost.safeParse(line.unitCost);
@@ -201,13 +209,13 @@ export function presentNativeReview(operation: string, snapshot: unknown): Nativ
     }
   }
   inspectInput(input, []);
-  if (operation === 'purchase_orders.create') return {title,fields,lines,technical,effects,
+  if (operation === 'purchase_orders.create') return {title,fields,lines,technical,effects,unlinkedLines,
     summary:`Prepared for review: ${summary}. Selecting GO creates a draft PO only; receiving stock and recording payment are separate actions. The original vendor PDF is not linked by this action.`};
   const sentence = summary.replace(/[.!?]$/, '');
   const excluded = effects.find(e => e.startsWith('No purchase order will be issued'));
   const included = effects.filter(e => e !== excluded && !e.startsWith('See the saved effect')).slice(0,2).map(e => e.replace(/[.!?]$/, ''));
   const outcome = included.length ? `Selecting GO would ${included.map(e => e.charAt(0).toLowerCase()+e.slice(1)).join(' and ')}.` : 'Review the saved effects before selecting GO.';
-  return {title, fields, lines, technical, effects, summary: `Prepared for review: ${sentence.charAt(0).toLowerCase()}${sentence.slice(1)}. ${outcome}${excluded ? ' ' + excluded : ''}`};
+  return {title, fields, lines, technical, effects, unlinkedLines, summary: `Prepared for review: ${sentence.charAt(0).toLowerCase()}${sentence.slice(1)}. ${outcome}${excluded ? ' ' + excluded : ''}`};
 }
 
 function amount(value: unknown) {

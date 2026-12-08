@@ -25,7 +25,7 @@ import { AssistantConversationSidebar } from "./AssistantConversationManagement"
 import { AssistantWorkingIndicator, resolveAssistantWorkingState, TurnElapsed } from "./AssistantWorkingIndicator";
 import { AssistantComposerInputs, AssistantImagePreviews } from "./AssistantComposerInputs";
 import { assistantImageUrl, type AssistantDraftImage } from "./useAssistantDraftImages";
-import { apiFetchBlob, ApiRequestError } from "@/lib/queryClient";
+import { apiFetchBlob, apiRequest, ApiRequestError } from "@/lib/queryClient";
 import type { AssistantResponseState } from "@shared/assistantContracts";
 import { ASSISTANT_MESSAGE_MAX_CONTENT_CHARS, ASSISTANT_MESSAGE_TOO_LONG_MESSAGE } from "@shared/assistantContracts";
 
@@ -420,6 +420,8 @@ export function ResultCards({
   onCancelPlan,
   onConfirmPlan,
   onCreatePlan,
+  onMatchMaterial,
+  supersededProposalIds,
   executionPlans,
   cancellingPlanId,
   confirmingPlanId,
@@ -437,6 +439,8 @@ export function ResultCards({
   onCancelPlan: (planId: string, expectedPlanVersion: number) => Promise<unknown>;
   onConfirmPlan: (input: { planId: string; expectedPlanVersion: number; confirmationToken: string; context: AssistantContextEnvelope }) => Promise<unknown>;
   onCreatePlan: (turnId: string) => Promise<unknown>;
+  onMatchMaterial?: (selection:{turnId:string;lineIndex:number;materialId:string})=>Promise<unknown>;
+  supersededProposalIds?: ReadonlySet<string>;
   executionPlans: Record<string, { turnId: string; plan: unknown; confirmationToken: string | null }>;
   cancellingPlanId?: string;
   confirmingPlanId?: string;
@@ -622,11 +626,12 @@ export function ResultCards({
     const genericProposal = toGenericActionProposal(card, visibleCards);
     if (genericProposal) {
       const created = executionPlans[genericProposal.turnId];
-      const retired = historical && isPurchasingCommand(genericProposal.command);
+      const savedProposalId=(card as {plan?:{proposalId?:string}}).plan?.proposalId;
+      const retired = (historical && isPurchasingCommand(genericProposal.command)) || Boolean(savedProposalId && supersededProposalIds?.has(savedProposalId));
       if (created) {
         const planCard = { kind: "action_plan", title: genericProposal.title, plan: { ...(created.plan as object), confirmationToken: created.confirmationToken } };
         const plan = toAssistantPlanCardModel(planCard);
-        return plan ? <AssistantPlanCard key={`plan-${plan.id}-${index}`} card={planCard} context={context} onCancel={retired ? undefined : onCancelPlan} onConfirm={retired ? undefined : confirmGenericPlan} cancelling={cancellingPlanId === plan.id} confirming={confirmingPlanId === plan.id} allowGenericConfirmation genericActionLabel={genericProposal.humanAction} confirmationError={genericConfirmErrors[plan.id]} /> : null;
+        return plan ? <AssistantPlanCard key={`plan-${plan.id}-${index}`} card={planCard} context={context} onCancel={retired ? undefined : onCancelPlan} onConfirm={retired ? undefined : confirmGenericPlan} onMatchMaterial={retired?undefined:onMatchMaterial} cancelling={cancellingPlanId === plan.id} confirming={confirmingPlanId === plan.id} allowGenericConfirmation genericActionLabel={genericProposal.humanAction} confirmationError={genericConfirmErrors[plan.id]} /> : null;
       }
       if (retired) return <p key={index} className="text-sm text-muted-foreground">Earlier review: {genericProposal.title}</p>;
       return <AssistantGenericActionProposalCard key={`proposal-${genericProposal.turnId}-${index}`} proposal={genericProposal} onCreatePlan={createGenericPlan} creating={genericCreatingTurns[genericProposal.turnId]} error={genericCreateErrors[genericProposal.turnId]} />;
@@ -909,6 +914,14 @@ function ConversationContent() {
     const result = await createExecutionPlan.mutateAsync({ conversationId: activeConversationId, turnId, context });
     saveExecutionPlan({ turnId, plan: result.plan, confirmationToken: result.confirmationToken });
   };
+  const matchPurchaseMaterial = async (selection:{turnId:string;lineIndex:number;materialId:string}) => {
+    if (!activeConversationId) throw new Error('Open the purchase review conversation first.');
+    const response=await apiRequest('POST',`/api/assistant/conversations/${encodeURIComponent(activeConversationId)}/purchase-review/material`,{...selection,context});
+    const body=await response.json() as {data?:{turnId:string;plan:unknown;confirmationToken:string}};
+    if(!body.data)throw new Error('The revised purchase review was not returned.');
+    saveExecutionPlan({turnId:body.data.turnId,plan:body.data.plan,confirmationToken:body.data.confirmationToken});
+    await Promise.all([detail.refetch(),persistedPlans.refetch()]);
+  };
   const confirmQuoteNotePlan = async (input: { planId: string; expectedPlanVersion: number; confirmationToken: string; context: AssistantContextEnvelope }) => {
     const result = await confirmPlan.mutateAsync(input);
     const data = result && typeof result === "object" ? result as { plan?: unknown; result?: unknown } : null;
@@ -934,6 +947,10 @@ function ConversationContent() {
       ? message.correlationId === visibleOptimisticMessage.correlationId
       : message.content === visibleOptimisticMessage.content && new Date(message.createdAt).getTime() >= new Date(visibleOptimisticMessage.createdAt).getTime() - 5_000)));
   const messages = visibleOptimisticMessage && !optimisticMessagePersisted ? [...persistedMessages, visibleOptimisticMessage] : persistedMessages;
+  const supersededProposalIds=new Set(messages.flatMap(message=>(message.structuredCards??[]).flatMap(card=>{
+    const id=(card as {plan?:{supersedesProposalId?:unknown}}).plan?.supersedesProposalId;
+    return typeof id==='string'?[id]:[];
+  })));
   React.useEffect(() => {
     if (optimisticMessagePersisted) {
       clearOptimisticMessage();
@@ -1021,7 +1038,7 @@ function ConversationContent() {
                 const narrative = <AssistantMessageContent content={message.content} />;
                 const content = clarifications.some(view => view.incomplete || (view.purchasing && message.content === view.question)) ? null : reviewFirst && message.content ? <details className="mt-2 text-sm"><summary className="cursor-pointer font-medium">Full assistant response</summary>{narrative}</details> : narrative;
                 return <article key={message.id} className="max-w-3xl">{!reviewFirst && content}<ResultCards cards={message.structuredCards ?? []} presentation={message.presentation} responseState={message.responseState} context={context} conversationId={activeConversationId} narrativeContent={message.content}
-                  onCancelPlan={(planId, expectedPlanVersion) => cancelPlan.mutateAsync({ planId, expectedPlanVersion })} onConfirmPlan={confirmQuoteNotePlan} onCreatePlan={createPlanFromProposal} historical={index !== messages.length - 1} executionPlans={restoredExecutionPlans} cancellingPlanId={cancelPlan.isPending ? cancelPlan.variables.planId : undefined} confirmingPlanId={confirmPlan.isPending ? confirmPlan.variables.planId : undefined} diagnosticsEnabled={Boolean(capabilities?.diagnosticsEnabled)} correlationId={message.correlationId} onRetry={previousUserMessage ? () => void retry(previousUserMessage) : undefined} />{reviewFirst && content}<div className="mt-2 flex flex-wrap items-start gap-x-2 gap-y-1"><time className="text-[11px] text-muted-foreground">{new Date(message.createdAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</time><TurnElapsed timing={turnTimings?.[`${activeConversationId}:${message.id}`]} /><AssistantReplySources cards={message.structuredCards ?? []} /></div></article>;
+                  onCancelPlan={(planId, expectedPlanVersion) => cancelPlan.mutateAsync({ planId, expectedPlanVersion })} onConfirmPlan={confirmQuoteNotePlan} onCreatePlan={createPlanFromProposal} onMatchMaterial={matchPurchaseMaterial} supersededProposalIds={supersededProposalIds} historical={index !== messages.length - 1} executionPlans={restoredExecutionPlans} cancellingPlanId={cancelPlan.isPending ? cancelPlan.variables.planId : undefined} confirmingPlanId={confirmPlan.isPending ? confirmPlan.variables.planId : undefined} diagnosticsEnabled={Boolean(capabilities?.diagnosticsEnabled)} correlationId={message.correlationId} onRetry={previousUserMessage ? () => void retry(previousUserMessage) : undefined} />{reviewFirst && content}<div className="mt-2 flex flex-wrap items-start gap-x-2 gap-y-1"><time className="text-[11px] text-muted-foreground">{new Date(message.createdAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</time><TurnElapsed timing={turnTimings?.[`${activeConversationId}:${message.id}`]} /><AssistantReplySources cards={message.structuredCards ?? []} /></div></article>;
               })}
               <AssistantWorkingIndicator active={assistantWorking.active} label={visibleTurn?.loadingReply ? 'Loading saved reply…' : assistantWorking.label} startedAt={visibleTurn?.startedAt} />
               {visibleTurnNotice ? <p role="status" className="rounded-md border border-destructive/30 bg-destructive/5 p-3 text-sm text-destructive">{visibleTurnNotice}<TurnElapsed timing={turnNotice?.timing} /></p> : null}

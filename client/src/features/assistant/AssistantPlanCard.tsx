@@ -1,5 +1,6 @@
 import * as React from "react";
 import { presentNativeReview, type NativeReviewPresentation } from '@shared/nativeReviewPresentation';
+import { useState } from 'react';
 import { NativeReviewDetails } from './NativeReviewDetails';
 import { nativeHumanChallengeSchema, type NativeHumanChallenge } from '@shared/nativeHumanChallenge';
 import { isPurchasingCommand, purchasingCommandNames, purchasingReviewSchema } from "@shared/purchasingAssistantCommands";
@@ -17,6 +18,7 @@ import { ConfigurableProductConfirmationCardView, ConfigurableProductResultCardV
  */
 export type AssistantPlanCardModel = {
   id: string;
+  turnId: string | null;
   title: string;
   action: string | null;
   status: string;
@@ -524,6 +526,7 @@ export function toAssistantPlanCardModel(card: unknown): AssistantPlanCardModel 
     ? presentNativeReview(operation, {input, preview:{summary:previewRecord?.summary, details}, effects:sideEffects, revision:native?.revision}) : null;
   return {
     id,
+    turnId: asText(plan.turnId) ?? asText(cardRecord.turnId),
     nativeReview: display && challenge.success ? {display, humanChallenge:challenge.data} : undefined,
     title: action === 'native.reviewed_operation' ? display?.title ?? 'Review unavailable' : asText(cardRecord.title) ?? asText(plan.title) ?? "Proposed action",
     action,
@@ -760,6 +763,38 @@ function cloneExecutionNotice(status: string, stale: boolean): string {
   }
 }
 
+function PurchaseMaterialMatch({lines,turnId,onMatch}: {lines:NativeReviewPresentation['unlinkedLines'];turnId:string;onMatch:(selection:{turnId:string;lineIndex:number;materialId:string})=>Promise<unknown>}) {
+  const [lineIndex,setLineIndex]=useState(lines[0]?.index ?? 0);
+  const [search,setSearch]=useState('');
+  const [options,setOptions]=useState<Array<{id:string;name:string;sku:string|null;vendorSku:string|null;purchaseUnit:string|null}>>([]);
+  const [materialId,setMaterialId]=useState('');
+  const [busy,setBusy]=useState(false);
+  const [error,setError]=useState<string|null>(null);
+  const find=async(event:React.FormEvent)=>{
+    event.preventDefault();setBusy(true);setError(null);setOptions([]);setMaterialId('');
+    try {
+      const response=await fetch(`/api/purchase-orders/material-options?search=${encodeURIComponent(search.trim())}&limit=20`,{credentials:'include'});
+      const body=await response.json();
+      if(!response.ok || !body.success || !Array.isArray(body.data?.materials)) throw new Error('Material search is unavailable.');
+      setOptions(body.data.materials);if(!body.data.materials.length)setError('No active catalog materials matched this search.');
+    } catch(e) {setError(e instanceof Error?e.message:'Material search failed.');}
+    finally {setBusy(false);}
+  };
+  const select=async()=>{
+    if(!materialId)return;setBusy(true);setError(null);
+    try {await onMatch({turnId,lineIndex,materialId});}
+    catch(e) {setError(e instanceof Error?e.message:'The revised review could not be prepared.');}
+    finally {setBusy(false);}
+  };
+  return <div className="mt-2 border-t border-amber-500/30 pt-2">
+    <p className="font-medium">Match a line before creating the draft</p>
+    <label className="mt-1 block">Purchase line <select className="ml-1 rounded border bg-background p-1" value={lineIndex} onChange={e=>setLineIndex(Number(e.target.value))}>{lines.map(line=><option key={line.index} value={line.index}>{line.name}{line.vendorSku?` (${line.vendorSku})`:''}</option>)}</select></label>
+    <form onSubmit={find} className="mt-2 flex flex-wrap gap-2"><label className="sr-only" htmlFor={`material-search-${turnId}`}>Search catalog materials</label><input id={`material-search-${turnId}`} className="min-w-48 rounded border bg-background px-2 py-1" value={search} onChange={e=>setSearch(e.target.value)} placeholder="Material name or SKU" required/><Button type="submit" size="sm" variant="outline" disabled={busy}>Search materials</Button></form>
+    {options.length ? <div className="mt-2 flex flex-wrap items-center gap-2"><label htmlFor={`material-choice-${turnId}`}>Catalog material</label><select id={`material-choice-${turnId}`} className="max-w-full rounded border bg-background p-1" value={materialId} onChange={e=>setMaterialId(e.target.value)}><option value="">Choose a material</option>{options.map(option=><option key={option.id} value={option.id}>{option.name} · {option.sku||option.vendorSku||'no SKU'} · {option.purchaseUnit||'purchase unit missing'}</option>)}</select><Button type="button" size="sm" disabled={busy||!materialId} onClick={()=>void select()}>Review with this material</Button></div>:null}
+    {error?<p className="mt-1 text-destructive" role="alert">{error}</p>:null}
+  </div>;
+}
+
 export function AssistantPlanCard({
   card,
   context,
@@ -772,6 +807,7 @@ export function AssistantPlanCard({
   allowGenericConfirmation = false,
   genericActionLabel,
   confirmationError,
+  onMatchMaterial,
 }: {
   card: unknown;
   context: AssistantContextEnvelope;
@@ -785,6 +821,7 @@ export function AssistantPlanCard({
   allowGenericConfirmation?: boolean;
   genericActionLabel?: string;
   confirmationError?: string | null;
+  onMatchMaterial?: (selection:{turnId:string;lineIndex:number;materialId:string})=>Promise<unknown>;
 }) {
   const plan = toAssistantPlanCardModel(card);
   if (!plan) return null;
@@ -868,7 +905,13 @@ export function AssistantPlanCard({
     {canConfirm ? <div className="mt-2"><Button type="button" size="sm" disabled={confirming} onClick={confirm} aria-label={isPbv2PricingEdit ? (plan.pbv2PricingEdit?.kind === "matrix" ? "GO: replace inactive matrix" : "GO: replace inactive quantity tiers") : isCloneInactiveDraft ? "GO: clone to inactive product draft" : isConfigurableProduct ? "GO: create configurable inactive product draft" : isProductPricingRollback ? "GO: roll back product pricing" : isProductPricingChangeSet ? "GO: adjust product pricing" : isQuoteDraftUpdate ? "GO: update draft quote" : isQuoteDraft ? "GO: create draft quote" : isProductDraftUpdate ? "GO: update inactive product draft" : isProductDraft ? "GO: create inactive product draft" : "GO: add internal quote note"}>{confirming ? "Confirming…" : goLabel}</Button></div> : null}
     {isQuoteDraft && plan.status === "awaiting_confirmation" && !plan.confirmationToken && onResume ? <div className="mt-2"><Button type="button" size="sm" disabled={resuming} onClick={() => void onResume()}>{resuming ? "Restoring GO review…" : "Resume GO review"}</Button></div> : null}
     {confirmationError && !readinessCompleted && !intakeExecuting ? <p className="mt-2 rounded border border-destructive/30 bg-destructive/5 p-2" role="alert">Plan review or confirmation did not complete: {confirmationError}</p> : null}
-    {canConfirmGeneric ? <div className="mt-2"><Button type="button" size="sm" disabled={confirming} onClick={confirm} aria-label={`GO: ${actionLabel}`}>{confirming ? "Confirming…" : plan.nativeReview?.display.title === 'Create draft purchase order' ? 'GO · Create draft PO' : `GO — ${actionLabel}`}</Button></div> : null}
+    {plan.nativeReview?.display.unlinkedLines.length ? <div className="mt-3 rounded border border-amber-500/50 bg-amber-500/10 p-3" role="alert">
+      <p className="font-semibold">Free-text lines will not update material stock</p>
+      <ul className="mt-1 list-disc pl-4">{plan.nativeReview.display.unlinkedLines.map(line=><li key={line.index}>{line.name}{line.vendorSku ? ` (${line.vendorSku})` : ''} is a free-text purchase line. It isn’t linked to a material in your catalog.</li>)}</ul>
+      <p className="mt-1">Staff can record these lines as received on the PO, but receiving them will not increase any material’s on-hand quantity.</p>
+      {onMatchMaterial && plan.turnId && plan.status === 'awaiting_confirmation' ? <PurchaseMaterialMatch lines={plan.nativeReview.display.unlinkedLines} turnId={plan.turnId} onMatch={onMatchMaterial}/> : null}
+    </div> : null}
+    {canConfirmGeneric ? <div className="mt-2"><Button type="button" size="sm" disabled={confirming} onClick={confirm} aria-label={`GO: ${actionLabel}`}>{confirming ? "Confirming…" : plan.nativeReview?.display.title.toLowerCase().includes('draft purchase order') ? plan.nativeReview.display.unlinkedLines.length ? 'GO · Create draft PO as shown' : 'GO · Create draft PO' : `GO — ${actionLabel}`}</Button></div> : null}
     {plan.quoteInternalNote && plan.confirmationAvailable && !plan.confirmationToken && plan.status === "awaiting_confirmation" ? <p className="mt-2 text-muted-foreground" role="status">Confirmation is not ready. Reload this plan before continuing.</p> : null}
     {canCancel ? <div className="mt-2"><Button type="button" size="sm" variant="outline" disabled={cancelling} onClick={cancel}>{cancelling ? "Cancelling plan…" : "Cancel plan"}</Button></div> : null}
   </section>;

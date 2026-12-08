@@ -26,7 +26,7 @@ function toggleLookups(container: HTMLElement) {
   act(() => button.click());
 }
 
-function render(cards: any[], options: { diagnosticsEnabled?: boolean; correlationId?: string; presentation?: any; responseState?: any; onRetry?: () => void; onCreatePlan?: (turnId: string) => Promise<unknown>; onConfirmPlan?: (input: any) => Promise<unknown>; executionPlans?: Record<string, any>; conversationId?: string; narrativeContent?: string } = {}) {
+function render(cards: any[], options: { diagnosticsEnabled?: boolean; correlationId?: string; presentation?: any; responseState?: any; onRetry?: () => void; onCreatePlan?: (turnId: string) => Promise<unknown>; onConfirmPlan?: (input: any) => Promise<unknown>; onMatchMaterial?: (selection:{turnId:string;lineIndex:number;materialId:string})=>Promise<unknown>; executionPlans?: Record<string, any>; conversationId?: string; narrativeContent?: string } = {}) {
   const container = document.createElement("div");
   document.body.appendChild(container);
   const root = createRoot(container);
@@ -142,6 +142,13 @@ describe("Assistant workspace presentation", () => {
     act(()=>proposal.root.render(<ResultCards cards={[card] as any} context={context as any} onCancelPlan={async()=>{}} onConfirmPlan={onConfirmPlan} onCreatePlan={onCreatePlan} executionPlans={plans}/>));
     check(proposal.container);
     if (f.operation === 'purchase_orders.create') expect(proposal.container.textContent).toContain('GO · Create draft PO');
+    if (f.operation === 'purchase_orders.review_vendor_document') {
+      expect(proposal.container.textContent).toContain('Handling service is a free-text purchase line');
+      expect(proposal.container.textContent).toContain('receiving them will not increase any material’s on-hand quantity');
+      expect(proposal.container.textContent).not.toContain('54-inch vinyl is a free-text purchase line');
+      expect(proposal.container.textContent).toContain('GO · Create draft PO as shown');
+    }
+    if (f.operation === 'purchase_orders.create') expect(proposal.container.textContent).not.toContain('Free-text lines will not update material stock');
     act(()=>proposal.root.unmount());
     const tokenless = render([card],{executionPlans:{turn:{...prepared,confirmationToken:null}},onCreatePlan,onConfirmPlan});
     check(tokenless.container); expect(tokenless.container.querySelector('button[aria-label^="GO:"]')).toBeNull();
@@ -152,6 +159,30 @@ describe("Assistant workspace presentation", () => {
     expect(onConfirmPlan).toHaveBeenCalledTimes(1);
     expect(onConfirmPlan).toHaveBeenCalledWith({planId:'saved-plan',expectedPlanVersion:2,confirmationToken:'saved-token',context});
     act(()=>refreshed.root.unmount());
+  });
+
+  test('free-text GO review searches native materials and submits only the chosen line and material',async()=>{
+    const f=fixtures[1];
+    const plan={action:'native.reviewed_operation',operation:f.operation,proposalFingerprint:hash,snapshot:{version:'2',revision:hash,input:f.input,preview:{summary:f.summary,details:f.details},effects:f.effects}};
+    const card={kind:'action_proposal',turnId:'turn',plan};
+    const prepared={turnId:'turn',confirmationToken:'saved-token',plan:{id:'plan',turnId:'turn',action:plan.action,status:'awaiting_confirmation',planVersion:2,riskLevel:'high',confirmationAvailable:true,preview:{summary:f.summary,nativeReview:{operation:f.operation,input:f.input,details:f.details,revision:hash},sideEffects:f.effects}}};
+    const onMatchMaterial=jest.fn(async()=>undefined);
+    const originalFetch=globalThis.fetch;
+    const fetch=jest.fn(async()=>({ok:true,json:async()=>({success:true,data:{materials:[{id:'catalog-sheet',name:'Handling material',sku:'HM-1',vendorSku:null,purchaseUnit:'sheet'}]}})} as Response));
+    Object.defineProperty(globalThis,'fetch',{configurable:true,writable:true,value:fetch});
+    try {
+      const {container,root}=render([card],{executionPlans:{turn:prepared},onMatchMaterial});
+      const input=container.querySelector<HTMLInputElement>('input[placeholder="Material name or SKU"]')!;
+      act(()=>{Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value')!.set!.call(input,'Handling');input.dispatchEvent(new Event('input',{bubbles:true}));});
+      await act(async()=>{container.querySelector<HTMLFormElement>('form')!.dispatchEvent(new Event('submit',{bubbles:true,cancelable:true}));});
+      expect(fetch).toHaveBeenCalledWith(expect.stringContaining('/api/purchase-orders/material-options?search=Handling'),{credentials:'include'});
+      const choice=container.querySelector<HTMLSelectElement>('select[id^="material-choice-"]')!;
+      act(()=>{choice.value='catalog-sheet';choice.dispatchEvent(new Event('change',{bubbles:true}));});
+      await act(async()=>{Array.from(container.querySelectorAll('button')).find(button=>button.textContent==='Review with this material')!.click();});
+      expect(onMatchMaterial).toHaveBeenCalledWith({turnId:'turn',lineIndex:1,materialId:'catalog-sheet'});
+      expect(container.textContent).toContain('GO · Create draft PO as shown');
+      act(()=>root.unmount());
+    } finally {if(originalFetch)Object.defineProperty(globalThis,'fetch',{configurable:true,writable:true,value:originalFetch});else delete (globalThis as unknown as {fetch?:unknown}).fetch;}
   });
 
   test("keeps an unverified transcription closed until staff open the original and fields, without GO", async () => {

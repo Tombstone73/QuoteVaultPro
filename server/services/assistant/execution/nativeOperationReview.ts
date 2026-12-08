@@ -10,7 +10,7 @@ const snapshot = z.object({
   version: z.string().min(1).max(64), revision: z.string().min(1).max(2048), input: z.record(z.unknown()),
   effects: z.array(z.string().min(1).max(1000)).min(1).max(25), preview: z.object({summary: z.string().min(1).max(2000), details: z.record(z.unknown())}).strict(),
 }).strict();
-const draft = z.object({ action: z.literal(nativeReviewAction), proposalId: z.string().uuid(), operation: z.string().min(1).max(120), snapshot }).strict();
+const draft = z.object({ action: z.literal(nativeReviewAction), proposalId: z.string().uuid(), supersedesProposalId: z.string().uuid().optional(), operation: z.string().min(1).max(120), snapshot }).strict();
 const saved = draft.extend({ proposalFingerprint: z.string().regex(/^[a-f0-9]{64}$/) });
 export type NativeReview = z.infer<typeof saved>;
 type Binding = { organizationId: string; userId: string; conversationId: string; turnId: string };
@@ -20,8 +20,8 @@ function digest(value: unknown) {
   return createHash('sha256').update(JSON.stringify(value, (_k, v) => v && typeof v === 'object' && !Array.isArray(v)
     ? Object.fromEntries(Object.keys(v).sort().map(k => [k, v[k]])) : v)).digest('hex');
 }
-export function makeNativeOperationCard(operation: string, prepared: unknown): AssistantStructuredCard {
-  const plan = draft.parse({action: nativeReviewAction, proposalId: randomUUID(), operation, snapshot: normalizeNativeSnapshot(prepared)});
+export function makeNativeOperationCard(operation: string, prepared: unknown, supersedesProposalId?: string): AssistantStructuredCard {
+  const plan = draft.parse({action: nativeReviewAction, proposalId: randomUUID(), ...(supersedesProposalId && {supersedesProposalId}), operation, snapshot: normalizeNativeSnapshot(prepared)});
   if (Buffer.byteLength(JSON.stringify(plan)) > 64_000) throw new Error('Operation exceeds the review size limit.');
   return {kind: 'action_proposal', title: operation, summary: plan.snapshot.preview.summary, sourceLinks: [], plan};
 }

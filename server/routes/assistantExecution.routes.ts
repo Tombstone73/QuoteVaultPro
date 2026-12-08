@@ -1,23 +1,26 @@
 import type { Express, Request, RequestHandler, Response } from "express";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { isPurchasingCommand, purchasingCommandNames } from "@shared/purchasingAssistantCommands";
 import { createPurchasingCommandDefinition, createPurchasingExecutionCommand } from "../services/assistant/execution/purchasingCommands";
-import { and, eq, inArray } from "drizzle-orm";
-import { aiIdempotencyRecords } from "@shared/schema";
+import { and, eq, gt, inArray, sql } from "drizzle-orm";
+import { aiExecutionPlans, aiIdempotencyRecords, aiMessageAttachments, aiMessages, materials } from "@shared/schema";
 import { db } from "../db";
 import { staffOperationsFor, staffActorFromRequest, StaffOperationError } from '../operations';
 import { bindPreviewReads } from '../services/staffPreviewReadAuthority';
 import { takeStaffLinkDelivery } from '../operations/staffLinkDelivery';
 import {consumeOwnerInvite} from '../operations/ownerInviteDelivery';
 import { bindBrowserSession, deliverToBrowser } from '../operations/nativeBrowserDelivery';
-import { nativeReviewAction, readNativeReview } from '../services/assistant/execution/nativeOperationReview';
+import { makeNativeOperationCard, nativeReviewAction, normalizeNativeSnapshot, readNativeReview } from '../services/assistant/execution/nativeOperationReview';
+import { normalizeMaterialPurchaseUnit } from '@shared/materialVendorCost';
+import { normalizeMaterialUnit } from '@shared/materialUnits';
 import { runNativeReview } from '../services/assistant/execution/nativeOperationExecution';
 import {
   assistantCancelExecutionPlanRequestSchema,
   assistantConfirmationRequestSchema,
   assistantCreateExecutionPlanRequestSchema,
+  assistantContextEnvelopeSchema,
   type AssistantExecutionPlan,
 } from "@shared/assistantContracts";
 import { getRequestOrganizationId } from "../tenantContext";
@@ -395,6 +398,82 @@ export function registerAssistantExecutionRoutes(app: Express, middleware: { isA
       const confirmation = await service.issueConfirmation(actor, plan.id, plan.version);
       return res.status(201).json({ success: true, data: { plan: planDto(confirmation.plan), confirmationToken: confirmation.token } });
     } catch (error) { return safeError(res, error); }
+  });
+
+  // A staff choice amends only one unlinked line and goes through the same
+  // native preview, saved turn, and GO path as the original proposal.
+  app.post('/api/assistant/conversations/:conversationId/purchase-review/material', ...guarded, async (req,res) => {
+    try {
+      const input=z.object({turnId:z.string().uuid(),lineIndex:z.number().int().min(0).max(499),materialId:z.string().uuid(),context:assistantContextEnvelopeSchema}).strict().parse(req.body??{});
+      const owner=scope(req), actor={...staffActorFromRequest(req),previewReads:bindPreviewReads(req)};
+      const conversation=await conversationRepository.getConversation({organizationId:owner.organizationId,userId:owner.userId,conversationId:req.params.conversationId});
+      if (!conversation) throw freshProposal();
+      const proposal=reviewedProposal(production.metadataRegistry,conversation,req.params.conversationId,input.turnId).native;
+      if (!proposal || !['purchase_orders.create','purchase_orders.apply_vendor_document','purchase_orders.separate_vendor_draft'].includes(proposal.operation)) throw freshProposal();
+      const [priorPlan]=await db.select({status:aiExecutionPlans.status}).from(aiExecutionPlans).where(and(
+        eq(aiExecutionPlans.id,proposal.proposalId),eq(aiExecutionPlans.orgId,owner.organizationId),eq(aiExecutionPlans.userId,owner.userId),
+        eq(aiExecutionPlans.conversationId,req.params.conversationId))).limit(1);
+      if (['succeeded','partially_failed'].includes(priorPlan?.status??'')) throw freshProposal();
+      const turn=conversation.messages.find(m=>m.turnId===input.turnId && m.role==='assistant');
+      if (!turn) throw freshProposal();
+      const [originalRow]=await db.select({sequence:aiMessages.sequence}).from(aiMessages).where(and(
+        eq(aiMessages.id,turn.id),eq(aiMessages.orgId,owner.organizationId),eq(aiMessages.actorUserId,owner.userId),
+        eq(aiMessages.conversationId,req.params.conversationId)));
+      if (!originalRow) throw freshProposal();
+      const [replacement]=await db.select({id:aiMessages.id}).from(aiMessages).where(and(
+        eq(aiMessages.orgId,owner.organizationId),eq(aiMessages.actorUserId,owner.userId),eq(aiMessages.conversationId,req.params.conversationId),
+        eq(aiMessages.role,'assistant'),gt(aiMessages.sequence,originalRow.sequence),
+        sql`${aiMessages.structuredCards} @> ${JSON.stringify([{plan:{supersedesProposalId:proposal.proposalId}}])}::jsonb`)).limit(1);
+      if (replacement) throw freshProposal();
+      const originalInput=structuredClone(proposal.snapshot.input);
+      const draft=proposal.operation==='purchase_orders.create' ? originalInput.body : (originalInput.target as {kind?:string;data?:Record<string,unknown>})?.data;
+      const lines=(draft as {lineItems?:Array<Record<string,unknown>>}|undefined)?.lineItems;
+      const line=lines?.[input.lineIndex];
+      if (!line || line.materialId) throw freshProposal();
+      const sourceId=proposal.operation==='purchase_orders.create' ? null : String(originalInput.sourceId??'');
+      if (sourceId) {
+        const [attached]=await db.select({id:aiMessageAttachments.id}).from(aiMessageAttachments).where(and(
+          eq(aiMessageAttachments.id,sourceId),eq(aiMessageAttachments.orgId,owner.organizationId),
+          eq(aiMessageAttachments.conversationId,req.params.conversationId),eq(aiMessageAttachments.uploadedByUserId,owner.userId)));
+        if (!attached) throw freshProposal();
+      }
+      const sourceActor={...actor,sourceContext:{conversationId:req.params.conversationId,activeAttachmentIds:sourceId?[sourceId]:[]}};
+      const current=await native.preview(proposal.operation,sourceActor,proposal.snapshot.input);
+      if (!isDeepStrictEqual(normalizeNativeSnapshot(current),proposal.snapshot)) throw freshProposal();
+      const [material]=await db.select({id:materials.id,name:materials.name,purchaseUnit:materials.vendorCostUnit,inventoryUnit:materials.inventoryUnit})
+        .from(materials).where(and(eq(materials.organizationId,owner.organizationId),eq(materials.id,input.materialId),eq(materials.isActive,true))).limit(1);
+      if (!material) throw new ExecutionPlanError('PLAN_PREPARATION_FAILED','The selected material is unavailable in this organization. Search again.');
+      if (!normalizeMaterialPurchaseUnit(material.purchaseUnit))
+        throw new ExecutionPlanError('PLAN_PREPARATION_FAILED',`${material.name} has no configured purchase unit. Set it in Materials before linking this PO line.`);
+      if (!normalizeMaterialUnit(material.inventoryUnit))
+        throw new ExecutionPlanError('PLAN_PREPARATION_FAILED',`${material.name} has no configured inventory unit. Set it in Materials before linking this PO line.`);
+      line.materialId=material.id;
+      const prepared=await native.preview(proposal.operation,sourceActor,originalInput);
+      const card=makeNativeOperationCard(proposal.operation,prepared,proposal.proposalId);
+      const saved=await new DrizzleAssistantRepository().createFoundationTurn({organizationId:owner.organizationId,userId:owner.userId,
+          conversationId:req.params.conversationId,actor:{userId:owner.userId,email:actor.email??null,ipAddress:actor.ipAddress??null,userAgent:actor.userAgent??null},
+          message:`Match purchase line ${input.lineIndex+1} to ${material.name}.`,response:'Revised purchase order review ready.',
+          context:input.context,correlationId:randomUUID(),structuredCards:[card],
+          cleanEvidence:{version:3,authority:'native.staff.review',attachmentIds:sourceId?[sourceId]:[],observations:[]},mode:'staff_review_revision',promptVersion:'native-purchase-review-v1',
+          beforeCreateLocked:async()=>{
+            const [latestPlan]=await db.select({status:aiExecutionPlans.status}).from(aiExecutionPlans).where(and(
+              eq(aiExecutionPlans.id,proposal.proposalId),eq(aiExecutionPlans.orgId,owner.organizationId),eq(aiExecutionPlans.userId,owner.userId),
+              eq(aiExecutionPlans.conversationId,req.params.conversationId))).limit(1);
+            if (['succeeded','partially_failed'].includes(latestPlan?.status??'')) return false;
+            const [newer]=await db.select({id:aiMessages.id}).from(aiMessages).where(and(
+              eq(aiMessages.orgId,owner.organizationId),eq(aiMessages.actorUserId,owner.userId),eq(aiMessages.conversationId,req.params.conversationId),
+              eq(aiMessages.role,'assistant'),gt(aiMessages.sequence,originalRow.sequence),
+              sql`${aiMessages.structuredCards} @> ${JSON.stringify([{plan:{supersedesProposalId:proposal.proposalId}}])}::jsonb`)).limit(1);
+            return !newer;
+          }});
+      if (!saved) throw freshProposal();
+      const savedCard=((saved.assistantMessage.structuredCards??[]) as Array<{kind:string;plan?:unknown}>).find(c=>c.kind==='action_proposal' && (c.plan as {action?:string}|undefined)?.action===nativeReviewAction);
+      if (!savedCard) throw freshProposal();
+      const revised=readNativeReview(savedCard.plan,{organizationId:owner.organizationId,userId:owner.userId,conversationId:req.params.conversationId,turnId:saved.turnId});
+      const ready=await runNativeReview(native,actor,req.params.conversationId,saved.turnId,revised,input.context);
+      if (ready.kind!=='prepared') throw freshProposal();
+      return res.status(201).json({success:true,data:{turnId:saved.turnId,plan:planDto(ready.plan),confirmationToken:ready.token}});
+    } catch(error) {return safeError(res,error);}
   });
 
   const hasReadinessOutcome = (plan: ExecutionPlanRecord) => hasNativeOutcomeCommand(plan) && ["failed", "succeeded", "partially_failed"].includes(plan.status);

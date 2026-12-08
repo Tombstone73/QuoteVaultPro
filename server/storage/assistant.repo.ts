@@ -251,6 +251,7 @@ export class DrizzleAssistantRepository implements AssistantRepository {
     status?: "responded" | "failed";
     structuredCards?: AssistantStructuredCard[];
     cleanEvidence?: AssistantMessageRecord["cleanEvidence"];
+    beforeCreateLocked?: () => Promise<boolean>;
     initialTitle?: string;
     provider?: string | null;
     model?: string | null;
@@ -285,6 +286,7 @@ export class DrizzleAssistantRepository implements AssistantRepository {
       // (conversation_id, sequence) unique key.
       persistenceStage = "lock_conversation_sequence";
       await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${conversation.id}))`);
+      if (input.beforeCreateLocked && !await input.beforeCreateLocked()) return null;
       if (input.clientRequestId) {
         const [existing] = await tx.select({ id: aiTurns.id }).from(aiTurns).where(and(
           eq(aiTurns.orgId, input.organizationId), eq(aiTurns.conversationId, conversation.id),

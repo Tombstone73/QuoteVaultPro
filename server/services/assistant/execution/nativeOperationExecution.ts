@@ -4,8 +4,8 @@ import {hasOwnerInvite} from '../../../operations/ownerInviteDelivery';
 import { isBrowserDelivery, type BrowserSession } from '../../../operations/nativeBrowserDelivery';
 import { isPartialBatch, staffBatchSummary } from '../../../operations/staffBatchReceipt';
 import { isDeepStrictEqual } from 'node:util';
-import { and, eq } from 'drizzle-orm';
-import { aiConfirmations, aiMessages, aiMessageAttachments, organizationAiSettings } from '@shared/schema';
+import { and, eq, gt, sql } from 'drizzle-orm';
+import { aiConfirmations, aiExecutionPlans, aiMessages, aiMessageAttachments, organizationAiSettings } from '@shared/schema';
 import { hasCurrentStaffMembership } from '../../../operations/currentStaffMembership';
 import type { AssistantContextEnvelope } from '@shared/assistantContracts';
 import { db } from '../../../db';
@@ -20,6 +20,8 @@ export async function runNativeReview(registry: StaffOperationRegistry, actor: S
   review: NativeReview, context: AssistantContextEnvelope, confirmation?: {planId: string; token: string; expectedVersion: number; humanChallenge?: string; browserSession?: BrowserSession}) {
   const stale = () => new ExecutionPlanError('PLAN_STALE', 'The operation or its reviewed state changed. Request a fresh proposal.');
   const transaction = () => db.transaction(async tx => {
+    // Serialize confirmation with staff revisions of this conversation's review.
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${conversationId}))`);
     const owner = {...actor, conversationId, turnId};
     const scope = {...actor, environment: process.env.NODE_ENV ?? 'development'};
     if (!actor.permissions.includes('assistant.internal_staff') || !await hasCurrentStaffMembership(actor, tx)) {
@@ -28,12 +30,27 @@ export async function runNativeReview(registry: StaffOperationRegistry, actor: S
     const [enabled] = await tx.select({master: organizationAiSettings.isEnabled, assistant: organizationAiSettings.assistantEnabled}).from(organizationAiSettings)
       .where(eq(organizationAiSettings.orgId, actor.organizationId)).for('share');
     if (!enabled?.master || !enabled.assistant) throw new ExecutionPlanError('ASSISTANT_DISABLED', 'The assistant is disabled.');
-    const messages = await tx.select({id:aiMessages.id, evidence:aiMessages.operatorEvidence, role: aiMessages.role, cards: aiMessages.structuredCards}).from(aiMessages).where(and(
+    const messages = await tx.select({id:aiMessages.id, sequence:aiMessages.sequence, evidence:aiMessages.operatorEvidence, role: aiMessages.role, cards: aiMessages.structuredCards}).from(aiMessages).where(and(
       eq(aiMessages.orgId, actor.organizationId), eq(aiMessages.actorUserId, actor.userId), eq(aiMessages.conversationId, conversationId), eq(aiMessages.turnId, turnId))).for('share');
     const replies = messages.filter(m => m.role === 'assistant');
     const cards = replies.flatMap(m => m.cards.filter(c => c.kind === 'action_proposal' || c.kind === 'action_plan'));
     if (replies.length !== 1 || messages.filter(m => m.role === 'user').length !== 1 || cards.length !== 1 || cards[0].kind !== 'action_proposal' ||
       !isDeepStrictEqual(readNativeReview(cards[0].plan, owner), review)) throw stale();
+    const [existingPlan]=await tx.select({status:aiExecutionPlans.status}).from(aiExecutionPlans).where(and(
+      eq(aiExecutionPlans.id,review.proposalId),eq(aiExecutionPlans.orgId,actor.organizationId),eq(aiExecutionPlans.userId,actor.userId),
+      eq(aiExecutionPlans.conversationId,conversationId))).limit(1);
+    const completed=['succeeded','partially_failed'].includes(existingPlan?.status??'');
+    if (review.supersedesProposalId) {
+      const [parent]=await tx.select({status:aiExecutionPlans.status}).from(aiExecutionPlans).where(and(
+        eq(aiExecutionPlans.id,review.supersedesProposalId),eq(aiExecutionPlans.orgId,actor.organizationId),eq(aiExecutionPlans.userId,actor.userId),
+        eq(aiExecutionPlans.conversationId,conversationId))).limit(1);
+      if (['succeeded','partially_failed'].includes(parent?.status??'')) throw stale();
+    }
+    const [replacement] = await tx.select({id:aiMessages.id}).from(aiMessages).where(and(
+      eq(aiMessages.orgId,actor.organizationId),eq(aiMessages.actorUserId,actor.userId),eq(aiMessages.conversationId,conversationId),
+      eq(aiMessages.role,'assistant'),gt(aiMessages.sequence,replies[0].sequence),
+      sql`${aiMessages.structuredCards} @> ${JSON.stringify([{plan:{supersedesProposalId:review.proposalId}}])}::jsonb`)).limit(1);
+    if (replacement && !completed) throw stale();
 
     const bound = await tx.select({id:aiMessageAttachments.id}).from(aiMessageAttachments).where(and(eq(aiMessageAttachments.orgId,actor.organizationId),eq(aiMessageAttachments.uploadedByUserId,actor.userId),eq(aiMessageAttachments.conversationId,conversationId),eq(aiMessageAttachments.messageId,messages.find(m=>m.role==='user')!.id)));
     const sourceActor={...actor,sourceContext:{conversationId,activeAttachmentIds:bound.length?bound.map(r=>r.id):replies[0].evidence?.attachmentIds??[]}};
