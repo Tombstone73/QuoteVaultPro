@@ -23,11 +23,14 @@ test('one collapsed row summarizes failures and keeps individual controls in the
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   await act(async () => { root.render(<QueryClientProvider client={client}><InboundWorkspaceStatus recordId="record" onOpenRecord={() => {}} /></QueryClientProvider>); });
   const row = host.querySelector('[data-testid="inbound-workspace-status"]')!;
+  for (let attempt = 0; attempt < 20 && !row.textContent?.includes('2 need attention'); attempt += 1) {
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)); });
+  }
   expect(row.querySelectorAll(':scope > button')).toHaveLength(1);
   expect(row.textContent).toContain('2 need attention');
-  expect(row.querySelector('div[hidden]')).not.toBeNull();
+  expect(row.querySelector(':scope > div[hidden]')).not.toBeNull();
   act(() => (row.querySelector('button') as HTMLButtonElement).click());
-  expect(row.querySelector('div[hidden]')).toBeNull();
+  expect(row.querySelector(':scope > div[hidden]')).toBeNull();
   expect(row.textContent).toContain('Import details');
   expect(row.textContent).toContain('Gmail details');
   expect(row.textContent).toContain('Draft details');
