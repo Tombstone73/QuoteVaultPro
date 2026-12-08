@@ -132,7 +132,10 @@ export class CleanAssistantOperatorDecisionProvider implements AssistantOperator
         if (!(error instanceof AiProviderResponseError) || (error.kind !== "provider_protocol_failure" && !rejectedTranscript)) {
           return providerFailureDecision(error, input.onTerminalFailure, { taskId: input.taskId, ...contextTrace });
         }
-        if (rejectedTranscript) this.resetTranscript(); // Retry interpretation from the observations, not application operations.
+        // A rejected control response can be caused by the accumulated provider
+        // transcript too. Repeating the same continuation repeats that failure;
+        // rebuild from PH-owned observations without re-running any operation.
+        this.resetTranscript();
         console.warn("[AI_OPERATOR_TRACE]", {
           stage: "provider_protocol_recovery_started",
           taskId: input.taskId,
@@ -306,7 +309,7 @@ function recordParseError(error: unknown): void {
 function providerFailureDecision(error: unknown, report: Parameters<AssistantOperatorDecisionProvider["decide"]>[0]["onTerminalFailure"], context: { taskId: string; correlationId?: string }): { kind: "fail"; response: string; providerDecisionShape?: ProviderDecisionShape } {
   if (error instanceof AiProviderTimeoutError) {
     report?.({ kind: "provider_timeout", responseState: "unknown" });
-    return { kind: "fail", response: "The AI provider timed out before completing this request. Check any previously returned operation result before retrying." };
+    return { kind: "fail", response: "The AI provider timed out before completing this request." };
   }
   if (error instanceof AiProviderUnavailableError) report?.({ kind: "provider_unavailable", responseState: "unknown" });
   if (error instanceof AiProviderResponseError) {
@@ -317,8 +320,8 @@ function providerFailureDecision(error: unknown, report: Parameters<AssistantOpe
     console.warn("[AI_OPERATOR_TRACE]", { stage: "provider_response_failure", ...context, providerFailureKind: error.kind, providerStatus: error.status, toolCallRequested: false, directAnswerDecision: false, finalAnswerAccepted: false });
     const providerDecisionShape = error.responseMetadata ? safeProviderDecisionShape(error.responseMetadata) : undefined;
     if (error.kind === "truncated_output") return { kind: "fail", response: "The AI provider reached its output limit before completing this request.", ...(providerDecisionShape ? { providerDecisionShape } : {}) };
-    if (error.kind === "rate_limit") return { kind: "fail", response: "The AI provider is temporarily busy. Check any previously returned operation result before retrying.", ...(providerDecisionShape ? { providerDecisionShape } : {}) };
-    return { kind: "fail", response: "The AI provider did not return a usable response. Check any previously returned operation result before retrying.", ...(providerDecisionShape ? { providerDecisionShape } : {}) };
+    if (error.kind === "rate_limit") return { kind: "fail", response: "The AI provider is temporarily busy.", ...(providerDecisionShape ? { providerDecisionShape } : {}) };
+    return { kind: "fail", response: "The AI provider did not return a usable response.", ...(providerDecisionShape ? { providerDecisionShape } : {}) };
   }
   throw error;
 }

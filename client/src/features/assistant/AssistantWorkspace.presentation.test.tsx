@@ -25,7 +25,7 @@ function toggleLookups(container: HTMLElement) {
   act(() => button.click());
 }
 
-function render(cards: any[], options: { diagnosticsEnabled?: boolean; correlationId?: string; presentation?: any; responseState?: any; onRetry?: () => void; onCreatePlan?: (turnId: string) => Promise<unknown>; onConfirmPlan?: (input: any) => Promise<unknown>; executionPlans?: Record<string, any>; conversationId?: string } = {}) {
+function render(cards: any[], options: { diagnosticsEnabled?: boolean; correlationId?: string; presentation?: any; responseState?: any; onRetry?: () => void; onCreatePlan?: (turnId: string) => Promise<unknown>; onConfirmPlan?: (input: any) => Promise<unknown>; executionPlans?: Record<string, any>; conversationId?: string; narrativeContent?: string } = {}) {
   const container = document.createElement("div");
   document.body.appendChild(container);
   const root = createRoot(container);
@@ -36,6 +36,13 @@ function render(cards: any[], options: { diagnosticsEnabled?: boolean; correlati
 
 describe("Assistant workspace presentation", () => {
   afterEach(() => document.body.innerHTML = "");
+
+  test("does not repeat a saved operator failure beneath its narrative", () => {
+    const message = "The AI provider did not return a usable response.";
+    const {container,root} = render([{kind:"tool_warning",title:"Operator did not finish",summary:message,toolStatus:"failed",sourceLinks:[]}],{narrativeContent:message});
+    expect(container.textContent).not.toContain(message);
+    act(() => root.unmount());
+  });
 
   const lines = [
     {description:'54-inch vinyl', materialId:'internal-film', quantityOrdered:'2', unitCost:'25.7500', vendorSku:'VIN-54'},

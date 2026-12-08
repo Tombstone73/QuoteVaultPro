@@ -199,9 +199,10 @@ describe("CleanAssistantOperatorDecisionProvider", () => {
     expect(JSON.parse(recovered.user).observations[0].result).toEqual(data);
   });
 
-  test("retries one DeepSeek transport-protocol failure without exposing its control text", async () => {
+  test("rebuilds a DeepSeek protocol failure from authorized observations without replaying the rejected continuation", async () => {
     const { CleanAssistantOperatorDecisionProvider } = await import("../services/assistant/operatorDecisionProvider");
-    const generateOperatorDecision = jest.fn<(request: { operatorRequestSequence: number; repairAttempt: boolean }) => Promise<unknown>>()
+    const generateOperatorDecision = jest.fn<(request: { operatorRequestSequence: number; repairAttempt: boolean; responseContinuation: unknown[]; user: string }) => Promise<unknown>>()
+      .mockResolvedValueOnce({ rawText: JSON.stringify({kind:"call_tools",calls:[{toolName:"materials.list",arguments:{}}]}), requestMetadata:{}, operatorContinuation:{items:[{type:"function_call",call_id:"call_1",name:"ph_0_materials_list",arguments:"{}"}],functionCalls:[{callId:"call_1",toolName:"materials.list"}]} })
       .mockRejectedValueOnce(new AiProviderResponseError({ kind: "provider_protocol_failure", message: "hidden DSML transport" }))
       .mockResolvedValueOnce({ rawText: JSON.stringify({ kind: "complete", response: "Banner results are ready." }), requestMetadata: {}, operatorContinuation: { items: [], functionCalls: [] } });
     const provider = new CleanAssistantOperatorDecisionProvider(
@@ -209,11 +210,31 @@ describe("CleanAssistantOperatorDecisionProvider", () => {
       { resolveProvider: jest.fn(async () => ({ enabled: true, provider: "openai_compatible", endpoint: "https://api.deepseek.com/chat/completions", apiKey: "test", model: "deepseek-v4-flash" })) } as any,
     );
 
-    await expect(provider.decide({ goal: "Find banner products.", taskId: "task_retry", step: 3, remainingSteps: 2, toolCatalog: [], observations: [], safeWorkingSummary: null }))
+    const base = {goal:"Find banner products.",taskId:"task_retry",remainingSteps:2,toolCatalog:[{name:"materials.list",description:"Read materials"}],safeWorkingSummary:null};
+    await provider.decide({...base,step:1,observations:[]});
+    await expect(provider.decide({ ...base, step: 2, observations: [{step:1,toolName:"materials.list",status:"succeeded",result:{status:"succeeded",data:{rows:[]}} as any}] }))
       .resolves.toEqual({ kind: "complete", response: "Banner results are ready." });
-    expect(generateOperatorDecision).toHaveBeenCalledTimes(2);
-    expect(generateOperatorDecision.mock.calls.map((call) => call[0].operatorRequestSequence)).toEqual([1, 2]);
-    expect(generateOperatorDecision.mock.calls.map((call) => call[0].repairAttempt)).toEqual([false, true]);
+    expect(generateOperatorDecision).toHaveBeenCalledTimes(3);
+    expect(generateOperatorDecision.mock.calls.map((call) => call[0].operatorRequestSequence)).toEqual([1, 2, 3]);
+    expect(generateOperatorDecision.mock.calls.map((call) => call[0].repairAttempt)).toEqual([false, false, true]);
+    expect(generateOperatorDecision.mock.calls[1]![0].responseContinuation.length).toBeGreaterThan(0);
+    expect(generateOperatorDecision.mock.calls[2]![0].responseContinuation).toEqual([]);
+    expect(JSON.parse(generateOperatorDecision.mock.calls[2]![0].user).observations[0].result).toEqual({rows:[]});
+  });
+
+  test("a new read-only turn can answer an empty lookup after substantial history and a failed reply", async () => {
+    const { CleanAssistantOperatorDecisionProvider } = await import("../services/assistant/operatorDecisionProvider");
+    const generateOperatorDecision = jest.fn<(request: {conversationMessages: {role:string;content:string}[];responseContinuation:unknown[]}) => Promise<unknown>>()
+      .mockResolvedValue({rawText:JSON.stringify({kind:"complete",response:"No matching material was found in the available catalog."}),requestMetadata:{},operatorContinuation:{items:[],functionCalls:[]}});
+    const provider = new CleanAssistantOperatorDecisionProvider("org_1", {generateOperatorDecision} as any,
+      {resolveProvider:async()=>({enabled:true,provider:"openai_compatible",endpoint:"https://api.deepseek.com",apiKey:"fixture",model:"deepseek-v4-flash"})} as any);
+    const conversationMessages = [{role:"user",content:"What jobs are overdue?"},{role:"assistant",content:"Order and job results. ".repeat(200)},
+      {role:"user",content:"Which clear vinyls are available?"},{role:"assistant",content:"The AI provider did not return a usable response."}];
+    const result = await provider.decide({goal:"What color is the next material?",taskId:"new_turn",step:1,remainingSteps:16,
+      toolCatalog:[],observations:[],safeWorkingSummary:null,conversationMessages} as any);
+    expect(result).toMatchObject({kind:"complete",response:"No matching material was found in the available catalog."});
+    expect(generateOperatorDecision.mock.calls[0]![0].conversationMessages).toEqual(conversationMessages);
+    expect(generateOperatorDecision.mock.calls[0]![0].responseContinuation).toEqual([]);
   });
 
   test("an oversized observation is explicitly omitted, not silently presented as a complete result", async () => {
@@ -239,7 +260,7 @@ describe("CleanAssistantOperatorDecisionProvider", () => {
     );
 
     await expect(provider.decide({ goal: "Verify the active draft", taskId: "task_empty_provider", step: 1, remainingSteps: 2, toolCatalog: [], observations: [], safeWorkingSummary: null }))
-      .resolves.toEqual(expect.objectContaining({ kind: "fail", response: "The AI provider did not return a usable response. Check any previously returned operation result before retrying.", providerDecisionShape: expect.objectContaining({ responseItemTypes: ["unknown"], functionCallItemCount: 0, outputTextItemCount: 0, decisionParseStage: "operator_decision_parse" }) }));
+      .resolves.toEqual(expect.objectContaining({ kind: "fail", response: "The AI provider did not return a usable response.", providerDecisionShape: expect.objectContaining({ responseItemTypes: ["unknown"], functionCallItemCount: 0, outputTextItemCount: 0, decisionParseStage: "operator_decision_parse" }) }));
   });
 
   test("never returns provider control protocol as terminal assistant text", async () => {

@@ -406,6 +406,7 @@ export function ResultCards({
   onRetry,
   conversationId,
   historical = false,
+  narrativeContent,
 }: {
   cards: AssistantStructuredCard[];
   context: AssistantContextEnvelope;
@@ -423,6 +424,7 @@ export function ResultCards({
   onRetry?: () => void;
   conversationId?: string | null;
   historical?: boolean;
+  narrativeContent?: string;
 }) {
   const [diagnosticsOpen, setDiagnosticsOpen] = React.useState(false);
   const [lookupsOpen, setLookupsOpen] = React.useState(false);
@@ -451,7 +453,8 @@ export function ResultCards({
   const genericConfirmationsInFlight = React.useRef(new Map<string, Promise<unknown>>());
   const presentation = responsePresentationForCards(serverPresentation);
   // Defense in depth for turns persisted before the response-contract fix.
-  const visibleCards = cards.filter((card) => (card as { kind: string }).kind !== "response_presentation");
+  const visibleCards = cards.filter((card) => (card as { kind: string }).kind !== "response_presentation"
+    && !(card.kind === "tool_warning" && card.title === "Operator did not finish" && card.summary === narrativeContent));
   const cardList = React.useRef<HTMLDivElement>(null);
   const latestCanonicalRevision = new Map<string, { revision: number; fingerprint: string }>();
   for (const card of visibleCards) {
@@ -1001,7 +1004,7 @@ function ConversationContent() {
                 const reviewFirst = clarifications.length > 0;
                 const narrative = <AssistantMessageContent content={message.content} />;
                 const content = clarifications.some(view => view.incomplete || (view.purchasing && message.content === view.question)) ? null : reviewFirst && message.content ? <details className="mt-2 text-sm"><summary className="cursor-pointer font-medium">Full assistant response</summary>{narrative}</details> : narrative;
-                return <article key={message.id} className="max-w-3xl">{!reviewFirst && content}<ResultCards cards={message.structuredCards ?? []} presentation={message.presentation} responseState={message.responseState} context={context} conversationId={activeConversationId}
+                return <article key={message.id} className="max-w-3xl">{!reviewFirst && content}<ResultCards cards={message.structuredCards ?? []} presentation={message.presentation} responseState={message.responseState} context={context} conversationId={activeConversationId} narrativeContent={message.content}
                   onCancelPlan={(planId, expectedPlanVersion) => cancelPlan.mutateAsync({ planId, expectedPlanVersion })} onConfirmPlan={confirmQuoteNotePlan} onCreatePlan={createPlanFromProposal} historical={index !== messages.length - 1} executionPlans={restoredExecutionPlans} cancellingPlanId={cancelPlan.isPending ? cancelPlan.variables.planId : undefined} confirmingPlanId={confirmPlan.isPending ? confirmPlan.variables.planId : undefined} diagnosticsEnabled={Boolean(capabilities?.diagnosticsEnabled)} correlationId={message.correlationId} onRetry={previousUserMessage ? () => void retry(previousUserMessage) : undefined} />{reviewFirst && content}<time className="mt-2 block text-[11px] text-muted-foreground">{new Date(message.createdAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</time><TurnElapsed timing={turnTimings?.[`${activeConversationId}:${message.id}`]} /></article>;
               })}
               <AssistantWorkingIndicator active={assistantWorking.active} label={visibleTurn?.loadingReply ? 'Loading saved reply…' : assistantWorking.label} startedAt={visibleTurn?.startedAt} />
