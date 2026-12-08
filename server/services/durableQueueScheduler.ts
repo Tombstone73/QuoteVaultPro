@@ -1,3 +1,5 @@
+import { startAlignedInterval } from './alignedInterval';
+
 /** A local wakeup for a durable queue. The database remains the authority;
  * the timer only avoids querying it while no work is expected. */
 export function createDurableQueueScheduler(options: {
@@ -12,25 +14,32 @@ export function createDurableQueueScheduler(options: {
   let pendingWake = false;
   let dueTimer: ReturnType<typeof setTimeout> | null = null;
   let dueAt = Number.POSITIVE_INFINITY;
-  let recoveryTimer: ReturnType<typeof setInterval> | null = null;
+  let dueReason: 'work' | 'recovery' = 'recovery';
+  let stopRecovery: (() => void) | null = null;
   let lastProcessedAt = Number.NEGATIVE_INFINITY;
 
-  function schedule(at: number) {
-    if (!started || (dueTimer && dueAt <= at)) return;
+  function schedule(at: number, reason: 'work' | 'recovery' = 'work') {
+    if (!started) return;
+    if (dueTimer && dueAt <= at) {
+      if (dueAt === at && reason === 'work') dueReason = 'work';
+      return;
+    }
     if (dueTimer) clearTimeout(dueTimer);
     dueAt = at;
+    dueReason = reason;
     dueTimer = setTimeout(() => {
+      const firedReason = dueReason;
       dueTimer = null;
       dueAt = Number.POSITIVE_INFINITY;
-      void tick();
+      void tick(firedReason);
     }, Math.min(2_147_483_647, Math.max(0, at - Date.now())));
     dueTimer.unref?.();
   }
 
-  async function tick() {
+  async function tick(reason: 'work' | 'recovery') {
     if (!started) return;
     if (running) {
-      pendingWake = true;
+      if (reason === 'work') pendingWake = true;
       return;
     }
     running = true;
@@ -42,8 +51,9 @@ export function createDurableQueueScheduler(options: {
         processed === 0 ? Date.now() + 1_000 : 0));
     } catch (error) {
       options.onError(error);
-      // An uncertain database result is retried; an empty queue has no timer.
-      schedule(Date.now() + options.activeIntervalMs);
+      // Explicit work retries promptly. A failed idle recovery waits for the
+      // next aligned safety sweep instead of polling an unavailable database.
+      if (reason === 'work') schedule(Date.now() + options.activeIntervalMs);
     } finally {
       running = false;
       if (pendingWake) {
@@ -65,9 +75,8 @@ export function createDurableQueueScheduler(options: {
     start() {
       if (started) return;
       started = true;
-      recoveryTimer = setInterval(() => schedule(Date.now()), options.recoveryIntervalMs);
-      recoveryTimer.unref?.();
-      schedule(Date.now()); // restart recovery of durable jobs and expired claims
+      stopRecovery = startAlignedInterval(options.recoveryIntervalMs, () => tick('recovery'), options.onError);
+      schedule(Date.now(), 'recovery'); // restart recovery of durable jobs and expired claims
     },
     wake() {
       thisWake();
@@ -75,9 +84,9 @@ export function createDurableQueueScheduler(options: {
     stop() {
       started = false;
       if (dueTimer) clearTimeout(dueTimer);
-      if (recoveryTimer) clearInterval(recoveryTimer);
+      stopRecovery?.();
       dueTimer = null;
-      recoveryTimer = null;
+      stopRecovery = null;
       dueAt = Number.POSITIVE_INFINITY;
       pendingWake = false;
     },

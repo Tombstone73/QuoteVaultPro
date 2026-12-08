@@ -11,11 +11,11 @@ import { deleteStoredObjectKeysIfUnreferenced } from './storage/storageReference
 export const PORTAL_CART_INACTIVITY_DAYS = 90;
 export const PORTAL_CART_REMOVED_FILE_GRACE_DAYS = 30;
 
-export async function cleanupAbandonedPortalCarts(now = new Date()): Promise<{ abandoned: number; filesDeleted: number }> {
+export async function cleanupAbandonedPortalCarts(now = new Date(), batchLimit = 25): Promise<{ abandoned: number; filesDeleted: number }> {
   const inactiveBefore = new Date(now.getTime() - PORTAL_CART_INACTIVITY_DAYS * 86_400_000);
   const removedBefore = new Date(now.getTime() - PORTAL_CART_REMOVED_FILE_GRACE_DAYS * 86_400_000);
   const candidates = await db.select({ id: portalStorefrontCarts.id }).from(portalStorefrontCarts)
-    .where(and(eq(portalStorefrontCarts.status, 'open'), lt(portalStorefrontCarts.updatedAt, inactiveBefore))).limit(25);
+    .where(and(eq(portalStorefrontCarts.status, 'open'), lt(portalStorefrontCarts.updatedAt, inactiveBefore))).limit(batchLimit);
   let abandoned = 0;
   for (const candidate of candidates) {
     const changed = await db.transaction(async tx => {
@@ -35,7 +35,7 @@ export async function cleanupAbandonedPortalCarts(now = new Date()): Promise<{ a
     .from(portalStorefrontCartFiles)
     .innerJoin(portalStorefrontCarts, eq(portalStorefrontCartFiles.cartId, portalStorefrontCarts.id))
     .where(and(lt(portalStorefrontCartFiles.removedAt, removedBefore),
-      isNull(portalStorefrontCartFiles.orderAttachmentId))).limit(25);
+      isNull(portalStorefrontCartFiles.orderAttachmentId))).limit(batchLimit);
   let filesDeleted = 0;
   for (const { file, cart } of expired) {
     const [record] = await db.select({ lifecycleState: fileRecords.lifecycleState })

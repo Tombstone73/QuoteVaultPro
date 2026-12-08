@@ -4,6 +4,8 @@ import { runShipmentTrackingTick } from './services/shipmentTrackingService';
 import { recoverQueuedUpsSubmissions } from './services/ups/upsStaffSubmissions';
 import { cleanupAbandonedPortalCarts } from './services/portalStorefrontCartRetention';
 import { cleanupAssistantPendingImages } from './services/assistantImageAttachments';
+import { startAlignedInterval } from './services/alignedInterval';
+import { getInvoiceEmailRecoveryIntervalMs, getStripePaymentRecoveryIntervalMs } from './services/idleRecoveryConfig';
 import "dotenv/config";
 import { inboundEmailProcessingWorker } from "./services/inboundOrders/InboundEmailProcessingWorker";
 import { inboundEmailIngestionService } from "./services/inboundEmailIngestionService";
@@ -457,11 +459,7 @@ process.on('uncaughtException', (error) => {
         60_000,
         60_000,
       );
-      const bulkInvoiceEmailRecoveryInterval = Math.max(5 * 60_000, getWorkerIntervalOverride(
-        'BULK_INVOICE_EMAIL_RECOVERY',
-        30 * 60_000,
-        30 * 60_000,
-      ));
+      const bulkInvoiceEmailRecoveryInterval = getInvoiceEmailRecoveryIntervalMs();
       logWorkerStatus(
         'Bulk Invoice Email',
         bulkInvoiceEmailEnabled,
@@ -525,31 +523,33 @@ process.on('uncaughtException', (error) => {
         void tick();
       }
 
-      // Bounded hourly receipt cleanup never touches canonical line records.
-      const cleanLineReceipts = () => cleanupLineCreateRequests().catch((error) => console.error('[LineCreateReceiptCleanup] Failed', error));
-      const lineReceiptTimer = setInterval(cleanLineReceipts, 60 * 60 * 1000);
-      lineReceiptTimer.unref?.();
-      void cleanLineReceipts();
-
-      // Keep staged customer artwork only while a cart is active or within the
-      // documented removal grace period. Physical cleanup is reference-guarded.
-      const cleanPortalCarts = () => cleanupAbandonedPortalCarts()
-        .catch(error => console.error('[PortalCartRetention] Failed', error));
-      const portalCartRetentionTimer = setInterval(cleanPortalCarts, 60 * 60 * 1000);
-      portalCartRetentionTimer.unref?.();
-      void cleanPortalCarts();
-      const cleanAssistantImages = () => cleanupAssistantPendingImages()
-        .catch(error => console.error("[AssistantImageRetention] Failed", error));
-      const assistantImageTimer = setInterval(cleanAssistantImages, 60 * 60 * 1000);
-      assistantImageTimer.unref?.();
-      void cleanAssistantImages();
+      // Physical retention is nonurgent. Group database cleanup at UTC midnight
+      // so separate hourly timers do not wake an otherwise suspended compute.
+      const dailyMaintenanceInterval = 24 * 60 * 60_000;
+      let maintenanceRunning = false;
+      const runDailyMaintenance = async () => {
+        if (maintenanceRunning) return;
+        maintenanceRunning = true;
+        try {
+          const jobs = [
+            ['LineCreateReceiptCleanup', cleanupLineCreateRequests],
+            ['PortalCartRetention', () => cleanupAbandonedPortalCarts(new Date(), 600)],
+            ['AssistantImageRetention', () => cleanupAssistantPendingImages(new Date(), 600)],
+          ] as const;
+          await Promise.all(jobs.map(async ([name, run]) => {
+            try { await run(); }
+            catch (error) { console.error('[' + name + '] Failed', error); }
+          }));
+        } finally {
+          maintenanceRunning = false;
+        }
+      };
+      void runDailyMaintenance();
+      startAlignedInterval(dailyMaintenanceInterval, runDailyMaintenance,
+        error => console.error('[DailyMaintenance] Unexpected error:', error));
 
       const paymentReconciliationEnabled = isWorkerEnabled('PAYMENT_RECONCILIATION', true);
-      const paymentReconciliationInterval = getWorkerIntervalOverride(
-        'PAYMENT_RECONCILIATION',
-        30 * 60 * 1000,
-        30 * 60 * 1000,
-      );
+      const paymentReconciliationInterval = getStripePaymentRecoveryIntervalMs();
       logWorkerStatus('Payment Reconciliation', paymentReconciliationEnabled, paymentReconciliationEnabled ? paymentReconciliationInterval : undefined);
       if (paymentReconciliationEnabled) {
         let paymentReconciliationRunning = false;
@@ -584,8 +584,8 @@ process.on('uncaughtException', (error) => {
           }
         };
         void runPaymentReconciliation();
-        const paymentReconciliationTimer = setInterval(runPaymentReconciliation, paymentReconciliationInterval);
-        paymentReconciliationTimer.unref?.();
+        startAlignedInterval(paymentReconciliationInterval, runPaymentReconciliation,
+          error => console.error('[PaymentReconciliationTick] Timer failed:', error));
       }
     });
 

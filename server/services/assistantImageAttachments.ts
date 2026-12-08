@@ -158,13 +158,13 @@ export async function readAssistantExtractedFile(scope: AssistantImageScope, id:
 }
 
 /** Only unlinked images older than the grace period can be pruned. */
-export async function cleanupAssistantPendingImages(now = new Date()) {
+export async function cleanupAssistantPendingImages(now = new Date(), batchLimit = 25) {
   const cutoff = new Date(now.getTime() - 30 * 86_400_000);
   const candidates = await db.select().from(aiMessageAttachments).where(and(
     isNull(aiMessageAttachments.messageId), or(
       lt(aiMessageAttachments.createdAt, cutoff), lt(aiMessageAttachments.removedAt, cutoff),
     ),
-  )).limit(25);
+  )).limit(batchLimit);
   let deleted = 0;
   for (const row of candidates) {
     if (!row.removedAt) {
