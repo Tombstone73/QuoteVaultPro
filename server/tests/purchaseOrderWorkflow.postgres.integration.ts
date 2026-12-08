@@ -29,7 +29,7 @@ import { materialFamilyAssignmentService } from "../services/materialFamilyAssig
 import { materialMutationService } from "../services/materialMutation.service";
 import { InventoryRepository } from "../storage/inventory.repo";
 import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
-import { PDFDocument } from "pdf-lib";
+import { PDFDocument, StandardFonts } from "pdf-lib";
 import { tenantContext } from "../tenantContext";
 import type { PurchaseAllocation } from "@shared/purchaseOrderWorkflow";
 
@@ -83,6 +83,39 @@ beforeAll(async () => {
 });
 
 const endpoint = "/api/purchase-orders";
+test('document-backed preview derives a same-unit conversion and keeps the original without saving a PO', async () => {
+  const api = express(); api.use(express.json());
+  const identity: express.RequestHandler = (req, _res, next) => { Object.assign(req, {user:{id:actor,accountType:'INTERNAL_USER',role:'admin'},organizationId:org,orgRole:'owner'}); next(); };
+  const middleware = {isAuthenticated:identity,tenantContext:identity,isAdminOrOwner:identity};
+  registerProcurementRoutes(api,middleware); registerAssistantExecutionRoutes(api,middleware);
+  await db.insert(userOrganizations).values({organizationId:org,userId:actor,role:'owner'}).onConflictDoNothing();
+  await db.insert(organizationAiSettings).values({orgId:org,mode:'printershero_managed',isEnabled:true,assistantEnabled:true}).onConflictDoNothing();
+  const registry = staffOperationsFor(api);
+  const gateway = createCleanCapabilityGateway({vision:false,staffOperations:registry});
+  const staff = {organizationId:org,userId:actor,organizationRole:'owner',permissions:['assistant.internal_staff']};
+  const [vendor] = await db.insert(vendors).values({organizationId:org,name:'Conversion fixture '+randomUUID()}).returning();
+  const [material] = await db.insert(materials).values({organizationId:org,name:'Sheet fixture',sku:randomUUID(),vendorSku:'UB8412W',type:'sheet',inventoryUnit:'sheet',vendorCostUnit:'sheet',inventoryUnitsPerPurchaseUnit:null,costPerUnit:'86.89',stockQuantity:'0'}).returning();
+  const pdf = await PDFDocument.create();
+  pdf.addPage().drawText('Confirmation #36381989, UB8412W, 3 sheets at $86.89, shipping $0', {x:40,y:700,font:await pdf.embedFont(StandardFonts.Helvetica),size:12});
+  const bytes = Buffer.from(await pdf.save());
+  const source = (await request(api).post(endpoint+'/vendor-documents/stage').attach('file',bytes,{filename:'confirmation.pdf',contentType:'application/pdf'}).expect(200)).body.data;
+  const input = {sourceId:source.sourceId,vendorId:vendor.id,invoiceRef:'36381989',documentType:'order_confirmation' as const,documentDate:null,target:{kind:'draft' as const,data:{vendorId:vendor.id,issueDate:'2026-12-08',shippingTotal:'0.00',lineItems:[{materialId:material.id,description:'Sheet fixture',vendorSku:'UB8412W',quantityOrdered:'3',unitCost:'86.89'}]}}};
+  const preview = await registry.preview('purchase_orders.apply_vendor_document',staff,input);
+  expect(preview.preview.details).toMatchObject({source:{attachmentId:source.sourceId},accounting:{subtotal:'260.67',shippingTotal:'0.00',lines:[{materialId:material.id,purchaseUnit:'sheet',quantityOrdered:'3',unitCost:'86.89',inventoryUnitsPerPurchaseUnit:'1.000000'}]}});
+  const [unlike] = await db.insert(materials).values({organizationId:org,name:'Pack fixture',sku:randomUUID(),type:'sheet',inventoryUnit:'sheet',vendorCostUnit:'pack',inventoryUnitsPerPurchaseUnit:null,costPerUnit:'86.89',stockQuantity:'0'}).returning();
+  await expect(registry.preview('purchase_orders.apply_vendor_document',staff,{...input,target:{...input.target,data:{...input.target.data,lineItems:[{...input.target.data.lineItems[0],materialId:unlike.id}]}}})).rejects.toThrow('needs a positive inventory-units-per-purchase-unit conversion');
+  const review = await dispatchNativeGoFixture(api,gateway,staff,'purchase_orders.apply_vendor_document',input);
+  expect(await db.select().from(purchaseOrders).where(eq(purchaseOrders.vendorId,vendor.id))).toHaveLength(0);
+  expect(await db.select().from(inventoryAdjustments).where(eq(inventoryAdjustments.materialId,material.id))).toHaveLength(0);
+  await review.go().expect(200);
+  const [document] = await db.select().from(purchaseOrderVendorDocuments).where(eq(purchaseOrderVendorDocuments.attachmentId,source.sourceId));
+  expect(document.originalBytes).toEqual(bytes);
+  const [po] = await db.select().from(purchaseOrders).where(eq(purchaseOrders.id,document.purchaseOrderId));
+  const [savedLine] = await db.select().from(purchaseOrderLineItems).where(eq(purchaseOrderLineItems.purchaseOrderId,po.id));
+  expect(po).toMatchObject({status:'draft',subtotal:'260.67',shippingTotal:'0.00'});
+  expect(savedLine).toMatchObject({materialId:material.id,purchaseUnit:'sheet',inventoryUnitsPerPurchaseUnit:'1.000000',quantityOrdered:'3.00',quantityReceived:'0.00'});
+  expect(Number((await db.select().from(materials).where(eq(materials.id,material.id)))[0].stockQuantity)).toBe(0);
+});
 test('mounted draft preview is inert and canonical GO saves exactly one tracking PO', async () => {
   const api = express(); api.use(express.json());
   const identity:express.RequestHandler = (req,_res,next) => {Object.assign(req,{user:{id:actor,accountType:'INTERNAL_USER',role:'admin'},organizationId:org,orgRole:'owner'}); next();};

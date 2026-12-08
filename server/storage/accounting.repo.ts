@@ -28,6 +28,7 @@ import { buildDocumentAddressBlock, buildDocumentCompanyBranding, resolveCompany
 import { isInvoiceLogoDataUrl } from "@shared/companyInfoInvoiceBranding";
 import { recoverPurchaseOrderIssuance } from "../lib/purchaseOrderLegacyBaseline";
 import { formatNormalizedMaterialCost, normalizeMaterialPurchaseUnit } from "@shared/materialVendorCost";
+import { normalizeMaterialUnit } from "@shared/materialUnits";
 import { eq, and, or, gte, lte, ilike, desc, getTableColumns, inArray, sql } from "drizzle-orm";
 import {
     allocateDocumentNumber,
@@ -451,7 +452,13 @@ export class AccountingRepository {
             const [material] = await tx.select().from(materials).where(and(eq(materials.id, materialId), eq(materials.organizationId, organizationId)));
             if (!material) throw poError('A selected material was not found in this organization.');
             if (!prior || materialId !== prior.materialId) {
-                const configured = configuredPurchaseConversion(material.inventoryUnitsPerPurchaseUnit);
+                const purchaseUnit = normalizeMaterialPurchaseUnit(material.vendorCostUnit);
+                const inventoryUnit = normalizeMaterialUnit(material.inventoryUnit);
+                // Equal, named units establish a 1:1 conversion even on legacy
+                // Materials without a stored multiplier. Different or missing
+                // units still require an explicit purchasing conversion.
+                const configured = configuredPurchaseConversion(material.inventoryUnitsPerPurchaseUnit)
+                    ?? (material.inventoryUnitsPerPurchaseUnit === null && purchaseUnit && inventoryUnit && purchaseUnit === inventoryUnit ? '1.000000' : null);
                 if (configured === null) throw poError(material.name + ' needs a positive inventory-units-per-purchase-unit conversion. Set it in the Material editor before saving this line.');
                 conversion = configured;
             }
