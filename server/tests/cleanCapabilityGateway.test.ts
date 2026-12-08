@@ -107,6 +107,26 @@ test('an explicit inspection turn can read but cannot prepare a purchasing chang
   expect(preview).not.toHaveBeenCalled();
 });
 
+test('an unexpected native preparation failure gives no invented input explanation', async () => {
+  const {StaffOperationRegistry,defineStaffProtected}=await import('../operations');
+  const {z}=await import('zod');
+  const registry=new StaffOperationRegistry();
+  registry.register(defineStaffProtected({id:'fixture.prepare_po_failure',version:'1',description:'Prepare a draft',
+    transports:[{method:'POST',path:'/api/fixture/preparation'}],input:z.object({}).strict(),effects:['purchase_order.create'],
+    available:()=>true,authorize:()=>{},preview:()=>{throw Object.assign(new Error('private source detail'),{code:'PREVIEW_FAILED'});},execute:()=>null}));
+  const logged=jest.spyOn(console,'error').mockImplementation(()=>{});
+  try {
+    const gateway=createCleanCapabilityGateway({vision:false,staffOperations:registry});
+    const result=await gateway.execute({toolName:'application.dispatch',arguments:{operation:'fixture.prepare_po_failure',arguments:{}},
+      context:{...context,actor:{...context.actor,organizationRole:'admin'}}});
+    expect(result).toMatchObject({status:'failed',warning:expect.stringContaining('server error')});
+    expect(result.warning).not.toContain('inputs');
+    expect(logged).toHaveBeenCalledWith('[AI_OPERATOR_NATIVE_PREVIEW_FAILED]',
+      {operation:'fixture.prepare_po_failure',correlationId:'turn',errorName:'Error',errorCode:'PREVIEW_FAILED'});
+    expect(JSON.stringify(logged.mock.calls)).not.toContain('private source detail');
+  } finally { logged.mockRestore(); }
+});
+
 test('exclusions are not dispatch addresses; old attachments are not active evidence', async () => {
   const gateway = createCleanCapabilityGateway({ vision: true });
   const ctx = { ...context, permissions: [...context.permissions, 'assistant.production.update_job_status'], activeAttachmentIds: ['new-document'] };

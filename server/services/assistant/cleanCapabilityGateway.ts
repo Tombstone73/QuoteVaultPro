@@ -104,7 +104,9 @@ export function createCleanCapabilityGateway(options: {
           if (err instanceof StaffInputValidationError) return { toolName: id, status: 'rejected', warning: err.message,
             validationIssuePaths: err.issues.map(issue => issue.path), validationIssueCodes: err.issues.map(issue => issue.code), inputIssues: err.issues };
           if (err instanceof StaffOperationError) return {toolName: id, status: err.status === 403 ? 'permission_denied' : 'rejected', warning: err.message};
-          return {toolName: id, status: 'failed', warning: 'PrintersHero could not complete this request. Check the inputs or try again.'};
+          const errorCode = typeof err === 'object' && err !== null && 'code' in err && typeof err.code === 'string' && /^[A-Z0-9_]{1,80}$/.test(err.code) ? err.code : null;
+          console.error('[AI_OPERATOR_NATIVE_PREVIEW_FAILED]', {operation:id, correlationId:context.correlationId, errorName:err instanceof Error ? err.name : typeof err, errorCode});
+          return {toolName: id, status: 'failed', warning: 'PrintersHero could not complete this operation because of a server error. The cause is not available in this result.'};
         }
       }
       return rejected;

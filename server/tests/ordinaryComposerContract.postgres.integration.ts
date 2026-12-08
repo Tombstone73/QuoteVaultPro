@@ -383,8 +383,8 @@ async function conversation() {
   return `/api/assistant/conversations/${response.body.data.id}`;
 }
 
-async function reviewed(url: string, message: string, operation: string, attachmentIds: string[] = [], secrets: string[] = []) {
-  const turn = await request(app).post(`${url}/turns`).set(signed()).send({ context, message, attachmentIds, clientRequestId: randomUUID() }).expect(201);
+async function reviewed(url: string, message: string, operation: string, attachmentIds: string[] = [], secrets: string[] = [], turnContext = context) {
+  const turn = await request(app).post(`${url}/turns`).set(signed()).send({ context: turnContext, message, attachmentIds, clientRequestId: randomUUID() }).expect(201);
   const card = turn.body.data.message.structuredCards.find((c: {kind: string}) => c.kind === 'action_proposal');
   expect(card?.proposal).toMatchObject({ operation, turnId: turn.body.data.turnId });
   // Capture refresh before GO; check it separately from the immediate-confirm path.
@@ -394,12 +394,12 @@ async function reviewed(url: string, message: string, operation: string, attachm
     expect(reload.body.data.messages.at(-1).structuredCards).toContainEqual(card);
   };
   await request(app).get(url).set(signed(other)).expect(404);
-  const prepare = () => request(app).post(`${url}/plans`).send({ context, turnId: card.proposal.turnId });
+  const prepare = () => request(app).post(`${url}/plans`).send({ context: turnContext, turnId: card.proposal.turnId });
   await prepare().expect(401);
   const prepared = await prepare().set(signed()).expect(201);
   for (const response of [turn, reload, prepared]) for (const secret of secrets) expect(response.text).not.toContain(secret);
   const { plan, confirmationToken } = prepared.body.data;
-  const confirm = () => request(app).post(`/api/assistant/plans/${plan.id}/confirmations`).send({ context, expectedPlanVersion: plan.planVersion, confirmationToken })
+  const confirm = () => request(app).post(`/api/assistant/plans/${plan.id}/confirmations`).send({ context: turnContext, expectedPlanVersion: plan.planVersion, confirmationToken })
     .expect(response => { for (const secret of secrets) expect(response.text).not.toContain(secret); });
   await confirm().expect(401);
   await confirm().set(signed(other)).expect(409);
@@ -778,6 +778,9 @@ test('composer contract: selected conversation original becomes a mixed draft; f
   const [vendor] = await db.insert(s.vendors).values({ organizationId: org, name: 'Contract supplier' }).returning();
   const [linkedMaterial] = await db.insert(s.materials).values({organizationId:org,name:'Catalog sheet',sku:randomUUID(),type:'sheet',
     materialForm:'sheet',inventoryUnit:'sheet',consumptionUnit:'sheet',vendorCostUnit:'sheet',inventoryUnitsPerPurchaseUnit:'1',costPerUnit:'4',stockQuantity:'0'}).returning();
+  const [unrelatedPageMaterial] = await db.insert(s.materials).values({organizationId:org,name:'Other catalog sheet',sku:randomUUID(),type:'sheet',
+    materialForm:'sheet',inventoryUnit:'sheet',consumptionUnit:'sheet',vendorCostUnit:'sheet',inventoryUnitsPerPurchaseUnit:'1',costPerUnit:'6',stockQuantity:'0'}).returning();
+  const materialPageContext={...context,route:`/materials/${unrelatedPageMaterial.id}`,pageTitle:'Other catalog sheet'};
   const sourceId = randomUUID(), fileId = randomUUID(), invoiceRef = randomUUID();
   const bytes = Buffer.from(`Private supplier original ${randomUUID()}`), sha256 = createHash('sha256').update(bytes).digest('hex');
   const root = await mkdtemp(path.join(tmpdir(), 'ph-composer-')), prior = process.env.FILE_STORAGE_ROOT;
@@ -789,15 +792,19 @@ test('composer contract: selected conversation original becomes a mixed draft; f
     await db.insert(s.fileRecords).values({ id: fileId, organizationId: org, originalFilename: 'vendor.txt', mimeType: 'text/plain', sizeBytes: bytes.length, checksum: sha256, lifecycleState: 'stored_hot', createdByUserId: actor });
     await db.insert(s.storagePlacements).values({ fileRecordId: fileId, providerConfigId: provider.id, localPathRef: storageKey, sizeBytes: bytes.length });
     await db.insert(s.aiMessageAttachments).values({ id: sourceId, orgId: org, conversationId, uploadedByUserId: actor, fileRecordId: fileId, originalFilename: 'vendor.txt', mimeType: 'text/plain', sizeBytes: bytes.length });
-    decide = async ({ activeAttachmentIds }) => dispatch('purchase_orders.apply_vendor_document', {
+    decide = async ({ activeAttachmentIds, pageContext }) => {
+      expect(pageContext).toMatchObject({route:materialPageContext.route});
+      return dispatch('purchase_orders.apply_vendor_document', {
       sourceId: activeAttachmentIds?.[0], vendorId: vendor.id, invoiceRef, separateDraftConfirmed: true, documentType: 'final',
       target: { kind: 'draft', data: { vendorId: vendor.id, issueDate: '2026-12-05', lineItems: [
         { description: 'Frames', quantityOrdered: '2', unitCost: '10' },
         { materialId:linkedMaterial.id,description:'Catalog sheet',quantityOrdered:'1',unitCost:'4' },
       ] } },
     });
-    const review = await reviewed(url, `Track this original for supplier ${vendor.id} as a draft only.`, 'purchase_orders.apply_vendor_document', [sourceId], [bytes.toString(), bytes.toString('base64'), JSON.stringify([...bytes]), storageKey]);
+    };
+    const review = await reviewed(url, `Track this original for supplier ${vendor.id} as a draft only.`, 'purchase_orders.apply_vendor_document', [sourceId], [bytes.toString(), bytes.toString('base64'), JSON.stringify([...bytes]), storageKey], materialPageContext);
     expect(review.snapshot.input).toMatchObject({ sourceId, vendorId: vendor.id, invoiceRef });
+    expect(review.snapshot.input.target.data.lineItems[1].materialId).toBe(linkedMaterial.id);
     expect(review.snapshot.effects).toEqual(['vendor_document.attach_original', 'purchase_order.create_only_if_draft_target']);
     review.assertReload();
     // The incident-format saved turn lost the review check, but not its bound snapshot.
@@ -859,6 +866,9 @@ test('existing chat prepares a newly attached confirmation after a rejected argu
   const [vendor] = await db.insert(s.vendors).values({organizationId:org,name:'Fixture Supply'}).returning();
   const [material] = await db.insert(s.materials).values({organizationId:org,name:'Clear fixture sheet',sku:randomUUID(),vendorSku:'UB8412W',type:'sheet',
     materialForm:'sheet',inventoryUnit:'sheet',consumptionUnit:'sheet',costPerUnit:'86.89',vendorCostUnit:'sheet',inventoryUnitsPerPurchaseUnit:'1',stockQuantity:'0',preferredVendorId:vendor.id}).returning();
+  const [unrelatedPageMaterial] = await db.insert(s.materials).values({organizationId:org,name:'Different thickness sheet',sku:randomUUID(),vendorSku:'UB84316W',type:'sheet',
+    materialForm:'sheet',inventoryUnit:'sheet',consumptionUnit:'sheet',costPerUnit:'53.42',vendorCostUnit:'sheet',inventoryUnitsPerPurchaseUnit:'1',stockQuantity:'0'}).returning();
+  const materialPageContext={...context,route:`/materials/${unrelatedPageMaterial.id}`,pageTitle:'Different thickness sheet'};
   const pdf=await PDFDocument.create(),page=pdf.addPage(),font=await pdf.embedFont(StandardFonts.Helvetica);
   page.drawText('Order Confirmation #36381989\nFixture Supply\nUB8412W Clear fixture sheet 3 @ $86.89 = $260.67\nShipping $0.00\nTax not supplied', {x:40,y:700,font,size:12});
   const bytes=Buffer.from(await pdf.save()),sha256=createHash('sha256').update(bytes).digest('hex');
@@ -874,6 +884,7 @@ test('existing chat prepares a newly attached confirmation after a rejected argu
     let step=0;
     decide=async input=>{
       expect(input.activeAttachmentIds).toEqual([sourceId]);
+      expect(input.pageContext).toMatchObject({route:materialPageContext.route});
       if(step++===0) return dispatch('attachments.inspect',{attachmentId:sourceId});
       if(step===2) {
         expect(JSON.stringify(input.observations.at(-1)?.result?.data)).toContain('36381989');
@@ -890,7 +901,7 @@ test('existing chat prepares a newly attached confirmation after a rejected argu
         target:{kind:'draft',data:{vendorId:vendor.id,issueDate:'2026-12-03',shippingTotal:'0.00',
           lineItems:[{description:'Clear fixture sheet',vendorSku:'UB8412W',quantityOrdered:'3',unitCost:'86.89'}]}}});
     };
-    const turn=await request(app).post(`${url}/turns`).set(signed()).send({context,message:'I need this PO added with a December 3 PO date',attachmentIds:[sourceId],clientRequestId:randomUUID()}).expect(201);
+    const turn=await request(app).post(`${url}/turns`).set(signed()).send({context:materialPageContext,message:'I need this PO added with a December 3 PO date',attachmentIds:[sourceId],clientRequestId:randomUUID()}).expect(201);
     const card=turn.body.data.message.structuredCards.find((item:{kind:string})=>item.kind==='action_proposal');
     if(!card) throw new Error(JSON.stringify({step,content:turn.body.data.message.content,cards:turn.body.data.message.structuredCards}));
     expect({step,content:turn.body.data.message.content,proposal:card?.proposal}).toMatchObject({step:4,proposal:{operation:'purchase_orders.apply_vendor_document'}});
