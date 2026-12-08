@@ -1,3 +1,4 @@
+import { customLineTitle, withLineTitle } from "@shared/lineItemTitle";
 import type { QuoteLineItemDraft } from "./types";
 
 export function hasExplicitLineItemPriceOverride(item: any): boolean {
@@ -27,6 +28,7 @@ export function buildQuoteLineItemSavePayload(item: QuoteLineItemDraft, override
     : null;
 
   return {
+    ...(!mergedItem.id && mergedItem.duplicateSourceLineItemId ? { duplicateSourceLineItemId: mergedItem.duplicateSourceLineItemId } : {}),
     productId: mergedItem.productId,
     productName: mergedItem.productName,
     variantId: mergedItem.variantId ?? null,
@@ -67,3 +69,16 @@ export function buildQuoteLineItemSavePayload(item: QuoteLineItemDraft, override
   };
 }
 
+
+/** A heading-only save must also preserve legacy prices without a PBV2 base price. */
+export function buildQuoteLineUpdate(item: QuoteLineItemDraft, saved?: QuoteLineItemDraft, overrides: Partial<QuoteLineItemDraft> = {}) {
+  const data = buildQuoteLineItemSavePayload(item, overrides);
+  if (saved && customLineTitle(saved.specsJson) !== customLineTitle(data.specsJson)) {
+    const previous = buildQuoteLineItemSavePayload(saved);
+    const withoutTitle = (line: typeof data) => ({ ...line, specsJson: withLineTitle(line.specsJson, "") });
+    if (JSON.stringify(withoutTitle(previous)) === JSON.stringify(withoutTitle(data))) {
+      return { customTitle: customLineTitle(data.specsJson) };
+    }
+  }
+  return data;
+}

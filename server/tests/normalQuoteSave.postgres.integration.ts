@@ -62,6 +62,39 @@ const lineData = (productId: string, changes: Record<string, unknown> = {}) => (
   optionSelectionsJson: null, description: null, status: "active", ...changes,
 });
 
+test("line headings survive editor-save without repricing or replacing the product snapshot", async () => {
+  const f = await fixture();
+  const [customer] = await db.insert(customers).values({
+    organizationId: f.organization.id, companyName: "Quote title fixture",
+  }).returning();
+  await db.update(quotes).set({ customerId: customer.id, visibleInCustomerPortal: true }).where(eq(quotes.id, f.quote.id));
+  const titleData = (customTitle: string) => lineData(f.product.id, { specsJson: { customTitle } });
+  const response = await request(f.app).patch(`/api/quotes/${f.quote.id}/editor-save`).send({
+    expectedRevision: (await stored(f.quote.id)).quote.revision, header: {}, lines: {
+      create: [{ clientKey: "second", data: { ...titleData("Jar labels"), displayOrder: 1 } }],
+      update: [{ id: f.line.id, data: { customTitle: "Raccoon stickers" } }], delete: [],
+    },
+  });
+  expect({ status: response.status, error: response.body.message }).toEqual({ status: 200, error: undefined });
+  const { lines } = await stored(f.quote.id);
+  expect(lines.map(line => line.specsJson?.customTitle).sort()).toEqual(["Jar labels", "Raccoon stickers"]);
+  expect(lines.every(line => line.productId === f.product.id && line.productName === f.product.name)).toBe(true);
+  expect(lines.find(line => line.id === f.line.id)).toMatchObject({ linePrice: f.line.linePrice, pricedAt: f.line.pricedAt });
+  const { getPortalQuote } = await import("../services/portal.service");
+  const detail = await getPortalQuote({
+    user: f.user, organizationId: f.organization.id, portalCustomerId: customer.id, portalCustomer: customer,
+  } as unknown as express.Request, f.quote.id);
+  expect(detail?.lineItems.map(line => line.name).sort()).toEqual(["Jar labels", "Raccoon stickers"]);
+  const duplicate = await request(f.app).post(`/api/quotes/${f.quote.id}/duplicate`).send({ mode: "quote_only" }).expect(200);
+  expect((await stored(duplicate.body.id)).lines.map(line => line.specsJson?.customTitle).sort())
+    .toEqual(["Jar labels", "Raccoon stickers"]);
+  const copy = await request(f.app).post(`/api/quotes/${f.quote.id}/line-items`)
+    .set("Idempotency-Key", `${Date.now()}:${randomUUID()}`)
+    .send({ ...titleData("Raccoon stickers"), duplicateSourceLineItemId: f.line.id }).expect(200);
+  const ordered = (await stored(f.quote.id)).lines.sort((a, b) => a.displayOrder - b.displayOrder);
+  expect(ordered.map(line => line.id)).toEqual([f.line.id, copy.body.id, response.body.created[0].id]);
+});
+
 async function stored(quoteId: string) {
   const [quote] = await db.select().from(quotes).where(eq(quotes.id, quoteId));
   const lines = await db.select().from(quoteLineItems).where(eq(quoteLineItems.quoteId, quoteId));
@@ -963,5 +996,16 @@ describe("normal Quote editor save on isolated PostgreSQL", () => {
     expect((after.lines[0].specsJson as { priceOverride?: { mode?: string } })?.priceOverride?.mode).toBe("override_total_after_margin");
     expect(Number(after.quote.subtotal)).toBe(40);
     expect(Number(after.quote.totalPrice)).toBe(45);
+    const renamed = await request(f.app).patch(`/api/quotes/${f.quote.id}/editor-save`).send({
+      expectedRevision: after.quote.revision, header: {}, lines: { create: [], delete: [],
+        update: [{ id: f.line.id, data: lineData(f.product.id, {
+          specsJson: { ...after.lines[0].specsJson, customTitle: "Negotiated stickers" },
+        }) }],
+      },
+    });
+    expect(renamed.status).toBe(200);
+    const [line] = (await stored(f.quote.id)).lines;
+    expect(line).toMatchObject({ linePrice: after.lines[0].linePrice, pricedAt: after.lines[0].pricedAt,
+      overridePriceCents: 4000, specsJson: { customTitle: "Negotiated stickers" } });
   });
 });

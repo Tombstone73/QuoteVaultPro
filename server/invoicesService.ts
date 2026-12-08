@@ -1395,7 +1395,19 @@ export async function synchronizeOrderBackedInvoiceFromOrderInTransaction(
   // that produced the header. Do not leak retained operational history into
   // customer-facing Invoice rows.
   const desiredRows = buildInvoiceLineItemSnapshots(invoice.id, snapshot.billablePricedLineItems);
-  const existingRows = await tx.select().from(invoiceLineItems).where(scopedInvoiceLine(invoice.id, input.organizationId)).orderBy(asc(invoiceLineItems.sortOrder), asc(invoiceLineItems.orderLineItemId), asc(invoiceLineItems.id));
+  const existingRows: (typeof invoiceLineItems.$inferSelect)[] = await tx.select().from(invoiceLineItems).where(scopedInvoiceLine(invoice.id, input.organizationId)).orderBy(asc(invoiceLineItems.sortOrder), asc(invoiceLineItems.orderLineItemId), asc(invoiceLineItems.id));
+  // A later Order rename must not replace the heading captured on an issued Invoice.
+  if (invoice.issuedAt || invoice.lastSentAt || invoice.status !== "draft") {
+    const existingBySource = new Map(existingRows.map(row => [row.orderLineItemId, row]));
+    for (const row of desiredRows) {
+      const previous = existingBySource.get(row.orderLineItemId ?? null);
+      if (!previous || previous.specsJson?.customTitle === row.specsJson?.customTitle) continue;
+      const specs = { ...row.specsJson };
+      if (previous.specsJson?.customTitle !== undefined) specs.customTitle = previous.specsJson.customTitle;
+      else delete specs.customTitle;
+      row.specsJson = Object.keys(specs).length ? specs : previous.specsJson == null ? null : {};
+    }
+  }
   const lineSnapshotsChanged = JSON.stringify(existingRows.map(invoiceSnapshotComparable)) !== JSON.stringify(desiredRows.map(invoiceSnapshotComparable));
   if (input.requireDiscountParity || input.requireShippingOnlyParity) {
     const [paymentRows, creditApplications, sourceCredits, refunds] = await Promise.all([

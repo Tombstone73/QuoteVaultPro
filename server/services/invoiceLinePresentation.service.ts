@@ -1,3 +1,4 @@
+import { customLineTitle } from "@shared/lineItemTitle";
 import { and, eq, inArray } from 'drizzle-orm';
 import { orderLineItems, orders, products } from '../../shared/schema';
 import { db } from '../db';
@@ -38,7 +39,7 @@ export async function hydrateInvoiceLineItemsWithProductIdentity<T extends Recor
     const sourceLine = typeof line.orderLineItemId === 'string'
       ? sourceLineById.get(line.orderLineItemId)
       : undefined;
-    const productName = productNameById.get(line.productId)
+    const productName = customLineTitle(line.specsJson) || productNameById.get(line.productId)
       || (sourceLine ? productNameById.get(sourceLine.productId) : undefined)
       || line.name
       || null;

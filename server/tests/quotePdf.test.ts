@@ -55,6 +55,20 @@ function countOccurrences(text: string, needle: string): number {
 }
 
 describe("quote PDF generation", () => {
+  test("renders independent line headings in the customer PDF and email", async () => {
+    const titles = ["Raccoon stickers", "Jar labels"];
+    const lineItems = titles.map((customTitle, index) => ({
+      ...validDraftQuote.lineItems[0], id: String(index), productName: "Stickers", specsJson: { customTitle },
+    }));
+    const pdf = extractDecodedPdfContent(await generateQuotePdfBytes({ quote: { ...validDraftQuote, lineItems } }));
+    const { renderQuoteEmailLineItems } = await import("../lib/quoteEmailLineItems");
+    const email = renderQuoteEmailLineItems(lineItems);
+    for (const title of titles) {
+      expect(pdf).toContain(title);
+      expect(email).toContain(`<strong>${title}</strong>`);
+    }
+  });
+
   test("allows a saved draft quote with valid line items", async () => {
     expect(getQuotePdfEligibility(validDraftQuote).eligible).toBe(true);
 
