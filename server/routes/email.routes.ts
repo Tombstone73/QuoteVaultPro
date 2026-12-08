@@ -82,6 +82,8 @@ export function registerEmailRoutes(
         if(req.get('Email-Review')!==current.revision) throw new StaffOperationError(409,'Review the current email before sending.');
         return staffOps.execute(op.id,actor,input,tx);
       },{isolationLevel:'serializable'});
+      const { wakeBulkInvoiceEmailQueueWorker } = await import('../services/invoiceBulkEmailQueue.service');
+      wakeBulkInvoiceEmailQueueWorker();
       return res.status(202).json(value);
     } catch(error){return res.status(error instanceof StaffOperationError?error.status:500).json({success:false,message:error instanceof StaffOperationError?error.message:'Email request could not be processed.'});}
   };

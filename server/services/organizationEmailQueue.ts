@@ -2,6 +2,7 @@ import {eq,sql} from 'drizzle-orm';
 import {z} from 'zod';
 import {auditLogs,organizations} from '@shared/schema';
 import {db} from '../db';
+import { afterOperationalCommit, hasOperationalEventScope } from './operationalDependencyEvents';
 import {storage} from '../storage';
 import {OrdersRepository} from '../storage/orders.repo';
 import {emailService} from '../emailService';
@@ -47,6 +48,10 @@ async function stage(a:StaffOperationActor,i:Draft,tx:StaffOperationTransaction)
     const {rows:[old]}=await tx.execute(sql`select reviewed_mail->>'revision' as revision,status from outbound_notifications where id=${id} and organization_id=${a.organizationId}`);
     if(old?.revision!==revision || !['SENT','PENDING'].includes(String(old.status))) throw new StaffOperationError(409,'Conflicting or unresolved email request. Check delivery before requesting another send.');
   }
+  if (result.rows.length && hasOperationalEventScope()) afterOperationalCommit(async () => {
+    const { wakeBulkInvoiceEmailQueueWorker } = await import('./invoiceBulkEmailQueue.service');
+    wakeBulkInvoiceEmailQueueWorker();
+  });
   return {success:true,jobId:id,message:'Email request accepted.'};
 }
 export const orderEmail=defineStaffProtected({id:'orders.email',version:'1',description:'Review and queue an order email to a specified recipient.',input:orderInput,

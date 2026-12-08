@@ -94,6 +94,7 @@ export function registerCustomerStatementRoutes(app: Express, middleware: { isAu
     try {
       const actor=staffActorFromRequest(req);
       const data=await db.transaction(tx=>registry.execute('statements.queueEmail',actor,{...req.body,customerId:req.params.id},tx));
+      if ((data as { queued?: number }).queued) (await import('../services/invoiceBulkEmailQueue.service')).wakeBulkInvoiceEmailQueueWorker();
       return res.status(202).json({success:true,data});
     } catch (error: any) {
       return res.status(error?.status || error?.statusCode || 500).json({ success: false, error: error?.message || "Unable to queue customer statement email" });

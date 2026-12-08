@@ -2,6 +2,7 @@ import {and,eq,sql} from 'drizzle-orm';
 import {z} from 'zod';
 import {invoices} from '@shared/schema';
 import {db} from '../db';
+import { afterOperationalCommit, hasOperationalEventScope } from '../services/operationalDependencyEvents';
 import {makeDefaultDeps,reviewManualReminder,sendManualInvoiceReminder} from '../invoiceReminderJob';
 import {getInvoiceReminderPreviewForOrg} from '../invoiceReminderService';
 import {defineStaffProtected,StaffOperationError,type StaffOperationActor,type StaffOperationTransaction} from './index';
@@ -30,7 +31,12 @@ async function stage(a:StaffOperationActor,id:string|undefined,tx:StaffOperation
   for(const p of plans){const invoiceId=p.details.invoiceId;const jobId=fingerprint(['invoice_reminder',a.organizationId,invoiceId,p.details.reminderNumber,p.revision]);const data={actorId:a.userId,role:a.organizationRole,email:a.email??null,scheduled:p.scheduled,revision:p.revision};
     const result=await tx.execute(sql`insert into outbound_notifications (id,organization_id,related_type,related_id,channel,to_address,status,reviewed_mail) values (${jobId},${a.organizationId},'invoice_reminder',${invoiceId},'email',${p.details.recipient},'PENDING',${JSON.stringify(data)}::jsonb) on conflict do nothing returning id`);
     if(!result.rows.length)throw new StaffOperationError(409,'A reminder is already queued, submitted or awaiting review. Check delivery history.');jobIds.push(jobId);
-  }return {queued:jobIds.length,jobIds};
+  }
+  if (jobIds.length && hasOperationalEventScope()) afterOperationalCommit(async () => {
+    const { wakeBulkInvoiceEmailQueueWorker } = await import('../services/invoiceBulkEmailQueue.service');
+    wakeBulkInvoiceEmailQueueWorker();
+  });
+  return {queued:jobIds.length,jobIds};
 }
 const policy={version:'1',effects:['Queue the reviewed recipient, subject, message, PDF and optional internal copy. A changed or uncertain delivery will not be automatically resubmitted.']};
 export const queueReminder=defineStaffProtected({...policy,id:'invoices.queueReminder',description:'Queue a manual reminder for one known invoice.',transports:[{method:'POST',path:'/api/invoices/:id/send-reminder'}],input:target,available:activeEmailActor,
