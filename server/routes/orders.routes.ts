@@ -8273,6 +8273,19 @@ export async function registerOrderRoutes(
             // billing state as one unit. A failed response must never leave a
             // successful add/delete visible only after reopening the Order.
             const result = await runLineCreateRequest(createScope, async (tx) => {
+              if (duplicateSourceLineItemId) {
+                const siblings = await tx.select({ id: orderLineItems.id, sortOrder: orderLineItems.sortOrder })
+                  .from(orderLineItems).where(eq(orderLineItems.orderId, String(lineItemData.orderId)))
+                  .orderBy(asc(orderLineItems.sortOrder), asc(orderLineItems.createdAt), asc(orderLineItems.id)).for("update");
+                const sourceIndex = siblings.findIndex(line => line.id === duplicateSourceLineItemId);
+                if (sourceIndex < 0) throw new Error("Duplicate source is no longer available.");
+                lineItemData.sortOrder = sourceIndex + 1;
+                for (let index = 0; index < siblings.length; index++) {
+                  const line = siblings[index];
+                  const sortOrder = index <= sourceIndex ? index : index + 1;
+                  if (line.sortOrder !== sortOrder) await tx.update(orderLineItems).set({ sortOrder }).where(eq(orderLineItems.id, line.id));
+                }
+              }
               const createdLineItem = await new OrdersRepository(tx).createOrderLineItem({
                 ...lineItemData,
                 ...(pricingResult.pbv2TreeVersionId
@@ -9031,7 +9044,7 @@ export async function registerOrderRoutes(
 
             const userId = getUserId(req.user);
             const parsed = updateOrderLineItemSchema.parse({ ...(req.body as any), id: req.params.id });
-            const { pbv2ExplicitSelections, pbv2Env, expectedUpdatedAt, ...lineItemData } = parsed as any;
+            const { pbv2ExplicitSelections, pbv2Env, expectedUpdatedAt, customTitle, ...lineItemData } = parsed as any;
             const {
                 id,
                 workflowState: _ignoredWorkflowState,
@@ -9362,6 +9375,16 @@ export async function registerOrderRoutes(
                             statusCode: 409, code: "ROUTING_STALE_STATE",
                         });
                     }
+                }
+                // Merge a title-only patch against the stored JSON in the line write.
+                // Other editor metadata and price snapshots can change independently.
+                if (customTitle !== undefined) {
+                    const specs = updateData.specsJson === undefined
+                        ? sql`coalesce(${orderLineItems.specsJson}, '{}'::jsonb)`
+                        : sql`${JSON.stringify(updateData.specsJson ?? {})}::jsonb`;
+                    updateData.specsJson = customTitle
+                        ? sql`jsonb_set(${specs}, '{customTitle}', to_jsonb(${customTitle}::text))`
+                        : sql`(${specs} - 'customTitle')`;
                 }
                 // Keep the optimistic version distinct even when two saves occur in one millisecond.
                 const returnCurrentLine = async () => {

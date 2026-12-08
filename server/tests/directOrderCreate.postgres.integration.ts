@@ -123,6 +123,82 @@ const keyed = (body: ReturnType<typeof fixture>, key: string) => post(body).set(
 const byLabel = (label: string) => db.select().from(schema.orders)
   .where(and(eq(schema.orders.organizationId, org), eq(schema.orders.label, label)));
 
+test("line headings survive direct creation, rename and reload without changing the issued invoice", async () => {
+  const input = fixture("Named Stickers");
+  const titles = ["Raccoon stickers", "Jar labels"];
+  const response = await post({ ...input, lineItems: input.lineItems.map((line, i) => ({
+    ...line, specsJson: { customTitle: titles[i], notes: "Original note" },
+  })) }).expect(200);
+  const orderId = response.body.id;
+  const reload = () => db.select().from(schema.orderLineItems)
+    .where(eq(schema.orderLineItems.orderId, orderId)).orderBy(schema.orderLineItems.sortOrder);
+  const before = await reload();
+  expect(before.map(line => [line.specsJson?.customTitle, line.productId, line.totalPrice]))
+    .toEqual([[titles[0], product, "20.00"], [titles[1], product, "10.00"]]);
+  await request(app).patch(`/api/order-line-items/${before[0].id}`).send({ customTitle: "Raccoon decals" }).expect(200);
+  await request(app).patch(`/api/order-line-items/${before[1].id}`).send({ customTitle: "" }).expect(200);
+  const after = await reload();
+  expect(after.map(line => line.specsJson?.customTitle)).toEqual(["Raccoon decals", undefined]);
+  after.forEach((line, i) => {
+    expect(line).toMatchObject({ productId: product, description: before[i].description, totalPrice: before[i].totalPrice,
+      pricedAt: before[i].pricedAt, pbv2SnapshotJson: before[i].pbv2SnapshotJson, specsJson: { notes: "Original note" } });
+  });
+  const snapshots = await db.select().from(schema.invoiceLineItems)
+    .where(eq(schema.invoiceLineItems.orderLineItemId, before[0].id));
+  expect(snapshots[0].specsJson?.customTitle).toBe(titles[0]);
+  const { getOrderTravelerSource } = await import("../services/orderTravelerSourceService");
+  const traveler = await getOrderTravelerSource(org, orderId);
+  expect(traveler?.lineItems.map(line => line.description)).toEqual(["Raccoon decals", before[1].description]);
+  const { hydrateInvoiceLineItemsWithProductIdentity } = await import("../services/invoiceLinePresentation.service");
+  const presented = await hydrateInvoiceLineItemsWithProductIdentity({ organizationId: org, lineItems: snapshots });
+  expect(presented[0].productName).toBe("Raccoon stickers");
+});
+
+test("line headings stay with the duplicate below its source and flow into a new invoice draft", async () => {
+  const input = fixture("Line copy");
+  const root = await post({ ...input, lineItems: input.lineItems.map((line, index) => ({
+    ...line, specsJson: { customTitle: index === 0 ? "Raccoon decals" : "Jar labels" },
+  })) }).expect(200);
+  const sourceLines = await db.select().from(schema.orderLineItems).where(eq(schema.orderLineItems.orderId, root.body.id))
+    .orderBy(schema.orderLineItems.sortOrder);
+  const [replacement] = await db.insert(schema.orders).values({
+    organizationId: org, orderNumber: randomUUID(), customerId: buyer, createdByUserId: actor,
+    redoRootOrderId: root.body.id, redoSourceOrderId: root.body.id, redoReason: "Print quality",
+    redoExplanation: "Invoice draft fixture", redoDisposition: "charge_customer", redoRequestKey: randomUUID(),
+    redoRequestFingerprint: randomUUID(), promisedDate: "2026-12-15",
+  }).returning();
+  const lines = await db.insert(schema.orderLineItems).values(input.lineItems.map((line, index) => ({
+    ...line, width: "3", height: "4", unitPrice: "10", totalPrice: "10", orderId: replacement.id,
+    redoSourceLineItemId: sourceLines[index].id, specsJson: sourceLines[index].specsJson,
+  }))).returning();
+  const { createInvoiceFromOrder } = await import("../invoicesService");
+  const draft = await createInvoiceFromOrder(org, replacement.id, actor, { terms: "net_30" });
+  expect(draft.status).toBe("draft");
+  const snapshotNames = async () => (await db.select().from(schema.invoiceLineItems)
+    .where(eq(schema.invoiceLineItems.invoiceId, draft.id)).orderBy(schema.invoiceLineItems.sortOrder))
+    .map(row => row.specsJson?.customTitle);
+  expect(await snapshotNames()).toEqual(["Raccoon decals", "Jar labels"]);
+
+  await request(app).patch(`/api/order-line-items/${lines[0].id}`).send({ customTitle: "Replacement decals" }).expect(200);
+  expect(await snapshotNames()).toEqual(["Replacement decals", "Jar labels"]);
+
+  const [tree] = await db.insert(schema.pbv2TreeVersions).values({
+    organizationId: org, productId: product, status: "ACTIVE", schemaVersion: 2,
+    treeJson: { schemaVersion: 2, status: "ACTIVE", rootNodeIds: [], nodes: {}, edges: [],
+      meta: { pricingProfileKey: "qty_only", pricingV2: { base: { perPieceCents: 2000 } } } },
+  }).returning();
+  await db.update(schema.products).set({ pbv2ActiveTreeVersionId: tree.id, pricingProfileKey: "qty_only", measurementMode: "quantity_only", pricingMode: "quantity" }).where(eq(schema.products.id, product));
+  const copied = await request(app).post("/api/order-line-items").set("Idempotency-Key", `${Date.now()}:${randomUUID()}`).send({
+    ...input.lineItems[0], orderId: root.body.id, duplicateSourceLineItemId: sourceLines[0].id,
+    specsJson: sourceLines[0].specsJson, sortOrder: 1,
+  });
+  expect({ status: copied.status, error: copied.body.message }).toEqual({ status: 200, error: undefined });
+  const saved = await db.select().from(schema.orderLineItems).where(eq(schema.orderLineItems.orderId, root.body.id))
+    .orderBy(schema.orderLineItems.sortOrder);
+  expect(saved.map(line => line.id)).toEqual([sourceLines[0].id, copied.body.id, sourceLines[1].id]);
+  expect(saved[1]).toMatchObject({ productId: product, totalPrice: sourceLines[0].totalPrice, specsJson: { customTitle: "Raccoon decals" } });
+});
+
 test("direct create commits billed Invoice, snapshots, indexed artwork, and a linked proof", async () => {
   const uploadIds = await Promise.all([stagedPng("first.png"), stagedPng("second.png")]);
   const input = fixture("M4 successful create");

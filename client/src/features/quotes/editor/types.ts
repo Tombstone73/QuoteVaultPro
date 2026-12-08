@@ -3,6 +3,7 @@
  */
 
 export type QuoteLineItemDraft = {
+  duplicateSourceLineItemId?: string;
   tempId?: string;
   id?: string;
   parentLineItemId?: string | null;

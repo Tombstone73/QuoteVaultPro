@@ -56,7 +56,7 @@ import { resolvePbv2RuntimeDimensions } from "@shared/pbv2/fixedDimensions";
 import { dimensionsForProductPricing } from "@shared/productMeasurementMode";
 import { getProductWorkflowDefaults } from "@shared/productWorkflowIntent";
 import { buildProofApprovalManualOverrideAuditEvent } from "@shared/proofApprovalLock";
-import { eq, desc, and, inArray, ne, sql } from "drizzle-orm";
+import { eq, asc, desc, and, inArray, ne, sql } from "drizzle-orm";
 import { storage } from "../storage";
 import { persistQuoteLineOrder } from "../storage/quoteLineOrder.repo";
 import { inboundOrdersRepository } from "../storage/inboundOrders.repo";
@@ -92,6 +92,7 @@ import {
   haveLineItemPricingDriversChanged,
   LineItemPriceOverrideValidationError,
 } from "../lib/lineItemPricingPersistence";
+import { withLineTitle } from "@shared/lineItemTitle";
 import { generateQuotePdfBytes, QuotePdfEligibilityError } from "../lib/quotePdf";
 import { getQuotePdfArtworkThumbnails } from "../services/quotePdfArtwork";
 import { skipsRequiredPrintOptionValidation } from "@shared/productPricingValidation";
@@ -467,7 +468,9 @@ export const quoteEditorSaveBodySchema = z.object({
   expectedRevision: z.number().int().positive(), header: quoteEditorHeaderSchema,
   lines: z.object({
     create: z.array(z.object({ clientKey: z.string().min(1), data: quoteEditorLineSchema })).default([]),
-    update: z.array(z.object({ id: z.string().min(1), data: quoteEditorLineSchema })).default([]),
+    update: z.array(z.object({ id: z.string().min(1), data: z.union([
+      z.object({ customTitle: z.string().trim().max(255) }).strict(), quoteEditorLineSchema,
+    ]) })).default([]),
     delete: z.array(z.string().min(1)).default([]),
   }).strict(),
 }).strict();
@@ -532,6 +535,12 @@ export async function saveQuoteEditor(input: { organizationId: string; actorUser
       for (const item of lines.update) {
         const previous = byId.get(item.id)!;
         const incoming = item.data;
+        if ("customTitle" in incoming) {
+          await tx.update(quoteLineItems).set({ specsJson: withLineTitle(previous.specsJson, incoming.customTitle) })
+            .where(and(eq(quoteLineItems.quoteId, quoteId), eq(quoteLineItems.id, item.id)));
+          changed = true;
+          continue;
+        }
         const pricingChanged = haveLineItemPricingDriversChanged({ existingLineItem: previous, incomingUpdate: incoming, pbv2ExplicitSelections: (incoming.optionSelectionsJson as any)?.selected });
         const update: Record<string, unknown> = {
           productId: incoming.productId, productName: incoming.productName,
@@ -539,6 +548,7 @@ export async function saveQuoteEditor(input: { organizationId: string; actorUser
           productType: incoming.productType, width: incoming.width, height: incoming.height,
           quantity: incoming.quantity, optionSelectionsJson: incoming.optionSelectionsJson,
           specsJson: incoming.specsJson,
+          ...(lines.create.length ? { displayOrder: incoming.displayOrder } : {}),
           description: incoming.description, productionNotes: incoming.productionNotes,
           status: incoming.status, requiresDesign: incoming.requiresDesign,
           requiresPrepress: incoming.requiresPrepress, requiresProofApproval: incoming.requiresProofApproval,
@@ -2414,6 +2424,7 @@ export function registerQuoteRoutes(
           pricingMethod: pricingResult.breakdown.pricingMethod,
         },
         displayOrder: lineItem.displayOrder || 0,
+        isTaxableSnapshot: productForMeasurement.isTaxable ?? true,
         isTemporary: false,
         description: lineItem.description ?? null,
         productionNotes: lineItem.productionNotes ?? null,
@@ -2426,6 +2437,19 @@ export function registerQuoteRoutes(
       };
 
       const result = await runLineCreateRequest(createScope, async (tx) => {
+        if (lineItem.duplicateSourceLineItemId) {
+          const siblings = await tx.select({ id: quoteLineItems.id, displayOrder: quoteLineItems.displayOrder })
+            .from(quoteLineItems).where(eq(quoteLineItems.quoteId, id))
+            .orderBy(asc(quoteLineItems.displayOrder), asc(quoteLineItems.id)).for("update");
+          const sourceIndex = siblings.findIndex(line => line.id === lineItem.duplicateSourceLineItemId);
+          if (sourceIndex < 0) throw Object.assign(new Error("Duplicate source is no longer on this quote."), { statusCode: 409 });
+          validatedLineItem.displayOrder = sourceIndex + 1;
+          for (let index = 0; index < siblings.length; index++) {
+            const line = siblings[index];
+            const displayOrder = index <= sourceIndex ? index : index + 1;
+            if (line.displayOrder !== displayOrder) await tx.update(quoteLineItems).set({ displayOrder }).where(eq(quoteLineItems.id, line.id));
+          }
+        }
         let proofManuallyOverridden = false;
         const createdLineItem = await new QuotesRepository(tx).addLineItem(id, validatedLineItem, {
           automaticProofDefault: workflowDefaults.requiresProofApproval,

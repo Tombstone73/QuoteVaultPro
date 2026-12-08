@@ -1,3 +1,4 @@
+import { customLineTitle } from "@shared/lineItemTitle";
 import { portalRoleAllows, unsupportedPortalPricingFields } from '@shared/portalPermissions';
 import { requirePortalAction, PortalPermissionError, portalAccessRole } from './portalAuthorization';
 import { formatOrderDeadline } from "@shared/orderDeadline";
@@ -724,7 +725,7 @@ type QuotePortalRow = Pick<
 
 type QuoteLineItemPortalRow = Pick<
   typeof quoteLineItems.$inferSelect,
-  "id" | "quoteId" | "productName" | "description" | "width" | "height" | "quantity" | "linePrice" | "selectedOptions" | "parentLineItemId" | "lineItemRole" | "childDisplayMode"
+  "id" | "quoteId" | "specsJson" | "productName" | "description" | "width" | "height" | "quantity" | "linePrice" | "selectedOptions" | "parentLineItemId" | "lineItemRole" | "childDisplayMode"
 >;
 
 type QuoteWorkflowPortalRow = Pick<
@@ -4062,7 +4063,7 @@ export function mapQuoteDetail(
     const lineTotal = totalCents / 100;
     return {
       id: lineItem.id,
-      name: lineItem.productName,
+      name: customLineTitle(lineItem.specsJson) || lineItem.productName,
       description: lineItem.description ? String(lineItem.description) : null,
       quantity,
       dimensions: {
@@ -4117,6 +4118,7 @@ async function loadQuoteLineItems(quoteIds: string[]) {
       id: quoteLineItems.id,
       quoteId: quoteLineItems.quoteId,
       productName: quoteLineItems.productName,
+      specsJson: quoteLineItems.specsJson,
       description: quoteLineItems.description,
       width: quoteLineItems.width,
       height: quoteLineItems.height,

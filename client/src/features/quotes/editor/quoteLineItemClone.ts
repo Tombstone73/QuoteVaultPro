@@ -28,6 +28,7 @@ export function createQuoteLineItemTempId(): string {
 export function cloneQuoteLineItemDraft(source: QuoteLineItemDraft, displayOrder: number): QuoteLineItemDraft {
   return {
     tempId: createQuoteLineItemTempId(),
+    duplicateSourceLineItemId: source.id,
     id: undefined,
     parentLineItemId: null,
     lineItemRole: "standalone",

@@ -49,6 +49,15 @@ describe("order PDF generation", () => {
     expect(accepted.text).not.toContain('Requested (not accepted)');
     expect(accepted.text).toContain('EOD (America/New_York)');
   });
+  test("renders the saved order heading and retains its separate description", async () => {
+    const order = { ...validOrder, lineItems: [{ ...validOrder.lineItems[0],
+      specsJson: { customTitle: "Raccoon decals" }, description: "Outdoor adhesive",
+    }] };
+    const { text } = await pdfText(await generateOrderPdfBytes({ order }));
+    expect(text).toContain("Raccoon decals");
+    expect(text).toContain("Outdoor adhesive");
+  });
+
   test("allows a saved order with valid saved line items", async () => {
     expect(getOrderPdfEligibility(validOrder).eligible).toBe(true);
 

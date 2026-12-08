@@ -515,6 +515,20 @@ describe("quote routing persistence and conversion contract", () => {
     expect(updated.requiresPrepress).toBe(false);
   });
 
+  test("line headings carry into converted orders and later order edits leave the quote intact", async () => {
+    const quote = await createMixedRoutingQuote("Named lines");
+    const [source] = await db.select().from(quoteLineItems).where(eq(quoteLineItems.quoteId, quote.id));
+    await quotesRepo.updateLineItem(source.id, { specsJson: { ...source.specsJson, customTitle: "Raccoon stickers" } });
+    const order = await ordersRepo.convertQuoteToOrder(organizationId, quote.id, userId);
+    const [line] = await db.select().from(orderLineItems).where(and(eq(orderLineItems.orderId, order.id), eq(orderLineItems.quoteLineItemId, source.id)));
+    expect(line.specsJson?.customTitle).toBe("Raccoon stickers");
+    await ordersRepo.updateOrderLineItem(line.id, { specsJson: { ...line.specsJson, customTitle: "Raccoon decals" } });
+    const [reopened] = await db.select().from(orderLineItems).where(eq(orderLineItems.id, line.id));
+    expect(reopened).toMatchObject({ productId: source.productId, totalPrice: line.totalPrice, specsJson: { customTitle: "Raccoon decals" } });
+    const [original] = await db.select().from(quoteLineItems).where(eq(quoteLineItems.id, source.id));
+    expect(original.specsJson?.customTitle).toBe("Raccoon stickers");
+  });
+
   test("quote to order conversion reconciles mixed routing into workflow state and ownership", async () => {
     const quote = await createMixedRoutingQuote(`Conversion ${suffix}`);
     const createdOrder = await ordersRepo.convertQuoteToOrder(organizationId, quote.id, userId);
