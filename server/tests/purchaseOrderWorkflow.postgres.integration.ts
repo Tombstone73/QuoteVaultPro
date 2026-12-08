@@ -94,7 +94,7 @@ test('document-backed preview derives a same-unit conversion and keeps the origi
   const gateway = createCleanCapabilityGateway({vision:false,staffOperations:registry});
   const staff = {organizationId:org,userId:actor,organizationRole:'owner',permissions:['assistant.internal_staff']};
   const [vendor] = await db.insert(vendors).values({organizationId:org,name:'Conversion fixture '+randomUUID()}).returning();
-  const [material] = await db.insert(materials).values({organizationId:org,name:'Sheet fixture',sku:randomUUID(),vendorSku:'UB8412W',type:'sheet',inventoryUnit:'sheet',vendorCostUnit:'sheet',inventoryUnitsPerPurchaseUnit:null,costPerUnit:'86.89',stockQuantity:'0'}).returning();
+  const [material] = await db.insert(materials).values({organizationId:org,name:'Sheet fixture',sku:randomUUID(),vendorSku:'UB8412W',type:'sheet',materialForm:'sheet',inventoryUnit:'sheet',consumptionUnit:'sheet',vendorCostUnit:'sheet',inventoryUnitsPerPurchaseUnit:null,costPerUnit:'86.89',stockQuantity:'0'}).returning();
   const pdf = await PDFDocument.create();
   pdf.addPage().drawText('Confirmation #36381989, UB8412W, 3 sheets at $86.89, shipping $0', {x:40,y:700,font:await pdf.embedFont(StandardFonts.Helvetica),size:12});
   const bytes = Buffer.from(await pdf.save());
@@ -107,14 +107,27 @@ test('document-backed preview derives a same-unit conversion and keeps the origi
   const review = await dispatchNativeGoFixture(api,gateway,staff,'purchase_orders.apply_vendor_document',input);
   expect(await db.select().from(purchaseOrders).where(eq(purchaseOrders.vendorId,vendor.id))).toHaveLength(0);
   expect(await db.select().from(inventoryAdjustments).where(eq(inventoryAdjustments.materialId,material.id))).toHaveLength(0);
-  await review.go().expect(200);
+  const created = await review.go().expect(200);
   const [document] = await db.select().from(purchaseOrderVendorDocuments).where(eq(purchaseOrderVendorDocuments.attachmentId,source.sourceId));
   expect(document.originalBytes).toEqual(bytes);
   const [po] = await db.select().from(purchaseOrders).where(eq(purchaseOrders.id,document.purchaseOrderId));
   const [savedLine] = await db.select().from(purchaseOrderLineItems).where(eq(purchaseOrderLineItems.purchaseOrderId,po.id));
   expect(po).toMatchObject({status:'draft',subtotal:'260.67',shippingTotal:'0.00'});
   expect(savedLine).toMatchObject({materialId:material.id,purchaseUnit:'sheet',inventoryUnitsPerPurchaseUnit:'1.000000',quantityOrdered:'3.00',quantityReceived:'0.00'});
+  async function checkCompletion(plan: typeof review.plan, result: unknown, action: string) {
+    const expected = {details:{purchaseOrder:{action,number:po.poNumber,href:`/purchase-orders/${po.id}`}}};
+    expect(result).toMatchObject(expected);
+    const history = await request(api).get(`/api/assistant/conversations/${plan.conversationId}/plans`).expect(200);
+    expect(history.body.data).toContainEqual(expect.objectContaining({id:plan.id,executionResult:expect.objectContaining(expected)}));
+  }
+  await checkCompletion(review.plan, created.body.data.result, 'Created draft');
   expect(Number((await db.select().from(materials).where(eq(materials.id,material.id)))[0].stockQuantity)).toBe(0);
+  const issue = await dispatchNativeGoFixture(api,gateway,staff,'purchase_orders.issue',{purchaseOrderId:po.id,body:{expectedVersion:po.version}});
+  await checkCompletion(issue.plan,(await issue.go().expect(200)).body.data.result,'Issued');
+  const [issued] = await db.select().from(purchaseOrders).where(eq(purchaseOrders.id,po.id));
+  const receive = await dispatchNativeGoFixture(api,gateway,staff,'purchase_orders.receive',{purchaseOrderId:po.id,
+    body:{expectedVersion:issued.version,items:[{lineItemId:savedLine.id,quantityToReceive:'3'}]}});
+  await checkCompletion(receive.plan,(await receive.go().expect(200)).body.data.result,'Received 3 sheets against');
 });
 test('mounted draft preview is inert and canonical GO saves exactly one tracking PO', async () => {
   const api = express(); api.use(express.json());

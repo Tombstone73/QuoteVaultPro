@@ -1,3 +1,4 @@
+import { purchaseOrderLink } from '@shared/purchaseOrderCompletion';
 import type { Express } from 'express';
 import { createHash } from 'node:crypto';
 import { and, eq, ilike, inArray, or } from 'drizzle-orm';
@@ -190,7 +191,7 @@ export function registerPurchaseOrderOperations(app: Express) {
     return remembered({materials:rows.slice(0,limit),nextPage:rows.length>limit?page+1:null},rows);
   },false,snapshot((a,ids)=>db.select(optionFields).from(materials).where(and(eq(materials.organizationId,a.organizationId),eq(materials.isActive,true),inArray(materials.id,ids)))));
   registry.register(defineStaffRead({id:'purchase_orders.detail',description:'Read a purchase order, its lines, revisions and timeline. Use the authenticated detail link for private payment instructions and raw audit snapshots.',input:target,transports:[{method:'GET',path:'/api/purchase-orders/:id'}],available:()=>true,authorize:()=>{},
-    read:(a,i)=>repo.getPurchaseOrderWithLines(a.organizationId,i.purchaseOrderId),recordLink:data=>{const {id,poNumber}=data as {id:string;poNumber:string};return {entityId:id,label:poNumber,href:`/purchase-orders/${encodeURIComponent(id)}`};},
+    read:(a,i)=>repo.getPurchaseOrderWithLines(a.organizationId,i.purchaseOrderId),recordLink:data=>{const {id,poNumber}=data as {id:string;poNumber:string};return purchaseOrderLink(id,poNumber);},
     projectForDispatch:(_,data)=>{
     return data ? detailView(data as PoDetail) : null;
   }}));

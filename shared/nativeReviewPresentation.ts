@@ -62,6 +62,11 @@ export function presentNativeReview(operation: string, snapshot: unknown): Nativ
     fields.push(row('Tax',body?.taxTotal === undefined ? 'Not supplied · editable on the draft' : amount(body.taxTotal)));
     effects.splice(0,effects.length,'Create a tracking draft purchase order','No stock received or payment recorded','Original vendor PDF is not linked by this action');
     summary = `Create a draft purchase order${vendor ? ` for ${vendor}` : ''}${body?.notes ? ` (${readable(body.notes)})` : ''}. Merchandise subtotal: ${amount(subtotal)}; shipping: ${amount(body?.shippingTotal)}; tax: ${body?.taxTotal === undefined ? 'not supplied' : amount(body.taxTotal)}`;
+  } else if (operation === 'purchase_orders.issue') {
+    const po = record(details.purchaseOrder);
+    title = po?.id === input.purchaseOrderId && readable(po?.number) ? `Issue ${readable(po?.number)}` : 'Issue purchase order';
+    summary = title;
+    effects.splice(0, effects.length, 'Mark the draft as issued', 'Archive the issued PO as a PDF', 'No vendor email will be sent');
   } else if (operation === 'purchase_orders.receive') {
     const body = record(input.body), requested = Array.isArray(body?.items) ? body.items.map(record) : [];
     const existing = Array.isArray(details.lines) ? details.lines.map(record) : [];

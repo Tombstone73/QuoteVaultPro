@@ -126,10 +126,33 @@ describe("AssistantPlanCard", () => {
     act(() => root.render(<AssistantPlanCard card={planCard} context={buildSafeAssistantContext("/customers/customer-1", "Customer")} onCancel={() => undefined} />));
     const html = container.innerHTML;
     expect(html).toContain("Risk: high");
-    expect(html).toContain("Expires in");
+    expect(html).not.toContain("Expires in");
     expect(html).toContain("Execution status");
     expect(html).toContain("Cancel plan");
     expect(html).not.toMatch(/<button[^>]*>[^<]*(GO|Execute|Confirm)/i);
+  });
+
+  it("labels issue approval from the bound PO and renders only completed record links after GO", () => {
+    const context = buildSafeAssistantContext("/purchase-orders/saved", "PO");
+    const native = {id:"issue", action:"native.reviewed_operation", status:"awaiting_confirmation", planVersion:2,
+      confirmationToken:"token", confirmationAvailable:true, expiresAt:"2030-01-01T00:10:00.000Z",
+      preview:{summary:"Issue the saved agreement",sideEffects:["agreement.issue","revision.archive"],
+        nativeReview:{operation:"purchase_orders.issue",input:{purchaseOrderId:"saved"},details:{purchaseOrder:{id:"saved",number:"PO-1000"}}}}};
+    const render = (plan: unknown) => act(() => root.render(<AssistantPlanCard card={{kind:"action_plan",plan}} context={context}
+      allowGenericConfirmation genericActionLabel="Untrusted label" onConfirm={() => undefined}/>));
+    render(native);
+    expect(container.textContent).toContain("GO · Issue PO-1000");
+    expect(container.textContent).toContain("No vendor email will be sent");
+    const completed = {...native,status:"succeeded",preview:{title:"Purchase order issued"}};
+    render({...completed,executionResult:{details:{purchaseOrder:{action:"Issued",number:"PO-1000",href:"/purchase-orders/saved"}}}});
+    expect(container.textContent).toContain("Issued PO-1000");
+    expect(container.querySelector("a")?.getAttribute("href")).toBe("/purchase-orders/saved");
+    expect(container.textContent).not.toMatch(/Review unavailable|Expires in|Expired|Action completed successfully/);
+    render(completed);
+    expect(container.textContent).toContain('Purchase order issued');
+    expect(container.textContent).toContain("Action completed successfully");
+    expect(container.querySelector("a")).toBeNull();
+    expect(container.textContent).not.toMatch(/Review unavailable|Expires in|Expired/);
   });
 
   it("reports expiration accessibly without relying on a color", () => {

@@ -1,3 +1,4 @@
+import { purchaseOrderCompletion } from '../../purchasing/purchaseOrderCompletion';
 import { createHash } from 'node:crypto';
 import { isStaffLinkDelivery } from '../../../operations/staffLinkDelivery';
 import {hasOwnerInvite} from '../../../operations/ownerInviteDelivery';
@@ -73,9 +74,10 @@ export async function runNativeReview(registry: StaffOperationRegistry, actor: S
           planId: confirmation.planId, operation: review.operation, version: review.snapshot.version, revision: review.snapshot.revision, browserSession:confirmation.browserSession,
         }}, review.snapshot.input, tx, {humanChallenge:confirmation?.humanChallenge});
         if (isStaffLinkDelivery(writerResult) || isBrowserDelivery(writerResult) || hasOwnerInvite(writerResult)) deliveryHandle = writerResult;
-        const summary = staffBatchSummary(writerResult)??`Completed ${review.operation}.`;
+        const purchaseOrder = purchaseOrderCompletion(review.operation, writerResult, review.snapshot.preview.details.lines);
+        const summary = purchaseOrder ? `${purchaseOrder.action} ${purchaseOrder.number}` : staffBatchSummary(writerResult)??`Completed ${review.operation}.`;
         const partial = isPartialBatch(writerResult);
-        return {status: partial ? 'partially_failed' : 'succeeded', summary, steps: [{commandName: review.operation, commandVersion: review.snapshot.version, status: partial ? 'failed' : 'succeeded', summary}]};
+        return {status: partial ? 'partially_failed' : 'succeeded', summary, ...(purchaseOrder && {details:{purchaseOrder}}), steps: [{commandName: review.operation, commandVersion: review.snapshot.version, status: partial ? 'failed' : 'succeeded', summary}]};
       },
     };
     const repo = new DrizzleAssistantExecutionRepository(tx);

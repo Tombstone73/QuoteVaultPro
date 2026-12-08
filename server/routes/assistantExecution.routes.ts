@@ -1,3 +1,4 @@
+import { purchaseOrderCompletionSchema } from '@shared/purchaseOrderCompletion';
 import type { Express, Request, RequestHandler, Response } from "express";
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -109,7 +110,16 @@ function scope(req: Request): ExecutionActorScope {
 function planDto(plan: ExecutionPlanRecord, executionStarted = false): AssistantExecutionPlan {
   // A terminal receipt is not permission to reread reviewed rows, which may now be deleted or inaccessible.
   if (plan.commandName === nativeReviewAction && ['succeeded', 'cancelled', 'invalidated', 'failed', 'expired'].includes(plan.status)) {
-    plan = {...plan, affectedRecords: [], preview: {title: 'Native operation', summary: `Reviewed operation: ${plan.status}.`, sideEffects: [], affectedRecords: []}};
+    const operation = plan.preview.nativeReview?.operation;
+    const legacyTitles: Record<string,string> = {
+      'purchase_orders.create':'Draft purchase order created',
+      'purchase_orders.issue':'Purchase order issued',
+      'purchase_orders.receive':'Purchase order receipt recorded',
+      'purchase_orders.apply_vendor_document':'Vendor document processed',
+      'purchase_orders.separate_vendor_draft':'Vendor document processed',
+    };
+    const title = plan.status === 'succeeded' && operation ? legacyTitles[operation] ?? 'Completed action' : 'Native operation';
+    plan = {...plan, affectedRecords: [], preview: {title, summary: `Reviewed operation: ${plan.status}.`, sideEffects: [], affectedRecords: []}};
   }
   const status = plan.status as AssistantExecutionPlan["status"];
   const cancellationAvailable = ["draft", "resolving", "awaiting_input", "preview_ready", "awaiting_confirmation", "confirmed"].includes(status);
@@ -491,6 +501,19 @@ export function registerAssistantExecutionRoutes(app: Express, middleware: { isA
   }
   const isExecutingIntake = (plan: ExecutionPlanRecord) => plan.commandName === productionIntakeCommandName && plan.status === "executing";
   async function restoredDtos(actor: ExecutionActorScope, plans: ExecutionPlanRecord[], conversation?: Awaited<ReturnType<DrizzleAssistantRepository["getConversation"]>>) {
+    const purchaseIds = plans.filter(plan => plan.commandName === nativeReviewAction && plan.status === 'succeeded'
+      && plan.preview.nativeReview?.operation.startsWith('purchase_orders.')).map(plan => plan.id);
+    const purchases = new Map<string, z.infer<typeof purchaseOrderCompletionSchema>>();
+    if (purchaseIds.length) {
+      const rows = await db.select({id:aiIdempotencyRecords.planId,result:aiIdempotencyRecords.resultSummary})
+        .from(aiIdempotencyRecords).where(and(eq(aiIdempotencyRecords.orgId,actor.organizationId),
+          eq(aiIdempotencyRecords.actorUserId,actor.userId),eq(aiIdempotencyRecords.commandName,nativeReviewAction),
+          eq(aiIdempotencyRecords.status,'completed'),inArray(aiIdempotencyRecords.planId,purchaseIds)));
+      for (const row of rows) {
+        const saved = z.object({status:z.literal('succeeded'),details:z.object({purchaseOrder:purchaseOrderCompletionSchema})}).safeParse(row.result);
+        if (row.id && saved.success) purchases.set(row.id,saved.data.details.purchaseOrder);
+      }
+    }
     const ids = plans.filter(hasReadinessOutcome).map(plan => plan.id);
     const results = ids.length ? await (dependencies.readReadinessResults ?? readReadinessResults)(actor, ids) : null;
     return Promise.all(plans.map(async plan => {
@@ -504,6 +527,8 @@ export function registerAssistantExecutionRoutes(app: Express, middleware: { isA
           return planDto({ ...plan, status: "expired", failureSummary: error.message });
         }
       }
+      const purchaseOrder = purchases.get(plan.id);
+      if (purchaseOrder) return {...planDto(plan), executionResult:{status:'succeeded' as const, summary:`${purchaseOrder.action} ${purchaseOrder.number}`,steps:[],details:{purchaseOrder}}};
       const result = results?.get(plan.id);
       if (result) return { ...planDto(plan), executionResult: result };
       if (isExecutingIntake(plan) || (plan.commandName === productionIntakeCommandName && hasReadinessOutcome(plan))) {

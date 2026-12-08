@@ -1,3 +1,4 @@
+import { purchaseOrderCompletionSchema } from './purchaseOrderCompletion';
 import { z } from "zod";
 import { nativeHumanChallengeMaxLength, nativeHumanChallengeSchema } from './nativeHumanChallenge';
 import { purchasingReviewSchema } from "./purchasingAssistantCommands";
@@ -1397,6 +1398,7 @@ export const assistantExecutionPlanSchema = z.object({
   steps: z.array(assistantExecutionStepResultSchema).max(20),
   executionResult: z.discriminatedUnion("status", [z.object({
     status: z.enum(["succeeded", "partially_failed", "failed"]), summary: z.string().max(1_000),
+    details: z.object({purchaseOrder:purchaseOrderCompletionSchema}).optional(),
     steps: z.array(z.object({ commandName: z.string().max(120), status: z.enum(assistantExecutionStepStatusValues), summary: z.string().max(1_000) }).strict()).max(25),
   }).strict(), z.object({
     status: z.enum(["executing", "observed"]), summary: z.string().max(1_000),
