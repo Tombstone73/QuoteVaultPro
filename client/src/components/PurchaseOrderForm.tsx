@@ -386,8 +386,8 @@ export function PurchaseOrderForm({ purchaseOrder, initialVendorId, onCancel, on
             {form.formState.errors.vendorId && <div className="text-xs text-destructive">{form.formState.errors.vendorId.message}</div>}
           </div>
           <div className="space-y-2">
-            <label className="text-sm font-medium">Issue Date</label>
-            <Input type="date" aria-label="Issue Date" {...form.register("issueDate")} />
+              <label className="text-sm font-medium">Effective PO Date</label>
+              <Input type="date" aria-label="Effective PO Date" {...form.register("issueDate")} />
           </div>
           <div className="space-y-2">
             <label className="text-sm font-medium">Expected Date</label>

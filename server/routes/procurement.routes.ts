@@ -319,6 +319,16 @@ export function registerProcurementRoutes(
     }
   });
 
+  app.patch('/api/purchase-orders/:id/receipts/:receiptEventId/date', isAuthenticated, tenantContext, isAdminOrOwner, async (req, res) => {
+    try {
+      const updated = await save('purchase_orders.correct_receipt_date',req,
+        {purchaseOrderId:req.params.id,receiptEventId:req.params.receiptEventId,body:req.body});
+      res.json({success:true,data:updated});
+    } catch (error) {
+      purchaseOrderFailure(res,error);
+    }
+  });
+
   app.get('/api/purchase-orders/:id/payments', isAuthenticated, tenantContext, async (req, res) => {
     res.set('Cache-Control', 'private, no-store');
     try {

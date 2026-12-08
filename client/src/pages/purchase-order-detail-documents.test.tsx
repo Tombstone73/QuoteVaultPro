@@ -7,8 +7,9 @@ import PurchaseOrderDetailPage from "./purchase-order-detail";
 import { openAuthenticatedPdfPreview } from "@/lib/authenticatedPdfPreview";
 
 const fixture = { id: "order with space", poNumber: "PO-200", version: 1, revision: null as number | null,
-  status: "draft", grandTotal: "500.75", paymentMethod: "check", vendor: { name: "Synthetic vendor" }, lineItems: [],
-  revisions: [] as Array<{ revision: number; source: string; createdAt: string; total: string }>, timeline: [] };
+  status: "draft", issueDate:'2026-12-03T12:00:00.000Z', grandTotal: "500.75", paymentMethod: "check", vendor: { name: "Synthetic vendor" }, lineItems: [],
+  revisions: [] as Array<{ revision: number; source: string; createdAt: string; total: string }>,
+  timeline: [] as Array<{id:string;actionType:string;description:string;createdAt:string;userName:string;effectiveReceivedDate?:string}> };
 const mutation = { isPending: false };
 const role = { isAdminOrOwner: true, activeOrgId: "org-1" };
 const checkAlignmentKey = "titanos:vendor-check:alignment:v1:user-1:org-1";
@@ -68,6 +69,8 @@ beforeEach(() => {
   localStorage.removeItem(checkAlignmentKey);
   fixture.revision = null;
   fixture.revisions = [];
+  fixture.timeline = [];
+  fixture.issueDate = '2026-12-03T12:00:00.000Z';
   mutation.isPending = false;
   role.isAdminOrOwner = true;
   host = document.createElement("div");
@@ -131,6 +134,23 @@ test("legacy issued POs without an agreement keep the existing explicit archive 
   expect(action<HTMLButtonElement>("header button", "Print PO")?.disabled).toBe(true);
   expect(action("header button", "Save Current Agreement PDF")).toBeDefined();
   expect(host.textContent).toContain("No saved agreement PDF");
+});
+
+test('shows separate effective and entry dates and submits corrections without a receipt quantity', async () => {
+  fixture.status='received';
+  fixture.timeline=[{id:'receipt-1',actionType:'RECEIVE',description:'Received UltraBoard',
+    createdAt:'2026-12-08T16:00:00.000Z',userName:'Synthetic Buyer',effectiveReceivedDate:'2026-12-05T12:00:00.000Z'}];
+  render();
+  expect(host.textContent).toContain('Effective received date: 2026-12-05');
+  expect(host.textContent).toContain('Synthetic Buyer');
+  expect(host.querySelector('input[aria-label="Correct effective PO date"]')).toBeTruthy();
+  const input=host.querySelector<HTMLInputElement>('input[aria-label="Effective received date for receipt-1"]')!;
+  act(()=>{Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value')!.set!.call(input,'2026-12-04');input.dispatchEvent(new Event('input',{bubbles:true}));});
+  await act(async()=>{input.closest('div')!.querySelector('button')!.click();});
+  const request=fetchList.mock.calls.find(call=>String(call[0]).includes('/receipts/receipt-1/date'));
+  expect(request?.[0]).toBe('/api/purchase-orders/order%20with%20space/receipts/receipt-1/date');
+  expect(request?.[1]).toMatchObject({method:'PATCH'});
+  expect(JSON.parse(String(request?.[1]?.body))).toEqual({expectedVersion:1,receivedDate:'2026-12-04T12:00:00.000Z'});
 });
 
 test("shows retained metadata and downloads through the PO, not storage or receiving", async () => {

@@ -35,7 +35,7 @@ const ackBody = z.object({revision: version, reference: z.string().trim().min(1)
 const target = z.object({purchaseOrderId: id}).strict();
 const mount = (method:StaffOperationTransport['method'],...suffixes:string[]) => suffixes.map(s=>({method,path:'/api/purchase-orders'+s}));
 const mounts = {create:mount('POST','','/workflow'), edit:mount('PATCH','/:id','/:id/workflow'), delete:mount('DELETE','/:id'),
-  issue:mount('POST','/:id/issue','/:id/send'), receive:mount('POST','/:id/receive','/:id/receipts'), record_payment:mount('POST','/:id/payments'),
+  issue:mount('POST','/:id/issue','/:id/send'), receive:mount('POST','/:id/receive','/:id/receipts'), correct_receipt_date:mount('PATCH','/:id/receipts/:receiptEventId/date'), record_payment:mount('POST','/:id/payments'),
   void_payment:mount('POST','/:id/payments/:paymentId/void'),actual_cost:mount('POST','/:id/actual-costs'),archive:mount('POST','/:id/archive-current'),acknowledge:mount('POST','/:id/acknowledge')};
 type Tx = StaffOperationTransaction;
 type Actor = StaffOperationActor;
@@ -44,7 +44,7 @@ function fail(message: string, statusCode = 409): never { throw Object.assign(ne
 
 // Bind only dependencies of this agreement, not a tenant-wide timestamp. Number allocation,
 // PDF capture, stock movement, payment recording and audit writes belong to execute only.
-async function state(actor: Actor, input: {purchaseOrderId?: string; paymentId?: string; body?: unknown}, action: string, tx?: Tx, review = false) {
+async function state(actor: Actor, input: {purchaseOrderId?: string; paymentId?: string; receiptEventId?: string; body?: unknown}, action: string, tx?: Tx, review = false) {
   const q = tx ?? db;
   const org = actor.organizationId;
   const body = input.body as Partial<z.output<typeof updatePurchaseOrderSchema>> | undefined;
@@ -61,7 +61,7 @@ async function state(actor: Actor, input: {purchaseOrderId?: string; paymentId?:
   const [order] = body?.relatedOrderId ? await q.select({id: orders.id,number: orders.orderNumber}).from(orders).where(and(eq(orders.organizationId,org),eq(orders.id,body.relatedOrderId))) : [];
   if (body?.relatedOrderId && !order) throw Object.assign(new Error('Related Job / Order was not found for this organization.'),{statusCode:400,code:'RELATED_ORDER_NOT_FOUND'});
   const materialIds = Array.from(new Set(body?.lineItems?.flatMap(line => line.materialId ? [line.materialId] : []) ?? []));
-  const stock = materialIds.length ? await q.select({id: materials.id, unit: materials.vendorCostUnit, conversion: materials.inventoryUnitsPerPurchaseUnit, minimum: materials.minimumPurchaseQuantity}).from(materials).where(and(eq(materials.organizationId,org),inArray(materials.id,materialIds))).orderBy(materials.id) : [];
+  const stock = materialIds.length ? await q.select({id: materials.id, name:materials.name, sku:materials.sku, unit: materials.vendorCostUnit, conversion: materials.inventoryUnitsPerPurchaseUnit, minimum: materials.minimumPurchaseQuantity}).from(materials).where(and(eq(materials.organizationId,org),inArray(materials.id,materialIds))).orderBy(materials.id) : [];
   if (materialIds.length !== stock.length) fail('A selected material was not found in this organization.',400);
   const paymentRows = po && ['record_payment','void_payment'].includes(action) ? await q.select().from(purchaseOrderPayments).where(and(eq(purchaseOrderPayments.organizationId,org),eq(purchaseOrderPayments.purchaseOrderId,po.id))).orderBy(purchaseOrderPayments.id) : [];
   const payments = paymentRows.map(({id,amount,voidedAt})=>({id,amount,voidedAt}));
@@ -70,7 +70,7 @@ async function state(actor: Actor, input: {purchaseOrderId?: string; paymentId?:
     action==='record_payment' ? recordPurchaseOrderPaymentSchema.parse(input.body) : {paymentId:input.paymentId!, ...voidPurchaseOrderPaymentSchema.parse(input.body)}) : undefined;
   const costEffect = review && po && action==='actual_cost' ? await new AccountingRepository(q).previewActualCost(po,actualPurchaseCostSchema.parse(input.body)) : undefined;
   const lines = po && ['receive','issue','edit','delete','actual_cost','archive'].includes(action) ? await q.select({id:purchaseOrderLineItems.id,
-    description:purchaseOrderLineItems.description,materialId:purchaseOrderLineItems.materialId,quantityOrdered:purchaseOrderLineItems.quantityOrdered,
+    description:purchaseOrderLineItems.description,materialId:purchaseOrderLineItems.materialId,purchaseUnit:purchaseOrderLineItems.purchaseUnit,quantityOrdered:purchaseOrderLineItems.quantityOrdered,
     quantityReceived:purchaseOrderLineItems.quantityReceived,unitCost:purchaseOrderLineItems.unitCost,conversion:purchaseOrderLineItems.inventoryUnitsPerPurchaseUnit})
     .from(purchaseOrderLineItems).where(eq(purchaseOrderLineItems.purchaseOrderId,po.id)).orderBy(purchaseOrderLineItems.position,purchaseOrderLineItems.id) : [];
   const items = action === 'receive' ? receiptBody.parse(input.body).items : [];
@@ -92,12 +92,14 @@ async function state(actor: Actor, input: {purchaseOrderId?: string; paymentId?:
     received.set(line.id,quantity+Number(line.quantityReceived));
     const delta = line.materialId ? quantity*Number(line.conversion) : 0;
     if (line.materialId) quantities.set(line.materialId,(quantities.get(line.materialId) ?? 0)+delta);
-    return {line:line.description, materialId:line.materialId, inventoryUnitsAdded:delta, stockAfter:line.materialId ? quantities.get(line.materialId) : null,
+    return {line:line.description, materialId:line.materialId, receivedDate:item.receivedDate ?? null, inventoryUnitsAdded:delta, stockAfter:line.materialId ? quantities.get(line.materialId) : null,
       purchaseUnitCost:line.unitCost, inventoryUnitCostAfter:line.materialId ? formatNormalizedMaterialCost(Number(line.unitCost)/Number(line.conversion)) : null};
   });
   const statusAfter = items.length ? (lines.every(l=>Math.round(received.get(l.id)!*100)>=Math.round(Number(l.quantityOrdered)*100))?'received':'partially_received') : null;
   const replacedCost = costEffect && po?.actualCosts[costEffect.key];
-  return {purchaseOrder: po && {id: po.id,number: po.poNumber,status: po.status,version: po.version,total: po.grandTotal}, vendor,order,materials:stock,payments,lines,receipt,affectedStock,statusAfter,paymentEffect,costEffect,
+  const receiptDateCorrection = action === 'correct_receipt_date' && po && input.receiptEventId
+    ? await new AccountingRepository(q).getPurchaseReceiptDate(org,po.id,input.receiptEventId) : undefined;
+  return {purchaseOrder: po && {id: po.id,number: po.poNumber,status: po.status,version: po.version,total: po.grandTotal,issueDate:po.issueDate}, vendor,order,materials:stock,payments,lines,receipt,receiptDateCorrection,affectedStock,statusAfter,paymentEffect,costEffect,
     privateCostMetadata: replacedCost ? [replacedCost.reason, replacedCost.reference] : undefined};
 }
 
@@ -137,8 +139,12 @@ function detailView(p:PoDetail) {
     timeline:p.timeline.map(event=>{
       const next=event.newValues;
       const revision=next && typeof next==='object' && 'revision' in next ? next.revision : undefined;
+      const values = next && typeof next === 'object' ? next as Record<string,unknown> : {};
       return {...scalarFields(event,'id','actionType','description','createdAt','userId','userName'),
-        ...(typeof revision==='number' && Number.isSafeInteger(revision) && {newValues:{revision}})};
+        ...scalarFields(event,'effectiveReceivedDate'),
+        ...(typeof revision==='number' && Number.isSafeInteger(revision) && {newValues:{revision}}),
+        ...(['RECEIPT_DATE_CORRECT','PO_DATE_CORRECT'].includes(event.actionType) && {newValues:scalarFields(values,'receiptEventId','receivedDate','issueDate')}),
+      };
     })};
 }
 
@@ -225,14 +231,16 @@ export function registerPurchaseOrderOperations(app: Express) {
       execute: (actor,data,tx) => execute(new AccountingRepository(tx),actor,data,tx),
     }));
   }
-  operation('create','Create a draft purchase order for tracking. Do not issue it, receive inventory, or record payment.', ['purchase_order.create'],z.object({body: createWire.refine(v=>insertPurchaseOrderSchema.safeParse(v).success,'Invalid purchase order data.')}).strict(),
+  operation('create','Create a draft purchase order for tracking. Do not issue, receive inventory, record payment, or link an original vendor document. Use apply_vendor_document to retain an attached original.', ['purchase_order.create'],z.object({body: createWire.refine(v=>insertPurchaseOrderSchema.safeParse(v).success,'Invalid purchase order data.')}).strict(),
     (r,a,{body}) => r.createPurchaseOrder(a.organizationId,{...insertPurchaseOrderSchema.parse(body),createdByUserId:a.userId},logActor(a)));
   operation('edit','Edit the saved purchase order; archive a new revision when required.', ['purchase_order.edit','agreement.revise_if_issued'],target.extend({body:editWire.refine(v=>updatePurchaseOrderSchema.safeParse(v).success,'Invalid purchase order update.')}),
     (r,a,i) => r.updatePurchaseOrder(a.organizationId,i.purchaseOrderId,updatePurchaseOrderSchema.parse(i.body),logActor(a)));
   operation('issue','Issue the saved agreement and archive its PDF. Do not send email.', ['agreement.issue','revision.archive'],target.extend({body:versionBody}),
     (r,a,i) => r.sendPurchaseOrder(a.organizationId,i.purchaseOrderId,i.body.expectedVersion,logActor(a)));
-  operation('receive','Record listed receipts and update stock and vendor costs for material lines.', ['receipt.record','inventory.adjust','material.update_cost'],target.extend({body:receiptBody}),
+  operation('receive','Record actual receipts and update stock and vendor costs. Each line can have its own effective receivedDate; a vendor order confirmation alone does not establish receipt.', ['receipt.record','inventory.adjust','material.update_cost'],target.extend({body:receiptBody}),
     (r,a,i,tx) => r.receivePurchaseOrderLines(a.organizationId,i.purchaseOrderId,i.body.items.map(v=>({...v,quantityToReceive:purchaseQuantity.parse(v.quantityToReceive),receivedDate:v.receivedDate ? new Date(v.receivedDate) : undefined})),logActor(a),i.body.expectedVersion,new InventoryRepository(tx)));
+  operation('correct_receipt_date','Correct the effective date of a recorded receipt without receiving stock again.', ['receipt.correct_date'],target.extend({receiptEventId:id,body:versionBody.extend({receivedDate:z.string().datetime({offset:true})})}),
+    (r,a,i) => r.correctPurchaseReceiptDate(a.organizationId,i.purchaseOrderId,i.receiptEventId,new Date(i.body.receivedDate),i.body.expectedVersion,logActor(a)));
   operation('record_payment','Record a vendor payment in PO history; do not transfer money or receive items.', ['vendor_payment.record'],target.extend({body:paymentWire.refine(v=>recordPurchaseOrderPaymentSchema.safeParse(v).success,'Invalid vendor payment.')}),
     (r,a,i) => r.recordPurchaseOrderPayment(a.organizationId,i.purchaseOrderId,recordPurchaseOrderPaymentSchema.parse(i.body),logActor(a)));
   operation('void_payment','Void the specified PO payment entry; do not reverse a bank transfer.', ['vendor_payment.void'],target.extend({paymentId:id,body:voidPurchaseOrderPaymentSchema}),

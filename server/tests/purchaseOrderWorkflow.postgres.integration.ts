@@ -255,6 +255,56 @@ async function issue(po: { id: string; version: number }) {
   return result.body.data;
 }
 
+test('backdated PO and partial receipts retain effective dates, actual audit time and exactly-once stock', async () => {
+  const material=(await db.insert(materials).values({organizationId:org,name:'UltraBoard fixture',sku:randomUUID(),type:'sheet',
+    materialForm:'sheet',inventoryUnit:'each',consumptionUnit:'each',vendorCostUnit:'sheet',inventoryUnitsPerPurchaseUnit:'1',stockQuantity:'0',costPerUnit:'86.89'}).returning())[0];
+  const po=await create({...draft([{...line('UltraBoard fixture','3','86.89'),materialId:material.id,vendorSku:'UB8412W'}]),
+    issueDate:'2026-12-03',notes:'Vendor confirmation #36381989',shippingTotal:'0.00'});
+  expect(po).toMatchObject({status:'draft',vendorId,subtotal:'260.67',taxTotal:'0.00',shippingTotal:'0.00',
+    lineItems:[{materialId:material.id,purchaseUnit:'sheet',quantityOrdered:'3.00',quantityReceived:'0.00',unitCost:'86.8900'}]});
+  expect(po.issueDate.slice(0,10)).toBe('2026-12-03');
+  expect(Number((await db.select().from(materials).where(eq(materials.id,material.id)))[0].stockQuantity)).toBe(0);
+  expect(await db.select().from(purchaseOrderVendorDocuments).where(eq(purchaseOrderVendorDocuments.purchaseOrderId,po.id))).toHaveLength(0);
+  const issued=await issue(po);
+  const path=`${endpoint}/${po.id}/receipts`;
+  const first={expectedVersion:issued.version,items:[{lineItemId:po.lineItems[0].id,quantityToReceive:'1',receivedDate:'2026-12-05T12:00:00.000Z'}]};
+  const nativeApi=purchaseApp(),registry=staffOperationsFor(nativeApi);
+  const nativeActor={organizationId:org,userId:actor,organizationRole:'owner',permissions:['assistant.internal_staff']};
+  const receiptReview=await registry.preview('purchase_orders.receive',nativeActor,{purchaseOrderId:po.id,body:first});
+  expect(receiptReview.preview.details).toMatchObject({receipt:[{receivedDate:'2026-12-05T12:00:00.000Z'}],statusAfter:'partially_received'});
+  const firstResult=await app().post(path).send(first).expect(200);
+  expect(firstResult.body.data).toMatchObject({status:'partially_received',lineItems:[{quantityReceived:'1.00'}]});
+  await app().post(path).send(first).expect(409);
+  const second={expectedVersion:firstResult.body.data.version,items:[{lineItemId:po.lineItems[0].id,quantityToReceive:'2',receivedDate:'2026-12-06T12:00:00.000Z'}]};
+  const secondResult=await app().post(path).send(second).expect(200);
+  expect(secondResult.body.data).toMatchObject({status:'received',lineItems:[{quantityReceived:'3.00'}]});
+  const history=(await app().get(`${endpoint}/${po.id}`).expect(200)).body.data.timeline;
+  const receipts=history.filter((event: {actionType:string})=>event.actionType==='RECEIVE');
+  expect(receipts.map((event: {effectiveReceivedDate:string})=>event.effectiveReceivedDate.slice(0,10)).sort()).toEqual(['2026-12-05','2026-12-06']);
+  expect(receipts.map((event: {userId:string})=>event.userId)).toEqual([actor,actor]);
+  expect(receipts.every((event: {createdAt:string})=>Number.isFinite(new Date(event.createdAt).getTime()) &&
+    !['2026-12-05','2026-12-06'].includes(event.createdAt.slice(0,10)))).toBe(true);
+  const correctionsPath=`${endpoint}/${po.id}/receipts/${receipts[1].id}/date`;
+  const correctionReview=await registry.preview('purchase_orders.correct_receipt_date',nativeActor,{purchaseOrderId:po.id,receiptEventId:receipts[1].id,
+    body:{expectedVersion:secondResult.body.data.version,receivedDate:'2026-12-04T12:00:00.000Z'}});
+  expect(correctionReview.preview.details).toMatchObject({receiptDateCorrection:{receiptEventId:receipts[1].id,receivedDate:'2026-12-05T12:00:00.000Z'}});
+  await app().patch(correctionsPath).send({expectedVersion:secondResult.body.data.version,receivedDate:'2026-12-04T12:00:00.000Z'}).expect(200);
+  const afterReceiptDate=(await app().get(`${endpoint}/${po.id}`).expect(200)).body.data;
+  expect(afterReceiptDate.timeline.find((event: {id:string})=>event.id===receipts[1].id).effectiveReceivedDate.slice(0,10)).toBe('2026-12-04');
+  expect(afterReceiptDate.timeline.find((event: {actionType:string})=>event.actionType==='RECEIPT_DATE_CORRECT')).toMatchObject({userId:actor});
+  await app().patch(correctionsPath).send({expectedVersion:afterReceiptDate.version,receivedDate:'2026-12-03T12:00:00.000Z'}).expect(200);
+  const afterSecondCorrection=(await app().get(`${endpoint}/${po.id}`).expect(200)).body.data;
+  expect(afterSecondCorrection.timeline.find((event: {id:string})=>event.id===receipts[1].id).effectiveReceivedDate.slice(0,10)).toBe('2026-12-03');
+  await app().patch(`${endpoint}/${po.id}/workflow`).send({expectedVersion:afterSecondCorrection.version,issueDate:'2026-12-02'}).expect(200);
+  const corrected=(await app().get(`${endpoint}/${po.id}`).expect(200)).body.data;
+  expect(corrected.issueDate.slice(0,10)).toBe('2026-12-02');
+  expect(corrected.timeline.find((event: {actionType:string})=>event.actionType==='PO_DATE_CORRECT')).toMatchObject({userId:actor});
+  expect(Number((await db.select().from(materials).where(eq(materials.id,material.id)))[0].stockQuantity)).toBe(3);
+  expect(await db.select().from(inventoryAdjustments).where(eq(inventoryAdjustments.materialId,material.id))).toHaveLength(2);
+  await app(org,false).patch(correctionsPath).send({expectedVersion:corrected.version,receivedDate:'2026-12-03T12:00:00.000Z'}).expect(403);
+  await app(otherOrg).patch(correctionsPath).send({expectedVersion:corrected.version,receivedDate:'2026-12-03T12:00:00.000Z'}).expect(404);
+});
+
 test("persists header charges and allocation with tenant, version, and archived revision boundaries", async () => {
   const [stock] = await db.insert(materials).values([
     { organizationId: org, name: "Allocation fixture", type: "sheet", costPerUnit: "1",

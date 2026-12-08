@@ -63,7 +63,7 @@ export interface PurchaseOrder extends PurchaseOrderListRow {
   originalCharges?: { shippingTotal: string; taxTotal: string; expectedTaxProvisional?: boolean; otherCharges: PurchaseOtherCharge[] } | null;
   originalLines?: Pick<PurchaseOrderLineItem, "id" | "quantityOrdered" | "unitCost" | "lineTotal">[] | null;
   revisions?: { revision: number; source: string; reason: string | null; actorId: string | null; createdAt: string; total: string }[];
-  timeline?: { id: string; actionType: string; description: string; createdAt: string; userId?: string | null; userName?: string | null; oldValues?: unknown; newValues?: unknown }[];
+  timeline?: { id: string; actionType: string; description: string; createdAt: string; userId?: string | null; userName?: string | null; effectiveReceivedDate?: string | null; oldValues?: unknown; newValues?: unknown }[];
 }
 
 export interface PurchaseOrderRelatedOrder {

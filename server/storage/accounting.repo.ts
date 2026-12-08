@@ -339,6 +339,37 @@ export class AccountingRepository {
             .orderBy(desc(auditLogs.createdAt), desc(auditLogs.id));
     }
 
+    async getPurchaseReceiptDate(organizationId: string, id: string, receiptEventId: string, executor: PurchaseOrderExecutor = this.dbInstance) {
+        const activity = await this.readPurchaseOrderActivity(executor, organizationId, id);
+        const receipt = activity.find(event => event.id === receiptEventId && event.actionType === 'RECEIVE');
+        const original = receipt?.newValues && typeof receipt.newValues === 'object' && 'receivedDate' in receipt.newValues
+            ? receipt.newValues.receivedDate : undefined;
+        if (typeof original !== 'string' || Number.isNaN(new Date(original).getTime())) throw poError('Receipt was not found on this purchase order.', 404);
+        const correction = activity.filter(event => event.actionType === 'RECEIPT_DATE_CORRECT' && event.newValues
+            && typeof event.newValues === 'object' && 'receiptEventId' in event.newValues && event.newValues.receiptEventId === receiptEventId)
+            .sort((a,b) => Number((b.newValues as Record<string,unknown>).poVersion ?? 0)-Number((a.newValues as Record<string,unknown>).poVersion ?? 0))[0];
+        const corrected = correction?.newValues && typeof correction.newValues === 'object' && 'receivedDate' in correction.newValues
+            ? correction.newValues.receivedDate : undefined;
+        return {receiptEventId,receivedDate:typeof corrected === 'string' ? corrected : original};
+    }
+
+    async correctPurchaseReceiptDate(organizationId: string, id: string, receiptEventId: string, receivedDate: Date,
+        expectedVersion: number, actor: PurchaseOrderActor) {
+        return this.dbInstance.transaction(async tx => {
+            const po = await this.lockPurchaseOrder(tx, organizationId, id, expectedVersion);
+            const current = await this.getPurchaseReceiptDate(organizationId, id, receiptEventId, tx);
+            const previous = new Date(current.receivedDate);
+            if (previous.getTime() === receivedDate.getTime()) return this.hydratePurchaseOrder(tx, po);
+            const [updated] = await tx.update(purchaseOrders).set({
+                version:po.version+1,updatedAt:new Date(),
+                ...(po.receivedDate?.getTime() === previous.getTime() ? {receivedDate} : {}),
+            }).where(this.poScope(organizationId,id)).returning();
+            await this.auditPurchaseOrder(tx,updated,actor,'RECEIPT_DATE_CORRECT','Corrected effective receipt date',
+                {receiptEventId,receivedDate:current.receivedDate},{receiptEventId,receivedDate:receivedDate.toISOString(),poVersion:updated.version});
+            return this.hydratePurchaseOrder(tx,updated);
+        });
+    }
+
     private async hydratePurchaseOrder(executor: PurchaseOrderExecutor, po: PurchaseOrder, lines?: PurchaseOrderLineItem[]) {
         const [vendor] = await executor.select().from(vendors).where(and(eq(vendors.id, po.vendorId), eq(vendors.organizationId, po.organizationId)));
         const relatedOrder = po.relatedOrderId ? await this.getRelatedOrderSummary(po.organizationId, po.relatedOrderId, executor) : null;
@@ -363,6 +394,15 @@ export class AccountingRepository {
                 snapshot: purchaseOrderRevisions.snapshot,
             }).from(purchaseOrderRevisions).where(eq(purchaseOrderRevisions.purchaseOrderId, id)).orderBy(purchaseOrderRevisions.revision);
             const timeline = await this.readPurchaseOrderActivity(tx, organizationId, id);
+            const correctedDates = new Map<string,{date:string;version:number}>();
+            for (const event of timeline) {
+                if (event.actionType !== 'RECEIPT_DATE_CORRECT' || !event.newValues || typeof event.newValues !== 'object') continue;
+                const values = event.newValues as Record<string,unknown>;
+                if (typeof values.receiptEventId === 'string' && typeof values.receivedDate === 'string') {
+                    const version=typeof values.poVersion === 'number' ? values.poVersion : 0;
+                    if (version > (correctedDates.get(values.receiptEventId)?.version ?? -1)) correctedDates.set(values.receiptEventId,{date:values.receivedDate,version});
+                }
+            }
             const legacy = !revisions.length ? recoverPurchaseOrderIssuance(timeline, organizationId, id) : null;
             const originalSnapshot = revisions[0]?.source === 'issued' ? revisions[0].snapshot : legacy?.snapshot;
             return {
@@ -373,7 +413,10 @@ export class AccountingRepository {
                     shippingTotal: originalSnapshot.shippingTotal, taxTotal: originalSnapshot.taxTotal, expectedTaxProvisional: originalSnapshot.expectedTaxProvisional, otherCharges: originalSnapshot.otherCharges ?? [],
                 } : null,
                 revisions: revisions.map(({ snapshot, ...revision }) => ({ ...revision, total: snapshot.grandTotal })),
-                timeline: timeline.map(({ ipAddress, userAgent, organizationId, ...event }) => event),
+                timeline: timeline.map(({ ipAddress, userAgent, organizationId, ...event }) => ({...event,
+                    ...(event.actionType === 'RECEIVE' ? {effectiveReceivedDate:correctedDates.get(event.id)?.date
+                        ?? (event.newValues && typeof event.newValues === 'object' && 'receivedDate' in event.newValues ? event.newValues.receivedDate : null)} : {}),
+                })),
             };
         });
     }
@@ -580,7 +623,15 @@ export class AccountingRepository {
                     status === 'closed' ? 'Closed purchase order' : 'Cancelled purchase order', { status: po.status }, { status, reason: revisionReason });
                 return this.hydratePurchaseOrder(tx, updated, existing);
             }
-            if (!editablePurchaseOrderStatuses.includes(po.status)) throw poError('This purchase order cannot be edited in its current status.', 409);
+            if (!editablePurchaseOrderStatuses.includes(po.status)) {
+                if (!['received','closed'].includes(po.status) || Object.keys(input).length !== 1 || !input.issueDate || lineItems || relatedOrderId !== undefined)
+                    throw poError('This purchase order cannot be edited in its current status.', 409);
+                const [updated] = await tx.update(purchaseOrders).set({issueDate:input.issueDate,version:po.version+1,updatedAt:new Date()})
+                    .where(this.poScope(organizationId,id)).returning();
+                await this.auditPurchaseOrder(tx,updated,actor,'PO_DATE_CORRECT','Changed effective PO date',
+                    {issueDate:po.issueDate.toISOString()},{issueDate:updated.issueDate.toISOString()});
+                return this.hydratePurchaseOrder(tx,updated,existing);
+            }
             const isRevision = po.status !== 'draft';
             if (isRevision && !revisionReason) throw poError('Enter a reason for revising this issued purchase order.');
             if (input.vendorId && input.vendorId !== po.vendorId) {
@@ -655,6 +706,10 @@ export class AccountingRepository {
             if (revision !== null) await this.saveSnapshot(tx, updated, lines, revision, 'revision', actor, revisionReason);
             if (po.expectedDate?.getTime() !== updated.expectedDate?.getTime()) {
                 await this.auditPurchaseOrder(tx, updated, actor, 'EXPECTED_DELIVERY', 'Changed expected delivery', po.expectedDate, updated.expectedDate);
+            }
+            if (po.issueDate.getTime() !== updated.issueDate.getTime()) {
+                await this.auditPurchaseOrder(tx, updated, actor, 'PO_DATE_CORRECT', 'Changed effective PO date',
+                    {issueDate:po.issueDate.toISOString()},{issueDate:updated.issueDate.toISOString()});
             }
             await this.auditPurchaseOrder(tx, updated, actor, isRevision ? 'REVISE' : 'DRAFT_SAVE',
                 isRevision ? 'Saved revision ' + revision : 'Saved draft',
@@ -957,7 +1012,7 @@ export class AccountingRepository {
                         vendorCostPerUnit: line.unitCost,
                         costPerUnit: formatNormalizedMaterialCost(Number(line.unitCost) / conversion),
                         vendorLastPriceCents: Number(roundPurchaseDecimal(scaledDecimal(line.unitCost, 4), BigInt(100))),
-                        vendorLastPriceUpdatedAt: item.receivedDate ?? new Date(), updatedAt: new Date(),
+                        vendorLastPriceUpdatedAt: new Date(), updatedAt: new Date(),
                     }).where(and(eq(materials.id, line.materialId), eq(materials.organizationId, organizationId)));
                 }
                 line.quantityReceived = formatScaledDecimal(next, 2);

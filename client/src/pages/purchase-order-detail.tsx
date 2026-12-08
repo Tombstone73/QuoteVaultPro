@@ -24,6 +24,49 @@ function activityValues(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
+function ReceiptDateCorrection({po,eventId,effectiveDate}: {po:PurchaseOrder;eventId:string;effectiveDate:string}) {
+  const queryClient=useQueryClient();
+  const [date,setDate]=useState(effectiveDate.slice(0,10));
+  const [pending,setPending]=useState(false);
+  const [error,setError]=useState('');
+  async function save() {
+    if (!date || pending) return;
+    setPending(true);setError('');
+    try {
+      await purchaseOrderRequest(`/api/purchase-orders/${encodeURIComponent(po.id)}/receipts/${encodeURIComponent(eventId)}/date`,
+        {expectedVersion:po.version,receivedDate:`${date}T12:00:00.000Z`},'PATCH');
+      await queryClient.invalidateQueries({queryKey:['/api/purchase-orders',po.id]});
+    } catch (cause) {setError(cause instanceof Error ? cause.message : 'Could not correct the receipt date.');}
+    finally {setPending(false);}
+  }
+  return <div className="flex flex-wrap items-end gap-2 text-sm">
+    <label>Effective received date <Input type="date" aria-label={`Effective received date for ${eventId}`} value={date} onChange={e=>setDate(e.target.value)} /></label>
+    <Button type="button" variant="outline" size="sm" disabled={pending || !date || date===effectiveDate.slice(0,10)} onClick={()=>void save()}>Correct date</Button>
+    {error && <p role="alert" className="w-full text-destructive">{error}</p>}
+  </div>;
+}
+
+function PurchaseOrderDateCorrection({po}: {po:PurchaseOrder}) {
+  const queryClient=useQueryClient();
+  const [date,setDate]=useState(po.issueDate.slice(0,10));
+  const [pending,setPending]=useState(false);
+  const [error,setError]=useState('');
+  async function save() {
+    if (!date || pending) return;
+    setPending(true);setError('');
+    try {
+      await purchaseOrderRequest(`/api/purchase-orders/${encodeURIComponent(po.id)}/workflow`,{expectedVersion:po.version,issueDate:date},'PATCH');
+      await queryClient.invalidateQueries({queryKey:['/api/purchase-orders',po.id]});
+    } catch (cause) {setError(cause instanceof Error ? cause.message : 'Could not correct the PO date.');}
+    finally {setPending(false);}
+  }
+  return <DataCard title="Correct effective PO date"><div className="flex flex-wrap items-end gap-2 text-sm">
+    <label>Effective PO date <Input type="date" aria-label="Correct effective PO date" value={date} onChange={e=>setDate(e.target.value)} /></label>
+    <Button type="button" variant="outline" size="sm" disabled={pending || !date || date===po.issueDate.slice(0,10)} onClick={()=>void save()}>Correct date</Button>
+    {error && <p role="alert" className="w-full text-destructive">{error}</p>}
+  </div></DataCard>;
+}
+
 function VendorOriginals({ poId }: { poId: string }) {
   const query = usePurchaseOrderEvidence(poId);
   return <DataCard title="Vendor originals">
@@ -103,6 +146,10 @@ function PurchaseOrderHistory({ po, dirty, canManage }: { po: PurchaseOrder; dir
             <p className="text-sm text-muted-foreground"><time dateTime={event.createdAt}>{new Date(event.createdAt).toLocaleString()}</time>
               {event.userName || event.userId ? " · " + (event.userName || event.userId) : ""}
             </p>
+            {event.actionType === 'RECEIVE' && event.effectiveReceivedDate && <>
+              <p className="text-sm">Effective received date: <time dateTime={event.effectiveReceivedDate}>{event.effectiveReceivedDate.slice(0,10)}</time></p>
+              {canManage && !dirty && <ReceiptDateCorrection key={event.effectiveReceivedDate} po={po} eventId={event.id} effectiveDate={event.effectiveReceivedDate} />}
+            </>}
             {recipientSummary.length > 0 && <p className="break-words text-sm">{recipientSummary.join(" · ")}</p>}
             {(event.oldValues != null || event.newValues != null) && <details className="text-sm">
               <summary className="cursor-pointer">Event details</summary>
@@ -209,6 +256,7 @@ export default function PurchaseOrderDetailPage() {
       {!dirty && !hasSavedPdf && <p className="text-sm text-muted-foreground">No saved agreement PDF is available for this purchase order.</p>}
       {actionError && <p role="alert" className="text-sm text-destructive">{actionError}</p>}
       <DataCard title="Purchase and actual costs"><PurchaseOrderSummary po={po} /></DataCard>
+      {isAdminOrOwner && typeof po.issueDate === 'string' && ['received','closed'].includes(po.status) && <PurchaseOrderDateCorrection key={po.issueDate} po={po} />}
       {po.status !== "draft" && <DataCard title="Payment History">
         {paymentHistory.data ? <PurchaseOrderPaymentHistoryPanel history={paymentHistory.data} canManage={isAdminOrOwner} onVoid={setVoidEntry} />
           : paymentHistory.isError ? <div className="flex items-center gap-2 text-sm">

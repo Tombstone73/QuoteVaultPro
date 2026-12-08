@@ -13,6 +13,37 @@ function proposal(action: string) {
 }
 
 describe("generic assistant action proposal adapter", () => {
+  test('saved native PO draft review exposes the bound material, date, costs and document effect after reopen', () => {
+    const snapshot={input:{body:{vendorId:'vendor-id',issueDate:'2026-12-08',notes:'Order Confirmation #36381989',
+      lineItems:[{materialId:'material-id',vendorSku:'UB8412W',description:'UltraBoard Classic 48 x 96, White, 1/2',quantityOrdered:3,unitCost:'86.89'}],shippingTotal:'0.00'}},
+      effects:['purchase_order.create'],preview:{summary:'Create a draft purchase order for tracking.',details:{vendor:{name:'Grimco'},
+        materials:[{id:'material-id',name:'UltraBoard 1/2',unit:'sheet'}],lines:[]}}};
+    const plan={action:'native.reviewed_operation',operation:'purchase_orders.create',proposalFingerprint:fingerprint,snapshot};
+    const before=toGenericActionProposal({kind:'action_proposal',turnId:'turn',plan})!.review!;
+    const reopened=toGenericActionProposal(JSON.parse(JSON.stringify({kind:'action_proposal',turnId:'turn',plan})))!.review!;
+    expect(reopened).toEqual(before);
+    expect(before.title).toBe('Create draft purchase order');
+    expect(before.fields).toEqual(expect.arrayContaining([
+      {label:'Vendor',value:'Grimco'},{label:'Effective PO date',value:'2026-12-08'},
+      {label:'Merchandise subtotal',value:'$260.67'},{label:'Shipping',value:'$0.00'},
+      {label:'Tax',value:'Not supplied · editable on the draft'},
+    ]));
+    expect(before.lines[0]).toEqual(expect.objectContaining({fields:expect.arrayContaining([
+      {label:'Vendor SKU',value:'UB8412W'},{label:'Ordered',value:'3 sheet'},
+      {label:'Unit cost',value:'$86.89'},{label:'Merchandise line total',value:'$260.67'},
+    ])}));
+    expect(before.effects).toContain('Original vendor PDF is not linked by this action');
+    expect(before.effects).toContain('No stock received or payment recorded');
+  });
+  test('receipt review shows the effective date on the stock-changing action',()=>{
+    const plan={action:'native.reviewed_operation',operation:'purchase_orders.receive',proposalFingerprint:fingerprint,
+      snapshot:{input:{purchaseOrderId:'po-1',body:{expectedVersion:2,items:[{lineItemId:'line-1',quantityToReceive:'3',receivedDate:'2026-12-05T12:00:00.000Z'}]}},
+        effects:['receipt.record','inventory.adjust'],preview:{summary:'Record actual receipts',details:{purchaseOrder:{number:'PO-1'},
+          lines:[{id:'line-1',description:'UltraBoard',purchaseUnit:'sheet'}]}}}};
+    const review=toGenericActionProposal({kind:'action_proposal',turnId:'turn',plan})!.review!;
+    expect(review.lines).toEqual([{name:'UltraBoard',fields:[{label:'Receiving',value:'3 sheet'},{label:'Effective received date',value:'2026-12-05'}]}]);
+    expect(review.effects).toContain('Record this receipt and add its material to on-hand stock once');
+  });
   test('legacy totals distinguish derived merchandise from unknown charges; duplicates never create a new PO', () => {
     const input = {target:{kind:'draft',data:{taxTotal:'0',lineItems:[{description:'Film',quantityOrdered:'3',unitCost:'12.3456'}]}}};
     const snapshot = {input, effects:['vendor_document.attach_original','purchase_order.create_only_if_draft_target'],

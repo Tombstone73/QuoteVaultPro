@@ -104,15 +104,19 @@ describe("Assistant workspace presentation", () => {
   const input = {vendorId:'internal-vendor', sourceId:'internal-file', invoiceRef:'SC-240',documentDate:'2026-11-28',documentType:'order_confirmation',target:{kind:'draft',data:{lineItems:lines,taxTotal:'0',expectedTaxProvisional:true}}};
   const hash = 'f'.repeat(64);
   const fixtures = [
+    {operation:'purchase_orders.create',input:{body:{vendorId:'internal-vendor',issueDate:'2026-12-08',notes:'Grimco Order Confirmation #36381989',
+      lineItems:[{materialId:'internal-board',vendorSku:'UB8412W',description:'UltraBoard Classic 48 x 96 White 1/2',quantityOrdered:3,unitCost:'86.89'}],shippingTotal:'0.00'}},
+      summary:'Create a draft purchase order for tracking.',details:{vendor:{name:'Grimco'},materials:[{id:'internal-board',name:'UltraBoard 1/2',unit:'sheet'}]},
+      effects:['purchase_order.create'],expected:['Create draft purchase order','Grimco','36381989','Effective PO date','2026-12-08','UB8412W','3 sheet','$86.89','$260.67','$0.00','Original vendor PDF is not linked'],summaryExpected:'$260.67'},
     {operation:'purchase_orders.review_vendor_document', input, summary:'Create a tracking draft with this original. No issue, receipt or payment.',
       details:{source:{fileName:'Supplier confirmation.pdf',sha256:hash},vendor:{id:'internal-vendor',name:'Paper Supply'},identity:{status:'new'},review:input,
         materials:[{id:'internal-film',name:'Printable vinyl',purchaseUnit:'roll',inventoryUnit:'ft',conversion:'150'}],
         accounting:{subtotal:'51.50',grandTotal:'51.50',shippingTotal:null,taxTotal:'0.00',expectedTaxProvisional:true,otherCharges:[],lines:[
           {...lines[0],materialName:'Printable vinyl',purchaseUnit:'roll',lineTotal:'51.5000'}, {...lines[1],materialId:null,purchaseUnit:null,lineTotal:'0.0000'}]}},
       effects:['vendor_document.attach_original','purchase_order.create_only_if_draft_target'],
-      expected:['Create a draft purchase order','Paper Supply','Supplier confirmation.pdf','Order confirmation','SC-240','2026-11-28','New tracking draft','Matched: Printable vinyl','2 roll','150 ft per roll','Free text','Shipping: Not supplied','Expected tax (provisional): $0.00','PO total: $51.50','No purchase order will be issued']},
+      expected:['Create a draft purchase order','Paper Supply','Supplier confirmation.pdf','Order confirmation','SC-240','2026-11-28','New tracking draft','Matched: Printable vinyl','2 roll','150 ft per roll','Free text','Shipping: Not supplied','Expected tax (provisional): $0.00','PO total: $51.50','No purchase order will be issued'],summaryExpected:'$51.50'},
     {operation:'orders.reopen',input:{orderId:'internal-order',reason:'Finish packing'},summary:'Reopen order SO-240', details:{orderId:'internal-order',number:'SO-240',from:'closed',to:'production_complete',reason:'Finish packing'},
-      effects:['Change the order lifecycle state and its corresponding legacy status','Record the reopening reason on the order timeline'],expected:['Reopen order SO-240','Finish packing','Record the reopening reason on the order timeline']},
+      effects:['Change the order lifecycle state and its corresponding legacy status','Record the reopening reason on the order timeline'],expected:['Reopen order SO-240','Finish packing','Record the reopening reason on the order timeline'],summaryExpected:'SO-240'},
   ];
   test.each(fixtures)('renders the saved $operation review on preparation and refresh without confirming', async f => {
     const plan = {action:'native.reviewed_operation',operation:f.operation,proposalFingerprint:hash,snapshot:{version:'1',revision:hash,input:f.input,preview:{summary:f.summary,details:f.details},effects:f.effects}};
@@ -127,7 +131,7 @@ describe("Assistant workspace presentation", () => {
       expect(onConfirmPlan).not.toHaveBeenCalled();
     };
     const summary = summarizeSavedNativeProposal(plan);
-    expect(summary).toContain(f.operation.startsWith('orders') ? 'SO-240' : '$51.50');
+    expect(summary).toContain(f.summaryExpected);
     expect(summary).not.toMatch(/internal-|native\.reviewed|orders\.reopen|apply_vendor_document/);
     const proposal = render([card], {onCreatePlan,onConfirmPlan});
     await act(async()=>{}); check(proposal.container);
@@ -136,7 +140,9 @@ describe("Assistant workspace presentation", () => {
     const prepared = {turnId:'turn',confirmationToken:'saved-token',plan:{id:'saved-plan',action:plan.action,status:'awaiting_confirmation',planVersion:2,riskLevel:'high',confirmationAvailable:true,preview:{summary:f.summary,nativeReview:{operation:f.operation,input:f.input,details:f.details,revision:hash},sideEffects:f.effects}}};
     const plans = {turn:prepared};
     act(()=>proposal.root.render(<ResultCards cards={[card] as any} context={context as any} onCancelPlan={async()=>{}} onConfirmPlan={onConfirmPlan} onCreatePlan={onCreatePlan} executionPlans={plans}/>));
-    check(proposal.container); act(()=>proposal.root.unmount());
+    check(proposal.container);
+    if (f.operation === 'purchase_orders.create') expect(proposal.container.textContent).toContain('GO · Create draft PO');
+    act(()=>proposal.root.unmount());
     const tokenless = render([card],{executionPlans:{turn:{...prepared,confirmationToken:null}},onCreatePlan,onConfirmPlan});
     check(tokenless.container); expect(tokenless.container.querySelector('button[aria-label^="GO:"]')).toBeNull();
     act(()=>tokenless.root.unmount());
