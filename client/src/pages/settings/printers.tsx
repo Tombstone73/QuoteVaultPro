@@ -4,6 +4,7 @@ import type { BridgeConnectionHealth } from "@shared/printBridgeConnection";
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { apiFetch } from "@/lib/queryClient";
+import { useAutomaticPolling } from "@/hooks/useAutomaticPolling";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import {
@@ -40,9 +41,10 @@ function formatDate(value?: string | null) {
 }
 
 export default function PrinterSettingsPage() {
+  const { allowed: automaticPollingAllowed } = useAutomaticPolling();
   const { data: profiles = [], isLoading } = usePrinterProfiles();
   const agents = useQuery<Array<{ id: string; status: string; connectionHealth?: BridgeConnectionHealth | null; machineLabel: string | null; name: string; agentVersion: string | null; lastSeenAt: string | null }>>({
-    queryKey: ["/api/local-bridge/admin/agents", "printer-list"], refetchInterval: 15_000,
+    queryKey: ["/api/local-bridge/admin/agents", "printer-list"], refetchInterval: automaticPollingAllowed ? 15_000 : false,
     queryFn: async () => readPrinterProfileJson<Array<{ id: string; status: string; connectionHealth?: BridgeConnectionHealth | null; machineLabel: string | null; name: string; agentVersion: string | null; lastSeenAt: string | null }>>(await apiFetch("/api/local-bridge/admin/agents"), "Could not load paired workstations."),
   });
   const agentById = new Map((agents.data ?? []).map(agent => [agent.id, agent]));

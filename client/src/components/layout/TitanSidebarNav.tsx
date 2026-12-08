@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useAuth } from "@/hooks/useAuth";
+import { useAutomaticPolling } from "@/hooks/useAutomaticPolling";
 import { useActiveOrganizationRole } from "@/hooks/useActiveOrganizationRole";
 import { useInboundEmailIntakeSettings } from "@/hooks/useInboundEmailIntakeSettings";
 import { useFilePrefixToolsStatus } from "@/hooks/useFilePrefixToolsStatus";
@@ -197,6 +198,7 @@ interface TitanSidebarNavProps {
 }
 
 export function TitanSidebarNav({ isCollapsed = false, onToggleCollapse, mobile = false }: TitanSidebarNavProps) {
+  const { allowed: automaticPollingAllowed } = useAutomaticPolling();
   const { user } = useAuth();
   const { activeOrgId, role, isApprover } = useActiveOrganizationRole({ enabled: Boolean(user) });
   const { preferences } = useOrgPreferences();
@@ -251,7 +253,7 @@ export function TitanSidebarNav({ isCollapsed = false, onToggleCollapse, mobile 
     refetchOnWindowFocus: false,
     // Refresh counts every 2 minutes in the background — lightweight count queries,
     // stays within the 5-minute React Query cache TTL window.
-    refetchInterval: !operationalBadgeEventMode && showBadges ? 120_000 : false,
+    refetchInterval: !operationalBadgeEventMode && showBadges && automaticPollingAllowed ? 120_000 : false,
   });
 
   const badgeCounts = buildBadgeCounts(

@@ -492,6 +492,8 @@ export function registerQuickBooksRoutes(
 
       const actor = staffActorFromRequest(req);
       await db.transaction(tx => operations.execute('quickbooks.queue_pull', actor, req.body, tx));
+      // The transaction has committed; process this tenant's explicitly queued jobs.
+      void syncWorker.triggerJobProcessing(actor.organizationId).catch(error => console.error('[QB Pull Sync] Processing failed:', error));
 
       res.json({
         success: true,
@@ -530,6 +532,8 @@ export function registerQuickBooksRoutes(
 
       const actor = staffActorFromRequest(req);
       await db.transaction(tx => operations.execute('quickbooks.queue_push', actor, req.body, tx));
+      // The canonical operation enforces the tenant sync policy before commit.
+      void syncWorker.triggerJobProcessing(actor.organizationId).catch(error => console.error('[QB Push Sync] Processing failed:', error));
 
       res.json({
         success: true,

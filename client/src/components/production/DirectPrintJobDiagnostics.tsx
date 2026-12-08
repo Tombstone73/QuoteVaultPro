@@ -1,13 +1,15 @@
 import { useAuth } from '@/hooks/useAuth';
 import { useQuery } from '@tanstack/react-query';
 import { apiFetch } from '@/lib/queryClient';
+import { useAutomaticPolling } from '@/hooks/useAutomaticPolling';
 import { directPrintRecoveryGuidance, directPrintStatusLabel, type DirectPrintJobStatus } from '@shared/directPrintJobStatus';
 import { productionLabelModeNames } from '@shared/productionItemLabels';
 
 export function DirectPrintJobDiagnostics({jobIds}:{jobIds?:string[]}) {
   const { user } = useAuth();
+  const { allowed: automaticPollingAllowed } = useAutomaticPolling();
   const query=useQuery<DirectPrintJobStatus[]>({queryKey:['direct-print-job-status',user?.lastActiveOrgId,user?.id,jobIds??'recent'],
-    enabled:!!user&&(!jobIds||jobIds.length>0),refetchInterval:5000,
+    enabled:!!user&&(!jobIds||jobIds.length>0),refetchInterval:jobIds || automaticPollingAllowed ? 5_000 : false,
     queryFn:async({signal})=>{
       const response=await apiFetch(jobIds?`/api/direct-print/jobs/status?ids=${encodeURIComponent(jobIds.join(','))}`:'/api/printer-profiles/print-jobs',{signal});
       const body=await response.json();if(!response.ok||!Array.isArray(body.data))throw new Error('Print status could not be loaded. Do not assume printing completed.');return body.data;

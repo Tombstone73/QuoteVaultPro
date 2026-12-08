@@ -9,6 +9,7 @@ const { renderToStaticMarkup } = require("react-dom/server");
 let activeOrgId: string | null = "org-a";
 let summaryByOrg: Record<string, any> = {};
 let summaryError = false;
+let mockAutomaticPollingAllowed = true;
 const mockApiFetch = jest.fn();
 const mockUseQuery = jest.fn((options: any) => {
   if (options.queryKey[0] === "/api/operational-summary") {
@@ -22,6 +23,7 @@ const mockUseQuery = jest.fn((options: any) => {
 
 jest.mock("@tanstack/react-query", () => ({ useQuery: (options: any) => mockUseQuery(options) }));
 jest.mock("@/lib/operationalBadgeEvents", () => ({ operationalBadgeEventMode: false }));
+jest.mock("@/hooks/useAutomaticPolling", () => ({ useAutomaticPolling: () => ({ allowed: mockAutomaticPollingAllowed, wakeVersion: 0 }) }));
 jest.mock("@/lib/queryClient", () => ({ apiFetch: (...args: any[]) => mockApiFetch(...args) }));
 jest.mock("@/hooks/useAuth", () => ({ useAuth: () => ({ user: { id: "staff-1" } }) }));
 jest.mock("@/hooks/useActiveOrganizationRole", () => ({
@@ -59,8 +61,18 @@ beforeEach(() => {
   activeOrgId = "org-a";
   summaryByOrg = { "org-a": summary };
   summaryError = false;
+  mockAutomaticPollingAllowed = true;
   mockApiFetch.mockReset();
   mockUseQuery.mockClear();
+});
+
+test("idle sidebar retains counts without scheduling another operational query", () => {
+  mockAutomaticPollingAllowed = false;
+  const root = renderSidebar();
+  const query = mockUseQuery.mock.calls.map(([options]) => options)
+    .find(options => options.queryKey[0] === "/api/operational-summary");
+  expect(query.refetchInterval).toBe(false);
+  expect(navBadge(root, "Orders")).toBe("34");
 });
 
 test("valid organization executes the canonical count query and renders all resolved badges", async () => {
