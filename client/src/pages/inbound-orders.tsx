@@ -77,10 +77,9 @@ import { useInboundEmailIntakeSettings, usePullLatestInboundEmails } from "@/hoo
 import { useToast } from "@/hooks/use-toast";
 import { formatFileSize } from "@/lib/fileUtils";
 import { apiFetch } from "@/lib/queryClient";
-import { InboundEmailProcessingStatus } from "@/components/inbound/InboundEmailProcessingStatus";
-import { InboundEmailImportStatus } from "@/components/inbound/InboundEmailImportStatus";
+import { InboundWorkspaceStatus } from "@/components/inbound/InboundWorkspaceStatus";
+import { InboundIgnoreDialog, type InboundIgnoreRequest } from "@/components/inbound/InboundIgnoreDialog";
 import { useInboundReviewDraftState, type InboundReviewFormPatch } from "@/hooks/useInboundReviewDraftState";
-import { InboundGmailAcknowledgementStatus } from '@/components/inbound/InboundGmailAcknowledgementStatus';
 import { cn } from "@/lib/utils";
 import {
   getManualInboundEvidence,
@@ -1128,17 +1127,40 @@ function escapeHtml(value: string): string {
     .replace(/'/g, "&#39;");
 }
 
-function sanitizeEmailHtml(html: string): string {
+export function sanitizeEmailHtml(html: string): string {
   if (typeof DOMParser === "undefined") return escapeHtml(html);
   const doc = new DOMParser().parseFromString(html, "text/html");
-  doc.querySelectorAll("script, style, iframe, object, embed, link, meta, base, form, input, button").forEach((node) => node.remove());
+  doc.querySelectorAll("script, style, iframe, object, embed, link, meta, base, form, input, button, video, audio, svg, math").forEach((node) => node.remove());
+  const safeStyleProperties = new Set([
+    "color", "background-color", "font-family", "font-size", "font-weight", "font-style",
+    "line-height", "letter-spacing", "text-align", "text-decoration", "white-space",
+    "vertical-align", "border", "border-top", "border-right", "border-bottom", "border-left",
+    "border-color", "border-style", "border-width", "border-collapse", "border-spacing",
+    "border-top-color", "border-right-color", "border-bottom-color", "border-left-color",
+    "border-top-style", "border-right-style", "border-bottom-style", "border-left-style",
+    "border-top-width", "border-right-width", "border-bottom-width", "border-left-width",
+    "text-decoration-line", "text-decoration-color", "text-decoration-style",
+    "padding", "padding-top", "padding-right", "padding-bottom", "padding-left",
+    "margin", "margin-top", "margin-right", "margin-bottom", "margin-left", "width", "min-width",
+  ]);
   doc.body.querySelectorAll("*").forEach((element) => {
     Array.from(element.attributes).forEach((attribute) => {
       const name = attribute.name.toLowerCase();
       const value = attribute.value.trim().toLowerCase();
+      if (name === "style") {
+        const styles = (element as HTMLElement).style;
+        const safe = Array.from(styles).filter((property) => {
+          const declaration = styles.getPropertyValue(property);
+          return safeStyleProperties.has(property)
+            && !/url\s*\(|expression\s*\(|@import|var\s*\(|[<>\\]/i.test(declaration)
+            && !styles.getPropertyPriority(property);
+        }).map((property) => `${property}: ${styles.getPropertyValue(property)}`).join("; ");
+        if (safe) element.setAttribute("style", safe);
+        else element.removeAttribute("style");
+        return;
+      }
       if (
         name.startsWith("on")
-        || name === "style"
         || name === "src"
         || name === "srcset"
         || name === "poster"
@@ -1150,6 +1172,8 @@ function sanitizeEmailHtml(html: string): string {
       }
     });
     if (element.tagName.toLowerCase() === "a") {
+      const href = element.getAttribute("href")?.trim() ?? "";
+      if (href && !/^(https?:|mailto:)/i.test(href)) element.removeAttribute("href");
       element.setAttribute("target", "_blank");
       element.setAttribute("rel", "noreferrer");
     }
@@ -1432,7 +1456,7 @@ function InboundArchiveResolutionPanel({ record, files }: { record: ClientInboun
       const role = roles[archive.id] ?? "artwork";
       return <div key={archive.id} className="space-y-2 rounded-md border border-border bg-background p-3" data-testid="inbound-archive-review-card">
         <div className="text-sm font-medium text-foreground [overflow-wrap:anywhere]">{archive.sourceFilename}</div>
-        <p className="text-xs text-foreground">Original ZIP: quarantined. {resolvedIds.length ? `Prior review recorded for ${resolvedIds.length} extracted file(s); current evidence is checked before approval.` : "Unresolved."}</p>
+        <p className="text-xs text-foreground">Original ZIP: quarantined. {inspection ? "Archive contents inspected in this session. " : "Archive contents were not inspected in this session. "}{resolvedIds.length ? `Prior review recorded for ${resolvedIds.length} extracted file(s); current evidence is checked before approval.` : "Unresolved."}</p>
         <div className="flex flex-wrap items-center gap-2">
           <a className="inline-flex min-h-8 items-center rounded border border-border px-2 text-xs font-medium text-foreground underline focus-visible:ring-2 focus-visible:ring-ring" href={inboundFileDownloadUrl(record.id, archive) ?? undefined} download>Download for review</a>
           <Button type="button" variant="outline" size="sm" disabled={busyArchiveId !== null} onClick={async () => {
@@ -1596,7 +1620,7 @@ function CleanAttachmentFileActions({
         };
       });
       await queryClient.invalidateQueries({ queryKey: ["/api/inbound-orders", recordId] });
-      toast({ title: "Attachment fetched", description: `${filename} is now available to open or download.` });
+      toast({ title: "Attachment fetched", description: isArchiveAttachment(file) ? `${filename} is stored in quarantine for in-app inspection.` : `${filename} is now available to open or download.` });
     },
     onError: (error: Error) => {
       toast({ title: "Attachment fetch failed", description: error.message, variant: "destructive" });
@@ -2089,7 +2113,8 @@ function EmailDocumentBodySurface({
   html: string | null;
   text: string | null;
 }) {
-  const [view, setView] = useState<"plain" | "html">("plain");
+  const [view, setView] = useState<"plain" | "html">(html ? "html" : "plain");
+  useEffect(() => setView(html ? "html" : "plain"), [html]);
   const sanitizedHtml = html ? sanitizeEmailHtml(html) : null;
   const plainText = text || (sanitizedHtml && typeof DOMParser !== "undefined" ? (() => {
     const document = new DOMParser().parseFromString(sanitizedHtml, "text/html");
@@ -2097,7 +2122,7 @@ function EmailDocumentBodySurface({
     document.body.querySelectorAll("p, div, li, tr").forEach((node) => node.appendChild(document.createTextNode("\n")));
     return document.body.textContent?.replace(/\n{3,}/g, "\n\n").trim() || null;
   })() : null);
-  const htmlDocument = sanitizedHtml ? `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>html{color-scheme:light}body{margin:0;padding:16px;background:#fff;color:#111827;font:14px/1.6 system-ui,sans-serif;overflow-wrap:anywhere}*{max-width:100%;box-sizing:border-box}a{color:#1d4ed8}</style></head><body>${sanitizedHtml}</body></html>` : null;
+  const htmlDocument = sanitizedHtml ? `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'none'; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'"><meta name="viewport" content="width=device-width, initial-scale=1"><style>html{color-scheme:light}body{margin:0;padding:8px;background:#fff;color:#111827;font:14px/1.45 Arial,sans-serif;overflow-wrap:break-word;overflow-x:auto}table{border-collapse:collapse;max-width:none}td,th{overflow-wrap:normal}a{color:#1d4ed8}img{display:none}</style></head><body>${sanitizedHtml}</body></html>` : null;
   if (plainText || htmlDocument) {
     const split = splitQuotedMessageText(plainText);
     return (
@@ -2109,16 +2134,17 @@ function EmailDocumentBodySurface({
             <span className="text-foreground">HTML is shown separately from application controls.</span>
           </div>
         )}
+        <div className="min-h-56 w-full resize-y overflow-auto rounded-md border border-border bg-white" style={{ height: "min(62vh, 640px)" }} data-testid="inbound-email-body-viewport">
         {view === "html" && htmlDocument ? (
           <iframe
             title="Original email HTML"
             sandbox="allow-popups"
             referrerPolicy="no-referrer"
             srcDoc={htmlDocument}
-            className="h-72 w-full rounded-md border border-border bg-white"
+            className="h-full w-full border-0 bg-white"
           />
         ) : (
-          <div className="rounded-md border border-border bg-background p-4 text-sm leading-6 text-foreground shadow-sm [overflow-wrap:anywhere]">
+          <div className="h-full overflow-auto bg-background p-3 text-sm leading-6 text-foreground [overflow-wrap:anywhere]">
             <div className="whitespace-pre-wrap">{split.current || plainText}</div>
             {split.quoted && (
               <details className="mt-4 rounded-md border border-dashed border-border bg-muted/20 px-3 py-2 text-xs text-foreground">
@@ -2128,6 +2154,7 @@ function EmailDocumentBodySurface({
             )}
           </div>
         )}
+        </div>
       </div>
     );
   }
@@ -2166,7 +2193,7 @@ function SourceEmailDocumentViewer({
 
   return (
     <section
-      className="mx-auto flex min-h-full w-full max-w-[760px] flex-col justify-start px-3 py-4"
+      className="flex min-h-full min-w-0 w-full flex-col justify-start px-1 py-1"
       data-testid="source-document-viewer"
     >
       <div className="rounded-lg border border-border bg-muted/20 p-3 shadow-sm">
@@ -2191,6 +2218,7 @@ function SourceEmailDocumentViewer({
           <EmailDocumentBodySurface html={html} text={text} />
         </div>
 
+        <InboundArchiveResolutionPanel record={record} files={files} />
         <div className="mt-3 rounded-md border border-border bg-background px-3 py-2">
           <div className="flex items-center justify-between gap-3">
             <h3 className="text-sm font-semibold text-foreground">Integrated Evidence</h3>
@@ -2206,7 +2234,6 @@ function SourceEmailDocumentViewer({
             ))}
           </div>
         </div>
-        <InboundArchiveResolutionPanel record={record} files={files} />
       </div>
     </section>
   );
@@ -3314,17 +3341,18 @@ function AttachmentSafetyDetails({
           Stored ZIP is quarantined. Inspect it in app to import supported files before creating an Order, or download it for manual review. Sender trust and classification do not clear quarantine.
         </div>
       )}
+      {canAct && <p className="text-xs text-foreground">Fetch once copies this file from Gmail into PH. It does not save sender trust or download a local copy. ZIP files remain quarantined for in-app inspection.</p>}
       {canAct ? (
         <div className="flex flex-wrap gap-2">
-          <Button type="button" size="sm" variant="outline" disabled={actionMutation.isPending} onClick={() => actionMutation.mutate("trust_sender_and_download")}>
-            Trust sender and download
+          <Button type="button" size="sm" variant="outline" disabled={actionMutation.isPending} onClick={() => actionMutation.mutate("download_once")}>
+            Fetch once for inspection
           </Button>
-          <Button type="button" size="sm" variant="outline" disabled={actionMutation.isPending} onClick={() => actionMutation.mutate("trust_domain_and_download")}>
-            Trust domain and download
-          </Button>
-          <Button type="button" size="sm" variant="ghost" disabled={actionMutation.isPending} onClick={() => actionMutation.mutate("download_once")}>
-            Download once
-          </Button>
+          {trustStatus !== "trusted" && <Button type="button" size="sm" variant="outline" disabled={actionMutation.isPending} onClick={() => actionMutation.mutate("trust_sender_and_download")}>
+            Trust sender and fetch
+          </Button>}
+          {trustStatus !== "trusted" && <Button type="button" size="sm" variant="outline" disabled={actionMutation.isPending} onClick={() => actionMutation.mutate("trust_domain_and_download")}>
+            Trust domain and fetch
+          </Button>}
           <Button type="button" size="sm" variant="ghost" disabled={actionMutation.isPending} onClick={() => actionMutation.mutate("keep_blocked")}>
             Keep blocked
           </Button>
@@ -5806,14 +5834,14 @@ function CleanSourceDocuments({
       {record.sourceType === "email" && <div className="shrink-0 border-b border-border bg-card px-3 py-2 text-xs text-foreground" data-testid="clean-sender-trust-controls">
         <div className="flex flex-wrap items-center gap-2">
           <Badge variant="outline" className="text-foreground">{senderTrustLabels[record.senderTrustStatus ?? "unknown"] ?? "Unknown sender trust"}</Badge>
-          <Button type="button" size="sm" variant="outline" className="h-auto min-h-7 whitespace-normal px-2 text-xs" disabled={trustDisabled || !evidence.senderEmail} onClick={() => onTrustAction(record, "trust_sender")}>
+          {!isTrustedInboundRecord(record) && <Button type="button" size="sm" variant="outline" className="h-auto min-h-7 whitespace-normal px-2 text-xs" disabled={trustDisabled || !evidence.senderEmail} onClick={() => onTrustAction(record, "trust_sender")}>
             {isTrusting && <Loader2 className="mr-1 h-3 w-3 animate-spin" />}Trust Sender
-          </Button>
-          <Button type="button" size="sm" variant="outline" className="h-auto min-h-7 whitespace-normal px-2 text-xs" disabled={trustDisabled || !evidence.senderEmail} onClick={() => onTrustAction(record, "trust_sender_and_download")}>
+          </Button>}
+          {!isTrustedInboundRecord(record) && <Button type="button" size="sm" variant="outline" className="h-auto min-h-7 whitespace-normal px-2 text-xs" disabled={trustDisabled || !evidence.senderEmail} onClick={() => onTrustAction(record, "trust_sender_and_download")}>
             Trust Sender + Download Attachments
-          </Button>
+          </Button>}
         </div>
-        <p className="mt-1 [overflow-wrap:anywhere]">{!evidence.senderEmail ? "No sender email was captured. Review the source email." : trustDisabled && !isTrusting ? "Sender actions are unavailable for this completed request or while a source action is running." : "Trust Sender saves future permission. Trust + Download also retrieves this email's eligible pending files. Blocked files and ZIP quarantine remain protected."}</p>
+        <p className="mt-1 [overflow-wrap:anywhere]">{!evidence.senderEmail ? "No sender email was captured. Review the source email." : trustDisabled && !isTrusting ? "Sender actions are unavailable for this completed request or while a source action is running." : isTrustedInboundRecord(record) ? "This sender is already trusted within the saved contact, sender, or domain scope. ZIP files still require separate quarantine review." : "Trust Sender saves future permission. Trust + Download also retrieves this email's eligible pending files. Blocked files and ZIP quarantine remain protected."}</p>
         {trustFeedback && <p role="status" className="mt-1 font-medium [overflow-wrap:anywhere]">{trustFeedback}</p>}
       </div>}
       <div className="flex h-10 shrink-0 items-center gap-1 border-b border-border bg-card px-3">
@@ -5831,11 +5859,11 @@ function CleanSourceDocuments({
           </button>
         ))}
       </div>
-      <div className="min-h-0 min-w-0 flex-1 overflow-auto p-5">
+      <div className="min-h-0 min-w-0 flex-1 overflow-auto p-2">
         {isLoading ? (
           <Skeleton className="mx-auto h-[520px] max-w-[760px] bg-muted dark:bg-slate-800" />
         ) : activeTab === "email" ? (
-          <div className="mx-auto w-full max-w-[760px] min-w-0">
+          <div className="w-full min-w-0">
             <CleanInlineAttachmentViewer selection={visibleInlineSelection} onClose={onCloseInlineAttachment} />
             <div className="mb-2 flex items-center justify-between rounded border border-border bg-card px-3 py-2 text-[11px] font-semibold uppercase tracking-wide text-foreground">
               <span>Previous interaction</span>
@@ -5852,10 +5880,11 @@ function CleanSourceDocuments({
                 </div>
                 <Badge variant="outline">{emailEvidence?.bodyHtml ? "HTML" : "Text"}</Badge>
               </div>
-              <div className="px-4 py-4">
+              <div className="px-2 py-2">
                 {emailEvidence?.bodyHtml ? (
                   <EmailDocumentBodySurface html={emailEvidence.bodyHtml} text={evidence.bodyText} />
                 ) : (
+                  <div className="min-h-56 w-full resize-y overflow-auto rounded-md border border-border bg-background" style={{ height: "min(62vh, 640px)" }} data-testid="inbound-email-body-viewport">
                     <CleanInteractiveEmailText
                       text={evidence.bodyText}
                       lineItem={firstLine}
@@ -5864,9 +5893,11 @@ function CleanSourceDocuments({
                       onFocusTarget={onFocusTarget}
                       activeTarget={activeTarget}
                     />
+                  </div>
                   )}
               </div>
-              <div className="border-t border-border px-4 py-4">
+              <div className="px-2"><InboundArchiveResolutionPanel record={record} files={files} /></div>
+              <div className="border-t border-border px-2 py-3">
                 <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-[11px] font-bold uppercase tracking-wide text-foreground">
                   <span>Attachments / Evidence ({files.length}) · Showing {visibleEmailAttachmentFiles.length}</span>
                   {emailAttachmentFiles.length > visibleEmailAttachmentFiles.length && (
@@ -5920,7 +5951,6 @@ function CleanSourceDocuments({
                 </div>
               </div>
             </article>
-            <InboundArchiveResolutionPanel record={record} files={files} />
             {parseError && <div className="mt-3 rounded border border-red-500/40 bg-red-500/10 px-3 py-2 text-sm text-red-800 dark:text-red-200">{operatorSafeParseErrorMessage(parseError)}</div>}
             {parseCompletedWithoutDraft && (
               <div className="mt-3 rounded border border-amber-400/40 bg-amber-400/10 px-3 py-2 text-sm text-amber-800 dark:text-amber-100">
@@ -8441,6 +8471,7 @@ export default function InboundOrdersPage() {
   }, []);
   const [selectedId, setSelectedId] = useState<string | null>(linkedRecordId);
   const [selectedQueueRecordIds, setSelectedQueueRecordIds] = useState<Set<string>>(() => new Set());
+  const [ignoreRequest, setIgnoreRequest] = useState<InboundIgnoreRequest | null>(null);
   const [combineDialogOpen, setCombineDialogOpen] = useState(false);
   const [combinePrimaryRecordId, setCombinePrimaryRecordId] = useState<string | null>(null);
   const [combineCustomerMismatchConfirmed, setCombineCustomerMismatchConfirmed] = useState(false);
@@ -9377,6 +9408,14 @@ export default function InboundOrdersPage() {
       bulkQueueActionMutation.mutate({ recordIds: [selectedId], action, note: null });
       return;
     }
+    if (action.startsWith("ignore_") && selectedRecord) {
+      const evidence = getManualInboundEvidence(selectedRecord);
+      const sender = evidence.senderEmail?.trim().toLowerCase() ?? "";
+      const domain = sender.split("@")[1] ?? "";
+      const affected = action === "ignore_domain" ? [domain] : action === "ignore_subject" || action === "ignore_sender_subject" ? [evidence.subject ?? ""] : [sender];
+      setIgnoreRequest({ action: action as InboundIgnoreRequest["action"], recordIds: [selectedId], affected: affected.filter(Boolean), scope: action.replaceAll("_", " "), bulk: false });
+      return;
+    }
     const note = window.prompt("Optional note for this queue cleanup action:");
     if (note === null) return;
     const cleanNote = trimToNull(note);
@@ -9620,6 +9659,15 @@ export default function InboundOrdersPage() {
         `Trust ${values.size} ${label}${values.size === 1 ? "" : "s"} from ${recordIds.length} selected record(s)? Future emails from these ${label}${values.size === 1 ? "" : "s"} may auto-download allowed attachments. No attachments will download immediately.\n\n${summary}${values.size > 8 ? ", ..." : ""}`,
       );
       if (!confirmed) return;
+    }
+    if (action.startsWith("ignore_")) {
+      const values = records.filter(record => selectedQueueRecordIds.has(record.id)).map(record => {
+        const evidence = getManualInboundEvidence(record);
+        const sender = evidence.senderEmail?.trim().toLowerCase() ?? "";
+        return action === "ignore_domain" ? sender.split("@")[1] ?? "" : action === "ignore_subject" || action === "ignore_sender_subject" ? evidence.subject ?? "" : sender;
+      }).filter(Boolean);
+      setIgnoreRequest({ action: action as InboundIgnoreRequest["action"], recordIds, affected: [...new Set(values)], scope: action.replaceAll("_", " "), bulk: true });
+      return;
     }
     const note = window.prompt(`Optional note for ${recordIds.length} selected inbound record(s):`);
     if (note === null) return;
@@ -9914,7 +9962,7 @@ export default function InboundOrdersPage() {
             </Button>
           </div>
         </div>
-        {!inboundEmailFeatureDisabled && <InboundEmailImportStatus onOpenRecord={setSelectedId} />}
+        <InboundWorkspaceStatus importEnabled={!inboundEmailFeatureDisabled} recordId={selectedRecord?.sourceType === "email" && !selectedRecord.createdOrderId && !selectedRecord.createdQuoteId && !inboundEmailFeatureDisabled ? selectedRecord.id : null} onOpenRecord={setSelectedId} />
       {parsingRecordId && <div role="status" className="my-2 flex shrink-0 items-center gap-3 rounded-md border border-border bg-background px-3 py-2 text-sm text-foreground">
         <span>Parsing available source evidence (up to 2 minutes). Existing staff edits are retained.</span>
         <Button type="button" variant="outline" size="sm" onClick={() => parseControllerRef.current?.abort()}>Cancel Parse</Button>
@@ -9922,8 +9970,6 @@ export default function InboundOrdersPage() {
         {parseMutation.isError && parseMutation.variables === selectedId && !parsingRecordId && <div role="alert" className="my-2 shrink-0 rounded-md border border-red-500/40 bg-red-50 px-3 py-2 text-sm text-red-900 dark:bg-red-950 dark:text-red-100">
           <strong>Parse needs attention. </strong>{operatorSafeParseErrorMessage(parseMutation.error as Error)}
         </div>}
-        <InboundGmailAcknowledgementStatus onOpenRecord={setSelectedId} />
-        {selectedRecord?.sourceType === "email" && !selectedRecord.createdOrderId && !selectedRecord.createdQuoteId && !inboundEmailFeatureDisabled && <InboundEmailProcessingStatus key={selectedRecord.id} recordId={selectedRecord.id} />}
         {selectedRecord && <InboundAccountabilityNotice record={selectedRecord} />}
         {pageError && (
           <Alert variant="destructive" className="mt-3">
@@ -10810,6 +10856,12 @@ export default function InboundOrdersPage() {
       </Dialog>
         </>
       )}
+      <InboundIgnoreDialog request={ignoreRequest} busy={ignoreInboundOrderMutation.isPending || bulkQueueActionMutation.isPending} onClose={() => setIgnoreRequest(null)} onApply={note => {
+        if (!ignoreRequest) return;
+        if (ignoreRequest.bulk) bulkQueueActionMutation.mutate({ recordIds: ignoreRequest.recordIds, action: ignoreRequest.action, note });
+        else ignoreInboundOrderMutation.mutate({ recordId: ignoreRequest.recordIds[0], action: ignoreRequest.action, note });
+        setIgnoreRequest(null);
+      }} />
     </div>
   );
 }

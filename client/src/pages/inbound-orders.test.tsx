@@ -30,7 +30,7 @@ jest.mock("pdfjs-dist/legacy/build/pdf.mjs", () => ({
   getDocument: mockPdfGetDocument,
 }));
 
-import InboundOrdersPage, { operatorSafeParseErrorMessage } from "./inbound-orders";
+import InboundOrdersPage, { operatorSafeParseErrorMessage, sanitizeEmailHtml } from "./inbound-orders";
 jest.mock("@/components/inbound/InboundEmailProcessingStatus", () => ({ InboundEmailProcessingStatus: () => null }));
 import { apiFetch } from "@/lib/queryClient";
 
@@ -43,6 +43,19 @@ describe("operatorSafeParseErrorMessage", () => {
     expect(operatorSafeParseErrorMessage(new Error("Parse completed, but review draft persistence failed: recentProducts[1].label: String must contain at most 255 characters")))
       .toBe("Parse could not save the review draft. Please retry.");
   });
+});
+
+test("email HTML keeps a synthetic four-row table while removing active and remote content", () => {
+  const html = `<table style="border-collapse:collapse;background-color:#eeeeee"><tbody>${[600, 300, 550, 250].map(quantity =>
+    `<tr><td style="border:1px solid #888;padding:5px;color:red">${quantity}</td><td style="border:1px solid #888;padding:5px">Vinyl</td><td style="border:1px solid #888;padding:5px">Description ${quantity}</td></tr>`).join("")}</tbody></table><p style="color:#2468a0">Signature</p><img src="https://example.invalid/tracker.png"><script>alert(1)</script><a href="javascript:alert(2)">unsafe</a>`;
+  const document = new DOMParser().parseFromString(sanitizeEmailHtml(html), "text/html");
+  expect(Array.from(document.querySelectorAll('tr')).map(row => row.cells[0].textContent)).toEqual(['600', '300', '550', '250']);
+  expect(document.querySelectorAll('td')[0].getAttribute('style')).toContain('border: 1px solid #888');
+  expect(document.querySelectorAll('td')[0].getAttribute('style')).toContain('color: red');
+  expect(document.querySelector('p')?.getAttribute('style')).toContain('color: rgb(36, 104, 160)');
+  expect(document.querySelector('img')?.hasAttribute('src')).toBe(false);
+  expect(document.querySelector('script')).toBeNull();
+  expect(document.querySelector('a')?.hasAttribute('href')).toBe(false);
 });
 
 jest.mock("@/components/ui/alert", () => ({
@@ -1564,17 +1577,15 @@ describe("InboundOrdersPage", () => {
     renderPage();
     await waitForText("Operational View");
     await waitForText("Source Documents");
-    await waitForText("Plain fallback should not be primary when HTML exists.");
+    await waitForCondition(() => Boolean(container.querySelector('iframe[title="Original email HTML"]')), "HTML email shown by default");
     await waitForText("PO candidate");
     await waitForText("Artwork candidate");
     await waitForText("Offset House Visual PO.pdf");
     expect(container.textContent).toContain("Metadata only");
     expect(container.textContent).not.toContain("Status: Quarantined");
     expect(container.textContent).toContain("File unavailable: Attachment download failed: Gmail attachment unavailable");
-    expect(container.textContent).toContain("orders@printer.test");
-    expect(container.textContent).toContain("csr@printer.test");
 
-    const emailPanel = container.querySelector("[data-testid='inbound-operational-email-panel']") as HTMLElement;
+    const emailPanel = container.querySelector("[data-testid='clean-source-documents']") as HTMLElement;
     expect(emailPanel).toBeTruthy();
     const originalHtmlButton = Array.from(emailPanel.querySelectorAll("button")).find((button) => button.textContent === "Original HTML") as HTMLButtonElement;
     expect(originalHtmlButton).toBeTruthy();
@@ -1588,7 +1599,7 @@ describe("InboundOrdersPage", () => {
     expect(emailPanel.innerHTML).not.toContain("<script");
     expect(emailPanel.innerHTML).not.toContain("onerror");
     expect(emailPanel.innerHTML).not.toContain("https://tracker.test");
-    expect(emailPanel.querySelectorAll("a[href*='/api/inbound-orders/inbound_1/files/']").length).toBeGreaterThan(0);
+    expect(emailPanel.textContent).toContain("artwork.pdf");
 
     const debugButton = Array.from(container.querySelectorAll("button")).find((button) => button.textContent?.includes("Debug View")) as HTMLButtonElement;
     act(() => {
@@ -2299,7 +2310,7 @@ describe("InboundOrdersPage", () => {
     await act(async () => { Simulate.change(input); });
     const role = panel.querySelector("select") as HTMLSelectElement;
     await act(async () => { role.value = "po"; Simulate.change(role); });
-    await act(async () => { Simulate.click(Array.from(panel.querySelectorAll("button")).find((button) => button.textContent?.includes("Upload to inbound")) as HTMLButtonElement); });
+    await act(async () => { Simulate.click(Array.from(panel.querySelectorAll("button")).find((button) => button.textContent?.includes("Upload selected files to inbound request")) as HTMLButtonElement); });
     await waitForCondition(() => uploadBody !== null, "extracted upload request");
     expect(uploadBody).toMatchObject({ expectedEvidenceFingerprint: "v1:initial", filename: "PO.pdf", role: "po" });
     await waitForText("PO.pdf");
@@ -2927,7 +2938,6 @@ describe("InboundOrdersPage", () => {
     });
     const rows = [trusted, untrusted];
     let bulkBody: any = null;
-    const promptSpy = jest.spyOn(window, "prompt").mockReturnValue("clean bulk note");
 
     apiFetchMock.mockImplementation(async (url: any, options?: any) => {
       const path = String(url);
@@ -2949,7 +2959,6 @@ describe("InboundOrdersPage", () => {
       return jsonResponse({ message: `Unexpected URL ${path}` }, false, 500);
     });
 
-    try {
       renderPage();
       await waitForText("Clean View");
       const cleanButton = Array.from(container.querySelectorAll("button")).find((button) => button.textContent?.includes("Clean View")) as HTMLButtonElement;
@@ -2976,15 +2985,16 @@ describe("InboundOrdersPage", () => {
       await act(async () => {
         Simulate.click(ignoreOnceButton);
       });
+      expect(document.body.textContent).toContain('Ignore inbound email');
+      const dialog = document.body.querySelector('[role="dialog"]') as HTMLElement;
+      expect(dialog.textContent).toContain('untrusted-bulk@example.net');
+      await act(async () => { Simulate.click(Array.from(dialog.querySelectorAll('button')).find(button => button.textContent === 'Apply ignore rule') as HTMLButtonElement); });
       await waitForCondition(() => Boolean(bulkBody), "clean bulk action submitted");
       expect(bulkBody).toMatchObject({
         action: "ignore_once",
-        note: "clean bulk note",
+        note: "Spam / marketing",
         recordIds: ["untrusted_bulk_clean"],
       });
-    } finally {
-      promptSpy.mockRestore();
-    }
   });
 
   test("updates Clean View completion checklist as line item fields are resolved", async () => {
