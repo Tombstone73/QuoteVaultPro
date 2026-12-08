@@ -7692,7 +7692,10 @@ export const insertPurchaseOrderSchema = z.object({
   expectedDate: purchaseOrderDateSchema.nullable().optional(),
   notes: z.string().nullable().optional(),
   paymentTerms: z.string().refine(value => purchasePaymentTerms.some(term => term.value === value), "Invalid payment terms.").nullable().optional(),
-  paymentMethod: z.string().refine(value => purchasePaymentMethods.some(method => method.id === value), "Invalid payment method.").nullable().optional(),
+  paymentMethod: z.string().refine(value => purchasePaymentMethods.some(method => method.id === value), {
+    message: 'Invalid payment method.',
+    params: { staffInputGuidance: `Use one of: ${purchasePaymentMethods.map(method => method.id).join(', ')}; or omit paymentMethod when it is not established.` },
+  }).nullable().optional(),
   paymentInstructions: z.string().max(2000).nullable().optional(),
   shippingTotal: purchaseChargeAmount.optional(),
   taxTotal: purchaseChargeAmount.optional(),
@@ -7708,7 +7711,10 @@ export const updatePurchaseOrderSchema = insertPurchaseOrderSchema.partial().ext
 export type InsertPurchaseOrder = z.infer<typeof insertPurchaseOrderSchema>;
 // Only a linked vendor-document draft can carry this source-specific provenance.
 export const vendorDocumentDraftSchema = insertPurchaseOrderSchema.extend({ expectedTaxProvisional: z.literal(true).optional() })
-  .refine(data => !data.expectedTaxProvisional || (data.taxTotal != null && Number(data.taxTotal) === 0), 'Provisional expected tax must be zero.');
+  .refine(data => !data.expectedTaxProvisional || (data.taxTotal != null && Number(data.taxTotal) === 0), {
+    message: 'Provisional expected tax must be zero.',
+    params: { staffInputGuidance: 'When expectedTaxProvisional is true, set taxTotal to 0. Otherwise omit both fields if tax was not supplied.' },
+  });
 export type VendorDocumentDraft = z.infer<typeof vendorDocumentDraftSchema>;
 export type UpdatePurchaseOrder = z.infer<typeof updatePurchaseOrderSchema>;
 

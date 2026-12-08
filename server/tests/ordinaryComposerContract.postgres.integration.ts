@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import express from 'express';
 import request from 'supertest';
+import { PDFDocument, StandardFonts } from 'pdf-lib';
 import { and, eq } from 'drizzle-orm';
 import * as s from '@shared/schema';
 import { db, pool } from '../db';
@@ -833,6 +834,65 @@ test('composer contract: selected conversation original becomes a tracking draft
   } finally {
     if (prior === undefined) delete process.env.FILE_STORAGE_ROOT; else process.env.FILE_STORAGE_ROOT = prior;
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('existing chat prepares a newly attached confirmation after a rejected argument without guessing tax or recording payment', async () => {
+  const url = await conversation(), conversationId = url.split('/').at(-1)!;
+  decide = async () => ({kind:'complete',response:'We were discussing unrelated vinyl materials.'});
+  await request(app).post(`${url}/turns`).set(signed()).send({context,message:'Tell me about vinyl materials.',clientRequestId:randomUUID()}).expect(201);
+  const [vendor] = await db.insert(s.vendors).values({organizationId:org,name:'Fixture Supply'}).returning();
+  const [material] = await db.insert(s.materials).values({organizationId:org,name:'Clear fixture sheet',sku:randomUUID(),vendorSku:'UB8412W',type:'sheet',
+    inventoryUnit:'each',costPerUnit:'86.89',vendorCostUnit:'sheet',inventoryUnitsPerPurchaseUnit:'1',stockQuantity:'0',preferredVendorId:vendor.id}).returning();
+  const pdf=await PDFDocument.create(),page=pdf.addPage(),font=await pdf.embedFont(StandardFonts.Helvetica);
+  page.drawText('Order Confirmation #36381989\nFixture Supply\nUB8412W Clear fixture sheet 3 @ $86.89 = $260.67\nShipping $0.00\nTax not supplied', {x:40,y:700,font,size:12});
+  const bytes=Buffer.from(await pdf.save()),sha256=createHash('sha256').update(bytes).digest('hex');
+  const sourceId=randomUUID(),fileId=randomUUID(),root=await mkdtemp(path.join(tmpdir(),'ph-po-prepare-')),storageKey=`confirmation-${randomUUID()}.pdf`;
+  const prior=process.env.FILE_STORAGE_ROOT;
+  process.env.FILE_STORAGE_ROOT=root;
+  try {
+    await writeFile(path.join(root,storageKey),bytes);
+    const [provider]=await db.insert(s.storageProviderConfigs).values({organizationId:org,providerType:'local_filesystem',role:'canonical',displayName:'PO fixture',status:'validated',configJson:{}}).returning();
+    await db.insert(s.fileRecords).values({id:fileId,organizationId:org,originalFilename:'vendor order 12-3-26.pdf',mimeType:'application/pdf',sizeBytes:bytes.length,checksum:sha256,lifecycleState:'stored_hot',createdByUserId:actor});
+    await db.insert(s.storagePlacements).values({fileRecordId:fileId,providerConfigId:provider.id,localPathRef:storageKey,sizeBytes:bytes.length});
+    await db.insert(s.aiMessageAttachments).values({id:sourceId,orgId:org,conversationId,uploadedByUserId:actor,fileRecordId:fileId,originalFilename:'vendor order 12-3-26.pdf',mimeType:'application/pdf',sizeBytes:bytes.length});
+    let step=0;
+    decide=async input=>{
+      expect(input.activeAttachmentIds).toEqual([sourceId]);
+      if(step++===0) return dispatch('attachments.inspect',{attachmentId:sourceId});
+      if(step===2) {
+        expect(JSON.stringify(input.observations.at(-1)?.result?.data)).toContain('36381989');
+        return dispatch('purchase_orders.material_options',{search:'UB8412W'});
+      }
+      if(step===3) {
+        expect(input.observations.at(-1)?.result?.data).toMatchObject({materials:[expect.objectContaining({id:material.id,vendorSku:'UB8412W'})]});
+        return dispatch('purchase_orders.apply_vendor_document',{sourceId,vendorId:vendor.id,invoiceRef:'36381989',documentType:'order_confirmation',documentDate:null,
+          target:{kind:'draft',data:{vendorId:vendor.id,issueDate:'2026-12-08',paymentMethod:'card from source',taxTotal:null,shippingTotal:'0.00',
+            lineItems:[{materialId:material.id,description:'Clear fixture sheet',vendorSku:'UB8412W',quantityOrdered:'3',unitCost:'86.89'}]}}});
+      }
+      expect(input.observations.at(-1)).toMatchObject({status:'rejected',inputIssues:expect.arrayContaining([expect.objectContaining({path:'target.data.taxTotal'})])});
+      return dispatch('purchase_orders.apply_vendor_document',{sourceId,vendorId:vendor.id,invoiceRef:'36381989',documentType:'order_confirmation',documentDate:null,
+        target:{kind:'draft',data:{vendorId:vendor.id,issueDate:'2026-12-08',shippingTotal:'0.00',
+          lineItems:[{materialId:material.id,description:'Clear fixture sheet',vendorSku:'UB8412W',quantityOrdered:'3',unitCost:'86.89'}]}}});
+    };
+    const turn=await request(app).post(`${url}/turns`).set(signed()).send({context,message:'I need this PO added',attachmentIds:[sourceId],clientRequestId:randomUUID()}).expect(201);
+    const card=turn.body.data.message.structuredCards.find((item:{kind:string})=>item.kind==='action_proposal');
+    if(!card) throw new Error(JSON.stringify({step,content:turn.body.data.message.content,cards:turn.body.data.message.structuredCards}));
+    expect({step,content:turn.body.data.message.content,proposal:card?.proposal}).toMatchObject({step:4,proposal:{operation:'purchase_orders.apply_vendor_document'}});
+    const snapshot=card.proposal.snapshot;
+    expect(snapshot.input).toMatchObject({sourceId,vendorId:vendor.id,invoiceRef:'36381989',documentDate:null,
+      target:{data:{lineItems:[{materialId:material.id,quantityOrdered:'3',unitCost:'86.89'}]}}});
+    expect(snapshot.input.target.data.taxTotal).toBeUndefined();
+    expect(snapshot.input.target.data.paymentMethod).toBeUndefined();
+    expect(snapshot.preview.details.accounting).toMatchObject({subtotal:'260.67',shippingTotal:'0.00',taxTotal:null,savedTaxTotal:'0'});
+    expect(await db.select().from(s.purchaseOrders).where(eq(s.purchaseOrders.vendorId,vendor.id))).toHaveLength(0);
+    expect(await db.select().from(s.purchaseOrderPayments).where(eq(s.purchaseOrderPayments.organizationId,org))).toHaveLength(0);
+    const reopened=(await request(app).get(url).set(signed()).expect(200)).body.data.messages.at(-1);
+    expect(reopened.structuredCards).toContainEqual(card);
+    expect(reopened.content).toContain('Tax: Not supplied');
+  } finally {
+    if(prior===undefined) delete process.env.FILE_STORAGE_ROOT; else process.env.FILE_STORAGE_ROOT=prior;
+    await rm(root,{recursive:true,force:true});
   }
 });
 

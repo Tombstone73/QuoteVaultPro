@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { materials, purchaseOrders, vendorDocumentDraftSchema, vendors } from '@shared/schema';
 import { reviewedPurchaseMaterialSchema } from '@shared/vendorDocumentReview';
 import { normalizeMaterialUnit } from '@shared/materialUnits';
+import { purchasePaymentMethods } from '@shared/purchaseOrderWorkflow';
 import { AccountingRepository } from '../../storage/accounting.repo';
 import { hasAdminOrOwnerOperationalRole } from '@shared/roleAccess';
 import { db } from '../../db';
@@ -74,8 +75,15 @@ export function registerVendorDocumentOperation(registry:StaffOperationRegistry,
   for (const separate of [false,true]) {
     const mode=separate?'separate':'review';
     const preview=async(a:Actor,i:z.output<typeof input>,tx?:Tx,legacy=false)=>{const {details,save}=await prepare(a,i,separate,tx,legacy);if(tx&&!legacy)checked.set(tx,{key:mode+cacheKey(a,i),save});return {summary:(details.identity.status==='duplicate'?'Return the existing document link':i.target.kind==='draft'?'Create a tracking draft with this original':'Attach this original to the selected purchase order')+'. No issue, receipt or payment.',details,revision:details.source.sha256};};
-    registry.register(defineStaffProtected({id:separate?'purchase_orders.separate_vendor_draft':'purchase_orders.apply_vendor_document',version:separate?'1':'2',description:separate?'Create a separate tracking draft despite existing POs for the vendor. Requires human confirmation.':'Review an original vendor document for a tracking draft or an existing PO. Omit materialId for a free-text line.',
-     inputGuidance:{'target.data.lineItems[].quantityOrdered':'Positive decimal quantity with up to two fractional digits.'},
+    registry.register(defineStaffProtected({id:separate?'purchase_orders.separate_vendor_draft':'purchase_orders.apply_vendor_document',version:separate?'1':'2',description:separate?'Create a separate tracking draft despite existing POs for the vendor. Requires human confirmation.':'Prepare GO review of a vendor original for draft or existing PO. Unknown tax: omit taxTotal. Payment/job link optional. Omit materialId for free-text lines.',
+     inputGuidance:{
+       'target.data.lineItems[].quantityOrdered':'Positive decimal quantity with up to two fractional digits.',
+       'target.data.taxTotal':'Omit when the document does not supply tax; do not use zero for an unknown amount. Set expectedTaxProvisional only when intentionally estimating a zero-tax tracking total.',
+       'target.data.paymentMethod':`Optional. Omit unless the document or user establishes one of: ${purchasePaymentMethods.map(method=>method.id).join(', ')}. Card details are evidence, not a recorded payment.`,
+       'target.data.relatedOrderId':'Optional. Omit unless an authorized order match is established.',
+       'target.data.issueDate':'Required tracking draft issue date. Use a verified source date when available; otherwise use the current date for the draft and leave documentDate null. A filename date is not verified.',
+       documentDate:'The date printed on the source document, or null when unverified. A date inferred only from its filename is not a verified document date.',
+     },
     ...(!separate && {historicalPreviews:{'1':(a:Actor,i:z.output<typeof input>)=>preview(a,i,undefined,true)}}),
     ...(separate && {humanChallenge:{kind:'type_phrase' as const,phrase:'CREATE SEPARATE DRAFT'}}),input:separate?input.omit({separateDraftConfirmed:true}):input,transports:[{method:'POST',path:'/api/purchase-orders/vendor-documents'+(separate?'/separate':'')}],effects:['vendor_document.attach_original','purchase_order.create_only_if_draft_target'],
      choices:async(a:Actor)=>{

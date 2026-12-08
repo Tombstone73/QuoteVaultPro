@@ -78,11 +78,44 @@ test('native vendor draft choices and nested rejection reach DeepSeek without ru
   const [contract,rejection]=await capture(staff,[inspect(operation),dispatch(operation,{sourceId:'fixture-original',vendorId:'vendor-fixture',invoiceRef:'fixture-ref',
     target:{kind:'draft',data:{vendorId:'vendor-fixture',issueDate:'2026-12-07',lineItems:[{description:'Fixture line',quantityOrdered:0,unitCost:3}]}}})]);
   expect(contract.data.evidenceOmitted).toBeUndefined();
-  expect(contract.data.inputGuidance).toEqual({'target.data.lineItems[].quantityOrdered':'Positive decimal quantity with up to two fractional digits.'});
+  expect(contract.data.inputGuidance).toMatchObject({
+    'target.data.lineItems[].quantityOrdered':'Positive decimal quantity with up to two fractional digits.',
+    'target.data.taxTotal':expect.stringContaining('Omit when the document does not supply tax'),
+    'target.data.paymentMethod':expect.stringContaining('Omit unless the document or user establishes'),
+    'target.data.relatedOrderId':expect.stringContaining('Optional'),
+    'target.data.issueDate':expect.stringContaining('tracking draft'),
+    documentDate:expect.stringContaining('filename'),
+  });
   expect(contract.data).toMatchObject({confirmation:'GO after review',choices:{vendorId:{lookup:'vendors.search'},
     'target.data.lineItems[].materialId':{lookup:'purchase_orders.material_options'},'target.purchaseOrderId':{lookup:'purchase_orders.search'}}});
   expect(rejection).toMatchObject({status:'rejected',inputIssues:[{path:'target.data.lineItems.0.quantityOrdered',code:'custom',reason:'Quantity must be positive.'}]});
   expect(original).not.toHaveBeenCalled();
+});
+
+test('native provisional-tax rejection explains the nested condition on the DeepSeek wire',async()=>{
+  const staff=registry();
+  const original=jest.fn(async()=>{throw Error('Must not resolve the original on invalid input');});
+  registerVendorDocumentOperation(staff,original);
+  const [rejection]=await capture(staff,[dispatch('purchase_orders.apply_vendor_document',{
+    sourceId:'fixture-original',vendorId:'vendor-fixture',invoiceRef:'fixture-ref',documentType:'order_confirmation',
+    target:{kind:'draft',data:{vendorId:'vendor-fixture',issueDate:'2026-12-08',expectedTaxProvisional:true,
+      lineItems:[{description:'Fixture line',quantityOrdered:3,unitCost:'86.89'}]}},
+  })]);
+  expect(rejection).toMatchObject({status:'rejected',inputIssues:[{path:'target.data',code:'custom',
+    reason:expect.stringContaining('set taxTotal to 0')}]});
+  expect(original).not.toHaveBeenCalled();
+});
+
+test('native payment-method rejection provides valid choices without asking for a method',async()=>{
+  const staff=registry();
+  registerVendorDocumentOperation(staff,async()=>{throw Error('Must not resolve the original on invalid input');});
+  const [rejection]=await capture(staff,[dispatch('purchase_orders.apply_vendor_document',{
+    sourceId:'fixture-original',vendorId:'vendor-fixture',invoiceRef:'fixture-ref',
+    target:{kind:'draft',data:{vendorId:'vendor-fixture',issueDate:'2026-12-08',paymentMethod:'card details from PDF',
+      lineItems:[{description:'Fixture line',quantityOrdered:3,unitCost:'86.89'}]}},
+  })]);
+  expect(rejection).toMatchObject({status:'rejected',inputIssues:expect.arrayContaining([{path:'target.data.paymentMethod',code:'custom',
+    reason:expect.stringContaining('omit paymentMethod')}])});
 });
 
 test('unrelated protected operation advertises enum choices and returns safe validation reasons on the same wire',async()=>{
