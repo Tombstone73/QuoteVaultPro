@@ -27,16 +27,17 @@ export function TitanTableContainer({ children, className }: TitanTableContainer
 // TABLE
 // ============================================================
 
-interface TitanTableProps extends React.TableHTMLAttributes<HTMLTableElement> {}
+interface TitanTableProps extends React.TableHTMLAttributes<HTMLTableElement> {
+  scrollInParent?: boolean;
+}
 
-export function TitanTable({ children, className, ...props }: TitanTableProps) {
-  return (
-    <div className="overflow-x-auto">
-      <table className={cn("w-full", className)} {...props}>
-        {children}
-      </table>
-    </div>
+export function TitanTable({ children, className, scrollInParent, ...props }: TitanTableProps) {
+  const table = (
+    <table className={cn("w-full", className)} {...props}>
+      {children}
+    </table>
   );
+  return scrollInParent ? table : <div className="overflow-x-auto">{table}</div>;
 }
 
 // ============================================================

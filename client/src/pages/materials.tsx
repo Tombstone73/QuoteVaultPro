@@ -805,9 +805,10 @@ export default function MaterialsListPage() {
             {revealMatchingVariants && <span className="text-xs text-titan-text-muted">{countMode ? "Variants are visible while editing inventory." : "Matching variants are visible while filtering."}</span>}
           </div>
         )}
-        <TitanTableContainer>
-          <TitanTable>
-            <TitanTableHeader>
+        {/* The workspace scrolls both axes so this header can stick under the navigation. */}
+        <TitanTableContainer className="w-fit min-w-full overflow-visible">
+          <TitanTable scrollInParent>
+            <TitanTableHeader className="sticky top-0 z-10 shadow-[0_1px_0_hsl(var(--border))]">
               <TitanTableRow>
                 {visibleColumns.map((col) => (
                   <TitanTableHead
