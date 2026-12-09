@@ -1,3 +1,4 @@
+import { scheduleDirectPrintWake } from './scheduleDirectPrintWake';
 import { createHash } from 'node:crypto';
 import { and, eq } from 'drizzle-orm';
 import { z } from 'zod';
@@ -71,7 +72,7 @@ export function registerReviewedDirectPrint(registry: StaffOperationRegistry) {
       preview: async (a,i,tx) => { const value=await freeze(tx ?? db,a.organizationId,i); if(tx)confirmed.set(tx,{binding:printDigest([a.organizationId,a.userId,i]),value}); const {p,dest,digest}=value; return { revision: printDigest([dest,digest]), summary:`Print ${p.copies ?? 1} ${p.type} on ${dest.name}`, details:{ ...p.review, destination:dest, documentHash:digest, copies:p.copies ?? 1 } }; },
       execute: async (a,i,tx) => {
         const where = and(eq(directPrintJobs.organizationId,a.organizationId),eq(directPrintJobs.requestKey,i.requestKey)), request = printDigest([id,i]);
-        const receipt = (job: Job | undefined, duplicate: boolean) => { const seal=job?.printContext?.reviewedPrint as {request?:string;type?:string}|undefined; if (!job || job.createdByUserId !== a.userId || seal?.request !== request || seal.type!==job.documentType) throw new StaffOperationError(409,'Key belongs to another print request.'); return { id:job.id,status:job.status,duplicate,durablyQueued:true,lastError:job.lastError,wake:{status:'not_published',attempts:0} }; };
+        const receipt = (job: Job | undefined, duplicate: boolean) => { const seal=job?.printContext?.reviewedPrint as {request?:string;type?:string}|undefined; if (!job || job.createdByUserId !== a.userId || seal?.request !== request || seal.type!==job.documentType) throw new StaffOperationError(409,'Key belongs to another print request.'); return { id:job.id,status:job.status,duplicate,durablyQueued:true,lastError:job.lastError,wake:scheduleDirectPrintWake(job) }; };
         const [old] = await tx.select().from(directPrintJobs).where(where); if (old) return receipt(old,true);
         const cached=confirmed.get(tx); confirmed.delete(tx);
         const {p,dest,payload,digest} = cached?.binding===printDigest([a.organizationId,a.userId,i])?cached.value:await freeze(tx,a.organizationId,i);

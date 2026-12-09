@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, expect, test } from '@jest/globals';
+import { afterAll, beforeAll, expect, jest, test } from '@jest/globals';
 import { randomUUID, createHash } from 'node:crypto';
 import express from 'express';
 import { readFileSync } from 'node:fs';
@@ -7,7 +7,7 @@ import { registerFulfillmentRoutes } from '../routes/fulfillment.routes';
 import request from 'supertest';
 import { eq } from 'drizzle-orm';
 import { db, pool } from '../db';
-import { localBridgeAgents, organizations, printerProfiles, directPrintJobs, shipments, shipmentPackages, upsShipmentRateQuotes, upsLabelPurchases, upsPackageLabels } from '@shared/schema';
+import { localBridgeAgents, organizations, users, printerProfiles, directPrintJobs, shipments, shipmentPackages, upsShipmentRateQuotes, upsLabelPurchases, upsPackageLabels } from '@shared/schema';
 import sharp from 'sharp';
 import { registerPrinterProfileRoutes } from '../routes/printerProfiles.routes';
 import { registerLocalBridgeRoutes } from '../routes/localBridge.routes';
@@ -129,4 +129,45 @@ test('claimed UPS source accepts padded carrier canvas without altering source i
   expect((await request(app).get(`/api/local-bridge/direct-print/jobs/${job.id}/document`).auth(otherToken,{type:'bearer'})).status).toBe(404);
   expect((await db.select().from(upsPackageLabels).where(eq(upsPackageLabels.id,label.id)))[0].labelBytes).toEqual(original);
   expect((await db.select().from(directPrintJobs).where(eq(directPrintJobs.id,job.id)))[0]).toMatchObject({status:'claimed',submittedAt:null,attempts:1});
+});
+
+test('profile tests and Quick Notes wake only the paired agent after the durable job commits', async () => {
+  const queue='Synthetic PDF queue';
+  await db.insert(users).values({id:'test-staff',email:'print-test@example.invalid'}).onConflictDoNothing();
+  await request(app).post('/api/local-bridge/heartbeat').auth(token,{type:'bearer'})
+    .send({agentVersion:'1.0.29',windowsQueues:[queue]}).expect(200);
+  const [profile]=await db.insert(printerProfiles).values({organizationId:org,displayName:queue,windowsQueueName:queue,
+    printerType:'production_ticket',supportedDocuments:['quick_note'],printAgentId:agentId,isActive:true}).returning();
+  const names=['SUPABASE_URL','SUPABASE_PUBLISHABLE_KEY','SUPABASE_SERVICE_ROLE_KEY'] as const;
+  const previous=names.map(name=>process.env[name]);
+  let key=randomUUID();
+  const seen:string[]=[];
+  const broadcast=jest.spyOn(globalThis,'fetch').mockImplementation(async(url)=>{
+    expect(String(url)).toContain(encodeURIComponent('printershero:traveler-wake:'+hash(token)));
+    // A separate database connection is what the waking agent will see.
+    const [committed]=await db.select().from(directPrintJobs).where(eq(directPrintJobs.requestKey,key));
+    if(committed?.status==='queued') seen.push(committed.id);
+    return new Response(null,{status:202});
+  });
+  try {
+    [process.env.SUPABASE_URL,process.env.SUPABASE_PUBLISHABLE_KEY,process.env.SUPABASE_SERVICE_ROLE_KEY]=['https://wake.invalid','fixture','fixture'];
+    for(const type of ['profile_test','quick_note']) {
+      key=randomUUID();
+      const submit=()=>type==='profile_test'
+        ? request(app).post('/api/printer-profiles/'+profile.id+'/test-print').set('x-staff','admin').set('Idempotency-Key',key).send({})
+        : request(app).post('/api/direct-print/quick-note').set('x-staff','admin').send({destinationId:profile.id,note:'Fixture',copies:1,requestKey:key});
+      const job=(await submit().expect(202)).body.data;
+      expect(job.wake).toEqual({status:'published',attempts:1});
+      expect(seen.at(-1)).toBe(job.id);
+      expect((await submit().expect(200)).body.data).toMatchObject({id:job.id,duplicate:true});
+      await request(app).post('/api/local-bridge/direct-print/jobs/'+job.id+'/claim').auth(token,{type:'bearer'}).send({}).expect(200);
+      await request(app).post('/api/local-bridge/direct-print/jobs/'+job.id+'/submitted').auth(token,{type:'bearer'}).send({}).expect(200);
+      const count=broadcast.mock.calls.length;
+      expect((await submit().expect(200)).body.data.wake.attempts).toBe(0);
+      expect(broadcast.mock.calls.length).toBe(count);
+    }
+  } finally {
+    broadcast.mockRestore();
+    names.forEach((name,i)=>{if(previous[i]===undefined)delete process.env[name];else process.env[name]=previous[i];});
+  }
 });
