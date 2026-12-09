@@ -542,9 +542,9 @@ export class AssistantService {
     if (!failed) {
       for (const observation of [...run.observations].reverse()) {
         if (observation.toolName !== 'orders.compareCustomerPrices' || observation.status !== 'succeeded') continue;
-        const report = observation.result?.data as {orderKey:string;poNumber?:string;customerId?:string;header:{printedTotalCents:number|null}; lines:{source:{number:number};configuration:unknown; revision:string; differenceCents:number|null; notice:string}[]};
+        const report = observation.result?.data as {orderKey:string;poNumber?:string;customerId?:string;entryHeader:unknown;requestId?:string;header:{printedTotalCents:number|null}; lines:{source:{number:number};configuration:unknown; revision:string; resolution?:unknown;catalogTotalCents:number;customerTotalCents:number|null;differenceCents:number|null; notice:string}[]};
         if(report?.lines) evidence.observations.push({toolName:'orders.compareCustomerPrices',capturedAt:new Date().toISOString(),
-          data:{poNumber:report.poNumber,customerId:report.customerId,lines:report.lines.map(l=>({poLine:l.source,configuration:l.configuration}))}});
+          data:{orderKey:report.orderKey,poNumber:report.poNumber,customerId:report.customerId,header:report.entryHeader,requestId:report.requestId,lines:report.lines.map(l=>({poLine:l.source,configuration:l.configuration,revision:l.revision,resolution:l.resolution,catalogTotalCents:l.catalogTotalCents,customerTotalCents:l.customerTotalCents}))}});
 
         for (const line of (report?.lines ?? []).slice().sort((a,b)=>Math.abs(b.differenceCents ?? 0)-Math.abs(a.differenceCents ?? 0))) {
           const comparisons = evidence.orderPriceComparisons ??= [];
@@ -552,7 +552,7 @@ export class AssistantService {
           if (line.differenceCents) {
             // Only acknowledge a comparison that was actually shown in this conversation.
             if (cards.length >= 20) continue;
-            cards.push({kind:'notice',tone:'warning',title:'Customer PO line '+line.source.number+' price comparison',body:line.notice});
+            cards.push({kind:'notice',tone:'warning',title:'Customer PO line '+line.source.number+' price comparison',detailSummary:'Line '+line.source.number+' calculation · PH $'+(line.catalogTotalCents/100).toFixed(2)+' · PO $'+(line.customerTotalCents!/100).toFixed(2),body:line.notice});
           }
           comparisons.push({orderKey:report.orderKey,line:line.source.number,revision:line.revision,...(report.header.printedTotalCents!=null && {printedTotalCents:report.header.printedTotalCents})});
         }

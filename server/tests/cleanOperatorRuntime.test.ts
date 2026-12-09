@@ -183,3 +183,14 @@ test('configured DeepSeek transport offers the supplied-link reader and returns 
     expect(JSON.stringify(wire.mock.calls[1]?.[1]?.body)).toContain('54 inch public specification');
   } finally {wire.mockRestore();open.mockRestore();}
 });
+
+test('an identical rejected preparation returns the original correction without rerunning the native preview', async () => {
+  const { CleanAssistantOperatorRuntime }=await import('../services/assistant/cleanOperatorRuntime');
+  const execute=jest.fn<AssistantOperatorToolExecutor['execute']>().mockResolvedValue({toolName:'fixture.read',status:'rejected',warning:'Correct line 1.'});
+  const gateway={catalog,execute,initialCatalog:async()=>[{id:'fixture.read',kind:'preparation' as const,description:'Fixture',input:'{}'}]};
+  const run=await new CleanAssistantOperatorRuntime({decide:async({observations})=>observations.length<2
+    ? {kind:'call_tools',calls:[call]} : {kind:'complete',response:observations[1].warning!}},gateway).run(input);
+  expect(execute).toHaveBeenCalledTimes(1);
+  expect(run.response).toContain('Identical preparation already rejected');
+  expect(run.response).toContain('Correct line 1.');
+});

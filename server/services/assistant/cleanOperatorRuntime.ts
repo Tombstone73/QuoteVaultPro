@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import {
   ASSISTANT_OPERATOR_MAX_STEPS, cleanOperatorDecisionSchema, resolveAiOperatorMaxSteps,
   type AssistantOperatorDecisionProvider, type AssistantOperatorObservation, type AssistantOperatorRunResult,
@@ -23,6 +24,8 @@ export class CleanAssistantOperatorRuntime {
     };
     let safeWorkingSummary = input.initialWorkingSummary ?? null;
     const operationCatalog = await this.gateway.initialCatalog?.(trustedContext) ?? [];
+    const preparations = new Set(operationCatalog.filter(op=>op.kind==='preparation').map(op=>op.id));
+    const rejectedPreparations: {args:Record<string,unknown>; observation:Omit<AssistantOperatorObservation,'step'>}[] = [];
     const finish = (status: AssistantOperatorRunResult["status"], response: string, missingInformation: string[] = []): AssistantOperatorRunResult =>
       ({ status, response, missingInformation, observations, safeWorkingSummary, diagnostics });
 
@@ -97,7 +100,15 @@ export class CleanAssistantOperatorRuntime {
         const executionStarted = performance.now();
         let execution: Omit<AssistantOperatorObservation, "step">;
         try {
-          execution = await measureOperatorTool(() => this.gateway.execute({ ...call, context: { ...trustedContext, analysisObservations: observations.slice() } }));
+          const preparing = call.toolName==='application.dispatch' && preparations.has(String(call.arguments.operation));
+          const prior=preparing && rejectedPreparations.find(item=>isDeepStrictEqual(item.args,call.arguments));
+          if(prior) {
+            execution={...prior.observation,warning:'Identical preparation already rejected. Correct the inputs or obtain new evidence. '+(prior.observation.warning ?? '')};
+          } else {
+            execution = await measureOperatorTool(() => this.gateway.execute({ ...call, context: { ...trustedContext, analysisObservations: observations.slice() } }));
+            if(preparing && execution.status==='rejected') rejectedPreparations.push({args:call.arguments,observation:execution});
+            if(call.toolName==='application.dispatch' && !preparing && execution.status==='succeeded') rejectedPreparations.length=0;
+          }
         } catch {
           signal?.throwIfAborted();
           execution = { toolName: call.toolName, status: "failed", warning: "The requested capability was unavailable." };

@@ -638,7 +638,9 @@ export function ResultCards({
     }
     const plan = toAssistantPlanCardModel(card);
     if (plan) return <AssistantPlanCard key={`plan-${plan.id}-${index}`} card={card} context={context} onCancel={onCancelPlan} onConfirm={onConfirmPlan} cancelling={cancellingPlanId === plan.id} confirming={confirmingPlanId === plan.id} />;
-    if (card.kind === "notice") return <p key={index} className="text-sm">{card.body}</p>;
+    if (card.kind === "notice") return card.detailSummary
+      ? <details key={index} className="text-sm"><summary className="cursor-pointer">{card.detailSummary}</summary><p>{card.body}</p></details>
+      : <p key={index} className="text-sm">{card.body}</p>;
     if (card.kind === "tool_status") return <p key={index} className="text-sm">{card.detail || `Lookup: ${card.status.replace(/_/g, " ")}`}</p>;
     if (card.kind === "source") return null;
     if (diagnosticCards.includes(card) || (lookupKinds.has(card.kind) && card.toolStatus && card.toolStatus !== "succeeded")) {

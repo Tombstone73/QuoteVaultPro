@@ -102,6 +102,14 @@ describe("Assistant workspace presentation", () => {
     {description:'Handling service', quantityOrdered:'1', unitCost:'0.0000'},
   ];
   const input = {vendorId:'internal-vendor', sourceId:'internal-file', invoiceRef:'SC-240',documentDate:'2026-11-28',documentType:'order_confirmation',target:{kind:'draft',data:{lineItems:lines,taxTotal:'0',expectedTaxProvisional:true}}};
+  test('keeps a price comparison concise with the calculation available on demand',()=>{
+    const {container,root}=render([{kind:'notice',tone:'warning',title:'PO line 2',detailSummary:'Line 2 calculation · PH $49.75 · PO $93.52',body:'25 sq ft × $1.99'}]);
+    const details=container.querySelector('details')!;
+    expect(details.open).toBe(false);
+    expect(details.querySelector('summary')?.textContent).toContain('$49.75');
+    expect(details.textContent).toContain('25 sq ft');
+    act(()=>root.unmount());
+  });
   const hash = 'f'.repeat(64);
   const fixtures = [
     {operation:'purchase_orders.create',input:{body:{vendorId:'internal-vendor',issueDate:'2026-12-08',notes:'Grimco Order Confirmation #36381989',
@@ -124,6 +132,10 @@ describe("Assistant workspace presentation", () => {
         links:{linkedProductIds:[],ignoredProductIds:[]}},effects:['Create material'],
       expected:['SHOP-FILM','Film Supply','BL-PP541507030','54 in','150 ft','675 sq ft per roll','$238.00 per roll','$0.3526 per sq ft','0 sq ft','https://film.example/product','No product links will be added.'],
       summaryExpected:'Window film'},
+    {operation:'orders.createConfigured',input:{header:{poNumber:'153252'}},summary:'Prepare sales order',
+      details:{customer:{id:'customer',name:'Brainstorm Print'},header:{poNumber:'153252'},printedTotalCents:16250,total:'162.52',
+        lines:[{name:'iDot',quantity:18,dimensions:{widthIn:11,heightIn:17},totalCents:9352,comparison:{source:{width:24,height:36}}}]},
+      effects:['Create a sales order'],expected:['Brainstorm Print','153252','$162.52','$162.50','18','11 × 17 in','24 × 36 in','$93.52','Order lines'],summaryExpected:'Brainstorm Print'},
   ];
   test.each(fixtures)('renders the saved $operation review on preparation and refresh without confirming', async f => {
     const plan = {action:'native.reviewed_operation',operation:f.operation,proposalFingerprint:hash,snapshot:{version:'1',revision:hash,input:f.input,preview:{summary:f.summary,details:f.details},effects:f.effects}};

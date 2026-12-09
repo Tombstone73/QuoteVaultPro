@@ -1071,7 +1071,9 @@ test('ordinary vendor search follow-up retains a delivered historical result', a
 });
 
 test('customer PO comparison, a corrected size and negotiated extended pricing through composer and GO',async()=>{
-  const [customer]=await db.insert(s.customers).values({organizationId:org,companyName:'Variance fixture',creditLimit:'100000',creditLimitConfiguredAt:new Date()}).returning();
+  const {registerProductRoutes}=await import('../routes/products.routes');
+  registerProductRoutes(app,{...guards,requireOrgOwnerAdmin:manager});
+  const [customer]=await db.insert(s.customers).values({organizationId:org,companyName:'Brainstorm Print fixture',isTaxExempt:true,creditLimit:'100000',creditLimitConfiguredAt:new Date()}).returning();
   async function product(name:string, formula:string, perSqftCents:number) {
     const [p]=await db.insert(s.products).values({organizationId:org,name,description:'Synthetic pricing',pricingMode:'area',measurementMode:'dimensions_required',pricingEngine:'pricingFormula',pricingFormula:formula,isTaxable:true}).returning();
     const [tree]=await db.insert(s.pbv2TreeVersions).values({organizationId:org,productId:p.id,status:'ACTIVE',schemaVersion:2,
@@ -1079,22 +1081,29 @@ test('customer PO comparison, a corrected size and negotiated extended pricing t
     await db.update(s.products).set({pbv2ActiveTreeVersionId:tree.id}).where(eq(s.products.id,p.id));
     return p.id;
   }
-  const one=await product('Fixture face','q * 8.25',100);
-  const two=await product('Fixture film','ceil((((w + .25) * (h + .25)) * q) / 144) * p',199);
-  const rush=await product('Fixture rush','q * 25',100);
+  const [contact]=await db.insert(s.customerContacts).values({organizationId:org,customerId:customer.id,firstName:'Order',lastName:'Contact'}).returning();
+  const one=await product('Coroplast','q * 8.25',100);
+  const two=await product('White iDot film','ceil((((w + .25) * (h + .25)) * q) / 144) * p',199);
+  const rush=await product('RUSH','q * 25',100);
   const lines=[{productId:one,quantity:4,width:24,height:36,description:'2 versions, two each',poLine:{number:1,description:'faces',width:24,height:36,quantity:4,price:{basis:'unit',amountCents:1100}}},
     {productId:two,quantity:18,width:24,height:36,description:'2 versions at one, 2 at eight',poLine:{number:2,description:'film',width:24,height:36,quantity:18,price:{basis:'extended',amountCents:9352}}},
     {productId:rush,quantity:1,width:1,height:1,poLine:{number:3,description:'rush',quantity:1,price:{basis:'extended',amountCents:2500}}}];
-  const header={customerId:customer.id,poNumber:randomUUID(),dueDate:'2026-12-10',taxOverrideMode:'exempt',label:'Fixture job'};
+  const header={customerId:customer.id,poNumber:'153252',dueDate:'2026-12-10',label:'Fixture job'};
   const input={requestId:randomUUID(),header,lines,routeAfterSave:'save_only',printedTotalCents:16250,acceptHeaderDifference:true};
   const url=await conversation();
   const send=(message:string)=>request(app).post(url+'/turns').set(signed()).send({context,message,clientRequestId:randomUUID()}).expect(201);
+  decide=async ({observations})=>{
+    if(!observations.length) return dispatch('products.list_catalog',{activeOnly:true});
+    const catalog=JSON.stringify(observations[0].result?.data);
+    return {kind:'complete',response:[one,two,rush].every(id=>catalog.includes(id))?'Matched Coroplast, iDot and RUSH.':'Missing catalog matches.'};
+  };
+  expect((await send('Look up the named stock, including WHITE IDOT.')).body.data.message.content).toContain('Matched Coroplast');
   const reports: any[]=[];
   decide=async({observations})=>{
     if(!observations.length) return dispatch('orders.createConfigured',input);
     if(observations.length===1) {
       expect(observations[0]).toMatchObject({status:'rejected'});
-      return dispatch('orders.compareCustomerPrices',{header,lines,printedTotalCents:16250});
+      return dispatch('orders.compareCustomerPrices',{header:{...header,contactId:contact.id},lines,printedTotalCents:16250});
     }
     const report=observations[1].result?.data as any;
     if(observations.length===2)return dispatch('orders.createConfigured',{...input,lines:lines.map((line,i)=>i>1?line:{
@@ -1138,8 +1147,60 @@ test('customer PO comparison, a corrected size and negotiated extended pricing t
   expect(reports[1]).toMatchObject({source:{width:24,height:36},dimensions:{widthIn:11,heightIn:17},differenceCents:-4377,
     calculation:{finishedSqFtTotal:23.375,rounding:{result:25},inputs:{p:1.99},optionsCents:0}});
   expect([400,409]).toContain((await old.confirm().set(signed())).status);
-  decide=async()=>dispatch('orders.createConfigured',{...input,lines:resolutions()});
-  const revised=await reviewed(url,'Yes, keep the negotiated total of $93.52 on the corrected size.','orders.createConfigured');
+  decide=async({observations})=>{
+    if(!observations.length) return dispatch('orders.pendingEntry',{});
+    const entry=observations[0].result?.data as any;
+    if(observations.length===1) {
+      expect(entry).toMatchObject({status:'compared',header:{customerId:customer.id,contactId:contact.id},printedTotalCents:16250});
+      expect(entry.comparisons.map((c:any)=>c.status)).toEqual(['unchanged','unchanged','unchanged']);
+      expect(entry.lines[1]).toMatchObject({width:11,height:17,quantity:18,poLine:{width:24,height:36}});
+      return dispatch('orders.compareCustomerPrices',{header:entry.header,lines:entry.lines.map((l:any)=>l.poLine.number===1?
+        {...l,resolution:{basis:'customer',reason:'Staff chose $44 for the board'}}:l),alternativesForLine:2,printedTotalCents:entry.printedTotalCents});
+    }
+    const prices=(observations[1].result?.data as any).alternatives;
+    return {kind:'complete',response:'At 11 × 17: $'+(prices.withCatalogCents/100).toFixed(2)+' catalog, $'+(prices.withCustomerCents/100).toFixed(2)+' customer.'};
+  };
+  expect((await send('Give me the short version at both iDot prices.')).body.data.message.content).toBe('At 11 × 17: $118.75 catalog, $162.52 customer.');
+  const createFromComparison:Decide=async({observations})=>{
+    if(!observations.length) return dispatch('orders.pendingEntry',{});
+    const entry=observations[0].result?.data as any;
+    return dispatch('orders.createConfigured',{requestId:input.requestId,header:entry.header,printedTotalCents:entry.printedTotalCents,acceptHeaderDifference:true,
+      lines:entry.lines.map((l:any)=>l.poLine.number===3 ? l : {...l,resolution:{basis:'customer',reason:'Staff confirmed negotiated customer line amounts'}})});
+  };
+  decide=async ctx=>{
+    if(!ctx.observations.length) return dispatch('orders.createConfigured',{...input,header:{...header,shippingGuess:'unknown'},
+      lines:lines.map((l,i)=>i===1?{...l,resolution:{basis:'customer',reason:'Staff chose line prices',comparison:'short'}}:l)});
+    expect(ctx.observations[0]).toMatchObject({status:'rejected',inputIssues:expect.arrayContaining([
+      expect.objectContaining({path:expect.stringContaining('header')}),expect.objectContaining({path:expect.stringContaining('comparison')})])});
+    return createFromComparison({...ctx,observations:ctx.observations.slice(1)});
+  };
+  const beforePriceChange=await reviewed(url,'Use the customer’s pricing for each line.','orders.createConfigured');
+  expect(beforePriceChange.snapshot.preview.details.lines.map((l:any)=>l.totalCents)).toEqual([4400,9352,2500]);
+  expect(presentNativeReview('orders.createConfigured',beforePriceChange.snapshot)).toMatchObject({title:'Create order for Brainstorm Print fixture · PO 153252',
+    fields:expect.arrayContaining([{label:'Printed PO total',value:'$162.50'},{label:'Order total',value:'$162.52'}]),
+    lines:expect.arrayContaining([expect.objectContaining({name:'White iDot film',fields:expect.arrayContaining([{label:'Finished size',value:'11 × 17 in'}])})])});
+  // An actual catalog edit affects only its own line. The old GO and an attempt to reuse its resolution fail.
+  await db.update(s.products).set({pricingFormula:'q * 8'}).where(eq(s.products.id,one));
+  await beforePriceChange.confirm().set(signed()).expect(409);
+  decide=async({observations})=>{
+    if(!observations.length) return dispatch('orders.createConfigured',{...input,lines:resolutions()});
+    if(observations.length===1) {
+      expect(observations[0]).toMatchObject({status:'rejected',warning:expect.stringContaining('PO line 1 (Coroplast)')});
+      return dispatch('orders.pendingEntry',{});
+    }
+    const entry=observations[1].result?.data as any;
+    if(observations.length===2) {
+      expect(entry.comparisons.map((c:any)=>c.status)).toEqual(['recompare','unchanged','unchanged']);
+      expect(entry.comparisons[0]).toMatchObject({previousCatalogCents:3300,catalogTotalCents:3200,customerTotalCents:4400});
+      expect(entry.lines[0].resolution).toBeUndefined();
+      expect(entry.lines[1].resolution).toMatchObject({basis:'customer'});
+      return dispatch('orders.compareCustomerPrices',{header:entry.header,lines:[entry.lines[0]]});
+    }
+    return {kind:'complete',response:'Coroplast now costs $32 catalog. The customer line is $44. Keep $44?'};
+  };
+  expect((await send('Check that the prices are current.')).body.data.message.content).toContain('Coroplast now costs $32');
+  decide=createFromComparison;
+  const revised=await reviewed(url,'Yes, keep the customer prices.','orders.createConfigured');
   revised.assertReload();
   expect(revised.snapshot.preview.summary).toContain("PO line 2: negotiated $93.52");
   expect(revised.snapshot.preview.details.lines.map((l:any)=>l.totalCents)).toEqual([4400,9352,2500]);
@@ -1155,10 +1216,16 @@ test('customer PO comparison, a corrected size and negotiated extended pricing t
     expect({attempt,status:confirmed.status,error:confirmed.body.error?.code}).toEqual({attempt,status:200,error:undefined});
   }
   const orders=await lookup();expect(orders).toHaveLength(1);
-  expect(orders[0]).toMatchObject({taxOverrideMode:'exempt',total:'162.52'});
+  expect(orders[0]).toMatchObject({total:'162.52',shippingMethod:'ship',shippingMode:'single_shipment'});
   const saved=await db.select().from(s.orderLineItems).where(eq(s.orderLineItems.orderId,orders[0].id));
   expect(saved.find(l=>l.productId===two)).toMatchObject({quantity:18,overrideByUserId:actor,overrideReason:expect.stringContaining('negotiated'),overridePriceCents:9352,unitPrice:'5.20',totalPrice:'93.52',specsJson:{assistantOverrideReason:expect.stringContaining('confirmed')}});
   expect(Number(saved.find(l=>l.productId===one)?.width)).toBe(24);
+  expect(Number(saved.find(l=>l.productId===two)?.width)).toBe(11);
+  expect(Number(saved.find(l=>l.productId===two)?.height)).toBe(17);
+  decide=async ({observations})=> observations.length
+    ? {kind:'complete',response:String((observations[0].result?.data as {status:string}).status)}
+    : dispatch('orders.pendingEntry',{});
+  expect((await send('Check the saved order status.')).body.data.message.content).toBe('completed');
 },120000);
 
 test('conversation artwork geometry measures image-only pages and enforces the active document and owner',async()=>{

@@ -7,7 +7,7 @@ function Fields({rows}: {rows: NativeReviewPresentation['fields']}) {
 export function NativeReviewDetails({review}: {review: NativeReviewPresentation}) {
   return <div className="mt-3 space-y-3">
     <Fields rows={review.fields}/>
-    {review.lines.length > 0 && <div><p className="font-semibold">Purchase lines ({review.lines.length})</p><ol className="mt-1 divide-y rounded border px-2">{review.lines.map((line,i) => <li key={i} className="py-2"><p className="mb-1 font-medium">{i + 1}. {line.name}</p><Fields rows={line.fields}/></li>)}</ol></div>}
+    {review.lines.length > 0 && <div><p className="font-semibold">{review.linesLabel ?? 'Purchase lines'} ({review.lines.length})</p><ol className="mt-1 divide-y rounded border px-2">{review.lines.map((line,i) => <li key={i} className="py-2"><p className="mb-1 font-medium">{i + 1}. {line.name}</p><Fields rows={line.fields}/></li>)}</ol></div>}
     {review.effects.length > 0 && <div><p className="font-semibold">Reviewed effects</p><ul className="mt-1 list-disc pl-4">{review.effects.map((effect,i) => <li key={i}>{effect}</li>)}</ul></div>}
     <details className="text-muted-foreground"><summary className="cursor-pointer">Technical details</summary><Fields rows={review.technical}/></details>
   </div>;

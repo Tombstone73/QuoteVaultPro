@@ -991,6 +991,7 @@ export const assistantNavigationCurrentContextResultSchema = z.object({
 const assistantStage1StructuredCardSchema = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("notice"),
+    detailSummary: z.string().trim().min(1).max(240).optional(),
     title: z.string().trim().min(1).max(160),
     body: z.string().trim().min(1).max(2_000),
     tone: z.enum(["info", "warning", "error"]),

@@ -11,7 +11,7 @@ const readable = (v: unknown) => { const s = text(v); return !opaque.test(s) && 
 const row = (label: string, value: string) => ({label, value});
 type Field = ReturnType<typeof row>;
 export interface NativeReviewPresentation {
-  title: string; fields: Field[]; lines: {name: string; fields: Field[]}[]; effects: string[];
+  linesLabel?: string; title: string; fields: Field[]; lines: {name: string; fields: Field[]}[]; effects: string[];
   technical: Field[]; summary: string;
   unlinkedLines: {index:number; name:string; vendorSku:string|null}[];
 }
@@ -33,6 +33,28 @@ export function presentNativeReview(operation: string, snapshot: unknown): Nativ
   }) : [];
   let title = readable(preview?.summary) || humanize(operation);
   let summary = title.replace(/[.!?]$/, '');
+  if (operation === 'orders.createConfigured') {
+    const header=record(details.header), customer=text(record(details.customer)?.name) || 'Selected customer or contact';
+    const po=text(header?.poNumber);
+    title='Create order for '+customer+(po?' · PO '+po:'');
+    fields.push(row('Customer',customer));
+    if(po) fields.push(row('Customer PO',po));
+    if(details.printedTotalCents!=null) fields.push(row('Printed PO total',amount(Number(details.printedTotalCents)/100)));
+    fields.push(row('Order total',amount(details.total)));
+    if(!header?.shippingMethod && record(details.customer)?.id) fields.push(row('Shipping method','PH customer snapshot default: ship'));
+    if(!header?.shippingMode && record(details.customer)?.id) fields.push(row('Shipping mode','PH customer snapshot default: single shipment'));
+    if(header?.shippingMethod) fields.push(row('Shipping method',text(header.shippingMethod)));
+    if(header?.shippingMode) fields.push(row('Shipping mode',text(header.shippingMode).replaceAll('_',' ')));
+    for(const raw of Array.isArray(details.lines)?details.lines:[]) {
+      const line=record(raw); if(!line) continue;
+      const dims=record(line.dimensions), source=record(record(line.comparison)?.source);
+      const facts=[row('Quantity',text(line.quantity)),row('Extended price',amount(Number(line.totalCents)/100))];
+      if(dims?.widthIn && dims.heightIn) facts.push(row('Finished size',text(dims.widthIn)+' × '+text(dims.heightIn)+' in'));
+      if(source?.width && source.height) facts.push(row('Printed PO size',text(source.width)+' × '+text(source.height)+' in'));
+      lines.push({name:text(line.name),fields:facts});
+    }
+    return {title,fields,lines,linesLabel:'Order lines',technical,effects,unlinkedLines,summary:'Prepared for review: '+title+' · '+amount(details.total)+'. '+text(preview?.summary)};
+  }
   if (operation === 'materials.create' && details.action === 'return_existing') {
     effects.splice(0, effects.length, 'Return the existing material. Its stock, costs and product links stay as saved.');
     fields.push(row('Existing material', text(details.name)), row('Material ID', text(details.materialId)));
