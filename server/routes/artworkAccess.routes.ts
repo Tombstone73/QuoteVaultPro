@@ -53,9 +53,15 @@ export function registerArtworkAccessRoutes(app: Express, middleware: {
     const inspect = dependencies.inspectArtworkPdfSize ?? (await import("../services/artwork/ArtworkPdfSizeService")).inspectArtworkPdfSize;
     return inspect({ organizationId, userId, source });
   }
-  staffOperationsFor(app).register(defineStaffRead({ id: "artwork.pdfDimensions", description: "Inspect dimensions of an owned finalized upload or currently attached tenant PDF.",
-    transports: [{ method: "POST", path: "/api/artwork/pdf-size" }], input: z.object({ source: sourceSchema }).strict(),
+  staffOperationsFor(app).register(defineStaffRead({ id: "artwork.pdfDimensions", description: "Measure PDF page boxes. For active chat documents use source.attachmentId. Staff-supplied finished dimensions can be priced independently.",
+    transports: [{ method: "POST", path: "/api/artwork/pdf-size" }], input: z.object({ source: z.union([sourceSchema, z.object({ attachmentId: z.string().uuid() }).strict()]) }).strict(),
     available: () => true, authorize: () => {}, async read(actor, { source }) {
+      if ("attachmentId" in source) {
+        const context = actor.sourceContext;
+        if (!context?.activeAttachmentIds.includes(source.attachmentId)) throw new StaffOperationError(404, "PDF unavailable in the active conversation attachments.");
+        const { inspectConversationPdf } = await import("../services/artwork/ArtworkPdfSizeService");
+        return inspectConversationPdf({organizationId: actor.organizationId, userId: actor.userId, conversationId: context.conversationId}, source.attachmentId);
+      }
       try { return await dimensions(actor.organizationId, actor.userId, source); }
       catch { throw new Error("Dimensions unavailable."); }
     },

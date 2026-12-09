@@ -1,4 +1,4 @@
-import { PDFDocument } from "pdf-lib";
+import { PDFDocument, PDFName, PDFNumber, type PDFPage } from "pdf-lib";
 import type { InboundPdfPageSize, InboundPdfSizeAnalysis } from "@shared/inboundPdfSizeAnalysis";
 
 const MAX_PDF_PAGES = 100;
@@ -28,21 +28,24 @@ export function unavailablePdfAnalysis(errorCode: InboundPdfSizeAnalysis["errorC
   return { status: errorCode === "UNAVAILABLE" ? "unavailable" : "failed", analyzedAt: new Date().toISOString(), fileIdentity, pageCount: null, pages: [], uniformPageSize: false, effectiveWidthInches: null, effectiveHeightInches: null, units: "in", errorCode };
 }
 
-function boxForPage(page: any): { sourceBox: InboundPdfPageSize["sourceBox"]; width: number; height: number } | null {
-  const candidates: Array<[InboundPdfPageSize["sourceBox"], (() => any) | undefined]> = [
-    ["TrimBox", () => page.node.TrimBox?.()],
-    ["CropBox", () => page.node.CropBox?.()],
-    ["MediaBox", () => page.node.MediaBox?.()],
-  ];
-  for (const [sourceBox, read] of candidates) {
-    try {
-      const rectangle = read?.()?.asRectangle?.();
-      if (rectangle && Number.isFinite(rectangle.width) && Number.isFinite(rectangle.height) && rectangle.width > 0 && rectangle.height > 0) {
-        return { sourceBox, width: rectangle.width, height: rectangle.height };
-      }
-    } catch {
-      // Try the next valid PDF boundary.
-    }
+function pageGeometry(page: PDFPage, pageNumber: number): InboundPdfPageSize | null {
+  const rotation = ((page.getRotation().angle % 360) + 360) % 360;
+  const unit = page.node.lookupMaybe(PDFName.of("UserUnit"), PDFNumber)?.asNumber() ?? 1;
+  const boxes: NonNullable<InboundPdfPageSize["boxes"]> = {};
+  for (const name of ["MediaBox", "CropBox", "BleedBox", "TrimBox"] as const) {
+    let rectangle;
+    try { rectangle = page.node[name]()?.asRectangle(); }
+    catch { continue; } // A malformed optional box does not invalidate other boundaries.
+    if (!rectangle) continue;
+    const rotate = rotation === 90 || rotation === 270;
+    const widthInches = round((rotate ? rectangle.height : rectangle.width) * unit / POINTS_PER_INCH);
+    const heightInches = round((rotate ? rectangle.width : rectangle.height) * unit / POINTS_PER_INCH);
+    if (Number.isFinite(widthInches) && widthInches > 0 && Number.isFinite(heightInches) && heightInches > 0)
+      boxes[name] = {widthInches, heightInches};
+  }
+  for (const sourceBox of ["TrimBox", "CropBox", "MediaBox"] as const) {
+    const size = boxes[sourceBox];
+    if (size) return {pageNumber, rotation, sourceBox, ...size, boxes};
   }
   return null;
 }
@@ -55,14 +58,9 @@ export async function analyzePdfBytes(bytes: Uint8Array, fileIdentity: string | 
     if (pages.length > MAX_PDF_PAGES) return unavailablePdfAnalysis("PAGE_LIMIT", fileIdentity);
     const dimensions: InboundPdfPageSize[] = [];
     for (let index = 0; index < pages.length; index += 1) {
-      const page = pages[index];
-      const box = boxForPage(page);
-      if (!box) return unavailablePdfAnalysis("INVALID_GEOMETRY", fileIdentity);
-      const rotation = ((page.getRotation().angle % 360) + 360) % 360;
-      const widthInches = round((rotation === 90 || rotation === 270 ? box.height : box.width) / POINTS_PER_INCH);
-      const heightInches = round((rotation === 90 || rotation === 270 ? box.width : box.height) / POINTS_PER_INCH);
-      if (!(widthInches > 0) || !(heightInches > 0)) return unavailablePdfAnalysis("INVALID_GEOMETRY", fileIdentity);
-      dimensions.push({ pageNumber: index + 1, widthInches, heightInches, rotation, sourceBox: box.sourceBox });
+      const size = pageGeometry(pages[index], index + 1);
+      if (!size) return unavailablePdfAnalysis("INVALID_GEOMETRY", fileIdentity);
+      dimensions.push(size);
     }
     const first = dimensions[0];
     const uniformPageSize = dimensions.every((page) => page.widthInches === first.widthInches && page.heightInches === first.heightInches);

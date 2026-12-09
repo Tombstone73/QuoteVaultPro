@@ -10,6 +10,8 @@ import { readPbv2OverrideConfig } from '../lib/pbv2OverrideConfig';
 import { boundedStaffDocument } from './boundedStaffDocument';
 import { defineStaffRead, StaffOperationError } from './index';
 
+import { summarizeCatalogCalculation } from '../services/pricing/catalogCalculation';
+
 const target=z.object({productId:z.string().min(1)}).strict();
 const policy={available:()=>true,authorize:()=>{},choices:async(a:{organizationId:string})=>({products:await db.select({id:products.id,name:products.name}).from(products).where(eq(products.organizationId,a.organizationId)).orderBy(asc(products.name),asc(products.id)).limit(250)})}; // Actual lookups always include organizationId, including known IDs outside this picker.
 const selection=boundedStaffDocument(z.record(z.unknown()));
@@ -41,9 +43,11 @@ async function calculate(organizationId:string,i:z.infer<typeof form>){
   const selections=raw.schemaVersion===2&&typeof raw.selected==='object'&&raw.selected!==null&&!Array.isArray(raw.selected)?raw.selected as Record<string,unknown>:raw;
   const result=await priceLineItem({organizationId,productId:p.id,quantity:i.quantity,...dimensions,pbv2ExplicitSelections:selections,pbv2TreeVersionIdOverride:selected,overridePriceCents:i.overridePriceCents===undefined?undefined:Math.max(0,Math.round(i.overridePriceCents))});
   const {baseCents,optionsCents,pricingMethod}=result.breakdown,total=result.lineTotalCents;
-  return {success:true,linePrice:total/100,priceBreakdown:{basePriceCents:baseCents,optionsPriceCents:optionsCents,lineTotalCents:total,basePrice:baseCents/100,optionsPrice:optionsCents/100,total:total/100,pricingMethod},pbv2TreeVersionId:result.pbv2TreeVersionId,pbv2SnapshotJson:result.pbv2SnapshotJson,product:{id:p.id,name:p.name,pbv2ActiveTreeVersionId:p.pbv2ActiveTreeVersionId},variant:null};
+  return {success:true,linePrice:total/100,priceBreakdown:{basePriceCents:baseCents,optionsPriceCents:optionsCents,lineTotalCents:total,basePrice:baseCents/100,optionsPrice:optionsCents/100,total:total/100,pricingMethod},pbv2TreeVersionId:result.pbv2TreeVersionId,pbv2SnapshotJson:result.pbv2SnapshotJson,product:{id:p.id,name:p.name,pbv2ActiveTreeVersionId:p.pbv2ActiveTreeVersionId,measurementMode:p.measurementMode,pricingProfileKey:p.pricingProfileKey},variant:null};
 }
 export const calculatedProductPrice=defineStaffRead({...policy,id:'products.get_pricing',description:'Calculate the native quote-line selling price and sheet layout. Use product summary choice keys and expectedTreeVersionId to pin the selected configuration.',transports:[{method:'POST',path:'/api/quotes/calculate'}],input:form,read:(a,i)=>calculate(a.organizationId,i),projectForDispatch:(_a,row)=>{
   const r=row as Awaited<ReturnType<typeof calculate>>,s=r.pbv2SnapshotJson,p=s.pbv2PricingSnapshot,layout=p?.sheetYield;
-  return {product:r.product,treeVersionId:r.pbv2TreeVersionId,quantity:s.quantity,dimensions:s.dimensions,priceBreakdown:r.priceBreakdown,linePrice:r.linePrice,sheetLayout:layout?{piecesPerSheet:layout.piecesPerSheet??null,computedSheets:layout.computedSheets??null,billedSheets:layout.billedSheets??null,totalSheetCount:layout.totalSheetCount??null,orientationUsed:layout.orientationUsed??null,sheetUsageMethod:layout.sheetUsageMethod??null}:null};
+  const physical = r.product.measurementMode==='quantity_only' || r.product.pricingProfileKey==='fee'
+    ? {widthIn:0,heightIn:0} : {widthIn:s.dimensions?.widthIn??0,heightIn:s.dimensions?.heightIn??0};
+  return {product:r.product,treeVersionId:r.pbv2TreeVersionId,quantity:s.quantity,dimensions:s.dimensions,calculation:summarizeCatalogCalculation(s,physical),priceBreakdown:r.priceBreakdown,linePrice:r.linePrice,sheetLayout:layout?{piecesPerSheet:layout.piecesPerSheet??null,computedSheets:layout.computedSheets??null,billedSheets:layout.billedSheets??null,totalSheetCount:layout.totalSheetCount??null,orientationUsed:layout.orientationUsed??null,sheetUsageMethod:layout.sheetUsageMethod??null}:null};
 }});

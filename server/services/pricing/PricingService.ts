@@ -142,6 +142,10 @@ export type PBV2RuntimePricingSnapshot = {
   formulaOutputMeaningSource?: string;
   formulaOutputMeaningRaw?: unknown;
   normalizedFormulaOutputMeaning?: FormulaOutputMeaning;
+  configuredRates?: {perSqftCents:number; perPieceCents:number; minimumChargeCents:number};
+  lastCeilResult?: number | null;
+  lastCeilInput?: number | null;
+  quantityBasisUsed?: string;
   formulaVariables: Record<string, number | string | boolean | null>;
   formulaVariableSources?: Record<string, string>;
   rawSelections: Record<string, any>;
@@ -4576,6 +4580,10 @@ function buildRuntimePricingSnapshot(input: {
     formulaOutputMeaningSource: formulaDebug.formulaOutputMeaningSource,
     formulaOutputMeaningRaw: formulaDebug.formulaOutputMeaningRaw,
     normalizedFormulaOutputMeaning: formulaDebug.normalizedFormulaOutputMeaning,
+    configuredRates:input.baseDetails ? {perSqftCents:input.baseDetails.perSqftCents,perPieceCents:input.baseDetails.perPieceCents,minimumChargeCents:input.baseDetails.minimumChargeCents} : undefined,
+    lastCeilResult: formulaDebug.lastCeilResult,
+    lastCeilInput: formulaDebug.lastCeilInput,
+    quantityBasisUsed: formulaDebug.quantityBasisUsed,
     formulaVariables: formulaDebug.variables,
     formulaVariableSources: formulaDebug.variableSources,
     rawSelections: toPlainSelectionValues(input.rawSelections),

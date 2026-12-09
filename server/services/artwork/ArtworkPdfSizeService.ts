@@ -9,6 +9,21 @@ import { fileRecordRepository } from "../../storage/fileRecord.repo";
 import { readArtworkFileForOrganization } from "./ArtworkFileAccessService";
 import { analyzePdfBytes, withAnalysisTimeout } from "./analyzePdfSize";
 
+import { unavailablePdfAnalysis } from "./analyzePdfSize";
+import type { AssistantImageScope } from "../assistantImageAttachments";
+
+export async function inspectConversationPdf(scope: AssistantImageScope, attachmentId: string,
+  read = async (owner: AssistantImageScope, id: string) => (await import("../assistantImageAttachments")).readAssistantOriginal(owner, id)) {
+  try {
+    const file = await read(scope, attachmentId);
+    if (!isInboundPdfAttachment({ mimeType: file.mimeType, sourceFilename: file.fileName })) return unavailablePdfAnalysis("NOT_PDF", null);
+    if (file.buffer.length > MAX_BYTES) return unavailablePdfAnalysis("SIZE_LIMIT", null);
+    return await analyzePdfBytes(file.buffer, attachmentId);
+  } catch (error) {
+    return unavailablePdfAnalysis((error as {statusCode?:number})?.statusCode === 404 ? "UNAVAILABLE" : "READ_FAILED", null);
+  }
+}
+
 const MAX_BYTES = 25 * 1024 * 1024;
 export type ArtworkPdfSource = { uploadId: string } | { fileRecordId: string };
 

@@ -1,3 +1,4 @@
+import { compareCustomerPrices, reconcileCustomerPrices } from "../operations/orderEntry";
 import { shippingCarrierSchema } from '@shared/shippingCarrier';
 import { previousProofGenerationRequest,runProofGenerationRequest } from "../services/proofGenerationRequest";
 import { lockOrderProductionOverrideLines, productionOverrideRetryError, productionOverrideTiming } from "../services/orderProductionOverrideBoundary";
@@ -2677,6 +2678,8 @@ export async function registerOrderRoutes(
                 throw Object.assign(new Error("Organization not found"), { statusCode: 500 });
             }
 
+            if(orderFields.taxOverrideMode === 'exempt' && !hasAdminOrOwnerOperationalRole(organizationRole))
+                throw new StaffOperationError(403,'Order tax treatment requires an owner or administrator.');
             const orgTaxSettings = getOrganizationTaxSettings(org);
             const proofApprovalLockEnabled = resolveProofApprovalLockEnabledFromOrgPreferences((org.settings as any)?.preferences);
             const proofingPolicy = resolveProofingPolicyFromOrgPreferences((org.settings as any)?.preferences);
@@ -2752,7 +2755,7 @@ export async function registerOrderRoutes(
                 customer,
                 null, // shipFrom - use org address if needed later
                 shipTo,
-                undefined,
+                orderFields.taxOverrideMode === "exempt" ? {mode:"exempt"} : undefined,
                 orderFields.discount,
             );
 
@@ -2843,10 +2846,11 @@ export async function registerOrderRoutes(
     app.locals.recoverPendingOrderCreateEffects=()=>recoverPendingOrderEffects(async scope=>{await dispatchOrderEffects(scope);});
     const prepareConfiguredEntry = async (actor:StaffOperationActor,input:z.infer<typeof orderEntryInput>) => {
         const priced = await pricedOrderEntry(actor.organizationId,actor.userId,input);
+        await reconcileCustomerPrices(actor,input,priced);
         const prepared = await prepareDirectOrderEntry(actor.organizationId,actor.userId,actor.organizationRole??'',{...input.header,lineItems:priced.lines.map(l=>l.native)});
         if(prepared.invalid) throw new StaffOperationError(400,prepared.invalid.message);
         const route = (input.routeAfterSave ?? normalizeOrderSaveRoutingMode((prepared.org.settings as any)?.preferences?.orders?.saveRoutingMode)) === 'route_eligible';
-        const details = { customer:priced.customer??null,contact:priced.contact??null,header:input.header,route,lines:priced.lines.map((l,i)=>({...l.detail,requiresProofApproval:prepared.lineItemsWithTax[i].requiresProofApproval})),tax:prepared.totalsResult.taxAmount,total:prepared.totalsResult.total };
+        const details = { customer:priced.customer??null,contact:priced.contact??null,header:input.header,...(input.printedTotalCents!=null && {printedTotalCents:input.printedTotalCents,acceptedHeaderDifference:input.acceptHeaderDifference===true}),route,lines:priced.lines.map((l,i)=>({...l.detail,requiresProofApproval:prepared.lineItemsWithTax[i].requiresProofApproval})),tax:prepared.totalsResult.taxAmount,total:prepared.totalsResult.total };
         return {prepared,details,route};
     };
     const pricedEntries = new WeakMap<StaffOperationTransaction,{key:string;value:Awaited<ReturnType<typeof prepareConfiguredEntry>>}>();
@@ -2862,8 +2866,8 @@ export async function registerOrderRoutes(
         return order;
     }
     const entryKey=(actor:StaffOperationActor,input:z.infer<typeof orderEntryInput>)=>JSON.stringify([actor.organizationId,actor.userId,input]);
-    const configuredCreate = defineStaffProtected({id:'orders.createConfigured',description:'Create a staff order from current product configuration and exact commercial review.',version:'1',input:orderEntryInput,
-        choices:actor=>({choiceReads:[investigateOrderEntry.id,orderEntryChoices.id,...(actor.permissions.includes('assistant.orders.create')?[previousOrderEntry.id]:[])]}),
+    const configuredCreate = defineStaffProtected({id:'orders.createConfigured',description:'Direct sales order from a chat-uploaded customer PO or staff instructions. No inbound record required. Supply poLine for each customer PO line. Compare discrepancies with orders.compareCustomerPrices before GO.',version:'1',input:orderEntryInput,
+        choices:actor=>({choiceReads:[compareCustomerPrices.id,investigateOrderEntry.id,orderEntryChoices.id,...(actor.permissions.includes('assistant.orders.create')?[previousOrderEntry.id]:[])]}),
         transports:[{method:'POST',path:'/api/orders'}],available:()=>true,authorize:()=>{},effects:['Create one numbered commercial order with its priced lines and audits','Queue initial proof reconciliation, staged artwork promotion, and the reviewed routing choice'],
         authorizeReceipt:async(actor,input,tx)=>{
             const req=prepareStaffOrderCreateRequest(actor.organizationId,actor.userId,input.requestId,buildOrderCreationFingerprint({route:'POST /api/orders',body:input}));
@@ -2873,7 +2877,11 @@ export async function registerOrderRoutes(
             if(!order) throw new StaffOperationError(404,'Order no longer available.');
         },
         async preview(actor,input,tx){const value=await prepareConfiguredEntry(actor,input);if(tx) pricedEntries.set(tx,{key:entryKey(actor,input),value});
-            return {summary:`Create an order with ${value.details.lines.length} priced lines, total ${value.details.total}.`,details:value.details,revision:createHash('sha256').update(JSON.stringify(value.details)).digest('hex')};},
+            const decisions = input.lines.flatMap((line,index)=>line.resolution && line.poLine ? [
+                'PO line '+line.poLine.number+': '+(line.resolution.basis==='customer'?'negotiated':'catalog')+' $'+(value.details.lines[index].totalCents/100).toFixed(2),
+            ]:[]);
+            const summary = 'Create an order with '+value.details.lines.length+' priced lines, total '+value.details.total+'.';
+            return {summary:decisions.length ? summary+' Reviewed selling prices: '+decisions.join(', ').slice(0,1700)+'.' : summary,details:value.details,revision:createHash('sha256').update(JSON.stringify(value.details)).digest('hex')};},
         async execute(actor,input,tx){
             const staffRequest=prepareStaffOrderCreateRequest(actor.organizationId,actor.userId,input.requestId,buildOrderCreationFingerprint({route:'POST /api/orders',body:input}));
             const {runStaffOrderCreateInTransaction}=await import('../services/orders/staffOrderCreateRequests');
@@ -2889,6 +2897,11 @@ export async function registerOrderRoutes(
             });
             return {success:true,orderId:result.replayed?result.receipt.orderId:result.order.id,followUp:'See the saved order for artwork and routing status.'};
         }
+    });
+    staffOps.register(compareCustomerPrices);
+    app.post('/api/orders/compare-customer-prices',isAuthenticated,tenantContext,async(req,res)=>{
+        try { res.json(await staffOps.read(compareCustomerPrices.id,staffActorFromRequest(req),req.body)); }
+        catch(e){res.status(e instanceof StaffOperationError?e.status:500).json({message:e instanceof StaffOperationError?e.message:'Could not compare customer prices.'});}
     });
     staffOps.register(configuredCreate);staffOps.register(orderEntryChoices);staffOps.register(investigateOrderEntry);staffOps.register(previousOrderEntry);
     app.post('/api/orders/check-entry-fields',isAuthenticated,tenantContext,async(req:any,res)=>{try{res.json(await staffOps.read(investigateOrderEntry.id,staffActorFromRequest(req),req.body));}catch(e){res.status(e instanceof StaffOperationError?e.status:500).json({message:'Could not check order fields.'});}});

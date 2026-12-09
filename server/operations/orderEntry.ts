@@ -1,6 +1,6 @@
-import { and, desc, eq, inArray } from 'drizzle-orm';
+import { and, desc, eq, inArray, sql } from 'drizzle-orm';
 import { z } from 'zod';
-import { customers, customerContacts, products, pbv2TreeVersions,assistantOrderIntakeSessions } from '@shared/schema';
+import { customers, customerContacts, products, pbv2TreeVersions,assistantOrderIntakeSessions, aiMessages, userOrganizations } from '@shared/schema';
 import type { OptionTreeV2 } from '@shared/optionTreeV2';
 import { resolveProductMeasurement } from '@shared/productMeasurementMode';
 import { getPbv2SelectionKey } from '@shared/inboundOrderPbv2Options';
@@ -13,17 +13,29 @@ import { boundedStaffDocument } from './boundedStaffDocument';
 import { orderDeadlineStateSchema } from '@shared/orderDeadline';
 import { defineStaffRead, StaffOperationError,type StaffOperationActor } from './index';
 
+import { hasAdminOrOwnerOperationalRole } from '@shared/roleAccess';
+import { summarizeCatalogCalculation } from '../services/pricing/catalogCalculation';
+
+const money = z.number().int().min(0).max(100_000_000);
+const poLine = z.object({
+  number: z.number().int().positive(), description: z.string().min(1).max(2000),
+  quantity: z.number().int().positive().max(1000000), width: z.number().positive().optional(), height: z.number().positive().optional(),
+  price: z.object({basis:z.enum(['unit','extended']), amountCents:money}).strict().nullable().describe('Null only when no price was supplied.'),
+}).strict();
+const decision = z.object({ basis:z.enum(['customer','catalog']), comparison:z.string().length(64).optional(),
+  reason:z.string().trim().min(1).max(500).describe('Explicit staff decision after seeing this variance.') }).strict();
 const id = z.string().min(1).max(128);
 const selections = z.array(z.object({key:id,value:z.string().min(1).max(256)}).strict()).max(100);
 const config = z.object({productId:id, selections:selections.optional()}).strict();
 const upload = z.object({uploadId:z.string().uuid(),role:z.enum(['artwork','reference']),productionQuantity:z.number().int().positive().nullable(),productionGroupId:z.string().max(128).nullable()}).strict();
 const entryDate=z.string().max(40).refine(v=>Number.isFinite(Date.parse(v)),'Invalid order date').nullable().optional();
 const entryHeader=orderPreparationHeaderSchema.pick({customerId:true,contactId:true,label:true,poNumber:true,priority:true,notesInternal:true,shippingMethod:true,shippingMode:true,shippingInstructions:true}).extend({
-  dueDate:entryDate,promisedDate:entryDate,requestedDueDate:entryDate,productionDueDate:entryDate,deadlineJson:boundedStaffDocument(orderDeadlineStateSchema).nullable().optional(),
+  taxOverrideMode:z.enum(["auto","exempt"]).optional(), dueDate:entryDate,promisedDate:entryDate,requestedDueDate:entryDate,productionDueDate:entryDate,deadlineJson:boundedStaffDocument(orderDeadlineStateSchema).nullable().optional(),
   discount:z.number().min(0).max(1000000).optional(),trackingNumber:z.string().max(100).optional(),carrier:z.string().max(100).optional(),
 });
 export const orderEntryInput = z.object({ requestId:z.string().uuid(), header:entryHeader, routeAfterSave:z.enum(['route_eligible','save_only']).optional(),
-  lines:z.array(config.extend({quantity:z.number().int().positive().max(1000000),width:z.number().positive().optional(),height:z.number().positive().optional(),description:z.string().max(2000).optional(),uploads:z.array(upload).max(20).optional()})).min(1).max(100),
+  printedTotalCents:money.optional(), acceptHeaderDifference:z.boolean().optional(),
+  lines:z.array(config.extend({poLine:poLine.optional(),resolution:decision.optional(),quantity:z.number().int().positive().max(1000000),width:z.number().positive().optional(),height:z.number().positive().optional(),description:z.string().max(2000).optional(),uploads:z.array(upload).max(20).optional()})).min(1).max(100),
 }).strict();
 
 const entryGrant=(actor:StaffOperationActor)=>actor.permissions.includes('assistant.orders.create');
@@ -130,8 +142,126 @@ export async function pricedOrderEntry(organizationId:string,userId:string,input
       files.push({...upload,name:meta.originalFilename,size:meta.sizeBytes,checksum:meta.checksum});
     }
     const cents=priced.lineTotalCents;
-    return {detail:{productId:product.id,name:product.name,version:priced.pbv2TreeVersionId,description:line.description??product.name,quantity:line.quantity,dimensions:size.physicalDimensions,selections:line.selections??{},totalCents:cents,files},
+    const source=line.poLine;
+    const customerTotalCents = source?.price ? source.price.amountCents * (source.price.basis === 'unit' ? source.quantity : 1) : null;
+    if(customerTotalCents !== null && !Number.isSafeInteger(customerTotalCents)) throw new StaffOperationError(400,'Customer extended price is outside the supported range.');
+    const calculation = summarizeCatalogCalculation(priced.pbv2SnapshotJson, size.physicalDimensions);
+    const options = groups.map(group=>({option:group.label,choice:group.choices.find(choice=>choice.value===selected.selected[group.selectionKey]?.value)?.label ?? null}));
+    const comparison = source ? {
+      configuration:{productId:product.id,selections:line.selections ?? [],description:line.description,quantity:line.quantity,width:line.width,height:line.height},
+      source, product:product.name, quantity:line.quantity, dimensions:size.physicalDimensions, options, calculation,
+      catalogTotalCents:cents, customerTotalCents, differenceCents:customerTotalCents===null?null:cents-customerTotalCents,
+      revision:fingerprint([input.header.customerId,input.header.contactId,input.header.poNumber,source,product.id,priced.pbv2TreeVersionId,
+        line.quantity,size.physicalDimensions,options,calculation,cents]),
+    } : null;
+    return {comparison,detail:{productId:product.id,name:product.name,version:priced.pbv2TreeVersionId,description:line.description??product.name,quantity:line.quantity,dimensions:size.physicalDimensions,selections:line.selections??{},totalCents:cents,files,...(comparison && {comparison})},
       native:{productId:product.id,description:line.description??product.name,quantity:line.quantity,width:size.physicalDimensions.widthIn,height:size.physicalDimensions.heightIn,unitPrice:cents/100/line.quantity,totalPrice:cents/100,selectedOptions:priced.pbv2SnapshotJson.selectedOptions,optionSelectionsJson:selected,pbv2SnapshotJson:priced.pbv2SnapshotJson,pbv2TreeVersionId:priced.pbv2TreeVersionId,pendingOrderAttachmentUploadIds:files.map(f=>f.uploadId),pendingOrderArtworkAllocations:files.map(f=>({...f,allocationSource:'manual'}))}};
   }));
   return {customer,contact,lines};
+}
+
+type Entry = z.infer<typeof orderEntryInput>;
+type Priced = Awaited<ReturnType<typeof pricedOrderEntry>>;
+function poIdentity(input:Entry) {
+  return fingerprint([input.header.customerId ?? input.header.contactId,input.header.poNumber?.trim() || input.requestId]);
+}
+function poArithmetic(input:Entry, priced:Priced) {
+  const values=priced.lines.map(line=>line.comparison?.customerTotalCents);
+  const sumCents=values.every((v):v is number=>v!=null)?values.reduce((a,b)=>a+b,0):null;
+  return {printedTotalCents:input.printedTotalCents ?? null,sumCents,
+    differenceCents:sumCents!=null && input.printedTotalCents!=null ? sumCents-input.printedTotalCents : null};
+}
+function comparisonNotice(line:NonNullable<Priced['lines'][number]['comparison']>) {
+  const money=(cents:number)=>'$'+(cents/100).toFixed(2);
+  const {source,calculation:c,dimensions,customerTotalCents:po,differenceCents:d}=line;
+  const parts=[
+    'PO '+(po==null?'price not supplied':money(po))+' · PH '+money(line.catalogTotalCents)+(d ? ' · PH is '+money(Math.abs(d))+(d>0?' higher.':' lower.') : '.'),
+    'PO: '+source.quantity+' × '+source.description.slice(0,200)+(source.width && source.height?' at '+source.width+' × '+source.height+' in':'')+
+      (source.price?.basis==='unit'?' ('+money(source.price.amountCents)+' each).':'.'),
+    'Priced: '+line.quantity+' × '+line.product+(dimensions.widthIn && dimensions.heightIn?' at '+dimensions.widthIn+' × '+dimensions.heightIn+' in':'')+'.',
+  ];
+  if(c.finishedSqFtTotal!==null) parts.push('Finished area '+Number(c.finishedSqFtEach!.toFixed(4))+' sq ft each, '+Number(c.finishedSqFtTotal.toFixed(4))+' sq ft total.');
+  if(c.formula) parts.push('PH formula: '+c.formula+' '+Object.entries(c.inputs).map(([k,v])=>k+'='+v).join(', ')+'.');
+  if(c.rounding) parts.push('Rounded up from '+c.rounding.input+' to '+c.rounding.result+'.');
+  if(c.billableSqFt!=null) parts.push('Billed area '+c.billableSqFt+' sq ft.');
+  else if(c.rounding && c.finishedSqFtTotal!=null) parts.push('PH reports the rounding step above without a separate billed-area field.');
+  if(c.billedSheets!=null) parts.push('Billed sheets: '+c.billedSheets+'.');
+  if(c.configuredRates?.perSqftCents) parts.push('Configured area rate '+money(c.configuredRates.perSqftCents)+'/sq ft.');
+  if(c.configuredRates?.perPieceCents) parts.push('Configured piece rate '+money(c.configuredRates.perPieceCents)+'/piece.');
+  if(c.minimumApplied) parts.push(c.configuredRates?.minimumChargeCents ? 'Minimum charge '+money(c.configuredRates.minimumChargeCents)+' applied.' : 'Minimum charge applied.');
+  if(c.tier) parts.push('Tier: '+c.tier+'.');
+  if(!c.formula && !c.configuredRates) parts.push('The catalog did not return a rate breakdown.');
+  parts.push('Base '+money(c.baseCents)+'; options '+money(c.optionsCents)+'.');
+  if(line.options.length) parts.push(line.options.map(o=>o.option+': '+o.choice).join(', ')+'.');
+  return parts.join(' ').slice(0,2000);
+}
+
+export const compareCustomerPrices=defineStaffRead({
+  id:'orders.compareCustomerPrices',description:'Compare customer PO prices with configured sales-order lines, or reprice only a corrected line. Include original PO facts in poLine and actual finished dimensions on the configured line. Returns the selling-price calculation without preparing GO. Supply printedTotalCents only for the complete PO.',
+  input:orderEntryInput.omit({routeAfterSave:true,acceptHeaderDifference:true}).extend({requestId:orderEntryInput.shape.requestId.optional()}),
+  available:entryGrant,async authorize(actor) {
+    const [member]=await db.select({id:userOrganizations.userId}).from(userOrganizations)
+      .where(and(eq(userOrganizations.organizationId,actor.organizationId),eq(userOrganizations.userId,actor.userId))).limit(1);
+    if(!member || !entryGrant(actor)) throw new StaffOperationError(403,'Order entry permission required.');
+  },transports:[{method:'POST',path:'/api/orders/compare-customer-prices'}],
+  async read(actor,request){
+    if(!request.header.poNumber && !request.requestId) throw new StaffOperationError(400,'For a PO without a number, retain the same requestId across comparison and review.');
+    const input={...request,requestId:request.requestId ?? 'comparison'};
+    if(!input.lines.every(line=>line.poLine)) throw new StaffOperationError(400,'Supply each PO line number, description, quantity and stated price basis.');
+    // This read prices finished specifications. Staged artwork is verified when preparing the order.
+    const linesToPrice = request.lines.map(({uploads: _uploads, resolution: _resolution, ...line})=>line);
+    const priced=await pricedOrderEntry(actor.organizationId,actor.userId,{...input,lines:linesToPrice});
+    const lines=priced.lines.map(line=>line.comparison!);
+    if(new Set(lines.map(l=>l.source.number)).size!==lines.length) throw new StaffOperationError(400,'Use distinct PO line numbers.');
+    return {orderKey:poIdentity(input),customerId:input.header.customerId,poNumber:input.header.poNumber,lines:lines.map(line=>({...line,notice:comparisonNotice(line)})),header:poArithmetic(input,priced)};
+  },
+});
+
+export async function reconcileCustomerPrices(actor:StaffOperationActor,input:Entry,priced:Priced) {
+  const chat=actor.sourceContext;
+  if(!input.header.poNumber && !input.lines.some(l=>l.poLine || l.resolution) && input.printedTotalCents==null) return;
+  if(!input.lines.every(line=>line.poLine) && (chat || input.lines.some(l=>l.poLine||l.resolution) || input.printedTotalCents!=null))
+    throw new StaffOperationError(400,'Use orders.compareCustomerPrices with each original PO line and its stated price. Record null only for an unpriced line.');
+  const key=poIdentity(input);
+  const saved=chat ? await db.select({comparisons:sql<NonNullable<import('@shared/assistantOperatorEvidence').AssistantOperatorEvidence['orderPriceComparisons']>>`${aiMessages.operatorEvidence}->'orderPriceComparisons'`}).from(aiMessages).where(and(
+    eq(aiMessages.orgId,actor.organizationId),eq(aiMessages.conversationId,chat.conversationId),eq(aiMessages.actorUserId,actor.userId),
+    eq(aiMessages.role,'assistant'),sql`${aiMessages.operatorEvidence}->'orderPriceComparisons' @> ${JSON.stringify([{orderKey:key}])}::jsonb`,
+  )).orderBy(desc(aiMessages.sequence)) : [];
+  let lastPrinted:number|undefined;
+  const latest=new Map<number,string>();
+  for(const row of saved) for(const c of row.comparisons ?? []) {
+    if(c.orderKey!==key) continue;
+    lastPrinted ??= c.printedTotalCents;
+    if(!latest.has(c.line)) latest.set(c.line,c.revision);
+  }
+  if(lastPrinted!=null && input.printedTotalCents==null) throw new StaffOperationError(409,'Keep the printed PO header total in the review.');
+  const seen=new Set<number>();
+  for(let index=0;index<priced.lines.length;index++) {
+    const line=priced.lines[index];
+    const comparison=line.comparison;
+    if(!comparison) continue;
+    const {source,revision,differenceCents,customerTotalCents}=comparison;
+    if(seen.has(source.number)) throw new StaffOperationError(400,'Duplicate customer PO line number.');
+    seen.add(source.number);
+    const reviewed=latest.get(source.number);
+    if(reviewed && reviewed!==revision) throw new StaffOperationError(409,'The configuration or customer price changed. Recompare the affected line.');
+    const resolution=input.lines[index].resolution;
+    if(differenceCents==null || differenceCents===0) {
+      if(resolution) throw new StaffOperationError(400,'This line has no selling-price variance to resolve.');
+      continue;
+    }
+    if(!resolution || (resolution.comparison ?? reviewed)!==revision || (chat && reviewed!==revision))
+      throw new StaffOperationError(409,'Unresolved customer line price. Call orders.compareCustomerPrices, explain the calculation, then ask staff which price to use.');
+    if(resolution.basis==='customer'){
+      const [membership]=await db.select({role:userOrganizations.role}).from(userOrganizations).where(and(eq(userOrganizations.organizationId,actor.organizationId),eq(userOrganizations.userId,actor.userId))).limit(1);
+      if(!hasAdminOrOwnerOperationalRole(membership?.role)) throw new StaffOperationError(403,'Using a negotiated price requires the existing order pricing override permission.');
+      const cents=customerTotalCents!;
+      Object.assign(line.native,{priceOverride:{mode:"override_total_after_margin",valueCents:cents},overrideReason:resolution.reason,overridePriceCents:cents,unitPrice:cents/100/line.native.quantity,totalPrice:cents/100,
+        specsJson:{assistantOverrideReason:resolution.reason,customerPoLine:source.number,canonicalTotalCents:comparison.catalogTotalCents}});
+      line.detail.totalCents=cents;
+    }
+    Object.assign(line.detail,{resolution});
+  }
+  if(Array.from(latest.keys()).some(number=>!seen.has(number))) throw new StaffOperationError(409,'Include all previously compared PO lines.');
+  if(poArithmetic(input,priced).differenceCents && !input.acceptHeaderDifference) throw new StaffOperationError(409,'The printed PO total differs from the sum of its lines. Confirm the separate header difference.');
 }

@@ -64,6 +64,8 @@ beforeAll(async () => {
   registerSystemRoutes(app, guards);
   registerProductionJobsRoutes(app, { ...guards, assertInternalUser: req => req.user?.accountType === 'INTERNAL_USER' });
   await registerOrderRoutes(app, guards);
+  const {registerArtworkAccessRoutes}=await import('../routes/artworkAccess.routes');
+  registerArtworkAccessRoutes(app,{...guards,assertInternalUser:req=>req.user?.accountType==='INTERNAL_USER'});
   registerFulfillmentRoutes(app, {...guards, requireOrgOwnerAdmin:manager});
   registerSearchRoutes(app, guards);
   registerTimelineRoutes(app, {...guards,isOwner:(req:express.Request,res:express.Response,next:express.NextFunction)=>req.orgRole==='owner'?next():res.sendStatus(403)});
@@ -1064,4 +1066,125 @@ test('ordinary vendor search follow-up retains a delivered historical result', a
   const continued=await request(app).post(`${url}/turns`).set(signed()).send({context,message:'Repeat'}).expect(201);
   expect(continued.body.data.message.content).toBe('Unexpected provider call');expect(calls).toBe(1);
   expect((await request(app).get(url).set(signed()).expect(200)).text).toContain(name);
+});
+
+test('customer PO comparison, a corrected size and negotiated extended pricing through composer and GO',async()=>{
+  const [customer]=await db.insert(s.customers).values({organizationId:org,companyName:'Variance fixture',creditLimit:'100000',creditLimitConfiguredAt:new Date()}).returning();
+  async function product(name:string, formula:string, perSqftCents:number) {
+    const [p]=await db.insert(s.products).values({organizationId:org,name,description:'Synthetic pricing',pricingMode:'area',measurementMode:'dimensions_required',pricingEngine:'pricingFormula',pricingFormula:formula,isTaxable:true}).returning();
+    const [tree]=await db.insert(s.pbv2TreeVersions).values({organizationId:org,productId:p.id,status:'ACTIVE',schemaVersion:2,
+      treeJson:{schemaVersion:2,status:'ACTIVE',rootNodeIds:[],nodes:{},edges:[],meta:{pricingV2:{base:{perSqftCents}}}}}).returning();
+    await db.update(s.products).set({pbv2ActiveTreeVersionId:tree.id}).where(eq(s.products.id,p.id));
+    return p.id;
+  }
+  const one=await product('Fixture face','q * 8.25',100);
+  const two=await product('Fixture film','ceil((((w + .25) * (h + .25)) * q) / 144) * p',199);
+  const rush=await product('Fixture rush','q * 25',100);
+  const lines=[{productId:one,quantity:4,width:24,height:36,description:'2 versions, two each',poLine:{number:1,description:'faces',width:24,height:36,quantity:4,price:{basis:'unit',amountCents:1100}}},
+    {productId:two,quantity:18,width:24,height:36,description:'2 versions at one, 2 at eight',poLine:{number:2,description:'film',width:24,height:36,quantity:18,price:{basis:'extended',amountCents:9352}}},
+    {productId:rush,quantity:1,width:1,height:1,poLine:{number:3,description:'rush',quantity:1,price:{basis:'extended',amountCents:2500}}}];
+  const header={customerId:customer.id,poNumber:randomUUID(),dueDate:'2026-12-10',taxOverrideMode:'exempt',label:'Fixture job'};
+  const input={requestId:randomUUID(),header,lines,routeAfterSave:'save_only',printedTotalCents:16250,acceptHeaderDifference:true};
+  const url=await conversation();
+  const send=(message:string)=>request(app).post(url+'/turns').set(signed()).send({context,message,clientRequestId:randomUUID()}).expect(201);
+  const reports: any[]=[];
+  decide=async({observations})=>{
+    if(!observations.length) return dispatch('orders.createConfigured',input);
+    if(observations.length===1) {
+      expect(observations[0]).toMatchObject({status:'rejected'});
+      return dispatch('orders.compareCustomerPrices',{header,lines,printedTotalCents:16250});
+    }
+    const report=observations[1].result?.data as any;
+    if(observations.length===2)return dispatch('orders.createConfigured',{...input,lines:lines.map((line,i)=>i>1?line:{
+      ...line,resolution:{basis:'customer',comparison:report.lines[i].revision,reason:'Use their pricing before comparison'},
+    })});
+    expect(observations[2]).toMatchObject({status:'rejected'});
+    reports.push(report);
+    return {kind:'complete',response:'Line 2 differs by '+report.lines[1].differenceCents+' cents. Which price should we use?'};
+  };
+  const first=await send('Enter this customer PO. The two-cent header discrepancy is fine.');
+  expect(first.body.data.message.content).toContain('12538');
+  expect(first.body.data.message.structuredCards).toContainEqual(expect.objectContaining({kind:'notice',title:'Customer PO line 2 price comparison',body:expect.stringContaining('$125.38 higher')}));
+  expect(first.body.data.message.structuredCards).toContainEqual(expect.objectContaining({body:expect.stringContaining('$1.99/sq ft')}));
+  expect(first.body.data.message.structuredCards.some((c:any)=>c.kind==='action_proposal')).toBe(false);
+  expect(reports[0].header).toMatchObject({sumCents:16252,differenceCents:2});
+  expect(reports[0].lines.map((l:any)=>l.differenceCents)).toEqual([-1100,12538,0]);
+  const resolutions=()=>lines.map((line,i)=>i<2?{...line,resolution:{basis:'customer',reason:'Staff confirmed negotiated PO price after comparison'}}:line);
+  decide=async()=>dispatch('orders.createConfigured',{...input,lines:resolutions()});
+  decide=async({observations})=>observations.length
+    ? (expect(observations[0]).toMatchObject({status:'rejected',warning:expect.stringContaining('header difference')}),{kind:'complete',response:'The printed header is two cents lower.'})
+    : dispatch('orders.createConfigured',{...input,acceptHeaderDifference:false,lines:resolutions()});
+  expect((await send('Which header amount was printed?')).body.data.message.content).toContain('two cents');
+  decide=async()=>dispatch('orders.createConfigured',{...input,lines:resolutions()});
+  const old=await reviewed(url,'These prices are negotiated. Use the PO amounts.','orders.createConfigured');
+  lines[1].width=11;lines[1].height=17;
+  const missingFile=randomUUID(), attached=randomUUID();
+  await db.insert(s.fileRecords).values({id:missingFile,organizationId:org,originalFilename:'late-art.pdf',mimeType:'application/pdf',sizeBytes:100,lifecycleState:'stored_hot',createdByUserId:actor});
+  await db.insert(s.aiMessageAttachments).values({id:attached,orgId:org,conversationId:url.split('/').pop()!,uploadedByUserId:actor,fileRecordId:missingFile,originalFilename:'late-art.pdf',mimeType:'application/pdf',sizeBytes:100});
+  decide=async({observations,conversationMessages})=>{
+    expect(JSON.stringify(conversationMessages)).toContain('2 versions at one, 2 at eight');
+    if(!observations.length)return dispatch('artwork.pdfDimensions',{source:{attachmentId:attached}});
+    if(observations.length===1){
+      expect(observations[0]).toMatchObject({toolName:'artwork.pdfDimensions',status:'succeeded',result:{data:{pages:[],errorCode:expect.stringMatching(/^(UNAVAILABLE|READ_FAILED)$/)}}});
+      return dispatch('orders.compareCustomerPrices',{header,lines:[{...lines[1],uploads:[{uploadId:randomUUID(),role:'artwork',productionQuantity:null,productionGroupId:null}]}]});
+    }
+    const line=(observations[1].result?.data as any).lines[0];reports.push(line);
+    return {kind:'complete',response:'At the corrected size PH prices the film at '+line.catalogTotalCents+' cents.'};
+  };
+  const corrected=await request(app).post(url+'/turns').set(signed()).send({context,message:'Use 11 by 17 for the film. How do the numbers work out?',attachmentIds:[attached],clientRequestId:randomUUID()}).expect(201);
+  expect(corrected.body.data.message.content).toContain('4975');
+  expect(reports[1]).toMatchObject({source:{width:24,height:36},dimensions:{widthIn:11,heightIn:17},differenceCents:-4377,
+    calculation:{finishedSqFtTotal:23.375,rounding:{result:25},inputs:{p:1.99},optionsCents:0}});
+  expect([400,409]).toContain((await old.confirm().set(signed())).status);
+  decide=async()=>dispatch('orders.createConfigured',{...input,lines:resolutions()});
+  const revised=await reviewed(url,'Yes, keep the negotiated total of $93.52 on the corrected size.','orders.createConfigured');
+  revised.assertReload();
+  expect(revised.snapshot.preview.summary).toContain("PO line 2: negotiated $93.52");
+  expect(revised.snapshot.preview.details.lines.map((l:any)=>l.totalCents)).toEqual([4400,9352,2500]);
+  await old.confirm().set(signed()).expect(409);
+  const lookup=()=>db.select().from(s.orders).where(and(eq(s.orders.organizationId,org),eq(s.orders.poNumber,header.poNumber)));
+  expect(await lookup()).toHaveLength(0);
+  const membership=and(eq(s.userOrganizations.organizationId,org),eq(s.userOrganizations.userId,actor));
+  await db.update(s.userOrganizations).set({role:'member'}).where(membership);
+  try { expect([403,404,409]).toContain((await revised.confirm().set(signed())).status);expect(await lookup()).toHaveLength(0); }
+  finally { await db.update(s.userOrganizations).set({role:'admin'}).where(membership); }
+  for(const attempt of [1,2]){
+    const confirmed=await revised.confirm().set(signed());
+    expect({attempt,status:confirmed.status,error:confirmed.body.error?.code}).toEqual({attempt,status:200,error:undefined});
+  }
+  const orders=await lookup();expect(orders).toHaveLength(1);
+  expect(orders[0]).toMatchObject({taxOverrideMode:'exempt',total:'162.52'});
+  const saved=await db.select().from(s.orderLineItems).where(eq(s.orderLineItems.orderId,orders[0].id));
+  expect(saved.find(l=>l.productId===two)).toMatchObject({quantity:18,overrideByUserId:actor,overrideReason:expect.stringContaining('negotiated'),overridePriceCents:9352,unitPrice:'5.20',totalPrice:'93.52',specsJson:{assistantOverrideReason:expect.stringContaining('confirmed')}});
+  expect(Number(saved.find(l=>l.productId===one)?.width)).toBe(24);
+},120000);
+
+test('conversation artwork geometry measures image-only pages and enforces the active document and owner',async()=>{
+  const url=await conversation(), conversationId=url.split('/').pop()!;
+  const pdf=await PDFDocument.create();
+  const image=await pdf.embedPng('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+kK6cAAAAASUVORK5CYII=');
+  const first=pdf.addPage([864,1296]);first.setTrimBox(0,0,792,1224);first.setBleedBox(0,0,810,1242);first.drawImage(image);
+  pdf.addPage([1728,2592]).drawImage(image);
+  const bytes=Buffer.from(await pdf.save()), fileId=randomUUID(), sourceId=randomUUID(), key=randomUUID()+'.pdf';
+  const prior=process.env.FILE_STORAGE_ROOT,root=await mkdtemp(path.join(tmpdir(),'ph-geometry-'));
+  process.env.FILE_STORAGE_ROOT=root;
+  try{
+    await writeFile(path.join(root,key),bytes);
+    const [provider]=await db.insert(s.storageProviderConfigs).values({organizationId:org,providerType:'local_filesystem',role:'canonical',status:'validated',displayName:'Geometry fixture',configJson:{}}).returning();
+    await db.insert(s.fileRecords).values({id:fileId,organizationId:org,originalFilename:'unverified-99x99.pdf',mimeType:'application/pdf',sizeBytes:bytes.length,checksum:createHash('sha256').update(bytes).digest('hex'),lifecycleState:'stored_hot',createdByUserId:actor});
+    await db.insert(s.storagePlacements).values({fileRecordId:fileId,providerConfigId:provider.id,localPathRef:key,sizeBytes:bytes.length});
+    await db.insert(s.aiMessageAttachments).values({id:sourceId,orgId:org,conversationId,uploadedByUserId:actor,fileRecordId:fileId,originalFilename:'unverified-99x99.pdf',mimeType:'application/pdf',sizeBytes:bytes.length});
+    decide=async({activeAttachmentIds,observations})=>{
+      if(!observations.length) return dispatch('artwork.pdfDimensions',{source:{attachmentId:activeAttachmentIds?.[0]}});
+      expect(observations[0].result?.data).toMatchObject({pageCount:2,uniformPageSize:false,pages:[
+        {sourceBox:'TrimBox',widthInches:11,heightInches:17,boxes:{MediaBox:{widthInches:12,heightInches:18},BleedBox:{widthInches:11.25,heightInches:17.25}}},
+        {sourceBox:'MediaBox',widthInches:24,heightInches:36}]});
+      return {kind:'complete',response:'First page trims to 11 by 17 inches. The second page is 24 by 36 inches.'};
+    };
+    const turn=await request(app).post(url+'/turns').set(signed()).send({context,message:'What are the measured page sizes?',attachmentIds:[sourceId],clientRequestId:randomUUID()}).expect(201);
+    expect(turn.body.data.message.content).toContain('First page trims');
+    const {inspectConversationPdf}=await import('../services/artwork/ArtworkPdfSizeService');
+    expect(await inspectConversationPdf({organizationId:org,userId:secondActor,conversationId},sourceId)).toMatchObject({status:'unavailable',pages:[]});
+    expect(await inspectConversationPdf({organizationId:other,userId:actor,conversationId},sourceId)).toMatchObject({status:'unavailable',pages:[]});
+  }finally{if(prior===undefined)delete process.env.FILE_STORAGE_ROOT;else process.env.FILE_STORAGE_ROOT=prior;await rm(root,{recursive:true,force:true});}
 });

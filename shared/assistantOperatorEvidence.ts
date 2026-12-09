@@ -13,6 +13,7 @@ export type AssistantOperatorEvidence = ({ version: 1 } | {version: 2; nativeChe
   projectedHistory?: true;
   /** Prior authorized turns eligible to supply continuity to this response. */
   historyDependencies?: string[];
+  orderPriceComparisons?: {orderKey:string; line:number; revision:string; printedTotalCents?:number}[];
   authority: string;
   attachmentIds: string[];
   observations: { toolName: string; data: unknown; capturedAt: string; warning?: string }[];

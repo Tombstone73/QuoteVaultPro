@@ -15,7 +15,7 @@ import { createCleanCapabilityGateway } from "./cleanCapabilityGateway";
 import { verifyNativeHistory, type ReviewExecutionLookup } from './nativeHistoryAuthority';
 import { nativeReviewAction, readNativeReview } from './execution/nativeOperationReview';
 import { CleanAssistantOperatorRuntime } from "./cleanOperatorRuntime";
-import { assistantTurnRequestSchema } from "@shared/assistantContracts";
+import { assistantTurnRequestSchema, assistantStructuredCardSchema } from "@shared/assistantContracts";
 import type { AssistantToolExecutionAudit } from "./orchestration";
 import { parseAssistantOperatorDecisionText, type AssistantOperatorDecisionProvider, type AssistantOperatorObservation } from "./operatorRuntime";
 import { CleanAssistantOperatorDecisionProvider } from "./operatorDecisionProvider";
@@ -167,7 +167,30 @@ function operatorConversationHistory(messages: AssistantMessageRecord[], depende
     // A native prepare saves the human review summary as assistant prose too.
     // Replay the event, not its browser-only content (including for old cards).
     const review = role === 'assistant' && message.cleanEvidence?.version === 2 && message.cleanEvidence.nativeChecks.find(check => check.kind === 'review');
-    const content = review ? `Prepared ${review.operation} for human review. This turn did not execute it.` : message.content;
+    let content = review ? `Prepared ${review.operation} for human review. This turn did not execute it.` : message.content;
+    if(role==='assistant' && message.cleanEvidence?.version===3) {
+      const prior = message.cleanEvidence.observations.filter(o=>o.toolName==='orders.compareCustomerPrices').map(o=>o.data);
+      if(prior.length) {
+        const configuration=JSON.stringify(prior);
+        if(configuration.length<=16_000) content += '\nPreviously priced customer PO configurations (historical): '+configuration;
+      }
+      for(const raw of message.structuredCards ?? []) {
+        const parsed = assistantStructuredCardSchema.safeParse(raw);
+        if(!parsed.success) continue;
+        const card = parsed.data;
+        if(card.kind==='notice' && message.cleanEvidence.orderPriceComparisons?.length) content+='\n'+card.title+' — '+card.body;
+        if(card.kind==='action_proposal' && card.plan?.operation==='orders.createConfigured') {
+          const input=(card.plan.snapshot as {input?:{header?:unknown;lines?:unknown[]}})?.input;
+          if(input?.header && Array.isArray(input.lines)) {
+            const priorOrder=JSON.stringify({header:input.header,lines:input.lines.map((entry:unknown)=>{
+              const l=entry as Record<string,unknown>;
+              return {productId:l.productId,description:l.description,selections:l.selections,quantity:l.quantity,width:l.width,height:l.height,poLine:l.poLine};
+            })});
+            if(priorOrder.length<=16_000) content+='\nPreviously reviewed order configuration (historical): '+priorOrder;
+          }
+        }
+      }
+    }
     if (characters + content.length > 64_000) break;
     if (role === 'assistant') dependencies?.add(message.id);
     if (role === 'user' && dependencies && message.turnId) {
@@ -443,7 +466,8 @@ export class AssistantService {
     const { scope, actor, request, conversationId, correlationId, signal } = input;
     const authority = createHash('sha256').update(JSON.stringify([scope.organizationId, actor.userId, actor.organizationRole ?? null, Array.from(new Set(actor.permissions)).sort()])).digest('hex');
     const dependencies = new Set<string>();
-    const documents = activeDocumentContext(operatorConversationHistory(conversation.messages, dependencies), request.attachmentIds);
+    const history = operatorConversationHistory(conversation.messages, dependencies);
+    const documents = activeDocumentContext(history, request.attachmentIds);
     const lastEvidence = conversation.messages.filter(message => message.role === "assistant").at(-1)?.cleanEvidence;
     const selectedAttachmentId = request.attachmentAction?.kind === 'inspect' ? request.attachmentAction.attachmentId : null;
     if (selectedAttachmentId) await getAssistantImageRows({ ...scope, conversationId }, [selectedAttachmentId]);
@@ -458,12 +482,19 @@ export class AssistantService {
     const gateway = createCleanCapabilityGateway({ vision: resolveAiProviderCapabilities(config).vision, staffOperations: this.staffOperations, writeAudit: audit => { audits.push(audit); },
     });
     const runtime = new CleanAssistantOperatorRuntime(this.operatorDecisionProvider(scope.organizationId, { resolveProvider: async () => config }), gateway);
-    const sourceKey = (ids: readonly string[]) => JSON.stringify([...ids].sort());
-    const sourceChanged = lastEvidence && sourceKey(attachmentIds) !== sourceKey(lastEvidence.attachmentIds);
-    evidence.historyDependencies = sourceChanged ? [] : Array.from(dependencies);
+    // A sales-order review can acquire artwork after pricing. Keep its previously
+    // disclosed configurations and staff corrections when the active originals change.
+    const salesOrderInProgress = conversation.messages.some(message => !message.historyWithheld && message.cleanEvidence?.version===3 &&
+      (message.cleanEvidence.orderPriceComparisons?.length || message.structuredCards?.some(raw=>{
+        const card=assistantStructuredCardSchema.safeParse(raw);
+        return card.success && card.data.kind==='action_proposal' && card.data.plan?.operation==='orders.createConfigured';
+      })));
+    const sourceChanged = lastEvidence && JSON.stringify([...attachmentIds].sort()) !== JSON.stringify([...lastEvidence.attachmentIds].sort());
+    const retainedHistory = salesOrderInProgress ? history : sourceChanged ? [] : documents.history;
+    evidence.historyDependencies = retainedHistory.length ? Array.from(dependencies) : [];
     const run = await runtime.run({ goal: request.message, taskId: correlationId, signal,
       ...(selectedAttachmentId && {initialCalls:[{toolName:'application.dispatch',arguments:{operation:'attachments.inspect',arguments:{attachmentId:selectedAttachmentId}}}]}),
-      conversationMessages: sourceChanged ? [] : documents.history, initialWorkingSummary: null,
+      conversationMessages: retainedHistory, initialWorkingSummary: null,
        trustedContext: { scope, conversationId, actor, permissions: actor.permissions ?? [], context: request.context, readOnly: Boolean(selectedAttachmentId),
         priorReplyUnavailable: conversation.messages.some(message=>message.role==='assistant' && message.historyWithheld),
         correlationId, goal: request.message, activeAttachmentIds: attachmentIds,
@@ -479,6 +510,25 @@ export class AssistantService {
     }
     const failed = run.status === "failed" || run.status === "step_limit";
     if (failed) cards.push({ kind: "tool_warning", title: "Operator did not finish", summary: run.response.slice(0, 2000), sourceLinks: [], toolStatus: "failed" });
+    if (!failed) {
+      for (const observation of [...run.observations].reverse()) {
+        if (observation.toolName !== 'orders.compareCustomerPrices' || observation.status !== 'succeeded') continue;
+        const report = observation.result?.data as {orderKey:string;poNumber?:string;customerId?:string;header:{printedTotalCents:number|null}; lines:{source:{number:number};configuration:unknown; revision:string; differenceCents:number|null; notice:string}[]};
+        if(report?.lines) evidence.observations.push({toolName:'orders.compareCustomerPrices',capturedAt:new Date().toISOString(),
+          data:{poNumber:report.poNumber,customerId:report.customerId,lines:report.lines.map(l=>({poLine:l.source,configuration:l.configuration}))}});
+
+        for (const line of (report?.lines ?? []).slice().sort((a,b)=>Math.abs(b.differenceCents ?? 0)-Math.abs(a.differenceCents ?? 0))) {
+          const comparisons = evidence.orderPriceComparisons ??= [];
+          if (comparisons.some(c=>c.orderKey===report.orderKey && c.line===line.source.number)) continue;
+          if (line.differenceCents) {
+            // Only acknowledge a comparison that was actually shown in this conversation.
+            if (cards.length >= 20) continue;
+            cards.push({kind:'notice',tone:'warning',title:'Customer PO line '+line.source.number+' price comparison',body:line.notice});
+          }
+          comparisons.push({orderKey:report.orderKey,line:line.source.number,revision:line.revision,...(report.header.printedTotalCents!=null && {printedTotalCents:report.header.printedTotalCents})});
+        }
+      }
+    }
     recordOperatorCompletion(!failed);
     const saved = await this.persistOperatorResponse(input, { response: run.response, status: failed ? "failed" : "responded",
       errorCode: failed ? run.diagnostics.terminalFailure ?? run.status : null, audits, cards }, { ...resolved, observations: run.observations });

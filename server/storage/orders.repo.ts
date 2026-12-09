@@ -1648,6 +1648,7 @@ export class OrdersRepository {
         taxRate?: number;
         taxAmount?: number;
         taxableSubtotal?: number;
+        taxOverrideMode?: "exempt" | "auto";
         billToName?: string | null;
         billToCompany?: string | null;
         billToAddress1?: string | null;
@@ -1772,6 +1773,7 @@ export class OrdersRepository {
                 tax: taxAmount.toString(),
                 taxRate: data.taxRate != null ? data.taxRate.toString() : null,
                 taxAmount: data.taxAmount != null ? data.taxAmount.toString() : undefined,
+                taxOverrideMode: data.taxOverrideMode === "exempt" ? "exempt" : "auto",
                 taxableSubtotal: data.taxableSubtotal != null ? data.taxableSubtotal.toString() : undefined,
                 total: total.toString(),
                 discount: discount.toString(),

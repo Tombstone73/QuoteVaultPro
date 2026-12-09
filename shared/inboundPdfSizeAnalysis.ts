@@ -8,6 +8,7 @@ export type InboundPdfPageSize = {
   widthInches: number;
   heightInches: number;
   rotation: number;
+  boxes?: Partial<Record<"TrimBox" | "BleedBox" | "CropBox" | "MediaBox", { widthInches: number; heightInches: number }>>;
   sourceBox: "TrimBox" | "CropBox" | "MediaBox";
 };
 
@@ -22,7 +23,7 @@ export type InboundPdfSizeAnalysis = {
   effectiveWidthInches: number | null;
   effectiveHeightInches: number | null;
   units: "in";
-  errorCode: "UNAVAILABLE" | "NOT_PDF" | "INVALID_PDF" | "ENCRYPTED_PDF" | "INVALID_GEOMETRY" | "PAGE_LIMIT" | "READ_FAILED" | null;
+  errorCode: "UNAVAILABLE" | "NOT_PDF" | "INVALID_PDF" | "ENCRYPTED_PDF" | "INVALID_GEOMETRY" | "PAGE_LIMIT" | "SIZE_LIMIT" | "READ_FAILED" | null;
 };
 
 export function isInboundPdfAttachment(file: { mimeType?: string | null; sourceFilename?: string | null }): boolean {

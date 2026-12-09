@@ -88,6 +88,28 @@ async function linkRevisedDocumentDrafts(tx: Parameters<Parameters<typeof db.tra
   cards: AssistantStructuredCard[], scope: AssistantScope & {conversationId: string}) {
   for (const card of cards) {
     if (card.kind !== 'action_proposal' || !card.plan) continue;
+    if (card.plan.operation === 'orders.createConfigured' && !card.plan.supersedesProposalId) {
+      const identity = z.object({snapshot:z.object({input:z.object({header:z.object({
+        customerId:z.string().min(1), poNumber:z.string().trim().min(1),
+      })})})}).safeParse(card.plan);
+      if (identity.success) {
+        const header = identity.data.snapshot.input.header;
+        const selector = {kind:'action_proposal',plan:{action:'native.reviewed_operation',operation:'orders.createConfigured',snapshot:{input:{header}}}};
+        const [prior] = await tx.select({cards:aiMessages.structuredCards}).from(aiMessages).where(and(
+          eq(aiMessages.orgId,scope.organizationId),eq(aiMessages.actorUserId,scope.userId),eq(aiMessages.conversationId,scope.conversationId),
+          eq(aiMessages.role,'assistant'),sql`${aiMessages.structuredCards} @> ${JSON.stringify([selector])}::jsonb`,
+        )).orderBy(desc(aiMessages.sequence)).limit(1);
+        const parent=prior?.cards.find(c=>c.kind==='action_proposal' && c.plan?.operation==='orders.createConfigured');
+        if(parent?.kind==='action_proposal' && typeof parent.plan?.proposalId==='string') {
+          const [existing]=await tx.select({status:aiExecutionPlans.status}).from(aiExecutionPlans).where(and(
+            eq(aiExecutionPlans.orgId,scope.organizationId),eq(aiExecutionPlans.userId,scope.userId),
+            eq(aiExecutionPlans.conversationId,scope.conversationId),eq(aiExecutionPlans.id,parent.plan.proposalId)));
+          if(!existing || ['preview_ready','awaiting_confirmation'].includes(existing.status))
+            card.plan={...card.plan,supersedesProposalId:parent.plan.proposalId};
+        }
+      }
+      continue;
+    }
     const parsed = documentDraftPlan.safeParse(card.plan);
     if (!parsed.success || parsed.data.supersedesProposalId) continue;
     const {snapshot} = parsed.data;
