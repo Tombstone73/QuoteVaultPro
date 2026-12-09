@@ -184,7 +184,7 @@ export default function PurchaseOrderDetailPage() {
   const [actionError, setActionError] = useState("");
   const [archiving, setArchiving] = useState(false);
 
-  if (!po) return <Page><ContentLayout><DataCard title="Purchase Order">
+  if (!po) return <Page maxWidth="full"><ContentLayout><DataCard title="Purchase Order">
     {query.isError ? <div className="space-y-2"><p role="alert">Could not load purchase order.</p><Button onClick={() => void query.refetch()}>Retry</Button></div>
       : <p role="status">Loading purchase order…</p>}
   </DataCard></ContentLayout></Page>;
@@ -208,7 +208,7 @@ export default function PurchaseOrderDetailPage() {
     catch (error) { setActionError(error instanceof Error ? error.message : "Purchase order action failed."); }
   }
 
-  return <Page>
+  return <Page maxWidth="full">
     <PageHeader title={"Purchase Order " + po.poNumber} className="flex-wrap gap-3" actions={<div className="flex flex-wrap items-center gap-2">
       <Button variant="outline" onClick={() => navigate("/purchase-orders")}><ArrowLeft className="mr-2 h-4 w-4" />Back</Button>
       <Badge variant="outline" className="capitalize">{po.status.replace(/_/g, " ")}</Badge>

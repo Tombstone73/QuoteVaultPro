@@ -227,10 +227,10 @@ export default function InkMasterPage() {
     setter((current) => ({ ...current, [color]: value }));
   }
 
-  if (orgLoading) return <Page><PageHeader title="Ink Master" /><ContentLayout>Checking organization access…</ContentLayout></Page>;
-  if (!activeOrgId) return <Page><PageHeader title="Ink Master" /><ContentLayout>Select an organization to use Ink Master.</ContentLayout></Page>;
+  if (orgLoading) return <Page maxWidth="full"><PageHeader title="Ink Master" /><ContentLayout>Checking organization access…</ContentLayout></Page>;
+  if (!activeOrgId) return <Page maxWidth="full"><PageHeader title="Ink Master" /><ContentLayout>Select an organization to use Ink Master.</ContentLayout></Page>;
 
-  return <Page>
+  return <Page maxWidth="full">
     <PageHeader title="Ink Master" subtitle="Calculate ink requirements and restocking needs for print jobs." className="mb-3" />
     <ContentLayout className="space-y-4">
       <Tabs defaultValue="calculator">

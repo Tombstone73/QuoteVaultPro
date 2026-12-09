@@ -17,7 +17,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { useToast } from "@/hooks/use-toast";
 import { apiRequest, queryClient } from "@/lib/queryClient";
-import { ContentLayout, DataCard, Page, PageHeader } from "@/components/titan";
+import { ContentLayout, DataCard, PageHeader } from "@/components/titan";
 
 type PortalAccessRole = "COMPANY_ADMIN" | "BUYER" | "BILLING" | "VIEWER";
 type BulkAction = "invite_selected_contacts" | "invite_all_eligible_contacts" | "resend_expired_invitations" | "suspend_portal_users";
@@ -258,7 +258,7 @@ export default function CustomerPortalAccessPage() {
   };
 
   return (
-    <Page>
+    <div>
       <PageHeader
         title="Customer Portal"
         subtitle="Portal access is available by default to eligible customer contacts. Invitations are optional setup convenience; suspend access only when needed."
@@ -478,6 +478,6 @@ export default function CustomerPortalAccessPage() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
-    </Page>
+    </div>
   );
 }

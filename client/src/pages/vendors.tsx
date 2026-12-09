@@ -42,7 +42,7 @@ export default function VendorsPage() {
   const deleteMutation = useDeleteVendor();
 
   return (
-    <Page>
+    <Page maxWidth="full">
       <PageHeader
         title="Vendors"
         subtitle="Manage your supplier relationships and contacts"

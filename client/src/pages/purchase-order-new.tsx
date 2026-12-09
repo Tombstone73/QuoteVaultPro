@@ -13,7 +13,7 @@ export default function PurchaseOrderNewPage() {
   useWorkspaceTitle("New Purchase Order");
 
   return (
-    <Page>
+    <Page maxWidth="full">
       <PageHeader
         title="New Purchase Order"
         subtitle="Build and save a draft vendor purchase order"

@@ -4,6 +4,7 @@ import { useLocation } from "wouter";
 import { AdjustInventoryForm } from "@/components/AdjustInventoryForm";
 import { MaterialForm } from "@/components/MaterialForm";
 import { LowStockBadge } from "@/components/LowStockBadge";
+import { ContentLayout, Page } from "@/components/titan";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { useAuth } from "@/hooks/useAuth";
@@ -51,8 +52,8 @@ export default function MaterialDetailPage({ params }: Props) {
   const [showAdjust, setShowAdjust] = useState(false);
   const [showDuplicate, setShowDuplicate] = useState(false);
 
-  if (isLoading) return <div className="p-6">Loading...</div>;
-  if (!material) return <div className="p-6">Material not found.</div>;
+  if (isLoading) return <Page maxWidth="full">Loading...</Page>;
+  if (!material) return <Page maxWidth="full">Material not found.</Page>;
 
   const stock = parseFloat(material.stockQuantity || "0");
   const min = parseFloat(material.minStockAlert || "0");
@@ -74,8 +75,8 @@ export default function MaterialDetailPage({ params }: Props) {
     }
   }
 
-  return (
-    <div className="p-6 space-y-6">
+  return <Page maxWidth="full">
+    <ContentLayout>
       <div className="flex justify-between items-center">
         <h1 className="text-2xl font-semibold">{material.name} <span className="text-sm text-muted-foreground">{material.sku}</span></h1>
         <div className="flex gap-2">
@@ -189,6 +190,6 @@ export default function MaterialDetailPage({ params }: Props) {
       <MaterialForm open={showEdit} onOpenChange={setShowEdit} material={material} />
       <MaterialForm open={showDuplicate} onOpenChange={setShowDuplicate} material={material} isDuplicate={true} />
       <AdjustInventoryForm materialId={material.id} open={showAdjust} onOpenChange={setShowAdjust} />
-    </div>
-  );
+    </ContentLayout>
+  </Page>;
 }

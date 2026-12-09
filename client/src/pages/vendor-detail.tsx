@@ -3,6 +3,7 @@ import { useRoute } from "wouter";
 import { useVendor } from "@/hooks/useVendors";
 import { usePurchaseOrders } from "@/hooks/usePurchaseOrders";
 import { VendorForm } from "@/components/VendorForm";
+import { ContentLayout, Page } from "@/components/titan";
 import { Button } from "@/components/ui/button";
 import { Card, CardHeader, CardTitle, CardDescription, CardContent } from "@/components/ui/card";
 import { Table, TableHeader, TableRow, TableHead, TableBody, TableCell } from "@/components/ui/table";
@@ -24,13 +25,13 @@ export default function VendorDetailPage() {
   const [showEdit, setShowEdit] = useState(false);
   const normalizedWebsite = normalizeOptionalWebsite(vendor?.website);
 
-  if (!vendor) return <div>Loading vendor...</div>;
+  if (!vendor) return <Page maxWidth="full">Loading vendor...</Page>;
 
-  return (
-    <div className="space-y-6">
-      <div className="flex items-center justify-between">
-        <h1 className="text-xl font-semibold">Vendor: {vendor.name}</h1>
-        <div className="flex gap-2">
+  return <Page maxWidth="full">
+    <ContentLayout>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h1 className="min-w-0 break-words text-xl font-semibold">Vendor: {vendor.name}</h1>
+        <div className="flex flex-wrap gap-2">
           <Button variant="outline" onClick={()=> setShowEdit(true)}>Edit</Button>
           <Button asChild><Link href={`/purchase-orders/new?vendorId=${vendor.id}`}>New PO</Link></Button>
         </div>
@@ -41,7 +42,7 @@ export default function VendorDetailPage() {
           <CardTitle>Details</CardTitle>
           <CardDescription>Supplier info and terms.</CardDescription>
         </CardHeader>
-        <CardContent className="grid grid-cols-2 gap-4 text-sm">
+        <CardContent className="grid grid-cols-1 gap-4 break-words text-sm sm:grid-cols-2">
           <div><span className="font-medium">Email:</span> {vendor.email || '-'} </div>
           <div><span className="font-medium">Phone:</span> {vendor.phone || '-'} </div>
           <div><span className="font-medium">Sales Rep:</span> {vendor.salesRepName || '-'} </div>
@@ -51,8 +52,8 @@ export default function VendorDetailPage() {
           <div><span className="font-medium">Payment Terms:</span> {vendor.paymentTerms} </div>
           <div><span className="font-medium">Lead Time:</span> {formatLeadTime(vendor.leadTimeText, vendor.defaultLeadTimeDays)}</div>
           <div><span className="font-medium">Status:</span> {vendor.isActive ? <Badge variant="outline" className="bg-green-50 text-green-700 border-green-200">Active</Badge> : <Badge variant="outline" className="bg-red-50 text-red-700 border-red-200">Inactive</Badge>}</div>
-          <div className="col-span-2"><span className="font-medium">Notes:</span> {vendor.notes || '-'} </div>
-          <div className="col-span-2"><span className="font-medium">Additional Contact Info:</span> {vendor.additionalContactInfo || '-'} </div>
+          <div className="sm:col-span-2"><span className="font-medium">Notes:</span> {vendor.notes || '-'} </div>
+          <div className="sm:col-span-2"><span className="font-medium">Additional Contact Info:</span> {vendor.additionalContactInfo || '-'} </div>
         </CardContent>
       </Card>
 
@@ -89,6 +90,6 @@ export default function VendorDetailPage() {
       </Card>
 
       <VendorForm open={showEdit} onOpenChange={setShowEdit} vendor={vendor} />
-    </div>
-  );
+    </ContentLayout>
+  </Page>;
 }

@@ -131,7 +131,7 @@ export default function PurchaseOrdersPage() {
     return sort.descending ? -comparison : comparison;
   }) : pos;
 
-  return <Page>
+  return <Page maxWidth="full">
     <PageHeader title="Purchase Orders" subtitle="Manage vendor orders and track deliveries" actions={
       <div className="flex flex-wrap gap-2">
         <Popover>

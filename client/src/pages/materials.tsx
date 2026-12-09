@@ -705,7 +705,7 @@ export default function MaterialsListPage() {
   };
 
   return (
-    <Page>
+    <Page maxWidth="full">
       <PageHeader
         title="Materials"
         subtitle="Manage inventory and track stock levels"
